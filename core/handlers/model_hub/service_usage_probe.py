@@ -60,6 +60,7 @@ from .migration import (
     MigrationPausedError,
     MigrationCredentialsInvalidError,
     MigrationReauthorizationRequiredError,
+    silent_projects,
 )
 from .migration_journal import TakeoverStateError
 from .provenance import PROVENANCE_SETTLEMENT_WAIT_SECONDS
@@ -2412,23 +2413,23 @@ class _ModelHubUsageAndProbeMixin:
                 for row in pending["items"]
             ]}
         config = self.store.load()
+        roots = self.migration_project_roots()
+        items = _service().scan_native_configs(
+            config,
+            mask_credential=_service()._mask_credential,
+            home=self.migration_home,
+            validate_base_url=_service()._validated_base_url,
+            project_roots=roots,
+            clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
+            retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
+            legacy_auth=(
+                self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
+                if isinstance(self.store, V2ModelHubConfigStore) else None
+            ),
+        )
         return {
-            "items": [
-                item.to_payload()
-                for item in _service().scan_native_configs(
-                    config,
-                    mask_credential=_service()._mask_credential,
-                    home=self.migration_home,
-                    validate_base_url=_service()._validated_base_url,
-                    project_roots=self.migration_project_roots(),
-                    clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
-                    retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
-                    legacy_auth=(
-                        self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
-                        if isinstance(self.store, V2ModelHubConfigStore) else None
-                    ),
-                )
-            ]
+            "items": [item.to_payload() for item in items],
+            "silent_projects": self.migration_project_names(silent_projects(items, roots)),
         }
 
     async def migration_apply(self, item_ids: object, clean_api_keys: object = False) -> dict:
@@ -2455,7 +2456,7 @@ class _ModelHubUsageAndProbeMixin:
                 ), name="model-hub-native-takeover")
                 self._migration_task = task
                 self._migration_item_ids = selection
-            applied, added_to = await await_owned_task(task)
+            applied, added_to, left_out = await await_owned_task(task)
             self._settle_absent_later()
         except MigrationCredentialsInvalidError:
             raise ModelHubError("migration_credentials_invalid", status=409) from None
@@ -2493,6 +2494,7 @@ class _ModelHubUsageAndProbeMixin:
             "applied": applied,
             "sources": self.list_sources(),
             "added_to": added_to,
+            "silent_projects": await asyncio.to_thread(self.migration_project_names, left_out),
         }
 
 

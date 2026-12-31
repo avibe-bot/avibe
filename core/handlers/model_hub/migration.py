@@ -599,7 +599,8 @@ def _blocked_item(
         protocol="anthropic" if backend == "claude" else "openai_responses",
         display_name=display_name_for_backend(backend),
         source_paths=source_paths, shell_variables=shell_variables,
-        shell_auth_variables=shell_auth_variables, config_blocker=config_blocker,
+        # Nobody knows what stands in a silent project, so it is no broken configuration and holds nothing up.
+        shell_auth_variables=shell_auth_variables, config_blocker=config_blocker and reason != "silent",
     )
 
 
@@ -1569,7 +1570,6 @@ def _bind_persisted_inventory(
         if row.notes_key in {
             "settings.models.migration.blocked.config",
             "settings.models.migration.blocked.unreadable",
-            _SILENT_NOTE,
         }
         and any(Path(path) in config_paths for path in row.source_paths)
     ]
@@ -1954,11 +1954,14 @@ async def _prepare_takeover(
     clean_native_stores: Mapping[str, str] | None = None,
     clean_api_keys: bool = False,
     retained_keys: tuple[NativeMigrationItem, ...] = (),
+    keep_shell: bool = False,
 ) -> dict[str, Any]:
     """Stage all grants and durable before/after images, still native-owned.
 
     ``retained_keys`` are keys an earlier copy-only batch already copied; a
     cleanup batch withdraws them natively without provisioning them again.
+    ``keep_shell``: a project that does not answer may name a variable of a shell
+    start file, so its line stays. Its key is copied, and counts as kept.
     """
     for item in selected:
         # Recheck local representability before cleanup, reuse or credential custody.
@@ -1973,7 +1976,7 @@ async def _prepare_takeover(
     ]
     edits = await asyncio.to_thread(
         plan_native_cleanup, cleanup_items, home=host.migration_home, project_roots=project_roots,
-        clean_api_keys=clean_api_keys,
+        clean_api_keys=clean_api_keys, _include_shell=not keep_shell,
     )
     updated = host._clone_config(previous)
     provisioned: list[dict[str, str]] = []
@@ -2183,6 +2186,12 @@ async def _prepare_takeover(
                 for name in (_retained_key_identity(item), _retained_key_fingerprint(item))
             }),
         }
+        if keep_shell:
+            profiles = {str(path) for path in shell_profile_paths(host.migration_home)}
+            record["retained_native_ids"].update({
+                identity: {key: value for key, value in copy.items() if key != "source_paths"}
+                for identity, copy in record["copies"].items() if profiles & set(copy["source_paths"])
+            })
         seen_stores: set[str] = set()
         for item in native_store_items([*selected, *retained_keys], clean_api_keys=clean_api_keys):
             edit = item.native_store_edit
@@ -2252,7 +2261,7 @@ def _folder_is_there(folder: Path, edits: Iterable[NativeFileEdit] = ()) -> bool
         return True  # It is there; the step itself says what is wrong with a file.
 
 
-def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path], home: Path | None) -> bool:
+def _leave_absent_out(record: dict[str, Any], project_roots: Callable[[], Iterable[Path]], home: Path | None) -> bool:
     """A project that is away with its drive, or gone, keeps nobody waiting: the rest of the takeover goes on without it.
 
     Its key is in the Hub already, and the receipt keeps the place to be cleaned (``settle_absent``). Two marks in the
@@ -2291,7 +2300,8 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path], home: Path 
                 except TakeoverStateError:
                     pass  # Changed by himself meanwhile: his.
         left += [edit for edit in edits if str(edit.path) in shell and edit not in left]
-        roots = sorted(roots, key=lambda root: len(root.parts), reverse=True)
+        # Asked only here: a silent project that is no part of this takeover would cost three seconds each time.
+        roots = sorted(project_roots(), key=lambda root: len(root.parts), reverse=True)
         for identity, copy in record.get("copies", {}).items():
             here = {path for path in copy["source_paths"] if path in paths}
             if here or shell & set(copy["source_paths"]):
@@ -2341,9 +2351,8 @@ def _restore_files(record: Mapping[str, Any]) -> None:
 async def _go_on_without_the_absent(host: MigrationHost, record: dict[str, Any]) -> None:
     if record.get("restored"):
         return
-    roots = await asyncio.to_thread(host.migration_project_roots)
     listed = {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}
-    if await run_owned_in_thread(_leave_absent_out, record, roots, host.migration_home):
+    if await run_owned_in_thread(_leave_absent_out, record, host.migration_project_roots, host.migration_home):
         for source_id, credential_ref in listed - {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}:
             # Its reservation goes first: once the journal no longer names the copy, the next request would withdraw it.
             host.revocations.remove(source_id, credential_ref)
@@ -2724,9 +2733,25 @@ async def _finish_rejected_takeover(
     raise MigrationCredentialsInvalidError
 
 
+def silent_projects(items: Iterable[NativeMigrationItem], roots: Iterable[Path]) -> tuple[Path, ...]:
+    """The projects a scan could not read because their folder does not answer."""
+    roots = set(roots)
+    lost = [Path(path) for item in items if item.notes_key == _SILENT_NOTE for path in item.source_paths]
+    return tuple(sorted({root for path in lost if (root := next((each for each in path.parents if each in roots), None))}))
+
+
+async def _first_look(
+    config: ModelHubConfig, roots: tuple[Path, ...], **look: Any,
+) -> tuple[list[NativeMigrationItem], tuple[Path, ...]]:
+    """What can be seen, and the projects that do not answer. They keep nobody waiting: the takeover goes on without them
+    and says so, and what stands in them is listed again once they are back."""
+    items = await asyncio.to_thread(scan_native_configs, config, project_roots=roots, **look)
+    return [item for item in items if item.notes_key != _SILENT_NOTE], silent_projects(items, roots)
+
+
 async def _whole_inventory(config: ModelHubConfig, **look: Any) -> list[NativeMigrationItem]:
-    """What a takeover decides on, each time it looks. Without a project that does not answer nothing is known to be
-    absent, so no list drawn from this one may leave it out unseen."""
+    """What a takeover decides on at every further look. A project that has fallen silent since the first one stops it:
+    without it nothing is known to be absent, so no list drawn from this one may leave it out unseen."""
     items = await asyncio.to_thread(scan_native_configs, config, **look)
     if any(item.notes_key == _SILENT_NOTE for item in items):
         raise MigrationConflictError
@@ -2740,10 +2765,11 @@ async def apply_native_migration(
     mask_credential: Callable[[str], str],
     validate_base_url: Callable[[object], Optional[str]],
     clean_api_keys: bool = False,
-) -> tuple[int, list[dict]]:
+) -> tuple[int, list[dict], tuple[Path, ...]]:
     """Own a takeover from consent through cleanup; callers shield cancellation.
 
-    Static API keys are copied and left native unless ``clean_api_keys``.
+    Static API keys are copied and left native unless ``clean_api_keys``. Returns also the projects that were left out
+    because their folder does not answer.
     """
     if (
         not isinstance(item_ids, list)
@@ -2752,7 +2778,7 @@ async def apply_native_migration(
     ):
         raise MigrationConflictError
     if not item_ids:
-        return 0, []
+        return 0, [], ()
     async with host._migration_lock:
         completed_record = None
         record = host.migration_journal.load() or host.migration_journal.completed()
@@ -2783,12 +2809,11 @@ async def apply_native_migration(
                         async with host._mutation_lock:
                             result = await _resume_takeover(host, record)
                             await verify_idle()
-                            residual = await _whole_inventory(
-                                host.store.load(),
+                            residual, silent = await _first_look(
+                                host.store.load(), await asyncio.to_thread(host.migration_project_roots),
                                 mask_credential=mask_credential, home=host.migration_home,
                                 validate_base_url=validate_base_url,
                                 legacy_auth=_native_auth_snapshot(host, tuple(record["backends"])),
-                                project_roots=await asyncio.to_thread(host.migration_project_roots),
                                 clean_native_stores=record.get("clean_native_stores"),
                                 retained_native_ids=record.get("retained_native_ids"),
                             )
@@ -2800,21 +2825,27 @@ async def apply_native_migration(
                                 )
                                 for item in residual
                             ):
-                                return result
+                                return *result, silent
                             completed_record = record
                 else:
                     async with host.migration_guard(tuple(record["backends"])) as verify_idle:
                         async with host._mutation_lock:
-                            return await _resume_takeover(host, record, verify_idle)
-        available = await _whole_inventory(
-            host.store.load(), mask_credential=mask_credential,
+                            return *await _resume_takeover(host, record, verify_idle), ()
+        roots = await asyncio.to_thread(host.migration_project_roots)
+        available, silent = await _first_look(
+            host.store.load(), roots, mask_credential=mask_credential,
             home=host.migration_home,
             validate_base_url=validate_base_url,
             legacy_auth=_native_auth_snapshot(host, tuple(sorted(MODEL_HUB_NATIVE_BACKENDS))),
-            project_roots=await asyncio.to_thread(host.migration_project_roots),
             clean_native_stores=(host.migration_journal.completed() or {}).get("clean_native_stores"),
             retained_native_ids=(host.migration_journal.completed() or {}).get("retained_native_ids"),
         )
+        # Each question to a silent folder takes three seconds, and later ones are asked while model requests wait.
+        answering = tuple(root for root in roots if root not in silent) if silent else None
+
+        async def project_roots_now() -> tuple[Path, ...]:
+            return await asyncio.to_thread(host.migration_project_roots) if answering is None else answering
+
         selected = [item for item in available if item.id in item_ids]
         if len(selected) != len(item_ids) or any(item.proposed_action != "import" for item in selected):
             raise MigrationConflictError
@@ -2839,7 +2870,7 @@ async def apply_native_migration(
                     host.store.load(), mask_credential=mask_credential,
                     home=host.migration_home, validate_base_url=validate_base_url,
                     legacy_auth=_native_auth_snapshot(host, tuple(sorted(MODEL_HUB_NATIVE_BACKENDS))),
-                    project_roots=await asyncio.to_thread(host.migration_project_roots),
+                    project_roots=await project_roots_now(),
                     clean_native_stores=(host.migration_journal.completed() or {}).get("clean_native_stores"),
                 )
                 if item.kind != "oauth_native" and item.proposed_action == "import"
@@ -2885,7 +2916,7 @@ async def apply_native_migration(
                     # recheck persisted ownership before a cleanup-only replay.
                     await _resume_takeover(host, completed_record)
                 previous = host.store.load()
-                project_roots = await asyncio.to_thread(host.migration_project_roots)
+                project_roots = await project_roots_now()
                 rescanned = await _whole_inventory(
                     previous, mask_credential=mask_credential, home=host.migration_home,
                     validate_base_url=validate_base_url,
@@ -2996,8 +3027,9 @@ async def apply_native_migration(
                     clean_native_stores=clean_native_stores,
                     clean_api_keys=clean_api_keys,
                     retained_keys=retained_keys,
+                    keep_shell=bool(silent),
                 )
-                return await _resume_takeover(host, record, verify_idle)
+                return *await _resume_takeover(host, record, verify_idle), silent
 
 
 async def recover_native_migration(host: MigrationHost) -> None:

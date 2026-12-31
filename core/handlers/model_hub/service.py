@@ -1013,6 +1013,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         revocations: Optional[CredentialRevocationJournal] = None,
         migration_home: Optional[Path] = None,
         migration_project_roots: Callable[[], tuple[Path, ...]] | None = None,
+        migration_project_names: Callable[[Collection[Path]], list[str]] | None = None,
         migration_guard: Any = None,
         migration_reconcile_auth: Callable[[dict[str, dict[str, Any]]], None] | None = None,
         migration_journal: NativeTakeoverJournal | None = None,
@@ -1073,6 +1074,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         self.migration_home = migration_home
         self.migration_project_roots = migration_project_roots or (lambda: ())
+        self.migration_project_names = migration_project_names or (lambda roots: [root.name or str(root) for root in roots])
         self.migration_journal = migration_journal or NativeTakeoverJournal(
             events.path.parent / "native-takeover" / "current.json"
         )
@@ -10999,6 +11001,27 @@ def create_default_service(
 
         native_oauth_adapter = create_native_oauth_adapter()
 
+    def local_projects() -> list[dict]:
+        if not paths.get_sqlite_state_path().exists():
+            return []
+        from storage.db import get_cached_sqlite_engine
+        from storage.projects_service import list_projects
+        from vibe.authorization import instance_owner_context
+
+        with get_cached_sqlite_engine().connect() as connection:
+            projects = list_projects(
+                connection, include_archived=True,
+                authorization_context=instance_owner_context(),
+            )
+        return [project for project in projects if project.get("folder_path")]
+
+    def migration_project_names(roots: Collection[Path]) -> list[str]:
+        """As the person named them. A silent folder keeps the path it is registered with (``_project_root``)."""
+        if not roots:
+            return []
+        named = {Path(project["folder_path"]).expanduser().absolute(): project["display_name"] for project in local_projects()}
+        return [named.get(root) or root.name or str(root) for root in roots]
+
     def migration_project_roots() -> tuple[Path, ...]:
         # This owner-only operation covers registered local projects and the
         # default workdir, never an unbounded home/filesystem walk.
@@ -11010,17 +11033,7 @@ def create_default_service(
         else:
             if config.runtime.default_cwd:
                 folders.add(config.runtime.default_cwd)
-        if paths.get_sqlite_state_path().exists():
-            from storage.db import get_cached_sqlite_engine
-            from storage.projects_service import list_projects
-            from vibe.authorization import instance_owner_context
-
-            with get_cached_sqlite_engine().connect() as connection:
-                projects = list_projects(
-                    connection, include_archived=True,
-                    authorization_context=instance_owner_context(),
-                )
-            folders.update(project["folder_path"] for project in projects if project.get("folder_path"))
+        folders.update(project["folder_path"] for project in local_projects())
         return tuple(sorted(set(side_by_side(_project_root, folders))))
 
     return ModelHubService(
@@ -11036,6 +11049,7 @@ def create_default_service(
         oauth_flows=OAuthFlowRegistry(paths.get_state_dir() / "model_hub_oauth_flows.json"),
         revocations=CredentialRevocationJournal(paths.get_state_dir() / "model_hub_pending_revocations.json"),
         migration_project_roots=migration_project_roots,
+        migration_project_names=migration_project_names,
         requested_model_override=requested_model_override,
         selected_agent_override=selected_agent_override,
         named_agents_override=named_agents_override,

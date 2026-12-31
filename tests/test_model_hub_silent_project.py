@@ -64,14 +64,16 @@ def test_the_other_project_is_still_listed(silent, two_projects):
     service, _, good, gone = two_projects
     silent.root = gone
     began = time.monotonic()
-    items = service.migration_scan()["items"]
+    scan = service.migration_scan()
+    items = scan["items"]
+    assert scan["silent_projects"] == ["gone"]
     assert time.monotonic() - began < 6  # Once 3 s for the project, not for each of its files.
     assert silent.asked == 1
     [found] = [item for item in items if item["proposed_action"] == "import"]
     assert found["source_paths"] == [str(good / ".claude/settings.json")]
     lost = [item for item in items if item is not found]  # One row for each backend, whatever files it may have there.
     assert sorted(item["backend"] for item in lost) == ["claude", "codex", "opencode"]
-    assert all(item["config_blocker"] and item["notes_key"].endswith(".blocked.silent") for item in lost)
+    assert all(not item["config_blocker"] and item["notes_key"].endswith(".blocked.silent") for item in lost)
     assert all(item["source_paths"][0].startswith(str(gone)) for item in lost)
 
 
@@ -140,18 +142,82 @@ def test_a_project_that_falls_silent_at_any_look_of_a_takeover_stops_it(silent, 
     assert len(looks) == (4 if clean else 2)  # Every look was tried above.
 
 
-def test_a_takeover_that_cannot_see_everything_touches_nothing(silent, two_projects):
+def test_a_key_that_can_no_longer_be_seen_is_not_imported_unseen(silent, two_projects):
+    """He chose it while its project answered."""
     service, adapter, good, gone = two_projects
-    ids = [item["id"] for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
-    assert len(ids) == 2
+    rows = [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+    far = [item["id"] for item in rows if item["source_paths"][0].startswith(str(gone))]
     before = [(p / ".claude/settings.json").read_bytes() for p in (good, gone)]
     silent.root = gone
-    for chosen in (ids, ids[:1], ids[1:]):
+    for chosen in ([item["id"] for item in rows], far):
         with pytest.raises(ModelHubError) as refused:
             asyncio.run(service.migration_apply(chosen, clean_api_keys=True))
         assert (refused.value.code, refused.value.status) == ("migration_item_conflict", 409)
     assert [(p / ".claude/settings.json").read_bytes() for p in (good, gone)] == before
     assert not adapter.provisioned and service.migration_journal.load() is None
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("same_key", [False, True])
+def test_an_import_takes_what_it_can_see_and_names_the_silent_project(silent, two_projects, clean, same_key):
+    service, adapter, good, gone = two_projects
+    mine, far = good / ".claude/settings.json", gone / ".claude/settings.json"
+    if same_key:
+        far.write_bytes(mine.read_bytes())
+    before = far.read_bytes()
+    service.migration_project_names = lambda roots: [f"My {root.name}" for root in roots]
+
+    def importable():
+        return [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+
+    silent.root = gone
+    [found] = importable()
+    silent.asked, began = 0, time.monotonic()
+    done = asyncio.run(service.migration_apply([found["id"]], clean_api_keys=clean))
+    assert time.monotonic() - began < 6 and silent.asked <= 1  # Not asked again at every further look.
+    assert (done["applied"], done["silent_projects"]) == (1, ["My gone"])
+    assert (b"fixture-" in mine.read_bytes()) is not clean and far.read_bytes() == before
+    assert len(service.store.load().sources) == 1 and service.migration_journal.load() is None
+    silent.root = None
+    silent.answer()
+    listed = [item["source_paths"] for item in importable()]
+    # The Hub has the very same key already. Kept in his files on purpose, it is one matter; cleaned, the other file is another.
+    assert listed == ([] if same_key and not clean else [[str(far)]])
+    if listed:
+        done = asyncio.run(service.migration_apply([item["id"] for item in importable()], clean_api_keys=clean))
+        assert (done["applied"], done["silent_projects"]) == (1, [])
+        assert (b"fixture-" in far.read_bytes()) is not clean and not importable()
+        assert len(service.store.load().sources) == (1 if same_key else 2)
+
+
+def test_a_line_of_the_shell_stays_while_a_silent_project_may_name_it(silent, two_projects, tmp_path):
+    service, _, good, gone = two_projects
+    shell, config = tmp_path / "native/.zshrc", good / "opencode.json"
+    line = 'export OPENAI_API_KEY="fixture-shell-key"\n'
+    _write(shell, line)
+    _write(config, json.dumps({"provider": {"openai": {"options": {"apiKey": "{env:OPENAI_API_KEY}"}}}}))
+    _write(gone / "opencode.json", config.read_text())
+
+    def importable():
+        return [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+
+    silent.root = gone
+    done = asyncio.run(service.migration_apply([item["id"] for item in importable()], clean_api_keys=True))
+    assert done["silent_projects"] == ["gone"] and not importable()
+    assert shell.read_text() == line and "OPENAI_API_KEY" not in config.read_text()
+    assert b"fixture-" not in (good / ".claude/settings.json").read_bytes()
+    silent.root = None
+    silent.answer()
+    [found] = importable()  # The key of the other project; that of the shell is in the Hub.
+    assert found["source_paths"] == [str(gone / ".claude/settings.json")]
+
+
+def test_an_assistant_can_be_switched_while_a_project_is_silent(silent, two_projects):
+    service, _, good, gone = two_projects
+    silent.root = gone
+    assert not asyncio.run(service._native_config_blocks_launch(service.store.load(), "claude"))
+    (good / ".claude/settings.json").write_text("{broken")
+    assert asyncio.run(service._native_config_blocks_launch(service.store.load(), "claude"))
 
 
 @pytest.mark.asyncio

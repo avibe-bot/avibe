@@ -849,7 +849,8 @@
         "contract_version": {"const": 23},
         "applied": {"type": "integer", "minimum": 0},
         "sources": {"type": "array", "items": {"$ref": "#/definitions/SourceApi"}},
-        "added_to": {"type": "array", "items": {"$ref": "#/definitions/AddedTo"}}
+        "added_to": {"type": "array", "items": {"$ref": "#/definitions/AddedTo"}},
+        "silent_projects": {"type": "array", "items": {"type": "string"}, "description": "Projects this import left out because their folder does not answer."}
       }
     },
     "ProvenanceResponse": {
