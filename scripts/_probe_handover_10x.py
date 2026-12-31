@@ -49,6 +49,208 @@ VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
 WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "1") == "1"
 VERIFY_RC2_EXTRAS = os.environ.get("ROW3_VERIFY_RC2_EXTRAS", "0") == "1"
 VERIFY_APPSHELL_ONLY = os.environ.get("ROW3_VERIFY_APPSHELL_ONLY", "0") == "1"
+BOUND_HOME = os.environ.get("ROW3_BOUND_HOME", "0") == "1"
+
+_BOUND_SECRETS = ("tunnel_token", "instance_secret", "session_secret")
+_BOUND_BIND_CODE = """
+from config.v2_config import V2Config
+from vibe import remote_access as r
+
+c = V2Config.load()
+v = c.remote_access.vibe_cloud
+v.enabled = True
+v.instance_kind = 'personal'
+v.public_url = 'https://alex.avibe.bot'
+v.client_id = 'vr_client_123'
+v.instance_id = 'inst_123'
+v.instance_secret = 'instance-secret'
+v.session_secret = 'session-secret'
+v.tunnel_token = 'made-up-tunnel-token'
+v.backend_url = 'https://127.0.0.1:9'
+v.authorization_endpoint = 'https://127.0.0.1:9/oauth/authorize'
+v.redirect_uri = 'https://alex.avibe.bot/auth/callback'
+c.save()
+r._replace_authorization_revision(c, 1)
+r._transition_instance_binding(instance_id='inst_123', instance_kind='personal')
+print('BOUND_OK')
+"""
+_BOUND_SIGN_IN_CODE = """
+import json
+from config.v2_config import V2Config
+from vibe import remote_access as r
+
+claims = {
+    'vibe_instance_id': 'inst_123',
+    'vibe_instance_role': 'viewer',
+    'vibe_instance_access_source': 'email',
+    'vibe_instance_authorization_revision': 1,
+}
+cookie = r.make_session_cookie(
+    V2Config.load(),
+    'one@example.com',
+    'one',
+    session_claims=claims,
+    device_headers={'User-Agent': 'Safari'},
+)
+print('JAR' + json.dumps([r.SESSION_COOKIE_NAME, cookie]))
+"""
+
+
+def _run_bundled_python(
+    *,
+    home: Path,
+    bundle: dict[str, Any],
+    desktop_env: dict[str, str],
+    cwd: Path,
+    code: str,
+) -> str:
+    py = (
+        home
+        / "Library"
+        / "Application Support"
+        / "bot.avibe.desktop"
+        / "runtime"
+        / "trees.noindex"
+        / bundle["slot_prefix"]
+        / bundle["manifest"]["python_entrypoint"]
+    )
+    cp = subprocess.run(
+        [str(py), "-I", "-B", "-"],
+        input=code,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=desktop_env,
+        cwd=cwd,
+        check=False,
+    )
+    if cp.returncode != 0:
+        raise RuntimeError(f"bundled_python_failed:rc={cp.returncode}:err={cp.stderr[-1500:]}")
+    return cp.stdout
+
+
+def _stop_all_case_processes(
+    *,
+    case_root: Path,
+    avibe_home: Path,
+    tracker: row3.CaseProcessTracker,
+) -> None:
+    census = row3.inspect_case_processes(case_root, tracker=tracker)
+    for pid in (*census.app_pids, *census.service_pids, *census.ui_pids):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    row3.wait_until(
+        lambda: (
+            len(row3.inspect_case_processes(case_root, tracker=tracker).app_pids) == 0
+            and len(row3.inspect_case_processes(case_root, tracker=tracker).service_pids) == 0
+            and len(row3.inspect_case_processes(case_root, tracker=tracker).ui_pids) == 0
+            and not row3.inspect_service_lock(avibe_home).get("locked")
+        ),
+        timeout=30.0,
+        interval=0.2,
+        label="bound_home_stop_all_processes",
+    )
+
+
+def _from_afar_status(port: int, jar: list[str] | None) -> int:
+    import http.client
+
+    headers = {
+        "Host": "alex.avibe.bot",
+        "Accept": "application/json",
+        "X-Forwarded-Proto": "https",
+    }
+    if jar:
+        headers["Cookie"] = f"{jar[0]}={jar[1]}"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("GET", "/api/bots", headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return int(resp.status)
+    finally:
+        conn.close()
+
+
+def _inspect_bound_config(avibe_home: Path) -> dict[str, Any]:
+    cfg_path = avibe_home / "config" / "config.json"
+    doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cloud = (doc.get("remote_access") or {}).get("vibe_cloud") or {}
+    keys_state = sorted(
+        {
+            "PLAIN" if cloud.get(name) else ("moved" if cloud.get(name + "_ref") else "NOTHING")
+            for name in _BOUND_SECRETS
+        }
+    )
+    bak_files = sorted(cfg_path.parent.glob("config.json.bak-*"))
+    bak_plain = 0
+    for bf in bak_files:
+        try:
+            bdoc = json.loads(bf.read_text(encoding="utf-8"))
+            bcloud = (bdoc.get("remote_access") or {}).get("vibe_cloud") or {}
+            if any(bcloud.get(name) for name in _BOUND_SECRETS):
+                bak_plain += 1
+        except Exception:
+            pass
+    return {
+        "enabled": bool(cloud.get("enabled")),
+        "instance_id": cloud.get("instance_id"),
+        "instance_kind": cloud.get("instance_kind"),
+        "public_url": cloud.get("public_url"),
+        "client_id": cloud.get("client_id"),
+        "keys_state": keys_state,
+        "bak_copies_count": len(bak_files),
+        "bak_copies_with_plain": bak_plain,
+    }
+
+
+def _verify_bound_home_stop(
+    *,
+    stage: str,
+    avibe_home: Path,
+    jar: list[str],
+    port: int,
+) -> dict[str, Any]:
+    last_status = 0
+
+    def _ok_200() -> bool:
+        nonlocal last_status
+        try:
+            last_status = _from_afar_status(port, jar)
+            return last_status == 200
+        except Exception:
+            last_status = -1
+            return False
+
+    try:
+        row3.wait_until(_ok_200, timeout=60.0, interval=0.5, label=f"bound_{stage}_from_afar_200")
+    except Exception:
+        cfg_dbg = _inspect_bound_config(avibe_home)
+        raise RuntimeError(f"bound_home_from_afar_failed:{stage}:status={last_status}:cfg={cfg_dbg}") from None
+
+    unauth_status = _from_afar_status(port, None)
+    cfg_info = _inspect_bound_config(avibe_home)
+    binding_ok = (
+        cfg_info["enabled"] is True
+        and cfg_info["instance_id"] == "inst_123"
+        and cfg_info["public_url"] == "https://alex.avibe.bot"
+        and cfg_info["client_id"] == "vr_client_123"
+        and "NOTHING" not in cfg_info["keys_state"]
+        and unauth_status in (401, 403)
+    )
+    rec = {
+        "stage": stage,
+        "from_afar_status": last_status,
+        "unauth_from_afar_status": unauth_status,
+        **cfg_info,
+        "ok": binding_ok,
+    }
+    row3._log(f"[h10x] BOUND HOME CHECK {stage}: {json.dumps(rec)}")
+    if not binding_ok:
+        raise RuntimeError(f"bound_home_invariant_failed:{stage}:{json.dumps(rec)}")
+    return rec
 V2_RUN_ID = os.environ.get("ROW3_V2_RUN_ID", "").strip()
 V2_ARTIFACT_NAME = os.environ.get("ROW3_V2_ARTIFACT_NAME", "").strip()
 ARTIFACT_ONLY = os.environ.get("ROW3_ARTIFACT_ONLY", "0") == "1"
@@ -879,6 +1081,50 @@ def main() -> int:
             driver_children=driver_children,
         )
 
+        bound_jar: list[str] | None = None
+        bound_stops: list[dict[str, Any]] = []
+        if BOUND_HOME:
+            row3._log(f"[h10x] Binding home on {row3.V1_TAG} (leg3mac BIND + SIGN_IN) and restarting V1...")
+            _stop_all_case_processes(case_root=case_root, avibe_home=avibe_home, tracker=tracker)
+            bind_out = _run_bundled_python(
+                home=home, bundle=v1_ref, desktop_env=desktop_env, cwd=case_root, code=_BOUND_BIND_CODE
+            )
+            if "BOUND_OK" not in bind_out:
+                raise RuntimeError(f"bound_home_bind_failed:{bind_out}")
+            app_bin = app_dest / "Contents" / "MacOS" / "avibe-desktop"
+            proc_b = subprocess.Popen(
+                [str(app_bin)],
+                cwd=case_root,
+                env=desktop_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            owned_pids.add(proc_b.pid)
+            tracker.observe(proc_b.pid)
+            driver_children.append(proc_b)
+            s_v1 = row3.verify_station_processes(
+                stage="initial_v1_bound",
+                case_root=case_root,
+                avibe_home=avibe_home,
+                api=api,
+                expected_pkg_ver=v1_spec.package_version,
+                tracker=tracker,
+                check_clean_env=False,
+                driver_children=driver_children,
+            )
+            sign_out = _run_bundled_python(
+                home=home, bundle=v1_ref, desktop_env=desktop_env, cwd=case_root, code=_BOUND_SIGN_IN_CODE
+            )
+            bound_jar = json.loads(sign_out.split("JAR", 1)[1].strip())
+            bound_stops.append(
+                _verify_bound_home_stop(
+                    stage="stop0_v1_bound", avibe_home=avibe_home, jar=bound_jar, port=row3.PORT
+                )
+            )
+            report["bound_home"] = {"enabled": True, "stops": bound_stops}
+
         for hop in range(1, HOPS + 1):
             lbl = f"hop{hop}"
             mode_label = "ARTIFACT back.sh + OpenCode" if ARTIFACT_ONLY else "BUTTON + OpenCode"
@@ -1098,6 +1344,12 @@ def main() -> int:
                 raise RuntimeError(
                     f"hop{hop}_expected_db_{row3.EXPECT_DB_SUBSTR}_got_{s_v2.get('db_revision')!r}"
                 )
+            if BOUND_HOME and bound_jar is not None:
+                b_up = _verify_bound_home_stop(
+                    stage=f"hop{hop}_up_v2", avibe_home=avibe_home, jar=bound_jar, port=row3.PORT
+                )
+                hop_rec["bound_home_up"] = b_up
+                bound_stops.append(b_up)
             report["hops"].append(hop_rec)
 
             # Reset back to V1 via back.sh for next hop (if more hops remain)
@@ -1130,6 +1382,12 @@ def main() -> int:
                 row3._log(
                     f"[h10x] HOP {hop} VERSION CHECK BACK: installed_bundle={v1_bundle_ver!r} api={s_v1.get('version')!r}"
                 )
+                if BOUND_HOME and bound_jar is not None:
+                    b_back = _verify_bound_home_stop(
+                        stage=f"hop{hop}_back_v1", avibe_home=avibe_home, jar=bound_jar, port=row3.PORT
+                    )
+                    hop_rec["bound_home_back"] = b_back
+                    bound_stops.append(b_back)
 
         # Optional post-update cron Task minute-firing check (Steward's tzlocal dependency check for rc48+)
         if HOPS > 0 and VERIFY_CRON_TASK:
@@ -1233,6 +1491,12 @@ def main() -> int:
                 "total_ready_s": round(time.monotonic() - t_reopen0, 2),
                 "version": s_v2_reopened["version"],
             }
+            if BOUND_HOME and bound_jar is not None:
+                b_final = _verify_bound_home_stop(
+                    stage="final_v2_quit_reopen", avibe_home=avibe_home, jar=bound_jar, port=row3.PORT
+                )
+                report["final_app_quit_reopen"]["bound_home"] = b_final
+                bound_stops.append(b_final)
             row3._log(f"[h10x] Final clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
 
         if HOPS > 0 and VERIFY_RC2_EXTRAS:
