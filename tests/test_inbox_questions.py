@@ -65,13 +65,8 @@ def test_vault_destination_reads_are_keyed(vault):
     assert not any('SCAN ' in step or 'TEMP B-TREE' in step for step in plans), plans
 
 
-def _whiteboard(conn, value):
-    conn.execute(state_meta.insert().values(key='experimental.session-whiteboard', value_json=value, updated_at=_at(0)))
-
-
-@pytest.mark.parametrize('setting', [None, '{', '[]', '{}', '{"enabled":false}', '{"enabled":1}', '{"enabled":"true"}'])
-def test_vault_ancestor_requires_explicit_whiteboard_opt_in(vault, setting):
-    # A valid dispatch must not change either chat's pending list by default.
+@pytest.mark.parametrize('setting', [None, '{"enabled":false}', '{'])
+def test_a_background_request_also_stands_in_the_chat_above_whatever_the_old_switch_says(vault, setting):
     with vault.begin() as conn:
         _chat(conn, 'child', 'background')
         _chat(conn, 'parent')
@@ -79,17 +74,17 @@ def test_vault_ancestor_requires_explicit_whiteboard_opt_in(vault, setting):
         _run(conn, 'child', 'parent', 'run')
         request = vault_service.create_provision_request(conn, 'TEST_KEY', requester={'session_id': 'child'})
         if setting is not None:
-            _whiteboard(conn, setting)
+            conn.execute(state_meta.insert().values(key='experimental.session-whiteboard', value_json=setting, updated_at=_at(0)))
         origin, = vault_service.list_requests(conn, session='child')
         assert origin['id'] == request['id'] and 'raised_by_session_id' not in origin
-        assert vault_service.list_requests(conn, session='parent') == []
+        above, = vault_service.list_requests(conn, session='parent')
+        assert above['id'] == request['id'] and above['raised_by_session_id'] == 'child'
 
 
 async def test_abandoned_human_input_no_longer_routes_a_child_vault_request_to_its_parent(engine, session, transcript):
     empty = _save(engine, session)
     await _turn(engine, transcript, session, 'abandoned')
     with engine.begin() as conn:
-        _whiteboard(conn, '{"enabled":true}')
         _chat(conn, 'child', 'background')
         _run(conn, 'child', session, 'run')
         request = vault_service.create_provision_request(conn, 'TEST_KEY', requester={'session_id': 'child'})
@@ -110,7 +105,6 @@ def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_in
     bitcoin._create()
     req, _ = bitcoin._request('p2wpkh')
     with api._vault_engine().begin() as conn:
-        _whiteboard(conn, '{"enabled":true}')
         _chat(conn, 'original-test-session', 'background')
         _chat(conn, 'parent')
         _message(conn, 'parent', 'human', 'user')
@@ -129,7 +123,6 @@ def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_in
 def test_pending_vault_one_destination_and_original_approval(vault, case, expected):
     _create(vault, name='DELETE_TEST', protection='protected')
     with vault.begin() as conn:
-        _whiteboard(conn, '{"enabled":true}')
         _chat(conn, 'child', 'background')
         _chat(conn, 'root')
         _chat(conn, 'other')
