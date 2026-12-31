@@ -30,6 +30,10 @@ def removal_counts(conn, bot, *, pause_id=None):
     counts["topics"] = conn.scalar(select(func.count()).select_from(agent_sessions).where(
         s.status == "active", s.visibility == "topic", partner == bot.agent.id,
     ))
+    if getattr(bot, "from_chat", None) is not None:
+        # A partner made from an ordinary chat goes back to being that chat with the same Session id:
+        # its Tasks and Watches belong to that Session and keep running (Product 2026-12-30).
+        return counts
     d = definitions.c
     rows = conn.execute(select(d.id, d.definition_type, d.schedule_type, d.metadata_json).where(
         *_live(), d.enabled == 1, bg.scheduled_definition_reclaimable_by_session_expression(bot.session_id),

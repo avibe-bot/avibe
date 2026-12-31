@@ -18,10 +18,15 @@ itself. Decided by the owner on 2026-12-30; the form is `ui/design`: chat/read-a
 
 ## Pieces
 
-`pieces()` cuts the message at the ends of sentences: a short first piece, a longer second, later ones up to about 50
-Chinese characters. The page asks for one while the one before it plays, never for more, so a stop costs at most one
-piece nobody heard. Tables, blocks of code, pictures and addresses are left out; the words of a link and a short name set
-as code are said.
+`pieces()` cuts the message at the ends of sentences. The first piece is waited for, so it ends as soon as it has
+about 10 Chinese characters, at a comma too; the second may end at a comma as well, so that it is there in time; later
+ones are whole sentences up to about 50 characters. Through avibe.bot a piece takes about 0.8 s and 0.28 s for each
+second of sound to make (test-app, 2026-12-31), and the first one after a longer pause about 1.5 s more. The page asks
+for one while the one before it plays, never for more, so a stop costs at most one piece nobody heard. Tables, blocks
+of code, pictures and addresses are left out; the words of a link and a short name set as code are said.
+
+Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
+under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
 
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and

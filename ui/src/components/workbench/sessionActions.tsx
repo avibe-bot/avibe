@@ -24,7 +24,9 @@ export type SessionActionId =
   // A topic's row: read or unread, as the Inbox marks it.
   | 'mark'
   // Closes a topic that is done with, or brings an ended one back without writing.
-  | 'end' | 'restore';
+  | 'end' | 'restore'
+  // An ordinary chat becomes a partner in place.
+  | 'partner';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
 export type SessionActionGroup = 'end' | 'find' | 'organize' | 'continue' | 'lifecycle' | 'stop';

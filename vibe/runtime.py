@@ -646,11 +646,9 @@ def _open_service_instance_lock():
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     if not _last_service_read_moved_credentials(lock_file):
-        # Somebody who went back to such a version may do it again: the wait begins anew.
-        try:
-            paths.get_remote_access_move_path().unlink(missing_ok=True)
-        except OSError:  # Never in the way of a start. A folder that refuses this refuses the move as well.
-            logger.warning("The date of the remote access move could not be taken back", exc_info=True)
+        from vibe.system_secrets import begin_move_wait_anew
+
+        begin_move_wait_anew()
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
     lock_file.lease_lost = threading.Event()

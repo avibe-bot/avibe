@@ -45,7 +45,9 @@ async def message_aloud(session_id: str, message_id: str):
 
 
 async def _message_aloud(session_id: str, message_id: str):
-    """``{"piece": n}`` answers the n-th piece as a WAV; ``X-Aloud-Pieces`` says how many there are.
+    """``{"piece": n}`` answers the n-th piece, spoken; ``X-Aloud-Pieces`` says how many there are.
+
+    As MP3 where avibe.bot can give it, for every browser: it is less than half the size, and Apple's Lockdown Mode plays no WAV.
 
     Whoever may write in this chat may ask, and only for what a partner said in it: the page names the message, the words
     are taken from it here. Asked again on every piece, since a right can end while a long message is being read.
@@ -94,7 +96,7 @@ async def _message_aloud(session_id: str, message_id: str):
 
     async def speak(again: bool = True):
         try:
-            return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE)
+            return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE, mp3=True)
         except VoiceUpstreamFailure as failure:
             if failure.detail != 502 or not again:
                 raise
@@ -111,7 +113,7 @@ async def _message_aloud(session_id: str, message_id: str):
     except ValueError as error:
         logger.info("Reading aloud: no sound for piece %d of %d (%s)", number + 1, len(pieces), error)
         return refuse("voice_failed", 502)
-    return Response(base64.b64decode(spoken["audio"]), mimetype="audio/wav",
+    return Response(base64.b64decode(spoken["audio"]), mimetype=spoken.get("type", "audio/wav"),
                     headers={"X-Aloud-Pieces": str(len(pieces)), "Cache-Control": "no-store"})
 
 

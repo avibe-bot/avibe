@@ -23,14 +23,15 @@ import time
 from config import paths
 from storage import device_cutover_admission as admission
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
-from vibe import device_cutover_processes as processes, runtime
+from vibe import device_cutover_processes as processes, device_storage_state, runtime
 from vibe.device_storage_state import (
-    BASELINE_KEY, DeviceStorageState, LOW_SPACE, QUIET, QUIET_LOW_SPACE, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY,
-    WAITING,
+    BASELINE_KEY, DeviceStorageState, LOW_SPACE, QUIET, QUIET_LOW_SPACE, QUIET_NO_RESTART, READY, RESTAGE_KEY,
+    UNUSABLE, UNUSABLE_KEY, WAITING, WAITING_NO_RESTART,
 )
 
 _BUDGET = 10.0
 _EXIT_SETTLE = 1.0  # Time for an exiting process to be reaped, shared by all read races in this start.
+_NON_RESTART_REASONS = frozenset(('argv_unavailable', 'handoff_unavailable'))
 
 
 _WORKER_REASONS = frozenset(('census', 'low_space', 'lock_held', 'reset_pending', 'address_cutoff_pending',
@@ -300,10 +301,21 @@ def _bounded_prepare(previous, missing_main, deadline):
                 reason = parsed or _WaitReason()
                 if reason.code == 'census' and census_notes:
                     reason = census_notes[-1]
+                no_restart = reason.code in _NON_RESTART_REASONS and device_storage_state._is_windows()
                 if word == 'quiet':
-                    state = QUIET_LOW_SPACE if reason.code == 'low_space' else QUIET
+                    if reason.code == 'low_space':
+                        state = QUIET_LOW_SPACE
+                    elif no_restart:
+                        state = QUIET_NO_RESTART
+                    else:
+                        state = QUIET
                 elif word == 'waiting':
-                    state = LOW_SPACE if reason.code == 'low_space' else WAITING
+                    if reason.code == 'low_space':
+                        state = LOW_SPACE
+                    elif no_restart:
+                        state = WAITING_NO_RESTART
+                    else:
+                        state = WAITING
                 else:
                     state = {'ready': READY, 'unusable': UNUSABLE}.get(word, WAITING)
                 result[0] = state, reason

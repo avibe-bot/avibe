@@ -88,8 +88,8 @@ def test_without_preparing_owner(monkeypatch, caplog):
     logged(caplog, 'waiting', ' reason=owner_unavailable')
 
 
-@pytest.mark.parametrize('reason', ['identity_unverified', 'origin_unresolved', 'home_unplaced', 'record_conflict',
-                                    'incomplete_inventory', 'previous_service', 'previous_page',
+@pytest.mark.parametrize('reason', ['argv_unavailable', 'identity_unverified', 'origin_unresolved', 'home_unplaced',
+                                    'record_conflict', 'incomplete_inventory', 'previous_service', 'previous_page',
                                     'page_publication_pending', 'census_deadline'])
 def test_census_refusal_logs_the_parent_observation(monkeypatch, caplog, reason):
     caplog.set_level('INFO', logger=handoff.__name__)
@@ -118,11 +118,16 @@ def test_census_refusal_logs_the_parent_observation(monkeypatch, caplog, reason)
     monkeypatch.setattr(inv.Generation, 'exited', lambda self: False)
     monkeypatch.setattr(inv, 'has_listener', lambda _: True)
     monkeypatch.setattr(handoff, '_current_page', lambda _: False)
-    assert handoff.prepare_device_storage() == handoff.QUIET
+    expected_state = (
+        handoff.QUIET_NO_RESTART
+        if reason == 'argv_unavailable' and handoff.device_storage_state._is_windows()
+        else handoff.QUIET
+    )
+    assert handoff.prepare_device_storage() == expected_state
     fields = ' reason=' + reason
     if reason not in ('incomplete_inventory', 'census_deadline'):
         fields += f' pid={pid} label="{label}"'
-    logged(caplog, 'quiet', fields + (' settle=exhausted' if reason == 'identity_unverified' else ''))
+    logged(caplog, 'quiet', fields + (' settle=exhausted' if reason in ('argv_unavailable', 'identity_unverified') else ''))
 
 
 @pytest.mark.no_sqlite_template
@@ -161,7 +166,13 @@ def test_storage_refusal_survives_real_worker_pipe(tmp_path, monkeypatch, releas
                     return result
                 monkeypatch.setattr(main, 'prepare_sqlite_state', lock_after_repair)
             prepare(cfg)
-        assert prepare.device_storage == (handoff.LOW_SPACE if why == 'low_space' else handoff.WAITING)
+        expected_state = (
+            handoff.LOW_SPACE if why == 'low_space'
+            else handoff.WAITING_NO_RESTART
+            if why == 'handoff_unavailable' and handoff.device_storage_state._is_windows()
+            else handoff.WAITING
+        )
+        assert prepare.device_storage == expected_state
         if why == 'lock_held':
             holder = 'unknown holder_role=unknown' if os.name == 'nt' else f'{os.getpid()} holder_role=service'
             why += ' source=file holder_pid=' + holder

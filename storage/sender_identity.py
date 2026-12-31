@@ -275,7 +275,8 @@ def attach_topic_actors(
     Never stores the word "You" / "你": decides per reader on every HTTP read and SSE delivery.
     Legacy lines written without ``metadata.actor_kind`` stay unset so they keep their old text.
     """
-    from core.bots import bot_handle_for_session_id, list_bots_in
+    from core.bots import list_bots_in
+    from storage.agent_session_rows import bot_handle_for_session
     from storage.messages_service import TOPIC_LIFECYCLE_EVENTS
     from vibe.authorization import (
         AuthorizationContext,
@@ -336,7 +337,8 @@ def attach_topic_actors(
 
     for payload, actor_kind in targets:
         if actor_kind == "partner":
-            handle = bot_handle_for_session_id(str(payload.get("session_id") or ""))
+            sid = str(payload.get("session_id") or "")
+            handle = bot_handle_for_session(conn, sid)
             bot = bots_by_handle.get(handle) if handle else None
             name = (bot.display_name or "").strip() if bot is not None else ""
             if not name and bot is not None and bot.builtin:

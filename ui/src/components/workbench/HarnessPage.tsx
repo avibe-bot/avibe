@@ -1216,7 +1216,7 @@ const RunRow: React.FC<RunRowProps> = memo(function RunRow({ run, agent, active,
   return (
     <div
       className={clsx(
-        'relative rounded-lg border px-4 py-3 transition',
+        'relative rounded-lg border px-4 py-3',
         active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
       )}
     >
