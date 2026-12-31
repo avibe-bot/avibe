@@ -174,7 +174,7 @@ type PendingCreateApi = Pick<
   ApiContextType,
   'createSession' | 'discardEmptySession'
 > &
-  Partial<Pick<ApiContextType, 'cacheSessionDraft' | 'setSessionDraft' | 'updateSession'>>;
+  Partial<Pick<ApiContextType, 'cacheSessionDraft' | 'getCachedSessionDraft' | 'setSessionDraft' | 'updateSession'>>;
 
 interface StartOptions {
   api: PendingCreateApi;
@@ -350,6 +350,45 @@ export function updatePendingTopicStagedFiles(pendingId: string, files: File[]):
   if (!entry) return;
   entry.stagedFiles = files;
   entry.hasStagedFiles = files.length > 0;
+}
+
+function adoptedSessionIdForPending(pendingId: string): string | null {
+  for (const [sessionId, mappedPendingId] of adoptedKeyBySessionId) {
+    if (mappedPendingId === pendingId) return sessionId;
+  }
+  return null;
+}
+
+/** Preserve text buffered in the keyboard carrier when it ends before the new topic's composer
+ *  takes over (Escape, Back, 3 s timeout, or navigating elsewhere). */
+export function seedPendingTopicCarriedDraft(
+  pendingId: string,
+  text: string,
+  api?: PendingCreateApi | null,
+): void {
+  if (text.length === 0) return;
+  const entry = entries.get(pendingId);
+  if (!entry) {
+    // Composition can outlive adoption (`clearAdoptedSession` deletes `entry` once `/chat/<realId>`
+    // mounts); fall back to the adopted session id so Back/abandon still saves the draft and
+    // prevents the leave effect from discarding the topic as empty.
+    if (!api) return;
+    const adoptedId = adoptedSessionIdForPending(pendingId);
+    if (!adoptedId) return;
+    const existing = api.getCachedSessionDraft?.(adoptedId) ?? '';
+    const next = existing ? `${existing}${text}` : text;
+    api.cacheSessionDraft?.(adoptedId, next);
+    void api.setSessionDraft?.(adoptedId, next)?.catch(() => undefined);
+    return;
+  }
+  const next = entry.draftText ? `${entry.draftText}${text}` : text;
+  entry.draftText = next;
+  entry.initialDraft = next;
+  savePendingDraftForRecovery(entry.partner, entry.projectId, next);
+  if (entry.adopted && entry.session && api) {
+    api.cacheSessionDraft?.(entry.session.id, next);
+    void api.setSessionDraft?.(entry.session.id, next)?.catch(() => undefined);
+  }
 }
 
 export function updatePendingTopicMeta(pendingId: string, changes: PendingRoomMeta): void {

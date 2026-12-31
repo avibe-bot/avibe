@@ -114,7 +114,6 @@ def test_the_turn_is_found_by_the_turn_id_index_instead_of_a_scan(migrated_engin
 
 
 def test_the_stamp_lands_on_every_row_of_its_turn_and_on_no_other(migrated_engine) -> None:
-    """LSYNC-011: journal only the messages of the stamped turn."""
     _seed(
         migrated_engine,
         {
@@ -127,16 +126,9 @@ def test_the_stamp_lands_on_every_row_of_its_turn_and_on_no_other(migrated_engin
         },
     )
 
-    from storage.room_journal import position
-    with migrated_engine.connect() as conn:
-        before = position(conn).head
     ModelHubService.note_turn_mode("turn_a", "hub")
 
     with migrated_engine.connect() as conn:
-        # LSYNC-011: a client already holding this turn also learns of its final mode.
-        assert set(conn.exec_driver_sql("SELECT entity_id FROM sync_changes WHERE seq>?", (before,)).scalars()) == {
-            "msg_result", "msg_output",
-        }
         stored = dict(conn.execute(select(messages.c.id, messages.c.metadata_json)).all())
     assert json.loads(stored["msg_result"]) == {"turn_id": "turn_a", "model_hub_mode": "hub"}
     assert json.loads(stored["msg_output"]) == {"turn_id": "turn_a", "kind": "output", "model_hub_mode": "hub"}

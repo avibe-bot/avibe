@@ -815,10 +815,10 @@ def test_inventory_gain_on_a_blocked_source_does_not_remove_previous_supply(tmp_
     before = config.to_payload()
     # The old passthrough tier falsely supplied this row; it is now already
     # unsupplied, so discovering a blocked match cannot remove usable supply.
-    assert service._guard_inventory_mutation(
+    assert asyncio.run(service._guard_inventory_mutation(
         config, updated, known.id, force=False,
         confirmed_remove_hops=None, confirmed_interruptions=None,
-    ) == ([], [])
+    )) == ([], [])
     assert store.config.to_payload() == before
     assert adapter.synced == []
 

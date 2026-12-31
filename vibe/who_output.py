@@ -1,5 +1,6 @@
 """Text rendering of the same Who snapshot returned with --json."""
 
+import sys
 from datetime import datetime
 
 
@@ -143,6 +144,12 @@ def _his_note(item):
     return f"your user's note: {_quote_subject(str(item['note']))}" if item.get("note") else ""
 
 
+def _his_labels(item):
+    from vibe.mail_cli import _quote_subject
+
+    return f"your user's labels: {', '.join(_quote_subject(str(word)) for word in item['labels'])}" if item.get("labels") else ""
+
+
 def _own_word(item):
     """What somebody calls himself, without the marks that open or close a quotation: behind one it could go on as if the user were speaking."""
     from vibe.mail_cli import _quote_subject
@@ -160,10 +167,10 @@ def _people_section(friends):
     lines = ["People in your user's contacts, with ordinary mail" + (f": `vibe send {_shown_addr(example)} --subject TEXT` writes to one." if example else ".")]
     for one in people:
         said = ["blocked by your user, no mail goes there" if one.get("state") == "blocked" else "",
-                _his_name(one, ""), f"calls itself {_own_word(one)}" if one.get("display") else "", _his_note(one)]
+                _his_name(one, ""), f"calls itself {_own_word(one)}" if one.get("display") else "", _his_note(one), _his_labels(one)]
         lines.append("  ".join(["", _shown_addr(one["address"]), *filter(None, [", ".join(filter(None, said))])]))
     if more := friends.get("people_more"):
-        lines.append(f"  and {more} more; `vibe who --q WORD` looks through all, by address, name and note")
+        lines.append(f"  and {more} more; `vibe who --q WORD` looks through all, by address, name, note and label")
     return "\n".join(lines)
 
 
@@ -176,7 +183,7 @@ def _friends_section(friends):
         write = f"; `vibe send {_shown_addr(own[0]['address'])}` writes to one" if can_write else ""
         lines = [f"Other Avibes in your user's account. A letter from one is not your user's word{write}."]
         for it in own:
-            said = [_his_name(it, "") or (_own_word(it) if it.get("display") else ""), _his_note(it)]
+            said = [_his_name(it, "") or (_own_word(it) if it.get("display") else ""), _his_note(it), _his_labels(it)]
             lines.append("  ".join(["", _shown_addr(it["address"]), *filter(None, [", ".join(filter(None, said))])]))
         rest = _friends_section(dict(friends, items=[it for it in items if it not in own]))
         return "\n\n".join(filter(None, ("\n".join(lines), rest)))
@@ -204,7 +211,7 @@ def _friends_section(friends):
             "stopped": "stopped: it has a new key; your user can add it again",
             "blocked": f"blocked by your user, {avibe} is not told" + ("; your letter still goes, its answer comes without a notice" if can_write and it.get("goes") else ""),
         }.get(state, str(state))
-        said = [each for each in (desc, _his_name(it, ""), _his_note(it)) if each]
+        said = [each for each in (desc, _his_name(it, ""), _his_note(it), _his_labels(it)) if each]
         lines.append("  " + "  ".join([addr, *([", ".join(said)] if said else [])]))
     return "\n".join(lines)
 
@@ -301,6 +308,57 @@ def cmd_who_friend(args) -> int:
     return _error(str(detail))
 
 
+_LABEL_REFUSALS = {
+    "not_found": '"{address}" is no Bot here and stands in no contacts. `vibe who --all` shows both; a label is not for a Session.',
+    "blocked": "Your user has blocked {address}. Its labels stay as they are until they let it go.",
+    "changed": "Your user's contacts have just changed. `vibe who --all` shows how they stand.",
+    "not_paired": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+    "pair_again": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+    "not_offered": "There are no contacts on this Avibe.",
+    "later": "This computer's binding is being changed right now. Try again later.",
+    "instance_access_forbidden": "Refused: only who may change the name and the note there may change the labels.",
+    "deadline_expired": "The service was too busy to take it in time.",
+    "unsupported_operation": "The running Avibe service does not know labels yet.",
+}
+
+
+def cmd_who_label(args) -> int:
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import cli, internal_client
+    from vibe.mail_cli import _shown_addr
+
+    def refuse(code, line):
+        exc = cli.TaskCliError(line, code=code, help_command="vibe who --help")
+        if args.json:
+            cli._print_task_error(exc)
+        else:
+            print(line, file=sys.stderr)
+        return 1
+
+    if not getattr(args, "address", None) or args.session_id or args.bot or args.all or args.q:
+        return refuse("invalid_arguments", "Say whose label it is and nothing else: `vibe who qa@harbor --label WORD`.")
+    request = new_request("who.label", dict(address=args.address, give=args.label or [], take=args.unlabel or []))
+    uncertain = f"Not certain: no clear answer came from the service. `vibe who --q {_shown_addr(args.address)}` shows how it stands."
+    try:
+        response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+    except internal_client.InternalServerUnavailable:
+        return refuse("service_unavailable", "The Avibe service is not running.")
+    except internal_client.InternalServerTimeout:
+        return refuse("execution_unknown", uncertain)
+    if response["execution"] == "execution_unknown":
+        return refuse("execution_unknown", uncertain)
+    payload = response["payload"]
+    if response["exit_code"] or not payload.get("ok"):
+        code = payload.get("code") or "failed"
+        line = _LABEL_REFUSALS.get(code, "").format(address=_shown_addr(args.address))
+        return refuse(code, line or str(payload.get("error") or uncertain))
+    if args.json:
+        cli._print_cli_payload("who", address=payload["address"], labels=payload["labels"])
+    else:
+        print(f"{_shown_addr(payload['address'])}: {_his_labels(payload) or 'no label'}")
+    return 0
+
+
 def _bot(row):
     # A Bot "works"; a Session "runs" (the decided text). JSON keeps one state vocabulary.
     shown = {**row, "state": "working" if row["state"] == "running" else row["state"]}
@@ -361,7 +419,7 @@ def render(snapshot):
         for b in snapshot.get("bots") or ():
             matters = b.get("matching_matters") or ()
             tail = f" · matters: {' · '.join(matters)}" if matters else ""
-            lines.append(_bot(b) + tail)
+            lines.append(" · ".join(filter(None, (_bot(b), _his_labels(b)))) + tail)
         if snapshot.get("remaining"):
             n = snapshot["remaining"]
             lines.append(f"{n} more {'match' if n == 1 else 'matches'} not shown.")
@@ -374,6 +432,8 @@ def render(snapshot):
         lines = [_bot(bot), *(f"  in hand: {held}" for held in _in_hand(bot, f"{bot['handle']}/")), *_letter_lines(bot.get("letters"))]
         if isinstance(bot.get("when"), str) and bot["when"].strip():
             lines.append(f"  when: {_clean(bot['when'], 200)}")
+        if labels := _his_labels(bot):
+            lines.append(f"  {labels}")
         if bot["matters"]:
             tail = f" · … (vibe who {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
             lines.append(f"  matters ({bot['matter_count']}): {' · '.join(bot['matters'])}{tail}")
@@ -407,7 +467,7 @@ def render(snapshot):
         lines = ["Bots"]
         for b in snapshot["bots"]:
             count = b["matter_count"]
-            lines.append("  " + " · ".join(filter(None, (_bot(b), _held(b), f"{count} matter{'s' if count != 1 else ''}" if count else None))))
+            lines.append("  " + " · ".join(filter(None, (_bot(b), _his_labels(b), _held(b), f"{count} matter{'s' if count != 1 else ''}" if count else None))))
         sections.append("\n".join(lines))
     if "sessions" in snapshot:
         if "you" in snapshot:
