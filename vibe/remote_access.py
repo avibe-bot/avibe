@@ -2141,10 +2141,14 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             raise
         _clear_availability_cooldown(source="runtime_status")
         try:
-            if direct_lifecycle is not None:
+            # Only the backend's own answer decides: its ``ok`` is true, and a
+            # missing or false ``direct_access_allowed`` in it is a no. Anything
+            # else that came back as 200 (a portal's page, another service) is
+            # silence, like no answer at all.
+            if direct_lifecycle is not None and isinstance(result, dict) and result.get("ok") is True:
                 direct_lifecycle.accept_runtime_status_response(
                     runtime_status_ticket,
-                    {"ok": True, **result},
+                    {**result},
                 )
         except Exception:
             logger.debug("Direct runtime-status response handoff failed")

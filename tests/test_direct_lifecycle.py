@@ -69,6 +69,9 @@ class FakeRendezvous:
         self.endpoint, self.reason = endpoint, reason
         self.calls.append(("publish", endpoint, reason))
 
+    def set_retirement(self, retire_at, *, publisher=None):
+        self.calls.append(("retire_at", retire_at))
+
 
 class FakeIngress:
     def __init__(self, calls, **kwargs):
@@ -527,6 +530,7 @@ async def test_without_the_servers_true_bit_no_public_relay_policy_is_used(repor
 async def test_the_public_relay_ends_when_the_servers_grant_expires_or_is_denied(reports, monkeypatch):
     config = _config()
     monkeypatch.setattr(module, "PERMISSION_MAX_AGE_SECONDS", 0.3)
+    monkeypatch.setattr(module, "SILENCE_MAX_AGE_SECONDS", 0.6)
     policies = []
     class Recorder(FakeSupervisor):
         def __init__(self, *args, relay_policy=None):
@@ -537,7 +541,10 @@ async def test_the_public_relay_ends_when_the_servers_grant_expires_or_is_denied
         await _permission(owner, config, public_traversal_allowed=True)
         await _wait(lambda: owner.status().state == "running")
         assert policies == ["public-trial-v1"] and owner._public_traversal_allowed is True
-        # Nothing renews it: the grant ages out, and the relay with it.
+        # Silence alone keeps the open endpoint, relay policy included.
+        await _wait(lambda: owner._silent)
+        assert owner._public_traversal_allowed is True and rv.endpoint and "supervisor_stop" not in calls
+        # Nothing renews it: past the limit the grant ages out, and the relay with it.
         await _wait(lambda: owner.status().reason == "permission_expired")
         assert owner._public_traversal_allowed is False
         assert rv.endpoint is None and "supervisor_stop" in calls
@@ -1254,7 +1261,7 @@ async def test_sleep_expires_ordinary_and_public_grants_without_event_loop_time_
         await _permission(owner, config, public_traversal_allowed=True)
         await _wait(lambda: owner.status().state == 'running')
         assert cert.calls[0]['permission_deadline'] == clock[0] + 900
-        clock[0] += 3600
+        clock[0] += module.SILENCE_MAX_AGE_SECONDS
         assert not owner._can_commit(owner._generation, owner._ingress)
         await _wait(lambda: owner.status().reason == 'permission_expired')
         assert not owner._public_traversal_allowed and rv.endpoint is None
@@ -1262,7 +1269,8 @@ async def test_sleep_expires_ordinary_and_public_grants_without_event_loop_time_
 
 @pytest.mark.parametrize('status,code,denied', [(401, 'invalid_device_secret', True),
     (403, 'instance_credential_mismatch', True), (409, 'instance_inactive', True), (404, 'instance_not_found', True),
-    (503, 'cloud_policy_unavailable', False), (503, 'invalid_device_secret', False), (403, 'backend_http_error', False)])
+    (503, 'cloud_policy_unavailable', False), (503, 'invalid_device_secret', False), (403, 'backend_http_error', False),
+    (429, 'rate_limited', False), (502, 'backend_http_error', False)])
 async def test_heartbeat_refusal_withdraws_but_outage_does_not_renew(reports, monkeypatch, status, code, denied):
     config = _config()
     monkeypatch.setattr(remote_access, 'runtime_status_payload', lambda *args, **kw: {'direct_paths_enabled': True})
@@ -1720,3 +1728,156 @@ async def test_status_running_only_after_publication_and_no_sensitive_material(r
         text = json.dumps(payload)
         for sensitive in ["device-secret", "alice-app", "/test/", "endpoint_id"]:
             assert sensitive not in text
+
+
+# --- Silence is not a no (docs/plans/remote-direct-lifecycle.md, "A no, and silence") ---
+
+def _silence_clock(monkeypatch, start=1000.0):
+    clock = [start]
+    monkeypatch.setattr(module, 'suspend_elapsed', lambda: clock[0])
+    monkeypatch.setattr(module, 'TICK_SECONDS', 0.005)
+    return clock
+
+
+async def test_silence_keeps_the_open_endpoint_and_its_key_until_seven_days_after_the_last_yes(reports, monkeypatch):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    async with _owner(config, reports) as (owner, calls, cert, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        last_yes, endpoint, polls, asked = clock[0], rv.endpoint, len(cert.calls), len(reports)
+        # Hours without an answer, a night's sleep included: the same endpoint, nothing restarted,
+        # nothing ordered.
+        clock[0] = last_yes + 8 * 3600
+        await _wait(lambda: owner._silent)
+        await asyncio.sleep(0.05)
+        assert owner.status().state == 'running' and owner.status().direct_access_allowed is True
+        assert rv.endpoint is endpoint and calls.count('supervisor_start') == 1 and 'supervisor_stop' not in calls
+        assert len(cert.calls) == polls
+        assert owner.report_fields(owner.runtime_status_request(config)) == {'direct_state': 'running'}
+        # It asks at once, once: a no that waited through a sleep is heard now.
+        assert [kw for _, kw in reports[asked:]] == [{'event': 'heartbeat'}]
+        # The limit counts from the last YES on the clock that counts sleep, whatever was tried since.
+        clock[0] = last_yes + module.SILENCE_MAX_AGE_SECONDS - 1
+        await asyncio.sleep(0.05)
+        assert rv.endpoint is endpoint and owner.status().state == 'running'
+        clock[0] = last_yes + module.SILENCE_MAX_AGE_SECONDS
+        await _wait(lambda: owner.status().reason == 'permission_expired')
+        assert rv.endpoint is None and 'supervisor_stop' in calls
+        assert owner.report_fields(owner.runtime_status_request(config)) == {
+            'direct_state': 'denied', 'direct_reason': 'permission_expired',
+        }
+
+
+async def test_a_no_outlives_silence(reports, monkeypatch):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    async with _owner(config, reports) as (owner, calls, _, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        await _permission(owner, config, False)
+        await _wait(lambda: owner.status().reason == 'permission_denied')
+        assert rv.endpoint is None and 'supervisor_stop' in calls
+        # Then seven days of nothing: closed, at every moment of them.
+        for elapsed in (60, 16 * 60, 3600, module.SILENCE_MAX_AGE_SECONDS - 1, module.SILENCE_MAX_AGE_SECONDS + 1):
+            clock[0] = 1000.0 + elapsed
+            await asyncio.sleep(0.03)
+            assert rv.endpoint is None and not owner._silent and calls.count('supervisor_start') == 1
+            assert owner.status().reason == 'permission_denied' and owner.status().direct_access_allowed is False
+        # A no in the middle of a silence closes at once too.
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        clock[0] += 3600
+        await _wait(lambda: owner._silent)
+        await _permission(owner, config, False)
+        await _wait(lambda: owner.status().reason == 'permission_denied')
+        assert rv.endpoint is None and not owner._silent
+
+
+async def test_nothing_starts_in_silence(reports, monkeypatch):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    # A yes that opened nothing (no certificate yet) runs out after 15 minutes, as before.
+    waiting = FakeCertificateClient([CertificateResult('pending')] * 50)
+    async with _owner(config, reports, cert=waiting) as (owner, calls, _, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'waiting-certificate')
+        clock[0] += module.PERMISSION_MAX_AGE_SECONDS
+        await _wait(lambda: owner.status().reason == 'permission_expired')
+        assert 'supervisor_start' not in calls and rv.endpoint is None
+    # An open endpoint that something closes during the silence is not opened again without a yes.
+    async with _owner(config, reports) as (owner, calls, cert, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        clock[0] += 3600
+        await _wait(lambda: owner._silent)
+        polls = len(cert.calls)
+        owner._invalidate()  # what a replaced binary or an ended certificate observation does
+        await _wait(lambda: owner.status().reason == 'permission_expired')
+        await asyncio.sleep(0.05)
+        assert calls.count('supervisor_start') == 1 and rv.endpoint is None and len(cert.calls) == polls
+        await _permission(owner, config)
+        await _wait(lambda: calls.count('supervisor_start') == 2 and owner.status().state == 'running')
+    # A process that starts in silence has no yes: it opens nothing.
+    async with _owner(config, reports) as (owner, calls, _, rv):
+        await _wait(lambda: owner.status().state == 'waiting-permission')
+        clock[0] += 3600
+        await asyncio.sleep(0.05)
+        assert 'supervisor_start' not in calls and rv.endpoint is None and not owner._silent
+
+
+async def test_the_daily_key_turnover_waits_for_the_next_answer(reports, monkeypatch):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    async with _owner(config, reports) as (owner, calls, _, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        retire_at, endpoint = owner._endpoint_retire_at, rv.endpoint
+        # Two days of silence: the key is not replaced, and admissions are not cut at its old limit.
+        clock[0] = retire_at + 24 * 3600
+        await _wait(lambda: owner._silent)
+        await asyncio.sleep(0.05)
+        assert ('retire_at', None) in calls and owner._can_commit(owner._generation, owner._ingress)
+        assert rv.endpoint is endpoint and 'supervisor_stop' not in calls and owner._turnover_retry_at is None
+        # The answer brings the public way back, over which the new key is learnt: now it is replaced.
+        await _permission(owner, config)
+        await _wait(lambda: calls.count('supervisor_start') == 2 and owner.status().state == 'running')
+        assert calls.index('supervisor_stop') < len(calls) and not owner._silent
+        assert ('retire_at', retire_at) in calls
+
+
+@pytest.mark.parametrize('answer,verdict', [
+    ({'ok': True, 'direct_access_allowed': False}, 'no'),
+    ({'ok': True}, 'no'),  # a good answer without the field
+    ({'ok': True, 'direct_access_allowed': 'true'}, 'no'),
+    ({'direct_access_allowed': True}, 'silence'),  # not the backend's answer: no ``ok``
+    ({'redirect': 'https://portal.invalid/login'}, 'silence'),
+    ([], 'silence'),
+    (RuntimeError('Expecting value: line 1 column 1 (char 0)'), 'silence'),  # a page, not JSON
+    (RuntimeError('connection timed out'), 'silence'),
+    ({'ok': True, 'direct_access_allowed': True}, 'yes'),
+])
+async def test_which_answer_is_a_no_and_which_is_silence(reports, monkeypatch, answer, verdict):
+    config = _config()
+    monkeypatch.setattr(remote_access, 'runtime_status_payload', lambda *args, **kw: {'direct_paths_enabled': True})
+    def respond(*args, **kw):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(remote_access, '_json_request', respond)
+    async with _owner(config, reports) as (owner, _, _, rv):
+        monkeypatch.setattr(module, 'active_lifecycle', lambda: owner)
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        receipt, sequence = owner._permission_received_at, owner._last_response_sequence
+        await asyncio.sleep(0.01)
+        await asyncio.to_thread(remote_access.report_runtime_status, config)
+        if verdict == 'no':
+            await _wait(lambda: owner.status().reason == 'permission_denied')
+            assert rv.endpoint is None
+        elif verdict == 'yes':
+            await _wait(lambda: owner._last_response_sequence > sequence)
+            assert rv.endpoint and owner._permission_received_at > receipt
+        else:
+            await asyncio.sleep(0.05)
+            assert rv.endpoint and owner._permission_received_at == receipt and owner._last_response_sequence == sequence
