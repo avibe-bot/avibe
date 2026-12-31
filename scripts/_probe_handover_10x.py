@@ -48,6 +48,7 @@ PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
 VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
 WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "1") == "1"
 VERIFY_RC2_EXTRAS = os.environ.get("ROW3_VERIFY_RC2_EXTRAS", "0") == "1"
+VERIFY_APPSHELL_ONLY = os.environ.get("ROW3_VERIFY_APPSHELL_ONLY", "0") == "1"
 V2_RUN_ID = os.environ.get("ROW3_V2_RUN_ID", "").strip()
 V2_ARTIFACT_NAME = os.environ.get("ROW3_V2_ARTIFACT_NAME", "").strip()
 ARTIFACT_ONLY = os.environ.get("ROW3_ARTIFACT_ONLY", "0") == "1"
@@ -729,27 +730,35 @@ def main() -> int:
     driver_children: list[subprocess.Popen[Any]] = []
     tracker = row3.CaseProcessTracker()
 
-    v1_ref = row3.gate._extract_signed_app(v1_spec, dl_dir, case_root / "Applications", token=token)
-    if V2_RUN_ID and V2_ARTIFACT_NAME:
-        row3._log(f"[h10x] Downloading V2 ({row3.V2_TAG}) from signing run {V2_RUN_ID} artifact {V2_ARTIFACT_NAME}...")
-        v2_ref = _extract_signed_app_from_artifact(
-            v2_spec,
-            dl_dir,
-            case_root / "ref-v2",
-            run_id=V2_RUN_ID,
-            artifact_name=V2_ARTIFACT_NAME,
-            dmg_name=row3.V2_DMG,
-            expected_sha256=row3.V2_SHA256,
-            token=token,
-        )
+    if VERIFY_APPSHELL_ONLY:
+        v1_ref = row3.gate._extract_signed_app(v2_spec, dl_dir, case_root / "Applications", token=token)
+        v2_ref = v1_ref
+        app_dest = v1_ref["app"]
+        if row3.V2_SHA256 and v1_ref["dmg_sha256"] != row3.V2_SHA256:
+            raise RuntimeError(f"v2_sha256_mismatch:{v1_ref['dmg_sha256']}")
+        v1_cua_sig = None
     else:
-        v2_ref = row3.gate._extract_signed_app(v2_spec, dl_dir, case_root / "ref-v2", token=token)
-    app_dest = v1_ref["app"]
-    if row3.V1_SHA256 and v1_ref["dmg_sha256"] != row3.V1_SHA256:
-        raise RuntimeError(f"v1_sha256_mismatch:{v1_ref['dmg_sha256']}")
-    if row3.V2_SHA256 and v2_ref["dmg_sha256"] != row3.V2_SHA256:
-        raise RuntimeError(f"v2_sha256_mismatch:{v2_ref['dmg_sha256']}")
-    v1_cua_sig = rc2_extras.inspect_cua_driver_signature(v1_ref["app"]) if VERIFY_RC2_EXTRAS else None
+        v1_ref = row3.gate._extract_signed_app(v1_spec, dl_dir, case_root / "Applications", token=token)
+        if V2_RUN_ID and V2_ARTIFACT_NAME:
+            row3._log(f"[h10x] Downloading V2 ({row3.V2_TAG}) from signing run {V2_RUN_ID} artifact {V2_ARTIFACT_NAME}...")
+            v2_ref = _extract_signed_app_from_artifact(
+                v2_spec,
+                dl_dir,
+                case_root / "ref-v2",
+                run_id=V2_RUN_ID,
+                artifact_name=V2_ARTIFACT_NAME,
+                dmg_name=row3.V2_DMG,
+                expected_sha256=row3.V2_SHA256,
+                token=token,
+            )
+        else:
+            v2_ref = row3.gate._extract_signed_app(v2_spec, dl_dir, case_root / "ref-v2", token=token)
+        app_dest = v1_ref["app"]
+        if row3.V1_SHA256 and v1_ref["dmg_sha256"] != row3.V1_SHA256:
+            raise RuntimeError(f"v1_sha256_mismatch:{v1_ref['dmg_sha256']}")
+        if row3.V2_SHA256 and v2_ref["dmg_sha256"] != row3.V2_SHA256:
+            raise RuntimeError(f"v2_sha256_mismatch:{v2_ref['dmg_sha256']}")
+        v1_cua_sig = rc2_extras.inspect_cua_driver_signature(v1_ref["app"]) if VERIFY_RC2_EXTRAS else None
 
     dummy_key = f"h10x-dummy-{uuid.uuid4().hex}"
     upstream = row3.MultiTurnMockUpstream(dummy_key=dummy_key)
@@ -777,6 +786,17 @@ def main() -> int:
             tracker.observe(int(p))
 
         row3.gate._wait_ipc_dependencies(row3.partial(row3.gate._local_request, ipc_setup=True))
+        if VERIFY_APPSHELL_ONLY:
+            row3._log(f"[h10x] Running List B signed-App #7167 4-page inner scroll + Settings + drag on {row3.V2_TAG}...")
+            report["appshell_scroll_7167"] = rc2_extras.verify_appshell_scroll_7167(
+                api=api,
+                app_pid=int(ps1["app"]),
+                evidence_dir=row3.EVIDENCE_DIR,
+            )
+            report["ok"] = True
+            report["summary"] = {"mode": "appshell_only", "app_tag": row3.V2_TAG, "pages": list(report["appshell_scroll_7167"]["pages"].keys())}
+            row3._log(f"[h10x] List B AppShell #7167 PASS: {json.dumps(report['appshell_scroll_7167'])}")
+            return 0
         row3.configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
 
         project_dir = case_root / "project"
