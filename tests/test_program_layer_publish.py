@@ -448,3 +448,18 @@ def test_the_archive_is_the_same_bytes_every_time():
     files = {"b": b"2", "a": b"1"}
     assert publisher.archive(files) == publisher.archive(dict(reversed(files.items())))
     assert zipfile.ZipFile(io.BytesIO(publisher.archive(files))).namelist() == ["a", "b"]
+
+
+def test_the_workflow_takes_what_a_job_made_by_its_id_and_gives_the_key_to_the_signer_alone():
+    import yaml
+
+    text = (publisher.ROOT / ".github/workflows/program-layer.yml").read_text()
+    jobs = yaml.safe_load(text)["jobs"]
+    taken = [step["with"] for job in jobs.values() for step in job["steps"] if "download-artifact" in step.get("uses", "")]
+    # An attempt that runs only the failed jobs again has another number than the job that made the files.
+    assert len(taken) == 3 and all("name" not in given and "outputs." in given["artifact-ids"] for given in taken)
+    holders = {name for name, job in jobs.items() if "SIGNING_BUNDLE" in json.dumps(job)}
+    assert holders == {"sign", "control"}
+    assert {jobs[name]["environment"] for name in holders} == {"program-layer-signer"}
+    assert not any("secrets." in json.dumps(jobs[name]) for name in ("admit", "check"))
+    assert "program_layer_check" not in json.dumps([jobs[name] for name in holders])  # What runs the layer.
