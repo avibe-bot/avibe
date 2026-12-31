@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import threading
 import time
 from unittest.mock import AsyncMock
@@ -804,6 +805,154 @@ def test_a_look_that_fails_is_not_the_last_one_and_is_said_once(two_projects, mo
     asyncio.run(scene())
     assert len(looks) == 4 and b"fixture-" not in (gone / ".claude/settings.json").read_bytes() and _owed(service) == []
     assert len([record for record in caplog.records if "could not look after a project" in record.message]) == 1
+
+
+@pytest.mark.parametrize("bad", ["good", "gone"])
+@pytest.mark.parametrize("trouble", ["read only", "fails at every look"])
+def test_one_returned_project_does_not_hold_up_the_other(two_projects, monkeypatch, tmp_path, bad, trouble):
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    if trouble == "read only" and os.geteuid() == 0:
+        pytest.skip("root may write everywhere")
+    projects = dict(zip(("good", "gone"), two_projects[2:]))
+    files = {name: project / ".claude/settings.json" for name, project in projects.items()}
+    before = {name: file.read_bytes() for name, file in files.items()}
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    for name, project in projects.items():
+        files[name].write_bytes(before[name])
+        project.rename(tmp_path / f"drawer {name}")
+    clean, other = migration._clean_project, next(name for name in projects if name != bad)
+
+    def fails(host, config, project, *more):
+        if trouble == "fails at every look" and project == projects[bad]:
+            raise OSError("no answer")
+        return clean(host, config, project, *more)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert len(_owed(service)) == 2
+        monkeypatch.setattr(migration, "_clean_project", fails)
+        if trouble == "read only":
+            (tmp_path / f"drawer {bad}/.claude").chmod(0o555)
+        for name, project in projects.items():
+            (tmp_path / f"drawer {name}").rename(project)
+        await asyncio.sleep(1)
+        assert service._absent_task.done() is (trouble == "read only")
+        await service.stop()
+
+    service.adapter.stop = AsyncMock()
+    try:
+        asyncio.run(scene())
+    finally:
+        files[bad].parent.chmod(0o755)
+    assert files[bad].read_bytes() == before[bad] and b"fixture-" not in files[other].read_bytes()
+    offered = [item["source_paths"] for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+    if trouble == "read only":  # We cannot clean it, so he decides.
+        assert _owed(service) == [] and offered == [[str(files[bad])]]
+    else:
+        assert _owed(service) == [[str(projects[bad])]] and offered == []
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_what_is_owed_outlives_the_next_import(two_projects, monkeypatch, tmp_path, clean):
+    """The same key stands in a project that is there, too, and he imports again while the other one is away."""
+    from core.handlers.model_hub import service_usage_probe
+
+    _, _, good, gone = two_projects
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    mine, drawer = gone / ".claude/settings.json", tmp_path / "in the drawer"
+    mine.write_text(_claude("fixture-gone-key"))
+    gone.rename(drawer)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert _owed(service) == [[str(gone)]]
+        (good / ".claude/settings.json").write_text(_claude("fixture-gone-key"))
+        (good / ".claude/settings.local.json").write_text(_claude("fixture-third-key"))
+        ids = [item["id"] for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+        await service.migration_apply(ids, clean_api_keys=clean)
+        assert _owed(service) == [[str(gone)]]
+        drawer.rename(gone)
+        service._settle_absent_later()
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    asyncio.run(scene())
+    assert b"fixture-" not in mine.read_bytes() and _owed(service) == []
+    assert (b"fixture-" in (good / ".claude/settings.json").read_bytes()) is not clean
+
+
+@pytest.mark.parametrize("wrong", [{"backend": None}, {"key_fingerprint": None}, {"backend": "of a later Avibe"}])
+def test_a_debt_that_cannot_be_read_does_not_hold_up_the_others(two_projects, monkeypatch, tmp_path, wrong):
+    from core.handlers.model_hub import service_usage_probe
+
+    projects = two_projects[2:]
+    files = [project / ".claude/settings.json" for project in projects]
+    before = [file.read_bytes() for file in files]
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    for index, project in enumerate(projects):
+        files[index].write_bytes(before[index])
+        project.rename(tmp_path / f"drawer {index}")
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        receipt = service.migration_journal.completed()
+        [copy] = [copy for copy in receipt["retained_native_ids"].values() if copy.get("clean_in") == [str(projects[0])]]
+        for name, value in wrong.items():
+            copy.pop(name)
+            if value is not None:
+                copy[name] = value
+        receipts = migration_journal.NativeTakeoverJournal(service.migration_journal.path.with_name("last-completed.json"))
+        receipts.save(receipt)
+        for index, project in enumerate(projects):
+            (tmp_path / f"drawer {index}").rename(project)
+        await asyncio.sleep(1)
+        await service.stop()
+
+    service.adapter.stop = AsyncMock()
+    asyncio.run(scene())
+    assert files[0].read_bytes() == before[0] and b"fixture-" not in files[1].read_bytes()
+    assert _owed(service) == [[str(projects[0])]]
+
+
+def test_a_source_he_deletes_and_imports_again_without_cleaning_ends_only_its_own_debt(two_projects, monkeypatch, tmp_path):
+    """What stands in the absent project is his then. The other key that is owed there is still cleaned."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    _, _, good, gone = two_projects
+    files = [gone / ".claude/settings.json", gone / ".claude/settings.local.json"]
+    _write(files[1], _claude("fixture-second-key"))
+    before = [file.read_bytes() for file in files]
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    for file, text in zip(files, before):
+        file.write_bytes(text)
+    drawer = tmp_path / "in the drawer"
+    gone.rename(drawer)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()  # Its next look is a minute away.
+        assert _owed(service) == [[str(gone)]] * 2
+        key = f"keymat_{migration._stable_suffix('claude', 'fixture-gone-key')}"
+        [copy] = [copy for copy in service.migration_journal.completed()["retained_native_ids"].values()
+                  if copy.get("key_fingerprint") == key]
+        await service.delete_source(copy["source_id"])
+        (good / ".claude/settings.local.json").write_text(_claude("fixture-gone-key"))
+        ids = [item["id"] for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+        await service.migration_apply(ids, clean_api_keys=False)
+        assert _owed(service) == [[str(gone)]]
+        monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+        drawer.rename(gone)
+        service._settle_absent_later()
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    asyncio.run(scene())
+    assert files[0].read_bytes() == before[0] and b"fixture-" not in files[1].read_bytes() and _owed(service) == []
 
 
 def test_a_way_back_that_was_nearly_done_is_done_and_never_turned_round(two_projects, monkeypatch, tmp_path):
