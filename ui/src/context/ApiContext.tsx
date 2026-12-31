@@ -141,6 +141,7 @@ const SYSTEM_DEFERRED_METHODS: Record<keyof Omit<SystemApi, keyof InitialSystemA
   requestDesktopUpdate: true,
   doUpgrade: true,
   requestUpdateControl: true,
+  requestProgramUpdate: true,
   browseDirectory: true,
   browseFavorites: true,
   browseMkdir: true,

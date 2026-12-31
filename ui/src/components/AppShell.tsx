@@ -37,6 +37,7 @@ import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/us
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
+import { DEVICES_WAITING_EVENT, devicesWaitingAnnounced } from '../lib/devicesWaiting';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
@@ -68,7 +69,7 @@ import { useNativeAccountActionRegistration } from '../lib/useNativeAccountActio
 import { useNativeKeyboardOpen } from '../lib/nativeKeyboard';
 import { hasNativeCapability } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
-import { adoptPersistedLanguage } from '../lib/useLanguageSelection';
+import { adoptPersistedLanguage, followVisitorLanguage } from '../lib/useLanguageSelection';
 import { isInstanceOwnerOnlyPath, isOwnerOnlyPath } from '../lib/adminNavigation';
 import { firstAbilityPath, isAbilityPath, isAbilityRouteDenied } from '../lib/abilityEntries';
 import { useSettingsResumePath } from '../lib/settingsSectionMemory';
@@ -98,6 +99,8 @@ import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/Ne
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
+import { isChatRoutePath } from '../lib/mobileProjectsListMemory';
+import { abandonCarriedKeyboard } from '../lib/softKeyboard';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
@@ -260,6 +263,8 @@ function BotProfileDialogSlot() {
 
 // Isolates non-critical lazy desktop chrome widgets so a transient chunk failure
 // resets the lazy loader and degrades locally instead of tearing down AppShell.
+const LazyNewDeviceAsk = lazyPage(() => withCopy('settings', () => import('./devices/NewDeviceAsk')).then((m) => m.NewDeviceAsk));
+
 function OptionalChromeSlot({
   onReset,
   fallback = null,
@@ -514,6 +519,13 @@ function DesktopTakeoverSlot() {
 }
 
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
+  // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
+  const [deviceWaits, setDeviceWaits] = useState(devicesWaitingAnnounced);
+  useEffect(() => {
+    const said = () => setDeviceWaits(true);
+    window.addEventListener(DEVICES_WAITING_EVENT, said);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, said);
+  }, []);
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
@@ -521,7 +533,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // fetch on a phone. A demand gate keyed on mounting is only honest if mounting
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
-  const { capabilities, provisional } = useInstanceAuthorization();
+  const { capabilities, provisional, ownsInstance } = useInstanceAuthorization();
   const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
@@ -663,12 +675,16 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       // A fresh instance stores a default language nobody chose. While setup is
       // still pending the page keeps its reader's language; finishing setup
       // saves that language as the instance's own (Wizard), and from then on
-      // the saved one wins.
-      if (c?.setup_state?.needs_setup !== true) {
-        adoptPersistedLanguage(i18n, c.language);
+      // the saved one wins, for whoever the Avibe belongs to.
+      if (ownsInstance && c?.setup_state?.needs_setup !== true) {
+        adoptPersistedLanguage(i18n, c?.language);
       }
     }).catch(() => {});
-  }, [api, capabilities.can_manage_instance, i18n]);
+  }, [api, capabilities.can_manage_instance, i18n, ownsInstance]);
+  // Only whoever manages the instance was ever given its language, so what a mere reader's browser keeps is a pick.
+  useEffect(() => {
+    if (ownsInstance === false && capabilities.can_manage_instance) followVisitorLanguage(i18n);
+  }, [capabilities.can_manage_instance, i18n, ownsInstance]);
 
   // Global ⌘K / Ctrl+K toggles the message-search palette. A closer surface may
   // consume the same user-configured chord first; otherwise search owns it.
@@ -684,9 +700,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsCoversSidebar]);
 
-  // Close the mobile Dock drawer on navigation.
+  // Close the mobile Dock drawer on navigation, and drop any carried new-topic shield when
+  // navigation lands outside chat so leaving mid-handoff keeps the destination page usable.
   useEffect(() => {
     setAppsDrawerOpen(false);
+    if (!isChatRoutePath(location.pathname) && location.pathname !== '/topics/new') {
+      abandonCarriedKeyboard();
+    }
   }, [location.pathname]);
 
   // Keep the visible URL honest about standalone mode. An in-tab app-to-app navigation
@@ -877,6 +897,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
+
   // The open tab names the page for assistive tech in the phone's brand header.
   const activeTab = workbenchTabs.find((item) => item.to
     && (item.match ? item.match(location.pathname) : location.pathname === item.to));
@@ -901,6 +922,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       </OptionalChromeSlot>
     )}
     <NativeDeviceReporter />
+    {deviceWaits && (
+      <OptionalChromeSlot onReset={LazyNewDeviceAsk.reset}>
+        <LazyNewDeviceAsk />
+      </OptionalChromeSlot>
+    )}
     <SettingsOverlayNavigationBoundary desktop={isDesktop}>
     <DesktopSettingsCommand />
     <DesktopShowChatCommand />

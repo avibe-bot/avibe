@@ -112,6 +112,10 @@ class NativeFileEdit:
             raise TakeoverStateError("invalid takeover snapshot")
         return cls(Path(path), _decoded(payload["before"]), _decoded(payload["after"]), mode, before_mode)
 
+    def look(self) -> None:
+        """Whether the file can be read at all just now, whatever stands in it."""
+        _read_regular(self.path)
+
     def check(self, *, applied: bool = False) -> None:
         expected = self.after if applied else self.before
         mode = (self.mode if applied else self.before_mode) if self.before != self.after else None
@@ -412,15 +416,21 @@ class NativeTakeoverJournal:
         clean_stores.update(record.get("clean_native_stores", {}))
         # Static keys copied without cleanup stay native across later batches;
         # each one remains hidden from pending inventory while its Source lives.
+        # One that still stands in a project which is away stays owed there, whatever this batch did with it elsewhere.
         withdrawn = set(record.get("withdrawn_native_ids", ()))
         retained = {
-            **{
-                identity: copy
-                for identity, copy in (previous or {}).get("retained_native_ids", {}).items()
-                if identity not in withdrawn and copy.get("key_fingerprint") not in withdrawn
-            },
-            **record.get("retained_native_ids", {}),
+            identity: copy
+            for identity, copy in (previous or {}).get("retained_native_ids", {}).items()
+            if copy.get("clean_in") or identity not in withdrawn and copy.get("key_fingerprint") not in withdrawn
         }
+        for identity, copy in record.get("retained_native_ids", {}).items():
+            before = retained.get(identity, {})
+            if (before.get("source_id"), before.get("credential_ref")) != (copy["source_id"], copy["credential_ref"]):
+                before = {}  # He deleted that Source, so what stands in the absent project is his.
+            owed = {*before.get("clean_in", ()), *copy.get("clean_in", ())}
+            retained[identity] = {
+                **copy, **({"backend": copy.get("backend") or before["backend"], "clean_in": sorted(owed)} if owed else {}),
+            }
         receipt.save({
             "version": 1,
             "phase": "complete",

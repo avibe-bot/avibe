@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Avibe Installation Script
 # Usage: bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'
+# On a server without a screen, omit --launch and run 'vibe remote login' afterwards.
 # Uninstall, keeping your data:
 #   bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --uninstall'
 # Add --purge to also delete your data; without a terminal to confirm on, a purge also needs --yes.
@@ -20,7 +21,6 @@ NC='\033[0m' # No Color
 # Configuration
 REPO="avibe-bot/avibe"
 PACKAGE_NAME="avibe-os"
-NODE_MINIMUM_REQUIREMENT="20.19+ or 22.12+"
 VIBE_BIN_PATH=""
 VIBE_TOOL_BIN_DIR=""
 # A root install has one supported stable launcher, whatever PATH order the
@@ -402,135 +402,6 @@ EOF
         *"python_install_mirror: Some("*|*"python_downloads_json_url: Some("*) return 0 ;;
     esac
     printf '%s\n' "$ASTRAL_PYTHON_INSTALL_MIRROR"
-}
-
-node_version_parts() {
-    local version=""
-    version="$(node --version 2>/dev/null || true)"
-    version="${version#v}"
-    IFS='.' read -r major minor patch_extra <<EOF
-$version
-EOF
-    local patch="${patch_extra%%[^0-9]*}"
-    case "$major.$minor.$patch" in
-        *[!0-9.]*|.*|*..*|*.) return 1 ;;
-        *) printf '%s %s %s\n' "$major" "$minor" "$patch" ;;
-    esac
-}
-
-node_is_acceptable() {
-    local major minor patch
-    read -r major minor patch <<EOF
-$(node_version_parts || true)
-EOF
-    [ -n "${major:-}" ] || return 1
-    if [ "$major" -eq 20 ]; then
-        [ "$minor" -ge 19 ]
-    elif [ "$major" -ge 22 ]; then
-        if [ "$major" -gt 22 ]; then
-            return 0
-        fi
-        [ "$minor" -ge 12 ]
-    else
-        return 1
-    fi
-}
-
-node_platform_arch() {
-    local os="$1"
-    local machine=""
-    machine="$(uname -m 2>/dev/null || true)"
-
-    case "$machine" in
-        arm64|aarch64) machine="arm64" ;;
-        x86_64|amd64) machine="x64" ;;
-        *) return 1 ;;
-    esac
-
-    case "$os" in
-        macos) printf 'darwin-%s\n' "$machine" ;;
-        linux) printf 'linux-%s\n' "$machine" ;;
-        *) return 1 ;;
-    esac
-}
-
-run_as_root() {
-    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
-        "$@"
-    elif command_exists sudo; then
-        sudo "$@"
-    else
-        return 127
-    fi
-}
-
-install_node() {
-    if [ "${VIBE_INSTALL_SKIP_NODE:-}" = "1" ]; then
-        warn "Skipping Node.js installation because VIBE_INSTALL_SKIP_NODE=1"
-        return 0
-    fi
-
-    if command_exists node && node_is_acceptable; then
-        success "Node.js is already installed"
-        return 0
-    fi
-
-    local os
-    os="$(detect_os)"
-
-    info "Installing Node.js ${NODE_MINIMUM_REQUIREMENT} for Show Pages runtime..."
-    case "$os" in
-        macos)
-            if command_exists brew; then
-                brew install node || return 1
-            else
-                warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Install Homebrew or Node.js from https://nodejs.org/ if needed."
-                return 1
-            fi
-            ;;
-        linux)
-            if command_exists apt-get; then
-                curl -fsSL https://deb.nodesource.com/setup_22.x | run_as_root bash - || return 1
-                run_as_root apt-get install -y nodejs || return 1
-            elif command_exists dnf; then
-                run_as_root dnf install -y nodejs npm || return 1
-            elif command_exists yum; then
-                run_as_root yum install -y nodejs npm || return 1
-            elif command_exists pacman; then
-                run_as_root pacman -S --noconfirm nodejs npm || return 1
-            else
-                warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Please install Node.js globally with your system package manager if needed."
-                return 1
-            fi
-            ;;
-        *)
-            warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Please install Node.js globally if needed."
-            return 1
-            ;;
-    esac
-
-    if command_exists node && node_is_acceptable; then
-        success "Node.js installed successfully"
-        return 0
-    fi
-
-    warn "Node.js installation completed but Node.js ${NODE_MINIMUM_REQUIREMENT} is not available in PATH"
-    return 1
-}
-
-install_node_optional() {
-    set +e
-    install_node
-    local node_status=$?
-    set -e
-
-    if [ "$node_status" -eq 0 ]; then
-        return 0
-    fi
-
-    warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is not available, so managed Show Pages may install/start later when first used."
-    warn "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
-    return 0
 }
 
 AVIBE_HEARTBEAT_PID=""
@@ -1177,15 +1048,17 @@ prepare_show_runtime() {
         return 0
     fi
 
-    info "Preparing Show Runtime for this platform..."
-    if "$vibe_cmd" runtime prepare --strict; then
-        success "Show Runtime is ready"
+    info "Preparing runtime dependencies for this platform..."
+    if VIBE_RUNTIME_PREPARE_AUTOMATIC=1 "$vibe_cmd" runtime prepare --strict; then
+        success "Runtime dependencies are ready"
     else
         warn "Show Runtime preparation failed; Avibe installation is still complete"
-        warn "Run 'vibe runtime prepare' after fixing Node.js or network access"
+        warn "Run 'vibe runtime prepare'"
     fi
 }
 
+# Kept for scripts that already pass AVIBE_PAIRING_KEY. Interactive setup uses
+# 'vibe remote login'.
 pair_remote_access() {
     local pairing_key="${REMOTE_ACCESS_PAIRING_KEY:-}"
     local backend_url="${AVIBE_PAIRING_BACKEND_URL:-https://avibe.bot}"
@@ -1196,13 +1069,13 @@ pair_remote_access() {
     fi
 
     if [ -z "$vibe_cmd" ] || [ ! -x "$vibe_cmd" ]; then
-        error "Cannot pair remote access because the vibe command is not available."
+        error "Cannot bind remote access because the vibe command is not available."
     fi
 
-    info "Pairing this Avibe with avibe.bot..."
+    info "Binding this Avibe with avibe.bot..."
     "$vibe_cmd" remote pair "$pairing_key" --backend-url "$backend_url"
     REMOTE_ACCESS_PAIRED="1"
-    success "Remote access paired"
+    success "Remote access bound"
 
     info "Starting Avibe service..."
     "$vibe_cmd" start
@@ -2036,6 +1909,17 @@ uninstall_avibe() {
     return "$failed"
 }
 
+# Detect a session without a local desktop browser (SSH or headless Linux).
+is_headless_session() {
+    if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_CLIENT:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        return 0
+    fi
+    if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        return 0
+    fi
+    return 1
+}
+
 # Print next steps
 print_next_steps() {
     local vibe_dir
@@ -2058,11 +1942,11 @@ print_next_steps() {
         fi
         echo ""
         echo -e "${BLUE}Quick commands:${NC}"
-        echo "  vibe          - Start Avibe (service + web UI)"
-        echo "  vibe status   - Check service status"
-        echo "  vibe remote   - Manage remote Web UI access"
-        echo "  vibe stop     - Stop all services"
-        echo "  vibe doctor   - Run diagnostics"
+        echo "  vibe                - Start Avibe (service + web UI)"
+        echo "  vibe status         - Check service status"
+        echo "  vibe remote status  - Check remote Web UI access"
+        echo "  vibe stop           - Stop all services"
+        echo "  vibe doctor         - Run diagnostics"
         echo ""
         echo -e "${BLUE}Uninstall:${NC}"
         print_uninstall_commands
@@ -2078,38 +1962,60 @@ print_next_steps() {
         return
     fi
 
-    if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+    if is_headless_session; then
+        if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+            if is_vibe_immediately_available; then
+                echo "  1. Run 'vibe remote login' to bind this computer and turn on remote access"
+                echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                echo "  3. Open the avibe.bot address it prints to finish setup in the browser"
+            else
+                echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+                echo "  2. Run 'vibe remote login' to bind this computer and turn on remote access"
+                echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                echo "  4. Open the avibe.bot address it prints to finish setup in the browser"
+            fi
+        elif is_vibe_immediately_available; then
+            echo "  1. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
+            echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+            echo "  3. Open the avibe.bot address it prints to finish the setup wizard"
+        else
+            echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+            echo "  2. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
+            echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+            echo "  4. Open the avibe.bot address it prints to finish the setup wizard"
+        fi
+    elif [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
         if is_vibe_immediately_available; then
             echo "  1. Finish setup in the browser"
             echo "  2. Choose your chat platform and agent backend"
             echo "  3. Enable a channel or DM and send your first task"
-            echo "  4. Optional: run 'vibe remote' to open the Web UI from another device"
+            echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
         else
             echo "  1. Finish setup in the browser"
             echo "  2. Run 'export PATH=\"${vibe_dir}:\$PATH\"' for future terminal commands"
             echo "  3. Choose your chat platform and agent backend"
             echo "  4. Enable a channel or DM and send your first task"
-            echo "  5. Optional: run 'vibe remote' to open the Web UI from another device"
+            echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
         fi
     elif is_vibe_immediately_available; then
         echo "  1. Run 'vibe' to open the setup wizard"
         echo "  2. Choose your chat platform and agent backend"
         echo "  3. Enable a channel or DM and send your first task"
-        echo "  4. Optional: run 'vibe remote' to open the Web UI from another device"
+        echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
     else
         echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
         echo "  2. Run 'vibe' to open the setup wizard"
         echo "  3. Choose your chat platform and agent backend"
         echo "  4. Enable a channel or DM and send your first task"
-        echo "  5. Optional: run 'vibe remote' to open the Web UI from another device"
+        echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
     fi
     echo ""
     echo -e "${BLUE}Quick commands:${NC}"
-    echo "  vibe          - Start Avibe (service + web UI)"
-    echo "  vibe remote   - Set up remote Web UI access"
-    echo "  vibe status   - Check service status"
-    echo "  vibe stop     - Stop all services"
-    echo "  vibe doctor   - Run diagnostics"
+    echo "  vibe               - Start Avibe (service + web UI)"
+    echo "  vibe remote login  - Bind this computer and turn on remote access"
+    echo "  vibe status        - Check service status"
+    echo "  vibe stop          - Stop all services"
+    echo "  vibe doctor        - Run diagnostics"
     echo ""
     echo -e "${BLUE}Uninstall:${NC}"
     print_uninstall_commands
@@ -2168,23 +2074,20 @@ main() {
         warn "Could not find a writable directory in PATH; falling back to ~/.local/bin where possible"
     fi
 
-    # Node.js only powers the optional managed Show Page runtime. Never let it
-    # block installation of the main avibe CLI/service.
-    install_node_optional
-
     # Install avibe-os
     install_vibe
     
     # Verify
     verify_installation
 
-    # Pre-download the current platform Show Runtime when possible. This is
-    # intentionally warning-only so Node/network issues never break avibe.
+    # Prepare runtime dependencies for this platform (Show Runtime defers until
+    # first use when no usable Node.js is installed). Warning-only so network
+    # issues never break avibe.
     prepare_show_runtime
 
-    # Optional avibe.bot one-step install + pair flow. This runs through the
-    # verified absolute vibe path, not PATH, so it works even when the installer
-    # put the command into a fallback tool bin directory.
+    # Compatibility for scripts that pass AVIBE_PAIRING_KEY. This runs through
+    # the verified absolute vibe path, not PATH, so it works even when the
+    # installer put the command into a fallback tool bin directory.
     pair_remote_access
 
     # The public pipe-to-shell flow cannot update its parent shell's PATH.

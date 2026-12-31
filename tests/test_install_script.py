@@ -278,6 +278,9 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
         elif [ "${{1:-}}" = "version" ]; then
             echo "avibe-os 9.9.9"
         elif [ "${{1:-}}" = "runtime" ] && [ "${{2:-}}" = "prepare" ]; then
+            if [ -n "${{VIBE_TEST_RUNTIME_PREPARE_LOG:-}}" ]; then
+                printf 'automatic=%s args=%s\\n' "${{VIBE_RUNTIME_PREPARE_AUTOMATIC:-}}" "$*" >> "$VIBE_TEST_RUNTIME_PREPARE_LOG"
+            fi
             if [ -n "${{AVIBE_PAIRING_KEY:-}}" ]; then
                 printf 'runtime prepare leaked key\\n' >> "${{VIBE_TEST_CALL_LOG:-/dev/null}}"
                 exit 8
@@ -439,10 +442,11 @@ def _write_fake_sysctl(path: Path, arm64: bool = True) -> None:
     )
 
 
-def _install(env: dict[str, str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
+def _install(env: dict[str, str], *, cwd: Path = REPO_ROOT, args: str = "") -> subprocess.CompletedProcess[str]:
     env = {**env}
     env.setdefault("VIBE_INSTALL_SKIP_NODE", "1")
-    return _run(f'bash "{INSTALL_SCRIPT}"', cwd=cwd, env=env)
+    suffix = f" {args}" if args else ""
+    return _run(f'bash "{INSTALL_SCRIPT}"{suffix}', cwd=cwd, env=env)
 
 
 def _vibe_version(env: dict[str, str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
@@ -470,6 +474,9 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
     _write_fake_uv(path_dir / "uv", uv_log)
 
     env = os.environ.copy()
+    for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        env.pop(var, None)
+    env["DISPLAY"] = ":0"
     env["HOME"] = str(home_dir)
     env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
 
@@ -478,7 +485,8 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Run 'vibe' to open the setup wizard" in install_result.stdout
-    assert "vibe remote   - Set up remote Web UI access" in install_result.stdout
+    assert "Optional: run 'vibe remote login' to open the Web UI from another device" in install_result.stdout
+    assert "vibe remote login  - Bind this computer and turn on remote access" in install_result.stdout
     assert "export PATH=" not in install_result.stdout
     # Uninstall has one owner, so the installer points to it, not to steps.
     uninstall = install_result.stdout.split("Uninstall:", 1)[1].splitlines()[1]
@@ -864,7 +872,8 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
         uv_bin.chmod(original_mode)
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Pairing this Avibe with avibe.bot" in install_result.stdout
+    assert "Binding this Avibe with avibe.bot" in install_result.stdout
+    assert "Remote access bound" in install_result.stdout
     assert "Avibe service started" in install_result.stdout
     assert "Open your avibe.bot URL" in install_result.stdout
     assert 'export PATH="' in install_result.stdout
@@ -872,6 +881,73 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
         "remote pair vrp_test --backend-url https://avibe.bot",
         "start",
     ]
+
+
+@pytest.mark.parametrize("on_path", [True, False])
+@pytest.mark.parametrize("launched", [False, True])
+def test_install_script_headless_next_steps_point_to_remote_login(tmp_path, on_path, launched):
+    """On a machine without a screen, next steps lead with `vibe remote login` before the wizard."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    uv_bin = tmp_path / "uv-bin"
+    uv_bin.mkdir()
+    tool_bin = tmp_path / "tool-bin"
+    uv_log = tmp_path / "uv-tool-bin-dir.txt"
+
+    _write_fake_uv(uv_bin / "uv", uv_log)
+
+    env = os.environ.copy()
+    env["HOME"] = str(home_dir)
+    env["PATH"] = os.pathsep.join([str(uv_bin), "/usr/bin", "/bin"])
+    env["SSH_CONNECTION"] = "198.51.100.1 54321 198.51.100.2 22"
+    if not on_path:
+        env["UV_TOOL_BIN_DIR"] = str(tool_bin)
+
+    original_mode = stat.S_IMODE(uv_bin.stat().st_mode)
+    if not on_path:
+        uv_bin.chmod(0o555)
+    try:
+        install_result = _install(env, args="--launch" if launched else "")
+    finally:
+        if not on_path:
+            uv_bin.chmod(original_mode)
+
+    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
+    if launched:
+        assert "Run 'vibe remote login' to bind this computer and turn on remote access" in install_result.stdout
+        assert "Open the avibe.bot address it prints to finish setup in the browser" in install_result.stdout
+        assert "1. Finish setup in the browser" not in install_result.stdout
+    else:
+        assert "Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe" in install_result.stdout
+        assert "Open the avibe.bot address it prints to finish the setup wizard" in install_result.stdout
+        assert "Run 'vibe' to open the setup wizard" not in install_result.stdout
+    if on_path:
+        assert "export PATH=" not in install_result.stdout
+    else:
+        assert 'export PATH="' in install_result.stdout
+        assert install_result.stdout.index('export PATH="') < install_result.stdout.index("Run 'vibe remote login'")
+
+
+@pytest.mark.parametrize(
+    "os_name, extra_env, expected_headless",
+    [
+        ("Linux", {}, True),
+        ("Linux", {"DISPLAY": ":0"}, False),
+        ("Linux", {"WAYLAND_DISPLAY": "wayland-0"}, False),
+        ("Linux", {"DISPLAY": ":0", "SSH_TTY": "/dev/pts/0"}, True),
+        ("Darwin", {}, False),
+        ("Darwin", {"SSH_CONNECTION": "198.51.100.1 54321 198.51.100.2 22"}, True),
+    ],
+)
+def test_install_script_is_headless_session(tmp_path, os_name, extra_env, expected_headless):
+    source = INSTALL_SCRIPT.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **extra_env}
+    result = _run(
+        source + f"\nuname() {{ echo {os_name}; }}\nis_headless_session\n",
+        cwd=tmp_path,
+        env=env,
+    )
+    assert (result.returncode == 0) is expected_headless, result.stdout + result.stderr
 
 
 def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
@@ -960,136 +1036,29 @@ def test_install_script_stops_when_remote_pair_cannot_start_tunnel(tmp_path):
     install_result = _install(env)
 
     assert install_result.returncode == 7, install_result.stdout + install_result.stderr
-    assert "Pairing this Avibe with avibe.bot" in install_result.stdout
-    assert "Remote access paired" not in install_result.stdout
+    assert "Binding this Avibe with avibe.bot" in install_result.stdout
+    assert "Remote access bound" not in install_result.stdout
     assert call_log.read_text(encoding="utf-8").splitlines() == [
         "remote pair vrp_test --backend-url https://avibe.bot",
     ]
 
 
-def test_install_script_installs_node_when_missing(tmp_path):
-    home_dir = tmp_path / "home"
+@pytest.mark.parametrize("node_state", ["missing", "unsupported"])
+def test_install_script_skips_system_node_install_and_marks_automatic_prepare(tmp_path, node_state):
+    home_dir, path_dir = tmp_path / "home", tmp_path / "path-bin"
     home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
     path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_missing_node(path_dir / "node")
+    prepare_log, brew_log = tmp_path / "runtime-prepare.log", tmp_path / "brew.log"
+    _write_fake_uv(path_dir / "uv", tmp_path / "uv-tool-bin-dir.txt")
+    _write_missing_node(path_dir / "node") if node_state == "missing" else _write_fake_node(path_dir / "node", version="v20.18.0")
     _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        f"""\
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "install" ] && [ "${{2:-}}" = "node" ]; then
-            cat > "{path_dir / 'node'}" <<'EOF'
-        #!/usr/bin/env bash
-        if [ "${1:-}" = "--version" ]; then
-            echo "v22.16.0"
-        else
-            echo "node"
-        fi
-        EOF
-            chmod +x "{path_dir / 'node'}"
-            exit 0
-        fi
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
+    _write_executable(path_dir / "brew", f'#!/usr/bin/env bash\necho "$*" >> "{brew_log}"\nexit 1\n')
+    env = {**os.environ, "HOME": str(home_dir), "PATH": os.pathsep.join([str(path_dir), "/usr/bin", "/bin"]), "VIBE_TEST_RUNTIME_PREPARE_LOG": str(prepare_log)}
     install_result = _install(env, cwd=tmp_path)
-
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Node.js installed successfully" in install_result.stdout
-    assert (path_dir / "node").exists()
-
-
-def test_install_script_replaces_node_below_show_runtime_floor(tmp_path):
-    home_dir = tmp_path / "home"
-    home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
-    path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_fake_node(path_dir / "node", version="v20.18.0")
-    _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        f"""\
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "install" ] && [ "${{2:-}}" = "node" ]; then
-            cat > "{path_dir / 'node'}" <<'EOF'
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "--version" ]; then
-            echo "v22.16.0"
-        else
-            echo "node"
-        fi
-        EOF
-            chmod +x "{path_dir / 'node'}"
-            exit 0
-        fi
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
-    install_result = _install(env, cwd=tmp_path)
-
-    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert subprocess.run(
-        [str(path_dir / "node"), "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip() == "v22.16.0"
-
-
-def test_install_script_continues_when_node_install_fails(tmp_path):
-    home_dir = tmp_path / "home"
-    home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
-    path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_missing_node(path_dir / "node")
-    _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        """\
-        #!/usr/bin/env bash
-        echo "brew install failed" >&2
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
-    install_result = _install(env, cwd=tmp_path)
-    version_result = _vibe_version(env)
-
-    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Continuing with Avibe installation" in install_result.stdout
-    assert "avibe-os installed successfully" in install_result.stdout
-    assert version_result.returncode == 0, version_result.stdout + version_result.stderr
-    assert "avibe-os 9.9.9" in version_result.stdout
+    assert not brew_log.exists() and "Installing Node.js" not in install_result.stdout and "install Node.js" not in install_result.stdout
+    assert prepare_log.read_text(encoding="utf-8").splitlines() == ["automatic=1 args=runtime prepare --strict"]
+    assert "avibe-os 9.9.9" in _vibe_version(env).stdout
 
 
 def test_installers_do_not_probe_or_install_external_office_converters():
@@ -1130,6 +1099,10 @@ def test_windows_installer_honors_configured_tool_bin_and_cross_volume_copy_fall
     assert '$env:Path = "$stableBin;$persistedPath"' in powershell
     assert "& $stableLauncher --help" in powershell
     assert 'Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")' in powershell
+    assert '$env:VIBE_RUNTIME_PREPARE_AUTOMATIC = "1"' in powershell
+    assert "Remove-Item Env:VIBE_RUNTIME_PREPARE_AUTOMATIC" in powershell
+    assert "Install-Node" not in powershell and "OpenJS.NodeJS.LTS" not in powershell
+    assert "after checking network access" not in powershell and "after checking network access" not in INSTALL_SCRIPT.read_text(encoding="utf-8")
     assert "Write-Host $activation.Output" in powershell
 
 

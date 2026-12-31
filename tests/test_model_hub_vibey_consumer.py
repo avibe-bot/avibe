@@ -1443,11 +1443,11 @@ async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(
         endpoint = selection_from_hop(hop).endpoint
         # The official endpoint takes the form it declares; a relay gets its own thoughts back as a list.
         assert endpoint.responses_reasoning == ("parts" if relay else "part")
-        # Not while the engine of the Avibe before still serves: it refuses the list.
-        monkeypatch.setattr(service.adapter, "predecessor_serves", True, raising=False)
+        # Not while an older engine serves: it refuses the list.
+        monkeypatch.setattr(service.adapter, "older_engine_serves", True, raising=False)
         before = selection_from_hop(await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-before")).endpoint
         assert before.responses_reasoning == (None if relay else "part")
-        monkeypatch.setattr(service.adapter, "predecessor_serves", False)
+        monkeypatch.setattr(service.adapter, "older_engine_serves", False)
         request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAIResponsesAdapter(client, gateway=True)
@@ -1689,6 +1689,8 @@ async def test_terminal_response_origin_follows_its_carrier(
         headers = {"Authorization": f"Bearer {launch.gateway_token}"}
         if backend == "vibey":
             headers.update(launch.gateway_request_metadata)
+        elif backend == "opencode" and launch.gateway_request_metadata:
+            headers["x-avibe-opencode-route"] = json.dumps(launch.gateway_request_metadata)
         elif launch.gateway_request_metadata:
             headers["x-codex-turn-metadata"] = json.dumps(launch.gateway_request_metadata)
         async with aiohttp.ClientSession() as client:
@@ -1717,10 +1719,6 @@ async def test_terminal_response_origin_follows_its_carrier(
             ([sources[0].id] if fallback else []) + ([] if failure == "pre_admission" else [source.id])
         )
         record = service.provenance.get(turn_id)
-        if backend == "opencode":
-            # The native shared server has no exact turn discriminator.
-            assert record is None
-            return
         _validate("turn-provenance.schema.json", record)
         assert record["outcome"] == ("exhausted" if failure == "exhaustion" else "failed_terminal")
         if cause == "upstream":

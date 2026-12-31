@@ -856,11 +856,14 @@ pub struct NativeClientConfig {
 }
 pub fn attach(
     app: &AppHandle,
-    config: NativeClientConfig,
+    mut config: NativeClientConfig,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     passkeys: Arc<dyn Passkeys>,
 ) -> Arc<Coordinator> {
+    if config.state.account.status == AccountStatus::SignedOut && config.record.account_id.is_some() {
+        config.state.account.restoring = true;
+    }
     let view = Arc::new(NativeView {
         app: app.clone(),
         bundle: config.bundle,
@@ -894,7 +897,11 @@ pub fn attach(
             passkeys,
             view.clone(),
         )
-        .with_browser(Arc::new(DefaultBrowser)),
+        .with_browser(Arc::new(DefaultBrowser))
+        .with_device({
+            let app = app.clone();
+            Arc::new(move |instance_id, origin| crate::device_description::device_cookie(&app, instance_id, origin))
+        }),
     );
     app.manage(Client {
         coordinator: coordinator.clone(),
@@ -1161,7 +1168,11 @@ pub(crate) fn window_destroyed(app: &AppHandle) {
         views.terminal = None;
     }
     {
+        let next = client.coordinator.state();
         let mut state = client.view.presentation.lock().expect("presentation");
+        if next.revision >= state.state.revision {
+            state.state = next;
+        }
         state.account = false;
         state.remote = None;
         state.staging = false;

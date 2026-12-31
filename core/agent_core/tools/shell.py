@@ -20,6 +20,9 @@ SHELL_ADVICE = "powershell (for example a short script)" if WINDOWS else "bash (
 #: Where a PowerShell job's command waits for the bootstrap, in the job directory.
 COMMAND_FILE = "command.ps1"
 
+#: What the bootstrap says first where a policy holds PowerShell back, for whoever has to know that nothing was run.
+BLOCKED = "The powershell tool cannot run here:"
+
 # Runs ``command.ps1`` (C-7 tools.md section 5). ConstrainedLanguage mode blocks the .NET calls it makes, so there it
 # says so and runs nothing. It is passed with ``-Command``, where Windows PowerShell
 # writes errors as text (with ``-EncodedCommand`` it writes them as CLIXML), so it holds no double quote,
@@ -38,7 +41,7 @@ COMMAND_FILE = "command.ps1"
 # ``continue`` outside any loop ends it.
 _BOOTSTRAP = """\
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    Write-Error -ErrorAction Continue -Message ('The powershell tool cannot run here: this PowerShell is in ' + \
+    Write-Error -ErrorAction Continue -Message ('""" + BLOCKED + """ this PowerShell is in ' + \
 $ExecutionContext.SessionState.LanguageMode + ' mode (an AppLocker or WDAC policy), which blocks the .NET calls the \
 tool needs to read and run the command. Nothing was run.')
     exit 1

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { startVisibleTicker } from './useVisibleNow';
 
 const REVEAL_AFTER_MS = 5000;
+const ENGINE_MISSING_LONG_WAIT_MS = 10 * 60 * 1000;
 /** As core/model_hub_progress.py says it in a chat app. */
 const MINUTES_FROM_SECONDS = 90;
 
@@ -11,7 +12,7 @@ type RecoveryProgress = {
   phase: 'waiting' | 'attempting';
   startedAt: number;
   nextEligibleAt: number | null;
-  engineMissing: boolean;
+  engine: 'missing' | 'no room' | null;
 };
 
 function utcTimestamp(value: unknown): number | null {
@@ -36,7 +37,7 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
     if (startedAt === null || windowEnd === null || windowEnd < startedAt) continue;
     // One label follows the oldest pending request, independent of array order.
     // Source and reason are diagnostic fields and never participate in display text,
-    // but for the one thing no provider has to do with: the engine still being fetched.
+    // but for the one thing no provider has to do with: the engine still being fetched, or finding no room.
     if (!selected || startedAt < selected.startedAt
       || (startedAt === selected.startedAt && entry.request_id < selected.requestId)) {
       selected = {
@@ -44,7 +45,7 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
         phase: entry.phase,
         startedAt,
         nextEligibleAt: utcTimestamp(entry.next_eligible_at),
-        engineMissing: entry.reason === 'engine_missing',
+        engine: entry.reason === 'engine_missing' ? 'missing' : entry.reason === 'engine_has_no_room' ? 'no room' : null,
       };
     }
   }
@@ -76,8 +77,16 @@ export function useModelHubRecovery(snapshot: unknown, working: boolean): {
   if (!recovery || now - recovery.startedAt < REVEAL_AFTER_MS) {
     return { active: recovery !== null, label: null };
   }
-  if (recovery.engineMissing) {
-    return { active: true, label: t('chat.modelRecovery.engineMissing') };
+  if (recovery.engine === 'no room') {
+    return { active: true, label: t('chat.modelRecovery.engineHasNoRoom') };
+  }
+  if (recovery.engine) {
+    return {
+      active: true,
+      label: now - recovery.startedAt >= ENGINE_MISSING_LONG_WAIT_MS
+        ? t('chat.modelRecovery.engineMissingLong')
+        : t('chat.modelRecovery.engineMissing'),
+    };
   }
   if (recovery.phase === 'attempting') {
     return { active: true, label: t('chat.modelRecovery.attempting') };

@@ -95,7 +95,7 @@ def test_ra_tq_025_diag_rejects_non_loopback_metrics_url(monkeypatch) -> None:
         called = True
         raise AssertionError("request should not be made")
 
-    monkeypatch.setattr(cloudflare_network.requests, "get", unexpected_get)
+    monkeypatch.setattr(cloudflare_network, "local_get", unexpected_get)
 
     assert cloudflare_network.tunnel_edge_ips("http://203.0.113.10:9090") == []
     assert called is False

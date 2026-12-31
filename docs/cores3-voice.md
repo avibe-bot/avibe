@@ -56,6 +56,11 @@ your original words to the partner and skips the spoken acknowledgment for
 that handoff. Any later reply follows the usual playback rules. Saying one
 of these phrases does not guarantee that earlier work stops.
 
+Avibe can keep a small local copy of fixed handoff, retry and completion audio.
+Before replaying it, Avibe checks the current voice and access with the cloud.
+This can save synthesis time, but still requires a connection. Your questions,
+partner replies and device control results are never part of this cache.
+
 Each capture gets one audio envelope, with at most two complete sentences
 and 120 characters total. Avibe does not cut off an answer's final number,
 negation or outcome to make it fit. Replies that cannot fit safely remain

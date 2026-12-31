@@ -6,7 +6,7 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
   DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
@@ -62,6 +62,39 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
   }
 }
 
+/** What the instance wrote down when a device first came (`first_seen`, and the device behind the mail's link). */
+export function recordFromWire(raw: unknown): DeviceRecord | undefined {
+  const row = record(raw);
+  const at = instant(row.at);
+  if (!at) return undefined;
+  const yes = record(row.yes);
+  return {
+    at,
+    country: text(row.country),
+    ip: text(row.ip),
+    seen: row.via === 'direct' || row.via === 'tunnel' ? row.via : undefined,
+    ...(row.recorded === false ? { recorded: false as const } : {}),
+    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' ? { yes: { by: yes.by } } : {}),
+  };
+}
+
+/** A device that signed in and waits for a yes (`waiting` of `/api/devices` and `/api/devices/waiting`). */
+export function waitingFromWire(raw: unknown): Device | null {
+  const row = record(raw);
+  const id = text(row.id);
+  const until = instant(row.until);
+  if (!id || !until) return null;
+  const group = row.group === 'mine' ? 'mine' as const : 'others' as const;
+  const account = text(record(row.account).email);
+  const kind = KINDS[String(row.kind)] ?? OTHER_KIND;
+  return {
+    id, group, kind: kind.kind, name: text(row.display_name) ?? null, client: { kind: kind.client }, functions: [], account,
+    person: group === 'others' ? account : undefined, record: recordFromWire(row.first_seen), waiting: { until },
+  };
+}
+
+export const deviceKindFromWire = (kind: unknown): DeviceKind => (KINDS[String(kind)] ?? OTHER_KIND).kind;
+
 /** A kind this page does not know is still a device that can open this Avibe: it is listed plainly. */
 const OTHER_KIND = { kind: 'other', client: 'other' } as const;
 
@@ -93,6 +126,7 @@ export function deviceFromWire(raw: unknown, listed?: Device['group']): Device |
     account: text(record(row.account).email),
     person: group === 'others' ? text(record(row.account).email) : undefined,
     pushOnly: row.push_only === true || undefined,
+    record: recordFromWire(row.first_seen),
     // The instance's own answer, on the host row only, and only an exact `true` or `false`: null
     // (not known, or not Avibe's to close) and a missing field both leave the row silent.
     networkOpen: id === 'host' && kind.kind === 'host' && typeof row.network_open === 'boolean' ? row.network_open : undefined,
@@ -177,6 +211,8 @@ function deviceClearActionFromWire(raw: unknown): DeviceClearAction | null {
 
 export type DevicesSnapshot = {
   devices: Device[];
+  /** Whether new devices need a yes, and whether this viewer may turn that on and off. */
+  guard?: { on: boolean; canChange: boolean };
   unlinkedHealth: UnlinkedHealth[];
   signedOut: SignedOutDevice[];
   bulk: 'other_sessions' | 'all_remote' | null;
@@ -190,6 +226,8 @@ export type DevicesSnapshot = {
   deviceChannelWait?: DeviceChannelWait;
   /** True only on a quiet home left unmoved at its start (`device_channel_restart`): one restart links a phone. */
   deviceChannelRestart?: true;
+  /** True only when another copy of this Avibe took over tunnel renewal (`tunnel_renewed_elsewhere`, owner only). */
+  tunnelRenewedElsewhere?: true;
   /** Optional device-storage readiness (`device_storage` of `GET /api/devices`). */
   deviceStorage?: DeviceStorageState;
   /** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
@@ -228,13 +266,17 @@ export function unbindFromWire(raw: unknown): UnbindReport | undefined {
 
 export function devicesFromWire(raw: unknown): DevicesSnapshot {
   const body = record(raw);
-  const devices = (['mine', 'others', 'unattributed'] as const)
-    .flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group)))
-    .filter((each): each is Device => each !== null);
+  const devices = [
+    // Who waits for an answer stands first in its list.
+    ...list(body.waiting).map(waitingFromWire),
+    ...(['mine', 'others', 'unattributed'] as const).flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group))),
+  ].filter((each): each is Device => each !== null);
+  const guard = record(body.guard);
   const deviceChannelWait = deviceChannelWaitFromWire(body.device_channel_wait);
   const deviceStorage = deviceStorageFromWire(body.device_storage);
   return {
     devices,
+    ...(typeof guard.on === 'boolean' ? { guard: { on: guard.on, canChange: guard.can_change === true } } : {}),
     unlinkedHealth: list(body.unlinked_health).flatMap((each) => {
       const row = record(each);
       const id = text(row.pairing_id);
@@ -247,6 +289,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     unbind: unbindFromWire(body.unbind),
     ...(deviceChannelWait ? { deviceChannelWait } : {}),
     ...(body.device_channel_restart === true ? { deviceChannelRestart: true as const } : {}),
+    ...(body.tunnel_renewed_elsewhere === true ? { tunnelRenewedElsewhere: true as const } : {}),
     ...(deviceStorage ? { deviceStorage } : {}),
     deviceClearAction: deviceClearActionFromWire(body.device_clear_action),
   };
@@ -259,12 +302,25 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
   const at = instant(row.at);
   if (!id || !at) return null;
   const deviceId = text(row.device_id);
-  const base = { id, at, deviceId, device: nameOf(deviceId) };
+  // The log itself keeps the name of a device that has left the list.
+  const base = { id, at, deviceId, device: nameOf(deviceId) ?? text(row.name) ?? null };
   switch (row.kind) {
     case 'signedIn':
       return { ...base, event: { kind: 'signedIn' } };
+    case 'firstSignedIn':
+    case 'asked':
+      return { ...base, event: { kind: row.kind, country: text(row.country), ip: text(row.ip) } };
+    case 'letIn':
+    case 'keptOut':
+    case 'guardOn':
+    case 'guardOff': {
+      const actor = text(row.actor_device_id);
+      if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
+      return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
+    }
     case 'signedOut': {
       const actor = text(row.actor_device_id);
+      if (actor === 'link') return { ...base, event: { kind: 'signedOut', link: true } };
       return { ...base, event: { kind: 'signedOut', actor: actor ? nameOf(actor) : null } };
     }
     case 'healthRead': {
@@ -288,6 +344,25 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
 
 // ── /api/remote-access/status ───────────────────────────────────────────────────────────────────
 
+/** True only when backend status explicitly confirms every tracked connector slot is stopped. */
+export function connectorConfirmedStopped(status: RemoteAccessStatus | null | undefined): boolean {
+  return Boolean(
+    status
+    && status.connector_presence === 'stopped'
+    && !status.running
+    && status.pid_state !== 'unknown',
+  );
+}
+
+/** True when backend reports a non-stopped connector presence (`running`, `unknown`, or any newer/unreadable value). */
+export function connectorPresenceNotStopped(status: RemoteAccessStatus | null | undefined): boolean {
+  return Boolean(
+    status
+    && status.connector_presence !== undefined
+    && status.connector_presence !== 'stopped',
+  );
+}
+
 /**
  * The tunnel, said only as strongly as the status supports. "Not connected" needs evidence that
  * there is no connection: the connector is not running, it registered none while its metrics were
@@ -300,7 +375,10 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
  */
 export function tunnelFromStatus(status: RemoteAccessStatus | null, now: number = Date.now(), justStarted = false): TunnelStatus {
   if (!status || !status.paired || status.pid_state === 'unknown') return { state: 'unknown' };
-  if (!status.running) return { state: 'down' };
+  if (!status.running) {
+    if (connectorPresenceNotStopped(status)) return { state: 'unknown' };
+    return { state: 'down' };
+  }
   const quality = status.tunnel_quality;
   if (!quality) return { state: justStarted ? 'connecting' : 'unknown' };
   if (!(now - Date.parse(quality.sampled_at) <= 150_000)) return { state: 'unknown' };
@@ -605,10 +683,18 @@ export function rebindFromWire(raw: unknown): RebindState {
     }
     case 'bound':
     case 'binding_rejected': {
+      const rejected = body.binding_state === 'binding_rejected';
       if (body.next_action === 'confirm_as_new' && (reason === 'predecessor_unrecoverable' || reason === 'other_account')) {
-        return { state: 'asNewOffered', reason, hint: reason === 'other_account' ? text(attempt.owner_hint) : undefined };
+        return {
+          state: 'asNewOffered',
+          reason,
+          hint: reason === 'other_account' ? text(attempt.owner_hint) : undefined,
+          ...(rejected ? { rejected: true } : {}),
+        };
       }
-      if (body.unavailable_reason === 'operation_in_progress') return { state: 'busy' };
+      if (body.unavailable_reason === 'operation_in_progress') {
+        return rejected ? { state: 'busy', rejected: true } : { state: 'busy' };
+      }
       const attemptCode = attempt.state === 'error' ? text(attempt.code) : undefined;
       // A refusal with a reason this page knows keeps its sentence; one that needs a qualifying
       // reason it lacks (`installation_unverified` with nothing offered) is said as unexplained.
@@ -618,7 +704,8 @@ export function rebindFromWire(raw: unknown): RebindState {
         : undefined;
       return {
         state: 'ready',
-        rejected: body.binding_state === 'binding_rejected' || undefined,
+        rejected: rejected || undefined,
+        tunnelRenewedElsewhere: (!rejected && body.tunnel_renewed_elsewhere === true) || undefined,
         tunnelRunning: body.connector_still_running === true || undefined,
         replayRefused: reason === 'issuer_replay_refused' || undefined,
         refusal,

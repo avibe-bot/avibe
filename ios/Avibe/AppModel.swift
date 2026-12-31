@@ -414,6 +414,9 @@ final class AppModel: ObservableObject {
     /// path controller: no `direct` capability, no listener, no route write,
     /// no event, and runtimes open exactly as they did before.
     private let directTransport: DirectTransporting?
+    /// The App's kept transport keys (`DirectHomeKeys`), when this build has
+    /// a direct transport that uses them. Nil in the test host.
+    private let directHomeKeys: DirectHomeKeys?
     /// How long a recovery of the listener goes on silently, with the thin
     /// line, before the message with Retry.
     private let listenerRecoveryPatience: Duration
@@ -621,6 +624,8 @@ final class AppModel: ObservableObject {
         onHealthAccountEvent: { [weak self] event in
             self?.healthSync?.accountEvent(event)
             self?.deviceLinkAccountEvent(event)
+            // The kept transport keys follow the account too.
+            self?.directHomeKeys?.accountEvent(event)
         },
         onPreparePushLogout: { [weak self] reason in
             // Signing out or another account: the badge counted this
@@ -903,6 +908,7 @@ final class AppModel: ObservableObject {
         controlPlane: MobileControlPlaneConfiguration =
             MobileControlPlaneConfiguration(),
         directTransport: DirectTransporting? = nil,
+        directHomeKeys: DirectHomeKeys? = nil,
         listenerRecoveryPatience: Duration = .seconds(10),
         pushKeychain: PushKeychainStoring = PushKeychainStore(),
         pushGenerationStore: PushGenerationStoring =
@@ -932,6 +938,7 @@ final class AppModel: ObservableObject {
         startsAtLaunch: Bool = true
     ) {
         self.deviceChannelEnabled = deviceChannelEnabled
+        self.directHomeKeys = directHomeKeys
         self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
         self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
         self.deviceResultStore = deviceResultStore
@@ -1487,14 +1494,30 @@ final class AppModel: ObservableObject {
             if request.params.count == 1, request.params["sessionId"] is NSNull {
                 await turnActivities.observe(nil)
             } else {
-                guard request.params.count == 4,
+                let allowedKeys: Set<String> = ["sessionId", "agentName", "sessionTitle", "running", "partner", "avatar"]
+                guard (4...6).contains(request.params.count),
+                      Set(request.params.keys).isSubset(of: allowedKeys),
                       let sessionID = request.params["sessionId"] as? String, !sessionID.isEmpty, sessionID.count <= 256,
                       let name = request.params["agentName"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       request.params["sessionTitle"] is String || request.params["sessionTitle"] is NSNull,
                       let running = request.params["running"] as? NSNumber,
                       CFGetTypeID(running) == CFBooleanGetTypeID() else { throw NativeBridgeError.invalidRequest }
-                await turnActivities.observe(.init(sessionID: sessionID, agentName: name,
-                    sessionTitle: request.params["sessionTitle"] as? String, running: running.boolValue, target: target))
+                var partner = false
+                if let rawPartner = request.params["partner"] {
+                    guard let boolVal = rawPartner as? NSNumber,
+                          CFGetTypeID(boolVal) == CFBooleanGetTypeID() else { throw NativeBridgeError.invalidRequest }
+                    partner = boolVal.boolValue
+                }
+                let avatar = try Self.parseObservationAvatar(request.params["avatar"])
+                await turnActivities.observe(.init(
+                    sessionID: sessionID,
+                    agentName: name,
+                    sessionTitle: request.params["sessionTitle"] as? String,
+                    running: running.boolValue,
+                    target: target,
+                    partner: partner,
+                    avatar: partner ? avatar : nil
+                ))
             }
             return ["ok": true]
         case .liveActivityOpenSettings:
@@ -1502,6 +1525,30 @@ final class AppModel: ObservableObject {
             await UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
             return ["ok": true]
         default: throw NativeBridgeError.unsupported
+        }
+    }
+
+    private static func parseObservationAvatar(_ raw: Any?) throws -> TurnActivityCoordinator.ObservationAvatar? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let dict = raw as? [String: Any],
+              let kind = dict["kind"] as? String else { throw NativeBridgeError.invalidRequest }
+        switch kind {
+        case "mascot":
+            guard dict.count == 1 else { throw NativeBridgeError.invalidRequest }
+            return .mascot
+        case "emoji":
+            guard dict.count == 3,
+                  let emoji = dict["emoji"] as? String, !emoji.isEmpty, emoji.utf8.count <= 32,
+                  let hueNum = dict["hue"] as? NSNumber,
+                  CFGetTypeID(hueNum) != CFBooleanGetTypeID() else { throw NativeBridgeError.invalidRequest }
+            return .emoji(emoji, hue: hueNum.intValue)
+        case "image":
+            guard dict.count == 2,
+                  let url = dict["url"] as? String,
+                  url.hasPrefix("/"), !url.hasPrefix("//"), url.count <= 512 else { throw NativeBridgeError.invalidRequest }
+            return .imageURL(url)
+        default:
+            throw NativeBridgeError.invalidRequest
         }
     }
 

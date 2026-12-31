@@ -187,7 +187,7 @@ Unix seconds are JSON integers in [1600000000, 4102444800]. The token must match
 - `apns-push-type: liveactivity`
 - `apns-topic: <installation.topic>.push-type.liveactivity`, derived from the installation's already-allowed topic (no new configuration)
 - `apns-priority`: the body's priority
-- `apns-expiration`: `timestamp + 3600` for an update, `timestamp + 14400` for an end
+- `apns-expiration`: `timestamp + 3600` for an update, `timestamp + 43200` (12 hours, matching iOS's 8 h active + 4 h Lock Screen ceiling) for an end
 - no `apns-collapse-id`
 - body, compact JSON in this key order: `{"aps":{"timestamp","event","content-state":{"phase","startedAt"[,"endedAt"],"confirmedAt"}, "stale-date" | "dismissal-date"[, "alert"]}}`. `alert` is exactly `{"title":{"loc-key":"AVIBE_LIVE_ACTIVITY_NEEDS_YOU_TITLE"},"body":{"loc-key":"AVIBE_LIVE_ACTIVITY_NEEDS_YOU_BODY"},"sound":"default"}`. This is the ActivityKit alert shape, not the legacy flat `title-loc-key` form: `title` and `body` are objects with `loc-key`, and `sound` sits inside `alert`. That is how Apple's ActivityKit push article shows it (["Starting and updating Live Activities with ActivityKit push notifications"](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications), update and start payload examples).
 
@@ -285,3 +285,23 @@ A row is `tracking`, `ended`, or `stopped`. This table is the whole row lifecycl
 Amendment 1 adds: any in-conversation entry, hint, or toast; starting a Turn the person is not viewing when they leave; following a Turn into another conversation.
 
 push-to-start, frequent updates (`NSSupportsLiveActivitiesFrequentUpdates`), several Turns at once, approving on the Lock Screen, step counts, percentages or ETAs, following a session rename, and tracking Tasks, Watches, or PRs.
+
+## 7. Amendment 2 — Partner conversation cards (2026-12-31)
+
+A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner by its Session ID (`partner:<person>`), never by a single Turn, queue, or stretch name:
+
+- **Who sees it:** Partner Live Activity access requires authority to read that partner's **main chat** (`project_access_service.can_read_partner_topic` + main-chat `get_session`), enforced on HTTP reads/writes and before every publish. Viewing a topic through Project history alone never grants a card. When a partner is removed or a user's authority is lowered/revoked, the publisher sends an immediate-dismiss `end` push (`phase: "done"`, `dismiss_at = ended_at`) — overriding even an unsent `failed`/`stopped` end and its retry delay — so the Lock Screen card ends instead of merely stopping updates; sign-out on the phone ends all cards locally immediately.
+- **Busy check (two bounded indexed queries, no history walk):**
+  1. Active/starting Turn (narrow 4-column query on the unique partial index `uq_session_turns_live_session`, `LIMIT 1`).
+  2. Runnable live/queued delivery on `ix_message_deliveries_session_order` (keyset-paged in batches of 50 up to 1,000 rows, skipping explicit-Retry holds and non-outage parked carries; if 1,000 excluded rows sit ahead without reaching runnable work, logs one warning and reports busy unknown = no card).
+- **Discovery (`GET /turn?scope=partner`):** Returns `{turn_id: "partner:<person>", phase, started_at, confirmed_at, partner: true}` when busy right now, else `409 no_active_turn`. Legacy callers omitting `scope=partner` and temporary Agents keep `active`-only real Turn admission unchanged.
+- **Registration (`PUT`, `scope: "partner"`):** Authority resolution and busy check run in a `BEGIN DEFERRED` read snapshot before the short `BEGIN IMMEDIATE` writer transaction (which checks only push enrollment and tracking row state). Accepted when busy now or newest Turn ended `< 20 s` ago (not `person_stop`); refused (`409 turn_not_active`, no `activity`) otherwise. An older request (`requested_at`) never replaces a newer tracking card on the same push registration.
+- **Tick & ending (`last_busy_at` and `last_turn_id` columns on `live_activity_trackings`):**
+  - Busy -> `last_busy_at = now`.
+  - Not busy -> inspect only the newest Turn (`ix_session_turns_session_created`, 1 row): fold `min(terminal_at, now)` into `last_busy_at` the **first time** that terminal Turn is seen and remember its id in `last_turn_id` (so short work between ticks counts once, and a future `terminal_at` after a backward clock step never keeps moving `last_busy_at` forward on later ticks). A future `last_busy_at` is pulled back to `now`.
+  - User-pressed Stop (`person_stop`) with nothing else waiting -> ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`).
+  - Quiet for `>= 20 s` (`now - last_busy_at >= 20`) -> ends with the newest Turn's outcome (`completed` or queue-only -> `done`, `dismiss_at = ended_at` immediate dismissal; `failed`/`not_written` -> `failed`, `dismiss_at = ended_at + 3600`; `canceled` -> `stopped`, `dismiss_at = ended_at + 3600`).
+  - 8-hour ceiling (`now >= expires_at - 60`) -> immediate-dismiss `done` push.
+  - Home gone for good -> card turns 「可能不是最新」 at `staleDate` (`confirmedAt + 40 min`) and is ended by iOS ActivityKit at 8 hours active (up to 4 more hours on the Lock Screen, 12 hours max; Apple, "Displaying live data with Live Activities").
+- **Phone-side swipe suppression:** On iOS, when a partner card is found missing or dismissed, the App always leases background time and queries `GET /<activity_id>` before removing the ledger row or assuming a swipe: `tracking` or `404` suppresses `(accountID, instanceOrigin, partner:<person>)` for **1 hour** (sending `DELETE dismissed` on `tracking`), whereas `ended`/`stopped` removes the row with no suppression, and offline/no answer leaves the row for the next foreground without suppressing. Replaced, refused PUT, token timeout, setting toggle, and home-ended cards never suppress.
+- **No chat titles on Lock Screen:** New cards for both partners and temporary Agents omit `sessionTitle` (never entering `TurnActivityAttributes` or ActivityKit's payload); `sessionTitle` remains decodable on `TurnActivityAttributes` solely for cards started by older App builds. This rule replaces the earlier session-title lines in §1 (line 24), §2.1 (lines 40 and 50), and §2.4 (line 130).

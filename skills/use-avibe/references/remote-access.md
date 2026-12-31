@@ -2,14 +2,10 @@
 
 ### Remote access (Avibe Cloud)
 
-These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web UI to other devices. They are paired with the `remote_access.vibe_cloud` block under `/api/config`.
+These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web UI to other devices. They are paired with the `remote_access.vibe_cloud` block under `/api/config`. None of them binds a computer: that is the user's own step, see [Bind Avibe Cloud remote access](#bind-avibe-cloud-remote-access).
 
 - `GET /api/remote-access/status`
   - returns `enabled`, `paired`, `public_url`, `running` (tunnel up), `pid`, `pid_state`, plus `binary_found` / `binary_path` / `binary_version` for the resolved `cloudflared` executable. Use `running: true` to assert the tunnel is up.
-- `POST /api/remote-access/vibe-cloud/pair`
-  - only for a key the user already has; never ask for one. To bind a computer, see [Bind Avibe Cloud remote access](#bind-avibe-cloud-remote-access)
-  - payload: `{"pairing_key": "vrp_..."}`
-  - exchanges the one-time key for an OIDC client, tunnel token, and persists the full `remote_access.vibe_cloud` block; on success Avibe launches the cloudflared tunnel
 - `POST /api/remote-access/start`
   - payload: `{}`
   - starts the cloudflared tunnel using the persisted binding config
@@ -62,3 +58,7 @@ Treat a pairing key, the tunnel token, instance secret, and session secret as op
 When `vibe remote status` prints a `Binding:` line (or `binding_state` in `--json`), or `vibe remote start` says avibe.bot is refusing this computer's binding, the binding needs the user at that computer. You cannot do it for them: `vibe remote rebind` asks its questions at a terminal and refuses an Agent, a Task, a script or a pipe.
 
 Tell the user to run `vibe remote rebind` by hand in a terminal on that computer (an SSH session works), and that it explains both ways before it changes anything: binding the same Avibe again in a browser at the computer's own address, or binding it as a new computer. Do not edit `remote_access` config or files under `state/` to work around a refused binding, and do not pair over it with a key.
+
+### A new device that waits to be confirmed
+
+With "New devices need my confirmation" on (Settings > Devices, off by default), a device that signs in for the first time waits on a page until the user confirms it: on a device already confirmed, on the computer that runs Avibe (open Avibe there), or with `vibe remote allow` in its terminal. `vibe remote status` says how many wait. You cannot answer or turn the switch for them; tell them where to.

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const RECEIPT = 'r'.repeat(43);
 const NEW_ORIGIN = 'https://new-app.avibe.bot';
+const CARRY = `${'a'.repeat(32)}.1798704600.${'c'.repeat(43)}`;
 
 function seedDatabase(name: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -104,6 +105,13 @@ afterEach(() => {
 });
 
 describe('a page on a retired address', () => {
+  it('takes the pass of its device along, so that it is no new device there', async () => {
+    const address = await load();
+    address.handleAddressRetiredFrame(JSON.stringify({ moved_to: NEW_ORIGIN, carry: CARRY }));
+    await address.leaveRetiredAddress(null);
+    expect(replaced).toEqual([`${NEW_ORIGIN}/auth/login?next=%2Fsessions%2Fabc&carry=${CARRY}`]);
+  });
+
   it('empties its origin, reports its receipt, then goes to the new address with the path only', async () => {
     const address = await load();
     address.rememberAddressReceipt(RECEIPT);
@@ -217,7 +225,7 @@ describe('a page on a retired address', () => {
 
   it('is sent only to a managed origin, whatever a frame says', async () => {
     const address = await load();
-    address.handleAddressRetiredFrame(JSON.stringify({ moved_to: 'https://evil.example/', receipt: RECEIPT }));
+    address.handleAddressRetiredFrame(JSON.stringify({ moved_to: 'https://evil.example/', receipt: RECEIPT, carry: CARRY }));
     await address.leaveRetiredAddress(null);
     expect(replaced).toEqual(['/']);
     expect(fetchCalls[0].init.body).toBe(RECEIPT);

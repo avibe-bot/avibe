@@ -393,6 +393,24 @@ jobs:
           name: model-hub-engine-untrusted-assets
           path: ${{ runner.temp }}/candidate-assets
 
+      # A client that cannot read one entry refuses the whole list, withdrawals included. The tests below hand the
+      # engine over directly, so only this asks the released Avibe's own reader.
+      - name: Let the released Avibe read the candidate's manifest itself
+        shell: bash
+        env:
+          WHEEL: ${{ steps.released.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          manifest="$PWD/patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG/model-hub-engine-manifest.json"
+          cd "$RUNNER_TEMP"
+          python3 - "$WHEEL" "$manifest" <<'EOF'
+          import pathlib, sys
+          sys.path.insert(0, sys.argv[1])
+          from core import model_hub_engine_manifest as reader
+          assert reader.__file__.startswith(sys.argv[1]), reader.__file__
+          print("read as", reader.parse_release_manifest(pathlib.Path(sys.argv[2]).read_bytes()).asset_release_tag)
+          EOF
+
       - name: Point the released Avibe at the exact candidate bytes
         shell: bash
         run: |

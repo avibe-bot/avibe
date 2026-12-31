@@ -5,17 +5,27 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import inspect
 
 from core import device_channel_release, inbox_events
 from core.handlers import device_schedule as schedule, devices
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_legacy_attach as attach, device_registry
 from storage.db import get_cached_sqlite_engine
+from storage.models import metadata, remote_known_devices, remote_new_device_mails
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, write
 from tests.test_device_channel_service import candidate
 from tests.test_device_legacy_cut import released_home
 from vibe.authorization import AuthorizationContext
+
+
+def registry_of_today(engine=None):
+    """The home stands at the cut, and these units write through the registry of today: with what 0165 adds."""
+    with (engine or get_cached_sqlite_engine()).begin() as conn:
+        metadata.create_all(conn, tables=[remote_known_devices, remote_new_device_mails])
+        if 'detail' not in {column['name'] for column in inspect(conn).get_columns('device_activity_events')}:
+            conn.exec_driver_sql('ALTER TABLE device_activity_events ADD COLUMN detail TEXT')
 
 
 def signin(sid, now, *, installation=None, previous=None):
@@ -47,6 +57,7 @@ def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_ho
         opts = ['--'+path]
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*opts)
     source = seal_home()
+    registry_of_today()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     engine, now = get_cached_sqlite_engine(), int(time.time())
     if path=='promotion_after_seal':
@@ -144,6 +155,7 @@ def test_first_foreground_operation_serializes_publication(tmp_path, monkeypatch
     from config.v2_config import V2Config
     V2Config.default().save()  # configuration of the disposable predecessor, never the desktop's
     src = seal_home()
+    registry_of_today()
     engine,now=get_cached_sqlite_engine(),int(time.time())
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     monkeypatch.setattr(inbox_events,'is_controller_process',lambda: True)

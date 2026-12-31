@@ -5,6 +5,7 @@ from argparse import Namespace
 import json
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -823,6 +824,178 @@ async def test_failed_start_rolls_back_and_older_fifo_fence_is_not_bypassed(mail
     await handler.process(item)
     assert [r["dispatch_text"] for r in _rows(store.engine)] == ["older"]
     assert not _items(handler)
+
+
+SOURCE = SimpleNamespace(protocol="anthropic", supply_channel="hub")
+
+
+def _models(handler, *sources):
+    """The Model Hub as the page leaves it: with no source nobody can run."""
+    hub = V2Config.default().model_hub
+    hub.enabled, hub.sources = True, list(sources)
+    handler.manager.controller.model_hub_service = SimpleNamespace(store=SimpleNamespace(load=lambda: hub))
+
+
+def _refuse(manager, turn, reason="model_supply_refusal"):
+    from core.session_turns import SETTLED_BY_NO_TERMINAL_RESULT
+
+    assert manager._settle_durable_prewrite_failure(
+        turn, outcome=SETTLED_BY_NO_TERMINAL_RESULT, failure_evidence={"reason": reason, "requires_explicit_retry": True})["changed"]
+
+
+async def test_a_mailbox_opened_before_there_is_a_model_tells_its_partner_once_there_is_one(mailbox):
+    """A refused notice would stand in front of every later letter, and the mailbox would look right and wake nobody."""
+    store, handler = mailbox
+    _models(handler)
+    with store.engine.begin() as conn:
+        mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+    _send(store)
+    assert not _items(handler) and not _rows(store.engine)
+    with store.engine.connect() as conn:  # Nothing is lost: both are still owed.
+        assert conn.scalar(mail_lines.pending("bob")) and _owed(conn, "bob")
+    _models(handler, SOURCE)
+    turn = await _accept_notice(store, handler, expected="You have a mailbox now: bob@home.")
+    await _stop_notice(handler, turn)
+    await _accept_notice(store, handler, expected=mail_notice_text(1))
+
+
+async def test_what_is_owed_waits_while_nobody_can_tell_whether_there_is_a_model(mailbox, caplog):
+    store, handler = mailbox
+
+    def unreadable():
+        raise OSError("settings")
+
+    _send(store)
+    handler.manager.controller.model_hub_service = SimpleNamespace(store=SimpleNamespace(load=unreadable))
+    assert not _items(handler) and not _items(handler)
+    assert caplog.text.count("Mail notices wait") == 1
+    _models(handler, SOURCE)
+    assert _items(handler)
+
+
+async def _refused(store, handler):
+    """What goes out next is refused for want of a model, as up to 3.3.0. The delivery that stands in front from then on."""
+    await handler.process(_items(handler)[0])
+    sent, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    _refuse(handler.manager, sent["turn_id"])
+    return sent
+
+
+async def _opened_without_a_model(store, handler, *more):
+    """A mailbox opened first and its line refused; then the update to this version, whose lane begins anew."""
+    with store.engine.begin() as conn:
+        mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+        for line in more:
+            mail_lines.enqueue(conn, "bob", line)
+    return await _refused(store, handler), MailNoticeHandler(handler.manager)
+
+
+@pytest.mark.parametrize("beside", ["nothing", "letters", "a line that waited behind it", "a later line"])
+async def test_a_line_refused_before_there_was_a_model_is_taken_back_once(mailbox, beside):
+    store, handler = mailbox
+    first, handler = await _opened_without_a_model(store, handler, *(["Told next."] if beside == "a line that waited behind it" else []))
+    if beside == "letters":
+        _send(store), _send(store)
+    elif beside == "a later line":
+        with store.engine.begin() as conn:
+            mail_lines.enqueue(conn, "bob", "Told later.")
+    _models(handler)
+    assert not _items(handler) and not _items(handler)  # Still no model.
+    _models(handler, SOURCE)
+    second = await _refused(store, handler)
+    assert second["id"] != first["id"] and second["dispatch_text"] == first["dispatch_text"]  # In its old place, before what came later.
+    assert {row["id"]: row["state"] for row in _rows(store.engine)} == {first["id"]: "retired", second["id"]: "queued"}
+    assert not _items(handler) and not _items(MailNoticeHandler(handler.manager))  # Never a second time by itself, not after a restart either.
+    assert (await handler.manager.send_now("ses_bob", expected_delivery_id=second["id"]))["status"] == "claimed"  # That is his.
+
+
+@pytest.mark.parametrize("he", ["sends", "takes it back"])
+async def test_a_line_refused_behind_his_own_refused_message_goes_out_once_that_is_settled(mailbox, he):
+    """3.3.0 without a model: the mailbox opened, and a message typed. After the update his message waits for him, and ours for his."""
+    store, handler = mailbox
+    manager = handler.manager
+    first, handler = await _opened_without_a_model(store, handler)
+    his = await manager.deliver(DeliveryRequest("ses_bob", "p1", content="his own words"))
+    _refuse(manager, his.turn_id)
+    for _ in range(3):
+        assert not _items(handler)  # Nothing passes his message, and nothing is sent for him.
+    if he == "sends":
+        assert (await manager.send_now("ses_bob", expected_delivery_id=his.delivery_id))["status"] == "claimed"
+        turn, = [row["turn_id"] for row in _rows(store.engine) if row["id"] == his.delivery_id]
+        _accept(manager, _context("ses_bob"), turn)
+        assert not _items(handler)
+        await _stop_notice(handler, turn)
+    else:
+        with store.engine.begin() as conn:
+            assert manager._retire_delivery_not_written(conn, "ses_bob", his.delivery_id, reason="user_removed")
+    turn = await _accept_notice(store, handler, expected=first["dispatch_text"])  # The same lane, with no restart and no letter.
+    await _stop_notice(handler, turn)
+    assert not _items(handler) and len(_rows(store.engine)) == 3  # His, ours as it was refused, and the one that went out.
+
+
+async def test_a_refused_count_is_taken_back_and_says_what_is_unread_by_then(mailbox):
+    store, handler = mailbox
+    _send(store)
+    old = await _refused(store, handler)
+    _send(store)
+    turn = await _accept_notice(store, handler, expected=mail_notice_text(2))
+    assert {row["state"] for row in _rows(store.engine) if row["id"] == old["id"]} == {"retired"}
+    await _stop_notice(handler, turn)
+    assert not _items(handler)
+
+
+async def test_a_refused_count_whose_letters_are_read_by_then_says_nothing_more(mailbox):
+    store, handler = mailbox
+    _send(store)
+    old = await _refused(store, handler)
+    assert _read_letters(store, "bob")
+    handler = MailNoticeHandler(handler.manager)
+    item, = _items(handler)  # It still stands in front.
+    await handler.process(item)
+    assert {row["id"]: row["state"] for row in _rows(store.engine)} == {old["id"]: "retired"} and not _items(handler)
+    _send(store)
+    await _accept_notice(store, handler, expected=mail_notice_text(1))
+
+
+@pytest.mark.parametrize("count, unfetched", [(1, 0), (12, 0), (0, 1), (3, 2)])
+def test_a_count_is_told_from_a_line(count, unfetched):
+    from core.agent_input import counts_letters
+    from core.mail_own import NOT_HIS
+
+    assert counts_letters(mail_failure_notice_text(count, unfetched))
+    assert not count or counts_letters(mail_notice_text(count)) and counts_letters(mail_notice_text(count, outside=count, unproven=1))
+    assert not any(counts_letters(line.format(address="3@7", note='"9 letters "', to="5@1", avibe="7")) for line in (
+        mail_lines.OPENED, mail_lines.ADDED, mail_lines.ADDED_NOTE, mail_lines.CLOSED, mail_lines.REMOVED, mail_lines.FRIEND, mail_lines.DECLINED, NOT_HIS))
+
+
+async def test_what_is_taken_back_never_goes_into_a_turn_that_has_just_begun(mailbox):
+    store, handler = mailbox
+    _, handler = await _opened_without_a_model(store, handler)
+    item, = _items(handler)
+    begun = await handler.manager.deliver(DeliveryRequest("ses_bob", "p1", content="his own words"))
+    assert begun.state == "claimed"
+    _accept(handler.manager, _context("ses_bob"), begun.turn_id)
+    await handler.process(item)
+    assert sorted(row["state"] for row in _rows(store.engine)) == ["accepted", "retired"] and not _items(handler)
+    await _stop_notice(handler, begun.turn_id)
+    await _accept_notice(store, handler, expected="You have a mailbox now: bob@home.")
+
+
+@pytest.mark.parametrize("whose, reason", [("his", "model_supply_refusal"), ("ours", "history_unreadable")])
+async def test_no_other_held_input_is_sent_by_a_letter(mailbox, whose, reason):
+    store, handler = mailbox
+    if whose == "his":
+        first = (await handler.manager.deliver(DeliveryRequest("ses_bob", "p3", content="his own words"))).turn_id
+    else:
+        with store.engine.begin() as conn:
+            mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+        await handler.process(_items(handler)[0])
+        first = _rows(store.engine)[0]["turn_id"]
+    _refuse(handler.manager, first, reason)
+    _send(store)
+    assert not _items(handler)
+    held, = _rows(store.engine)
+    assert held["state"] == "queued"
 
 
 @pytest.mark.parametrize("mode", ["arrival", "restart", "busy"])

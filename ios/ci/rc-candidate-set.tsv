@@ -1,6 +1,7 @@
 target	class	method	bucket	median_s	evidence
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testColdRealBundleNeedsItsOwnWebContentAfterNativeReadiness	MAIN_PATH	26.6	read
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testReadinessMutationGuardsRejectMissingReceipts	BOUNDARY_CONFIRMED	2.0	0.2 s guard
+AvibeSheetFixtureTests	TurnLiveActivityLayoutUITests	testAPartnerCardLiesOnScreenWithoutAClockInTheIslandAndOnTheLockScreen	BOUNDARY_CONFIRMED	53.4	Partner Lock Screen and Dynamic Island layout guard: verifies compact-island partner label, name, bare status, and no clock (picture verified via screenshot and accessibilityIdentifier).
 AvibeTests	AppLockCapabilityTests	testAPassingRefusalNeverUnlocks	BOUNDARY_CONFIRMED	0.0	Controller-level: a transient refusal keeps the App locked; only a verified unlock opens it.
 AvibeTests	AppLockCapabilityTests	testDecodesLocalAuthenticationAnswers	RETAIN_NOT_AUTOMATIC	0.0	Biometry state mapping for copy; visible.
 AvibeTests	AppLockCapabilityTests	testLockScreenNamesOnlyWhatCanUnlockNow	RETAIN_NOT_AUTOMATIC	0.0	Lock-screen copy keys; visible.
@@ -384,7 +385,7 @@ AvibeTests	NativePushCoordinatorTests	testFirstSubscriptionCreatesOneActiveRegis
 AvibeTests	NativePushCoordinatorTests	testForcedReplacementCreatesAConcreteRegistrationInsteadOfReusingActive	RETAIN_NOT_AUTOMATIC	0.0	Forced key replacement.
 AvibeTests	NativePushCoordinatorTests	testHealthRequestNotificationOpensOnlyItsStatusLandingPath	RETAIN_NOT_AUTOMATIC	0.0	Positive tap routing for a path URL; visible.
 AvibeTests	NativePushCoordinatorTests	testInvalidNotificationTapUsesInstanceRecovery	BOUNDARY_CONFIRMED	0.0	A notification URL that is not a safe instance path (outside site, escape codes, backslash) is never opened in the App's authenticated shell.
-AvibeTests	NativePushCoordinatorTests	testLiveActivityRegistrationIsBoundToActiveAccountOriginAndGeneration	RETAIN_NOT_AUTOMATIC	0.0	dormant: Lock Screen progress is off (TurnActivityCoordinator.shipsLockScreenProgress=false), so the registration ID is never used. Account/origin binding; re-file KEEP_RC when it ships.
+AvibeTests	NativePushCoordinatorTests	testLiveActivityRegistrationIsBoundToActiveAccountOriginAndGeneration	BOUNDARY_CONFIRMED	0.0	promoted: Lock Screen progress ships (TurnActivityCoordinator.shipsLockScreenProgress=true). Account/origin/generation binding for Live Activity push registration.
 AvibeTests	NativePushCoordinatorTests	testLogoutAndAPNsCallbackPreserveTheNewestProviderTuple	RETAIN_NOT_AUTOMATIC	0.0	Token kept across a logout race.
 AvibeTests	NativePushCoordinatorTests	testLogoutKeepsAPendingRevokesFirstReason	RETAIN_NOT_AUTOMATIC	0.0	Revoke reason bookkeeping.
 AvibeTests	NativePushCoordinatorTests	testLogoutLeavesBulkRevokePendingWhenCreateCannotBeReconciled	BOUNDARY_CONFIRMED	0.1	If the in-flight create cannot be reconciled, the sign-out revoke stays staged; else it is dropped and the old registration stays live.
@@ -518,6 +519,16 @@ AvibeTests	SystemScheduleTests	testUnknownRecoveryKeepsCreatingUnknownAndItsIden
 AvibeTests	SystemScheduleTests	testUserCancelTargetsTheExactInstanceRecord	BOUNDARY_CONFIRMED	0.0	A cancel from instance 1 removes only instance 1's item; else one instance removes another's alarm.
 AvibeTests	SystemScheduleTests	testUserCancelWhilePlatformCreateIsInFlightRemovesTheCreatedItem	BOUNDARY_CONFIRMED	0.0	A cancel during an in-flight create removes the item once; else a cancelled alarm still rings.
 AvibeTests	SystemScheduleTests	testVisibleButFailedTerminalCommitMustBeRecommittedBeforeReplay	BOUNDARY_CONFIRMED	0.0	A row visible but not durable must be re-committed before replay; else a crash loses it and a retry creates a second alarm.
+AvibeTests	TurnActivityTests	testAccountAndInstanceBoundariesEndEveryCardImmediately	BOUNDARY_CONFIRMED	0.1	Sign-out and account change end every Lock Screen card immediately.
+AvibeTests	TurnActivityTests	testDeviceSettingDefaultsOnAndTurningOffStopsStarts	BOUNDARY_CONFIRMED	0.0	Setting defaults on once and explicit toggle-off stops starts.
+AvibeTests	TurnActivityTests	testDismissedTurnNeverRecreatedAcrossRelaunch	BOUNDARY_CONFIRMED	0.0	Dismissed card is never recreated across relaunch.
+AvibeTests	TurnActivityTests	testMissingCardAfterRelaunchRetiresServerTracking	BOUNDARY_CONFIRMED	0.0	Card dismissed while process was away retires server tracking on relaunch.
+AvibeTests	TurnActivityTests	testPartnerAvatarCompressionAndActivityBudgetGuard	BOUNDARY_CONFIRMED	0.1	Partner photo thumbnail compresses below 1.8 KB and enforces 3.4 KB ActivityKit budget.
+AvibeTests	TurnActivityTests	testPartnerCardSendsPartnerScopeDismissesImmediatelyOnDoneAndFallsBackAgainstOldHome	BOUNDARY_CONFIRMED	0.1	Partner card sends scope=partner, dismisses immediately on done, and falls back against old homes.
+AvibeTests	TurnActivityTests	testRemovedInstanceEndsCardEvenAfterSelectionWasCleared	BOUNDARY_CONFIRMED	0.0	Removing an instance ends its card even after selection cleared.
+AvibeTests	TurnActivityTests	testSelectionSwitchClearsObservationAndEndsOldInstanceCard	BOUNDARY_CONFIRMED	0.0	Switching to another instance clears observation and ends the old instance card.
+AvibeTests	TurnActivityTests	testStartKeepsNamesLocalAndRegistersOnlyContractFields	BOUNDARY_CONFIRMED	0.0	Privacy guard: new cards never carry sessionTitle, names stay phone-local, and PUT sends only contract fields.
+AvibeTests	TurnActivityTests	testTurningOffEndsCardAndReenableCannotRepeatTurn	BOUNDARY_CONFIRMED	0.0	Turning setting off ends card and re-enabling cannot repeat shown Turn.
 AvibeTests	VoiceCaptureOutboxTests	testAFailedWriteLeavesTheAudioWhereItWas	RETAIN_NOT_AUTOMATIC	0.1	Functional error-path rollback check ensuring a failed JSON write moves the take's audio file back to its source path.
 AvibeTests	VoiceCaptureOutboxTests	testAKeptTakeMovesItsAudioOutOfCachesAndIsNotBackedUp	BOUNDARY_CONFIRMED	0.0	Without isExcludedFromBackup on Application Support/VoiceOutbox, private unsent voice recordings would silently upload to iCloud Backup (data to the wrong place).
 AvibeTests	VoiceCaptureOutboxTests	testARecordWithoutItsAudioOrThatCannotBeReadIsDropped	RETAIN_NOT_AUTOMATIC	0.0	Functional storage recovery check dropping unreadable JSON or audio-less untranscribed entries while keeping transcribed entries.

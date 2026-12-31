@@ -119,8 +119,8 @@ Known limits, kept as they are:
 
 ## 4. `edit`
 
-Description: `Edit a single file using exact text replacement. Every edits[].oldText must match a unique,
-non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into
+Description: `Edit a single file using exact text replacement. Batch multiple disjoint edits in one file into a single
+call with multiple entries in edits[]. If two changes affect the same block or nearby lines, merge them into
 one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant
 changes.`
 
@@ -228,10 +228,16 @@ continue in the background as an Avibe Watch; you get a follow-up message when t
   - `killed` (anyone else's stop, a run ending with its command still running, or a signal that reached the
     wrapper): `Command was killed before it finished`;
   - `wrapper_error`: `Command ended because the job wrapper running it failed`;
+  - `processes:{count}:{limit}` or `memory:{bytes}:{limit}`: report the measured amount and the limit, with
+    a distinct attempted-stop result if group exit is unconfirmed. The job Watch uses the same measurement;
   - a reason another owner recorded through the job host, such as `vibe_stop`:
     `Command was stopped before it finished ({reason})`, naming the reason only when it reads as a name.
 
   A job that never ran, or ended with neither an exit nor a recorded stop, settles as interrupted (T2).
+- On Linux and macOS a pipe wrapper continues checking its own group after the shell exits, even after output
+  closes. Shell exit remains final. A later limit breach queues one follow-up for the owning Session, joining a
+  running Turn or waking an idle Session. It never reopens an archived Session, starts a Watch for a healthy
+  server, or rewrites the shell result. See [command group limits](../command-group-limits.md).
 - Handover (Avibe), when `watch: true` or the foreground window passes: the result is not an error and reads
   `Command is still running and is now Watch {watch_id}. You will get a follow-up message when it finishes.` followed
   by the output so far (tail rules above), `{label}: {path}`, and `Check: vibe watch show {watch_id}`,

@@ -70,6 +70,7 @@ def pairing_host(monkeypatch, tmp_path):
         lambda config=None, **kwargs: {"ok": True, "paired": True, "running": True},
     )
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     return tmp_path, calls
 
@@ -1835,3 +1836,47 @@ def test_guided_remote_setup_retries_persisted_applied_record(
     assert cli.cmd_remote_setup(SimpleNamespace(remote_command=None)) == 0
     assert len(started) == 1
     assert not journal.exists()
+
+
+#: What Avibe puts into the environment of a process that it starts.
+_STARTED_BY_AVIBE = {
+    "Agent": {"AVIBE_SESSION_ID": "sesagent12345"},
+    "Task": {"AVIBE_CALLER_SOURCE": "scheduled_task", "AVIBE_RUN_ID": "run_1"},
+    "Watch": {"AVIBE_CALLER_SOURCE": "watch"},
+}
+
+
+@pytest.mark.parametrize("caller", [*_STARTED_BY_AVIBE, "a person or his script"])
+@pytest.mark.parametrize("road", ["key", "stdin", "pending", "bare"])
+def test_pair_asks_the_same_question_as_login(pairing_host, monkeypatch, capsys, caller, road):
+    """Whatever Avibe started is refused before a key is read or an attempt goes on; from outside all four roads bind."""
+    from vibe import remote_login_agent
+
+    _tmp_path, calls = pairing_host
+    pending = road in ("pending", "bare")
+    if pending:
+        _fail_config_publication_once(monkeypatch)
+        assert not remote_access.pair("key_A", "https://backend.test")["ok"]
+    record = remote_access._pending_pairing_path().read_bytes() if pending else None
+    sent, read = len(calls), []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: read.append(1) or "key_A")
+    refused = caller in _STARTED_BY_AVIBE
+    for name, value in _STARTED_BY_AVIBE.get(caller, {}).items():
+        monkeypatch.setenv(name, value)
+    argv = {"key": ["pair", "key_A"], "stdin": ["pair", "--json"], "pending": ["pair"], "bare": []}[road]
+    monkeypatch.setattr(sys, "argv", ["vibe", "remote", *argv, *(["--backend-url", "https://backend.test"] if argv else [])])
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+
+    said, bound = capsys.readouterr(), V2Config.load().remote_access.vibe_cloud.instance_id
+    if not refused:
+        assert (stopped.value.code, bound) == (0, "inst_A") and not remote_access.pending_pairing_record_exists()
+        return
+    assert (stopped.value.code, bound, len(calls), read) == (1, "", sent, [])
+    assert (remote_access._pending_pairing_path().read_bytes() if pending else remote_access.pending_pairing_record_exists()) == (record if pending else False)
+    if road == "stdin":
+        answer = json.loads(said.out)
+        assert (answer["ok"], answer["error"], answer["hint"]) == (False, "inside_avibe", remote_login_agent.TEXT["inside"])
+    else:
+        assert said.err.strip() == remote_login_agent.TEXT["inside"] and not said.out

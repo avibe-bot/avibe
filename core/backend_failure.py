@@ -531,6 +531,14 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
+    from storage.message_deliveries import NATIVE_RESTART_BACKENDS
+
+    if backend_name in NATIVE_RESTART_BACKENDS and getattr(controller, "shutdown_requested", False) is True:
+        # The gateway and native transport are shutting down. Neither can settle
+        # an already accepted Turn on the strength of a teardown error.
+        owns_cut = getattr(getattr(controller, "session_turns", None), "preserve_native_cut", None)
+        if callable(owns_cut) and owns_cut((getattr(context, "platform_specific", None) or {}).get("turn_token")) is True:
+            return False
     folder_timeout = isinstance(cause, FolderTimeout)
     folder_spec = (getattr(context, "platform_specific", None) or {}) if folder_timeout else {}
     primary_platform = getattr(controller, "primary_platform", None) if folder_timeout else None
@@ -543,10 +551,22 @@ async def emit_backend_failure(
         if (folder_platform == "avibe" or folder_background) and getattr(controller, "shutdown_requested", False) is not True:
             mark_prewrite_recovery_required(context, "folder_silent")
         display_text = cause.message(controller)
+    reopening = bool((getattr(context, "platform_specific", None) or {}).get("native_restart"))
+    if reopening:
+        started = getattr(getattr(controller, "agent_service", None), "runtime_turn_started", None)
+        reopening = not (callable(started) and started(context) is True)
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
-    hub_failure = None if folder_timeout else _model_hub_failure(controller, context, request, backend_name)
+    if reopening:
+        logger.warning("%s could not reopen its interrupted Turn", backend_name)
+        error = i18n_t("harness.run.interrupted.restarted", _controller_language(controller))
+        visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
+    hub_failure = None if folder_timeout or reopening else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
-    if prewrite_failure_evidence(context).get("unsent"):
+    if reopening:
+        # A failed reopen did not reject the original input. It was already accepted.
+        terminal = replace(terminal, metadata={k: v for k, v in terminal.metadata.items()
+                                               if k not in ("input_unsent", "failure_next_step")})
+    elif prewrite_failure_evidence(context).get("unsent"):
         # The message goes back as not sent and is sent again from there. A Retry would find nothing to take.
         terminal = replace(terminal, metadata={**terminal.metadata, "input_unsent": True})
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
@@ -614,7 +634,7 @@ async def emit_backend_failure(
     # draws notices as plain text, so it gets the step as data and renders its own link;
     # IM gets the line itself. The form follows where the notice goes, after a scheduled or
     # Harness override; a restart's copy below replaces the refusal, and its step with it.
-    if getattr(controller, "shutdown_requested", False) is not True and refusal_fixed_in_models(
+    if not reopening and getattr(controller, "shutdown_requested", False) is not True and refusal_fixed_in_models(
         cause=cause,
         outcome=hub_failure[2] if hub_failure is not None and hub_failure[0] is not None else None,
     ):
@@ -663,7 +683,7 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
+    if (not reopening and not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
             and not is_model_hub_refusal(cause)
             # Given back as not sent, the adapter knows the cause. Its text may quote any word.
             and not terminal.metadata.get("input_unsent")
@@ -687,7 +707,7 @@ async def emit_backend_failure(
     # down, process exited) instead of the cause. Say the restart interrupted it.
     shutdown = getattr(controller, "shutdown_requested", False) is True
     folder_chat_resend = False
-    if folder_timeout and not shutdown:
+    if folder_timeout and not shutdown and not reopening:
         notice_platform = resolve_context_platform(
             routed_delivery_context(notice_context), fallback_platform=primary_fallback,
         )

@@ -41,7 +41,9 @@ patches 8 and 9, so a candidate from that branch lists patches 1-7.
 }
 ```
 
-- `min_avibe_version` is a stable `X.Y.Z` release, 3.2.6 or later. It is fixed
+- `min_avibe_version` is a stable `X.Y.Z` release that can read the manifest:
+  3.2.12 or later for an engine built from the fork. One entry that an Avibe
+  cannot read makes it refuse the whole list, withdrawals included. It is fixed
   once the engine is promoted; a correction is a new build revision.
 - `hosted_wire_changes` is optional. It maps a baseline engine release to the
   reviewed reason the hosted passthrough differs from it. Without an entry, a

@@ -269,7 +269,7 @@ export function useSignInFlow<Session, Action extends string>({
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
-      setErrorKey(pageErrorKey(error, 'request'));
+      setErrorKey(pageErrorKey(error, 'request', adapter.platform));
       const providerCooldown = providerCooldownSeconds(error);
       if (providerCooldown > 0) {
         setCooldown(providerCooldown);
@@ -299,7 +299,7 @@ export function useSignInFlow<Session, Action extends string>({
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
       if (handleUncertain(error, attempt)) return;
-      const nextErrorKey = pageErrorKey(error, 'verify');
+      const nextErrorKey = pageErrorKey(error, 'verify', adapter.platform);
       setErrorKey(nextErrorKey);
       if (nextErrorKey === 'mobileApp.errors.network') setCode('');
       const providerCooldown = providerCooldownSeconds(error);
@@ -342,7 +342,7 @@ export function useSignInFlow<Session, Action extends string>({
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
       if (handleUncertain(error, attempt)) return;
-      setErrorKey(pageErrorKey(error, 'password'));
+      setErrorKey(pageErrorKey(error, 'password', adapter.platform));
       if (error.code === 'rate_limited') {
         setPasswordRetry(
           typeof error.retry_after_seconds === 'number' && error.retry_after_seconds > 0
@@ -371,7 +371,7 @@ export function useSignInFlow<Session, Action extends string>({
       after = applyOutcome(token, next, false, { kind: 'firstFactor' });
     } catch (rawError) {
       if (!ownsOperation(token)) return;
-      setErrorKey(providerErrorKey(failure(rawError), provider));
+      setErrorKey(providerErrorKey(failure(rawError), provider, adapter.platform));
     } finally {
       finishOperation(token);
     }
@@ -392,7 +392,7 @@ export function useSignInFlow<Session, Action extends string>({
       after = applyOutcome(token, next, false, { kind: 'firstFactor' });
     } catch (rawError) {
       if (!ownsOperation(token)) return;
-      setErrorKey(passkeySignInErrorKey(failure(rawError)));
+      setErrorKey(passkeySignInErrorKey(failure(rawError), adapter.platform));
     } finally {
       finishOperation(token);
     }
@@ -410,7 +410,7 @@ export function useSignInFlow<Session, Action extends string>({
       after = applyOutcome(token, next, true, { kind: 'refresh' });
     } catch (rawError) {
       if (!ownsOperation(token)) return;
-      setErrorKey(pageErrorKey(failure(rawError), 'other'));
+      setErrorKey(pageErrorKey(failure(rawError), 'other', adapter.platform));
     } finally {
       finishOperation(token);
     }
@@ -445,7 +445,7 @@ export function useSignInFlow<Session, Action extends string>({
       const error = failure(rawError);
       if (handleUncertain(error, attempt)) return;
       recordSecondFactorFailure(error);
-      setErrorKey(pageErrorKey(error, method));
+      setErrorKey(pageErrorKey(error, method, adapter.platform));
     } finally {
       finishOperation(token);
     }
@@ -464,7 +464,7 @@ export function useSignInFlow<Session, Action extends string>({
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
       recordSecondFactorFailure(error);
-      setErrorKey(pageErrorKey(error, 'passkey'));
+      setErrorKey(pageErrorKey(error, 'passkey', adapter.platform));
     } finally {
       finishOperation(token);
     }

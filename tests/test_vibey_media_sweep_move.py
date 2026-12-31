@@ -84,3 +84,22 @@ def test_sweep_matches_a_whole_final_component_with_either_separator(tmp_path, m
         assert images[0].is_file() and not images[1].exists()
     finally:
         engine.dispose()
+
+
+def test_an_old_picture_is_stored_again_where_utime_cannot_spare_links(tmp_path, monkeypatch):
+    """Windows: `os.utime` raises as soon as it is asked not to follow links; the same picture could not be sent again."""
+    real = os.utime
+
+    def utime(path, *args, follow_symlinks=True, **kwargs):
+        if not follow_symlinks:
+            raise NotImplementedError('utime: follow_symlinks unavailable on this platform')
+        real(path, *args, **kwargs)
+
+    media = MediaSnapshots(None, tmp_path)
+    blob = b'\xff\xd8\xff\xe0' + bytes(64)
+    path = media._store(blob, 'image/jpeg')
+    old = time.time() - 2 * 24 * 3600
+    real(path, (old, old))
+    monkeypatch.setattr(os, 'utime', utime)
+    assert media._store(blob, 'image/jpeg') == path and path.read_bytes() == blob
+    assert path.stat().st_mtime > old + 24 * 3600

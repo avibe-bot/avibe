@@ -264,7 +264,8 @@ def test_what_is_said_of_its_files_fits_what_became_of_the_letter():
 
     of = lambda state, reason=None: _letter_reason(dict(letter=True, address="bob@two", state=state, reason=reason, unfetched=["a.pdf"])) or ""  # noqa: E731
     assert "has not heard" in of("delivered") and "not confirmed" not in of("delivered")
-    assert "The letter itself is not confirmed yet either. Ask whether they have it" in of("waiting")
+    for state in ("waiting", "on_its_way"):
+        assert "The letter itself is not confirmed yet either. Ask whether they have it" in of(state)
     assert of("not_delivered", "refused").startswith("Not delivered: bob@two") and "has not heard" not in of("not_delivered", "refused")
 
 

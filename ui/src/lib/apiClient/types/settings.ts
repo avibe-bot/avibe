@@ -260,6 +260,8 @@ export type RemoteAccessStatus = {
   running: boolean;
   public_url?: string;
   pid_state?: string;
+  /** Any tracked connector slot (`active`/`candidate`/`draining`); only `'stopped'` confirms gone. */
+  connector_presence?: 'running' | 'unknown' | 'stopped';
   transport_protocol?: 'auto' | 'quic' | 'http2';
   settings?: RemoteAccessSettings;
   tunnel_quality?: TunnelQualitySnapshot;
@@ -333,6 +335,10 @@ export type VersionInfo = UpdateSnapshot;
 /** `request_id` when a desktop app takes the request; `snapshot` when a standalone Runtime answers at once. */
 export type UpdateControlResult =
   | { ok: true; request_id?: string; snapshot?: VersionInfo }
+  | { ok: false; error: string };
+
+export type ProgramUpdateResult =
+  | { ok: true; restart?: unknown }
   | { ok: false; error: string };
 
 

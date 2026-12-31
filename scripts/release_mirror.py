@@ -38,7 +38,9 @@ DESKTOP_PUBLIC_KEY = REPO_ROOT / "desktop" / "updater" / "public-key.txt"
 FIRST_SIGNED_DESKTOP_RC = (3, 2, 12, 4)
 # Bucket root of each mirrored repository. Avibe's own releases keep the bucket
 # root, where their mirror URLs were first published.
+NODE_REPOSITORY = "nodejs/node"
 REPOSITORIES = {
+    NODE_REPOSITORY: "node/",
     "avibe-bot/avibe": "",
     "avibe-bot/askill": "askill/",
     "avibe-bot/avault": "avault/",
@@ -52,6 +54,7 @@ REPOSITORIES = {
 # earlier manifest pinned stays, since released Avibe versions still name it.
 # ripgrep's older releases also carry no GitHub digest.
 PINNED_BY_MANIFEST = {
+    NODE_REPOSITORY: REPO_ROOT / "vibe" / "node_runtime_manifest.json",
     "BurntSushi/ripgrep": REPO_ROOT / "vibe" / "ripgrep_runtime_manifest.json",
     "cloudflare/cloudflared": REPO_ROOT / "vibe" / "cloudflared_runtime_manifest.json",
 }
@@ -587,14 +590,47 @@ def plan(
     )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def node_distribution(path: Path) -> Release:
+    """Node publishes on its own host. Never take a URL or object key from the index."""
+    try:
+        manifest = json.loads(path.read_bytes())
+        tag = manifest["release_tag"]
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != f"v{manifest['node_version']}":
+            raise ValueError("version")
+        assets = []
+        for system in ("darwin", "linux", "win32"):
+            for arch in ("arm64", "x64"):
+                archive = manifest["archives"][f"{system}-{arch}"]
+                suffix = f"win-{arch}.zip" if system == "win32" else f"{system}-{arch}.tar.gz"
+                name = f"node-{tag}-{suffix}"
+                url = f"https://nodejs.org/dist/{tag}/{name}"
+                size, digest = archive["size"], archive["sha256"]
+                if (archive["url"] != url or archive["name"] != name or not _SHA256_RE.fullmatch(digest)
+                        or type(size) is not int or not 0 < size <= 128 * 1024 * 1024):
+                    raise ValueError("archive")
+                assets.append(Asset(name, size, digest, url, asset_content_type(name)))
+        return Release(NODE_REPOSITORY, tag, False, manifest["published_at"], manifest["commit"], tuple(assets))
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise MirrorError("invalid Node.js distribution manifest") from exc
+
+
 def download(asset: Asset, destination: Path) -> None:
-    """Download ``asset`` and prove its size and sha256 match GitHub's digest."""
+    """Download an asset and prove its size and SHA-256 before upload."""
     request = urllib.request.Request(asset.url, headers={"User-Agent": "avibe-release-mirror/1"})
     metadata = None if asset.api_id is None else {
         "id": asset.api_id, "name": asset.name, "browser_download_url": asset.url,
     }
     try:
-        download_to_path(request, destination, max_bytes=asset.size, release_asset=metadata)
+        if asset.url.startswith("https://nodejs.org/dist/"):
+            opener = urllib.request.build_opener(_NoRedirect()).open
+            download_to_path(request, destination, max_bytes=asset.size, opener=opener)
+        else:
+            download_to_path(request, destination, max_bytes=asset.size, release_asset=metadata)
     except ValueError as exc:
         raise MirrorError(f"downloaded bytes do not match GitHub's digest: {asset.url}") from exc
     except urllib.error.HTTPError as exc:
@@ -889,7 +925,10 @@ def reconcile(
     # Phase 1: Read-only preflight. Every GitHub fetch, bucket metadata read,
     # desktop admission check, digest comparison, and retirement lookup must
     # complete cleanly before any upload, copy, index write, or deletion starts.
-    if workers <= 1:
+    if repository == NODE_REPOSITORY:
+        parsed = [node_distribution(PINNED_BY_MANIFEST[repository])]
+        resolved_objects = dict(objects) if objects is not None else _fetch_objects()
+    elif workers <= 1:
         payload = _fetch_releases()
         if repository in PINNED_BY_MANIFEST:
             payload = pinned_releases(repository, payload, PINNED_BY_MANIFEST[repository])
@@ -948,7 +987,9 @@ def reconcile(
         elif latest is not None:
             latest[obj_key] = value
 
-    if repository in PINNED_BY_MANIFEST:
+    # Node's old objects stay pinned by plan(), but only the packaged manifest
+    # can authorize a Node download. Never reconstruct its URLs from bucket data.
+    if repository in PINNED_BY_MANIFEST and repository != NODE_REPOSITORY:
         releases = with_earlier_pins(repository, releases, previous_index)
     if repository == LATEST_REPOSITORY:
         # Pins bypass only first-publication admission, never the immutable digest

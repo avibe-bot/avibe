@@ -305,7 +305,7 @@ class WatchBookkeeping(dict):
 class RunUpdateHint(dict):
     """Local-only run-event hint carrying exact wake needs without changing wire/SSE JSON."""
 
-    __slots__ = ("has_pending_callback", "has_owed_failure_notice")
+    __slots__ = ("has_pending_callback", "has_owed_failure_notice", "source_session_id")
 
     def __init__(
         self,
@@ -313,8 +313,10 @@ class RunUpdateHint(dict):
         *,
         has_pending_callback: bool = True,
         has_owed_failure_notice: bool = True,
+        source_session_id: str | None = None,
     ) -> None:
         super().__init__(payload)
+        self.source_session_id = source_session_id
         self.has_pending_callback = bool(has_pending_callback)
         self.has_owed_failure_notice = bool(has_owed_failure_notice)
 

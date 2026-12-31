@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
@@ -56,6 +57,7 @@ from .relay_families import relay_families
 from .member_declarations import record_context, record_listing
 from .migration import (
     MigrationConflictError,
+    MigrationPausedError,
     MigrationCredentialsInvalidError,
     MigrationReauthorizationRequiredError,
 )
@@ -271,6 +273,12 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
                 if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
                 else None
             ),
+            "download_failure_cause": (
+                status.download_failure_cause
+                if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
+                and status.download_failure_cause in {"offline", "disk_full", "other"}
+                else None
+            ),
             "download_progress": (
                 dict(status.download_progress)
                 if status.download_progress is not None
@@ -285,6 +293,10 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
 _INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
 # From a start that could not fetch the engine to the next attempt; the last one repeats until the net is back.
 _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
+# How often an import that stopped at a silent folder looks again, and how often it tries a login it cannot confirm.
+_TAKEOVER_RETRY_S = 30
+_TAKEOVER_LOGIN_TRIES = 3
+_ABSENT_LOOK_S = 60
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
@@ -304,6 +316,19 @@ def _resume_cause(error: Exception) -> str:
     return type(cause).__name__ + (f":{code}" if code is not None else "")
 
 
+def _is_disk_full_error(error: Exception) -> bool:
+    from core.dependency_network import DISK_FULL_ERRNOS
+
+    if isinstance(error, ModelHubError) and isinstance(error.data, Mapping):
+        if error.data.get("download_failure_cause") == "disk_full":
+            return True
+    cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
+    if getattr(cause, "download_failure_cause", None) == "disk_full":
+        return True
+    code = local_os_errno(cause)
+    return isinstance(code, int) and code in DISK_FULL_ERRNOS
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -311,6 +336,8 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
+
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -321,10 +348,18 @@ async def ensure_runtime_dependency(
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
         reason = getattr(exc, "reason", None)
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data: dict[str, Any] = {}
+        if isinstance(reason, str) and reason:
+            data["reason"] = reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": reason} if isinstance(reason, str) and reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
     except ModelHubError:
@@ -336,10 +371,18 @@ async def ensure_runtime_dependency(
             if isinstance(reason, str) and reason.startswith("model_hub_engine_")
             else None
         )
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data = {}
+        if safe_reason:
+            data["reason"] = safe_reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": safe_reason} if safe_reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
 
@@ -367,6 +410,7 @@ class _ModelHubUsageAndProbeMixin:
                 status,
                 health=EngineHealth.DOWN,
                 error_reason=self._engine_preparation_failure_reason or status.error_reason,
+                download_failure_cause=self._engine_preparation_failure_cause or status.download_failure_cause,
             )
         return status
 
@@ -393,13 +437,49 @@ class _ModelHubUsageAndProbeMixin:
 
         try:
             await _service().recover_native_migration(self)
+        except MigrationPausedError:
+            # Its assistants stay closed, the journal holds them. Everything else starts without it.
+            logger.warning("Model Hub import waits for a folder that cannot be read; its assistants stay closed until then")
+            self._finish_takeover_later()
+            return
         except (TakeoverStateError, OSError):
             # Unknown recovery state cannot authorize any native credential
             # writer or native launch. Controller recovery preserves this gate.
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
-        if self._runtime_resume_stopped:
-            return
+        if not self._runtime_resume_stopped:
+            self._settle_absent_later()
+            self._resume_runtime_later()
+
+    def _settle_absent_later(self) -> None:
+        self._absent_wake.set()  # One that sleeps looks at once.
+        if not self._takeover_stopped.is_set() and (self._absent_task is None or self._absent_task.done()):
+            self._absent_task = asyncio.create_task(self._settle_absent(), name="model-hub-takeover-absent")
+
+    async def _settle_absent(self) -> None:
+        """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
+
+        since, said = time.monotonic(), None
+        while not self._takeover_stopped.is_set():
+            self._absent_wake.clear()
+            try:
+                if not await _service().settle_absent(
+                    self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
+                ):
+                    return
+            except Exception as exc:
+                # He saves a file in this very moment, or the drive goes away again: the next look settles it.
+                if repr(exc) != said:
+                    said = repr(exc)
+                    logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
+            try:
+                # A network drive that sleeps should not be woken every minute for ever.
+                often = time.monotonic() - since < 3600
+                await asyncio.wait_for(self._absent_wake.wait(), timeout=_ABSENT_LOOK_S if often else 15 * _ABSENT_LOOK_S)
+            except asyncio.TimeoutError:
+                pass
+
+    def _resume_runtime_later(self) -> None:
         self._runtime_resume_authorized = True
         task = self._runtime_resume_task
         if task is None or task.done():
@@ -407,6 +487,58 @@ class _ModelHubUsageAndProbeMixin:
                 self._resume_runtime_intent(),
                 name="model-hub-runtime-resume",
             )
+
+    def _finish_takeover_later(self) -> None:
+        if not self._takeover_stopped.is_set() and (self._takeover_task is None or self._takeover_task.done()):
+            self._takeover_task = asyncio.create_task(self._finish_takeover(), name="model-hub-takeover-later")
+
+    async def _finish_takeover(self) -> None:
+        """Nobody has to press anything or start Avibe again once the folder is back."""
+
+        from vibe.native_oauth_store import NativeOAuthError
+
+        said, unconfirmed = None, 0
+        while True:
+            try:
+                await asyncio.wait_for(self._takeover_stopped.wait(), timeout=_TAKEOVER_RETRY_S)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await _service().recover_native_migration(self)
+                break
+            except MigrationPausedError:
+                continue
+            except Exception as exc:
+                left = self._open_takeover()
+                if left is None:
+                    break  # It has been brought back, and says so once.
+                # A dead login looks like a line that is down. Trying it waits for every running answer and holds up
+                # new ones meanwhile, so it ends here; his own press or a new sign-in goes on from the journal.
+                unconfirmed += isinstance(exc, ModelHubError) and any(
+                    credential["kind"] == "oauth" and credential["source_id"] not in left.get("validated_source_ids", [])
+                    for credential in left.get("credentials", [])
+                )
+                # Somebody changed what the journal holds, or a login: no later look mends that, and one at the
+                # keychain may ask the person each time.
+                if unconfirmed == _TAKEOVER_LOGIN_TRIES or isinstance(
+                    exc, (TakeoverStateError, MigrationConflictError, NativeOAuthError),
+                ):
+                    logger.exception("Model Hub import cannot be finished; its assistants stay closed")
+                    return
+                # All else passes: an engine that is down, an assistant that runs outside of Avibe just now.
+                if (error := (type(exc), str(exc))) != said:
+                    logger.warning("Model Hub import is not finished yet and is tried again", exc_info=True)
+                said = error
+        logger.info("Model Hub import that waited for a folder is settled")
+        self._settle_absent_later()
+        self._resume_runtime_later()
+
+    def _open_takeover(self) -> dict | None:
+        try:
+            return self.migration_journal.load()
+        except (TakeoverStateError, OSError):
+            return {}  # Unknown is not settled.
 
     async def _resume_runtime_intent(self) -> bool | None:
         waits = iter(_INSTALL_WAITS_S)
@@ -460,7 +592,7 @@ class _ModelHubUsageAndProbeMixin:
                     return  # The service stops, or the Model Hub was switched off meanwhile.
                 if self._runtime_resume_task is asyncio.current_task():
                     self._runtime_resume_failed = True
-                    if cause == ENGINE_DOWNLOAD_FAILED:
+                    if cause == ENGINE_DOWNLOAD_FAILED or _is_disk_full_error(exc):
                         self._resume_when_the_net_is_back()
                 logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", cause)
                 return
@@ -763,7 +895,8 @@ class _ModelHubUsageAndProbeMixin:
                 if disowned:
                     _service()._drop_discovered_models(source, disowned)
                 if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
-                    if not self._moves_supply(previous, updated):
+                    unavailable = await self._read_unavailable_native_sources(previous, required=True)
+                    if not self._moves_supply(previous, updated, unavailable):
                         seeded_vibey = updated.vibey_supply_pending and self._seed_vibey(updated)
                         await self._commit_synced(previous, updated)
                         if seeded_vibey:
@@ -779,7 +912,7 @@ class _ModelHubUsageAndProbeMixin:
                         for model_id in sorted(disowned):
                             trial = self._clone_config(dropped)
                             if _service()._drop_discovered_models(self._source(trial, source_id), {model_id}) and (
-                                not self._moves_supply(previous, trial)
+                                not self._moves_supply(previous, trial, unavailable)
                             ):
                                 dropped, leaving = trial, True
                         if leaving:
@@ -802,10 +935,12 @@ class _ModelHubUsageAndProbeMixin:
         if not marks:
             del self._stale_listings[source_id]
 
-    def _moves_supply(self, previous: ModelHubConfig, updated: ModelHubConfig) -> bool:
+    def _moves_supply(self, previous: ModelHubConfig, updated: ModelHubConfig, unavailable: frozenset[str]) -> bool:
         """Whether an inventory change removes a route hop or interrupts supply, which only a manual refresh may."""
 
-        return bool(self._inventory_removed_hops(previous, updated) or self._introduced_interruptions(previous, updated))
+        return bool(
+            self._inventory_removed_hops(previous, updated) or self._introduced_interruptions(previous, updated, unavailable)
+        )
 
     def _record_background_discovery_failure(
         self,
@@ -1319,7 +1454,7 @@ class _ModelHubUsageAndProbeMixin:
             return None
         requested_model = self._menu_model_for_selection(agent, model_id.strip())
         resolved_backend = cast(BackendName, backend)
-        unavailable_source_ids = await asyncio.to_thread(self._unavailable_native_sources, config, resolved_backend)
+        unavailable_source_ids = await self._read_unavailable_native_sources(config, resolved_backend)
         return resolve_model_hub_turn(
             config, resolved_backend, requested_model, now=self.now(), unavailable_source_ids=unavailable_source_ids,
             live_recovery=self.recovery_annotations(config),
@@ -1375,10 +1510,27 @@ class _ModelHubUsageAndProbeMixin:
         except Exception:
             return False
 
-    def agent_chain(self, backend: str, model_id: object) -> dict:
+    async def read_agent_chain(self, backend: str, model_id: object, *, preview: object = ...) -> dict:
+        if preview is not ...:
+            config = self._preview_config(backend, model_id, preview)
+        else:
+            config = self._chain_config(backend, model_id)
+        unavailable = await self._read_unavailable_native_sources(config, backend)
+        return self._agent_chain(
+            config, backend, model_id, unavailable_source_ids=unavailable,
+            live_recovery=self.recovery.annotations(config) if preview is ... else None,
+        )
+
+    def _chain_config(self, backend: str, model_id: object) -> ModelHubConfig:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
             raise ModelHubError("mapping_target_unavailable", status=409)
         config = self.store.load()
+        if self._agent(config, backend).mode == "direct":
+            raise self._direct_mode_error()
+        return config
+
+    def agent_chain(self, backend: str, model_id: object) -> dict:
+        config = self._chain_config(backend, model_id)
         return self._agent_chain(config, backend, model_id, live_recovery=self.recovery.annotations(config))
 
     async def bot_supply(self) -> list[dict]:
@@ -1388,19 +1540,27 @@ class _ModelHubUsageAndProbeMixin:
             read_bot_supply, self, self.recovery.inspection_snapshot(), self.exhausted_balance_sources(),
         )
 
+    async def read_agent_chains(self, backend: str) -> list[dict]:
+        config = self._chains_config(backend)
+        return self._agent_chains(config, backend, await self._read_unavailable_native_sources(config, backend))
+
     def agent_chains(self, backend: str) -> list[dict]:
+        config = self._chains_config(backend)
+        return self._agent_chains(config, backend, self._unavailable_native_sources(config, cast(BackendName, backend)))
+
+    def _chains_config(self, backend: str) -> ModelHubConfig:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=409)
         config = self.store.load()
         agent = self._agent(config, backend)
         if agent.mode == "direct":
             raise self._direct_mode_error()
+        return config
+
+    def _agent_chains(self, config: ModelHubConfig, backend: str, unavailable_source_ids: frozenset[str]) -> list[dict]:
+        agent = self._agent(config, backend)
         requested_model = self._requested_model(agent)
         observed_at = self.now()
-        unavailable_source_ids = self._unavailable_native_sources(
-            config,
-            cast(BackendName, backend),
-        )
         live_recovery = self.recovery.annotations(config)
         hidden = self._hidden_retired_model_ids(agent) - {requested_model}
         return [
@@ -1421,14 +1581,8 @@ class _ModelHubUsageAndProbeMixin:
         """Return the safe public projection owned by persisted Hub config."""
 
         config = self.store.load()
-        return _project_opencode_public_models(
-            config,
-            now=self.now(),
-            unavailable_source_ids=self._unavailable_native_sources(
-                config,
-                "opencode",
-            ),
-        )
+        # OpenCode never consumes a native CLI Source.
+        return _project_opencode_public_models(config, now=self.now())
 
     @staticmethod
     def _probe_request(
@@ -1833,7 +1987,8 @@ class _ModelHubUsageAndProbeMixin:
                 if isinstance(model_id, str) and model_id.strip()
                 else self._requested_model(agent)
             )
-            chain_payload = self._agent_chain(config, backend, requested_model)
+            unavailable = await self._read_unavailable_native_sources(config, backend)
+            chain_payload = self._agent_chain(config, backend, requested_model, unavailable_source_ids=unavailable)
         candidate_payload = next(
             (item for item in chain_payload["chain"] if item["runnable"]),
             None,
@@ -1868,7 +2023,7 @@ class _ModelHubUsageAndProbeMixin:
         if family is not None:
             resolved_model = family.target(None)
         if source.supply_channel == "native_cli":
-            ready = self.native_source_ready(
+            ready = await self._read_native_ready(
                 cast(BackendName, backend),
                 source_after_cooldown_recovery(source, self.now()),
             )
@@ -2301,6 +2456,7 @@ class _ModelHubUsageAndProbeMixin:
                 self._migration_task = task
                 self._migration_item_ids = selection
             applied, added_to = await await_owned_task(task)
+            self._settle_absent_later()
         except MigrationCredentialsInvalidError:
             raise ModelHubError("migration_credentials_invalid", status=409) from None
         except MigrationReauthorizationRequiredError:
@@ -2317,6 +2473,9 @@ class _ModelHubUsageAndProbeMixin:
             raise ModelHubError("migration_permission_needed", status=409) from None
         except (TakeoverStateError, NativeOAuthError):
             raise ModelHubError("migration_configuration_blocked", status=409) from None
+        except MigrationPausedError:
+            self._finish_takeover_later()
+            raise ModelHubError("migration_recovery_pending", status=409) from None
         except (MigrationConflictError, OSError):
             raise ModelHubError("migration_item_conflict", status=409)
         except ModelHubError as exc:

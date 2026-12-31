@@ -98,7 +98,7 @@ describe('a letter that waits, in the chat', () => {
     await screen.findByRole('button', { name: '不发' });
     state.decide = async () => { state.letter = { ...state.letter, state: 'declined' }; return answer({ state: 'declined' }); };
     await press('不发');
-    await screen.findByText('你没让发');
+    await screen.findByText('没有同意发，没有发');
     expect(decided()).toEqual([{ id: 'L', answer: 'decline', digest: 'd1' }]);
   });
 

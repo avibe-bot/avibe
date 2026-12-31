@@ -16,7 +16,7 @@ from scripts import model_hub_engine_channel as producer  # noqa: E402
 from scripts import model_hub_engine_qualification as q  # noqa: E402
 
 # Updated by the trusted caller *after* freezing the complete producer revision.
-H = '275e150316765a3b5f1e467b249ccdca08327832'
+H = '2675ab9f7ea742d1307f7b118bef998c82be7545'
 LIMIT = 2_000_000
 Error = q.QualificationError
 

@@ -16,7 +16,10 @@ from core.agent_core.messages import AssistantMessage
 from core.handlers.model_hub.native_content import classify, pin_headers
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
 
-from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
+from ._common import (
+    CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _partial_with_error, _unique_json_object, close_opening,
+    resolve_served_origin, upload_receipt,
+)
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
@@ -32,7 +35,8 @@ class Parent:
 
 # Across short-lived per-run adapters. Claim atomically, compare-and-swap on terminal. No sockets or grants retained.
 _parents: OrderedDict = OrderedDict()
-_HTTP_NEXT = object()  # Denial only: a committed result the gateway could not make a reusable parent.
+# Denial only: a committed result the gateway could not make a reusable parent, or an answer that was lost.
+_HTTP_NEXT = object()
 
 
 def claim(session):
@@ -66,12 +70,13 @@ def ineligible(req, wire):
 
 
 class FullHTTPHandback(Exception):
-    """A clean terminal offered one full HTTP attempt for this same live Turn.
+    """Nobody has begun an answer: this same live Turn sends the request once in full, over HTTP.
 
-    ``reason``: ``not_sent``, or ``not_begun`` when the provider never began an answer to the write.
+    ``reason``: ``not_sent``, or ``not_begun`` when the provider never began an answer to the write. ``marker`` is the
+    gateway's own offer; without one it goes out like the request of a step that had no grant.
     """
 
-    def __init__(self, marker: str, reason: str):
+    def __init__(self, marker: str | None, reason: str):
         super().__init__()
         self.marker, self.reason = marker, reason
 
@@ -290,27 +295,33 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                         yield e
                 raise ValueError
             except UpstreamAnswered as received:
+                # As after an error inside an ordinary stream: its kind decides whether the Turn asks again, over HTTP.
                 error = received.error
-                classified = assembler.error(error.message, code=error.code, status=error.status or None)
-                # Even a 429 or 503 is evidence of a write, not permission to replay or resume it.
-                yield replace(classified, message=error.message, retryable=False, continuable=False)
+                if _parents.get(session) is owner:
+                    _parents[session] = _HTTP_NEXT
+                # What an incomplete answer means (its length, a filter) only the ordinary road tells.
+                kind = "network" if error.code == "incomplete" else None
+                yield _partial_with_error(replace(
+                    assembler.error(error.message, kind=kind, code=error.code, status=error.status or None),
+                    message=error.message,
+                ))
                 return
-            except FullHTTPHandback as handback:
-                # HTTP is the last send. After a full rebuild only an answer that never began still earns it.
-                if (not cancel.cancelled and _parents.get(session) is owner
-                        and (reason != "parent_rejected" or handback.reason == "not_begun")):
-                    raise
-                yield (assembler.aborted(cancel.reason) if cancel.cancelled else
-                       assembler.error("Native Responses request was not admitted", kind="invalid_request"))
-                return
+            except FullHTTPHandback:
+                # HTTP is the last send. No answer has begun, whether the parent was forgotten before or not.
+                if cancel.cancelled or _parents.get(session) is not owner:
+                    raise ValueError from None
+                raise
             except Rejected as reject:
+                if reject.outcome is DeltaOutcome.NOT_SENT and reject.fresh and not cancel.cancelled and _parents.get(session) is owner:
+                    # The grant is stale and nothing was sent. A step has its grant before it composes its request, and a
+                    # compaction in between asks for grants of its own, for minutes.
+                    raise FullHTTPHandback(None, "not_sent") from None
                 if (reject.outcome is not DeltaOutcome.PARENT_REJECTED
                         or not window.finish(reject.outcome, was_delta=parent is not None, same_route=not reject.fresh)
                         or _parents.get(session) is not owner or cancel.cancelled):
-                    # An unmarked refusal (stale grant or concurrent owner) is never replay permission.
-                    yield (assembler.aborted(cancel.reason) if cancel.cancelled else
-                           assembler.error("Native Responses request was not admitted", kind="invalid_request"))
-                    return
+                    # Perhaps an earlier request of this Session is still ending. Never sent again here: it was not
+                    # answered, and like after a lost answer the Turn asks again, over HTTP.
+                    raise ValueError from None
                 parent = None
                 reason = attempt["outcome"]
             finally:
@@ -319,11 +330,14 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
     except FullHTTPHandback:
         raise
     except Exception:
-        # No automatic replay, even if a disconnect ordinarily looks transient. No peer text or IDs in receipts.
+        # A lost answer is what a dropped ordinary stream is: no tool of it has run, and the Turn asks again, over
+        # HTTP. No peer text or IDs in receipts.
+        if not cancel.cancelled and _parents.get(session) is owner:
+            _parents[session] = _HTTP_NEXT
         yield (
             assembler.aborted(cancel.reason)
             if cancel.cancelled
-            else assembler.error("Native Responses delivery could not be confirmed", kind="invalid_request")
+            else _partial_with_error(assembler.error("Native Responses delivery could not be confirmed", kind="network"))
         )
     finally:
         if _parents.get(session) is owner:

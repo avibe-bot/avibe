@@ -78,7 +78,7 @@ def _is_fast_path_argv(argv: list[str]) -> bool:
                 continue
             if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set", "add", "remove", "-h", "--help"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"} or token.startswith(("--label", "--unlabel")):
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _TWO_TOKEN_COMMANDS
@@ -332,7 +332,17 @@ def _try_fast_dispatch(argv: list[str]) -> int | None:
     return data["exit_code"]
 
 
+def _write_utf8() -> None:
+    """In an Agent's shell on Windows. Python writes a pipe in the ANSI code page there: ``vibe send --react 👍`` had put the emoji
+    and then failed at saying so, and the programs read what a command prints as UTF-8 (Codex, 2026-12-31)."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def main():
+    if os.name == "nt" and not _CALLER_CONTEXT_ENV_NAMES.isdisjoint(os.environ):
+        _write_utf8()
     argv = sys.argv[1:]
     # Only a supervisor spawned without caller provenance is local here.
     # Even empty or malformed markers must go through full activation admission.

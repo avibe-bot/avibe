@@ -9,6 +9,7 @@ import pytest
 
 from core import closing_slip
 from core.speaking_texts import unheard_line
+from core.speech import APP_ROOM
 from storage import matters, message_deliveries as store, message_reactions, quota_continuations as quota
 from storage.background_turn_runs import run_update_event_transaction
 from storage.models import agent_sessions
@@ -25,7 +26,7 @@ pytestmark = pytest.mark.asyncio
 def _comes_back(engine, turn, length=40):
     """The command in the line, or None."""
     with engine.begin() as conn:
-        lost = closing_slip.lost(conn, turn, length)[0]
+        lost = closing_slip.to_be_asked(conn, turn, length)[0]
         back = closing_slip.bring_back(conn, PERSON, turn, length)
     assert (back is not None) is lost
     before, after = unheard_line('HERE').split('vibe send HERE')
@@ -66,6 +67,83 @@ async def test_after_a_wait_for_the_quota(talk, here, told):  # noqa: F811
             conn.exec_driver_sql(f"UPDATE messages SET metadata_json = json_set(json_remove(metadata_json, '$.scheduled_provenance'), '$.{path}', json(?)) "
                                  "WHERE id = (SELECT message_id FROM message_deliveries WHERE turn_id = ? AND message_id IS NOT NULL)", (json.dumps(facts), turn))
             assert matters.by_a_stranger(conn, later)
+
+
+@pytest.mark.parametrize('meanwhile, comes', [
+    ('he wrote and was answered', False),
+    ('he wrote elsewhere and was answered here', False),
+    ('he wrote', True),  # And was told nothing.
+    ('he wrote and it failed behind the answer', True),
+    ('he wrote elsewhere and was answered there', True),
+    ('he wrote and was answered elsewhere', True),
+    ('something else spoke', True),  # A Watch, which had not to do with what he asked.
+    ('something else spoke, and then he wrote', True),
+    ('he wrote and was answered, and now a command never ran', True),
+    ('he wrote and was answered in his chat app', False),
+    ('he wrote and was answered in another chat app', True),
+])
+async def test_behind_a_wait_for_the_quota_that_found_nothing_left_to_say(talk, here, meanwhile, comes):  # noqa: F811
+    """The wait told it to send nothing where the work is done. He had written meanwhile, and that Turn had answered him: the line
+    that he was told nothing was not true, and a model without a memory answered everything twice (a real service, 2026-12-31)."""
+    from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
+    from core.agent_core.tools.bash import NEVER_RAN
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant
+    from tests.test_partner_topic_talk import end
+    from tests.test_quota_episode import _accept, _fail, _manager
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == PERSON).values(agent_backend='vibey', model='fixture-model'))
+    owner = local_owner()
+    elsewhere = create(owner, 'main') if here == PERSON else PERSON
+    gate = _manager(engine)
+    send(owner, here, 'How much is it?')
+    context, turn = await _start_topic(gate, engine, PERSON, wakes[0])
+    context.platform_specific['speaks_by_send'] = True
+    await _fail(gate, context, 0)
+    if meanwhile.startswith('he wrote'):
+        room = elsewhere if 'wrote elsewhere' in meanwhile else here
+        there = elsewhere if 'answered there' in meanwhile or 'answered elsewhere' in meanwhile else here
+        send(owner, room, 'And how late is it?', key='more')
+        between = await begin(engine, wakes[-1], 'turn_between')
+        if meanwhile != 'he wrote':
+            await step(engine, between, 'say', address=there, words='It is 42, and noon.')
+        assert end(engine, between, 'failed' if 'failed' in meanwhile else 'completed', '{}')
+    else:
+        with engine.begin() as conn:
+            watch = store.insert_delivery(conn, delivery_id='watch', session_id=PERSON, priority='p3', state='queued', dispatch_text='Green.', snapshot=store.message_snapshot(
+                scope_id=None, session_id=PERSON, platform='avibe', author='harness', source='harness', message_type='harness', text='Green.'))
+        await step(engine, await begin(engine, watch, 'turn_between'), 'say', address=here, words='The build is green.')
+        if 'then he wrote' in meanwhile:
+            send(owner, here, 'And how late is it?', key='more')
+            await hear(engine, 'turn_between', wakes[-1])
+        assert end(engine, 'turn_between', text='{}')
+    _, later = await _accept(gate, PERSON)
+    if 'never ran' in meanwhile:
+        transcript, call = SQLiteTranscriptStore(engine), ToolCallBlock('c1', 'bash', {'command': f"vibe send main <<'M'\nIt is 42.\nM"})
+        await transcript.append_response(PERSON, assistant('', calls=(call,)), final=False, turn_id=later)
+        await transcript.append_tool_result(PERSON, ToolResultMessage('c1', 'bash', (text('The command did not start.'),), is_error=True), details=NEVER_RAN, turn_id=later)
+    his = [row for row in page(owner, here)['messages'] if row['text'] == 'How much is it?'][-1]
+    line = f"vibe send {'main' if here == PERSON else here}/{his['number']}"
+    if 'chat app' in meanwhile:
+        line = 'vibe send telegram::user::9/7'
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE messages SET metadata_json = json_set(metadata_json, '$.scheduled_provenance', json(?)) WHERE author = 'user'", (json.dumps(
+                {'platform_specific': {'im_origin': {'room': 'telegram::user::9', 'number': 7, 'role': 'admin'}}}),))
+            conn.exec_driver_sql(f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{APP_ROOM}', ?) WHERE id IN (SELECT room_message_id FROM agent_messages)",
+                                 ('slack::user::9' if 'another' in meanwhile else 'telegram::user::9',))
+    # Both roads: one more step of the same Turn, and a Turn of its own in the other programs.
+    with engine.begin() as conn:
+        closing_slip.ask_again(conn, store.get_turn(conn, later), 0)
+        asked = conn.exec_driver_sql('SELECT dispatch_text FROM message_deliveries WHERE dedupe_key = ?', (f'{closing_slip.NET}:{later}',)).scalars().all()
+    assert [line in each for each in asked] == ([True] if comes else [])
+    back = _comes_back(engine, later, 0)
+    assert back.endswith(line) if comes else back is None
+    # Words that nobody would read are lost all the same, and so are those of a command that never ran.
+    assert _comes_back(engine, later).endswith(line)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, later, 0)[0]
 
 
 @pytest.mark.parametrize('told', [False, True])

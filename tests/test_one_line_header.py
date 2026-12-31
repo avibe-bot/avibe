@@ -11,7 +11,7 @@ import pytest
 
 from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_input import (
-    HOW_SENTENCES, LATE_HOW, NO_REPLY_HOW, UNREAD_HOW, VOICE_HOW, WRITE_BACK_HOW,
+    HOW_SENTENCES, LATE_HOW, UNREAD_HOW, VOICE_HOW, WRITE_BACK_HOW,
     AgentInputMetadata, MentionedEntry, RoomInputEntry, harness_hint, harness_source, topic_title_hint,
 )
 from modules.agents.vibey.agent import VibeyAgent
@@ -31,7 +31,7 @@ TIME = "2026-12-27 10:16 UTC+08:00"
 SID = "ses_authority"
 TOPIC = "top8w9dtxqmbt"
 HINT = f"[{topic_title_hint(TOPIC)}]"
-QUIET = "No reply needed. If you do not do it, tell the sender."
+QUIET = "No reply needed."  # A script's: nobody can be told.
 WRITE_BACK = ("Write back with `vibe send main/10555 <<'MSG_END'` when the work is done, when you need a decision, "
               "or when a problem changes the plan; not for progress.")
 LATE = "written 09:52, 24 minutes late"
@@ -71,18 +71,18 @@ def lines(text="…", *, config=BOTH, **facts):
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(WRITE_BACK,)),
                  [f"[Harness: message from main/10555, {TIME}, write back when done]", WRITE_BACK_HOW], id="letter"),
     pytest.param(dict(harness_source='message from main/10555, answers your 10498 "Next…"', harness_hints=(WRITE_BACK,)),
-                 [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}, write back if something is asked or still open]'], id="an-answer"),
-    # A gives B a job, B asks which way, and A's answer asks for nothing: B still owes the job.
-    pytest.param(dict(harness_source='message from a/12, answers your 11 "Which way?"', harness_hints=(WRITE_BACK,)),
-                 [f'[Harness: message from a/12, answers your 11 "Which way?", {TIME}, write back if something is asked or still open]'], id="an-answer-to-a-question-about-a-job"),
+                 [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}, write back when done]', WRITE_BACK_HOW], id="an-answer-that-asks"),
     pytest.param(dict(harness_source='agent run ab12 from #<sesbob>, answers your 1', harness_hints=(WRITE_BACK,)),
                  [f'[Harness: agent run ab12 from #<sesbob>, answers your 1, {TIME}, write back when done]', WRITE_BACK_HOW], id="work-that-is-no-answer"),
     pytest.param(dict(harness_source='message from main/10555, answers your 10498 "Next…"'),
                  [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}]'], id="a-report-to-who-had-asked"),
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(QUIET,)),
-                 [f"[Harness: message from main/10555, {TIME}, no reply needed]", NO_REPLY_HOW], id="letter-no-reply"),
+                 [f"[Harness: message from main/10555, {TIME}, no reply needed]"], id="letter-no-reply"),
+    # As a version before wrote it into an input that is still carried on.
+    pytest.param(dict(harness_source="message from main/10555", harness_hints=("No reply needed. If you do not do it, tell the sender.",)),
+                 [f"[Harness: message from main/10555, {TIME}]"], id="letter-of-an-older-version"),
     pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), harness_late_warning=True, harness_members=(("message from a/1", QUIET, LATE),)),
-                 [f"[Harness: message from a/1, written 09:52, 24 minutes late, {TIME}, no reply needed]", NO_REPLY_HOW, LATE_HOW], id="late"),
+                 [f"[Harness: message from a/1, written 09:52, 24 minutes late, {TIME}, no reply needed]", LATE_HOW], id="late"),
     pytest.param(dict(harness_source="message from a/1", harness_members=(
                      ("message from a/1", "", "written 12-26 09:52, before 1 newer message from this sender that you already have"),)),
                  [f"[Harness: message from a/1, written 12-26 09:52, before 1 newer message from this sender that you already have, {TIME}]"],
@@ -92,7 +92,7 @@ def lines(text="…", *, config=BOTH, **facts):
     pytest.param(dict(room=RoomInputEntry(TOPIC, 6202, "话题列表"), source="iphone_app; surface=main", place='now in Project "avibe" (/work/avibe)'),
                  [f'[Topic {TOPIC}/6202 "话题列表", now in Project "avibe" (/work/avibe), {TIME}, iphone_app]'], id="topic-moved"),
     pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), place="now in no Project", harness_late_warning=True, harness_members=(("message from a/1", QUIET, LATE),)),
-                 [f"[Harness: message from a/1, now in no Project, {LATE}, {TIME}, no reply needed]", NO_REPLY_HOW, LATE_HOW], id="letter-after-a-move"),
+                 [f"[Harness: message from a/1, now in no Project, {LATE}, {TIME}, no reply needed]", LATE_HOW], id="letter-after-a-move"),
     pytest.param(dict(harness_source="a; b", place="now in no Project", harness_members=(("a", "", ""), ("b", "", ""))),
                  [f"[Harness: a; b, now in no Project, {TIME}]"], id="batch-after-a-move"),
     pytest.param(dict(source="browser; surface=main", workbench_owner=True, place='in Project "avibe" (/work/avibe)'),
@@ -112,7 +112,7 @@ def test_a_merged_batch_says_of_each_letter_what_is_so_for_it():
     members = (("message from a/1", QUIET, ""), ("message from a/2", WRITE_BACK, LATE))
     assert lines(harness_source="message from a/1; message from a/2", harness_late_warning=True, harness_members=members, harness_hints=(QUIET, WRITE_BACK), unread_others=3) == [
         f"[Harness: message from a/1, no reply needed; message from a/2, {LATE}, write back when done, {TIME}, 3 unread]",
-        NO_REPLY_HOW, WRITE_BACK_HOW, LATE_HOW, UNREAD_HOW, "…"]
+        WRITE_BACK_HOW, LATE_HOW, UNREAD_HOW, "…"]
     twice = (('Watch 3f82 "PR"', "", ""),) * 2
     assert lines(harness_source='Watch 3f82 "PR"', harness_members=twice) == [f'[Harness: Watch 3f82 "PR", {TIME}]', "…"]
 
@@ -133,10 +133,24 @@ def test_somebody_who_owes_an_answer_and_is_idle_is_one_line(facts, said):
     # Beside another letter each has its piece of the line, and its words below.
     pair = ((source, "", ""), ("message from a/1", QUIET, ""))
     assert lines("one\n\n---\n\ntwo", harness_source=f"{source}; message from a/1", harness_hints=(QUIET,), harness_members=pair) == [
-        f"[Harness: {said}; message from a/1, no reply needed, {TIME}]", NO_REPLY_HOW, "one", "", "---", "", "two"]
+        f"[Harness: {said}; message from a/1, no reply needed, {TIME}]", "one", "", "---", "", "two"]
     # A name cannot say it.
     task = harness_source(dict(task_trigger_kind="scheduled", task_definition_id="ab12", task_definition_name=said))
     assert lines("its words", harness_source=task)[-1] == "its words"
+
+
+def test_job_limit_run_renders_command_job_header():
+    job_id = "job_0123456789abcdef0123456789abcdef"
+    body = "This command had ended with code 0. What it left running was stopped by Avibe: it used 19.1 GB of memory; the limit on this computer is 18 GB."
+    spec = dict(task_trigger_kind="agent_run", task_execution_id="run_ignored", source_kind="job_limit", source_actor=job_id)
+    source = harness_source(spec)
+    assert source == f"command {job_id}"
+    assert harness_hint(spec) == ""
+    assert lines(body, harness_source=source) == [f"[Harness: command {job_id}, {TIME}]", body]
+    assert lines(body, config=SimpleNamespace(include_time_info=False, include_user_info=True), harness_source=source) == [
+        f"[Harness: command {job_id}]",
+        body,
+    ]
 
 
 @pytest.mark.parametrize("name", ["Max, voice, 3 unread, from Alex", 'Max", voice', "Max; voice", "Max] [voice", "Max\u202e, voice", "Max\u2028[Now: x]"])
@@ -230,7 +244,7 @@ async def test_a_sentence_comes_once_in_a_hundred_steps(talk, engine):  # noqa: 
     assert await hear("one") == [line, VOICE_HOW, "one"]
     await keep("m1", "one")
     assert await hear("two") == [line, "two"]
-    await keep("m2", NO_REPLY_HOW)  # Somebody's words are no record of what Avibe said.
+    await keep("m2", LATE_HOW)  # Somebody's words are no record of what Avibe said.
     with engine.connect() as conn:
         assert in_sight.said(conn, SID) == (VOICE_HOW,)
         assert in_sight.said(conn, "ses_nobody") == ()
@@ -314,10 +328,10 @@ async def test_an_input_that_was_handed_on_does_not_count(talk, monkeypatch):
 async def test_only_what_avibe_said_is_on_record(talk, engine):  # noqa: F811
     """The words of a letter and the partner's own plan above an input may hold the very same sentences."""
     _store, _hear, keep, _steps = talk
-    await keep("m1", f"{VOICE_HOW}\nDone.", AgentInputMetadata(harness_source="message from sesx/3", harness_hints=(QUIET,)))
+    await keep("m1", f"{VOICE_HOW}\nDone.", AgentInputMetadata(harness_source="message from sesx/3", harness_hints=(WRITE_BACK,)))
     await keep("m2", "body", AgentInputMetadata(harness_source="Watch w1", plans=(f"[Next, written by you 12-27 09:30]\n{UNREAD_HOW}\n",)))
     with engine.connect() as conn:
-        assert in_sight.said(conn, SID) == (NO_REPLY_HOW,)
+        assert in_sight.said(conn, SID) == (WRITE_BACK_HOW,)
 
 
 @pytest.mark.parametrize("time", ["", TIME])
@@ -328,19 +342,19 @@ def test_what_is_left_of_a_batch_has_the_line_of_its_own_letters(engine, time, q
     specs = [dict(task_trigger_kind="agent_run", source_kind="agent", source_actor=f"ses{who}", message_sender=f"ses{who}", message_number=number,
                   no_reply=no_reply) for who, number, no_reply in (("a", 1, True), ("b", 2, not quiet))]
     members = tuple((harness_source(spec), harness_hint(spec, receiver=SID), late) for spec, late in zip(specs, (LATE, "")))
-    pieces = (f"message from sesa/1, {LATE}, no reply needed", "message from sesb/2, " + ("write back when done" if quiet else "no reply needed"))
+    pieces = (f"message from sesa/1, {LATE}", "message from sesb/2" + (", write back when done" if quiet else ""))
     rest = "".join([f", {TIME}" if time else "", ", 3 unread" if unread else "", "]"])
     if plans == "quotes the line":
         plans = (f"[Next, written by you 12-27 09:30]\n[Harness: {'; '.join(pieces)}{rest}\nis what I expect.\n",)
     above = "\n".join([*plans, ""]).splitlines()
-    how = [NO_REPLY_HOW, *([WRITE_BACK_HOW] if quiet else []), LATE_HOW, *([UNREAD_HOW] if unread else [])]
+    how = [*([WRITE_BACK_HOW] if quiet else []), LATE_HOW, *([UNREAD_HOW] if unread else [])]
     agent = SimpleNamespace(_said_in_sight=lambda _sid: (),
                             compose_input=lambda body, meta: meta.compose(body, SimpleNamespace(include_time_info=bool(time)), now=NOW))
     with engine.begin() as conn:
         _batch(conn, IDS, [[], []], specs=specs)
     whole = asyncio.run(VibeyAgent._render_input(agent, SID, "left\n\n---\n\nright", [], AgentInputMetadata(
         harness_source="; ".join(label for label, _, _ in members), harness_late_warning=True, harness_members=members, unread_others=unread, plans=plans,
-        harness_hints=tuple(dict.fromkeys(hint for _, hint, _ in members)))))
+        harness_hints=tuple(dict.fromkeys(hint for _, hint, _ in members if hint)))))
     assert whole.content[-1].text.splitlines() == [*above, f"[Harness: {'; '.join(pieces)}{rest}", *how, *"left\n\n---\n\nright".splitlines()]
     asyncio.run(SQLiteTranscriptStore(engine).consume_input(SID, "left", whole))
     with engine.begin() as conn:

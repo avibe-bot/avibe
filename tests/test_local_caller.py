@@ -302,6 +302,27 @@ def test_the_service_and_the_pages_are_the_roots(tmp_path, monkeypatch):
     assert callers._roots() == {os.getpid()}
 
 
+def test_a_number_that_is_somebody_elses_by_now_makes_nobody_an_agent(tmp_path, monkeypatch):
+    """The service is gone, its number is still written down, and another program has it: that one starts nothing of ours."""
+    from vibe import runtime
+
+    path = tmp_path / "vibe.pid"
+    monkeypatch.setattr(callers.paths, "get_runtime_pid_path", lambda: path)
+    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        runtime._write_runtime_pid(path, stranger.pid)
+        assert callers._roots() == {os.getpid(), stranger.pid}
+        real = runtime.process_start_token
+        monkeypatch.setattr(runtime, "process_start_token", lambda pid: f"{real(pid)}0")
+        assert callers._roots() == {os.getpid()}
+        # What cannot be compared stays ours: an Agent is never let through by a doubt.
+        monkeypatch.setattr(runtime, "process_start_token", lambda pid: None)
+        assert callers._roots() == {os.getpid(), stranger.pid}
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
 def test_it_is_quick(door):
     began = time.monotonic()
     subprocess.run(_ask(door), env=_env(), check=True)
