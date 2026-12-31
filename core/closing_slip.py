@@ -276,9 +276,10 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
 
     # Before 3.2.15rc47 the mark stood on the text. ``+``: by the Turn, not through all the Session ever wrote.
     return any(conn.execute(sql(
-        f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND (json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL "
+        # The newest first: every Turn of today was asked for one, and a long chat has 17,000 of them.
+        f"SELECT 1 FROM (SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND (json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL "
         "OR json_extract(t.terminal_evidence_json, '$.slip') = 1) AND (:until IS NULL OR "
-        f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
+        f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) ORDER BY t.created_at DESC LIMIT 1) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
         "AND (:until IS NULL OR context_seq <= :until) LIMIT 1"), {"sid": member, "until": until}).first()
         for member, until in _ancestry(conn, session_id))
