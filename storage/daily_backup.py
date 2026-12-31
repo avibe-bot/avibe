@@ -14,6 +14,7 @@ restores anything, and pruning those does not touch these.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -38,6 +39,7 @@ KEEP_CHANGES = 2
 KEEP_FREE_BYTES = 20 * 1024 * 1024 * 1024
 #: Below this not even the newest is kept and none is made: the disk is worth more to the live database.
 MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+_NOT_BACKED_UP = "com.apple.metadata:com_apple_backup_excludeItem"
 _NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(\d{6})-before-[0-9a-z-]+)?\.sqlite")
 
 
@@ -47,6 +49,26 @@ class DailyBackupError(RuntimeError):
 
 def daily_backup_dir() -> Path:
     return paths.get_state_backups_dir() / "daily"
+
+
+def _keep_out_of_time_machine(directory: Path) -> None:
+    """Mark the directory as macOS marks one a person excludes.
+
+    A clone takes no space here, but to a backup it is a new file of the
+    database's whole size, once a day and at every change of program. The live
+    database is backed up as before.
+    """
+
+    if sys.platform != "darwin":
+        return
+    import ctypes
+    import plistlib
+
+    value = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+    setxattr = ctypes.CDLL(None, use_errno=True).setxattr
+    setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    if setxattr(os.fsencode(directory), _NOT_BACKED_UP.encode(), value, len(value), 0, 0) != 0:
+        logger.warning("Time Machine may back up the database copies: %s", os.strerror(ctypes.get_errno()))
 
 
 def _copies(directory: Path) -> list[tuple[tuple[str, str], bool, Path]]:
@@ -109,8 +131,11 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     target = directory / f"{name}.sqlite"
     if sys.platform == "win32":
         raise DailyBackupError("this file system cannot clone")
+    _keep_out_of_time_machine(directory)
     # The service's daily copy and a change of program can want the same one at the same moment.
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+        for left in directory.glob(".*.partial*"):
+            left.unlink(missing_ok=True)  # Of a copy that was cut off: it holds the blocks of a whole database.
         if not target.exists():
             prune()
             if not has_room():

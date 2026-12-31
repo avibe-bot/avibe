@@ -128,8 +128,8 @@ program being left (`vibe/program_layer_switch.py`):
 1. It makes sure of the day's copy of the database while the old program still
    runs, and takes one more once nothing writes any more.
 2. It starts the other program, waits until it is ready and says it is that
-   program, and for a layer that touches sign-in, until the look from outside
-   (`vibe/program_layer_probe.py`) has passed.
+   program and, where the public address worked before, until the look from
+   outside has passed ("Going back").
 3. Only then does it move the pointer. If anything before that fails, it starts
    the program it left, and that layer is not offered on this computer again.
 
@@ -145,12 +145,15 @@ Going back selects a program only, never a database: migrations inside one
 compatibility epoch are additive, and an older program opens a newer database
 (`docs/maintenance/sqlite-compatibility.md`). A settings file in a new form does not travel by layer.
 
-A layer that touches remote access, sign-in or unlocking is also tried from
-outside after the switch: the public address answers with the sign-in page, a
-one-time challenge proves that the answer is this new program's, and the
-sign-in registry and the Vault's state can be read. No session is used or
-kept. Without all three within two minutes the program that ran before returns
-by itself.
+Whoever pressed on his phone could not press "back" if the new program shut him
+out. So when the public address led to the sign-in page right before the change,
+it has to do so within two minutes after it, whatever the layer touches, and a
+one-time challenge proves that the answer is the new program's. Else the program
+that ran before returns by itself. An address that was down before judges no
+layer. A line that fails in just those two minutes sends a good layer back as
+well, and that one is not offered again; the next is soon there. A layer that touches remote access, sign-in or unlocking has to pass in
+any case, and the new program must also be able to read the sign-in registry and
+the Vault's state. No session is used or kept.
 
 No layer is installed without a copy of the database of the same day. One is
 made every day and one more right before each change; the last two of each are
@@ -158,8 +161,9 @@ kept. They are file-system clones beside the database. Measured with a copy of
 27 GB: 8 ms to 0.8 s for one copy, under a second of waiting for a writer, no
 space at first, and about 3.5 GB a day for what changes afterwards. Below 20 GB
 of free space the oldest go; below 10 GB all go, none is made, and a
-change is refused at the press, with that reason. They lead back from a bad program; a broken disk
-needs a backup on another one.
+change is refused at the press, with that reason. Time Machine does not back them up, since it would
+take each for a new file of 27 GB. They lead back from a bad program; a broken
+disk needs a backup on another one.
 
 ## Pieces
 

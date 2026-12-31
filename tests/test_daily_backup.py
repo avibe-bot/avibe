@@ -14,6 +14,7 @@ import pytest
 from storage import daily_backup
 
 NOW = datetime(2026, 12, 31, 18, 0, 0)
+REAL_PLATFORM = sys.platform
 
 
 def free(monkeypatch, gigabytes):
@@ -129,6 +130,26 @@ def test_no_copy_leaves_nothing_behind_and_says_why(home, monkeypatch):
     with pytest.raises(daily_backup.DailyBackupError, match="not supported"):
         daily_backup.make_copy(now=NOW, source=home)
     assert list(daily_backup.daily_backup_dir().iterdir()) == []
+
+
+@pytest.mark.skipif(REAL_PLATFORM != "darwin", reason="Time Machine is a Mac's")
+def test_time_machine_does_not_take_every_copy_for_a_new_database(home, monkeypatch):
+    import plistlib
+    import subprocess
+
+    monkeypatch.setattr(daily_backup.sys, "platform", "darwin")
+    directory = daily_backup.make_copy(now=NOW, source=home).parent
+    value = subprocess.run(["/usr/bin/xattr", "-px", daily_backup._NOT_BACKED_UP, str(directory)], capture_output=True, text=True, check=True)
+    assert plistlib.loads(bytes.fromhex(value.stdout)) == "com.apple.backupd"
+
+
+def test_what_a_copy_that_was_cut_off_left_is_removed_by_the_next(home):
+    directory = daily_backup.daily_backup_dir()
+    directory.mkdir(parents=True)
+    for name in (".2026-12-30.sqlite.partial", ".2026-12-30-180000-before-7301-a.sqlite.partial-wal"):
+        (directory / name).write_bytes(b"half")
+    made = daily_backup.make_copy(now=NOW, source=home)
+    assert list(directory.iterdir()) == [made]
 
 
 def test_two_that_want_the_same_copy_at_once_get_one_whole_copy(home, monkeypatch):

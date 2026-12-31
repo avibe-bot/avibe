@@ -674,6 +674,7 @@ def _run_restart_job(
     prepare_show_runtime: bool = False,
     offline_action: str | None = None,
     switch: ProgramSwitch | None = None,
+    back_to: str | None = None,
 ) -> int:
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     # "service": restart only the service process, leaving the Web UI process
@@ -733,8 +734,9 @@ def _run_restart_job(
         }
         if validated_offline_action is not None:
             payload["offline_action"] = validated_offline_action
-        if switch is not None:
-            payload["program"] = switch.program
+        # Keeps every other restart out, on the way there and on the way back.
+        if program := switch.program if switch is not None else back_to:
+            payload["program"] = program
         if trigger == "upgrade":
             from vibe import __version__
 
@@ -1479,7 +1481,8 @@ def main(argv: list[str] | None = None) -> int:
     if not switch.go_back():
         return code  # Nothing had been stopped; the program that ran still does.
     # The pointer never left that program, so an ordinary restart brings it back.
-    return _run_restart_job(**{**run_kwargs, "delay_seconds": 0.0, "trigger": "program-layer-back"}) or code
+    back = {**run_kwargs, "delay_seconds": 0.0, "trigger": "program-layer-back", "back_to": switch.came_from}
+    return _run_restart_job(**back) or code
 
 
 if __name__ == "__main__":
