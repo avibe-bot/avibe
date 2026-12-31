@@ -7,6 +7,7 @@ import pytest
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.base import CallInstance
 from core.speech_route import ENV
+from storage import turn_speech
 from storage.agent_transcript import SQLiteTranscriptStore
 from tests.agent_core.fakes import assistant
 from tests.test_every_session_speaks import chat  # noqa: F401
@@ -119,6 +120,24 @@ async def test_a_message_from_before_the_chat_had_numbers_can_be_named_and_struc
         told = "\n".join(await asyncio.to_thread(_read, engine, [wakes[-1]]))
         assert f"The user put your message {sid}/{number} on their to-do list, as {sid}/{number}-1." in told
         assert (await run("send", "--done", f"{sid}/{number}-1", words="Read.")).startswith("Struck: ")
+    assert not listed(owner)["todos"]
+
+
+async def test_a_mark_is_settled_where_the_final_message_is_still_the_answer(chat, turn):  # noqa: F811
+    """There the Agent does not speak with the command, but hears of the mark all the same, and this is how it settles it."""
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    async with turn():
+        pass
+    asked = owner("GET", f"/api/sessions/{sid}/messages").get_json()["messages"][0]
+    assert "number" not in asked and mark(owner, sid, asked["id"], waits=True).get_json()["changed"]
+    number = owner("GET", f"/api/sessions/{sid}/messages").get_json()["messages"][0]["number"]
+    ref = f"{sid}/{number}-1"
+    async with turn() as run:
+        assert f"as {ref}." in "\n".join(await asyncio.to_thread(_read, engine, [wakes[-1]]))
+        assert (await run("send", "--edit", ref, "--todo", "Answer him")).startswith(f'{ref} now reads "Answer him".')
+        assert (await run("send", "--done", ref, words="Answered.")).startswith(f"Struck: {ref}")
     assert not listed(owner)["todos"]
 
 

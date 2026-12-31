@@ -91,13 +91,22 @@ def _ask(configured_path: str, operation: str, head: dict[str, Any], body: bytes
     return reply, said[4 + size:]
 
 
-def seal(configured_path: str, *, slot: MailSlot, recipient: MailRecipient, piece: Piece, data: bytes) -> bytes:
-    """For that receiver alone. A piece sealed twice is two different things."""
+#: The pair of avibe.bot's mail server, for the files of ordinary mail: its half to seal to, and the number of it. Written here, so avibe.bot cannot hand us
+#: another one. None: there is none yet, and such files travel in the call with their mail.
+GATEWAY: tuple[str, str] | None = (
+    "7xEBoD-arkpL2-kZkBz3fr13A8IqJYj7prSOqigwThs",
+    "NEwiGhQnBcy_Hufwr7t8etGmGjPChIUaSqy-UY4VfLA",
+)
+
+
+def seal(configured_path: str, *, slot: MailSlot, recipient: MailRecipient | None, piece: Piece, data: bytes) -> bytes:
+    """For that receiver alone; for our mail server where there is none. A piece sealed twice is two different things."""
     from vibe.mail_custody import MailCustodyError
 
-    if len(data) != piece.length or slot.instance_id == recipient.instance_id:
+    if len(data) != piece.length or (slot.instance_id == recipient.instance_id if recipient else not GATEWAY):
         raise MailCustodyError()
-    reply, sealed = _ask(configured_path, "seal-piece", dict(slot=slot.to_wire(), kind=3, recipient=recipient.to_wire(), **piece.to_wire()), data)
+    to = dict(kind=3, recipient=recipient.to_wire()) if recipient else dict(kind=4, gateway=dict(seal_key=GATEWAY[0], key_id=GATEWAY[1]))
+    reply, sealed = _ask(configured_path, "seal-piece", dict(slot=slot.to_wire(), **to, **piece.to_wire()), data)
     if reply != {"status": "sealed"} or len(sealed) != piece.sealed:
         raise MailCustodyError()
     return sealed

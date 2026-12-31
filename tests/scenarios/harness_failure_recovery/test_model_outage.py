@@ -333,6 +333,7 @@ async def test_unreleasable_hold_does_not_pin_outage_summary(monkeypatch, tmp_pa
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, caller_cooling=False, blocked_peer=blocked_peer)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["cut", "facts_error", "reserve_error"])
 async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch, tmp_path, caplog, mode):

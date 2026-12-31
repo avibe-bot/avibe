@@ -171,6 +171,7 @@ def _bound(engine):  # noqa: F811
         return conn.scalar(select(agent_sessions.c.native_session_id).where(agent_sessions.c.id == SESSION))
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_it_is_said_once_and_the_next_message_is_free(unopened, engine, name):  # noqa: F811
     """MESSAGE-DELIVERY-029."""

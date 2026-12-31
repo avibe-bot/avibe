@@ -139,6 +139,7 @@ def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monk
         assert carry.fork_mask(conn, "ses_authority", 7) == mask
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_path):
     # Neither same-name images nor identical multi-line prompts are identities.
     body = "same\n\n---\n\nbody"
@@ -227,6 +228,7 @@ def test_legacy_lines_do_not_prove_delivery_ownership(engine, texts):
         assert surviving_input(conn, "left", IDS, {"left"}, original) is None
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("count", [1, 2])
 def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, count):
     from storage.carry_members import host_only_input
@@ -299,6 +301,7 @@ async def test_carried_voice_input_preserves_only_the_backend_handoff(engine, ha
     assert projected == ([UserMessage((TextBlock(ENV), TextBlock(handoff)))] if has_handoff else [])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case", ["host_handoff", "member_only", "attachment", "retry", "unknown"])
 def test_runtime_projects_fully_carried_legacy_merged_initial(engine, case):
     from core.session_handoff import render_backend_handoff
@@ -527,6 +530,7 @@ def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
             )
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_a_released_batch_is_quoted_as_it_was(engine):
     """A batch stored before the one line is read again on every load: its bytes do not follow the newer list of shapes."""
     specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="cli") for i in IDS]
