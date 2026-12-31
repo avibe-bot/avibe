@@ -615,24 +615,24 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     expect(screen.getByText('先别删任何一把通行密钥。')).toBeTruthy();
   });
 
-  it('gates the setup panel second-passkey promise behind VITE_VAULT_TWO_PASSKEYS_MANAGE', async () => {
+  it('gates the setup panel second-passkey promise behind isTwoPasskeysAddEnabled', async () => {
     vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
     vi.stubGlobal('isSecureContext', true);
     vi.stubGlobal('crypto', webcrypto);
     const i18n = createInstance();
     await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
 
-    // Default (unset): Stage-1 management gate is off (single-key unrecoverable warning).
+    // Default (unset): add-second-passkey is open, so setup promises adding a second one in settings.
     vi.unstubAllEnvs();
     const defaultView = render(
       <I18nextProvider i18n={i18n}>
         <VaultProtectedUnlock vault={lockedVault('needs-setup')} />
       </I18nextProvider>,
     );
-    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeTruthy();
-    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeNull();
-    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyAck)).toBeTruthy();
-    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyAckTwoKeys)).toBeNull();
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeNull();
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyAckTwoKeys)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyAck)).toBeNull();
     defaultView.unmount();
 
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
@@ -643,8 +643,21 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     );
     expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeTruthy();
     expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeNull();
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyAck)).toBeTruthy();
     stage1.unmount();
 
+    vi.unstubAllEnvs();
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_ADD', 'false');
+    const addOff = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={lockedVault('needs-setup')} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeNull();
+    addOff.unmount();
+
+    vi.unstubAllEnvs();
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
     render(
       <I18nextProvider i18n={i18n}>

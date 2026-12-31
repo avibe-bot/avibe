@@ -8097,6 +8097,7 @@
         "reset": "重置",
         "resetBadge": "已重置",
         "addSecond": "添加第二把",
+        "addSecondRollbackNote": "加了第二把以后，就不能再退回 3.2.14 了，那一版打不开有两把钥匙的保险库。",
         "statusNone": "还没有设置",
         "statusEmpty": "已设置 · 没有保护档条目",
         "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
@@ -9419,6 +9420,7 @@
       "cardRejectedStatus": "Key 被拒绝（{{status}}）· 重新填写",
       "cardRejected": "Key 被拒绝 · 重新填写",
       "cardCheckFailed": "无法检查这个 Key · 再试一次",
+      "cardUnchecked": "已保存，连上网以后会自动检查。",
       "cardListChanged": "模型列表有变化 · 查看",
       "cardEditNamed": "修改或移除 {{name}}",
       "nothingPassed": "还没有供应商通过检查，助手暂时没有可用的模型",
@@ -9479,6 +9481,8 @@
       "addDetectedSelectNamed": "选择 {{name}} 的已有配置",
       "addSignInNamed": "通过 {{name}} 登录",
       "addSubscriptionNote": "前往供应商完成授权，无需在 Avibe 输入账号密码",
+      "addSubscriptionWaiting": "模型要用的组件还在下载，下载好以后就可以在这里登录。",
+      "addSubscriptionWaitingProgress": "模型要用的组件还在下载（{{downloaded}} / {{total}} MB），下载好以后就可以在这里登录。",
       "addKeyLabelNamed": "{{name}} API Key",
       "addMoreProviders": "更多供应商",
       "addFooterAddKey": "添加",
@@ -10148,7 +10152,7 @@
       "domain": "域名是 {{host}}。",
       "cancelOther": "取消那一个",
       "problem": {
-        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。",
+        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote login。",
         "organization": "这个 Avibe 属于一个组织，远程访问不在这里开启。",
         "invalidReturn": "没有开启：从 avibe.bot 回来的这一步没有通过验证，什么都没有绑定。请再开启一次。",
         "expired": "这次请求在确认之前过期了，什么都没有绑定。",
@@ -10162,11 +10166,20 @@
         "unexplained": "avibe.bot 拒绝了这次请求，没有给出原因。什么都没有绑定。",
         "otherAccount": "这台电脑原来的 Avibe 不在 {{email}} 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",
-        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想让它改到这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：在 avibe.bot 上删除那个 Avibe 再重新绑定；它的访问名单会丢失，名字会为你的账号保留 30 天。",
+        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想把它的地址用在这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：清除这台电脑的绑定，在这里再开启一次远程访问，选择把已有的地址换到这台电脑，能打开它的人不变。",
         "bindingChanged": "这台电脑的绑定刚刚变了，这里没有再做任何事。",
         "inProgress": "这台电脑已经有一个绑定请求在进行。先完成或取消那一个。",
         "unknown": "avibe.bot 没有完成这次请求，什么都没有绑定。（代码：{{code}}）",
         "linkRequiredHere": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启。"
+      },
+      "done": {
+        "title": "已绑定",
+        "body": "{{host}} 现在是这台电脑的地址。远程访问连上以后，在别的设备上打开它，用 {{email}} 登录。",
+        "replaces": "这个地址原来在 {{computer}} 上。那台电脑现在不能远程打开了，上面的对话和文件都留在原处。",
+        "shared": "能打开这个地址的其他人，现在能打开这台电脑，看到里面的内容。",
+        "organization": "这个 Avibe 属于组织 {{organization}}。管理员在 avibe.bot 的控制面板里看得到它，也能删除它。",
+        "alone": "现在只有你能打开这个地址。",
+        "replacesPerhaps": "这个地址原来在 {{computer}} 上。如果那是另一台电脑，它现在不能远程打开了，上面的对话和文件都留在原处。"
       }
     },
     "list": {
@@ -10275,7 +10288,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "打开 App，登录你的 Avibe 账号。",
       "androidSignInPlain": "登录你的 Avibe 账号，它会出现在这个列表里。",
-      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
+      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。",
+      "storageWaiting": "现在就能打开和聊天。闹钟、提醒和健康数据要等设备连接好了才能用。"
     },
     "ownAvibes": {
       "two": "{{first}} 和 {{second}}",
@@ -10623,7 +10637,7 @@
       "asNewNeedsAttempt": "要作为一台新电脑重新绑定，先在这个浏览器里再点一次「重新绑定」。",
       "asNewAction": "作为一台新电脑重新绑定",
       "currentDomain": "现在的域名",
-      "oldName": "原来的名字",
+      "oldName": "原来的地址",
       "confirmTitle": "重新绑定远程访问？",
       "confirmBody": "这台电脑会重新向 avibe.bot 登记，用你接下来在 avibe.bot 登录的账号。完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，已登录的设备会自动重新连上。地址通常不变；如果变了，完成后这里会显示新地址，旧名字可以在「更改域名」里拿回。",
       "copiedData": "如果这台电脑上的 Avibe 数据可能被人整个复制走过，请在 avibe.bot 上删除这个 Avibe，重新绑定后再把名字拿回来。",
@@ -10643,10 +10657,9 @@
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
       "nameBack": {
-        "title": "把原来的名字拿回来",
-        "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
-        "until": "原来的 Avibe 在 avibe.bot 上被删除时才放弃它的名字；在那之前名字一直归它。",
-        "how": "想让这台电脑用回 {{old}}：先在 avibe.bot 上删除原来的 Avibe。然后在 avibe.bot 请你给这台电脑上的 Avibe 起名时选这个名字，或者之后在「设备」页的「更改域名」里改。能不能拿回由 avibe.bot 决定，不保证一定可以。"
+        "title": "把原来的地址换回来",
+        "exists": "原来的 Avibe 还在的话，可以把 {{old}} 换回这台电脑：开启远程访问，用拥有它的账号登录，选择把已有的地址换到这台电脑。能打开它的人不变。这个地址现在打开的是另一台电脑的话，换过来以后，那台就不能远程打开了。",
+        "deleted": "已经删除了的话，它的名字会为原来的账号保留 30 天，这期间别人不能领取。在 avibe.bot 请你起名时选它。能不能拿回由 avibe.bot 决定，不保证一定可以。"
       },
       "toDevices": "去开启远程访问",
       "boundTitle": "已重新绑定",

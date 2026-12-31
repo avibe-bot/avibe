@@ -64,7 +64,8 @@ from tests.fake_pid_helpers import PID_LIMIT
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
-from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
+from tests.test_personal_claims import callback_proof, claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
+from tests.test_remote_login_choices import KEY as ORDINARY_KEY, _chosen as choose_organisation, sent as sent
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_pairing_recovery import _response as pairing_redeem_response
 from tests.test_cloudflared_runtime import _pin_test_cloudflared
@@ -434,7 +435,7 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     assert base64.urlsafe_b64encode(hashlib.sha256(state.encode()).digest()).decode().rstrip("=") == peer_start["redirect_state_challenge"]
     assert peer_start["return_origin"] == origin and peer_start["code_challenge"] != peer_start["redirect_state_challenge"]
     assert not claim_peer.decisions
-    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}"
+    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}&return_token=" + "t" * 42 + "A"
     callback = client.get(url, base_url=origin, environ_base=environ)
     assert callback.status_code == 303 and callback.headers["Location"] == "/settings/remote-access"
     assert callback.headers["Referrer-Policy"] == "no-referrer"
@@ -624,7 +625,6 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     from vibe import cli, desktop_local_instance, remote_access, runtime
 
     starts = []
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
     monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
@@ -713,6 +713,42 @@ async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
         assert await from_the_phone(damaged.cookie) == 401 and await from_the_phone(signed_in()) == 200
         # Nothing is damaged any more, so there is nothing to sign in for.
         assert (await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)).status_code == 409
+
+
+def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, monkeypatch):
+    """AUTH-SETUP-968: remote access turned on at the computer's own page -> he puts it into his organisation at
+    avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
+    back with the token -> the ordinary key is redeemed, once -> the page reads where the Avibe belongs -> his
+    sign-in opens it at its address, and nobody without one."""
+    from config.v2_config import V2Config
+    from vibe import personal_claims, remote_access, ui_server
+
+    here, address, token = "http://localhost", "https://fixture.avibe.bot", "t" * 42 + "A"
+    computer, stranger = ui_server.app.test_client(), ui_server.app.test_client()
+
+    def open_from_afar(**signed_in):
+        return ui_server.app.test_client().get("/api/config", base_url=address, headers={"X-Forwarded-Proto": "https", **signed_in}).status_code
+
+    choose_organisation(claim_peer, shared=True)
+    begun = computer.post("/api/remote-access/claims", base_url=here, json={"locale": "zh"}, headers=csrf_headers(computer, here))
+    assert begun.status_code == 201
+    claim = begun.get_json()
+    back = "/remote/claim/callback?claim_id=" + claim["claim_id"] + "&state=" + callback_proof(claim)
+    for client, url in ((stranger, back + "&return_token=" + token), (computer, back)):
+        assert client.get(url, base_url=here).headers["Location"] == "/settings/remote-access?claim_error=invalid_return"
+    assert not sent.bodies and not V2Config.load().remote_access.vibe_cloud.instance_id
+
+    assert computer.get(back + "&return_token=" + token, base_url=here).headers["Location"] == "/settings/remote-access"
+    until = time.monotonic() + 10
+    while (ended := computer.get("/api/remote-access/claims/" + claim["claim_id"], base_url=here).get_json())["state"] not in ("bound", "error", "declined"):
+        assert time.monotonic() < until
+        time.sleep(0.01)
+    assert (ended["state"], ended["hostname"], ended["organization"], ended["shared"]) == ("bound", "fixture.avibe.bot", "Example Studio", True)
+    assert [body["pairing_key"] for body in sent.bodies] == [ORDINARY_KEY] and personal_claims.rebind_claims.overview()["binding_state"] == "bound"
+    cookie = remote_access.make_session_cookie(V2Config.load(), "actual@fixture.test", "owner-id", session_claims={
+        "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
+        "vibe_instance_authorization_revision": 1})
+    assert (open_from_afar(Cookie=f"{remote_access.SESSION_COOKIE_NAME}={cookie}"), open_from_afar()) == (200, 401)
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):
@@ -9634,3 +9670,258 @@ def test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_clo
         assert final_row["nonce"] == st2["staged_envelope"]["nonce"]
         assert final_row["wrap_meta"] == st2["staged_envelope"]["wrap_meta"]
         assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+
+
+def test_hub_api_key_onboarding_while_engine_download_is_blocked(monkeypatch, tmp_path):
+    """Scenario: AUTH-SETUP-967, closed-loop API key setup during a blocked engine download."""
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socket
+    import threading
+
+    from core.handlers.model_hub.events import BoundedEventLog
+    from core.handlers.model_hub.oauth import OAuthFlowRegistry
+    from core.handlers.model_hub.provenance import BoundedProvenanceStore
+    from core.handlers.model_hub.revocations import CredentialRevocationJournal
+    from core.handlers.model_hub.service import ModelHubError, ModelHubService
+    from core.handlers.model_hub.usage import BoundedUsageLedger
+    from tests.test_model_hub_api import FakeAdapter, MemoryStore
+    from vibe.model_hub_runtime.adapter import EngineHealth, EngineStatus
+    from vibe.model_hub_runtime.client import probe_models
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+
+    # Reserve a closed local port to simulate an unreachable provider while offline.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        closed_port = probe_sock.getsockname()[1]
+
+    class _BlockedEngineAdapter(FakeAdapter):
+        def __init__(self):
+            super().__init__()
+            self._engine_ready = False
+            self._secrets: dict[str, str] = {}
+
+        async def status(self):
+            if self._engine_ready:
+                return await super().status()
+            return EngineStatus(
+                health=EngineHealth.DOWN,
+                installed_version=None,
+                verified=False,
+                listen_host=None,
+                listen_port=None,
+                last_check_iso="2026-07-23T03:40:00+00:00",
+                error_reason="model_hub_engine_archive_download_failed",
+                download_progress=None,
+            )
+
+        async def provision_credential(self, vendor, protocol, secret, base_url):
+            ref = await super().provision_credential(vendor, protocol, secret, base_url)
+            self._secrets[ref] = secret
+            return ref
+
+        async def discover_models(self, vendor, protocol, base_url, credential_ref, *, start_engine=True):
+            from vibe.model_hub_runtime.adapter import ModelDiscoveryError
+            from vibe.model_hub_runtime.client import EngineClientError
+
+            self.discovery_credential_refs.append(credential_ref)
+            secret = self._secrets[credential_ref]
+            try:
+                return await probe_models(
+                    vendor=vendor,
+                    protocol=protocol,
+                    base_url=base_url,
+                    secret=secret,
+                    timeout=3.0,
+                )
+            except EngineClientError as exc:
+                rejected = exc.status_code if exc.status_code in (401, 403) else None
+                raise ModelDiscoveryError(
+                    str(exc),
+                    rejected_status=rejected,
+                    upstream_status=exc.status_code,
+                    upstream_detail=exc.upstream_detail,
+                ) from exc
+
+        async def check_api_key_models(
+            self, vendor, protocol, base_url, *, secret=None, credential_ref=None, timeout,
+        ):
+            from vibe.model_hub_runtime.adapter import ApiKeyModelsCheck
+            from vibe.model_hub_runtime.client import EngineClientError
+
+            resolved_secret = secret if secret is not None else self._secrets[credential_ref]
+            try:
+                models = await probe_models(
+                    vendor=vendor,
+                    protocol=protocol,
+                    base_url=base_url,
+                    secret=resolved_secret,
+                    timeout=min(timeout, 3.0),
+                )
+            except EngineClientError as exc:
+                return ApiKeyModelsCheck(authenticated=False if exc.status_code in (401, 403) else None)
+            return ApiKeyModelsCheck(authenticated=True, models=tuple(models))
+
+    adapter = _BlockedEngineAdapter()
+    store = MemoryStore()
+    announced: list[str] = []
+
+    async def _on_catalog(backend: str) -> None:
+        announced.append(backend)
+
+    service = ModelHubService(
+        store=store,
+        adapter=adapter,
+        events=BoundedEventLog(tmp_path / "events.json"),
+        provenance=BoundedProvenanceStore(tmp_path / "provenance.json"),
+        usage=BoundedUsageLedger(
+            tmp_path / "usage.json",
+            now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        ),
+        native_oauth_adapter=adapter,
+        oauth_flows=OAuthFlowRegistry(
+            tmp_path / "oauth_flows.json",
+            now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        ),
+        revocations=CredentialRevocationJournal(tmp_path / "revocations.json"),
+        now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        migration_home=tmp_path / "native-home",
+    )
+    service.backend_catalog_changed = _on_catalog
+    service.models_dev_catalog = lambda: {
+        "openai": {
+            "name": "OpenAI",
+            "models": {
+                "gpt-6.3-astra": {
+                    "name": "GPT 6.3 Astra",
+                    "tool_call": True,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                }
+            },
+        }
+    }
+
+    async def _run():
+        # 1. Save API key while engine download is blocked and upstream is offline.
+        created = await service.create_source(
+            {
+                "kind": "api_key",
+                "vendor": "openai",
+                "protocol": "openai_responses",
+                "display_name": "OpenAI",
+                "base_url": f"http://127.0.0.1:{closed_port}/v1",
+                "key": "sk-good-loopback-key",
+                "save_unverified": True,
+            }
+        )
+        source_id = created["source"]["id"]
+        assert created["source"]["state"]["status"] == "standby"
+        assert created["source"]["verification_pending"] is not None
+        assert store.load().vibey_supply_pending is True
+        assert announced == []
+
+        # 1b. Also save a bad API key while offline (cannot be checked yet -> standby).
+        bad_offline = await service.create_source(
+            {
+                "kind": "api_key",
+                "vendor": "openai",
+                "protocol": "openai_responses",
+                "display_name": "Bad Offline OpenAI",
+                "base_url": f"http://127.0.0.1:{closed_port}/v1",
+                "key": "sk-wrong-loopback-key",
+                "save_unverified": True,
+            }
+        )
+        bad_id = bad_offline["source"]["id"]
+        assert bad_offline["source"]["state"]["status"] == "standby"
+
+        # 2. First check hits real loopback connection-refused transport failure:
+        #    source remains standby/unverified and vibey_supply_pending stays True.
+        with pytest.raises(ModelHubError) as offline_exc:
+            await service.refresh_source(source_id)
+        assert offline_exc.value.code == "discovery_failed"
+        stored_offline = service._source(store.load(), source_id)
+        assert stored_offline.state.status == "standby"
+        assert stored_offline.verification_pending is not None
+        assert store.load().vibey_supply_pending is True
+
+        # 3. Start a real loopback HTTP provider serving /v1/models on the same port
+        #    (good key -> 200 with gpt-6.3-astra, bad key -> 401) while engine is STILL blocked.
+        class _LoopbackModelsHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return None
+
+            def do_GET(self):
+                if self.path.rstrip("/") != "/v1/models":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                auth = self.headers.get("Authorization", "")
+                if auth != "Bearer sk-good-loopback-key":
+                    body = json.dumps({"error": {"message": "Incorrect API key provided"}}).encode()
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"object": "list", "data": [{"id": "gpt-6.3-astra", "object": "model"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", closed_port), _LoopbackModelsHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 4. Late check succeeds while engine is STILL download-blocked:
+            #    models land, Vibey is seeded once, and Vibey supply is runnable.
+            refreshed = await service.refresh_source(source_id)
+            assert refreshed["source"]["state"]["status"] == "standby"
+            assert [m["id"] for m in refreshed["source"]["models"]] == ["gpt-6.3-astra"]
+            cfg = store.load()
+            assert cfg.vibey_supply_pending is False
+            assert cfg.agents["vibey"].sources.order == [source_id, bad_id]
+            assert [m.id for m in cfg.agents["vibey"].models] == ["gpt-6.3-astra"]
+            assert announced == ["vibey"]
+            supplies = {row["backend"]: row for row in service.list_agents()}
+            assert [m["id"] for m in supplies["vibey"]["catalog_models"]] == ["gpt-6.3-astra"]
+            assert supplies["vibey"]["catalog_models"][0]["routeable"] is True
+            assert (await adapter.status()).verified is False
+
+            # 5a. The bad key saved offline is rejected 401 on late check and flipped to error (not standby).
+            with pytest.raises(ModelHubError) as rejected_exc:
+                await service.refresh_source(bad_id)
+            assert rejected_exc.value.detail == "modelHub.errors.authentication_failed"
+            assert service._source(store.load(), bad_id).state.status == "error"
+
+            # 5b. A bad key submitted while online is refused immediately with 422 authentication_failed.
+            with pytest.raises(ModelHubError) as online_rejected:
+                await service.create_source(
+                    {
+                        "kind": "api_key",
+                        "vendor": "openai",
+                        "protocol": "openai_responses",
+                        "display_name": "Bad Online OpenAI",
+                        "base_url": f"http://127.0.0.1:{closed_port}/v1",
+                        "key": "sk-wrong-online-key",
+                        "save_unverified": True,
+                    }
+                )
+            assert online_rejected.value.detail == "modelHub.errors.authentication_failed"
+
+            # 6. Engine download recovers: seeded Vibey supply remains intact and ready for first turn.
+            adapter._engine_ready = True
+            assert (await adapter.status()).health == EngineHealth.OK
+            supplies_after = {row["backend"]: row for row in service.list_agents()}
+            assert [m["id"] for m in supplies_after["vibey"]["catalog_models"]] == ["gpt-6.3-astra"]
+            assert supplies_after["vibey"]["catalog_models"][0]["routeable"] is True
+            assert announced == ["vibey"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    asyncio.run(_run())

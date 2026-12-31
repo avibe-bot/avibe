@@ -131,7 +131,7 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
     out = capsys.readouterr().out
     # What is lost is on screen before the one question that discards it.
     question = out.index("Type yes to bind as a new computer.")
-    for loss in ("Remote access through fixture.avibe.bot stops at once.", "signed out", "loses it",
+    for loss in ("Remote access through fixture.avibe.bot stops at once.", "signed out", "can no longer open this computer",
                  "The Avibe on avibe.bot is not deleted.", "No credential is changed",
                  "whoever holds the copy can still use it", "This cannot be undone."):
         assert out.index(loss) < question, loss
@@ -142,11 +142,11 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
     link = out.index("https://avibe.bot/connect/ABCD234567")
     account = out.index("Account: actual@fixture.test")
     assert question < out.index("no longer bound to any Avibe") < link < account < out.index("[y/N]")
-    assert out.index("Domain:  fixture.avibe.bot") > account
+    assert out.index("Address: fixture.avibe.bot") > account
     assert "Bound. This computer's Avibe is at https://fixture.avibe.bot, owned by actual@fixture.test." in out
     assert bound_terminal.peer.decisions == ["owner-id"] and _instance() == "inst_A"
     # Names: thirty days in general words, nothing promised, and never the margin.
-    assert "for 30 days" in out and "48 hours" not in out and "it is\nnot guaranteed" in out
+    assert "for 30 days" in out and "48 hours" not in out and "it is not guaranteed" in out
 
 
 @pytest.mark.parametrize("answer", ["", "n", "yes?", EOFError, KeyboardInterrupt])
@@ -155,7 +155,7 @@ def test_account_question_declines_and_leaves_the_computer_unbound(terminal, cap
 
     out = capsys.readouterr().out
     assert "Account: actual@fixture.test" in out and "nothing was bound" in out
-    assert out.rstrip().endswith("vibe remote rebind")
+    assert out.rstrip().endswith("vibe remote login")
     assert terminal.peer.decisions == ["decline"] and not _instance()
 
 
@@ -176,28 +176,21 @@ def test_output_and_logs_carry_no_identity_or_proof(bound_terminal, capsys, capl
     assert [value for value in secrets if value in shown] == []
 
 
-def test_the_way_on_after_a_link_is_a_command_that_everybody_has(monkeypatch):
-    """No sentence of this command names `vibe remote login` while that one sleeps."""
-    assert not [key for key in remote_rebind.TEXT if "vibe remote login" in remote_rebind.words(key)]
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
-    assert remote_rebind.words("link_declined").endswith("  vibe remote login")
-
-
 LINK_REFUSALS = [
     ("active_pairing_recent", "active in\nthe last 15 minutes", "quit Avibe on that computer, wait 15 minutes"),
     ("paired_installation_loopback_required", "not through a link", "ssh -L 5123:127.0.0.1:5123"),
-    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote rebind"),
-    ("rate_limited", "Wait 42\nseconds", "vibe remote rebind"),
+    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote login"),
+    ("rate_limited", "Wait 42\nseconds", "vibe remote login"),
     ("pairing_recovery_required", "may have completed on avibe.bot", "Do not start another one."),
-    ("expired", "expired before it was approved", "vibe remote rebind"),
+    ("expired", "expired before it was approved", "vibe remote login"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
     (
         "name_taken",
-        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote rebind",
-        "vibe remote rebind",
+        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote login",
+        "vibe remote login",
     ),
-    ("binding_unavailable", "gave no reason", "vibe remote rebind"),
+    ("binding_unavailable", "gave no reason", "vibe remote login"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
 ]
@@ -213,7 +206,7 @@ def test_each_link_refusal_says_what_is_true_and_the_way_out(terminal, monkeypat
     out = capsys.readouterr().out
     assert truth in out and way_out in out
     if code == "name_taken":
-        assert remote_rebind.words("name_taken") == truth
+        assert remote_rebind.TEXT["name_taken"] == truth
     # A computer with nothing left on it has nothing to reset, so nothing is asked.
     assert not terminal.prompts and "reset" not in out.lower()
 
@@ -255,7 +248,7 @@ def test_interrupt_while_waiting_says_where_the_computer_stands(terminal, monkey
 
     out = capsys.readouterr().out
     assert "Stopped. Nothing was bound; this computer is not bound." in out
-    assert out.rstrip().endswith("vibe remote rebind")
+    assert out.rstrip().endswith("vibe remote login")
 
 
 def test_reset_stopped_midway_names_its_state_and_the_same_command_continues_it(bound_terminal, monkeypatch, capsys):
@@ -443,7 +436,7 @@ def test_completing_an_earlier_binding_is_its_own_question_never_the_reset_quest
         assert _walk(bound_terminal, [answer]) == 0
         out = capsys.readouterr().out
         assert "Two unfinished things are on this computer:" in out
-        assert "      Domain: fixture.avibe.bot" in out and "its record on this computer is damaged." in out
+        assert "      Address: fixture.avibe.bot" in out and "its record on this computer is damaged." in out
         assert "Answer yes to complete the binding and drop the reset." in out
         assert "Type yes to bind as a new computer" not in out and "You lose:" not in out
         assert out.rstrip().endswith("Both are as they were, with remote access off.")
@@ -577,7 +570,7 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     json_off = SimpleNamespace(json=False)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("binding_rejected", True, None))
     assert cli.cmd_remote_status(json_off) == 0
-    assert "  Binding: refused by avibe.bot. See: vibe remote rebind" in capsys.readouterr().out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in capsys.readouterr().out
     assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
     assert json.loads(capsys.readouterr().out)["binding_state"] == "binding_rejected"
 
