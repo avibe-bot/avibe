@@ -1,5 +1,8 @@
 """The owner's passkey as third way in. Every signature is a real one; what a page of somebody else could try is tried."""
+import json
+from pathlib import Path
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
 import pytest
@@ -16,6 +19,7 @@ from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
 
 NAME = "alex.avibe.bot"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture
@@ -218,6 +222,27 @@ def test_they_go_with_the_pairing(install, monkeypatch, db):  # noqa: F811
                                       ("https://alex.avibe.bot:444", None), ("https://avibe.bot", None), ("", None), (None, None), ("https://x@alex.avibe.bot", None)])
 def test_only_an_avibes_own_name_is_signed(url, name):
     assert passkeys.address(url) == name
+
+
+def test_what_the_page_signs_is_what_home_expects():
+    """The same samples lie in the tests of avibe-bot/confirm-page."""
+    for each in json.loads((FIXTURES / "confirm_page_signs.json").read_text()):
+        assert passkeys.signs(each["word"], each["name"], raw(each["bytes"])).hex() == each["signs"]
+
+
+def test_what_a_real_browser_brings_back_from_the_page_is_good(install, monkeypatch, db):  # noqa: F811
+    """Chromium's own answers, taken from the page once: made there, and touched."""
+    kept = json.loads((FIXTURES / "confirm_page_answers.json").read_text())
+    drawn = {32: [raw(kept["make"]["bytes"]), raw(kept["prove"]["bytes"])], 16: [raw(kept["user"])]}
+    with monkeypatch.context() as patch:
+        patch.setattr(passkeys, "secrets", SimpleNamespace(token_bytes=lambda count: drawn[count].pop(0), token_hex=lambda count: "a" * 2 * count))
+        db(passkeys.ask, about=passkeys.MAKE, name=kept["at"], browser=None)
+        assert db(passkeys.make, credential=kept["make"]["answer"], made_on=None) == "made"
+    knock(install, monkeypatch)
+    about, browser = db.waits()
+    monkeypatch.setattr(passkeys, "secrets", SimpleNamespace(token_bytes=lambda count: drawn[count].pop(0)))
+    db.ask(about, browser, name=kept["at"])
+    assert db.prove(browser, kept["prove"]["answer"]) == ("yes", None)
 
 
 def test_nobody_new_is_made_the_owner_by_it(install, monkeypatch, db):  # noqa: F811
