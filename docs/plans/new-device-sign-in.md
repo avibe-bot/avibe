@@ -131,10 +131,12 @@ he already has: nobody sets up a second one.
 - **Home judges** (`storage/device_passkeys.py`): its own bytes, unused, within two minutes; its own address; the page's origin, not
   framed; the person verified; the signature by the public half written down at the first touch, which is never replaced; the counter as
   seen here. And at every touch avibe.bot is asked again: without its answer there is no third way, the other two stay.
-- **What ends it**: taken away at avibe.bot; another owner or pairing; and the end from elsewhere of one of his own
-  devices that was let in: signed out, by the mail's link, or by a late no (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced: the same one may lie on the phone he lost, and whoever has that phone and its code would be back at
-  once. Then none of his counts until he touches one again, and a touch asked for before is too late. The row names the device and says to replace the passkey at avibe.bot first
-  if it is lost. An entry that is gone already, his own sign-out on the device itself, and other people's devices take nothing.
+- **What ends it**: taken away at avibe.bot; another owner or pairing; and the end from elsewhere of one of his own devices that was
+  let in: signed out, by the mail's link, or by a late no (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced:
+  the same one may lie on the phone he lost, and whoever has that phone and its code would be back at once. Then none of his counts
+  until he touches one again, and a touch asked for before is too late. The row names the device and says to replace the passkey at
+  avibe.bot first if it is lost, also where none counted yet when he signed it out. An entry that is gone already, his own sign-out on the device itself, and other people's devices
+  take nothing.
 - **The way there and back**: the waiting page goes to `confirm.avibe.bot/#…`, which comes back to `/new-device/passkey#…`; the settings
   come back to `/settings/devices/passkey#…`, at the computer to `127.0.0.1`. Everything stands behind the `#`, out of every log, and
   leaves the address bar first. A yes is the same as any other: the device signs in once more through the ordinary door.

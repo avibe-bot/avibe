@@ -32,7 +32,7 @@ MOST_WRONG = 5
 ASK_SECONDS = 120
 COUNT, PROVE = "count", "prove"
 _ADDRESS = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?-app\.avibe\.bot)")  # As the page has it, too.
-_OFFERED, _STOPPED = "new_device_passkey_offered", "new_device_passkeys_stopped"
+_OFFERED, _STOPPED = "new_device_passkey_offered", "new_device_passkeys_stopped:"
 
 
 class Key(NamedTuple):
@@ -96,8 +96,8 @@ def standing(conn, binding: str, subject: str, theirs: Mapping[str, Key] | None)
     if theirs is None:
         return {"state": "unread"}
     counted = [each for each in listed(conn, binding, subject) if each["credential_id"] in theirs]
-    stopped = None if counted else _stopped(conn, binding, subject)
-    return {"state": "counts" if counted else "there" if theirs else "none", "names": [each["name"] or None for each in counted], **({"stopped": stopped} if stopped else {})}
+    gone = None if counted else _stopped(conn, binding, subject)
+    return {"state": "counts" if counted else "there" if theirs else "none", "names": [each["name"] or None for each in counted], **({"stopped": gone["device"], "counted": gone["counted"]} if gone else {})}
 
 
 def offer(conn, binding: str, subject: str, theirs: Mapping[str, Key] | None) -> bool:
@@ -107,26 +107,28 @@ def offer(conn, binding: str, subject: str, theirs: Mapping[str, Key] | None) ->
     return bool(conn.execute(insert(state_meta).values(key=_OFFERED, value_json=json.dumps(binding), updated_at="0").on_conflict_do_nothing()).rowcount)
 
 
-def _stopped(conn, binding: str, subject: str) -> str | None:
+def _stopped(conn, binding: str, subject: str) -> dict[str, Any] | None:
+    """Which device of this account was ended from elsewhere last, since a passkey of his began to count; ``counted``: one did then."""
     try:
-        said = json.loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _STOPPED)) or "{}")
-        return said["device"] if (said.get("binding"), said.get("subject")) == (binding, subject) else None
+        said = json.loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _STOPPED + subject)) or "{}")
+        return {"device": str(said["device"]), "counted": said["counted"] is True} if said.get("binding") == binding else None
     except (KeyError, ValueError, AttributeError):
         return None
 
 
 def stop(conn, row: Mapping[str, Any], now: int) -> None:
     """A device that was let in is ended from elsewhere; ``row``: as it stood. The same passkey may lie on it, for they are synced: none of
-    his counts until he touches one again, and a touch asked for before is too late. The settings say why, by the device ended last."""
+    his counts until he touches one again, and a touch asked for before is too late. The settings name the device ended last, also
+    where none counted yet: it may lie on that one all the same."""
     if row["standing"] not in known_devices.CAME_IN:
         return
     binding, subject, device = row["binding"], row["subject"], row["display_name"] or ""
     if device_guard.owner_of(conn) in (None, subject):
         conn.execute(asks.delete().where(asks.c.binding == binding, asks.c.about == COUNT))
-    if not conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.subject == subject)).rowcount and _stopped(conn, binding, subject) is None:
-        return
-    said = dict(value_json=json.dumps({"binding": binding, "subject": subject, "device": device}), updated_at=str(now))
-    conn.execute(insert(state_meta).values(key=_STOPPED, **said).on_conflict_do_update(index_elements=["key"], set_=said))
+    counted = conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.subject == subject)).rowcount > 0
+    before = _stopped(conn, binding, subject)
+    said = dict(value_json=json.dumps({"binding": binding, "device": device, "counted": counted or bool(before and before["counted"])}), updated_at=str(now))
+    conn.execute(insert(state_meta).values(key=_STOPPED + subject, **said).on_conflict_do_update(index_elements=["key"], set_=said))
 
 
 def way(conn, row: Mapping[str, Any]) -> str | None:
@@ -209,13 +211,13 @@ def count(conn, *, binding: str, subject: str, browser: str, credential: Any, th
         return "counts"
     conn.execute(keys.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, credential_id=named, **key._asdict(),
                                       sign_count=found["now"], counts_since=now))
-    conn.execute(state_meta.delete().where(state_meta.c.key == _STOPPED))
+    conn.execute(state_meta.delete().where(state_meta.c.key == _STOPPED + subject))
     device_activity.record(conn, kind="passkeyCounts", binding=binding, subject=None, device="host", now=now, name=key.name or None)
     return "counts"
 
 
 def retire(conn, binding: str) -> None:
-    conn.execute(state_meta.delete().where(state_meta.c.key.in_((_OFFERED, _STOPPED))))
+    conn.execute(state_meta.delete().where((state_meta.c.key == _OFFERED) | state_meta.c.key.startswith(_STOPPED, autoescape=True)))
     conn.execute(asks.delete().where(asks.c.binding == binding))
     conn.execute(keys.delete().where(keys.c.binding == binding))
 

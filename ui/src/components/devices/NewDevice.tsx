@@ -509,14 +509,14 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
   const elsewhere = onEnable ? null : t('devices.guard.passkey.elsewhere');
   const missed = passkey.failed && <span role="alert" className="text-gold-ink">{t('devices.guard.failed')}</span>;
   if (passkey.state === 'there' && passkey.stopped) {
-    // Why it was turned off comes before the button that turns it on again: the sentence ends at the button.
+    // What to do about a lost device comes before the button: the sentence ends at the button.
     return (
       <div data-passkey-row="stopped" className={cn(shell, 'flex flex-col gap-2 py-2.5 md:flex-row md:items-end md:gap-3')}>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           {label}
           <p className="leading-relaxed text-foreground">
             <Trans
-              i18nKey="devices.guard.passkey.stopped"
+              i18nKey={passkey.stopped.counted ? 'devices.guard.passkey.stopped' : 'devices.guard.passkey.signedOut'}
               values={{ device: passkey.stopped.device }}
               components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
             />

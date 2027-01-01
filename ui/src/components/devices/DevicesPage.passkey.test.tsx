@@ -121,7 +121,7 @@ it.each(['the Desktop app at another computer', 'an iPhone App of before'])('say
   await mount();
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥未启用 · 在浏览器里启用'));
   expect(screen.queryByRole('button', { name: /^启用/ })).toBeNull();
-  home.stopped = 'iPhone 17 Pro';
+  home = { ...home, stopped: 'iPhone 17 Pro', counted: true };
   await comesBack();
   await waitFor(() => expect(row()?.textContent).toMatch(/再启用。在浏览器里启用$/));
   // The one offer after the switch is not used up here.
@@ -189,9 +189,15 @@ it('says it where he is when there is no row to say it in', async () => {
 });
 
 it('says which device turned it off, and what to do if that one is lost', async () => {
-  home.stopped = 'iPhone 17 Pro';
+  home = { ...home, stopped: 'iPhone 17 Pro', counted: true };
   await mount();
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥退出「iPhone 17 Pro」以后停用了。那台要是丢了，先在 avibe.bot 换一把新的通行密钥，再启用。启用'));
+});
+
+it('says it also where none counted before', async () => {
+  home = { ...home, stopped: 'iPhone 17 Pro', counted: false };
+  await mount();
+  await waitFor(() => expect(row()?.textContent).toBe('通行密钥你退出过「iPhone 17 Pro」。那台要是丢了，先在 avibe.bot 换一把新的通行密钥，再启用。启用'));
 });
 
 it('reads it again once a device is gone, and when he comes back from his account page', async () => {
@@ -201,7 +207,7 @@ it('reads it again once a device is gone, and when he comes back from his accoun
   await mount();
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥iPhone · Safari'));
   const before = vi.mocked(devicesApi.passkey).mock.calls.length;
-  home = { ...home, state: 'there', names: [], stopped: 'iPhone 17 Pro' };
+  home = { ...home, state: 'there', names: [], stopped: 'iPhone 17 Pro', counted: true };
   list.mockImplementation(async () => ({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: true, canChange: true } }));
   act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
   await waitFor(() => expect(row()?.textContent).toContain('退出「iPhone 17 Pro」以后停用了'));

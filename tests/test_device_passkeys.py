@@ -591,7 +591,7 @@ def test_a_device_of_his_that_is_signed_out_takes_the_passkey_along(install, mon
     else:
         assert open_link(new_browser(), "/auth/new-device/end", link)["state"] == "done"
     assert not is_in(phone) and is_in(his)
-    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS"}
+    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS", "counted": True}
     assert "passkey" not in stands(knock(install, monkeypatch)), "nobody is offered this way"
     sign_out(his, lost + "/sign-out")
     assert touch_here(his, key, base=ORIGIN)[0] == {"state": "counts"} and "stopped" not in read(his)
@@ -610,7 +610,24 @@ def test_so_does_one_that_was_let_in_and_has_not_come_yet(install, monkeypatch, 
         assert answer(his, row["id"], False).get_json() == {"state": "no"}
     else:
         assert open_link(new_browser(), "/auth/new-device/end", link)["state"] == "done"
-    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS"} and not is_in(phone)
+    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS", "counted": True} and not is_in(phone)
+
+
+def test_a_device_signed_out_before_any_counted_is_named_as_well(install, monkeypatch, his, account, short_name):  # noqa: F811
+    """He signs the lost phone out first and turns this way on later: the same passkey may lie on it. A member's device is no matter of his."""
+    key, lost, member = account.add(Passkey()), knock(install, monkeypatch), new_browser()
+    sign_in(monkeypatch, install, member, "member", role="member", source="email")
+    for row in his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]:
+        answer(his, row["id"], True)
+    sign_in(monkeypatch, install, lost)
+    sign_in(monkeypatch, install, member, "member", role="member", source="email")
+    turn(his, False)
+    sign_out(his, next(each for each in listing(his)["mine"] if each["kind"] != "host" and not each["current"])["id"] + "/sign-out")
+    sign_out(his, next(each for each in listing(his)["others"] if each["kind"] != "host")["id"] + "/sign-out")
+    assert "touch" not in turn(his, touch=True), "the row asks, with that sentence"
+    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS", "counted": False}
+    touch_here(his, key, base=ORIGIN)
+    assert read(his) == {"state": "counts", "names": ["1Password"]}
 
 
 def test_a_no_to_one_that_only_waits_takes_nothing(install, monkeypatch, his, account, short_name):  # noqa: F811

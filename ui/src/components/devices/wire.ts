@@ -296,13 +296,13 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
 }
 
 /** `/api/devices/passkeys`: how his passkey stands as a way in. `unread`: avibe.bot did not answer;
- *  `stopped`: by signing out this device of his. */
-export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; stopped?: string };
+ *  `stopped`: this device of his was signed out last; `counted`: and with that one that counted was turned off. */
+export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; stopped?: string; counted?: boolean };
 export function passkeyFromWire(body: Record<string, unknown>): PasskeySnapshot {
   const state = (['none', 'there', 'counts', 'unread'] as const).find((each) => each === body.state) ?? 'off';
   return {
     state, names: (Array.isArray(body.names) ? body.names : []).map((each) => text(each) ?? null),
-    ...(typeof body.stopped === 'string' ? { stopped: body.stopped } : {}),
+    ...(typeof body.stopped === 'string' ? { stopped: body.stopped, counted: body.counted === true } : {}),
   };
 }
 

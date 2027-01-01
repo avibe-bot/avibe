@@ -10900,7 +10900,8 @@
         "elsewhere": "在浏览器里启用",
         "and": "、",
         "ask": "你登录 avibe.bot 的通行密钥，也可以用来确认新设备。",
-        "stopped": "退出「{{device}}」以后停用了。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。"
+        "stopped": "退出「{{device}}」以后停用了。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。",
+        "signedOut": "你退出过「{{device}}」。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。"
       }
     }
   },
