@@ -131,7 +131,7 @@ A **session** is one endpoint and one connection for one accepted answer.
 
 1. **Dial.** Bind an endpoint for the key the request named, then dial the answer's endpoint ID at the admitted addresses with the ALPN, in one `connect` (bounds: 2 s and 1.5 s, proposals). The peer's identity is compared again after the handshake.
 2. **Probe.** Open a stream, write the canonical CONNECT head, and read the instance's `200` (1 s, proposal). The probe's stream is then abandoned. Only now is `usable(generation)` reported.
-3. **Refresh.** The answer is asked again at 80 % of its lifetime, so the admission is extended before the sidecar ends it. A newly accepted answer of the same generation and endpoint keeps the session and moves its deadline. A failed refresh moves nothing and is tried again after 15 s.
+3. **Refresh.** The answer is asked again at 80 % of its lifetime, so the admission is extended before the sidecar ends it. A newly accepted answer of the same generation and endpoint keeps the session and moves its deadline. A failed refresh moves nothing and is tried again after 15 s; one that could not be made because the page was not ready, after 0.5 s (below).
 
 | Event | Session | Report | Next |
 | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ A **session** is one endpoint and one connection for one accepted answer.
 | The App enters the background | Ended | `lost` if a session was up | Start over on the return, if still selected |
 
 - **Retry ladder** (proposal): 0.25 s, 1 s, 5 s, 15 s, 60 s, then 5 min. The first step is short because an admission notice can lose the race with a fast dial. The count is cleared by a path that stays usable for 30 s, and by a network change or a return to the foreground, so a path that flaps backs off.
-- **A page that is still loading** (`pageNotReady`) is asked again after 0.5 s, up to 40 times, before it counts as a failure.
+- **A page that is still loading** (`pageNotReady`) is asked again after 0.5 s, up to 40 times, before it counts as a failure. Also while a path stands or a dial is under way (since build 107): nothing was asked of the instance, and a path from memory stands at the very start of a return, where the page is not ready; under the 15 s of a failed refresh such a return asked a quarter of a minute late.
 - **`lost` is reported after the next attempt is arranged,** so the controller already sends new connections to the public origin when the report arrives.
 - **The background** is handled by the transport itself as well as by the controller's `deselect`: no endpoint or socket outlives `didEnterBackground`.
 - **An answer that runs out closes nothing by itself** (rule). The App stops using the path for anything new, and reports `verifying`, which closes no committed relay. Closing what the path carries on the phone's own timing would add nothing: the instance ends an expired admission's connection itself, and that arrives as `lost`.
