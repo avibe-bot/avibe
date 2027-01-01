@@ -15937,6 +15937,27 @@ async def _letter_file_response(token: str):
     return response
 
 
+@app.get("/api/mail/face", include_in_schema=False)
+async def contact_face(starlette_request: FastAPIRequest):
+    """The picture of a partner on another Avibe, as this one has drawn it anew. Each has an address of its own, so it never changes under it."""
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mail_friends import request_friends
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_person, context)
+            found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "face", dict(starlette_request.query_params))
+        except InstanceAuthorizationError:
+            found = {}
+        if "png" not in found:
+            return jsonify({"error": "not_found"}), 404
+        return FastAPIResponse(base64.b64decode(found["png"]), media_type="image/png", headers={
+            "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 def _serve_letter_file(path: str):
     """A picture is one by its own bytes. Everything else a mail brings can be saved, and never opens on this origin."""
     from core.mail_files import picture

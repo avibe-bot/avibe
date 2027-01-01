@@ -314,7 +314,7 @@ export function ContactsPageView({
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                       title={row.title}
                       labels={labelsOf(row.key)}
                       aside={row.avibe}
@@ -340,7 +340,7 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                         title={row.title}
                         labels={labelsOf(key)}
                         aside={row.aside}
