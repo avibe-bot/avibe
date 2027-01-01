@@ -581,7 +581,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                         time.sleep(.02)
                 else:
                     pytest.fail("The loopback TLS instance did not start")
-                assert int(subprocess.check_output(["df", "-Pk", str(ROOT)], text=True).splitlines()[1].split()[3]) >= 20 * 1024**2
+                if sys.platform == "darwin":  # Room to spare on somebody's own Mac; a runner is thrown away.
+                    assert int(subprocess.check_output(["df", "-Pk", str(ROOT)], text=True).splitlines()[1].split()[3]) >= 20 * 1024**2
             env = {**os.environ, "AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN": account_origin,
                    "AVIBE_LINK_FIXTURE_PAGE_ORIGIN": page_origin, "AVIBE_LINK_FIXTURE_INSTANCE_ORIGIN": instance_origin,
                    "AVIBE_LINK_FIXTURE_MANIFEST_ROOT": encode(manifest_signer.public_key().public_bytes_raw()),
