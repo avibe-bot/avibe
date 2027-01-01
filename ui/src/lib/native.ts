@@ -1363,8 +1363,17 @@ function notifyDirectState(tracker: DirectTracker): void {
   }
 }
 
+/**
+ * Whether this page gives its word for reading ahead of the yes (rendezvous
+ * contract, section 6b). Off as shipped: without the word the App opens no
+ * window and a path from memory carries on the instance's yes alone, as
+ * before `direct` version 4. Everything the word stands on stays below and
+ * is tested with the switch on.
+ */
+export const directWriteHold = { ships: false };
+
 function supportsDirectWriteHold(native: AvibeNative): boolean {
-  return native.platform !== 'desktop' && (native.capabilities.direct ?? 0) >= 4;
+  return directWriteHold.ships && native.platform !== 'desktop' && (native.capabilities.direct ?? 0) >= 4;
 }
 
 /**
