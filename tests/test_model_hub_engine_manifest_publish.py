@@ -51,9 +51,9 @@ def revision(tmp_path):
     path = tmp_path / publish.MANIFEST
     path.parent.mkdir()
     publish.git(tmp_path, 'init', '-q')
-    def commit(sequence, entries, revoked, rehearsals=None):
+    def commit(sequence, entries, revoked, rehearsals=None, **more):
         payload = payload_document(sequence, releases=entries, revoked=revoked)
-        path.write_text(json.dumps({'payload': payload, 'rehearsals': rehearsals or {}}))
+        path.write_text(json.dumps({'payload': payload, 'rehearsals': rehearsals or {}, **more}))
         publish.git(tmp_path, 'add', '.')
         publish.git(tmp_path, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
         return publish.git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
@@ -76,6 +76,35 @@ def test_preflight_requires_explicit_permanent_retirement(tmp_path, monkeypatch,
         with pytest.raises((publish.Error, channel.ChannelError), match='withdrawal'):
             publish.preflight(tmp_path, base, head, harness=tmp_path)
         assert not checked
+
+
+def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_path, monkeypatch, revision):
+    """Who has it keeps it, nobody else fetches it. Raising its minimum instead is refused by every client that knows it."""
+    a, b = [release_entry(manifest_bytes(build=i)) for i in (1, 2)]
+    monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
+    both, fewer = revision(1, [a, b], []), revision(2, [a], [], unlisted=[B])
+    publish.preflight(tmp_path, both, fewer, harness=tmp_path)
+    signer, client = Signer(), channel.ChannelStateStore(tmp_path / 'client')
+
+    def reads(rev):
+        payload, _, unlisted = publish.manifest(tmp_path, rev)
+        publish.write_index(payload, envelope_bytes(signer, payload.raw), bucket=bucket, roots=signer.roots(), verifier=LocalVerifier(),
+                            public=lambda: bucket.stored, assert_current=lambda: None, unlisted=unlisted)
+        env, payload = channel.authenticate(bucket.stored, roots=signer.roots(), verifier=LocalVerifier())
+        client.accept(env, payload, floor=0)
+        return [channel.resolve(payload, bundled=A, current=runs, hold=None, avibe_version='3.2.14', host_platform='linux-amd64').action.value
+                for runs in (A, B)]
+
+    bucket = Origin()
+    assert reads(both) == ['adopt', 'keep']
+    assert reads(fewer) == ['keep', 'keep']
+    withdrawn = revision(3, [a], [tombstone(B, A)])
+    publish.preflight(tmp_path, fewer, withdrawn, harness=tmp_path)
+    assert reads(withdrawn) == ['keep', 'withdraw']
+
+    higher = publish.manifest(tmp_path, revision(4, [a, release_entry(manifest_bytes(build=2), minimum='3.3.1')], []))[0]
+    with pytest.raises(channel.ChannelError, match='minimum'):
+        publish.successor(publish.manifest(tmp_path, both)[0], higher)
 
 
 @pytest.mark.parametrize(('case', 'refused'), [
@@ -187,7 +216,7 @@ def test_withdraw_historical_fallback_without_offering_it(tmp_path, monkeypatch,
     signer, verifier, bucket = Signer(), LocalVerifier(), Origin()
     # Origin missed B's withdrawal; do not mistake its historical record for a new decision.
     bucket.stored = envelope_bytes(signer, publish.manifest(tmp_path, first)[0].raw)
-    desired, _ = publish.manifest(tmp_path, retired_a)
+    desired, *_ = publish.manifest(tmp_path, retired_a)
     checked.clear()
     publish.write_index(desired, envelope_bytes(signer, desired.raw), bucket=bucket, roots=signer.roots(),
                         verifier=verifier, public=lambda: bucket.stored, assert_current=lambda: None)
@@ -208,14 +237,14 @@ def test_withdraw_historical_fallback_without_offering_it(tmp_path, monkeypatch,
 
 def test_withdrawal_survives_a_missed_promotion_upload(monkeypatch):
     signer, bucket = Signer(), Origin()
-    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.8') for i in (1, 2)]
+    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.13') for i in (1, 2)]
     def make(seq, entries, revoked=()):
         return channel.parse_payload(json.dumps(payload_document(seq, releases=entries, revoked=list(revoked))).encode())
     origin, merged = make(1, [a]), make(2, [a, b])
     desired = make(3, [a], [tombstone(B, A)])
     publish.successor(merged, desired)
     with pytest.raises(publish.Error, match='newer Avibe'):
-        publish.successor(origin, desired)  # packaged-only B still needs a 3.2.6 fallback at merge
+        publish.successor(origin, desired)  # packaged-only B still needs a fallback for the oldest Avibe that can read the list
     bucket.stored = envelope_bytes(signer, origin.raw)
     monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
     publish.write_index(desired, envelope_bytes(signer, desired.raw), bucket=bucket, roots=signer.roots(),

@@ -36,11 +36,12 @@ def git(repo, *args):
 def manifest(repo, rev):
     entry = git(repo, 'ls-tree', rev, '--', MANIFEST).split()
     if not entry:
-        return None, {}
+        return None, {}, ()
     if entry[:2] != [b'100644', b'blob']:
         raise Error('channel manifest must be a regular file')
     doc = channel.strict_json(git(repo, 'show', f'{rev}:{MANIFEST}'))
-    if set(doc) != {'payload', 'rehearsals'} or not isinstance(doc['rehearsals'], dict):
+    unlisted = doc.pop('unlisted', [])
+    if set(doc) != {'payload', 'rehearsals'} or not isinstance(doc['rehearsals'], dict) or not isinstance(unlisted, list):
         raise Error('expected payload and rehearsal selectors')
     # This serialization is the signing contract. Never read a clock in the signer.
     payload = channel.parse_payload(json.dumps(doc['payload'], sort_keys=True, separators=(',', ':')).encode('ascii'))
@@ -48,7 +49,7 @@ def manifest(repo, rev):
     for w in payload.revoked:
         if payload.release(w.asset_release_tag) and w.asset_release_tag not in fallback_tags:
             raise Error('withdrawn release metadata may remain only for a historical fallback')
-    return payload, doc['rehearsals']
+    return payload, doc['rehearsals'], tuple(unlisted)
 
 
 def assert_current(repo, head):
@@ -62,7 +63,9 @@ def assert_current(repo, head):
             raise Error(f'master has another {path}; retry current master')
 
 
-def successor(previous, desired, *, origin=False):
+def successor(previous, desired, *, unlisted=(), origin=False):
+    """``unlisted`` names engines that are offered no longer without being withdrawn: who has one keeps it, nobody else
+    fetches it. Its minimum can never be raised instead: every client that knows the release refuses such a list whole."""
     if previous and previous.raw == desired.raw:
         return
     if previous and desired.sequence <= previous.sequence:
@@ -70,8 +73,9 @@ def successor(previous, desired, *, origin=False):
     if previous:
         channel.check_successor(producer._identities(previous), previous.revoked, desired)
         for release in previous.releases:
-            if not desired.release(release.asset_release_tag) and not desired.tombstone(release.asset_release_tag):
-                raise Error('removing a release requires an explicit withdrawal')
+            tag = release.asset_release_tag
+            if not desired.release(tag) and not desired.tombstone(tag) and tag not in unlisted:
+                raise Error('removing a release requires an explicit withdrawal, or its name in "unlisted"')
     for w in desired.revoked:
         if previous and previous.tombstone(w.asset_release_tag) == w:
             continue
@@ -86,7 +90,7 @@ def successor(previous, desired, *, origin=False):
         # base manifest (or the floor for an unlisted packaged engine).
         if origin and target is None:
             continue
-        minimum = target.minimum if target else channel.FIRST_CHANNEL_AVIBE_VERSION
+        minimum = target.minimum if target else channel.stable_version(OLDEST_READER)
         if desired.release(w.rollback_to).minimum > minimum:
             raise Error('rollback target needs a newer Avibe than an affected client')
 
@@ -157,15 +161,15 @@ def verify_way_back(repo, base, desired, release, version):
 
 
 def preflight(repo, base, head, *, harness):
-    previous, _ = manifest(repo, base)
-    desired, receipts = manifest(repo, head)
+    previous, _, _ = manifest(repo, base)
+    desired, receipts, unlisted = manifest(repo, head)
     if desired is None:
         if previous:
             raise Error('withdraw explicitly; the channel manifest cannot be deleted')
         return
     if previous and previous.raw == desired.raw:
         return
-    successor(previous, desired)
+    successor(previous, desired, unlisted=unlisted)
     for release in desired.releases:
         tag = release.asset_release_tag
         if previous and previous.release(tag) == release:
@@ -184,12 +188,12 @@ def preflight(repo, base, head, *, harness):
     verify_assets(desired)
 
 
-def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_current):
+def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_current, unlisted=()):
     if producer.authenticate(envelope, roots=roots, verifier=verifier).raw != desired.raw:
         raise Error('signed artifact does not match the master manifest')
     stored = bucket.read()
     previous = producer.authenticate(stored[0], roots=roots, verifier=verifier) if stored else None
-    successor(previous, desired, origin=True)
+    successor(previous, desired, unlisted=unlisted, origin=True)
     if previous is None or previous.raw != desired.raw:
         verify_assets(desired)
         assert_current()
@@ -263,7 +267,7 @@ def main():
     if os.environ.get('GITHUB_REF') != 'refs/heads/master' or os.environ.get('GITHUB_REPOSITORY') != producer.REPOSITORY:
         raise Error('publication requires the master workflow')
     roots = channel.parse_trust_roots((args.repo / ROOTS).read_bytes())
-    desired, _ = manifest(args.repo, head)
+    desired, _, unlisted = manifest(args.repo, head)
     if not roots.commissioned or not desired:
         if args.role == 'prepare':
             return
@@ -286,7 +290,7 @@ def main():
         raise Error('invalid mirror endpoint')
     bucket = producer.IndexBucket('avibe', f'https://{account}.r2.cloudflarestorage.com', producer._run_command)
     write_index(desired, args.envelope.read_bytes(), bucket=bucket, roots=roots, verifier=verifier,
-                public=producer.fetch_public_index, assert_current=lambda: assert_current(args.repo, head))
+                public=producer.fetch_public_index, assert_current=lambda: assert_current(args.repo, head), unlisted=unlisted)
 
 
 if __name__ == '__main__':

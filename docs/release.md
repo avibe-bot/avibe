@@ -809,6 +809,10 @@ one left in `releases`. Make it anew whenever the list changes. To take the engi
 new head; `issued_at` is only a record. An Avibe that is running reads the list every 4 to 6 minutes (3.3.0 and older: every
 12 to 18), lets answers finish for at most 5 minutes, and fetches the older engine if it did not bring it along.
 
+To stop offering an engine without taking it back, leave it out of `releases` and name it in `unlisted`, beside `payload`.
+Who has it keeps it, nobody else fetches it, and it can still be withdrawn later. Never raise the minimum of an engine that
+was listed: every client that knows it refuses the whole list (`release_mutated`) and learns of no withdrawal either.
+
 One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
 the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
 therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.
