@@ -12101,7 +12101,7 @@ def devices_guard():
 
     viewer = _device_viewer()
     body = request.json
-    if not isinstance(body, dict) or set(body) != {'on'} or type(body['on']) is not bool:
+    if not isinstance(body, dict) or set(body) not in ({'on'}, {'on', 'touch'}) or any(type(each) is not bool for each in body.values()):
         return jsonify({'error': 'invalid_device_guard'}), 400
     if not _his_own_answer(viewer):
         return jsonify({'error': 'owner_required'}), 403
@@ -12122,7 +12122,8 @@ def devices_guard():
             pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
     device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
-    touch = body['on'] and _asks_for_the_touch(config, viewer[0])
+    # `touch`: this page can ask for it. With nobody in from afar it draws no lines to ask in.
+    touch = body['on'] and body.get('touch') and known and _asks_for_the_touch(config, viewer[0])
     return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {}), **({'touch': True} if touch else {})})
 
 
@@ -12314,18 +12315,19 @@ def devices_passkeys():
             return jsonify({'error': 'owner_required'}), 403
         his = owner(conn)
     if his is None:
-        return _passkeys_said({'state': 'off', 'here': not viewer[3]}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+        return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
     theirs = None if asks else owner_passkeys.read(config, his)
     if not reads and not asks and theirs is None:
         return jsonify({'error': 'account_unavailable'}), 503
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        if not _guard_owner(conn, viewer) or owner(conn) != his:
+        # He may have been signed out, or no longer be confirmed, while avibe.bot was asked.
+        if not _guard_owner(conn, viewer) or owner(conn) != his or viewer[3] and not device_guard.holds(conn, viewer[3]):
             return jsonify({'error': 'owner_required'}), 403
         if theirs is not None:
             passkeys.keep(conn, binding, his, theirs)
         if reads:
-            return _passkeys_said({**passkeys.standing(conn, binding, his, theirs), 'here': not viewer[3]})
+            return _passkeys_said(passkeys.standing(conn, binding, his, theirs))
         if asks:
             port = {} if viewer[3] else {'port': urlsplit(f'//{request.host}').port or 80}
             ask = passkeys.ask(conn, binding=binding, about=passkeys.COUNT, name=name, browser=here, now=now)

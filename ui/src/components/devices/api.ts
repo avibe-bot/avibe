@@ -223,9 +223,10 @@ export const devicesApi = {
     if (state === 'yes' || state === 'no' || state === 'expired' || state === 'gone') return state;
     throw new DevicesApiError(200, 'unknown_answer', {});
   },
-  /** How many devices count as confirmed from now, and whether this press asks for the touch of his passkey. */
-  setGuard: async (on: boolean): Promise<{ known: number; touch: boolean }> => {
-    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
+  /** How many devices count as confirmed from now, and whether this press asks for the touch of his passkey: once, so only
+   *  a page that can do it (`asks`) is told to. */
+  setGuard: async (on: boolean, asks = false): Promise<{ known: number; touch: boolean }> => {
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on, ...(on && asks ? { touch: true } : {}) }, signal }));
     return { known: typeof body.known === 'number' ? body.known : 0, touch: body.touch === true };
   },
   /** The passkey of his avibe.bot account for letting in a new device. `askPasskey` answers where to go for the touch,

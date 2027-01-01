@@ -65,5 +65,5 @@ export function NewDevicePasskeyPage() {
       : null;
     return <StrayConfirmPage device={device} host={window.location.host} onOpenDevices={() => window.location.assign(DEVICES_PATH)} />;
   }
-  return <NewDeviceWaitPage confirming={!said} refused={said?.state === 'again' || said?.state === 'late'} />;
+  return <NewDeviceWaitPage confirming={!said} became={({ again: 'failed', late: 'missed', spent: 'ended' } as const)[said?.state ?? '']} />;
 }

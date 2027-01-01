@@ -130,13 +130,21 @@ describe('back from the page that asks for the key', () => {
     expect(screen.getByText('已确认，正在打开…')).toBeTruthy();
   });
 
-  it.each([['again'], ['late']])('says that it did not pass (%s), and can be pressed again', async (state) => {
+  it.each([['again', '验证没有通过，请再试一次。'], ['late', '没有完成，请再试一次。']])('says that it did not pass, or was not judged (%s), and can be pressed again', async (state, line) => {
     said = async () => ({ state });
     render(<NewDevicePasskeyPage />);
-    expect(await screen.findByText('验证没有通过，请再试一次。')).toBeTruthy();
+    expect(await screen.findByText(line)).toBeTruthy();
     await press();
     expect(went).toEqual([go]);
-    expect(screen.queryByText('验证没有通过，请再试一次。')).toBeNull();
+    expect(screen.queryByText(line)).toBeNull();
+  });
+
+  it('says that it is over where the passkey is gone by now', async () => {
+    said = async () => ({ state: 'spent' });
+    delete stand.passkey;
+    render(<NewDevicePasskeyPage />);
+    expect(await screen.findByText('这次不能再用通行密钥。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '使用通行密钥' })).toBeNull();
   });
 
   it('brings the answer again until the word of it is heard, and goes nowhere without it', async () => {
@@ -158,7 +166,7 @@ describe('back from the page that asks for the key', () => {
     said = async () => ({ state: 'late' });
     for (let loaded = 0; loaded < 3; loaded += 1) {
       render(<NewDevicePasskeyPage />);
-      expect(await screen.findByText('验证没有通过，请再试一次。')).toBeTruthy();
+      expect(await screen.findByText('没有完成，请再试一次。')).toBeTruthy();
       cleanup();
     }
     expect(sent('/auth/new-device/passkey')).toHaveLength(1);

@@ -14,11 +14,11 @@ from sqlalchemy import select
 
 from storage import device_guard, device_passkeys as passkeys
 from storage.db import get_cached_sqlite_engine
-from storage.models import remote_device_passkey_asks as asks, remote_device_passkeys, remote_known_devices as known
+from storage.models import remote_device_passkey_asks as asks, remote_device_passkeys, remote_known_devices as known, remote_new_device_mails as mails
 from tests.helpers.passkey import Account, Passkey, raw, text
 from tests.test_device_guard import HERE, answer, his as his, is_in, knock, put_guard, sign_in, sign_out, stands, turn
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
-from tests.test_known_devices import fresh as fresh, kinds, new_browser, rows
+from tests.test_known_devices import ask as open_link, fresh as fresh, kinds, new_browser, rows
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
 from vibe.device_metadata import self_description
@@ -338,7 +338,7 @@ def test_avibe_bot_can_take_one_away_and_never_add_one(install, monkeypatch, db,
     elif how == "taken away":
         account.held.clear()
     theirs = None if how == "no answer" else passkeys.told({**account.answer(), "owner_subject": "other" if how == "another owner" else "owner"}, "owner")
-    assert db.prove(browser, signed(key, asked), theirs=theirs)[0] == ("spent" if how == "taken away" else "again")
+    assert db.prove(browser, signed(key, asked), theirs=theirs)[0] == {"taken away": "spent", "added later": "again"}.get(how, "late")
     assert db.standing(about) == "waiting" and len(db.listed()) == (how != "taken away")
 
 
@@ -488,9 +488,7 @@ def touch_here(person, key, base=HERE, **how):
 
 
 def read(browser, base=ORIGIN):
-    said = browser.get("/api/devices/passkeys", base_url=base).get_json()
-    assert said.pop("here") is (base != ORIGIN), "whether it is the computer itself"
-    return said
+    return browser.get("/api/devices/passkeys", base_url=base).get_json()
 
 
 def test_who_opened_it_as_localhost_comes_back_to_the_same_computer(install, monkeypatch, his, here, account):  # noqa: F811
@@ -541,31 +539,45 @@ def test_the_touch_is_his_and_only_with_the_switch_on(install, monkeypatch, his,
     assert post(his, "/api/devices/passkeys", good).get_json() == {"state": "counts"}
 
 
-def test_the_press_that_turns_it_on_asks_once(install, monkeypatch, account, short_name):  # noqa: F811
+def test_the_press_that_turns_it_on_asks_once(install, monkeypatch, here, account, short_name):  # noqa: F811
     phone = new_browser()
     sign_in(monkeypatch, install, phone)
-    assert "touch" not in turn(phone), "no passkey, no question"
+    assert "touch" not in turn(phone, touch=True), "no passkey, no question"
     key = account.add(Passkey())
     turn(phone, False)
     account.down = True
-    assert "touch" not in turn(phone) and read(phone) == {"state": "unread"}, "it goes on without avibe.bot"
+    assert "touch" not in turn(phone, touch=True) and read(phone) == {"state": "unread"}, "it goes on without avibe.bot"
     account.down = False
     turn(phone, False)
-    assert turn(phone)["touch"] is True
+    assert "touch" not in turn(phone), "a page that cannot ask does not use it up"
     turn(phone, False)
-    assert "touch" not in turn(phone) and read(phone)["state"] == "there", "skipped: the row offers it, nobody asks again"
+    assert turn(phone, touch=True)["touch"] is True
+    turn(phone, False)
+    assert "touch" not in turn(phone, touch=True) and read(phone)["state"] == "there", "skipped: the row offers it, nobody asks again"
     touch_here(phone, key, base=ORIGIN)
     turn(phone, False)
-    assert "touch" not in turn(phone) and read(phone)["state"] == "counts", "off and on forgets none that counts"
+    assert "touch" not in turn(phone, touch=True) and read(phone)["state"] == "counts", "off and on forgets none that counts"
+    assert put_guard(phone, True, touch="yes").status_code == put_guard(phone, True, more=True).status_code == 400
+
+
+def test_nobody_in_from_afar_reads_no_offer_and_uses_none_up(install, monkeypatch, his, here, account):  # noqa: F811
+    """The page draws no lines after the switch then. The row has the button, and the next press asks."""
+    account.add(Passkey())
+    turn(his, False)
+    sign_out(his, "sign-out-others")
+    assert his.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(his, ORIGIN), json={}).status_code == 200
+    assert put_guard(here(), True, base=HERE, touch=True).get_json() == {"guard": {"on": True, "can_change": True}, "known": 0}
+    put_guard(here(), False, base=HERE)
+    sign_in(monkeypatch, install, his)
+    assert turn(his, touch=True)["touch"] is True
 
 
 @pytest.mark.parametrize("how", ["from the list", "all others", "by a late no", "by the mail's link"])
 def test_a_device_of_his_that_is_signed_out_takes_the_passkey_along(install, monkeypatch, his, account, short_name, how):  # noqa: F811
     """It is synced: the same one may lie on the phone he lost, and whoever has that phone and its code would be back in at once."""
-    from storage import device_registry
-
     key, phone = account.add(Passkey()), knock(install, monkeypatch)
     row, = his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]
+    link, = [each["token"] for each in rows(mails) if each["device_key"] == row["id"]]
     answer(his, row["id"], True)
     sign_in(monkeypatch, install, phone)
     touch_here(his, key, base=ORIGIN)
@@ -577,7 +589,7 @@ def test_a_device_of_his_that_is_signed_out_takes_the_passkey_along(install, mon
     elif how == "by a late no":
         assert answer(his, row["id"], False).get_json() == {"state": "no"}
     else:
-        device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=lost, now=int(time.time()), lifetime=90 * 86400, actor="link")
+        assert open_link(new_browser(), "/auth/new-device/end", link)["state"] == "done"
     assert not is_in(phone) and is_in(his)
     assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS"}
     assert "passkey" not in stands(knock(install, monkeypatch)), "nobody is offered this way"
@@ -585,6 +597,53 @@ def test_a_device_of_his_that_is_signed_out_takes_the_passkey_along(install, mon
     assert touch_here(his, key, base=ORIGIN)[0] == {"state": "counts"} and "stopped" not in read(his)
     sign_out(his, lost + "/sign-out")
     assert read(his)["state"] == "counts", "an entry that is gone already takes nothing"
+
+
+@pytest.mark.parametrize("how", ["by a late no", "by the mail's link"])
+def test_so_does_one_that_was_let_in_and_has_not_come_yet(install, monkeypatch, his, account, short_name, how):  # noqa: F811
+    key, phone = account.add(Passkey()), knock(install, monkeypatch)
+    row, = his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]
+    link, = [each["token"] for each in rows(mails) if each["device_key"] == row["id"]]
+    touch_here(his, key, base=ORIGIN)
+    answer(his, row["id"], True)
+    if how == "by a late no":
+        assert answer(his, row["id"], False).get_json() == {"state": "no"}
+    else:
+        assert open_link(new_browser(), "/auth/new-device/end", link)["state"] == "done"
+    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS"} and not is_in(phone)
+
+
+def test_a_no_to_one_that_only_waits_takes_nothing(install, monkeypatch, his, account, short_name):  # noqa: F811
+    """Whoever has his mailbox can knock as often as he likes: that must not take the third way from him."""
+    touch_here(his, account.add(Passkey()), base=ORIGIN)
+    knock(install, monkeypatch)
+    row, = his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]
+    assert answer(his, row["id"], False).get_json() == {"state": "no"} and read(his)["state"] == "counts"
+
+
+@pytest.mark.parametrize("when", ["while avibe.bot is asked", "before the answer"])
+def test_a_touch_asked_for_before_a_sign_out_is_too_late_after_it(install, monkeypatch, his, account, short_name, when):  # noqa: F811
+    """Whoever holds the lost phone asks there just before it is signed out; or he himself asked at his desk, and signs the phone out."""
+    key, phone = account.add(Passkey()), knock(install, monkeypatch)
+    row, = his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]
+    answer(his, row["id"], True)
+    sign_in(monkeypatch, install, phone)
+    lost = next(each for each in listing(his)["mine"] if each["kind"] != "host" and not each["current"])["id"]
+    asks_it = phone if when == "while avibe.bot is asked" else his
+    asked = handed(post(asks_it, "/api/devices/passkeys/ask").get_json()["go"])
+    good, says = {"answer": key.touched(passkeys.signs("count", NAME, raw(asked["n"])))}, account.answer
+    if asks_it is phone:
+        def slowly():
+            account.answer = says
+            assert sign_out(his, lost + "/sign-out").status_code == 200
+            return says()
+
+        account.answer = slowly
+        assert post(phone, "/api/devices/passkeys", good).status_code == 403
+    else:
+        sign_out(his, lost + "/sign-out")
+        assert post(his, "/api/devices/passkeys", good).get_json() == {"state": "late"}
+    assert read(his)["state"] == "there" and not rows(remote_device_passkeys)
 
 
 def test_his_own_sign_out_and_somebody_elses_device_take_nothing(install, monkeypatch, his, account, short_name):  # noqa: F811

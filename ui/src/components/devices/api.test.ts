@@ -94,11 +94,14 @@ describe('devicesApi', () => {
     fetched.mockResolvedValue(answer(200, { guard: { on: true, can_change: true }, known: 3, touch: true }));
     await expect(devicesApi.setGuard(true)).resolves.toEqual({ known: 3, touch: true });
     expect([fetched.mock.calls[0][0], fetched.mock.calls[0][1].method, fetched.mock.calls[0][1].body]).toEqual(['/api/devices/guard', 'PUT', '{"on":true}']);
+    await devicesApi.setGuard(true, true);
+    await devicesApi.setGuard(false, true);
+    expect(fetched.mock.calls.slice(1).map((each) => each[1].body)).toEqual(['{"on":true,"touch":true}', '{"on":false}']);
     fetched.mockResolvedValue(answer(200, { guard: { on: false, can_change: true } }));
     await expect(devicesApi.setGuard(false)).resolves.toEqual({ known: 0, touch: false });
     fetched.mockResolvedValue(answer(200, { state: 'gone' }));
     await expect(devicesApi.answerWaiting('k 1', true)).resolves.toBe('gone');
-    expect(fetched.mock.calls[2][0]).toBe('/api/devices/waiting/k%201');
+    expect(fetched.mock.lastCall![0]).toBe('/api/devices/waiting/k%201');
   });
 
   it('keeps the activity cursor, and asks for the next page with it', async () => {

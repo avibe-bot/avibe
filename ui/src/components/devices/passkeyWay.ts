@@ -1,5 +1,6 @@
 // The passkey as third way in (docs/plans/new-device-sign-in.md, Part 3): what the pages here share about going to
 // confirm.avibe.bot and coming back.
+import { isDesktopShell } from '@/lib/desktopShell';
 import { isStandalonePwa } from '@/lib/platform';
 
 /** Still here then, the page there did not open: a browser would have left, and the iPhone App keeps this page. */
@@ -11,6 +12,10 @@ export function opensConfirmPage(): boolean {
   if (window.avibeNative) return (window.avibeNative.capabilities.newDevicePasskey ?? 0) >= 1;
   return !isStandalonePwa();
 }
+
+/** Whether his touch in the settings can be asked for from this page. The Desktop app asks in the browser beside it, and only at the
+ *  computer itself is that browser in. */
+export const asksForTouch = (remote: boolean): boolean => (isDesktopShell() ? !remote : opensConfirmPage());
 
 /** Where this device wanted to go: the way over that page carries nothing of it. */
 export function keepNext(next: string): void {

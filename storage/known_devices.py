@@ -23,7 +23,7 @@ LINK_SECONDS = 7 * 86400
 _MOVES_SECONDS = 3600  # The pass is good for ten minutes, and the sign-in at avibe.bot takes its time.
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
 EXTENSION = "browser_extension"
-_CAME_IN = (SEEN, "known")
+CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
 _SAYS_WHO_SECONDS = 25  # Measured 2026-12-31: 29 of 30 Desktop sign-ins named themselves within 11 seconds, the slowest in 23.
 
@@ -67,7 +67,7 @@ def still_known(conn, row, now: int) -> bool:
     """Seen within the time, and not signed out by a version that knows nothing of this table: that leaves only its tombstone."""
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 
-    if row["standing"] not in _CAME_IN or row["last_seen"] <= now - REMEMBERED_SECONDS or (row["waits_until"] or now + 1) <= now:
+    if row["standing"] not in CAME_IN or row["last_seen"] <= now - REMEMBERED_SECONDS or (row["waits_until"] or now + 1) <= now:
         return False
     return not row["session_id"] or not conn.scalar(select(exists().where(
         state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + row["session_id"])))
@@ -76,7 +76,7 @@ def still_known(conn, row, now: int) -> bool:
 def _had_desktop(conn, binding: str, subject: str, key: str, session_id: str) -> bool:
     """Whether this account had a Desktop app here before. Anybody can call himself one, and gets no time by that alone."""
     return bool(conn.scalar(select(exists().where(
-        known.c.binding == binding, known.c.subject == subject, known.c.kind == "desktop_app", known.c.standing.in_(_CAME_IN), known.c.key != key)))
+        known.c.binding == binding, known.c.subject == subject, known.c.kind == "desktop_app", known.c.standing.in_(CAME_IN), known.c.key != key)))
         or conn.scalar(select(exists().where(
             sessions.c.binding == binding, sessions.c.subject == subject, sessions.c.kind == "desktop_app", sessions.c.session_id != session_id))))
 
@@ -169,7 +169,7 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
         return
     if held:
         # One the owner signed out stays gone, whatever session an older version gave it since.
-        if held.standing in _CAME_IN:
+        if held.standing in CAME_IN:
             conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now, waits_until=None))
         return
     conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
@@ -254,7 +254,7 @@ def address_changed(conn, session_ids, *, binding: str, now: int) -> None:
 
     A device that was not open then keeps its cookie at the old name. A cookie belongs to its address, so an hour later it counts for nothing."""
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
-    conn.execute(known.update().where(known.c.binding == binding, known.c.standing.in_(_CAME_IN), known.c.kind != EXTENSION,
+    conn.execute(known.update().where(known.c.binding == binding, known.c.standing.in_(CAME_IN), known.c.kind != EXTENSION,
                                       known.c.waits_until.is_(None)).values(waits_until=now + _MOVES_SECONDS))
 
 
@@ -279,12 +279,11 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
     if keep:
         chosen.append(known.c.session_id.is_distinct_from(keep))
     rows = conn.execute(select(known).where(or_(
-        and_(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen))),
+        and_(known.c.standing.in_(CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen))),
         and_(known.c.standing == "waiting", known.c.kind == EXTENSION, *chosen)))).mappings().all()
     ended = [row["key"] for row in rows]
     for row in sorted(rows, key=lambda each: each["last_seen"]):
-        if row["kind"] != EXTENSION:
-            device_passkeys.stop(conn, binding=binding, subject=row["subject"], device=row["display_name"] or "", now=now)
+        device_passkeys.stop(conn, row, now)
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
     return [row for row in rows if row["kind"] == EXTENSION]
@@ -350,13 +349,16 @@ def link_state(row, now: int) -> str:
 
 def use_link(conn, binding: str, token: str, now: int):
     """Spend it, once, under the write lock. Returns the state before and the device. One that still waits is refused."""
+    from storage import device_passkeys
+
     row = by_link(conn, binding, token)
     state = link_state(row, now)
     if state == "ask":
+        device_passkeys.stop(conn, row, now)
         conn.execute(known.update().where(known.c.key == row["key"]).values(
             link_used_at=now, standing="refused" if row["standing"] == "waiting" else GONE))
         end_link(conn, row, now)
         _owed(conn, row["key"])
-        if row["kind"] == EXTENSION and row["standing"] in _CAME_IN:
+        if row["kind"] == EXTENSION and row["standing"] in CAME_IN:
             tell_ended(conn, row, now=now, actor="link", actor_subject=None)
     return state, row

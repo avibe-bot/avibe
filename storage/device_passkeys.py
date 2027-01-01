@@ -18,7 +18,7 @@ from typing import Any, Mapping, NamedTuple
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
-from storage import device_activity, device_guard
+from storage import device_activity, device_guard, known_devices
 from storage.models import remote_device_passkey_asks as asks
 from storage.models import remote_device_passkeys as keys
 from storage.models import remote_known_devices as known
@@ -115,9 +115,14 @@ def _stopped(conn, binding: str, subject: str) -> str | None:
         return None
 
 
-def stop(conn, *, binding: str, subject: str, device: str, now: int) -> None:
-    """A device of his was signed out from elsewhere. The same passkey may lie on it, for they are synced: none of his counts until he
-    touches one again. The settings say why, by the device signed out last."""
+def stop(conn, row: Mapping[str, Any], now: int) -> None:
+    """A device that was let in is ended from elsewhere; ``row``: as it stood. The same passkey may lie on it, for they are synced: none of
+    his counts until he touches one again, and a touch asked for before is too late. The settings say why, by the device ended last."""
+    if row["standing"] not in known_devices.CAME_IN:
+        return
+    binding, subject, device = row["binding"], row["subject"], row["display_name"] or ""
+    if device_guard.owner_of(conn) in (None, subject):
+        conn.execute(asks.delete().where(asks.c.binding == binding, asks.c.about == COUNT))
     if not conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.subject == subject)).rowcount and _stopped(conn, binding, subject) is None:
         return
     said = dict(value_json=json.dumps({"binding": binding, "subject": subject, "device": device}), updated_at=str(now))
@@ -219,7 +224,8 @@ def prove(conn, *, binding: str, browser: str, credential: Any, theirs: Mapping[
     """An answer that a browser brings back. ``theirs``: the passkeys of his account at this moment; without them nobody comes in.
 
     ``yes``: its own request is let in. ``no``, ``expired``, ``gone``: what became of that request meanwhile; a no wins here too.
-    ``again``: this answer was not good, ``spent``: nor will another be. ``late``: the two minutes were over.
+    ``again``: this answer was not good, ``spent``: nor will another be. ``late``: nothing was judged, for the two minutes were over
+    or avibe.bot did not answer.
     ``stray``: another browser asked for it, the one sign that somebody else is at the door. That request is ended. With it the
     request itself, where the touch was by one of his keys and in time: once, for the answer is spent in the same write.
     ``none``: nothing was brought, or there is no key it could be of.
@@ -245,7 +251,7 @@ def prove(conn, *, binding: str, browser: str, credential: Any, theirs: Mapping[
         return _became(row, now), None
     if theirs is None:
         _spend(conn, row["key"])
-        return "again", None
+        return "late", None
     keep(conn, binding, row["subject"], theirs)
     if held is not None and held["credential_id"] not in theirs:
         held = None

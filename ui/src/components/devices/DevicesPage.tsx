@@ -41,6 +41,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
+import { asksForTouch } from './passkeyWay';
 import { usePasskey } from './usePasskey';
 import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
@@ -1002,7 +1003,7 @@ export function DevicesPage() {
   }, [load]);
   const handleGuardChange = useCallback((on: boolean) => {
     setGuardChange({ on, busy: true });
-    void api.setGuard(on).then(
+    void api.setGuard(on, asksForTouch(remote)).then(
       async ({ known, touch }) => {
         await load();
         setGuardChange(on && known > 0 ? { on, justOn: { known }, touch } : null);
@@ -1013,7 +1014,7 @@ export function DevicesPage() {
         setGuardChange({ on, failed: true });
       },
     );
-  }, [load]);
+  }, [load, remote]);
   const handleDismissGuardNote = useCallback(() => setGuardChange(null), []);
   const handleAnswerWaiting = useCallback((id: string, yes: boolean) => {
     const device = devicesRef.current.find((each) => each.id === id);
@@ -1046,7 +1047,7 @@ export function DevicesPage() {
     return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
   }, [guardChange, snapshot.devices, snapshot.guard]);
   const { passkey, onEnablePasskey } = usePasskey({
-    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, known: guard?.justOn?.known, touch: guardChange?.touch === true,
+    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, devices: remoteDevices(snapshot.devices).map((each) => each.id).sort().join(), known: guard?.justOn?.known, touch: guardChange?.touch === true, able: asksForTouch(remote),
     onBack: useCallback((known: number) => setGuardChange({ on: true, justOn: { known }, touch: true }), []),
   });
   const handleSignOutOthers = useCallback(

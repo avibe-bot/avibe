@@ -18,12 +18,12 @@ const ASK_LATER_MS = 15_000;
 const SOON = 100;
 
 /** From the press on: home is asked where to go, then this page is leaving. Still here after a while, that one did not open. */
-type Tried = 'busy' | 'leaving' | 'failed' | 'unopened';
+type Tried = 'busy' | 'leaving' | 'failed' | 'missed' | 'unopened';
 const passkeyStands = (confirming: boolean, tried: Tried | null): WaitPasskey => (confirming || tried === 'leaving' ? 'busy' : tried ?? 'offered');
 
 /** `confirming`: an answer by passkey is with this Avibe; until it has judged it, nothing here goes on by itself.
- *  `refused`: that answer was not taken. */
-export function NewDeviceWaitPage({ confirming = false, refused = false }: { confirming?: boolean; refused?: boolean }) {
+ *  `became`: it was not taken; `ended` stands also where the passkey is gone by now. */
+export function NewDeviceWaitPage({ confirming = false, became }: { confirming?: boolean; became?: 'failed' | 'missed' | 'ended' }) {
   const { t } = useTranslation();
   const [stand, setStand] = useState<Stand | null>(null);
   const [offline, setOffline] = useState(false);
@@ -152,7 +152,7 @@ export function NewDeviceWaitPage({ confirming = false, refused = false }: { con
       invited={stand.invited}
       failed={failed && !left}
       offline={offline}
-      passkey={stand.passkey === 'offered' ? passkeyStands(confirming, passkey ?? (refused ? 'failed' : null)) : stand.passkey}
+      passkey={stand.passkey === 'offered' ? passkeyStands(confirming, passkey ?? (became === 'ended' ? null : became ?? null)) : stand.passkey ?? (became === 'ended' ? became : undefined)}
       onPasskey={() => void confirm()}
       onSignOut={() => void leave()}
       onAgain={signIn}

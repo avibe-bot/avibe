@@ -6,9 +6,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
+import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { devicesApi } from './api';
 import { DevicesPage } from './DevicesPage';
 import { LEAVES_WITHIN_MS } from './passkeyWay';
+import type { Device } from './types';
 import type { PasskeySnapshot } from './wire';
 
 const toast = vi.hoisted(() => vi.fn());
@@ -26,7 +28,7 @@ beforeEach(async () => {
   went.mockReset();
   external.mockReset();
   toast.mockReset();
-  home = { on: true, state: 'there', names: [], here: true };
+  home = { on: true, state: 'there', names: [] };
   window.sessionStorage.clear();
   const real = window.location;
   vi.stubGlobal('location', { ...real, hash: '', pathname: real.pathname, search: '', href: real.href, origin: real.origin, assign: went });
@@ -40,17 +42,24 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); delete window.__AVIBE_DESKTOP_SHELL__; delete window.avibeNative; });
 
+/** The page loses the window, and has it again. */
+async function comesBack() {
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+  act(() => { window.dispatchEvent(new Event('blur')); });
+  focus.mockReturnValue(true);
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+}
 const row = () => document.querySelector<HTMLElement>('[data-passkey-row]');
 const enable = () => screen.getByRole('button', { name: /^启用/ });
 const back = `/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`;
 const counts = () => { home = { ...home, state: 'counts', names: ['iPhone · Safari'] }; return true; };
-async function mount(at = '/settings/remote-access') {
+async function mount(at = '/settings/remote-access', remote = true) {
   const router = createMemoryRouter([
     // Mounted anew at each address, as the app does it.
     { path: '/settings/remote-access', element: <DevicesPage key="own" /> }, { path: '/settings/devices/passkey', element: <DevicesPage key="back" /> },
   ], { initialEntries: [at] });
   render(
-    <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'owner', capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true } }}>
+    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind: 'personal', instanceRole: 'owner', capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true } }}>
       <RouterProvider router={router} />
     </InstanceAuthorizationContext.Provider>,
   );
@@ -97,21 +106,25 @@ it('goes to the page for the touch, and says when it did not open', async () => 
 
 it('takes the touch in the browser beside the Desktop app, and sees it when he is back', async () => {
   window.__AVIBE_DESKTOP_SHELL__ = true;
-  await mount();
+  await mount(undefined, false);
   await waitFor(() => expect(row()).toBeTruthy());
   fireEvent.click(enable());
   await waitFor(() => expect(external).toHaveBeenCalledWith(go, 'noopener,noreferrer'));
   expect(went).not.toHaveBeenCalled();
   counts();
-  fireEvent.focus(window);
+  await comesBack();
   expect(await screen.findByText('iPhone · Safari')).toBeTruthy();
 });
 
-it.each(['the Desktop app at another computer', 'an iPhone App of before'])('says how it stands and offers no touch where that page cannot be opened (%s)', async (where) => {
-  if (where.startsWith('the Desktop')) { window.__AVIBE_DESKTOP_SHELL__ = true; home.here = false; } else window.avibeNative = { capabilities: {} } as never;
+it.each(['the Desktop app at another computer', 'an iPhone App of before'])('says how it stands, and where it can be done, in a place that cannot open that page (%s)', async (where) => {
+  if (where.startsWith('the Desktop')) window.__AVIBE_DESKTOP_SHELL__ = true; else window.avibeNative = { capabilities: {} } as never;
   await mount();
-  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未启用'));
+  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未启用请在浏览器里打开 Avibe 启用。'));
   expect(screen.queryByRole('button', { name: /^启用/ })).toBeNull();
+  // The one offer after the switch is not used up here.
+  const turned = vi.spyOn(devicesApi, 'setGuard').mockResolvedValue({ known: 1, touch: false });
+  fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
+  await waitFor(() => expect(turned).toHaveBeenCalledWith(false, false));
 });
 
 it('hands over what that page brings back, and says its name', async () => {
@@ -130,6 +143,31 @@ it('hands it over once more where the word of it was lost', async () => {
   await mount(back);
   expect(await screen.findByText('iPhone · Safari')).toBeTruthy();
   expect(touch).toHaveBeenCalledTimes(2);
+});
+
+it('believes how it stands where both words of it were lost', async () => {
+  vi.spyOn(devicesApi, 'touchPasskey').mockImplementation(async () => { counts(); throw new Error('lost'); });
+  await mount(back);
+  expect((await screen.findByRole('status')).textContent).toBe('iPhone · Safari');
+  expect(row()!.querySelector('[role="alert"]')).toBeNull();
+  expect(toast).not.toHaveBeenCalled();
+});
+
+it('asks once while it leaves, and is as it was when he comes back by the browser', async () => {
+  await mount();
+  await waitFor(() => expect(row()).toBeTruthy());
+  enable().focus();
+  fireEvent.click(enable());
+  await waitFor(() => expect(went).toHaveBeenCalledTimes(1));
+  expect(enable().getAttribute('aria-disabled')).toBe('true');
+  expect(document.activeElement, 'the focus stays on it').toBe(enable());
+  fireEvent.click(enable());
+  expect(devicesApi.askPasskey).toHaveBeenCalledTimes(1);
+  await comesBack();
+  await waitFor(() => expect(enable().getAttribute('aria-disabled')).not.toBe('true'));
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  await act(async () => { await vi.advanceTimersByTimeAsync(LEAVES_WITHIN_MS + 10); });
+  expect(row()!.querySelector('[role="alert"]')).toBeNull();
 });
 
 it.each([['refused', async () => false], ['lost', async () => { throw new Error('lost'); }]])('says when it was not taken (%s)', async (_name, what) => {
@@ -153,6 +191,23 @@ it('says which device turned it off, and what to do if that one is lost', async 
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥退出「iPhone 17 Pro」以后停用了。那台要是丢了，先在 avibe.bot 换一把新的通行密钥，再启用。启用'));
 });
 
+it('reads it again once a device is gone, and when he comes back from his account page', async () => {
+  counts();
+  const device: Device = { id: 'iphone', group: 'mine', kind: 'iphone', name: 'iPhone 17 Pro', account: 'max@example.test', client: { kind: 'app' }, functions: [] };
+  const list = vi.spyOn(devicesApi, 'devices').mockImplementation(async () => ({ devices: [device], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: true, canChange: true } }));
+  await mount();
+  await waitFor(() => expect(row()?.textContent).toBe('通行密钥iPhone · Safari'));
+  const before = vi.mocked(devicesApi.passkey).mock.calls.length;
+  home = { ...home, state: 'there', names: [], stopped: 'iPhone 17 Pro' };
+  list.mockImplementation(async () => ({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: true, canChange: true } }));
+  act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+  await waitFor(() => expect(row()?.textContent).toContain('退出「iPhone 17 Pro」以后停用了'));
+  expect(devicesApi.passkey).toHaveBeenCalledTimes(before + 1);
+  home = { ...home, state: 'none', stopped: undefined };
+  await comesBack();
+  await waitFor(() => expect(row()?.textContent).toContain('账号里还没有'));
+});
+
 it('asks for the touch in the lines after the switch, once, and there again when he is back', async () => {
   home.on = false;
   vi.spyOn(devicesApi, 'setGuard').mockImplementation(async (on) => { home.on = on; return { known: 2, touch: on }; });
@@ -167,8 +222,18 @@ it('asks for the touch in the lines after the switch, once, and there again when
   await act(() => router.navigate(back));
   await waitFor(() => expect(lines()?.querySelector('[role="alert"]')).toBeTruthy());
   expect(touch).toHaveBeenCalledTimes(1);
+  // Begun once more there, and left. Later he goes from the row: those lines are an old matter then.
+  fireEvent.click(enable());
+  await waitFor(() => expect(went).toHaveBeenCalledTimes(2));
+  await comesBack();
   fireEvent.click(screen.getByRole('button', { name: '知道了' }));
   await waitFor(() => expect(row()?.textContent).toContain('启用'));
+  expect(lines()).toBeNull();
+  fireEvent.click(enable());
+  await waitFor(() => expect(went).toHaveBeenCalledTimes(3));
+  touch.mockImplementation(async () => counts());
+  await act(() => router.navigate(back));
+  expect(await screen.findByText('iPhone · Safari')).toBeTruthy();
   expect(lines()).toBeNull();
 });
 

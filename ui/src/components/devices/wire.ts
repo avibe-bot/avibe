@@ -295,13 +295,13 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
-/** `/api/devices/passkeys`: how his passkey stands as a way in. `unread`: avibe.bot did not answer; `here`: at the computer itself;
+/** `/api/devices/passkeys`: how his passkey stands as a way in. `unread`: avibe.bot did not answer;
  *  `stopped`: by signing out this device of his. */
-export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; here: boolean; stopped?: string };
+export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; stopped?: string };
 export function passkeyFromWire(body: Record<string, unknown>): PasskeySnapshot {
   const state = (['none', 'there', 'counts', 'unread'] as const).find((each) => each === body.state) ?? 'off';
   return {
-    state, names: (Array.isArray(body.names) ? body.names : []).map((each) => text(each) ?? null), here: body.here === true,
+    state, names: (Array.isArray(body.names) ? body.names : []).map((each) => text(each) ?? null),
     ...(typeof body.stopped === 'string' ? { stopped: body.stopped } : {}),
   };
 }

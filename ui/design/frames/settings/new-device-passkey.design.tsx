@@ -73,7 +73,7 @@ const JUST_ON: GuardState = { on: true, justOn: { known: 2 } };
 
 /** `where`: at the computer that runs Avibe (its session carries no account), or on his confirmed phone. The touch
  *  can be given at either. */
-const settings = (name: string, title: string, where: 'host' | 'phone', passkey: PasskeyWay | undefined, guard: GuardState = { on: true }): FrameSpec => {
+const settings = (name: string, title: string, where: 'host' | 'phone', passkey: PasskeyWay | undefined, guard: GuardState = { on: true }, able = true): FrameSpec => {
   const atHost = where === 'host';
   const page: ReactNode = (
     <DevicesPageView
@@ -82,7 +82,7 @@ const settings = (name: string, title: string, where: 'host' | 'phone', passkey:
       bulk={atHost ? 'all_remote' : 'other_sessions'}
       devices={atHost ? [macbook({ self: true }), iphone()] : [macbook(), iphone({ self: true })]}
       guard={guard} guardOn={guard.on}
-      passkey={passkey}
+      passkey={passkey} onEnablePasskey={able ? () => {} : undefined}
     />
   );
   return {
@@ -119,6 +119,8 @@ const designFrames = frames([
   settings('row-none-phone', '那一行 · 手机 · 账号里没有通行密钥：通往 avibe.bot 的账号页', 'phone', { state: 'none' }),
   settings('row-there-phone', '那一行 · 手机 · 有一把，还没有启用：一个按钮', 'phone', { state: 'there' }),
   settings('row-stopped-phone', '那一行 · 手机 · 退出过一台设备，所以停用了：写着为什么', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
+  settings('row-elsewhere-phone', '那一行 · 手机 · 有一把，还没有启用，这里打不开那一页（主屏幕上的网页、旧版 App）：说在哪里可以', 'phone', { state: 'there' }, { on: true }, false),
+  settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 退出过一台设备，这里打不开那一页', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }, { on: true }, false),
   settings('row-counts-phone', '那一行 · 手机 · 启用了：它的名字', 'phone', { state: 'counts', names: [KEY_PHONE] }),
   settings('row-counts-two-phone', '那一行 · 手机 · 两把都启用了', 'phone', { state: 'counts', names: [KEY_PHONE, KEY_MAC] }),
   settings('row-none-desktop', '那一行 · 电脑上 · 账号里没有通行密钥', 'host', { state: 'none' }),

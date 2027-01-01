@@ -207,15 +207,17 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
   test('a device of his that is signed out from elsewhere takes it along, and the settings say why', async () => {
     await owner.goto(`${ORIGIN}/settings/remote-access`);
     await expect(row(owner, 'counts')).toBeVisible();
-    const gone = await owner.evaluate(async () => {
+    const other = await owner.context().newPage();
+    await other.goto(`${ORIGIN}/settings/remote-access`);
+    const gone = await other.evaluate(async () => {
       const { csrf_token } = await (await fetch('/api/csrf-token')).json();
       const phone = (await (await fetch('/api/devices')).json()).mine.find((each: { kind: string; current: boolean }) => each.kind !== 'host' && !each.current);
       const answer = await fetch(`/api/devices/${encodeURIComponent(phone.id)}/sign-out`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Vibe-CSRF-Token': csrf_token }, body: '{}' });
       return [answer.status, phone.display_name];
     });
     expect(gone[0]).toBe(200);
-    await owner.reload();
-    await expect(row(owner, 'stopped')).toContainText(String(gone[1]));
+    // Done elsewhere: the page that is open sees it by its own refresh.
+    await expect(row(owner, 'stopped')).toContainText(String(gone[1]), { timeout: 45_000 });
     const page = await knock();
     await expect(page.locator('[data-wait-way]')).toHaveCount(2);
     evidence.push({ id: 'BSMOKE-011-NEG', kind: 'negative', engine: 'chromium', status: 'passed', observed: { signed_out_device_takes_it_along: true } });

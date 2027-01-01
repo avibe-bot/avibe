@@ -104,7 +104,7 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
           </div>
           <div className="flex shrink-0 items-center gap-2 self-start">
             {asked && (
-              <Button variant="brand" size="xs" disabled={asked.busy} data-passkey-enable="" onClick={onEnablePasskey}>
+              <Button variant="brand" size="xs" aria-disabled={asked.busy} data-passkey-enable="" className={RESTING} onClick={() => { if (!asked.busy) onEnablePasskey?.(); }}>
                 {asked.busy && <LoaderCircle className="motion-safe:animate-spin" />}
                 {t('devices.guard.passkey.enableIt')}
               </Button>
@@ -230,9 +230,10 @@ export type WaitState = 'waiting' | 'in' | 'refused' | 'expired' | 'left' | 'ful
 
 /** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: on the way to the page that
  *  asks for the key, or its answer is back and this Avibe is checking it. `failed`: the answer was not taken, it can be
- *  pressed again. `unopened`: that page did not open. `ended`: five answers were not taken, so this request has no
- *  third way any more. */
-export type WaitPasskey = 'offered' | 'busy' | 'failed' | 'unopened' | 'ended';
+ *  pressed again. `missed`: it was not judged, he came back too late or avibe.bot did not answer. `unopened`: that page
+ *  did not open. `ended`: five answers were not taken, or the passkey is gone, so this request has no third way any more. */
+export type WaitPasskey = 'offered' | 'busy' | keyof typeof NOT_TAKEN | 'ended';
+const NOT_TAKEN = { failed: 'devices.guard.wait.passkeyFailed', missed: 'devices.guard.failed', unopened: 'devices.guard.wait.passkeyUnopened' } as const;
 
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
  *  which name it is asked about, and the ways in, one beside the other. Two are answered elsewhere and need
@@ -347,7 +348,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
           ))}
         </ul>
         {/* An answer that was not taken, or a page that did not open: directly under the ways. */}
-        {(passkey === 'failed' || passkey === 'unopened') && <p role="alert" data-wait-passkey-failed="" className="mt-2 text-[12px] leading-relaxed text-gold-ink">{t(passkey === 'failed' ? 'devices.guard.wait.passkeyFailed' : 'devices.guard.wait.passkeyUnopened')}</p>}
+        {passkey && passkey in NOT_TAKEN && <p role="alert" data-wait-passkey-failed="" className="mt-2 text-[12px] leading-relaxed text-gold-ink">{t(NOT_TAKEN[passkey as keyof typeof NOT_TAKEN])}</p>}
         {!invited && <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
           <Trans i18nKey="devices.guard.wait.noScreen" components={{ command: <code className="whitespace-nowrap rounded bg-field px-1 py-0.5 font-mono text-[11px] text-foreground" /> }} />
         </p>}
@@ -498,13 +499,14 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
       </a>
     );
   }
-  // In a place that cannot open that page the row says how it stands, and no more.
   const enable = (word: string) => onEnable && (
-    <Button variant="secondary" size="xs" disabled={passkey.busy} data-passkey-enable="" className="shrink-0" onClick={onEnable}>
+    <Button variant="secondary" size="xs" aria-disabled={passkey.busy} data-passkey-enable="" className={cn('shrink-0', RESTING)} onClick={() => { if (!passkey.busy) onEnable(); }}>
       {passkey.busy && <LoaderCircle className="motion-safe:animate-spin" />}
       {word}
     </Button>
   );
+  // In a place that cannot open that page the row says where it can be done.
+  const elsewhere = passkey.state === 'there' && !onEnable && <p className="leading-relaxed">{t('devices.guard.passkey.elsewhere')}</p>;
   const missed = passkey.failed && <span role="alert" className="text-gold-ink">{t('devices.guard.failed')}</span>;
   if (passkey.state === 'there' && passkey.stopped) {
     // Why it was turned off comes before the button that turns it on again: the sentence ends at the button.
@@ -520,6 +522,7 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
             />
           </p>
           {missed}
+          {elsewhere}
         </div>
         <span className="self-end">{enable(t('devices.guard.passkey.enable'))}</span>
       </div>
@@ -527,14 +530,17 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
   }
   const withButton = onEnable && passkey.state === 'there';
   return (
-    <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3', withButton ? 'py-1.5' : 'py-2.5')}>
-      {label}
-      <span className="flex min-w-0 items-center gap-2.5">
-        {missed || (passkey.state === 'counts'
-          ? <span className={cn('min-w-0 truncate', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
-          : <span>{t('devices.guard.passkey.off')}</span>)}
-        {passkey.state === 'there' && enable(t('devices.guard.passkey.enable'))}
-      </span>
+    <div data-passkey-row={passkey.state} className={cn(shell, withButton ? 'py-1.5' : 'py-2.5')}>
+      <div className="flex items-center justify-between gap-3">
+        {label}
+        <span className="flex min-w-0 items-center gap-2.5">
+          {missed || (passkey.state === 'counts'
+            ? <span role={passkey.fresh ? 'status' : undefined} className={cn('min-w-0 text-right leading-relaxed [overflow-wrap:anywhere]', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
+            : <span>{t('devices.guard.passkey.off')}</span>)}
+          {passkey.state === 'there' && enable(t('devices.guard.passkey.enable'))}
+        </span>
+      </div>
+      {elsewhere}
     </div>
   );
 }

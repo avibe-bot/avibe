@@ -105,11 +105,11 @@ export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boole
  *  devices was signed out from elsewhere, with the name of the one signed out last; `ask`: the switch was turned on
  *  a moment ago and he has not been asked before. `counts`: the names he gave them at avibe.bot;
  *  `fresh`: he came back from the touch a moment ago.
- *  `failed`: the touch he came back from was not taken. `busy`: what came back is being checked. */
+ *  `failed`: the touch he came back from was not taken. `busy`: on the way to it, or what came back is being checked. */
 export type PasskeyWay =
   | { state: 'none'; failed?: false; busy?: false }
   | { state: 'there'; stopped?: { device: string }; ask?: boolean; failed?: boolean; busy?: boolean }
-  | { state: 'counts'; names: string[]; fresh?: boolean; failed?: boolean; busy?: boolean };
+  | { state: 'counts'; names: string[]; fresh?: boolean; failed?: false; busy?: boolean };
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 

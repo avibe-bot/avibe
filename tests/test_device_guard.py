@@ -25,12 +25,12 @@ def sign_in(monkeypatch, config, browser, subject="owner", *, role="owner", sour
     return whole_sign_in(monkeypatch, config, browser, subject, role=role, **more)
 
 
-def put_guard(browser, on, base=ORIGIN):
-    return browser.put("/api/devices/guard", base_url=base, headers=csrf_headers(browser, base), json={"on": on})
+def put_guard(browser, on, base=ORIGIN, **more):
+    return browser.put("/api/devices/guard", base_url=base, headers=csrf_headers(browser, base), json={"on": on, **more})
 
 
-def turn(browser, on=True):
-    answer = put_guard(browser, on)
+def turn(browser, on=True, **more):
+    answer = put_guard(browser, on, **more)
     assert answer.status_code == 200, answer.get_data(as_text=True)
     return answer.get_json()
 

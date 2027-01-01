@@ -278,7 +278,10 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
     conn.execute(known.update().where(known.c.key == key).values(**values))
     conn.execute(mails.delete().where(mails.c.device_key == key))
     if not yes:
+        from storage import device_passkeys
+
         known_devices.end_link(conn, row, now)
+        device_passkeys.stop(conn, row, now)  # A no to one that was confirmed and is not in at the moment.
     device_activity.record(conn, kind="letIn" if yes else "keptOut", binding=binding, subject=row["subject"], device=row["device_id"], now=now,
                            actor=actor, actor_subject=actor_subject, name=row["display_name"])
     if yes and is_named(row, named) and owner_of(conn) is None:

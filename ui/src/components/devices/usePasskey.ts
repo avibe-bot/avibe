@@ -7,9 +7,10 @@ import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useToast } from '@/context/ToastContext';
 import { isDesktopShell } from '@/lib/desktopShell';
+import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { devicesApi as api } from './api';
-import { goConfirm, LEAVES_WITHIN_MS, opensConfirmPage, readAnswer } from './passkeyWay';
+import { goConfirm, LEAVES_WITHIN_MS, readAnswer } from './passkeyWay';
 import { DEVICES_PASSKEY_PATH, DEVICES_PATH } from './paths';
 import type { PasskeyWay } from './types';
 import type { PasskeySnapshot } from './wire';
@@ -19,10 +20,12 @@ const BROUGHT = 'passkeyBrought';
 /** In this tab only: the lines after the switch asked for the touch, and stand there again when he is back. */
 const JUST_ON = 'avibe-guard-just-on';
 
-/** `may`: this viewer turns the switch for new devices; `on`: how it stands. `known`: turned on a moment ago here, with so many
- *  devices known from now; `touch`: and that press asks for the touch. `onBack`: those lines stand again. */
-export function usePasskey({ may, on, known, touch, onBack }: {
-  may: boolean; on: boolean | undefined; known: number | undefined; touch: boolean; onBack: (known: number) => void;
+/** `may`: this viewer turns the switch for new devices; `on`: how it stands; `devices`: which there are, for one that is signed out
+ *  takes the passkeys along. `known`: turned on a moment ago here, with so many
+ *  devices known from now; `touch`: and that press asks for the touch. `able`: it can be asked for
+ *  from this page (`asksForTouch`). `onBack`: those lines stand again. */
+export function usePasskey({ may, on, devices, known, touch, able, onBack }: {
+  may: boolean; on: boolean | undefined; devices: string; known: number | undefined; touch: boolean; able: boolean; onBack: (known: number) => void;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -48,12 +51,19 @@ export function usePasskey({ may, on, known, touch, onBack }: {
   }, []);
   useEffect(() => {
     if (wanted) queueMicrotask(() => void load());
-  }, [load, wanted]);
+  }, [devices, load, wanted]);
+  // He comes back: from his account page, where he made one or took one away, from the browser beside the Desktop app, or by the
+  // browser's own way to the page as he left it.
+  const [left, setLeft] = useState(false);
+  useEffect(() => (wanted ? onPageReactivated(() => {
+    setLeft(false);
+    void load();
+  }) : undefined), [load, wanted]);
 
   const miss = useCallback((read: PasskeySnapshot | null) => {
     setFailed(true);
     // Without the row it is said where he is.
-    if (read?.state !== 'there' && read?.state !== 'counts') showToast(t('devices.guard.failed'), 'error');
+    if (read?.state !== 'there') showToast(t('devices.guard.failed'), 'error');
   }, [showToast, t]);
 
   // Back from that page. The answer leaves the address first, and goes on with the navigation: at the page's own address it
@@ -72,8 +82,10 @@ export function usePasskey({ may, on, known, touch, onBack }: {
       setBusy(true);
       const once = () => api.touchPasskey(answer as Record<string, unknown>);
       // Lost on its way: the same answer once more tells whether it was taken.
-      const counts = await once().catch(once).catch(() => false);
+      const taken = await once().catch(once).catch(() => false);
       const read = await load();
+      // Both words of it lost: then how it stands says it.
+      const counts = taken || read?.state === 'counts';
       setBusy(false);
       setFresh(counts);
       if (!counts) miss(read);
@@ -81,59 +93,53 @@ export function usePasskey({ may, on, known, touch, onBack }: {
     return undefined;
   }, [back, load, location, miss, navigate, onBack]);
 
-  // In the Desktop app the touch is given in the browser beside it, at the computer itself: whoever comes back sees what became
-  // of it. In its window to another computer's Avibe there is no such browser that is in.
-  const desktop = isDesktopShell();
-  const able = desktop ? snapshot?.here === true : opensConfirmPage();
-  const [left, setLeft] = useState(false);
+  // Still here then, that page did not open: a browser would have left, and the iPhone App keeps this page.
   useEffect(() => {
     if (!left) return undefined;
-    if (desktop) {
-      const again = () => void load();
-      window.addEventListener('focus', again);
-      return () => window.removeEventListener('focus', again);
-    }
-    // Still here then, that page did not open: a browser would have left, and the iPhone App keeps this page.
     const timer = window.setTimeout(() => { setLeft(false); setFailed(true); }, LEAVES_WITHIN_MS);
     return () => window.clearTimeout(timer);
-  }, [desktop, left, load]);
+  }, [left]);
 
   const enable = useCallback(() => void (async () => {
+    const desktop = isDesktopShell();
     setBusy(true);
     setFailed(false);
     setFresh(false);
     try {
       const url = await api.askPasskey();
-      if (touch && known && !desktop) keepJustOn(known);
+      keepJustOn(touch && !desktop ? known : undefined);
       goConfirm(url, desktop ? (to) => { openLinkInNewContext(to, 'noopener,noreferrer'); } : undefined);
-      setLeft(true);
+      setLeft(!desktop);  // The Desktop app keeps its page, and he may press again there.
     } catch {
-      miss(await load());
+      const read = await load();
+      if (read?.state !== 'counts') miss(read);
     }
     setBusy(false);
-  })(), [desktop, known, load, miss, touch]);
+  })(), [known, load, miss, touch]);
 
   const passkey = useMemo<PasskeyWay | undefined>(() => {
     if (!wanted || !snapshot) return undefined;
-    const now = { ...(busy ? { busy } : {}), ...(failed ? { failed } : {}) };
+    const now = busy || left ? { busy: true } : {};
     switch (snapshot.state) {
       case 'none':
         return { state: 'none' };
       case 'there':
-        return { state: 'there', ...now, ...(touch && able ? { ask: true } : {}),
+        return { state: 'there', ...now, ...(failed ? { failed } : {}), ...(touch && able ? { ask: true } : {}),
           ...(snapshot.stopped !== undefined ? { stopped: { device: snapshot.stopped || t('devices.kindName.other') } } : {}) };
       case 'counts':
         return { state: 'counts', names: snapshot.names.map((each) => each || t('devices.guard.wait.passkey')), ...now, ...(fresh ? { fresh } : {}) };
       default:
         return undefined;
     }
-  }, [able, busy, failed, fresh, snapshot, t, touch, wanted]);
+  }, [able, busy, failed, fresh, left, snapshot, t, touch, wanted]);
   return { passkey, onEnablePasskey: able ? enable : undefined };
 }
 
-function keepJustOn(known: number): void {
+/** Without a number those lines stand no more: what an earlier press left behind goes. */
+function keepJustOn(known: number | undefined): void {
   try {
-    window.sessionStorage.setItem(JUST_ON, String(known));
+    if (known) window.sessionStorage.setItem(JUST_ON, String(known));
+    else window.sessionStorage.removeItem(JUST_ON);
   } catch { /* Then he comes back to the row alone. */ }
 }
 
