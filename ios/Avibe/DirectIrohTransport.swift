@@ -1735,21 +1735,25 @@ final class DirectIrohTransport {
                 dropLease()
             }
         }
+        if
+            let fetchError = error as? DirectRendezvousFetchError,
+            fetchError == .pageNotReady,
+            pageRetries < timing.pageRetryLimit
+        {
+            // The page was not there to ask through: nothing was asked of
+            // the instance. That is over in a moment, at a return above
+            // all, so it is tried again at once, also while a path stands
+            // or a dial is under way; it extends and ends nothing there.
+            pageRetries += 1
+            scheduleFetch(after: timing.pageRetrySeconds)
+            return
+        }
         if session != nil || dialStamp != nil {
             // A refresh failed while an accepted answer is in force, for a
             // path or for a dial under way. It extends nothing and ends
             // nothing: the lease runs as it was going to, and the
             // rendezvous is asked again soon.
             scheduleFetch(after: timing.refreshRetrySeconds)
-            return
-        }
-        if
-            let fetchError = error as? DirectRendezvousFetchError,
-            fetchError == .pageNotReady,
-            pageRetries < timing.pageRetryLimit
-        {
-            pageRetries += 1
-            scheduleFetch(after: timing.pageRetrySeconds)
             return
         }
         scheduleRetry()

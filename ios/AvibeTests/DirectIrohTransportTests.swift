@@ -2522,6 +2522,56 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.scheduler.pending, [90])
     }
 
+    /// While a path stands, a page that is not there yet is asked again
+    /// after the half second, as without a path: nothing was asked of the
+    /// instance, and the wait of a failed refresh is for those that were.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileAPathStands() async throws {
+        let harness = Harness()
+        _ = try await harness.bringUp(generation: "boot:1")
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.contains(0.5)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(15))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+
+        // Any other failure of that next request waits as a failed refresh does.
+        harness.rendezvous.fail(DirectRendezvousFetchError.failed)
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the refresh is tried again soon") {
+            harness.rendezvous.requests.count == 3 && harness.scheduler.pending.contains(15)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.5))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+    }
+
+    /// The same while a dial is under way: the dial and its lease stay.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileADialIsUnderWay() async throws {
+        let harness = Harness()
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        harness.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.sorted() == [0.5, 300]
+        }
+        XCTAssertEqual(harness.log.count(of: "endpoint.close"), 0)
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+
+        endpoint.connection.resolve(
+            harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        )
+        try await eventually("the dial's path comes up") {
+            harness.reports == [.usable(generation: "boot:1")]
+        }
+    }
+
     func testARefreshThatFailsDuringADialLeavesTheDialAndItsLease() async throws {
         let harness = Harness()
         let endpoint = harness.engine.prepare()
