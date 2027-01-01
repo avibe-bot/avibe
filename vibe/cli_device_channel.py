@@ -1011,7 +1011,7 @@ _TAB_EPILOG = _text(
     3. `vibe device tab status REQUEST_ID --wait 60`, until it is accepted.
     4. `vibe device tab snapshot HOLD_ID` prints the visible text of the page.
        Passwords, one-time codes and card numbers are masked. Run it again
-       after the page has changed.
+       if the page changes; at another address it needs a new request.
 
     Do all of it in one Turn: when the Turn ends, a request nobody answered
     ends, and a tab goes back to the user. wait-for-user keeps the tab while
@@ -1200,7 +1200,9 @@ TAB_ERROR_NEXT = {
     "user_turn": "The page was not read: it has a field that may be secret, or the tab waits for the user's answer. Tell the user.",
     "hold_inactive": "The tab is back with the user. Ask for it again only if they want you to.",
     "request_unknown": "This Turn has no such request. Ask for the tab again if the user still wants it.",
-    "target_changed": "The tab changed while it was read. Run the same command again.",
+    "target_changed": (
+        "The tab shows another address than the one handed over, so it was not read. Ask for the tab again if the user wants that page read."
+    ),
     "result_too_large": "The page is too long to read. Tell the user.",
 }
 _TAB_WAIT_MAX, _TAB_WAIT_STEP = 100.0, 2.0
