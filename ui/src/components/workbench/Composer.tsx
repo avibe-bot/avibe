@@ -18,7 +18,6 @@ import clsx from 'clsx';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
-import { retainVoiceRealtimeStandbySurface } from '../../lib/voiceRealtimeStandby';
 import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
@@ -927,16 +926,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [mediaEnabled]);
 
   // Keep one idle realtime voice standby socket warm while a recent voice user is on a
-  // foreground chat page; closes immediately on leave, background, or 85 s idle (no auto-renew).
+  // foreground chat page; closes on leave, background, or 85 s idle (no auto-renew).
+  // Loaded dynamically after mount so standby plumbing adds zero bytes to chat's first load.
   useEffect(() => {
     if (!asrAvailable) return;
-    const handle = retainVoiceRealtimeStandbySurface();
-    standbySurfaceRef.current = handle;
+    let cancelled = false;
+    let handle: { nudge: () => void; release: () => void } | null = null;
+    void import('../../lib/voiceRealtimeStandby').then(({ retainVoiceRealtimeStandbySurface }) => {
+      if (cancelled) return;
+      handle = retainVoiceRealtimeStandbySurface();
+      standbySurfaceRef.current = handle;
+    }).catch(() => undefined);
     return () => {
+      cancelled = true;
       if (standbySurfaceRef.current === handle) standbySurfaceRef.current = null;
-      handle.release();
+      handle?.release();
     };
-  }, [asrAvailable, sessionId]);
+  }, [asrAvailable]);
 
   // Finish capture + suppress post-unmount setState if the composer unmounts.
   // Chat navigation is not a discard action: the session-keyed batch continues

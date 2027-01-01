@@ -118,10 +118,48 @@ describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => 
     sockets[0]!.open();
     expect(sockets[0]!.sent).toEqual([]);
 
-    // Leaving chat immediately closes the standby socket and clears the standby slot.
+    // Leaving chat closes the standby socket on the next tick and clears the standby slot.
     first.release();
+    await vi.advanceTimersByTimeAsync(0);
     expect(sockets[0]!.closeCalls).toEqual([{ code: 1000, reason: 'standby_leave' }]);
     expect(standby.takeVoiceRealtimeStandbySocket()).toBeNull();
+  });
+
+  it('keeps the warm standby socket open across chat-to-chat navigation, and never opens one for non-recent users on press', async () => {
+    const { standby } = await loadModules();
+    const sockets: FakeStandbySocket[] = [];
+    avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
+      const socket = new FakeStandbySocket();
+      sockets.push(socket);
+      return { socket, capabilities: [] };
+    });
+
+    // Someone who consented to voice but has not used voice in the last 7 days: even pressing a
+    // hold surface outside a chat composer opens ZERO standby sockets.
+    expect(standby.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true })).toBe(false);
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(avibeFetchMock.openAvibeWebSocket).not.toHaveBeenCalled();
+
+    // Recent voice user navigating across 5 chats (old Composer unmount + next Composer mount in
+    // the same commit) keeps the single warm standby socket alive with zero closes or reconnects.
+    standby.noteVoiceUsed();
+    let chat = standby.retainVoiceRealtimeStandbySurface();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.open();
+    for (let i = 0; i < 5; i += 1) {
+      await vi.advanceTimersByTimeAsync(2_000);
+      chat.release();
+      chat = standby.retainVoiceRealtimeStandbySurface();
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.readyState).toBe(WebSocket.OPEN);
+    expect(sockets[0]!.closeCalls).toEqual([]);
+
+    // Actually leaving chat closes the standby socket after the deferred tick.
+    chat.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[0]!.closeCalls).toEqual([{ code: 1000, reason: 'standby_leave' }]);
   });
 
   it('closes at 85 s idle without auto-renewing, and closes immediately on background, consent withdrawal, or principal switch', async () => {
@@ -293,9 +331,10 @@ describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => 
     expect(session.sendPcm(f3)).toBe(true);
     expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(1);
 
-    // Crossing 1.2 s with zero server frame triggers immediate transparent failover!
+    // Crossing 1.2 s with zero server frame triggers immediate transparent failover WITHOUT
+    // invalidating the cached voice token (the wire stalled, not the token).
     await vi.advanceTimersByTimeAsync(realtime.VOICE_STANDBY_ACK_TIMEOUT_MS);
-    expect(invalidateStandby).toHaveBeenCalledTimes(1);
+    expect(invalidateStandby).not.toHaveBeenCalled();
     expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(2);
     expect(avibeFetchMock.openAvibeWebSocket.mock.calls[1]?.[0]).toBe(realtime.VOICE_REALTIME_PATH);
     expect(onError).not.toHaveBeenCalled();
@@ -424,5 +463,73 @@ describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => 
     await expect(d.done).rejects.toBe(quotaError);
     expect(onWeakConnection).not.toHaveBeenCalled();
     surface.release();
+  });
+
+  it('never opens a retry socket when consent is withdrawn before ready, and invalidates cached token when a CONNECTING standby socket fails before open', async () => {
+    const { consent, standby, realtime } = await loadModules();
+    const sockets: FakeStandbySocket[] = [];
+    const invalidates: Array<ReturnType<typeof vi.fn>> = [];
+    avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
+      const socket = new FakeStandbySocket();
+      const invalidate = vi.fn();
+      sockets.push(socket);
+      invalidates.push(invalidate);
+      return { socket, capabilities: [], invalidate };
+    });
+    standby.noteVoiceUsed();
+    const surface = standby.retainVoiceRealtimeStandbySurface();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.open();
+
+    // 1. Consent withdrawn mid-handshake before `ready`: fails immediately, closes socket 0,
+    //    and opens ZERO second sockets (even after 60 s).
+    const s1 = new realtime.VoiceRealtimeSession({ before: '', after: '' });
+    const start1 = s1.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s1.sendPcm(new Int16Array([1]))).toBe(true);
+    consent.noteVoiceStatus({ consent: 'declined' });
+    expect(s1.sendPcm(new Int16Array([2]))).toBe(false);
+    await expect(start1).rejects.toThrow('realtime_consent_withdrawn');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.readyState).toBe(WebSocket.CLOSED);
+
+    // 2. Handshake / `finish()` timeout after `ack` while `ready` never arrives:
+    //    fails with `realtime_timeout`, closes the standby socket, and opens ZERO retry socket.
+    consent.noteVoiceStatus({ consent: 'granted' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.open();
+    const sTimeout = new realtime.VoiceRealtimeSession({ before: '', after: '' });
+    const finishTimeout = sTimeout.finish().catch((err: Error) => err.message);
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[1]!.emitServer({ type: 'ack' });
+    await vi.advanceTimersByTimeAsync(realtime.VOICE_REALTIME_FINISH_TIMEOUT_MS);
+    expect(await finishTimeout).toBe('realtime_timeout');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]!.readyState).toBe(WebSocket.CLOSED);
+
+    // 3. Explicit nudge -> warm a CONNECTING standby socket -> closes before `open` (e.g. HTTP 401):
+    //    DOES invalidate the cached token and retries once cleanly.
+    surface.nudge();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[2]!.readyState).toBe(WebSocket.CONNECTING);
+    const s2 = new realtime.VoiceRealtimeSession({ before: '', after: '' });
+    const start2 = s2.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[2]!.serverClose(1006, 'upgrade_rejected');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invalidates[2]).toHaveBeenCalledTimes(1);
+    expect(sockets).toHaveLength(4);
+    expect(avibeFetchMock.openAvibeWebSocket.mock.calls[3]?.[0]).toBe(realtime.VOICE_REALTIME_PATH);
+    sockets[3]!.autoReady = true;
+    sockets[3]!.open();
+    await start2;
+    s2.abort();
+
+    surface.release();
+    await vi.advanceTimersByTimeAsync(0);
   });
 });

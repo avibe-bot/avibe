@@ -34,11 +34,19 @@ type StandbyState = {
 let nextStandbyId = 1;
 let standby: StandbyState | null = null;
 let chatSurfaceCount = 0;
+let releaseCloseTimer: ReturnType<typeof setTimeout> | null = null;
 let activeVoiceSessions = 0;
 let lastFailureAt = 0;
 let lastNudgeAt = 0;
 let detachGlobalListeners: (() => void) | null = null;
 const memoryLastUsedByPrincipal = new Map<string, number>();
+
+const clearReleaseCloseTimer = (): void => {
+  if (releaseCloseTimer !== null) {
+    globalThis.clearTimeout(releaseCloseTimer);
+    releaseCloseTimer = null;
+  }
+};
 
 const storageKeyForPrincipal = (principal: string | null): string => (
   `${RECENT_VOICE_STORAGE_PREFIX}${principal ?? 'default'}`
@@ -113,8 +121,18 @@ const clearStandbyState = (entry: StandbyState, closeReason?: string): void => {
 };
 
 export function closeVoiceRealtimeStandby(reason = 'standby_closed'): void {
-  if (!standby) return;
+  if (!standby) {
+    if (chatSurfaceCount === 0) {
+      clearReleaseCloseTimer();
+      releaseGlobalListenersIfUnused();
+    }
+    return;
+  }
   clearStandbyState(standby, reason);
+  if (chatSurfaceCount === 0) {
+    clearReleaseCloseTimer();
+    releaseGlobalListenersIfUnused();
+  }
 }
 
 const ensureGlobalListeners = (): void => {
@@ -180,8 +198,6 @@ const releaseGlobalListenersIfUnused = (): void => {
 export type WarmStandbyOptions = {
   /** Allow warming from a press gesture outside a mounted chat composer (e.g., Bot strip hold). */
   allowWithoutChatSurface?: boolean;
-  /** Allow warming on an explicit voice press even before first recorded voice take. */
-  ignoreRecent?: boolean;
 };
 
 /**
@@ -197,7 +213,7 @@ export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean 
   if (!isForegroundVisible() || !isOnline()) return false;
   if (voiceConsentForPress() !== 'granted') return false;
   if (!desktopVoiceLock.allowed()) return false;
-  if (!options?.ignoreRecent && !hasRecentVoiceUse()) return false;
+  if (!hasRecentVoiceUse()) return false;
   const now = Date.now();
   if (lastFailureAt > 0 && now - lastFailureAt < VOICE_STANDBY_ERROR_COOLDOWN_MS) return false;
 
@@ -293,9 +309,11 @@ export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean 
 
 /**
  * Retains the chat-surface presence needed for automatic standby warming.
- * Closes the standby socket immediately once the last chat surface unmounts.
+ * Defers leave-close by one tick so switching between two chats keeps the warm socket alive,
+ * while background, lock, consent revocation, offline, and principal switches still close immediately.
  */
 export function retainVoiceRealtimeStandbySurface(): { nudge: () => void; release: () => void } {
+  clearReleaseCloseTimer();
   chatSurfaceCount += 1;
   ensureGlobalListeners();
   warmVoiceRealtimeStandby();
@@ -312,9 +330,14 @@ export function retainVoiceRealtimeStandbySurface(): { nudge: () => void; releas
       if (released) return;
       released = true;
       chatSurfaceCount = Math.max(0, chatSurfaceCount - 1);
-      if (chatSurfaceCount === 0) {
-        closeVoiceRealtimeStandby('standby_leave');
-        releaseGlobalListenersIfUnused();
+      if (chatSurfaceCount === 0 && releaseCloseTimer === null) {
+        releaseCloseTimer = globalThis.setTimeout(() => {
+          releaseCloseTimer = null;
+          if (chatSurfaceCount === 0) {
+            closeVoiceRealtimeStandby('standby_leave');
+            releaseGlobalListenersIfUnused();
+          }
+        }, 0);
       }
     },
   };

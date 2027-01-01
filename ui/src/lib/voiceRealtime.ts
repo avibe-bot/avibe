@@ -208,7 +208,7 @@ export class VoiceRealtimeSession {
     if (standbyLease) {
       const outcome = await this.connectAttempt(contextPromise, standbyLease);
       if (outcome === 'ready') return;
-      if (outcome === 'failed') {
+      if (outcome === 'failed' || this.aborted || this.finished || this.terminalError) {
         throw this.terminalError instanceof Error ? this.terminalError : asError('realtime_failed');
       }
       // Standby socket died before `ready` (zombie TCP, 90 s timeout race, eviction, or rotated
@@ -246,9 +246,9 @@ export class VoiceRealtimeSession {
     }
     const socketCreatedAt = Date.now();
     const { socket, capabilities, invalidate } = opened;
-    if (this.aborted || this.options.signal?.aborted) {
+    if (this.aborted || this.finished || this.terminalError || this.options.signal?.aborted) {
       socket.close(1000, 'aborted');
-      this.fail(asError('realtime_aborted'));
+      this.fail(this.terminalError ?? asError('realtime_aborted'));
       return 'failed';
     }
     this.socket = socket;
@@ -281,6 +281,7 @@ export class VoiceRealtimeSession {
     let readyListener: ((event: unknown) => void) | null = null;
     let standbyAckTimer: ReturnType<typeof setTimeout> | null = null;
     let sawServerFrame = false;
+    let wsOpened = standbyLease?.alreadyOpen ?? socket.readyState === WebSocket.OPEN;
     let handshakeCompleted = false;
     let detachedForRetry = false;
     const clearStandbyAckTimer = (): void => {
@@ -314,9 +315,11 @@ export class VoiceRealtimeSession {
     if (fromStandby) {
       this.standbyFailHook = (error) => failHandshake(error);
     }
-    const onSocketError = (): void => failHandshake(asError('realtime_socket_error'));
+    const onSocketError = (): void => failHandshake(this.terminalError ?? asError('realtime_socket_error'));
     const onSocketClose = (): void => {
-      if (!this.finished && !this.aborted) failHandshake(asError('realtime_closed'));
+      if (!this.finished && !this.aborted) {
+        failHandshake(this.terminalError ?? asError('realtime_closed'));
+      }
     };
     const onSocketMessage = (event: MessageEvent): void => {
       if (detachedForRetry) return;
@@ -337,12 +340,15 @@ export class VoiceRealtimeSession {
     const openPromise = new Promise<void>((resolve, reject) => {
       openReject = reject;
       openListener = () => {
+        wsOpened = true;
         if (openListener) socket.removeEventListener('open', openListener);
         openListener = null;
         resolve();
       };
-      if (socket.readyState === WebSocket.OPEN) resolve();
-      else if (socket.readyState === WebSocket.CLOSED) failHandshake(asError('realtime_closed'));
+      if (socket.readyState === WebSocket.OPEN) {
+        wsOpened = true;
+        resolve();
+      } else if (socket.readyState === WebSocket.CLOSED) failHandshake(asError('realtime_closed'));
       else socket.addEventListener('open', openListener);
     });
     const readyPromise = new Promise<void>((resolve, reject) => {
@@ -371,6 +377,7 @@ export class VoiceRealtimeSession {
     try {
       const handshakeDeadline = Date.now() + VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS;
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
+      wsOpened = true;
       this.wsOpenMs = standbyLease?.alreadyOpen ? 0 : Math.max(0, Date.now() - socketCreatedAt);
       const { reply, userPrevious, vocabulary } = await contextPromise;
       if (this.aborted) throw asError('realtime_aborted');
@@ -413,11 +420,14 @@ export class VoiceRealtimeSession {
         fromStandby
         && !handshakeCompleted
         && !this.aborted
+        && !this.finished
+        && this.terminalError === null
         && !this.options.signal?.aborted
         && !this.standbyReplayOverflow
         && this.standbySentAudio.length + this.pendingAudio.length <= MAX_PENDING_AUDIO_FRAMES
         && code !== 'realtime_aborted'
         && code !== 'realtime_consent_withdrawn'
+        && code !== 'realtime_timeout'
         && !NON_RETRYABLE_STANDBY_SERVER_CODES.has(code)
       );
       if (shouldRetryFresh) {
@@ -426,7 +436,11 @@ export class VoiceRealtimeSession {
         socket.removeEventListener('close', onSocketClose);
         socket.removeEventListener('message', onSocketMessage);
         unbindSignal?.();
-        if (code === 'invalid_token' || !sawServerFrame) {
+        // Drop the cached token only when the server explicitly rejected it (`invalid_token`) or
+        // the upgrade closed before opening (`!wsOpened`, e.g. HTTP 401). A 1.2 s silent-wire
+        // timeout on an already-open socket indicates a stale TCP path rather than a bad token;
+        // keeping the cached token avoids an extra token-mint round-trip on a slow link.
+        if (code === 'invalid_token' || !wsOpened) {
           this.invalidateHandshakeToken?.();
         }
         this.invalidateHandshakeToken = null;
@@ -613,6 +627,8 @@ export class VoiceRealtimeSession {
     if (!firstFailure) {
       return this.terminalError instanceof Error ? this.terminalError : normalized;
     }
+    const pendingStandbyFail = this.standbyFailHook;
+    this.standbyFailHook = null;
     this.releaseStandbySession(false);
     // A socket that never became ready may have been refused for its token: drop it synchronously
     // BEFORE notifying `onError` so a mid-take reconnect mints a fresh token instead of retrying
@@ -625,8 +641,11 @@ export class VoiceRealtimeSession {
     this.finalReject?.(normalized);
     this.finalResolve = null;
     this.finalReject = null;
-    if (this.socket && this.socket.readyState !== WebSocket.CLOSED) {
-      this.socket.close(4000, normalized.message.slice(0, 120));
+    pendingStandbyFail?.(normalized);
+    const socketToClose = this.socket;
+    this.socket = null;
+    if (socketToClose && socketToClose.readyState !== WebSocket.CLOSED) {
+      socketToClose.close(4000, normalized.message.slice(0, 120));
     }
     return normalized;
   }
