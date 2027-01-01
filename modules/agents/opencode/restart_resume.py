@@ -52,11 +52,10 @@ def native_turn_id(poll_info: Any) -> str:
 async def interrupted_prompt(server: Any, session: str, directory: str, generation: str, attempt: str) -> bool:
     """A stopped generation, not failure to bind it. V1 has no durable prompt inbox."""
     from .client import native_message_id_for_attempt, writes_stable_v1_message_id
-    from .server import recorded_generation_process_state
+    from .server import recorded_attempt_stopped
 
     if (not writes_stable_v1_message_id(server) or generation == server.generation_id
-            or not re.fullmatch(r"ocg_[0-9a-f]{16}", generation)
-            or await asyncio.to_thread(recorded_generation_process_state, generation) != "gone"):
+            or not await asyncio.to_thread(recorded_attempt_stopped, generation, attempt)):
         return False
     user = native_message_id_for_attempt(attempt)
     conversation = await server.get_session(session, directory, raise_on_error=True)

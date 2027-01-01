@@ -70,8 +70,14 @@ final from an idle server. OpenCode's existing live poll owner remains responsib
 
 A saved conversation alone doesn't establish that its writer stopped. Keep
 [owner mismatch handling](opencode-restart-owner-wait.md) and live poll recovery
-first. Only the exact accepted poll can hand off a stopped generation to the
-shared restart receipt. Check the stored attempt against native history in the
+first. Server death is not command death: a detached shell outlived its server
+in a simulated crash. Require a managed stop that observed the exact wire
+attempt on a descendant before signalling and confirmed the observed tree
+exited. Keep only attempt IDs in the existing stop receipt. Missing evidence,
+a surviving command, and older receipts do not qualify. Prepare a replacement's
+cold directory outside startup and Session admission, then restore afresh
+through the same transport and ownership gates. Only the exact accepted poll
+can hand off to the shared restart receipt. Check native history in the
 same directory, reject another writer, queued input or ambiguous answer, and
 check again before writing. Carry the accepted selection and original Turn,
 Delivery and Run. Give the cut fact its own native attempt. Never resubmit the

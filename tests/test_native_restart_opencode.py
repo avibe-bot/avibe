@@ -1,6 +1,7 @@
 """MESSAGE-DELIVERY-030/328/353: a poll is not itself permission to write again."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,8 +16,9 @@ from tests.test_ui_session_stream import isolated_state  # noqa: F401
 
 
 @pytest.mark.parametrize('case', [
-    'cut', 'other_user', 'answered', 'other_parent', 'busy', 'unknown', 'returned',
+    'cut', 'ready', 'claimed', 'other_user', 'answered', 'other_parent', 'busy', 'unknown', 'returned',
     'wire_mismatch', 'stale', 'wrong_session', 'another_directory', 'legacy', 'fork', 'tail', 'read_failed',
+    'orphan', 'other_tree', 'cold', 'cold_stop', 'cold_timeout', 'cold_shutdown',
 ])
 def test_lost_poll_hands_only_its_unfinished_command_to_the_same_turn(isolated_state, tmp_path, monkeypatch, case):
     # Live poll tests keep the original writer. Losing it used to fail even a
@@ -79,26 +81,123 @@ def test_lost_poll_hands_only_its_unfinished_command_to_the_same_turn(isolated_s
         server.get_session.return_value['directory'] = '/another'
     if case == 'fork':
         server.get_session.return_value['parentID'] = 'parent'
-    monkeypatch.setattr(servers, 'recorded_generation_process_state', lambda g: 'gone' if g == generation and case != 'unknown' else 'unknown')
+    # A dead server can leave Bash alive; live reattachment tests cannot
+    # distinguish a managed tree stop from a crash or a different command.
+    monkeypatch.setattr(servers, 'generation_records_dir', lambda: tmp_path)
+    receipt = dict(generation_id=generation, stopped=True)
+    if case != 'orphan':
+        receipt['stopped_attempts'] = ['atm_' + 'b' * 32 if case == 'other_tree' else wire]
+    if case != 'unknown':
+        (tmp_path / (generation + '.stopped')).write_text(json.dumps(receipt))
     h = _build_restore_harness({sid: poll}, server, monkeypatch, session_turns=cut.manager)
+    h.agent._restoring_directories = {}
+    server.ensure_directory_ready = AsyncMock()
+    h.agent.controller.restore_polls_on_ready_transports = lambda: h.agent.restore_active_polls({'avibe'})
     cut.manager._transport_can_deliver = lambda _: True
     cut.manager._active_identity = lambda *_: None
     cut.manager._report_interrupted_turn = AsyncMock(return_value=True)
-    asyncio.run(h.agent.restore_active_polls({'avibe'}))
-    if case == 'cut':
+    if case in ('ready', 'claimed'):
+        # Restart again in the gap between rotation and dispatch. Only the
+        # vacant receipt is safe, and this gap doesn't cost a second cut.
+        from core.restart_resume import resume_dispatch
+        from storage.opencode_owner import poll_owner
+        with cut.engine.connect() as conn:
+            before = deliveries.get_turn(conn, cut.turn_id)
+        assert cut.manager._rotate_for_rerun(cut.turn_id, attempt, before['version'], poll_owner(poll.to_dict()))
+        with cut.engine.connect() as conn:
+            rotated = deliveries.get_turn(conn, cut.turn_id)
+            receipt = resume_dispatch(conn, rotated)
+        assert not rotated['native_turn_id'] and receipt['phase'] == 'ready'
+        if case == 'claimed':
+            assert cut.manager._claim_managed_resume(cut.turn_id, receipt)
+    async def restore():
+        # The old fixture always answered immediately. A cold replacement
+        # must neither fail the Turn nor hold startup or miss a later Stop.
+        opened = asyncio.Event()
+        release = asyncio.Event()
+
+        async def prepare(directory):
+            opened.set()
+            await release.wait()
+            if case == 'cold_timeout':
+                raise TimeoutError
+
+        if case.startswith('cold'):
+            server.ensure_directory_ready.side_effect = prepare
+            server.get_session.side_effect = lambda *a, **kw: (server.get_session.return_value if release.is_set() else None)
+        await asyncio.wait_for(h.agent.restore_active_polls({'avibe'}), 1)
+        if case.startswith('cold'):
+            cut.manager._report_interrupted_turn.assert_not_awaited()
+            await asyncio.wait_for(opened.wait(), 1)
+            assert not h.agent._session_manager.get_session_lock(cut.session_id).locked()
+            await asyncio.wait_for(h.agent.restore_active_polls({'avibe'}), 1)
+            assert not cut.starts and h.sessions.get_active_poll(sid)
+            if case == 'cold_stop':
+                from core.session_turns import _EarlyStop
+                cut.manager._early_stops[cut.turn_id] = _EarlyStop(cut.turn_id, attempt, None)
+            if case == 'cold_shutdown':
+                h.agent.controller.shutdown_requested = True
+            release.set()
+        await asyncio.wait_for(asyncio.gather(*h.agent._lifecycle_tasks), 2)
+        if case.startswith('cold'):
+            server.ensure_directory_ready.assert_awaited_once_with(str(tmp_path))
+
+    asyncio.run(restore())
+    if case == 'cold_shutdown':
+        assert not cut.starts and h.sessions.get_active_poll(sid)
+        cut.manager._report_interrupted_turn.assert_not_awaited()
+    elif case in ('cut', 'ready', 'cold'):
         assert len(cut.starts) == 1
         target, text = cut.starts[0]
         assert target == cut.session_id and cut.contexts[0].platform_specific['turn_token'] == cut.turn_id
         assert text.startswith('[Harness: Avibe stopped') and 'may have taken effect' in text
         assert 'original' not in text and 'ledger' not in text
         cut.manager._report_interrupted_turn.assert_not_awaited()
+        with cut.engine.connect() as conn:
+            after = deliveries.get_turn(conn, cut.turn_id)
+            assert deliveries.restart_receipt(after)['restart_streak'] == 1
     else:
         assert not cut.starts
         cut.manager._report_interrupted_turn.assert_awaited_once()
 
 
+@pytest.mark.parametrize('case', ['stopped', 'survived', 'unreadable', 'other_generation', 'other_attempt'])
+def test_stop_records_only_the_marked_command_it_saw_exit(tmp_path, monkeypatch, case):
+    # Poll recovery reads a receipt; it cannot test whether the ordinary
+    # stop accidentally certified a detached command it didn't actually end.
+    from modules.agents.opencode import server as servers
+
+    gen = 'ocg_1234567890abcdef'
+    attempt = 'atm_' + '3' * 32
+    exited = False
+
+    def environ():
+        if case == 'unreadable':
+            raise servers.psutil.AccessDenied()
+        return dict(AVIBE_OPENCODE_GENERATION_ID='ocg_abcdef1234567890' if case == 'other_generation' else gen,
+                    AVIBE_OPENCODE_ATTEMPT='atm_' + '4' * 32 if case == 'other_attempt' else attempt)
+
+    def stop(pid):
+        nonlocal exited
+        exited = case != 'survived'
+        return True  # A server stop can succeed without touching the caller's group.
+
+    child = SimpleNamespace(environ=environ, is_running=lambda: not exited, status=lambda: 'running')
+    root = SimpleNamespace(children=lambda recursive: [child])
+    monkeypatch.setattr(servers, 'generation_records_dir', lambda: tmp_path)
+    monkeypatch.setattr(servers, '_record_process_state', lambda *a, **kw: 'live')
+    monkeypatch.setattr(servers, 'psutil', SimpleNamespace(Process=lambda pid: root, Error=servers.psutil.Error,
+        AccessDenied=servers.psutil.AccessDenied, STATUS_ZOMBIE=servers.psutil.STATUS_ZOMBIE))
+    monkeypatch.setattr(servers, 'terminate_pid_tree_sync', stop)
+    assert servers.stop_recorded_server_sync(tmp_path / (gen + '.json'), dict(
+        generation_id=gen, pid=12345, active_run_sessions=['oc_only'],
+    )) == servers.StopOutcome.STOPPED
+    assert servers.recorded_generation_process_state(gen) == 'gone'
+    assert servers.recorded_attempt_stopped(gen, attempt) == (case == 'stopped')
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['continue', 'changed', 'stop', 'unreadable'])
+@pytest.mark.parametrize('case', ['continue', 'changed', 'stop', 'unreadable', 'shutdown_error', 'shutdown_no_emit'])
 async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_path, monkeypatch, case):
     # Recovery dispatch above doesn't reach the wire: reusing a Delivery's ID
     # there could overwrite its user message, and a missing session could fork.
@@ -128,7 +227,10 @@ async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_p
         server.list_messages.side_effect = OSError
     server.get_session_status = AsyncMock(return_value=None)
     server.prompt_async = AsyncMock()
-    monkeypatch.setattr(servers, 'recorded_generation_process_state', lambda g: 'gone' if g == previous else 'unknown')
+    monkeypatch.setattr(servers, 'generation_records_dir', lambda: tmp_path)
+    (tmp_path / (previous + '.stopped')).write_text(json.dumps(dict(
+        generation_id=previous, stopped=True, stopped_attempts=[attempt],
+    )))
     monkeypatch.setattr(adapter, 'emit_backend_failure', AsyncMock())
     agent._session_manager.get_or_create_session_id = AsyncMock(side_effect=AssertionError)
     fence = AsyncMock(side_effect=RuntimeError if case == 'stop' else None)
@@ -139,9 +241,20 @@ async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_p
         channel='hub' if case == 'changed' else 'direct', opencode_protocol='v1',
         opencode_generation=previous, opencode_attempt=attempt,
     ))
+    if case.startswith('shutdown_'):
+        # A teardown error can beat task cancellation. The suppressed error
+        # mustn't remove the only startup owner of an accepted Turn.
+        async def teardown(*args, **kwargs):
+            agent.controller.shutdown_requested = True
+            if case == 'shutdown_error':
+                raise OSError('transport closed')
+            return None, False
+        agent.controller.session_turns.preserve_native_cut = lambda tid: tid == 'turn'
+        agent._poll_loop.run_prompt_poll.side_effect = teardown
     await agent.handle_message(request)
     agent._session_manager.get_or_create_session_id.assert_not_awaited()
-    if case == 'continue':
+    if case == 'continue' or case.startswith('shutdown_'):
+        assert bool(agent.sessions.get_active_poll(session)) == case.startswith('shutdown_')
         fence.assert_awaited_once()
         server.prompt_async.assert_awaited_once()
         sent = server.prompt_async.await_args.kwargs

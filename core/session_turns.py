@@ -14176,8 +14176,6 @@ class SessionTurnManager:
                 return "unavailable"
             if self._start_is_live(str(turn["session_id"]), turn_id, attempt_id):
                 return "rerun"
-            if turn["backend"] == "opencode" and not (lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll)):
-                return "unavailable"
             decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
             if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 from core.restart_resume import resume_dispatch, resume_dispatch_ready
@@ -14188,6 +14186,10 @@ class SessionTurnManager:
                     native_id = previous.get("interrupted_turn")
                 if not native_id or turn_id in self._early_stops:
                     return "unavailable"  # Never retry a possibly written continuation.
+                if turn["backend"] == "opencode" and not (
+                    lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll, native_id)
+                ):
+                    return "unavailable"
                 if turn["backend"] == "antigravity":
                     thread = delivery_store.recorded_execution(turn).get("thread_id")
                     owner = (delivery_store.interrupted_acp_owner(turn, thread) if turn["native_turn_id"]
@@ -14277,12 +14279,17 @@ class SessionTurnManager:
             if (
                 turn is None
                 or int(turn["version"]) != decided_version
-                or (turn["backend"] == "opencode" and not (lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll)))
                 or str(turn.get("start_attempt_id") or "") != attempt_id
                 or restart_resume_plan(conn, turn) != "rerun"
             ):
                 return False
-            if (dispatch := resume_dispatch(conn, turn)) is not None and resume_dispatch_ready(turn, dispatch):
+            dispatch = resume_dispatch(conn, turn)
+            ready = dispatch is not None and resume_dispatch_ready(turn, dispatch)
+            if turn["backend"] == "opencode":
+                interrupted = turn["native_turn_id"] or (dispatch.get("interrupted_turn") if ready else None)
+                if not lost_poll or not opencode_owner.owns_cut(conn, turn, lost_poll, interrupted):
+                    return False
+            if ready:
                 return True  # This vacant generation has not yet been claimed.
             streak, response_seq = restart_streak(conn, turn)
             rotated = delivery_store.rotate_restart_generation(
