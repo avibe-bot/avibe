@@ -102,8 +102,8 @@ def test_an_engine_that_is_replaced_is_told_in_its_own_words():
 
 
 @pytest.mark.parametrize("seconds,in_chinese,in_english", [
-    (1190, "20 分钟后会自动再试", "tried again in 20 min,"), (86400, "24 小时内会自动再试", "within 24 hours"),
-    (-1, "正在找机会再试", "tried again soon"),
+    (1190, "20 分钟后再试。", "tried again in 20 min,"), (86400, "24 小时内会再试。", "within 24 hours"),
+    (-1, "很快会再试。", "tried again soon"),
 ])
 def test_an_engine_that_does_not_start_is_told_with_its_next_try(seconds, in_chinese, in_english):
     at = (NOW + timedelta(seconds=seconds)).isoformat()
