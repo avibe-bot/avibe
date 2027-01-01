@@ -4563,7 +4563,7 @@ async fn handover_code2_retries_once_without_failed_starts_and_checks_after_paus
         cleanup_on_ready, run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
         UpdateRollbackState, UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME, UPDATE_ROLLBACK_FILE,
     };
-    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use avibe_runtime_host::RollbackStopOutcome;
     use std::path::Path;
 
     struct NoRollbackOps<'a>(&'a RuntimeHost, bool);
