@@ -125,7 +125,7 @@ beforeEach(async () => {
   apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
   await i18n.changeLanguage('zh');
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe('ordinary mail in 通讯录', () => {
   it('says of every stranger what is proven, and adds one without asking anybody', async () => {
