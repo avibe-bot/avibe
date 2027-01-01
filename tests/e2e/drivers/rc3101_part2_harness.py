@@ -599,6 +599,7 @@ with eng.begin() as conn:
     snap = store.message_snapshot(scope_id=None, session_id={session_id!r}, platform='avibe', author='user', source='user', text={text!r})
     store.insert_delivery(
         conn,
+        now=store.turn_now_iso(),  # As the web composer sends it: a whole second sorts before what came earlier in it.
         delivery_id=did,
         session_id={session_id!r},
         priority='p1',
