@@ -347,6 +347,11 @@ def _recover_local(db, prior, decision, *, existing_key, scope):
     if restore != journal.restore:
         return None
     if isinstance(journal, Legacy):
+        if (journal.phase == "blocked" and journal.account_binding is None and journal.scope == scope
+                and prior is None and not has_v2 and not existing_key):
+            # The very first start was cut off between the witness and the first journal. No Controller was admitted and no
+            # key was made, and nothing is sent before both: the account knows of no publication. Skip the reserved number.
+            return Journal(None, restore, journal.number)
         # A released boolean marker/receipt has no fingerprint. Only a proven
         # retirement to a new epoch can start over with legacy state.
         if not _legacy_matches_prior(journal, prior) or not _replace_pairing(db, journal.scope, scope):
