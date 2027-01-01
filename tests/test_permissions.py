@@ -2987,6 +2987,7 @@ def test_permissions_get_owner_sees_all_projects_and_addresses() -> None:
             assert projection["directory"] == harness.projection["directory"]
             assert projection["projects"] == harness.projection["projects"]
             assert projection["policy_sync"] == harness.projection["policy_sync"]
+            assert projection["extra_top_note"] == "top-level-extension-note"
     finally:
         harness.close()
 
@@ -3005,6 +3006,7 @@ def test_permissions_get_manager_sees_all_projects_and_addresses() -> None:
         assert projection["directory"] == harness.projection["directory"]
         assert projection["projects"] == harness.projection["projects"]
         assert projection["policy_sync"] == harness.projection["policy_sync"]
+        assert projection["extra_top_note"] == "top-level-extension-note"
     finally:
         harness.close()
 
@@ -3100,7 +3102,11 @@ def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -
                 assert by_id[restricted_id]["access"]["bindings_redacted"] is True
 
             # No addresses, owner user_id, directory, or unknown extensions.
-            assert projection["access"] == {"owner": {"email": None, "role": "owner"}, "entries": []}
+            assert projection["access"] == {
+                "owner": {"email": None, "role": "owner"},
+                "entries": [],
+                "entries_redacted": True,
+            }
             assert projection["directory"] == {"members": [], "groups": []}
             assert "extra_top_note" not in projection
             assert "extra_project_note" not in by_id["proj_open"]
@@ -3151,5 +3157,7 @@ def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -
         assert owner_proj["access"] == harness.projection["access"]
         assert owner_proj["directory"] == harness.projection["directory"]
         assert owner_proj["projects"] == harness.projection["projects"]
+        assert owner_proj["policy_sync"] == harness.projection["policy_sync"]
+        assert owner_proj["extra_top_note"] == "top-level-extension-note"
     finally:
         harness.close()

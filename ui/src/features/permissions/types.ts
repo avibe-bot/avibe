@@ -76,6 +76,7 @@ export type PermissionsProjection = {
   access: {
     owner: { email: string | null; role: 'owner' };
     entries: AccessEntry[];
+    entries_redacted?: boolean;
   };
   directory: {
     members: DirectoryMember[];

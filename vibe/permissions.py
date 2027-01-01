@@ -1758,6 +1758,7 @@ def _filter_projection_for_viewer(
         "access": {
             "owner": {"email": None, "role": "owner"},
             "entries": [],
+            "entries_redacted": True,
         },
         "directory": {
             "members": [],
