@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AvibeWebSocket } from './avibeFetch';
+import type { VoiceRecordingPipelineOptions } from './voiceRecording';
 
 const avibeFetchMock = vi.hoisted(() => ({
   openAvibeWebSocket: vi.fn(),
@@ -15,11 +17,15 @@ vi.mock('./avibeFetch', async (importOriginal) => ({
 class FakeStandbySocket extends EventTarget implements AvibeWebSocket {
   readyState: number = WebSocket.CONNECTING;
   bufferedAmount = 0;
+  autoReady = false;
   readonly sent: string[] = [];
   readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
 
   send(data: string): void {
     this.sent.push(data);
+    if (this.autoReady && JSON.parse(data).type === 'start') {
+      this.emitServer({ type: 'ready', protocol: 'avibe-asr-v1' });
+    }
   }
 
   close(code?: number, reason?: string): void {
@@ -35,6 +41,10 @@ class FakeStandbySocket extends EventTarget implements AvibeWebSocket {
   open(): void {
     this.readyState = WebSocket.OPEN;
     this.dispatchEvent(new Event('open'));
+  }
+
+  emitServer(payload: Record<string, unknown>): void {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(payload) }));
   }
 
   serverClose(code: number, reason: string): void {
@@ -59,12 +69,16 @@ const loadModules = async () => {
   const consent = await import('./voiceConsent');
   const protocol = await import('./voiceRealtimeProtocol');
   const standby = await import('./voiceRealtimeStandby');
+  const realtime = await import('./voiceRealtime');
+  const liveness = await import('./voiceLiveLiveness');
+  const dictation = await import('./showPageVoiceDictation');
+  const transcription = await import('./voiceTranscription');
   snapshots.setLocalSnapshotPrincipal('local');
   consent.noteVoiceStatus({ consent: 'granted' });
-  return { snapshots, consent, protocol, standby };
+  return { snapshots, consent, protocol, standby, realtime, liveness, dictation, transcription };
 };
 
-describe('voiceRealtimeStandby', () => {
+describe('voiceRealtimeStandby and VoiceRealtimeSession standby handoff', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.stubGlobal('WebSocket', { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
@@ -204,8 +218,8 @@ describe('voiceRealtimeStandby', () => {
     surface.release();
   });
 
-  it('hands over an open standby socket without firing its idle timer and re-warms one fresh socket after the take finishes', async () => {
-    const { standby } = await loadModules();
+  it('hands over an open standby socket to VoiceRealtimeSession with wsOpenMs = 0, keeps it alive past 85 s, and re-warms one fresh socket after final', async () => {
+    const { standby, realtime } = await loadModules();
     const sockets: FakeStandbySocket[] = [];
     avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
       const socket = new FakeStandbySocket();
@@ -217,24 +231,198 @@ describe('voiceRealtimeStandby', () => {
     const surface = standby.retainVoiceRealtimeStandbySurface();
     await vi.advanceTimersByTimeAsync(0);
     sockets[0]!.open();
+    sockets[0]!.autoReady = true;
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(1);
 
-    standby.noteVoiceSessionActive();
-    const lease = standby.takeVoiceRealtimeStandbySocket();
-    expect(lease).not.toBeNull();
-    expect(lease?.alreadyOpen).toBe(true);
-    expect(lease?.connection.socket).toBe(sockets[0]);
+    // Real VoiceRealtimeSession consumes the pool's open standby socket with zero extra openSocket calls.
+    const session = new realtime.VoiceRealtimeSession({ before: '', after: '' });
+    await session.start();
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(1);
+    expect(session.timings().wsOpenMs).toBe(0);
+    expect(session.timings().tokenMs).toBe(0);
+    expect(JSON.parse(sockets[0]!.sent[0]!)).toMatchObject({ type: 'start' });
 
-    // Advancing past 85 s while the live take owns the socket must NOT close it!
+    // Advancing past 85 s while the live take owns the socket must NOT fire the cancelled idle timer!
     await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_IDLE_MS + 10_000);
     expect(sockets[0]!.readyState).toBe(WebSocket.OPEN);
     expect(sockets[0]!.closeCalls).toEqual([]);
 
-    // Ending the live take warms one fresh standby socket for the next consecutive utterance.
-    standby.noteVoiceSessionEnded();
+    const finalPromise = session.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.emitServer({ type: 'final', text: 'instant', cleanup: 'success' });
+    await expect(finalPromise).resolves.toEqual({ text: 'instant', cleanup: 'success' });
+
+    // Final automatically ended the active session and pre-opened ONE fresh standby socket for next take.
     await vi.advanceTimersByTimeAsync(0);
     expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(2);
-    expect(standby.warmVoiceRealtimeStandby()).toBe(false);
+    expect(avibeFetchMock.openAvibeWebSocket.mock.calls[1]?.[0]).toBe(standby.VOICE_REALTIME_STANDBY_PATH);
 
+    surface.release();
+  });
+
+  it('recovers a silent half-open zombie standby socket after 1.2 s without ack, opens a fresh non-standby socket, and replays all captured PCM with zero loss', async () => {
+    const { standby, realtime } = await loadModules();
+    const sockets: FakeStandbySocket[] = [];
+    const invalidateStandby = vi.fn();
+    avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
+      const socket = new FakeStandbySocket();
+      sockets.push(socket);
+      return {
+        socket,
+        capabilities: ['realtime_reply_context'],
+        ...(sockets.length === 1 ? { invalidate: invalidateStandby } : {}),
+      };
+    });
+    standby.noteVoiceUsed();
+
+    const surface = standby.retainVoiceRealtimeStandbySurface();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.open(); // Zombie standby stays OPEN locally but never sends ack/ready.
+
+    const onError = vi.fn();
+    const session = new realtime.VoiceRealtimeSession({ before: '', after: '', onError });
+    const started = session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.parse(sockets[0]!.sent[0]!)).toMatchObject({ type: 'start' });
+
+    const f1 = new Int16Array([11, 22]);
+    const f2 = new Int16Array([33, 44]);
+    const f3 = new Int16Array([55, 66]);
+    expect(session.sendPcm(f1)).toBe(true);
+    expect(session.sendPcm(f2)).toBe(true);
+    expect(session.sendPcm(f3)).toBe(true);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(1);
+
+    // Crossing 1.2 s with zero server frame triggers immediate transparent failover!
+    await vi.advanceTimersByTimeAsync(realtime.VOICE_STANDBY_ACK_TIMEOUT_MS);
+    expect(invalidateStandby).toHaveBeenCalledTimes(1);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(2);
+    expect(avibeFetchMock.openAvibeWebSocket.mock.calls[1]?.[0]).toBe(realtime.VOICE_REALTIME_PATH);
+    expect(onError).not.toHaveBeenCalled();
+    expect(sockets[0]!.closeCalls).toContainEqual({ code: 1000, reason: 'standby_retry' });
+
+    sockets[1]!.autoReady = true;
+    sockets[1]!.open();
+    await started;
+
+    // Fresh non-standby socket received start + ALL 3 captured PCM frames in exact order!
+    const freshFrames = sockets[1]!.sent.map((raw) => JSON.parse(raw) as { type: string; audio?: string });
+    expect(freshFrames[0]).toMatchObject({ type: 'start' });
+    expect(freshFrames.slice(1)).toEqual([
+      { type: 'audio', audio: realtime.encodeVoiceRealtimePcm(f1) },
+      { type: 'audio', audio: realtime.encodeVoiceRealtimePcm(f2) },
+      { type: 'audio', audio: realtime.encodeVoiceRealtimePcm(f3) },
+    ]);
+
+    const finalPromise = session.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[1]!.emitServer({ type: 'final', text: 'zero words lost', cleanup: 'success' });
+    await expect(finalPromise).resolves.toEqual({ text: 'zero words lost', cleanup: 'success' });
+    expect(onError).not.toHaveBeenCalled();
+    surface.release();
+  });
+
+  it('retries once on standby invalid_token, surfaces standby_replay_overflow when > 128 frames arrive before ready, and passes model_quota_exhausted through without weak-connection warning', async () => {
+    const { standby, realtime, liveness, dictation, transcription } = await loadModules();
+    const sockets: FakeStandbySocket[] = [];
+    const invalidateFirst = vi.fn();
+    avibeFetchMock.openAvibeWebSocket.mockImplementation(async () => {
+      const socket = new FakeStandbySocket();
+      sockets.push(socket);
+      return {
+        socket,
+        capabilities: [],
+        ...(sockets.length === 1 ? { invalidate: invalidateFirst } : {}),
+      };
+    });
+    standby.noteVoiceUsed();
+    const surface = standby.retainVoiceRealtimeStandbySurface();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 1. Standby receives invalid_token -> invalidates token and transparently retries once.
+    sockets[0]!.open();
+    const onError1 = vi.fn();
+    const s1 = new realtime.VoiceRealtimeSession({ before: '', after: '', onError: onError1 });
+    const start1 = s1.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.emitServer({ type: 'error', code: 'invalid_token' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invalidateFirst).toHaveBeenCalledTimes(1);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(2);
+    expect(avibeFetchMock.openAvibeWebSocket.mock.calls[1]?.[0]).toBe(realtime.VOICE_REALTIME_PATH);
+    sockets[1]!.autoReady = true;
+    sockets[1]!.open();
+    await start1;
+    expect(onError1).not.toHaveBeenCalled();
+    s1.abort();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 2. Abort re-warmed sockets[2] as standby; > 128 frames before ready + drop -> surfaces
+    //    standby_replay_overflow instead of retrying a truncated prefix.
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(3);
+    sockets[2]!.open();
+    const onError2 = vi.fn();
+    const s2 = new realtime.VoiceRealtimeSession({ before: '', after: '', onError: onError2 });
+    const start2 = s2.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[2]!.emitServer({ type: 'ack' });
+    for (let i = 0; i < 129; i += 1) {
+      expect(s2.sendPcm(new Int16Array([i, i + 1]))).toBe(true);
+    }
+    sockets[2]!.serverClose(1006, 'dropped');
+    await expect(start2).rejects.toThrow('standby_replay_overflow');
+    expect(onError2).toHaveBeenCalledTimes(1);
+    expect(onError2.mock.calls[0]?.[0]?.message).toBe('standby_replay_overflow');
+
+    // 3. s2 failed cleanly without re-warming; next explicit gesture warms sockets[3], then
+    //    ShowPageVoiceDictation consumes it, gets model_quota_exhausted -> NO extra WS retry,
+    //    NO post-failure re-warm, NO weak-connection notice, and HTTP fallback surfaces exact 429.
+    await vi.advanceTimersByTimeAsync(standby.VOICE_STANDBY_NUDGE_COOLDOWN_MS);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(3);
+    surface.nudge();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(4);
+    sockets[3]!.open();
+    const onWeakConnection = vi.fn();
+    const onLiveChange = vi.fn();
+    const quotaError = new transcription.VoiceTranscriptionError('failed', { status: 429 });
+    const finalize = vi.fn(async () => { throw quotaError; });
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const d = new dictation.ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onWeakConnection,
+      onLiveChange,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['speech']), { durationMs: 2_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+      finalize,
+    });
+    await d.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(4);
+    sockets[3]!.emitServer({ type: 'error', code: 'model_quota_exhausted' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(avibeFetchMock.openAvibeWebSocket).toHaveBeenCalledTimes(4);
+    expect(onLiveChange).toHaveBeenCalledWith(false);
+    expect(onWeakConnection).not.toHaveBeenCalled();
+    expect(liveness.isRealtimeNetworkError(new Error('model_quota_exhausted'))).toBe(false);
+
+    d.finish();
+    await expect(d.done).rejects.toBe(quotaError);
+    expect(onWeakConnection).not.toHaveBeenCalled();
     surface.release();
   });
 });

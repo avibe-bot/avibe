@@ -51,9 +51,6 @@ export type VoiceRealtimeOptions = {
     protocol: string,
     signal?: AbortSignal,
   ) => Promise<AvibeWebSocketConnection>;
-  /** Override standby socket consumption (defaults to `takeVoiceRealtimeStandbySocket` when
-   *  `openSocket` is not explicitly injected). */
-  takeStandby?: () => VoiceRealtimeStandbyLease | null;
   onReady?: () => void;
   onPreview?: (preview: VoiceRealtimePreview) => void;
   /** Called from `sendPcm` with whether outbound audio was already backed up *before* queuing
@@ -149,8 +146,7 @@ export type VoiceRealtimeTimings = {
 export class VoiceRealtimeSession {
   private readonly options: VoiceRealtimeOptions;
   private readonly openSocket: NonNullable<VoiceRealtimeOptions['openSocket']>;
-  private readonly takeStandby: (() => VoiceRealtimeStandbyLease | null) | null;
-  private readonly trackStandbyLifecycle: boolean;
+  private readonly useStandbyPool: boolean;
   private socket: AvibeWebSocket | null = null;
   private startSent = false;
   private finished = false;
@@ -175,24 +171,19 @@ export class VoiceRealtimeSession {
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
     this.openSocket = options.openSocket ?? openAvibeWebSocket;
-    this.takeStandby = options.takeStandby !== undefined
-      ? options.takeStandby
-      : options.openSocket
-        ? null
-        : takeVoiceRealtimeStandbySocket;
-    this.trackStandbyLifecycle = options.openSocket === undefined && options.takeStandby === undefined;
+    this.useStandbyPool = options.openSocket === undefined;
   }
 
   private markStandbySessionActive(): void {
-    if (!this.trackStandbyLifecycle || this.standbySessionActive) return;
+    if (!this.useStandbyPool || this.standbySessionActive) return;
     this.standbySessionActive = true;
     noteVoiceSessionActive();
   }
 
-  private releaseStandbySession(): void {
+  private releaseStandbySession(rewarm = true): void {
     if (!this.standbySessionActive) return;
     this.standbySessionActive = false;
-    noteVoiceSessionEnded();
+    noteVoiceSessionEnded(rewarm);
   }
 
   timings(): VoiceRealtimeTimings {
@@ -213,7 +204,7 @@ export class VoiceRealtimeSession {
     // Read alongside the socket opening, so a context still loading costs no extra wait.
     const contextPromise = resolveVoiceContext(this.options.context);
     this.markStandbySessionActive();
-    const standbyLease = this.takeStandby?.() ?? null;
+    const standbyLease = this.useStandbyPool ? takeVoiceRealtimeStandbySocket() : null;
     if (standbyLease) {
       const outcome = await this.connectAttempt(contextPromise, standbyLease);
       if (outcome === 'ready') return;
@@ -614,7 +605,7 @@ export class VoiceRealtimeSession {
   private fail(error: unknown): Error {
     const normalized = error instanceof Error ? error : asError('realtime_failed');
     if (this.finished || this.aborted) {
-      this.releaseStandbySession();
+      this.releaseStandbySession(false);
       return normalized;
     }
     const firstFailure = this.terminalError === null;
@@ -622,7 +613,7 @@ export class VoiceRealtimeSession {
     if (!firstFailure) {
       return this.terminalError instanceof Error ? this.terminalError : normalized;
     }
-    this.releaseStandbySession();
+    this.releaseStandbySession(false);
     // A socket that never became ready may have been refused for its token: drop it synchronously
     // BEFORE notifying `onError` so a mid-take reconnect mints a fresh token instead of retrying
     // with the refused one.

@@ -326,10 +326,11 @@ export function noteVoiceSessionActive(): void {
   noteVoiceUsed();
 }
 
-/** Marks a live voice dictation ended and warms one fresh standby socket for consecutive takes. */
-export function noteVoiceSessionEnded(): void {
+/** Marks a live voice dictation ended; re-warms one fresh standby socket for consecutive takes
+ *  unless `rewarm` is false (e.g., after a terminal quota/network error). */
+export function noteVoiceSessionEnded(rewarm = true): void {
   activeVoiceSessions = Math.max(0, activeVoiceSessions - 1);
-  if (activeVoiceSessions === 0 && chatSurfaceCount > 0) {
+  if (rewarm && activeVoiceSessions === 0 && chatSurfaceCount > 0) {
     lastFailureAt = 0;
     warmVoiceRealtimeStandby();
   }
