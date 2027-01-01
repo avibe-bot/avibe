@@ -498,3 +498,40 @@ def test_core_stores_reuse_symlinked_cached_engine_under_ships_v1(
 
     assert sqlite_db._cached_engines == {}
     assert sqlite_db._cached_bindings == {}
+
+
+def test_sqlite_engines_share_compiled_sql_cache_and_honor_opt_out(tmp_path):
+    """Distinct SQLite engines reuse compiled SQL without sharing pools or breaking opt-out."""
+    from sqlalchemy import select
+    from storage import models
+
+    db_a = tmp_path / "a.sqlite"
+    db_b = tmp_path / "b.sqlite"
+    run_migrations(db_a)
+    run_migrations(db_b)
+
+    sqlite_db._SHARED_SQLITE_COMPILED_CACHE.clear()
+    eng_a = sqlite_db.create_sqlite_engine(db_a)
+    eng_b = sqlite_db.create_sqlite_engine(db_b)
+    try:
+        with eng_a.begin() as conn_a:
+            conn_a.execute(models.state_meta.insert().values(key="k_a", value_json='"a"', updated_at="now"))
+            assert conn_a.scalar(select(models.state_meta.c.value_json).where(models.state_meta.c.key == "k_a")) == '"a"'
+        entries_after_a = len(sqlite_db._SHARED_SQLITE_COMPILED_CACHE)
+        assert entries_after_a > 0
+
+        # Same queries on a separate engine must hit the shared compiled cache
+        # while reading and writing only db_b.
+        with eng_b.begin() as conn_b:
+            conn_b.execute(models.state_meta.insert().values(key="k_b", value_json='"b"', updated_at="now"))
+            assert conn_b.scalar(select(models.state_meta.c.value_json).where(models.state_meta.c.key == "k_a")) is None
+            assert conn_b.scalar(select(models.state_meta.c.value_json).where(models.state_meta.c.key == "k_b")) == '"b"'
+        assert len(sqlite_db._SHARED_SQLITE_COMPILED_CACHE) == entries_after_a
+
+        # Explicit compiled_cache=None opt-out must still bypass the shared cache.
+        with eng_b.connect().execution_options(compiled_cache=None) as conn_opt_out:
+            assert conn_opt_out.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key == "k_b")) == "k_b"
+        assert len(sqlite_db._SHARED_SQLITE_COMPILED_CACHE) == entries_after_a
+    finally:
+        eng_a.dispose()
+        eng_b.dispose()

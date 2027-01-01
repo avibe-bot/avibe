@@ -191,3 +191,36 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
                     if not process_exited(child):
                         child.kill()
                         child.wait(timeout=3)
+
+
+def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic():
+    """The short-lived device cutover child stays free of ORM, Alembic, and V2Config imports."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from vibe.device_cutover_handoff import _worker\n"
+        "from storage import (\n"
+        "    device_cutover,\n"
+        "    device_empty_move,\n"
+        "    device_detach,\n"
+        "    device_pool_erase,\n"
+        "    device_legacy_attach,\n"
+        "    device_legacy_notice,\n"
+        "    device_move_space,\n"
+        "    device_health_address,\n"
+        ")\n"
+        "from vibe.binding_admission import reset_in_progress\n"
+        "forbidden = ('sqlalchemy', 'alembic', 'pydantic', 'config.v2_config', "
+        "'storage.models', 'storage.db', 'storage.migrations')\n"
+        "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-IB", "-c", probe, repo_root],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip()) == []

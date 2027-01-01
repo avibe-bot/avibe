@@ -487,8 +487,13 @@ def test_uninstall_waits_for_any_process_using_what_it_deletes(installed, shape,
         "nothing-left-after-a-failed-stop": ("harmless", 60),
     }[shape]
     process = subprocess.Popen(["bash", "-c", f"exec -a {shlex.quote(command)} sleep {seconds}"])
+    # A permanent blocker (sleep 60) never exits during uninstall; shorten the 5x
+    # wall-clock sleep while keeping all six live blocking_processes scans real
+    # (0.05s still lets the spawned bash child complete `exec -a` on loaded CI).
+    # The exiting-child case (seconds == 2) keeps real sleep 1.
+    prefix = "sleep() { command sleep 0.05; }\n" if blocks else ""
     try:
-        result = _installer_shell(layout, f"main {options}", VIBE_TEST_STOP_STATUS=stop_status, **env)
+        result = _installer_shell(layout, f"{prefix}main {options}", VIBE_TEST_STOP_STATUS=stop_status, **env)
     finally:
         process.kill()
         process.wait()
@@ -630,8 +635,9 @@ def test_uninstall_after_a_desktop_take_over(layout, case):
     files = {"desktop": runtime_python, "bundle": bundle_node}
     executables = {process.pid: files[name] for name, process in processes.items() if name in files}
     options = "--uninstall --purge --yes" if purge else "--uninstall"
+    prefix = "sleep() { command sleep 0.05; }\n" if blocking else ""
     try:
-        result = _installer_shell(layout, f"{_executables(executables)}main {options}", **env)
+        result = _installer_shell(layout, f"{prefix}{_executables(executables)}main {options}", **env)
         alive = {name: process.poll() is None for name, process in processes.items()}
     finally:
         for process in processes.values():
@@ -1160,7 +1166,7 @@ def test_uninstall_waits_for_a_process_started_by_a_relative_path(installed):
     (binary.parent / "60").write_text("read -r _\n")
     process = subprocess.Popen(["./cloudflared", "60"], cwd=binary.parent, stdin=subprocess.PIPE)
     try:
-        result = _installer_shell(layout, "main --uninstall", **env)
+        result = _installer_shell(layout, "sleep() { command sleep 0.05; }\nmain --uninstall", **env)
     finally:
         process.kill()
         process.wait()

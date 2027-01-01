@@ -1300,6 +1300,36 @@ process_table() {
 
     # Linux also names each executable, which a relative argv[0] hides.
     if [ -r /proc/self/cmdline ]; then
+        if command -v python3 >/dev/null 2>&1 && python3 -c '
+import os, sys
+out = sys.stdout.buffer
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    base = "/proc/" + name
+    try:
+        with open(base + "/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\x00", b" ").rstrip(b"\n")
+    except OSError:
+        continue
+    ppid = b"0"
+    try:
+        with open(base + "/status", "rb") as f:
+            for line in f:
+                if line.startswith(b"PPid:\t"):
+                    ppid = line[6:].strip()
+                    break
+    except OSError:
+        pass
+    exe = b""
+    try:
+        exe = os.fsencode(os.readlink(base + "/exe"))
+    except OSError:
+        pass
+    out.write(name.encode("ascii") + b" " + ppid + b" " + cmd + (b" (" + exe + b")" if exe else b"") + b"\n")
+' 2>/dev/null; then
+            return 0
+        fi
         for dir in /proc/[0-9]*; do
             [ -r "$dir/cmdline" ] || continue
             ppid=0

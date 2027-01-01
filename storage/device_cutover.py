@@ -16,9 +16,12 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import tempfile
+from typing import TYPE_CHECKING
 
-from sqlalchemy import Connection
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -635,10 +638,13 @@ def _verify_pair(path, cut, present, *, expected_manifest=None):
 
 
 def _registry_transaction(registry):
-    if isinstance(registry, Connection):
-        # Asking for .connection on an invalidated idle handle can reconnect.
-        _require(not registry.closed and not registry.invalidated and registry.in_transaction())
-        registry = registry.connection.driver_connection
+    if not isinstance(registry, sqlite3.Connection):
+        from sqlalchemy import Connection as _SAConnection
+
+        if isinstance(registry, _SAConnection):
+            # Asking for .connection on an invalidated idle handle can reconnect.
+            _require(not registry.closed and not registry.invalidated and registry.in_transaction())
+            registry = registry.connection.driver_connection
     _require(isinstance(registry, sqlite3.Connection) and registry.in_transaction)
     return registry
 
@@ -646,14 +652,20 @@ def _registry_transaction(registry):
 def _completed_main(db, main=None):
     """Only the final receipt on the supported, sealed, physical registry counts."""
     from storage.compatibility import require_recognized_storage_epoch
-    from storage.migrations import HEAD_EPOCH, _matches_startup_head
+    from storage.installed_head import HEAD_EPOCH, matches_unpatched_startup_head
 
     main = paths.get_sqlite_state_path() if main is None else main
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
     _require(record['phase'] == 'paired')
     _check_file(main.resolve(strict=True))
-    if _matches_startup_head(db, main):
+    migrations_mod = sys.modules.get('storage.migrations')
+    matched = (
+        migrations_mod._matches_startup_head(db, main)
+        if migrations_mod is not None
+        else matches_unpatched_startup_head(db, main)
+    )
+    if matched:
         require_recognized_storage_epoch(HEAD_EPOCH)
     else:
         _check_main_revision(db, main)

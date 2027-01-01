@@ -4,19 +4,16 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-
-from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
-
-from storage import device_channel_registry as registry, device_request_store as queue, device_legacy_schedule_evidence as evidence
-from core.mobile_health_contract import MobileError
+from contextlib import closing
 from typing import TYPE_CHECKING
 
+from core.mobile_health_contract import MobileError
+from storage import device_legacy_schedule_evidence as evidence
+from storage import device_request_store as queue
 from storage.device_legacy_cut import OPS, require, stage_items
 
 if TYPE_CHECKING:
     from storage.device_cutover import SealedSource
-from storage.models import state_meta
 
 ROOT = 'device.legacy.schedule.v1:'
 
@@ -26,11 +23,21 @@ def _key(*parts):
 
 
 def _get(reg, key):
-    raw = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+    if isinstance(reg, sqlite3.Connection):
+        row = reg.execute('SELECT value_json FROM state_meta WHERE key=?', (key,)).fetchone()
+        raw = None if row is None else row[0]
+    else:
+        from sqlalchemy import select
+        from storage.models import state_meta
+
+        raw = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
     return None if raw is None else json.loads(raw)
 
 
 def _record(reg, key, value, now):
+    from sqlalchemy.dialects.sqlite import insert
+    from storage.models import state_meta
+
     reg.execute(insert(state_meta).values(key=key, value_json=queue._json(value), updated_at=queue._instant(now))
                 .on_conflict_do_nothing(index_elements=['key']))
     require(_get(reg, key) == value)
@@ -51,8 +58,10 @@ def _stage_signature(reg, source, proof):
         else:
             files.append([st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
     digest = hashlib.sha256()
-    for key, value in reg.exec_driver_sql("SELECT key,value_json FROM state_meta WHERE key GLOB 'device.legacy.schedule.v1:*' "
-                                          "OR key='device_channel_queue_incarnation_v1' ORDER BY key"):
+    sql = ("SELECT key,value_json FROM state_meta WHERE key GLOB 'device.legacy.schedule.v1:*' "
+           "OR key='device_channel_queue_incarnation_v1' ORDER BY key")
+    rows = reg.execute(sql) if isinstance(reg, sqlite3.Connection) else reg.exec_driver_sql(sql)
+    for key, value in rows:
         digest.update(json.dumps([key, value], separators=(',', ':')).encode())
     return [source.cut, proof, files, digest.hexdigest()]
 
@@ -60,34 +69,53 @@ def _stage_signature(reg, source, proof):
 def stage_paired_start(*, proof=None):
     """Replay durable schedule dispositions and notice debt before controller startup."""
     import time
+    from config import paths
     from storage import device_legacy_notice
-    from storage.db import get_cached_sqlite_engine
     from storage.device_cutover import open_paired_source
+    from storage.registry_binding import RegistryBinding
 
-    engine = get_cached_sqlite_engine()
-    with engine.connect() as reg:
-        reg.exec_driver_sql('BEGIN')
-        source = open_paired_source(reg)
-        key = 'device.legacy.stage-complete.v1'
-        signature = _stage_signature(reg, source, proof)
-        if signature is not None and _get(reg, key) == signature:
-            return
-    prepare(source, engine, int(time.time()))
+    binding = RegistryBinding(paths.get_sqlite_state_path())
+    binding.check()
+    key = 'device.legacy.stage-complete.v1'
+    with closing(sqlite3.connect(binding.path.as_uri() + '?mode=ro', uri=True, timeout=5.0, isolation_level=None)) as reg:
+        reg.execute('PRAGMA busy_timeout = 5000')
+        reg.execute('BEGIN')
+        try:
+            source = open_paired_source(reg)
+            signature = _stage_signature(reg, source, proof)
+            if signature is not None and _get(reg, key) == signature:
+                return
+        finally:
+            if reg.in_transaction:
+                reg.rollback()
+    prepare(source, None, int(time.time()))
     # Staging records debt only. Delivery and receipt reconciliation can retry
     # independently, and must never start the released callback producer.
     device_legacy_notice.stage(source)
     if signature is not None:
-        with engine.begin() as reg:
-            reg.exec_driver_sql('BEGIN IMMEDIATE')
-            signature = _stage_signature(reg, source, proof)
-            reg.exec_driver_sql('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)',
-                                (key, json.dumps(signature, separators=(',', ':'))))
+        with closing(binding.open_writer(sqlite3.connect, timeout=5.0, isolation_level=None)) as reg:
+            reg.execute('PRAGMA busy_timeout = 5000')
+            reg.execute('BEGIN IMMEDIATE')
+            try:
+                binding.check()
+                signature = _stage_signature(reg, source, proof)
+                reg.execute('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)',
+                            (key, json.dumps(signature, separators=(',', ':'))))
+                reg.commit()
+            except BaseException:
+                if reg.in_transaction:
+                    reg.rollback()
+                raise
 
 
 def prepare(source: SealedSource, engine, now):
     """Service startup only, before serving. Never hold the registry writer during the scan."""
     if not stage_items(source):
         return  # A truly empty private root stays empty.
+    if engine is None:
+        from storage.db import get_cached_sqlite_engine
+
+        engine = get_cached_sqlite_engine()
     store = source.mobile_store()
     groups = {}
     with store.transaction() as db:
@@ -141,6 +169,8 @@ def detach(reg, binding, subject, device, now):
 
 def publish(reg, db, owner, row, now):
     """Same admitted private writer as list/create/cancel; all or nothing for this target."""
+    from storage import device_channel_registry as registry
+
     phase = _get(reg, _key('epoch', row['epoch']))
     if phase is None:
         return

@@ -91,4 +91,24 @@ def _main() -> None:
     import pytest
 
     out, *args = sys.argv[1:]
-    sys.exit(int(pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", "-o", "addopts=", *args], plugins=[_Recorder(out)])))
+    sys.exit(
+        int(
+            pytest.main(
+                [
+                    "--collect-only",
+                    "-q",
+                    "--assert=plain",
+                    "-p",
+                    "no:cacheprovider",
+                    "-p",
+                    "no:randomly",
+                    "-p",
+                    "no:faulthandler",
+                    "-o",
+                    "addopts=",
+                    *args,
+                ],
+                plugins=[_Recorder(out)],
+            )
+        )
+    )

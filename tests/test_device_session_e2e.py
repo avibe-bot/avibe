@@ -72,8 +72,14 @@ async def device_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def device_codec(device_home, voice_codec):  # noqa: F811
-    return voice_codec
+async def device_codec(request):
+    from tests.fixtures.voice_codec import system_opus
+
+    # Check libopus availability before running device_home (ensure_sqlite_state)
+    # so hosts without libopus skip immediately instead of initializing SQLite.
+    system_opus()
+    request.getfixturevalue("device_home")
+    return request.getfixturevalue("voice_codec")
 
 
 async def _until(predicate, description, *, timeout=8):

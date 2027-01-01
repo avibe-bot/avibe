@@ -1,6 +1,8 @@
 """Two real stores and identities, deterministic lost answers at the HTTP boundary."""
 
 import asyncio
+import atexit
+from contextlib import closing
 import http.client
 import inspect
 import json
@@ -8,8 +10,10 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -35,6 +39,47 @@ from tests.test_mail import _history, _read_letters, _seed
 from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
 from tests.test_mail_peer import _friend, _legacy_hold, _opened, _owner
 from vibe import mail_custody as custody, mail_identity as identity
+
+_MAIL_TEMPLATE_LOCK = threading.Lock()
+_MAIL_TEMPLATE_DIR: Path | None = None
+_MAIL_TEMPLATE_DB: Path | None = None
+# Capture the process-level temp dir at import time, before Homes.use() redirects
+# TMP/TEMP into a per-test tmp_path that pytest deletes on pass under CI.
+_PROCESS_TMPDIR = tempfile.gettempdir()
+
+
+def _mail_template_db() -> Path:
+    """Build one checkpointed, head-migrated, seeded mail DB per pytest process."""
+    global _MAIL_TEMPLATE_DIR, _MAIL_TEMPLATE_DB
+    if _MAIL_TEMPLATE_DB is not None and _MAIL_TEMPLATE_DB.is_file():
+        return _MAIL_TEMPLATE_DB
+    with _MAIL_TEMPLATE_LOCK:
+        if _MAIL_TEMPLATE_DB is not None and _MAIL_TEMPLATE_DB.is_file():
+            return _MAIL_TEMPLATE_DB
+        tpl_dir = Path(tempfile.mkdtemp(prefix="avibe-mail-tpl-", dir=_PROCESS_TMPDIR))
+        atexit.register(shutil.rmtree, tpl_dir, True)
+        tpl_db = tpl_dir / "vibe.sqlite"
+        shared_schema = os.environ.get("AVIBE_CI_SQLITE_SCHEMA_TEMPLATE", "").strip()
+        if shared_schema and Path(shared_schema).is_file():
+            shutil.copyfile(shared_schema, tpl_db)
+            os.chmod(tpl_db, 0o600)
+        else:
+            from storage import migrations
+
+            migrations.run_migrations(tpl_db)
+        from storage.db import create_sqlite_engine
+
+        tpl_engine = create_sqlite_engine(tpl_db)
+        try:
+            with tpl_engine.begin() as conn:
+                _seed(conn)
+        finally:
+            tpl_engine.dispose()
+        with closing(sqlite3.connect(tpl_db)) as raw:
+            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _MAIL_TEMPLATE_DIR = tpl_dir
+        _MAIL_TEMPLATE_DB = tpl_db
+        return tpl_db
 
 
 class Homes:
@@ -67,12 +112,14 @@ class Homes:
             if binary:
                 config.agents.avault.cli_path = str(binary)
             config.save()
+            from config import paths as _paths
+
+            db_path = _paths.get_sqlite_state_path()
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(_mail_template_db(), db_path)
+            os.chmod(db_path, 0o600)
             engine = get_cached_sqlite_engine()
-            tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
-            models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                       models.runtime_records, models.agent_messages, *tables, models.session_turns, models.message_deliveries, models.messages])
-            with engine.begin() as conn:
-                _seed(conn)
+            self._full_schema = True
             self.services[name] = MailExchange(engine)
 
     def use(self, name):

@@ -20,6 +20,21 @@ def _claude(key):
     return json.dumps({"env": {"ANTHROPIC_API_KEY": key}})
 
 
+@pytest.fixture(autouse=True)
+def _fast_silent_folder_timeout(monkeypatch):
+    """Keep real folder-timeout backoff while scaling the 3 s probe budget down for tests."""
+    from core import folder_health
+    from core.handlers.model_hub import migration as migration_mod, service as service_mod
+
+    real_read_folder_sync = folder_health.read_folder_sync
+
+    def _fast_read_folder_sync(root, operation, *, timeout=0.2, abandon=None):
+        return real_read_folder_sync(root, operation, timeout=timeout, abandon=abandon)
+
+    for target_mod in (folder_health, migration_persisted, migration_mod, service_mod):
+        monkeypatch.setattr(target_mod, "read_folder_sync", _fast_read_folder_sync)
+
+
 @pytest.fixture
 def silent(monkeypatch):
     """Whatever is read below ``silent.root`` hangs until the test ends."""

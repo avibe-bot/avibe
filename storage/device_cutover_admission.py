@@ -8,11 +8,13 @@ import sqlite3
 import stat
 import threading
 import time
+from typing import TYPE_CHECKING
 
-from sqlalchemy import Connection
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 from config import paths
-from storage.db import RegistryBinding
+from storage.registry_binding import RegistryBinding
 from storage.lock import MigrationFileLock, _acquire_file_lock, _release_file_lock, migration_lock_path_for
 from vibe import runtime
 
@@ -189,8 +191,10 @@ class CutoverAdmissionGuard:
                 raise
 
     def require_registry(self, conn: Connection) -> sqlite3.Connection:
+        from sqlalchemy import Connection as _SAConnection
+
         self.require_live()
-        if not isinstance(conn, Connection) or conn.closed or conn.invalidated or not conn.in_transaction():
+        if not isinstance(conn, _SAConnection) or conn.closed or conn.invalidated or not conn.in_transaction():
             _reject()
         db = conn.connection.driver_connection
         if db not in self._registries or not db.in_transaction:
