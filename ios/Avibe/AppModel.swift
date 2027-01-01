@@ -870,7 +870,10 @@ final class AppModel: ObservableObject {
                 self?.setDirectPathPreference(mode, at: origin, reopeningAt: url)
             },
             acceptsDirectOnly: directOnlyControl != nil,
-            measure: measure
+            measure: measure,
+            writesHeld: { [weak self] origin, held in
+                self?.directPathController?.pageWrites(held: held, for: origin)
+            }
         )
     }
 
@@ -4476,7 +4479,8 @@ final class AppModel: ObservableObject {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
         // a reset, a sign-out, an account change, or any other operation
-        // does. Direct authorization keeps asking `isCurrentRuntime`.
+        // does. Direct authorization asks the same (the controller's
+        // closure, and the page for the rendezvous request).
         guard sessionCoordinator.keepsSelectedRuntime(runtime) else {
             return false
         }
@@ -4795,6 +4799,14 @@ final class AppModel: ObservableObject {
     func publicNameAskedSignIn(for selection: DirectIrohSelection) {
         pageSignIns.asked(for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
         openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// Whether the page's stores of `selection` are clean under a sign-in
+    /// the public name gave (`DirectIrohMemory.clean`): a path reads ahead
+    /// of the yes only then.
+    func pageStoresAreClean(for selection: DirectIrohSelection) -> Bool {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
+        return pageSignIns.kept(name) != nil && !pageSignIns.isNotClean(name)
     }
 
     /// The public name said no for an endpoint a path of `selection` had

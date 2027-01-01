@@ -200,6 +200,15 @@ enum DirectPathReport: Equatable, Sendable {
     /// endpoint: the instance began again, and the path did not die of
     /// itself (docs/plans/remote-direct-probation.md).
     case peerBeganAgain
+    /// A path dialled from memory stands and carries nothing yet. It may
+    /// carry the page's reads ahead of the instance's yes if the page holds
+    /// its writes: `beginReadingAhead` begins that, within this report or
+    /// not at all (docs/plans/remote-direct-rendezvous.md, "Reading ahead
+    /// of the yes").
+    case standing
+    /// The instance's yes came for a path that was reading ahead: it
+    /// carries everything from now on.
+    case confirmed
 }
 
 /// One byte stream to the instance, as the strict ingress sees it
@@ -928,6 +937,23 @@ protocol DirectTransporting: AnyObject, Sendable {
     @MainActor
     var awaitsPublicWord: Bool { get }
 
+    /// The answer to a `standing` report, given within it: the path carries
+    /// from now on and is reported usable, with the instance's yes still
+    /// owed (`readsAhead`). The transport closes it by itself when no yes
+    /// has come in three seconds.
+    @MainActor
+    func beginReadingAhead()
+
+    /// The page no longer holds its writes while the yes is owed: the path
+    /// is closed now and reported lost.
+    @MainActor
+    func endReadingAhead()
+
+    /// The path reported usable carries reads only: the instance's yes for
+    /// this stay is still owed.
+    @MainActor
+    var readsAhead: Bool { get }
+
     /// The path the live connection runs on, and the last attempts.
     @MainActor
     var pathDiagnostics: DirectPathDiagnostics { get }
@@ -996,6 +1022,18 @@ extension DirectTransporting {
     /// A transport that remembers nothing never waits for the public name.
     @MainActor
     var awaitsPublicWord: Bool {
+        false
+    }
+
+    /// And never reads ahead of its yes.
+    @MainActor
+    func beginReadingAhead() {}
+
+    @MainActor
+    func endReadingAhead() {}
+
+    @MainActor
+    var readsAhead: Bool {
         false
     }
 }
