@@ -193,8 +193,14 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
                         child.wait(timeout=3)
 
 
-def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic():
+def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
     """The short-lived device cutover child stays free of ORM, Alembic, and V2Config imports."""
+    from storage.device_cutover import MAIN_TABLES, _SEALED_MAIN_COLUMNS
+    from storage.models import metadata
+
+    for table in MAIN_TABLES:
+        assert _SEALED_MAIN_COLUMNS[table] == frozenset(metadata.tables[table].columns.keys())
+
     repo_root = str(Path(__file__).resolve().parents[1])
     probe = (
         "import json, sys\n"
@@ -211,6 +217,9 @@ def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic():
         "    device_health_address,\n"
         ")\n"
         "from vibe.binding_admission import reset_in_progress\n"
+        "from vibe.runtime import ensure_dirs\n"
+        "from storage.installed_head import unpatched_sealing_epochs\n"
+        "assert unpatched_sealing_epochs() == (3, 4)\n"
         "forbidden = ('sqlalchemy', 'alembic', 'pydantic', 'config.v2_config', "
         "'storage.models', 'storage.db', 'storage.migrations')\n"
         "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"

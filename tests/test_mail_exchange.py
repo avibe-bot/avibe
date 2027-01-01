@@ -49,7 +49,13 @@ _PROCESS_TMPDIR = tempfile.gettempdir()
 
 
 def _mail_template_db() -> Path:
-    """Build one checkpointed, head-migrated, seeded mail DB per pytest process."""
+    """Build one checkpointed, seeded mail DB per pytest process using models.metadata.
+
+    Using ``models.metadata.create_all`` (rather than copying an Alembic-migrated
+    schema template) keeps subsequent ``models.metadata.create_all(engine)`` calls
+    in downstream mail tests (e.g. ``test_mail_box``, ``test_mail_strangers``,
+    ``test_letters_cli``) idempotent without colliding on Alembic-only index names.
+    """
     global _MAIL_TEMPLATE_DIR, _MAIL_TEMPLATE_DB
     if _MAIL_TEMPLATE_DB is not None and _MAIL_TEMPLATE_DB.is_file():
         return _MAIL_TEMPLATE_DB
@@ -59,18 +65,11 @@ def _mail_template_db() -> Path:
         tpl_dir = Path(tempfile.mkdtemp(prefix="avibe-mail-tpl-", dir=_PROCESS_TMPDIR))
         atexit.register(shutil.rmtree, tpl_dir, True)
         tpl_db = tpl_dir / "vibe.sqlite"
-        shared_schema = os.environ.get("AVIBE_CI_SQLITE_SCHEMA_TEMPLATE", "").strip()
-        if shared_schema and Path(shared_schema).is_file():
-            shutil.copyfile(shared_schema, tpl_db)
-            os.chmod(tpl_db, 0o600)
-        else:
-            from storage import migrations
-
-            migrations.run_migrations(tpl_db)
         from storage.db import create_sqlite_engine
 
         tpl_engine = create_sqlite_engine(tpl_db)
         try:
+            models.metadata.create_all(tpl_engine)
             with tpl_engine.begin() as conn:
                 _seed(conn)
         finally:

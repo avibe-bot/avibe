@@ -39,6 +39,10 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
+from storage.dev_state_guard import (
+    ALLOW_DEV_STATE_MIGRATION_ENV,
+    UnsafeDefaultStateMigrationError,
+)
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
@@ -93,7 +97,6 @@ INITIAL_REVISION = "20260501_0001"
 # (e.g. `drop index if exists` before `create index`) rather than assume a virgin table.
 LATEST_SCHEMA_REVISION = "20260622_0023"
 REMOVE_LEGACY_DEFAULT_AGENT_REVISION = "20260530_0008"
-ALLOW_DEV_STATE_MIGRATION_ENV = "AVIBE_ALLOW_DEV_STATE_MIGRATION"
 INITIAL_TABLES = {
     "state_meta",
     "agents",
@@ -103,10 +106,6 @@ INITIAL_TABLES = {
     "agent_sessions",
     "runtime_records",
 }
-
-
-class UnsafeDefaultStateMigrationError(RuntimeError):
-    """Raised when source-checkout code would migrate the user's default state."""
 
 
 class DatabaseDiskFullError(RuntimeError):

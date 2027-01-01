@@ -123,3 +123,19 @@ def matches_unpatched_startup_head(db: sqlite3.Connection, path: Path) -> bool:
         return False
     RegistryBinding(path).check()
     return has_exact_stamp(db, head) and read_compatibility_epoch(db) == HEAD_EPOCH
+
+
+def unpatched_sealing_epochs() -> tuple[int, int] | None:
+    """Return ``(parent_epoch, sealed_epoch)`` for the proven unpatched graph without Alembic."""
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1 or 'alembic' in sys.modules or 'storage.migrations' in sys.modules:
+        return None
+    versions = Path(__file__).resolve().parent / 'alembic' / 'versions'
+    try:
+        head = installed_head(versions, versions_fingerprint(versions))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+    if not head:
+        return None
+    return (3, HEAD_EPOCH)

@@ -328,7 +328,7 @@ def get_global_instructions_path() -> Path:
 
 
 def ensure_data_dirs() -> None:
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     migrate_default_home()

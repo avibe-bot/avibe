@@ -22,6 +22,8 @@ SITES = {
     ('storage/db.py', 'prepared_home_writer', 'engine', "'sqlite://'"),
     ('storage/db.py', 'open_bound', 'bound', 'dialect.connect'),
     ('storage/device_cutover_admission.py', '_open_registry', 'bound', 'sqlite3.connect'),
+    # Legacy paired carry-over records its completion signature on the bound main registry.
+    ('storage/device_legacy_attach.py', 'stage_paired_start', 'bound', 'sqlite3.connect'),
     # Empty-move publication reopens the migration-bound, already existing main.
     ('storage/device_empty_move.py', 'finish_empty', 'bound', 'sqlite3.connect'),
     ('storage/migrations.py', '_open_existing_for_write', 'bound', 'sqlite3.connect'),

@@ -293,14 +293,14 @@ class ServiceAlreadyRunningError(RuntimeError):
 
 
 def ensure_dirs():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     paths.ensure_data_dirs()
 
 
 def ensure_config():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     config_path = paths.get_config_path()

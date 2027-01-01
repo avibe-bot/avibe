@@ -41,6 +41,20 @@ from storage.mobile_store import MobileStore, install_mobile_schema
 PHASE_KEY = 'device.storage.cut.v1'
 MAIN_TABLES = ('system_schedule_operations', 'system_schedule_attempts')
 PREFIX = 'device_sealed_'
+# Frozen column sets of the two legacy tables sealed at epoch 4 (pinned to
+# storage.models.metadata in tests/test_device_worker_lifetime.py so raw
+# sqlite3 cutover checks do not pull SQLAlchemy/ORM into the short-lived child).
+_SEALED_MAIN_COLUMNS = {
+    'system_schedule_operations': frozenset({
+        'bound_device_id', 'created_at', 'fire_at', 'instance_id', 'kind',
+        'operation_id', 'schema_version', 'session_id', 'time_zone', 'title', 'updated_at',
+    }),
+    'system_schedule_attempts': frozenset({
+        'action', 'attempt_key', 'claim_state', 'created_at', 'deadline', 'device_id',
+        'generation', 'instance_id', 'lease_token', 'operation_id', 'purpose',
+        'receipt_json', 'request_id', 'terminal_state', 'updated_at',
+    }),
+}
 PRIVATE_SEAL = 'device_private_seal'
 
 
@@ -141,10 +155,9 @@ def _main_names(db):
     _stored(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
     # Identify a broken schedule schema before an evidence query fails with
     # a generic SQLite error. Extra columns from a known successor are fine.
-    from storage.models import metadata
     for table in MAIN_TABLES:
         columns = {row[1] for row in db.execute(f'PRAGMA table_info({PREFIX}{table})')}
-        _stored(set(metadata.tables[table].columns.keys()) <= columns)
+        _stored(_SEALED_MAIN_COLUMNS[table] <= columns)
 
 
 @contextmanager
@@ -226,6 +239,11 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
 
 
 def _sealing_epochs(main):
+    from storage.installed_head import unpatched_sealing_epochs
+
+    fast = unpatched_sealing_epochs()
+    if fast is not None:
+        return fast
     from storage.device_migration_target import cut_epoch, device_boundary
     from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
 
@@ -910,7 +928,12 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
         guard.require_live()
         db.execute('BEGIN IMMEDIATE')
         _main_names(db)
-        _, sealed_epoch = _sealing_epochs(main)
+        from storage.installed_head import HEAD_EPOCH, matches_unpatched_startup_head
+
+        if 'storage.migrations' not in sys.modules and matches_unpatched_startup_head(db, main):
+            sealed_epoch = HEAD_EPOCH
+        else:
+            _, sealed_epoch = _sealing_epochs(main)
         _require(read_compatibility_epoch(db) == sealed_epoch)
         record = _phase(db)
         cut = record['cut']
