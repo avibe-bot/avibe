@@ -13673,7 +13673,8 @@ def cmd_start(
     from vibe import runtime
     from vibe.restart_supervisor import wait_for_a_change_of_program
 
-    wait_for_a_change_of_program(lambda: desktop_receipt or print("Avibe is being updated. Waiting until that is done.", flush=True))
+    if wait_for_a_change_of_program(lambda: desktop_receipt or print("Avibe is being updated. Waiting until that is done.", flush=True)):
+        _start_as_the_program_that_came_out()
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
@@ -14211,6 +14212,20 @@ def cmd_desktop_notifications(limit: int) -> int:
 
     print(json.dumps(notification_diagnostics(limit), separators=(",", ":"), ensure_ascii=False))
     return 0
+
+
+def _start_as_the_program_that_came_out() -> None:
+    """Begin this `vibe start` again after a change of program.
+
+    The loader chose this process's program before the change had ended. Should
+    the new service be gone again by now, the old one would be started for the
+    new pages. A command that only starts Avibe on its way goes on as it is.
+    """
+
+    command = list(sys.orig_argv)
+    for index in range(1, len(command) - 1):
+        if command[index : index + 2] == ["-m", "vibe"] and command[index + 2 : index + 3] in ([], ["start"]):
+            os.execv(sys.executable, [sys.executable, *command[1:]])
 
 
 def _start_from_cli(**kwargs) -> int:
