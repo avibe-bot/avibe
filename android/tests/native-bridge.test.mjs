@@ -122,3 +122,22 @@ test('an event handler failure never logs values from the page and does not stop
   assert.deepEqual(logs, [['An Avibe native event handler failed.']]);
   assert.deepEqual(foregrounds, [null]);
 });
+
+test('a late route listener re-registers only the existing Android document subscription', () => {
+  const event = 'android.workbenchRouteReady';
+  const status = { generation: 7, direct: true };
+  for (const documentKey of [null, 'current-document']) {
+    const { window, messages, events, send } = documentFor({ documentKey });
+    const native = documentKey ? window.avibeAndroidVoice : window.avibeNative;
+    if (!documentKey) events.dispatchEvent(new Event('pageshow'));
+    const register = documentKey ? { subscribe: true, document: documentKey } : { subscribe: true };
+    assert.deepEqual(messages, [register]);
+    send({ event, payload: status }); // Native was ready before the Workbench mounted.
+    const heard = [];
+    native.on(event, (payload) => heard.push(payload));
+    native.on(event, () => {});
+    assert.deepEqual(messages, [register, register]);
+    send({ event, payload: status });
+    assert.deepEqual(JSON.parse(JSON.stringify(heard)), [status]);
+  }
+});

@@ -1,6 +1,7 @@
 package bot.avibe.android.direct
 
 import bot.avibe.android.direct.network.NetworkChange
+import bot.avibe.android.direct.proxy.AppliedProxyRoute
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.DuplexConnection
 import bot.avibe.android.direct.proxy.SystemProxyStatus
@@ -31,6 +32,7 @@ class LanDirectControllerTest {
     private var connectCount = 0
     private val links = mutableListOf<FakeLink>()
     private val loads = mutableListOf<String>()
+    private val handovers = mutableListOf<WorkbenchRouteReady>()
     private var now = 1_000L
 
     private fun offer(
@@ -74,6 +76,7 @@ class LanDirectControllerTest {
             DirectMain(main::add),
             DirectDelay(delays::add),
             { now },
+            { { ready -> handovers.add(ready) } },
         ).also { it.start { loads.add("tunnel") } }
     }
 
@@ -239,6 +242,150 @@ class LanDirectControllerTest {
         assertTrue(links.single().closed)
     }
 
+    @Test fun committedHandoverWaitsForTheCurrentProxyAndNotifiesOnce() {
+        var directAvailable = false
+        val controller = controller(connect = { offer ->
+            if (directAvailable) FakeLink(offer.serverEndpointId).also(links::add) else null
+        })
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+        directAvailable = true
+        controller.reprobe(NetworkChange.HANDOVER)
+        work.runNext()
+        main.runNext()
+
+        assertEquals(listOf(null, host), route.openedHosts)
+        assertTrue(handovers.isEmpty())
+        val acknowledge = route.acknowledge(asOverride = true)
+        // A newer observation invalidates the completed probe but can reuse its pending override.
+        controller.reprobe(NetworkChange.DESCRIPTION)
+        acknowledge()
+        assertTrue(handovers.isEmpty())
+        work.runNext()
+        main.runNext()
+        acknowledge()
+        assertTrue(handovers.single().direct)
+        assertEquals(listOf("tunnel"), loads)
+
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertEquals(1, handovers.size)
+        assertEquals(listOf(null, host), route.openedHosts)
+    }
+
+    @Test fun fallbackNavigationDeadlineDoesNotAcknowledgeTheDefaultRoute() {
+        val controller = controller()
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+
+        route.canInstall = false
+        controller.reprobe(NetworkChange.HANDOVER)
+        assertEquals(listOf(host, null), route.openedHosts)
+        route.loadWithoutAcknowledging()
+        assertTrue(handovers.isEmpty())
+        route.complete()
+        assertFalse(handovers.single().direct)
+        assertTrue(handovers.single().isCurrent())
+        assertEquals(listOf("tunnel"), loads)
+        controller.background()
+        assertFalse(handovers.single().isCurrent())
+    }
+
+    @Test fun publicStreamStaysQuietThroughFailuresAndUpgradesOnlyAfterTheLateOverrideAck() {
+        var directAvailable = false
+        val controller = controller(connect = { offer ->
+            if (directAvailable) FakeLink(offer.serverEndpointId).also(links::add) else null
+        })
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+        controller.reprobe(NetworkChange.HANDOVER)
+        work.runNext()
+        main.runNext()
+        assertTrue(handovers.isEmpty())
+
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertTrue(handovers.isEmpty())
+
+        directAvailable = true
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertEquals(listOf(null, host), route.openedHosts)
+        assertTrue(handovers.isEmpty())
+        route.complete()
+        assertTrue(handovers.single().direct)
+    }
+
+    @Test fun confirmedOverrideFallsBackOnceAndUpgradesInTheSameHandover() {
+        var directAvailable = true
+        val controller = controller(connect = { offer ->
+            if (directAvailable) FakeLink(offer.serverEndpointId).also(links::add) else null
+        })
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+
+        directAvailable = false
+        controller.reprobe(NetworkChange.HANDOVER)
+        work.runNext()
+        main.runNext()
+        val fallback = handovers.single()
+        assertFalse(fallback.direct)
+        assertTrue(fallback.isCurrent())
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertEquals(listOf(false), handovers.map { it.direct })
+
+        directAvailable = true
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertEquals(listOf(false, true), handovers.map { it.direct })
+        assertTrue(handovers.last().generation > fallback.generation)
+        assertFalse(fallback.isCurrent())
+        assertTrue(handovers.last().isCurrent())
+        assertEquals(listOf(host), route.openedHosts)
+
+        delays.runLast()
+        work.runNext()
+        main.runNext()
+        assertEquals(listOf(false, true), handovers.map { it.direct })
+        assertEquals(listOf("tunnel"), loads)
+    }
+
+    @Test fun pausedOrRetiredHandoverNeverNotifiesFromAnEarlierAcknowledgement() {
+        val controller = controller()
+        controller.foreground()
+        controller.reprobe(NetworkChange.HANDOVER)
+        work.runNext()
+        main.runNext()
+        val obsolete = route.acknowledge(asOverride = true)
+        controller.authenticationEnded()
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        obsolete()
+        route.complete()
+        assertEquals(listOf("tunnel"), loads)
+        assertTrue(handovers.isEmpty())
+    }
+
     @Test fun networkChangeFencesTheOldResultAndRunsOneReplacementProbe() {
         val controller = controller()
         controller.foreground()
@@ -312,9 +459,11 @@ class LanDirectControllerTest {
         assertFalse(route.closed)
         assertNull(route.dialer!!.open(host, 443))
         assertEquals(listOf(host), route.openedHosts)
+        assertTrue(handovers.isEmpty())
 
         work.runNext()
         main.runNext()
+        assertEquals(1, handovers.size)
         assertTrue(route.dialer!!.open(host, 443) != null)
         assertEquals(3, links.size)
         assertEquals(listOf(host), route.openedHosts)
@@ -564,6 +713,7 @@ class LanDirectControllerTest {
             val host: String?,
             val dialer: DirectCandidateDialer?,
             var load: (() -> Unit)?,
+            val applied: (AppliedProxyRoute) -> Unit,
         )
 
         var canInstall = true
@@ -580,22 +730,41 @@ class LanDirectControllerTest {
             hostname: String,
             dialer: DirectCandidateDialer,
             systemProxy: () -> SystemProxyStatus,
+            applied: (AppliedProxyRoute) -> Unit,
             load: () -> Unit,
-        ) = install(hostname, dialer, load)
+        ) = install(hostname, dialer, applied, load)
 
         override fun openDefault(
             systemProxy: () -> SystemProxyStatus,
+            applied: (AppliedProxyRoute) -> Unit,
             load: () -> Unit,
-        ) = install(null, null, load)
+        ) = install(null, null, applied, load)
 
-        fun complete() {
-            val load = desired?.load ?: return
-            desired?.load = null
+        fun complete() = acknowledge(asOverride = desired?.host != null).invoke()
+
+        fun acknowledge(asOverride: Boolean): () -> Unit {
+            val request = checkNotNull(desired)
+            return {
+                loadWithoutAcknowledging(request)
+                request.applied(if (asOverride) AppliedProxyRoute.OVERRIDE else AppliedProxyRoute.DEFAULT)
+            }
+        }
+
+        fun loadWithoutAcknowledging() = loadWithoutAcknowledging(checkNotNull(desired))
+
+        private fun loadWithoutAcknowledging(request: Request) {
+            val load = request.load ?: return
+            request.load = null
             load()
         }
 
-        private fun install(host: String?, dialer: DirectCandidateDialer?, load: () -> Unit): Closeable {
-            val request = Request(host, dialer, load)
+        private fun install(
+            host: String?,
+            dialer: DirectCandidateDialer?,
+            applied: (AppliedProxyRoute) -> Unit,
+            load: () -> Unit,
+        ): Closeable {
+            val request = Request(host, dialer, load, applied)
             desired?.load = null
             desired = request
             openedHosts.add(host)

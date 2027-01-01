@@ -1196,6 +1196,10 @@ def _install_authorization_revision(
                             "instance_id": instance_id,
                             "authorization_revision": revision,
                             "source_updated_at": source_updated_at,
+                            # Login, ACL acknowledgements, refresh and fallback sync
+                            # can advance the revision, never release member push.
+                            **({'member_push_hold': persisted['member_push_hold']}
+                               if isinstance(persisted, dict) and 'member_push_hold' in persisted else {}),
                         },
                     )
                     file_signature = _authorization_revision_file_signature(state_path)
@@ -2708,13 +2712,18 @@ def sync_authorization_revision_once(
         if monitor is None:
             result = _device_json_request(config, "GET", "authorization-revision")
         else:
-            from vibe.binding_health import read_revision
+            from vibe import binding_health
             observe = True
+            before = binding_health.before_question()
             try:
-                result = read_revision(config)
+                result = binding_health.read_revision(config)
                 # Break a withdrawal run even if storing the watermark fails.
                 # Only the completed update below clears a persisted rejection.
                 observation = "accepted_pending_write"
+            except _DeviceWithdrawn:
+                observation = 'withdrawn'
+                binding_health.observe_answer(config, before, ending=True)
+                raise
             except BackendRequestError:
                 # The validated reader raises this only for the exact device rejection.
                 raise
@@ -2724,11 +2733,17 @@ def sync_authorization_revision_once(
                 # authenticated watermark transport; it never supplies a verdict.
                 fallback = True
                 result = _device_json_request(config, 'GET', 'authorization-revision')
+            else:
+                if result.get('binding_ending') is True:
+                    binding_health.observe_answer(config, before, ending=True)
         instance_address.note_generation_hint(result.get("hostname_generation"))
         revision = _replace_authorization_revision(
             config,
             result.get("authorization_revision"),
         )
+        if observe and not fallback and 'binding_ending' not in result:
+            # Publish the fresh watermark before re-admitting notifications.
+            binding_health.observe_answer(config, before, ending=False)
         # The pairing-scoped watermark must still advance for revocation. Only
         # extend SQLite outage grace on a fresh post-migration observation.
         if not runtime.database_migration_in_progress():
@@ -4911,7 +4926,7 @@ def _quality_monitor_loop(
 ) -> None:
     global _QUALITY_MONITOR_STARTED
     last_report_at = 0.0
-    from vibe import binding_health, connection_runtime, connection_settings
+    from vibe import binding_cut, binding_health, connection_runtime, connection_settings
 
     pin_window = connection_settings.PinFailureWindow()
     renewal = tunnel_renewal.Monitor() if tunnel_renewal.ENABLED else None
@@ -4966,7 +4981,7 @@ def _quality_monitor_loop(
             # The scheduled revision read owns rejection and re-admission. Keep
             # local samples and lifecycle cleanup running throughout the pause.
             if loaded is not None:
-                paused = binding_health.rejected_at(loaded) is not None
+                paused = binding_health.rejected_at(loaded) is not None or binding_cut.held()
                 if paused and not rejected:
                     logger.info('Tunnel recovery paused: binding_rejected')
                 rejected = paused
