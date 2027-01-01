@@ -46,6 +46,7 @@ from .hosted_executor import (
     parse_call,
     provider_charges,
     responses_result,
+    without_page_text,
 )
 from .hosted_images import (
     google_image_request,
@@ -965,6 +966,16 @@ class _ModelHubHostedToolsMixin:
         called = await self._hosted_upstream_call(
             source, model_id, request, stream=stream, deadline=deadline, feed=feed, admitted_now=admitted_now,
         )
+        outcome = called.outcome if called is not None else None
+        if (
+            outcome is not None and outcome.http_status in {400, 422} and not outcome.stream_started
+            and (plain := without_page_text(request)) is not None
+        ):
+            # Refused before an answer began. It may know the search and not the value only this request carries.
+            request, reader = plain, ResponsesStreamReader()
+            called = await self._hosted_upstream_call(
+                source, model_id, request, stream=stream, deadline=deadline, feed=feed, admitted_now=admitted_now,
+            )
         if called is None:
             return None
         source = called.source

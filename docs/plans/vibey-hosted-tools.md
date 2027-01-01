@@ -744,6 +744,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   request, where a provider that refuses the value would refuse every turn). A cited page carries what was said of it
   and its first 500 characters; the others keep title and address, for an older page beside the right answer has made
   GPT take the answer back. Where nothing is marked, the answer's own words stay.
+  An address that refuses the value with 400 or 422 before an answer began is asked once more without it.
 - **The result is the canonical record** (v1's rules, unchanged): a `HostedRecord` with `sources[]` in the
   executor's order, a snippet from the answer text each citation covers (Anthropic keeps `cited_text`), X search
   listing the cited posts, and the `ProxyExecution` naming the executor Source, model and billing. Every outcome of

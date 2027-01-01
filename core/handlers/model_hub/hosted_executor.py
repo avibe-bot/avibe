@@ -191,6 +191,15 @@ def executor_request(
     return ModelHubRequest(payload, protocol=protocol)
 
 
+def without_page_text(request: ModelHubRequest) -> ModelHubRequest | None:
+    """The same search for an address that does not know how to give the pages' text; None where it was not asked for."""
+
+    include = request.get("include") or []
+    if _PAGE_RESULTS not in include:
+        return None
+    return ModelHubRequest({**request, "include": [value for value in include if value != _PAGE_RESULTS]}, protocol=request.protocol)
+
+
 # Renders one of this module's failure keys (``modelHub.hostedTools.*``) in the user's language.
 Say = Callable[..., str]
 

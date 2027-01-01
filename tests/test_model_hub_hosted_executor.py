@@ -1098,6 +1098,21 @@ async def test_the_chain_moves_on_only_past_a_source_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["searches", "refuses too"])
+async def test_an_address_that_does_not_give_the_pages_text_still_searches(tmp_path, second):
+    """It searched before we asked it for more. Refused before an answer began, the same is asked once more without."""
+    refused = lambda: InvokeHandle(_refusal(400, "invalid_value", OPENAI, message="Invalid value: 'web_search_call.results'"))  # noqa: E731
+    service = _vibey_service(tmp_path, _sources(), handles=[refused(), _served_by_openai() if second == "searches" else refused()])
+    _chain(service, "web_search", (OPENAI, "gpt-6-astra"))
+    _status, answer = await _call(service, "web_search", {"arguments": {"query": "q"}})
+    asked = [request.get("include") for request in service.adapter.requests]
+    assert asked == [["web_search_call.action.sources", "web_search_call.results"], ["web_search_call.action.sources"]]
+    assert answer["record"]["status"] == ("completed" if second == "searches" else "failed")
+    openai = next(item for item in service.store.config.sources if item.id == OPENAI)
+    assert not service.hosted_evidence().unsupported(openai, "gpt-6-astra", EvidenceFeature.hosted("web_search", "call"))
+
+
+@pytest.mark.asyncio
 async def test_a_call_reports_the_source_as_its_final_admission_saw_it(tmp_path):
     """MH-HOSTED-GATEWAY-005: a Source edited while the engine is prepared runs and is billed as it now stands."""
 
