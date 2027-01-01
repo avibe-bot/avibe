@@ -394,6 +394,31 @@ def test_an_address_change_locks_nobody_out(install, monkeypatch, his):  # noqa:
     assert answer(there, waiting(there)[0]["id"], True).get_json() == {"state": "yes"}
 
 
+@pytest.mark.parametrize("guarded", (True, False))
+def test_a_cookie_left_at_the_old_address_is_nobodys_after_an_hour(install, monkeypatch, his, guarded):  # noqa: F811
+    """A device that was closed at the change keeps its cookie there. It asks again, as it does at the new address."""
+    from storage import device_registry
+
+    closed = knock(install, monkeypatch)
+    answer(his, waiting(his)[0]["id"], True)
+    sign_in(monkeypatch, install, closed)
+    if not guarded:
+        turn(his, False)
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["yes_by"] == "guardOn")
+    pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
+    device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=None, now=int(time.time()),
+                             lifetime=90 * DAY, address_change=True)
+    there = new_browser()
+    assert sign_in(monkeypatch, install, there, carry="&carry=" + pass_here).headers["Location"] == "/inbox"
+    lapse(there)
+    devices, clock = {row["key"] for row in rows(remote_known_devices)}, time.time
+    monkeypatch.setattr(time, "time", lambda: clock() + 3700)
+    assert sign_in(monkeypatch, install, there).headers["Location"] == "/inbox", "the one that took its pass stays itself"
+    assert {row["key"] for row in rows(remote_known_devices)} == devices
+    assert sign_in(monkeypatch, install, closed).headers["Location"].startswith("/new-device/wait" if guarded else "/inbox")
+    assert {row["key"] for row in rows(remote_known_devices)} != devices, "it is a new device, and told as one"
+
+
 def test_a_pass_takes_no_device_away_that_is_signed_in(install, monkeypatch, his):  # noqa: F811
     sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
     pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
