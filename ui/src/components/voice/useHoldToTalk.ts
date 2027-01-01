@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom';
 import { apiFetch } from '../../lib/apiFetch';
 import { beginBackgroundWorkPause } from '../../lib/backgroundWorkPause';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { getLoadedVoiceRealtimeStandby, loadVoiceRealtimeStandby } from '../../lib/voiceRealtimeStandbyLoader';
 import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
@@ -3043,9 +3044,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
     if (availableRef.current === true && voiceConsentForPress() === 'granted') {
       primeCloudToken();
-      void import('../../lib/voiceRealtimeStandby').then(({ warmVoiceRealtimeStandby }) => {
-        warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
-      }).catch(() => undefined);
+      const loadedStandby = getLoadedVoiceRealtimeStandby();
+      if (loadedStandby) {
+        loadedStandby.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+      } else {
+        void loadVoiceRealtimeStandby().then((mod) => {
+          mod.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+        }).catch(() => undefined);
+      }
     }
     const loadedRuntime = getLoadedVoiceRuntime();
     if (loadedRuntime) {

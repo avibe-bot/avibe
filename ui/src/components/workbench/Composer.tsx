@@ -18,6 +18,7 @@ import clsx from 'clsx';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { getLoadedVoiceRealtimeStandby, loadVoiceRealtimeStandby } from '../../lib/voiceRealtimeStandbyLoader';
 import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
@@ -927,16 +928,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // Keep one idle realtime voice standby socket warm while a recent voice user is on a
   // foreground chat page; closes on leave, background, or 85 s idle (no auto-renew).
-  // Loaded dynamically after mount so standby plumbing adds zero bytes to chat's first load.
+  // Loaded dynamically on first mount (zero bytes on chat first load) and used synchronously
+  // once cached so chat-to-chat remounts never race the departing Composer's leave timer.
   useEffect(() => {
     if (!asrAvailable) return;
     let cancelled = false;
     let handle: { nudge: () => void; release: () => void } | null = null;
-    void import('../../lib/voiceRealtimeStandby').then(({ retainVoiceRealtimeStandbySurface }) => {
-      if (cancelled) return;
-      handle = retainVoiceRealtimeStandbySurface();
+    const loaded = getLoadedVoiceRealtimeStandby();
+    if (loaded) {
+      handle = loaded.retainVoiceRealtimeStandbySurface();
       standbySurfaceRef.current = handle;
-    }).catch(() => undefined);
+    } else {
+      void loadVoiceRealtimeStandby().then((mod) => {
+        if (cancelled) return;
+        handle = mod.retainVoiceRealtimeStandbySurface();
+        standbySurfaceRef.current = handle;
+      }).catch(() => undefined);
+    }
     return () => {
       cancelled = true;
       if (standbySurfaceRef.current === handle) standbySurfaceRef.current = null;
