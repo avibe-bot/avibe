@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -195,8 +196,13 @@ def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_cu
         bucket.replace(envelope, etag=stored[1] if stored else None)
     else:
         envelope = stored[0]
-    if (bucket.read() or (None,))[0] != envelope or public() != envelope:
-        raise Error('origin/public readback pending; retry the current manifest')
+    # Right after the write the public address can still give out what stood there before.
+    for wait in (5, 10, 20, 30, 30, None):
+        if (bucket.read() or (None,))[0] == envelope and public() == envelope:
+            return
+        if wait:
+            time.sleep(wait)
+    raise Error('origin/public readback pending; retry the current manifest')
 
 
 @contextlib.contextmanager

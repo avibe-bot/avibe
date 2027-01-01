@@ -259,7 +259,8 @@ def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_p
         return channel.parse_payload(json.dumps(payload_document(n, releases=entries, revoked=list(revoked)),
                                                 sort_keys=True, separators=(',', ':')).encode())
     live = make(2, [a, b]); withdrawal = make(3, [a], [tombstone(B, A)])
-    checked = []
+    checked, waited = [], []
+    monkeypatch.setattr(publish.time, 'sleep', waited.append)
     def available(path, _):
         checked.append(publish.q.load_candidate(path).asset_release_tag)
     monkeypatch.setattr(publish.q, 'require_published', available)
@@ -281,6 +282,10 @@ def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_p
     with pytest.raises(publish.Error, match='pending'):
         upload(withdrawal, public=lambda: stale)
     assert checked == [A] and bucket.puts == 2  # withdrawn B was never fetched
+    assert waited == [5, 10, 20, 30, 30]
+    answers = [stale, stale]
+    upload(withdrawal, public=lambda: answers.pop() if answers else bucket.stored)
+    assert waited[5:] == [5, 10]  # Seen at the first list: written, and the address still said 404 for some seconds.
     upload(withdrawal)
     assert client(B) == ('withdraw', A) and bucket.puts == 2
     with pytest.raises(channel.ChannelError, match='withdrawal'):
