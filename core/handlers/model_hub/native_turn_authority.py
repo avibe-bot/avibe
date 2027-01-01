@@ -56,7 +56,9 @@ def _input_provenance(conn, session, origin):
         return None  # Never substitute local authority for a recorded remote actor.
     elif platform == "avibe" and actor == "workbench":
         require_session_turn_authority(conn, session)
-    facts = (origin["scope_id"], origin["source"], platform, origin["author"], origin["type"], actor, snapshots[:1])
+    # Only who acts, and where. How the line is shown (its type, author and source) changes within the Turn: what goes on
+    # after a quota is queued as `harness`, written hidden and shown once there is progress.
+    facts = (origin["scope_id"], platform, actor, snapshots[:1])
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
 
@@ -75,8 +77,6 @@ def read_witness(session: str, turn: str, delivery: str, require_materialized: b
                         s.native_session_id,
                         t.created_at,
                         d.message_id,
-                        d.snapshot_json,
-                        d.snapshot_sha256,
                     )
                     .select_from(
                         session_turns.join(agent_sessions, s.id == t.session_id).join(
@@ -104,7 +104,7 @@ def read_witness(session: str, turn: str, delivery: str, require_materialized: b
             if row["message_id"]:
                 origin = (
                     conn.execute(
-                        select(m.session_id, m.platform, m.author, m.type, m.author_id, m.scope_id, m.source, m.metadata_json).where(
+                        select(m.session_id, m.platform, m.author_id, m.scope_id, m.source, m.metadata_json).where(
                             m.id == row["message_id"], m.session_id == session
                         )
                     )
@@ -112,7 +112,7 @@ def read_witness(session: str, turn: str, delivery: str, require_materialized: b
                     .first()
                 )
             else:
-                origin = deliveries._verified_snapshot(dict(row))
+                origin = deliveries.initial_as_written(conn, turn)
             if not origin or origin["session_id"] != session or origin["scope_id"] != row["scope_id"]:
                 return None
             input_provenance = _input_provenance(conn, session, origin)
