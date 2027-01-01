@@ -1,4 +1,3 @@
-import { stubVoiceWorklet } from '../support/browserTest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -117,7 +116,6 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
   try {
     expect(ready.version).toBe(process.env.TARGET_VERSION || '3.3.0rc10');
     const ctx = await browser.newContext({ viewport: DESKTOP, locale: 'zh-CN' });
-    await stubVoiceWorklet(ctx);
     await stubVoiceWorklet(ctx);
     page = await ctx.newPage();
     page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));

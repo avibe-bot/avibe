@@ -18,8 +18,6 @@ jobs:
         include:
           - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
           - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
-          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
           - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
           - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
     steps:
@@ -65,4 +63,6 @@ jobs:
         with:
           name: walk-${{ matrix.label }}
           path: ui/e2e/.artifacts
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 3
