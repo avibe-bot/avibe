@@ -1226,6 +1226,69 @@ def test_an_engine_that_is_cut_off_twice_in_a_row_is_left_alone(tmp_path, monkey
     assert supervisor.running == before and value["blocked"] is None
 
 
+def _locked(tmp_path, monkeypatch, settled):
+    """Cut off twice in a row, with no healthy start between. ``settled``: an engine had been chosen before."""
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    only = baseline["generation"]
+    value = owner.journal.load()
+    value.update(active=only if settled else None, health=None, interrupted={only["asset_release_tag"]: 1})
+    owner.journal.save(value)
+    assert _cut_off(owner, only if settled else None, only)["quarantine"]
+    return owner, supervisor, _adapter(tmp_path, monkeypatch, supervisor), only
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("pressed", ["Retry", "Check for updates"])
+def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch, settled, pressed):
+    """The page said "Ready", its Retry did nothing, and every chat through the Hub stayed without an answer."""
+    import asyncio
+
+    owner, supervisor, adapter, only = _locked(tmp_path, monkeypatch, settled)
+
+    async def main():
+        for by_itself in (lambda: adapter._reconcile_engine(explicit=False), adapter.ensure_installed, adapter.start):
+            with pytest.raises((JournalError, EngineUnavailableError)):
+                await asyncio.wait_for(by_itself(), 20)
+            assert owner.status()["state"] == "blocked" and owner.journal.load()["quarantine"] and supervisor.running is None
+        press = adapter.retry_locked_engine() if pressed == "Retry" else adapter._reconcile_engine(explicit=True)
+        await asyncio.wait_for(press, 20)
+        await asyncio.wait_for(adapter.start(), 20)
+
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    asyncio.run(main())
+    value = owner.journal.load()
+    assert supervisor.running == value["active"] == only and value["blocked"] is None
+    assert not value["quarantine"] and not value["interrupted"] and owner.status()["state"] != "blocked"
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("why", ["fails again", "is withdrawn"])
+def test_a_retry_does_not_bring_an_engine_that_still_fails_or_was_taken_back(tmp_path, monkeypatch, settled, why):
+    import asyncio
+
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, adapter, only = _locked(tmp_path, monkeypatch, settled)
+    if why == "is withdrawn":
+        monkeypatch.setattr(owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.BLOCKED, "engine_withdrawn"))
+    else:
+        supervisor.fail_tag = only["asset_release_tag"]
+
+    async def pressed():
+        with pytest.raises((JournalError, EngineUnavailableError)):
+            await asyncio.wait_for(adapter.retry_locked_engine(), 20)
+            await asyncio.wait_for(adapter.start(), 20)
+
+    asyncio.run(pressed())
+    assert supervisor.running is None and not adapter.lifecycle.supervisor.is_running()
+    supervisor.fail_tag = None
+    owner.recover()  # Avibe starts anew. It does not try by itself what has failed or was taken back.
+    assert supervisor.running is None and owner.status()["state"] == "blocked"
+
+
 @pytest.mark.parametrize("boundary", ["intent", "launch", "commit"])
 @pytest.mark.parametrize("visible", [False, True])
 def test_every_transaction_write_failure_fences_later_actions_and_applied_status(tmp_path, monkeypatch, boundary, visible):

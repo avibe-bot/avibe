@@ -1136,6 +1136,25 @@ def test_runtime_start_is_explicit_and_returns_v4_status(tmp_path):
     _assert_valid("runtime-dependency.schema.json", runtime)
 
 
+def test_a_persons_start_gives_a_locked_engine_one_more_try_before_it_starts(tmp_path):
+    service, _store, adapter = _service(tmp_path)
+    order, start = [], adapter.start
+
+    async def retry():
+        order.append("retry")
+
+    async def started():
+        order.append("start")
+        return await start()
+
+    adapter.retry_locked_engine, adapter.start = retry, started
+    asyncio.run(service.runtime_start())
+    assert order == ["retry", "start"]
+    service._runtime_resume_stopped = False
+    asyncio.run(service._resume_runtime_intent())  # Avibe's own start after a restart: it may not.
+    assert order.count("retry") == 1
+
+
 def test_runtime_stop_requires_native_backends_to_be_direct(tmp_path):
     service, _store, adapter = _service(tmp_path)
 

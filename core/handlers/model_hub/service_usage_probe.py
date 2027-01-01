@@ -2375,6 +2375,9 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
+            retry = getattr(self.adapter, "retry_locked_engine", None)
+            if callable(retry):
+                await self._engine_call(retry())
             await self._prepare_engine_for_demand(wait_for_resume=False)
             status = await self._engine_call(self.adapter.start())
             self._runtime_resume_failed = False
