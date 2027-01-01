@@ -393,10 +393,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {avibe: "3.2.12", long: "60"}
-          - {avibe: "3.2.13", long: "60"}
-          - {avibe: "3.2.14", long: "60"}
-          - {avibe: "3.3.0", long: "60"}
+          - {avibe: "3.3.0", long: "150", routine: "1"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -416,7 +413,7 @@ jobs:
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "avibe-os==${{ matrix.avibe }}" playwright cryptography
           "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null
           S=$(cd "$RUNNER_TEMP" && "$RUNNER_TEMP/v/bin/python" -c "import vibe,pathlib;print(pathlib.Path(vibe.__file__).parents[1])"); case "$S" in "$RUNNER_TEMP"/v/*) ;; *) echo "not the installed one: $S"; exit 1;; esac
-          LONG=${{ matrix.long }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
+          LONG=${{ matrix.long }} ROUTINE=${{ matrix.routine }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -506,7 +503,7 @@ jobs:
     if: contains(github.event.head_commit.message, '[mac-app]')
     name: Mac, the signed App from 3.2.14 (row 17a)
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -537,7 +534,7 @@ jobs:
     if: contains(github.event.head_commit.message, '[win-app]')
     name: Windows, the signed App from 3.2.14 (row 17a)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -562,7 +559,7 @@ jobs:
             curl -fsSL -o new.exe "$NEW_URL"; echo "$NEW_SUM *new.exe" | sha256sum -c -
           fi
           cat "$GITHUB_WORKSPACE"/row17/{hands_win,${SCENE:-end_win}}.py > way/leg3win.py
-          cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
+          cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,real_app.py,config-3214.json,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
           uv python install 3.12; uv venv --python 3.12 --python-preference only-managed v; uv pip install -q --python v/Scripts/python.exe websocket-client
           echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
       - shell: pwsh

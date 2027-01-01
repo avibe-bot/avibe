@@ -23,6 +23,7 @@ import scene  # noqa: E402
 
 old_tag, new_tag = (json.loads(each)["asset_release_tag"] for each in (OLD, NEW))
 LONG = int(os.environ.get("LONG", "60"))
+ROUTINE = os.environ.get("ROUTINE") == "1"  # Nobody presses the button. The answer being written is slower by ten, so that it outlasts the next look and the five minutes after it.
 WHOLE = "".join(f"Line {n} of a long answer. " for n in range(1, LONG * 13)) + "THE END."
 scene.tape.SCRIPT["M-LONG"] = [("text", WHOLE)]  # Nine characters every 0.03 seconds.
 signer, server = e.Signer(), ThreadingHTTPServer(("127.0.0.1", 0), e.Index)
@@ -71,12 +72,18 @@ try:
     (Path(WORK) / "long").mkdir(exist_ok=True)
     made = service.call("projects", {"folder_path": str(Path(WORK) / "long"), "display_name": "Long"})
     other = service.call("sessions", {"project_id": (made.get("project") or made)["id"], "agent_name": "vibey", "model": scene.tape.MODEL, "title": "Long"})["id"]
+    scene.tape.PACE[0] = 0.3 if ROUTINE else 0.03
     service.call(f"sessions/{other}/messages", {"text": "CASE-M-LONG", "metadata": {"client_message_id": secrets.token_hex(8)}})
     e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "running" and any(x["case"] == "M-LONG" for x in scene.tape.SEEN), "the long answer is being written", 60)
     scene.tape.SCRIPT["M-LONG"] = [("text", "And this is the rest, from the engine that serves now. THE END.")]  # Whoever asks again.
     time.sleep(10)
     e.served, began = listed("second"), time.monotonic()
-    a.api("/api/dependencies/model-hub-engine/check", {})
+    if ROUTINE:
+        e.until(lambda: a.row().get("update_state") not in ("applied", "up_to_date"), "the next look finds the withdrawal", 20 * 60)
+        print(f"    found after {time.monotonic() - began:.0f} s, by itself: {json.dumps(a.facts())}", flush=True)
+        scene.tape.SCRIPT["M-N7"] = [("text", "Answer 7 of the tape.")]
+    else:
+        a.api("/api/dependencies/model-hub-engine/check", {})
     time.sleep(5)
     # He writes somewhere else while the long answer keeps the engine.
     known, wrote = {x["id"] for x in service.rows(chat)}, time.monotonic()
@@ -97,6 +104,7 @@ try:
         bad.append("a message written during the withdrawal was turned away")
     e.until(lambda: a.engine() == e.binary(OLD), "the older engine runs", 900)
     moved = round(time.monotonic() - began)
+    scene.tape.PACE[0] = 0.03
     first = scene.answered(service, chat, 2, 90)
     e.until(lambda: a.row().get("active_release") == old_tag, "the page names it", 60)
     e.say("withdrawn", runs="the older engine", seconds=moved, chat_answered_after=first, **a.facts())
