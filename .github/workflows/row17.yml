@@ -281,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        must: ${{ fromJSON(contains(github.event.head_commit.message, '[nocatalog]') && '["nocatalog"]' || contains(github.event.head_commit.message, '[key]') && '["key","off"]' || contains(github.event.head_commit.message, '[both]') && '["after","more"]' || contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
+        must: ${{ fromJSON(contains(github.event.head_commit.message, '[nocatalog]') && '["nocatalog"]' || contains(github.event.head_commit.message, '[back]') && '["back330","backrc"]' || contains(github.event.head_commit.message, '[key]') && '["key","off"]' || contains(github.event.head_commit.message, '[both]') && '["after","more"]' || contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -305,6 +305,8 @@ jobs:
             PYTHONDONTWRITEBYTECODE=1 python3 row17/words_more.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$W"; exit
           fi
           uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          if [ "${{ matrix.must }}" = back330 ]; then PYTHONDONTWRITEBYTECODE=1 python3 row17/words_back.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" avibe-os==3.3.0; exit; fi
+          if [ "${{ matrix.must }}" = backrc ]; then gh release download gh-v3.3.1rc3 -R "$GITHUB_REPOSITORY" -p '*.whl' -D rc; PYTHONDONTWRITEBYTECODE=1 python3 row17/words_back.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$(find rc -name '*.whl' | head -1)"; exit; fi
           case "${{ matrix.must }}" in key|off|nocatalog) if [ "${{ matrix.must }}" = nocatalog ]; then echo "127.0.0.1 models.dev" | sudo tee -a /etc/hosts; curl -sS -m 5 https://models.dev/api.json -o /dev/null && exit 1; fi; PYTHONDONTWRITEBYTECODE=1 python3 row17/words_key_only.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"; exit;; esac
           PYTHONDONTWRITEBYTECODE=1 python3 row17/words_first.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
   silent-import:
