@@ -47,9 +47,9 @@ def producer(monkeypatch):
         state["calls"].append(path)
         if path == "actions/runs/42":
             return deepcopy(state["run"])
-        if path == "actions/runs/42/attempts/2/jobs?per_page=100&page=1":
+        if path == "actions/runs/42/attempts/2/jobs?per_page=25&page=1":
             return {"jobs": deepcopy(state["jobs"])}
-        if path == "actions/runs/42/artifacts?per_page=100&page=1":
+        if path == "actions/runs/42/artifacts?per_page=25&page=1":
             return {"artifacts": deepcopy(state["artifacts"])}
         raise AssertionError(path)
 
@@ -216,3 +216,16 @@ def test_ui_cli_fallback_is_nonfatal_but_publish_proof_failure_is_fatal(producer
     assert output.read_text() == "reused=false\n"
     arguments[1] = "fetch-build"
     assert artifacts.main() == 1
+
+
+def test_a_long_list_is_read_in_pages_github_still_answers(monkeypatch):
+    jobs, asked = [{"id": number} for number in range(77)], []
+
+    def answer(_repository, path):
+        page = int(path.rpartition("=")[2])
+        asked.append(path)
+        return {"jobs": jobs[(page - 1) * 25 : page * 25]}
+
+    monkeypatch.setattr(artifacts, "gh_json", answer)
+    assert artifacts.listed("o/r", "actions/runs/1/attempts/3/jobs", "jobs") == jobs
+    assert asked == [f"actions/runs/1/attempts/3/jobs?per_page=25&page={page}" for page in (1, 2, 3, 4)]
