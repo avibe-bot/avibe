@@ -12314,7 +12314,7 @@ def devices_passkeys():
             return jsonify({'error': 'owner_required'}), 403
         his = owner(conn)
     if his is None:
-        return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+        return _passkeys_said({'state': 'off', 'here': not viewer[3]}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
     theirs = None if asks else owner_passkeys.read(config, his)
     if not reads and not asks and theirs is None:
         return jsonify({'error': 'account_unavailable'}), 503
@@ -12325,7 +12325,7 @@ def devices_passkeys():
         if theirs is not None:
             passkeys.keep(conn, binding, his, theirs)
         if reads:
-            return _passkeys_said(passkeys.standing(conn, binding, his, theirs))
+            return _passkeys_said({**passkeys.standing(conn, binding, his, theirs), 'here': not viewer[3]})
         if asks:
             port = {} if viewer[3] else {'port': urlsplit(f'//{request.host}').port or 80}
             ask = passkeys.ask(conn, binding=binding, about=passkeys.COUNT, name=name, browser=here, now=now)

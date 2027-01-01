@@ -41,7 +41,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
-import { usePasskeys } from './usePasskeys';
+import { usePasskey } from './usePasskey';
 import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
@@ -91,7 +91,7 @@ export function DevicesPage() {
   const location = useLocation();
   const { showToast } = useToast();
   /** The switch for new devices, from the press until the page has read how it stands, and the lines after turning it on. */
-  const [guardChange, setGuardChange] = useState<GuardState | null>(null);
+  const [guardChange, setGuardChange] = useState<(GuardState & { touch?: boolean }) | null>(null);
   const { remote, capabilities, instanceKind, letters } = useInstanceAuthorization();
   const rebindOffered = useRebindOffered();
   // The instance's owner, not everyone who may operate it: only the owner is answered on what
@@ -1003,9 +1003,9 @@ export function DevicesPage() {
   const handleGuardChange = useCallback((on: boolean) => {
     setGuardChange({ on, busy: true });
     void api.setGuard(on).then(
-      async (known) => {
+      async ({ known, touch }) => {
         await load();
-        setGuardChange(on && known > 0 ? { on, justOn: { known } } : null);
+        setGuardChange(on && known > 0 ? { on, justOn: { known }, touch } : null);
       },
       async () => {
         // The change or only its answer was lost: how it stands is read, and `guard` says which.
@@ -1045,7 +1045,10 @@ export function DevicesPage() {
     const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
     return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
   }, [guardChange, snapshot.devices, snapshot.guard]);
-  const { passkeys, actions: passkeyActions } = usePasskeys(snapshot.guard?.canChange === true, snapshot.guard?.on);
+  const { passkey, onEnablePasskey } = usePasskey({
+    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, known: guard?.justOn?.known, touch: guardChange?.touch === true,
+    onBack: useCallback((known: number) => setGuardChange({ on: true, justOn: { known }, touch: true }), []),
+  });
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1157,8 +1160,8 @@ export function DevicesPage() {
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
       guard={guard}
-      passkeys={passkeys}
-      {...passkeyActions}
+      passkey={passkey}
+      onEnablePasskey={onEnablePasskey}
       answering={answering ?? undefined}
       guardOn={snapshot.guard?.on}
       onGuardChange={handleGuardChange}

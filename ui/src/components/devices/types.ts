@@ -119,9 +119,8 @@ export type ActivityEvent =
   /** New devices that need a yes: let in or refused, by whom, by his passkey or by the mail's link; the switch itself; and the keys. */
   | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
   | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
-  /** `key`: who keeps it, or the browser it was made in, as this Avibe wrote it down. */
-  | { kind: 'passkeyMade'; key: string | null }
-  | { kind: 'passkeyRemoved'; key: string | null; actor?: string | null }
+  /** His passkey lets in a new device from then on. `name`: as he called it at avibe.bot. */
+  | { kind: 'passkeyCounts'; name: string | null }
   | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
   | { kind: 'signedOut'; actor?: string | null; link?: boolean }

@@ -42,8 +42,7 @@ describe('activityText · a device no longer listed', () => {
     expect(said({ kind: 'letIn', actor: 'iPhone 15 Pro' })).toBe('Safari · iPhone 已确认 · 由 iPhone 15 Pro 操作');
     expect(said({ kind: 'letIn', actor: null })).toBe('Safari · iPhone 已确认');
     expect(said({ kind: 'letIn', passkey: true })).toBe('Safari · iPhone 已由通行密钥确认');
-    expect(said({ kind: 'passkeyMade', key: 'apple_passwords' })).toBe('创建了通行密钥 苹果「密码」');
-    expect(said({ kind: 'passkeyRemoved', key: 'Safari · macOS', actor: 'iPhone 15 Pro' })).toBe('删除了通行密钥 Safari · macOS · 由 iPhone 15 Pro 操作');
+    expect(said({ kind: 'passkeyCounts', name: 'iPhone · Safari' })).toBe('通行密钥「iPhone · Safari」可以确认新设备了');
     expect(said({ kind: 'keptOut', actor: 'iPhone 15 Pro' })).toBe('Safari · iPhone 已被拒绝 · 由 iPhone 15 Pro 操作');
     expect(said({ kind: 'keptOut', link: true })).toBe('Safari · iPhone 已被拒绝 · 由邮件里的链接操作');
     expect(said({ kind: 'guardOn', actor: 'iPhone 15 Pro' })).toBe('「新设备需要我确认」已打开 · 由 iPhone 15 Pro 操作');

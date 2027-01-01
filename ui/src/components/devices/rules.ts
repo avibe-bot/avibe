@@ -4,7 +4,6 @@ import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
 import { dayText, healthText, recordFrom, timeParts } from './format';
-import { passkeyName } from './passkeyWay';
 import { instanceUrl } from './paths';
 import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
 
@@ -81,12 +80,8 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
     }
-    case 'passkeyMade':
-      return t('devices.guard.activity.passkeyMade', { name: passkeyName(t, event.key, event.key) });
-    case 'passkeyRemoved': {
-      const said = t('devices.guard.activity.passkeyRemoved', { name: passkeyName(t, event.key, event.key) });
-      return event.actor ? t('devices.guard.activity.by', { said, actor: event.actor }) : said;
-    }
+    case 'passkeyCounts':
+      return t('devices.guard.activity.passkeyCounts', { name: event.name || t('devices.guard.wait.passkey') });
     case 'letIn':
       if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: device ?? t('devices.kindName.other') });
       return event.actor

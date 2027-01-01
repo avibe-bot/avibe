@@ -1,9 +1,6 @@
 // The passkey as third way in (docs/plans/new-device-sign-in.md, Part 3): what the pages here share about going to
 // confirm.avibe.bot and coming back.
-import type { TFunction } from 'i18next';
-
 import { isStandalonePwa } from '@/lib/platform';
-import { vaultPasskeyPlaceName } from '@/lib/vaultPasskeys';
 
 /** Still here then, the page there did not open: a browser would have left, and the iPhone App keeps this page. */
 export const LEAVES_WITHIN_MS = 12_000;
@@ -48,7 +45,3 @@ export function goConfirm(url: unknown, open: (url: string) => void = (to) => wi
   if (typeof url !== 'string' || !url.startsWith('https://confirm.avibe.bot/#')) throw new Error('confirm page: unknown address');
   open(url);
 }
-
-/** A key as it is spoken of: who keeps it, as the key itself says, else the browser it was made in. */
-export const passkeyName = (t: TFunction, keeper: unknown, madeOn?: unknown): string =>
-  vaultPasskeyPlaceName(typeof keeper === 'string' ? keeper : null, t) || (typeof madeOn === 'string' && madeOn) || t('devices.guard.wait.passkey');

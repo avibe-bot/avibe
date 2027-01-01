@@ -295,16 +295,15 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
-/** `/api/devices/passkeys`: the keys, newest first, and what may be done with them here. `keeper` and `madeOn` make the name. */
-export type PasskeysSnapshot = { keys: Array<{ id: string; keeper?: string; madeOn?: string; at: string }>; offered: boolean; here: boolean; makes: boolean };
-export function passkeysFromWire(body: Record<string, unknown>): PasskeysSnapshot {
-  const keys = (Array.isArray(body.keys) ? body.keys : []).flatMap((each) => {
-    const row = record(each);
-    const id = text(row.id);
-    const at = instant(row.made_at);
-    return id && at ? [{ id, at, keeper: text(row.keeper), madeOn: text(row.made_on) }] : [];
-  });
-  return { keys: keys.reverse(), offered: body.offered === true, here: body.here === true, makes: body.makes === true };
+/** `/api/devices/passkeys`: how his passkey stands as a way in. `unread`: avibe.bot did not answer; `here`: at the computer itself;
+ *  `stopped`: by signing out this device of his. */
+export type PasskeySnapshot = { state: 'off' | 'unread' | 'none' | 'there' | 'counts'; names: Array<string | null>; more: boolean; here: boolean; stopped?: string };
+export function passkeyFromWire(body: Record<string, unknown>): PasskeySnapshot {
+  const state = (['none', 'there', 'counts', 'unread'] as const).find((each) => each === body.state) ?? 'off';
+  return {
+    state, names: (Array.isArray(body.names) ? body.names : []).map((each) => text(each) ?? null), more: body.more === true, here: body.here === true,
+    ...(typeof body.stopped === 'string' ? { stopped: body.stopped } : {}),
+  };
 }
 
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */
@@ -331,12 +330,8 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
       if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
       return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
     }
-    case 'passkeyMade':
-      return { ...base, event: { kind: 'passkeyMade', key: text(row.name) ?? null } };
-    case 'passkeyRemoved': {
-      const actor = text(row.actor_device_id);
-      return { ...base, event: { kind: 'passkeyRemoved', key: text(row.name) ?? null, actor: actor ? nameOf(actor) : null } };
-    }
+    case 'passkeyCounts':
+      return { ...base, event: { kind: 'passkeyCounts', name: text(row.name) ?? null } };
     case 'signedOut': {
       const actor = text(row.actor_device_id);
       if (actor === 'link') return { ...base, event: { kind: 'signedOut', link: true } };

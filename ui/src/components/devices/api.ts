@@ -5,7 +5,7 @@ import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, signInAttemptFromWire, passkeysFromWire, waitingFromWire, type DevicesSnapshot, type PasskeysSnapshot,
+  signedOutFromWire, signInAttemptFromWire, passkeyFromWire, waitingFromWire, type DevicesSnapshot, type PasskeySnapshot,
 } from './wire';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
@@ -223,24 +223,18 @@ export const devicesApi = {
     if (state === 'yes' || state === 'no' || state === 'expired' || state === 'gone') return state;
     throw new DevicesApiError(200, 'unknown_answer', {});
   },
-  /** Answers how many devices count as confirmed from now. */
-  setGuard: async (on: boolean): Promise<number> => {
+  /** How many devices count as confirmed from now, and whether this press asks for the touch of his passkey. */
+  setGuard: async (on: boolean): Promise<{ known: number; touch: boolean }> => {
     const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
-    return typeof body.known === 'number' ? body.known : 0;
+    return { known: typeof body.known === 'number' ? body.known : 0, touch: body.touch === true };
   },
-  /** The owner's passkeys for letting in a new device. Making one is for the person at the computer that runs Avibe:
-   *  `askPasskey` answers where to go for it, `keepPasskey` hands over what that page brought back. */
-  passkeys: async (): Promise<PasskeysSnapshot> => passkeysFromWire(await get('/api/devices/passkeys')),
+  /** The passkey of his avibe.bot account for letting in a new device. `askPasskey` answers where to go for the touch,
+   *  `touchPasskey` hands over what that page brought back: whether it counts now, also when the same comes once more. */
+  passkey: async (): Promise<PasskeySnapshot> => passkeyFromWire(await get('/api/devices/passkeys')),
   askPasskey: async (): Promise<unknown> =>
     (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', {}, signal))).go,
-  /** The name of the key here, also when the same answer comes once more; null where it was not taken. */
-  keepPasskey: async (answer: Record<string, unknown>): Promise<string | null> => {
-    const said = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal));
-    return said.state === 'made' && typeof said.id === 'string' ? said.id : null;
-  },
-  removePasskey: async (id: string): Promise<void> => {
-    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call(`/api/devices/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE', body: {}, signal }));
-  },
+  touchPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal))).state === 'counts',
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
   signOutOthers: async () => signOutAnswer(await post('/api/devices/sign-out-others')),
   setFunction: async (id: string, kind: 'notifications' | 'schedule', on: boolean) => {

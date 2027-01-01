@@ -498,7 +498,8 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
       </a>
     );
   }
-  const enable = (word: string) => (
+  // In a place that cannot open that page the row says how it stands, and no more.
+  const enable = (word: string) => onEnable && (
     <Button variant="secondary" size="xs" disabled={passkey.busy} data-passkey-enable="" className="shrink-0" onClick={onEnable}>
       {passkey.busy && <LoaderCircle className="motion-safe:animate-spin" />}
       {word}
@@ -524,7 +525,7 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
       </div>
     );
   }
-  const withButton = passkey.state === 'there' || passkey.more;
+  const withButton = onEnable && (passkey.state === 'there' || passkey.more);
   return (
     <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3', withButton ? 'py-1.5' : 'py-2.5')}>
       {label}

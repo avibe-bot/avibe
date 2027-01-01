@@ -13,8 +13,8 @@ import {
   type EvidenceRecord,
 } from './harnessClient';
 
-// The passkey as third way in, walked with a key of software in real browsers: made at the computer, used by a new device,
-// and not to be borrowed by somebody who leads the owner to that page. The Avibe goes by a name of its own, for this way
+// The passkey of the owner's avibe.bot account as third way in, walked with a key of software in real browsers: touched once by
+// him in the settings, used by a new device, and not to be borrowed by somebody who leads him to that page. The Avibe goes by a name of its own, for this way
 // exists only under one; this browser is told where that name is.
 const harness = new ManagedHarness();
 const { test } = harness;
@@ -30,26 +30,22 @@ const STAND_IN = `<!doctype html><h1></h1><button id="go">go</button><script typ
   const q = new URLSearchParams(location.hash.slice(1)); history.replaceState(null, '', '/');
   const bytes = (t) => Uint8Array.from(atob(t.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0));
   const text = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
-  const [word, at] = [q.get('do'), q.get('at')], id = 'confirm.avibe.bot';
+  const [word, at, port] = [q.get('do'), q.get('at'), q.get('port')];
   document.querySelector('h1').textContent = at;
   const head = new TextEncoder().encode('avibe-confirm:v1:' + word + '\\n' + at + '\\n');
   const challenge = await crypto.subtle.digest('SHA-256', new Uint8Array([...head, ...bytes(q.get('n'))]));
   document.getElementById('go').onclick = async () => {
-    const made = word === 'make';
-    const { rawId, response: r, type } = made
-      ? await navigator.credentials.create({ publicKey: { challenge, rp: { id, name: 'Avibe' }, user: { id: bytes(q.get('user')), name: at, displayName: at },
-        pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } })
-      : await navigator.credentials.get({ publicKey: { challenge, rpId: id, userVerification: 'required' } });
-    const response = made ? { clientDataJSON: text(r.clientDataJSON), attestationObject: text(r.attestationObject), transports: r.getTransports() }
-      : { clientDataJSON: text(r.clientDataJSON), authenticatorData: text(r.authenticatorData), signature: text(r.signature) };
-    const said = text(new TextEncoder().encode(JSON.stringify({ id: text(rawId), rawId: text(rawId), type, response })));
-    location.replace((made ? 'http://127.0.0.1:' + q.get('port') + '/settings/devices/passkey#' : 'https://' + at + '/new-device/passkey#') + said);
+    const { rawId, response: r, type } = await navigator.credentials.get({ publicKey: { challenge, rpId: 'avibe.bot', userVerification: 'required' } });
+    const response = { clientDataJSON: text(r.clientDataJSON), authenticatorData: text(r.authenticatorData), signature: text(r.signature) };
+    const said = text(new TextEncoder().encode(JSON.stringify({ rawId: text(rawId), type, response })));
+    const back = word === 'prove' ? '/new-device/passkey#' : '/settings/devices/passkey#';
+    location.replace((port ? 'http://127.0.0.1:' + port : 'https://' + at) + back + said);
   };
 </script>`;
 
 const waitPage = (page: Page, state = 'waiting') => page.locator(`[data-wait-page="${state}"]`);
 const mayRead = (page: Page) => page.evaluate(async () => (await fetch('/api/sessions', { cache: 'no-store' })).status);
-const door = (page: Page) => page.locator('[data-passkey-door]');
+const row = (page: Page, state: string) => page.locator(`[data-passkey-row="${state}"]`);
 /** He reads which Avibe asks, and touches. */
 const touch = async (page: Page) => {
   await page.waitForURL(`${PAGE}/`);
@@ -60,7 +56,6 @@ const touch = async (page: Page) => {
 test.describe.serial('his passkey lets in the new device that asked, and no other', () => {
   const evidence: EvidenceRecord[] = [];
   const violations: EgressViolation[] = [];
-  let atHome = '';
   let behind = '';
   let chrome: Browser;
   let owner: Awaited<ReturnType<typeof open>>;
@@ -77,6 +72,7 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
         ? { body: await readFile(path.join(SITE, name)), contentType: TYPES[name.split('.').pop() ?? ''] }
         : { body: STAND_IN, contentType: 'text/html' });
     });
+    await context.route('https://avibe.bot/**', (route) => route.fulfill({ body: '<!doctype html>', contentType: 'text/html' }));
     await during?.(context);
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
@@ -111,7 +107,6 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
   test.beforeAll(async ({ playwright }) => {
     const info = await harness.start({ hostA: NAME });
     expect(info.instances.a.origin).toBe(ORIGIN);
-    atHome = info.instances.a.local_origin;
     behind = `https://127.0.0.1:${info.instances.a.port}`;
     await harness.setIdpMode('normal', false);
     chrome = await playwright.chromium.launch({ args: [`--host-resolver-rules=MAP ${NAME}:443 127.0.0.1:${info.instances.a.port}`] });
@@ -126,35 +121,50 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
     }
   });
 
-  test('without a key nobody speaks of one', async () => {
+  test('without a passkey on his account nobody speaks of one', async () => {
     owner = await open(paired);
     await owner.goto(`${ORIGIN}/settings/remote-access`);
-    await expect(door(owner)).toHaveCount(0);
     await owner.getByRole('switch', { name: guard.title }).click();
+    await expect(owner.locator('[data-guard-just-on]')).toBeVisible();
+    await expect(owner.locator('[data-guard-passkey-ask]')).toHaveCount(0);
     await owner.getByRole('button', { name: guard.justOnDismiss, exact: true }).click();
-    await expect(door(owner)).toContainText(guard.passkey.none);
-    // From afar he reads where one can be made, and makes none.
-    await door(owner).click();
-    await expect(owner.getByText(guard.passkey.onlyAtHost)).toBeVisible();
-    await expect(owner.locator('[data-passkey-create]')).toHaveCount(0);
+    await expect(row(owner, 'none')).toContainText(guard.passkey.none);
     const page = await knock();
     await expect(page.locator('[data-wait-way="known"]')).toBeVisible();
     await expect(page.locator('[data-wait-way="passkey"]')).toHaveCount(0);
     await page.context().close();
   });
 
-  // An Agent may not make one, so from here on the walk stands only where no Agent runs it, as in CI.
-  test('the person at the computer makes one, and it stands in his list', async () => {
-    const screen = await open(paired);
-    await screen.goto(`${atHome}/settings/remote-access`);
-    await door(screen).click();
-    await screen.locator('[data-passkey-create]').click();
-    await touch(screen);
-    await expect(screen.locator('[data-passkey]')).toContainText(guard.passkey.fresh, { timeout: 30_000 });
-    expect(new URL(screen.url())).toMatchObject({ origin: atHome, pathname: '/settings/remote-access', hash: '' });
-    await keep(screen);
-    evidence.push({ id: 'BSMOKE-011', kind: 'positive', engine: 'chromium', status: 'passed', observed: { made_at_the_computer: true } });
-    await screen.context().close();
+  test('the press that turns the switch on asks for one touch, and from then on it counts', async () => {
+    // The passkey he signs in to avibe.bot with, made there.
+    await owner.goto('https://avibe.bot/');
+    const made = await owner.evaluate(async () => {
+      const text = (raw: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(raw as ArrayBuffer))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+      const key = await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { id: 'avibe.bot', name: 'avibe.bot' },
+        user: { id: new Uint8Array([7]), name: 'owner', displayName: 'owner' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } }) as PublicKeyCredential;
+      const data = new Uint8Array((key.response as AuthenticatorAttestationResponse).getAuthenticatorData());
+      return { credential_id: text(key.rawId), public_key: text(data.slice(55 + data[53] * 256 + data[54])) };
+    });
+    await harness.setOwnerPasskeys([{ ...made, name: 'iPhone · Safari', created_at: '2026-11-07T04:00:00.000Z' }]);
+    await owner.goto(`${ORIGIN}/settings/remote-access`);
+    await expect(row(owner, 'there')).toContainText(guard.passkey.off);
+    // That avibe.bot lists it lets nobody in.
+    const before = await knock();
+    await expect(before.locator('[data-wait-way]')).toHaveCount(2);
+    await before.context().close();
+
+    await owner.getByRole('switch', { name: guard.title }).click();
+    await expect(row(owner, 'there')).toHaveCount(0);
+    await owner.getByRole('switch', { name: guard.title }).click();
+    await expect(owner.locator('[data-guard-passkey-ask]')).toContainText(guard.passkey.ask);
+    await owner.locator('[data-passkey-enable]').click();
+    await touch(owner);
+    await expect(row(owner, 'counts')).toContainText('iPhone · Safari', { timeout: 30_000 });
+    expect(new URL(owner.url())).toMatchObject({ origin: ORIGIN, pathname: '/settings/remote-access', hash: '' });
+    await expect(owner.locator('[data-guard-just-on]')).toBeVisible();
+    await keep(owner);
+    evidence.push({ id: 'BSMOKE-011', kind: 'positive', engine: 'chromium', status: 'passed', observed: { counts_from_his_touch: true } });
   });
 
   test('with nothing else at hand a new device gets in by it', async () => {
@@ -177,7 +187,8 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
       const answer = await fetch('/auth/new-device/passkey/ask', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Vibe-CSRF-Token': csrf_token }, body: '{}' });
       return (await answer.json()).go as string;
     });
-    // His own browser, which is in and waits for nothing, with his key at hand.
+    // His own browser, which is in and waits for nothing, with the same passkey as it was synced.
+    await owner.keeper.devtools.send('WebAuthn.clearCredentials', { authenticatorId: owner.keeper.authenticatorId });
     await owner.keeper.devtools.send('WebAuthn.addCredential', { authenticatorId: owner.keeper.authenticatorId, credential: kept as never });
     await owner.goto(led);
     await touch(owner);
@@ -191,6 +202,23 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
     await expect(warning).toContainText(guard.stray.title);
     await expect(owner.getByText(guard.stray.refused)).toHaveCount(0);
     evidence.push({ id: 'BSMOKE-012-NEG', kind: 'negative', engine: 'chromium', status: 'passed', observed: { lured_owner_lets_nobody_in: true } });
+  });
+
+  test('a device of his that is signed out from elsewhere takes it along, and the settings say why', async () => {
+    await owner.goto(`${ORIGIN}/settings/remote-access`);
+    await expect(row(owner, 'counts')).toBeVisible();
+    const gone = await owner.evaluate(async () => {
+      const { csrf_token } = await (await fetch('/api/csrf-token')).json();
+      const phone = (await (await fetch('/api/devices')).json()).mine.find((each: { kind: string; current: boolean }) => each.kind !== 'host' && !each.current);
+      const answer = await fetch(`/api/devices/${encodeURIComponent(phone.id)}/sign-out`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Vibe-CSRF-Token': csrf_token }, body: '{}' });
+      return [answer.status, phone.display_name];
+    });
+    expect(gone[0]).toBe(200);
+    await owner.reload();
+    await expect(row(owner, 'stopped')).toContainText(String(gone[1]));
+    const page = await knock();
+    await expect(page.locator('[data-wait-way]')).toHaveCount(2);
+    evidence.push({ id: 'BSMOKE-011-NEG', kind: 'negative', engine: 'chromium', status: 'passed', observed: { signed_out_device_takes_it_along: true } });
     await assertZeroLoopbackViolations(harness, violations);
   });
 });
