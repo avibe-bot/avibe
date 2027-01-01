@@ -37,12 +37,14 @@ _RUNNING_LOCK = threading.Lock()
 class _Origin(Enum):
     CONNECTOR = auto()
     LOCAL = auto()
+    SEPARATE = auto()
     UNAVAILABLE = auto()
     RETRY = auto()
 
     @property
-    def local(self) -> bool:
-        return self in (_Origin.LOCAL, _Origin.UNAVAILABLE)
+    def permits(self) -> bool:
+        # This check can only limit an independent grant, never confer one.
+        return self in (_Origin.LOCAL, _Origin.SEPARATE, _Origin.UNAVAILABLE)
 
     @property
     def settled(self) -> bool:
@@ -72,9 +74,29 @@ def _socket_closed(exc: Exception) -> bool:
         exc, 'winerror', None) in {6, 10009, 10038, 10052, 10053, 10054, 10057, 10058, 10060})
 
 
+def _address(value):
+    # The socket, interface and process tables can spell the same IP differently.
+    ip = ipaddress.ip_address(value)
+    if getattr(ip, 'scope_id', None) is not None:
+        ip = ipaddress.ip_address(ip.packed)
+    return getattr(ip, 'ipv4_mapped', None) or ip
+
+
 def _endpoint(pair):
-    ip = ipaddress.ip_address(pair[0])
-    return getattr(ip, 'ipv4_mapped', None) or ip, pair[1]
+    return _address(pair[0]), pair[1]
+
+
+def _interface_has_address(peer) -> bool:
+    for records in psutil.net_if_addrs().values():
+        for record in records:
+            if record.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            try:
+                if _address(record.address) == peer:
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def _preparation_pressure(exc):
@@ -627,7 +649,13 @@ class _Connection:
 
     async def inspect(self, client, server):
         try:
-            result = await self._run(client, server)
+            # Only the transport endpoints and this computer's interfaces count.
+            # A different LAN client needs no slot in the origin worker pool.
+            peer = _address(client[0])
+            same_machine = peer.is_loopback or peer == _address(server[0])
+            if not same_machine:
+                same_machine = await asyncio.wait_for(asyncio.to_thread(_interface_has_address, peer), _LOOKUP_TIMEOUT)
+            result = await self._run(client, server) if same_machine else _Origin.SEPARATE
         except asyncio.TimeoutError:
             self.table.unavailable('lookup_timeout')
             result = _Origin.RETRY
@@ -672,7 +700,7 @@ async def _inspect(scope) -> _Origin:
 async def check(scope, *, challenge=False) -> bool:
     if not challenge and _probe(scope):
         return True
-    return (await _inspect(scope)).local
+    return (await _inspect(scope)).permits
 
 
 def hung_up(scope) -> bool:
@@ -694,4 +722,4 @@ def allowed(scope) -> bool:
     if _RESULT not in state:
         connection.table.unavailable('unprepared')
         return True
-    return state[_RESULT].local
+    return state[_RESULT].permits
