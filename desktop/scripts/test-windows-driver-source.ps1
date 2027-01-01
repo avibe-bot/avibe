@@ -29,6 +29,7 @@ $manifestPath = Join-Path $desktop 'cua-driver\sources.json'
 $patch1 = Join-Path $desktop 'cua-driver\patches\0001-macos-raw-single-click.patch'
 $patch2 = Join-Path $desktop 'cua-driver\patches\0002-windows-security-boundary.patch'
 $patch7 = Join-Path $desktop 'cua-driver\patches\0007-windows-desktop-control.patch'
+$patch10 = Join-Path $desktop 'cua-driver\patches\0010-windows-window-capture.patch'
 $desktopControlPolicy = Join-Path $desktop 'cua-driver\desktop-control\policy-windows.yaml'
 $desktopControlSnapshot = Join-Path $desktop 'cua-driver\desktop-control\tools-windows-v0.31.0.json'
 $artifactRoot = Join-Path $env:RUNNER_TEMP ('avibe-windows-driver-security-' + [guid]::NewGuid().ToString('N'))
@@ -71,7 +72,11 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_validation_rejects_invalid_steps_and_duration_before_dispatch' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::audit_log_is_owner_private_durable_and_refuses_permissive_file' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::frame_checks_focus_expiry_and_bare_desktop_drag_destination' },
-    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::registry_exposes_typed_refusal_and_ordinary_user_boundary_is_intact' }
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::registry_exposes_typed_refusal_and_ordinary_user_boundary_is_intact' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::full_desktop_control_admission_helper_fails_closed_when_disabled_or_missing' },
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::window_capture_unavailable_reason_respects_desktop_control_policy' },
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::blank_surface_check_accepts_dark_windows_and_rejects_blank_buffers' },
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::window_capture_router_orders_xaml_and_non_xaml_without_screen_fallback' }
 )
 
 $packages = @('cua-driver-core', 'platform-windows')
@@ -95,6 +100,7 @@ $provenance = [ordered]@{
     patch_0001 = [ordered]@{ path = 'desktop/cua-driver/patches/0001-macos-raw-single-click.patch'; sha256 = $null }
     patch_0002 = [ordered]@{ path = 'desktop/cua-driver/patches/0002-windows-security-boundary.patch'; sha256 = $null }
     patch_0007 = [ordered]@{ path = 'desktop/cua-driver/patches/0007-windows-desktop-control.patch'; sha256 = $null }
+    patch_0010 = [ordered]@{ path = 'desktop/cua-driver/patches/0010-windows-window-capture.patch'; sha256 = $null }
     desktop_control_profile = [ordered]@{
         policy = 'desktop-control/policy-windows.yaml'
         policy_sha256 = $null
@@ -270,7 +276,7 @@ from __future__ import annotations
 import copy, hashlib, inspect, json, runpy, sys
 from pathlib import Path
 
-prepare_path, manifest_path, patch1_path, patch2_path, patch7_path, archive_path, source_destination = map(Path, sys.argv[1:])
+prepare_path, manifest_path, patch1_path, patch2_path, patch7_path, patch10_path, archive_path, source_destination = map(Path, sys.argv[1:])
 module = runpy.run_path(str(prepare_path))
 def digest(path: Path) -> str:
     h = hashlib.sha256()
@@ -295,6 +301,8 @@ if digest(patch2_path) != windows_patches.get('patches/0002-windows-security-bou
     raise ValueError('0002 patch hash does not match sources.json')
 if digest(patch7_path) != windows_patches.get('patches/0007-windows-desktop-control.patch'):
     raise ValueError('0007 patch hash does not match sources.json')
+if digest(patch10_path) != windows_patches.get('patches/0010-windows-window-capture.patch'):
+    raise ValueError('0010 patch hash does not match sources.json')
 download_fn = module['download']
 if 'expected_sha256' in inspect.signature(download_fn).parameters:
     download_fn(source['url'], archive_path, expected_sha256=source.get('sha256'))
@@ -310,15 +318,21 @@ custom7 = copy.deepcopy(manifest)
 custom7['driver']['patch'] = copy.deepcopy(custom7['driver']['patch'])
 custom7['driver']['patch']['file'] = 'patches/0007-windows-desktop-control.patch'
 custom7['driver']['patch']['sha256'] = digest(patch7_path)
+custom10 = copy.deepcopy(manifest)
+custom10['driver']['patch'] = copy.deepcopy(custom10['driver']['patch'])
+custom10['driver']['patch']['file'] = 'patches/0010-windows-window-capture.patch'
+custom10['driver']['patch']['sha256'] = digest(patch10_path)
 source_root = module['extract_driver_source'](manifest, archive_path, source_destination)
 module['apply_driver_patch'](manifest, source_root)
 module['apply_driver_patch'](custom2, source_root)
 module['apply_driver_patch'](custom7, source_root)
+module['apply_driver_patch'](custom10, source_root)
 print(json.dumps({
     'source_archive_sha256': digest(archive_path),
     'patch_0001_sha256': digest(patch1_path),
     'patch_0002_sha256': digest(patch2_path),
     'patch_0007_sha256': digest(patch7_path),
+    'patch_0010_sha256': digest(patch10_path),
     'source_root': str(source_root),
 }, separators=(',', ':')))
 '@
@@ -328,6 +342,7 @@ try {
     $provenance.patch_0001.sha256 = Sha256 $patch1
     $provenance.patch_0002.sha256 = Sha256 $patch2
     $provenance.patch_0007.sha256 = Sha256 $patch7
+    $provenance.patch_0010.sha256 = Sha256 $patch10
     $provenance.desktop_control_profile.policy_sha256 = Sha256 $desktopControlPolicy
     $provenance.desktop_control_profile.tool_snapshot_sha256 = Sha256 $desktopControlSnapshot
     $manifestObj = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -344,7 +359,7 @@ try {
     Set-Content -LiteralPath $helperPath -Value $pythonHelper -Encoding UTF8
     $archivePath = Join-Path $sourceWork 'cua-driver-source.tar.gz'
     $sourceDestination = Join-Path $sourceWork 'source'
-    $prepOutput = & python $helperPath $prepare $manifestPath $patch1 $patch2 $patch7 $archivePath $sourceDestination 2>&1
+    $prepOutput = & python $helperPath $prepare $manifestPath $patch1 $patch2 $patch7 $patch10 $archivePath $sourceDestination 2>&1
     if ($LASTEXITCODE -ne 0) {
         $prepDetails = ($prepOutput | ForEach-Object { [string]$_ }) -join "`n"
         throw "Pinned source preparation failed (exit $LASTEXITCODE): $prepDetails"
@@ -536,6 +551,7 @@ try {
             '--patch-0001-sha256', $provenance.patch_0001.sha256,
             '--patch-0002-sha256', $provenance.patch_0002.sha256,
             '--patch-0007-sha256', $provenance.patch_0007.sha256,
+            '--patch-0010-sha256', $provenance.patch_0010.sha256,
             '--desktop-control-policy', $capturePolicy,
             '--desktop-control-snapshot', $captureSnapshot
         )) { $capturePsi.ArgumentList.Add([string]$argument) }

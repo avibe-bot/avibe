@@ -66,7 +66,8 @@
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
         "patches/0002-windows-security-boundary.patch",
-        "patches/0007-windows-desktop-control.patch"
+        "patches/0007-windows-desktop-control.patch",
+        "patches/0010-windows-window-capture.patch"
       ],
       "patch": {
         "variant": "avibe-windows-security-boundary-v1",
@@ -86,6 +87,10 @@
         {
           "file": "patches/0007-windows-desktop-control.patch",
           "sha256": "fb6c404fc137752985eef143ecc90f61f0e0f7f890bf7c1863ca74ba35920db4"
+        },
+        {
+          "file": "patches/0010-windows-window-capture.patch",
+          "sha256": "3ed01275cfd80446547e16e44b9f4cf8769265219007c53256da6d0d1625f9aa"
         }
       ],
       "desktop_control_profile": {
