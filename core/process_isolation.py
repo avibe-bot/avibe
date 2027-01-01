@@ -12,6 +12,7 @@ import secrets
 import signal
 import stat
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
@@ -383,6 +384,117 @@ def probe_process_liveness(
     if expected_identity is not None and process_identity_is_foreign(expected_identity, identity):
         return "foreign"
     return "alive"
+
+
+def capture_writer(pid: int | None, fingerprint: str | None) -> dict[str, Any] | None:
+    """Record the direct parent too: only its death authorizes orphan Stop."""
+    from vibe.runtime import process_start_token
+
+    parent = os.getpid()
+    launch = _capture_marked(pid, fingerprint, parent)
+    if launch and (birth := process_start_token(parent)):
+        return dict(launch, parent_pid=parent, parent_birth=birth)
+    return None
+
+
+def _capture_marked(pid: int | None, fingerprint: str | None, parent: int) -> dict[str, Any] | None:
+    from vibe.runtime import process_start_token
+
+    if not isinstance(pid, int) or pid <= 1 or not is_valid_worker_fingerprint(fingerprint):
+        return None
+    try:
+        birth = process_start_token(pid)
+        process, live = _open_process_identity(pid)
+        if (birth and process.ppid() == parent and live.home_readable and not live.other_home and live.worker_fingerprint == fingerprint
+                and math.isfinite(live.create_time) and live.create_time > 0
+                and process.status() != psutil.STATUS_ZOMBIE and process_start_token(pid) == birth):
+            return dict(serialize_process_identity(PersistedProcessIdentity(pid, live.create_time, fingerprint)), birth=birth)
+    except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def writer_state(payload: object) -> ProcessLivenessStatus:
+    """Off-loop. A reoccupied pid is gone, an unreadable launch is not."""
+    from vibe.runtime import process_start_token
+
+    if not isinstance(payload, dict):
+        return "unknown"
+    owner = process_identity_from_payload(payload, payload.get("pid"))
+    birth = payload.get("birth")
+    if not owner or owner.pid <= 1 or not isinstance(birth, str) or not birth:
+        return "unknown"
+    try:
+        process, live = _open_process_identity(owner.pid)
+        token = process_start_token(owner.pid)
+        if process.status() == psutil.STATUS_ZOMBIE or (token and token != birth):
+            return "gone"
+        if token == birth and live.home_readable and process_identity_matches(owner, live):
+            return "alive"
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return "gone"
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        pass
+    return "unknown"
+
+
+def started_here(writer: object) -> bool:
+    """A warm child of this service is not an orphan, even after losing its in-memory Turn."""
+    from vibe.runtime import process_start_token
+
+    return (isinstance(writer, dict) and writer.get("parent_pid") == os.getpid()
+            and bool(writer.get("parent_birth")) and writer["parent_birth"] == process_start_token(os.getpid()))
+
+
+def capture_writer_command(writer: dict, command: psutil.Process) -> dict | None:
+    """Pin a marked descendant while its verified writer still owns it."""
+    try:
+        parents = command.parents()
+        if not parents or not any(p.pid == writer["pid"] for p in parents):
+            return None
+        target = _capture_marked(command.pid, writer["worker_fingerprint"], parents[0].pid)
+        if target and command.is_running() and writer_state(writer) == "alive":
+            return dict(target, parent_pid=writer["parent_pid"], parent_birth=writer["parent_birth"])
+    except (psutil.Error, OSError, KeyError):
+        pass
+    return None
+
+
+def signal_orphan(target: dict, sig: int) -> bool:
+    """A deliberate Stop only. Pin first, then recheck the old controller and its worker."""
+    from vibe.runtime import _terminate_process_windows, process_start_token
+
+    pid, parent, birth = target.get("pid"), target.get("parent_pid"), target.get("parent_birth")
+    if (not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or not isinstance(parent, int)
+            or parent <= 1 or pid == parent or not isinstance(birth, str) or not birth):
+        return False
+
+    def verified() -> bool:
+        # The old controller can have been replaced at the same pid. Windows
+        # retains that original ppid; Unix may reparent to a subreaper, not init.
+        token = process_start_token(parent)
+        if token == birth or (not token and probe_process_liveness(parent) != "gone"):
+            return False
+        return writer_state(target) == "alive"
+
+    try:
+        if sys.platform == "win32":
+            return _terminate_process_windows(pid, timeout=0.2, verify=verified)
+        if sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            fd = os.pidfd_open(pid)
+            try:
+                if not verified():
+                    return False
+                signal.pidfd_send_signal(fd, sig)
+            finally:
+                os.close(fd)
+            return True
+        if sys.platform in ("darwin", "linux") and verified():  # Also Linux Python builds without pidfd support.
+            os.kill(pid, sig)
+            return True
+    except (psutil.Error, OSError, OverflowError, ValueError):
+        pass
+    return False
 
 
 def isolated_subprocess_kwargs(*, console: bool = True) -> dict[str, Any]:

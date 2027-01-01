@@ -6286,6 +6286,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}
 
+    def _has_models_dev_copy(self, fetch_catalog: bool) -> bool:
+        from vibe.models_dev_catalog import cached_models_dev_catalog
+
+        try:
+            return bool(self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True))
+        except Exception:  # noqa: BLE001 - unreadable is as good as none
+            return False
+
     def _provider_candidate(
         self,
         config: ModelHubConfig,
@@ -6765,6 +6773,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         picker's candidates use) as taking tool calls and producing text: the
         least an Agent's turn needs. A model models.dev does not know is never
         guessed at, so an inventory it cannot describe starts Vibey with none.
+        Where there is no models.dev copy at all, as behind a network that lets only
+        the provider through, a model of the built-in menus runs an Agent's turn too;
+        ``backfill_models_dev_limits`` completes its row when a copy arrives.
         """
 
         source_by_id = {source.id: source for source in config.sources}
@@ -6781,9 +6792,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         listed = self._flagship_first(listed)
         described = self._models_dev_descriptions(
             listed, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
+        known = None if described or self._has_models_dev_copy(fetch_catalog) else self._builtin_rank()
         for model_id in listed:
             match = described.get(model_id)
-            if match is None or not _described_as_fit_for_agent_turns(match):
+            if known(model_id) is None if known else match is None or not _described_as_fit_for_agent_turns(match):
                 continue
             candidate = self._provider_candidate(config, "vibey", model_id, match)
             if candidate is not None:
@@ -7441,6 +7453,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             ).encode()
         ).hexdigest()
 
+    def _builtin_rank(self) -> Callable[[str], int | None]:
+        """A model's place in the built-in menus, or ``None`` when neither knows it."""
+
+        ranks: dict[str, int] = {}
+        # Every native CLI's bundled menu; one without a menu (OpenCode) lists nothing.
+        for backend in sorted(MODEL_HUB_NATIVE_BACKENDS):
+            for index, item in enumerate(self._current_builtin_models(cast(BackendName, backend))):
+                model_id = item.get("id")
+                if isinstance(model_id, str):
+                    ranks.setdefault(model_id, index)
+        return lambda model_id: ranks.get(model_id, ranks.get(model_id.rsplit("/", 1)[-1]))
+
     def _flagship_first(self, model_ids: Iterable[str]) -> list[str]:
         """``model_ids`` with the models the built-in menus know first, newest first.
 
@@ -7451,17 +7475,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         keep their order too.
         """
 
-        ranks: dict[str, int] = {}
-        # Every native CLI's bundled menu; one without a menu (OpenCode) lists nothing.
-        for backend in sorted(MODEL_HUB_NATIVE_BACKENDS):
-            for index, item in enumerate(self._current_builtin_models(cast(BackendName, backend))):
-                model_id = item.get("id")
-                if isinstance(model_id, str):
-                    ranks.setdefault(model_id, index)
-
-        def rank(model_id: str) -> int | None:
-            return ranks.get(model_id, ranks.get(model_id.rsplit("/", 1)[-1]))
-
+        rank = self._builtin_rank()
         ordered = list(dict.fromkeys(model_ids))
         positions = {model_id: index for index, model_id in enumerate(ordered)}
         return sorted(

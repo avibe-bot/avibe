@@ -83,13 +83,18 @@ def mark_backend_dispatch_attempted(context: Any) -> None:
     set_dispatch_phase(context, DISPATCH_PHASE_ATTEMPTING)
 
 
-def mark_prewrite_recovery_required(context: Any, reason: str) -> None:
-    """Retain a definitive startup failure for an explicit user retry."""
+def mark_prewrite_recovery_required(context: Any, reason: str, *, until_a_model: bool = False) -> None:
+    """Retain a definitive startup failure for an explicit user retry.
+
+    ``until_a_model``: nothing is wrong but that its chat has no model. It goes by itself once there is one.
+    """
 
     if backend_dispatch_attempted(context) is not False:
         return
     evidence = set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
-    evidence["failure"] = {"reason": reason, "requires_explicit_retry": True}
+    evidence["failure"] = {
+        "reason": reason, "requires_explicit_retry": True, **({"until_a_model": True} if until_a_model else {}),
+    }
 
 
 def mark_prewrite_input_retired(context: Any, reason: str, *, unsent: bool = False) -> None:

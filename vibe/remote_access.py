@@ -148,8 +148,8 @@ CONNECTOR_LIFECYCLE_WAIT_SECONDS = 20.0
 CLEANUP_LOCK_WAIT_SECONDS = 60.0
 RECOVERY_EVALUATION_SECONDS = 45.0
 RECOVERY_DRAIN_SECONDS = 35.0
-UNKNOWN_DRAIN_TIMEOUT_SECONDS = 10 * 60
-DRAIN_START_TIME_SLOP_SECONDS = 2.0
+UNKNOWN_CONNECTOR_TIMEOUT_SECONDS = 10 * 60
+CONNECTOR_START_TIME_SLOP_SECONDS = 2.0
 RECOVERY_MANUAL_DEBOUNCE_SECONDS = 10
 RECOVERY_ADMISSION_RETRY_SECONDS = 60
 TAIL_RECOVERY_COOLDOWN_SECONDS = 3 * tunnel_quality.REQUEST_PATH_WINDOW_SECONDS
@@ -5075,14 +5075,14 @@ def _quality_monitor_loop(
             _QUALITY_MONITOR_STARTED = False
 
 
-def _draining_pid_is_newer(record: dict[str, Any], pid: int) -> bool:
+def _recorded_connector_pid_is_newer(record: dict[str, Any], pid: int) -> bool:
     value = record.get('started_at')
     recorded = value if type(value) in (float, int) else _parse_timestamp(value)
     if recorded is None or not 0 < recorded <= _wall_clock_now():
         return False
     # The record is written just after launch; allow timestamp resolution and
     # small clock skew. Command access is not needed for either independent read.
-    after = recorded + DRAIN_START_TIME_SLOP_SECONDS
+    after = recorded + CONNECTOR_START_TIME_SLOP_SECONDS
     birth = runtime.process_create_time(pid)
     if birth is not None and birth > after:
         return True
@@ -5090,6 +5090,23 @@ def _draining_pid_is_newer(record: dict[str, Any], pid: int) -> bool:
         return psutil.boot_time() > after
     except (OSError, RuntimeError, psutil.Error):
         return False
+
+
+def _unknown_connector_timed_out(slot: str, record: dict[str, Any], active_pid: int | None) -> bool:
+    """Called under the lifecycle lock; keep the clock with this record."""
+    active_gone = all(_cloudflared_pid_state(pid) in {'dead', 'other'} for pid in (active_pid, _read_pid()))
+    since = record.get('unknown_since')
+    now = _wall_clock_now()
+    if not active_gone:
+        if 'unknown_since' in record:
+            record.pop('unknown_since')
+            _replace_state_connector(slot, record)
+        return False
+    if type(since) not in (int, float) or not 0 < since <= now:
+        _replace_state_connector(slot, {**record, 'unknown_since': now})
+        logger.warning('Waiting to reconcile an unidentifiable %s Tunnel connector pid=%s', slot, record['pid'])
+        return False
+    return now - since >= UNKNOWN_CONNECTOR_TIMEOUT_SECONDS
 
 
 def _reconcile_draining_connector() -> None:
@@ -5108,22 +5125,8 @@ def _reconcile_draining_connector() -> None:
             _replace_state_connector("draining", None)
             return
         draining_state = _cloudflared_pid_state(draining_pid)
-        if draining_state == 'unknown' and not _draining_pid_is_newer(draining, draining_pid):
-            # Arm the escape only while there is no verified or possible active
-            # connector. Persist the first observation across UI restarts.
-            active_gone = all(_cloudflared_pid_state(pid) in {'dead', 'other'} for pid in (active.get('pid'), _read_pid()))
-            since = draining.get('unknown_since')
-            now = _wall_clock_now()
-            if not active_gone:
-                if 'unknown_since' in draining:
-                    draining.pop('unknown_since')
-                    _replace_state_connector('draining', draining)
-                return
-            if type(since) not in (int, float) or not 0 < since <= now:
-                _replace_state_connector('draining', {**draining, 'unknown_since': now})
-                logger.warning('Waiting to reconcile an unidentifiable draining Tunnel connector pid=%s', draining_pid)
-                return
-            if now - since < UNKNOWN_DRAIN_TIMEOUT_SECONDS:
+        if draining_state == 'unknown' and not _recorded_connector_pid_is_newer(draining, draining_pid):
+            if not _unknown_connector_timed_out('draining', draining, active.get('pid')):
                 return
             logger.warning('Releasing unidentifiable draining Tunnel record without signalling pid=%s', draining_pid)
         if draining_state == "cloudflared" and not runtime.stop_pid(draining_pid, timeout=8):
@@ -5320,15 +5323,22 @@ def _finish_reconciled_recovery(
 
 
 def _reconcile_orphan_candidate() -> bool:
-    """Return False to retry when optional settings cannot establish ownership."""
+    """Return False to retry when ownership or an unreadable PID remains unresolved."""
 
     with _connector_lifecycle(timeout=0):
+        marker = _candidate_pid_path()
+        recorded_pid = _read_pid_file(marker)
         candidate = _state_connector("candidate")
         if not candidate or not isinstance(candidate.get("pid"), int):
-            candidate_pid = _read_pid_file(_candidate_pid_path())
-            if candidate_pid is None:
+            if recorded_pid is None:
                 return True
+            candidate_pid = recorded_pid
             candidate = {"pid": candidate_pid}
+            # A crash can leave only the PID file written at spawn.
+            try:
+                candidate['started_at'] = marker.stat().st_mtime
+            except OSError:
+                pass
         else:
             candidate_pid = int(candidate["pid"])
         candidate_state = _cloudflared_pid_state(candidate_pid)
@@ -5345,9 +5355,11 @@ def _reconcile_orphan_candidate() -> bool:
                 owned = journal.owns_pin_replica(V2Config.load(), candidate['pin_attempt'])
             if owned is None:
                 return False  # preserve both slots; ordinary monitoring starts and retries next tick
-            if not owned:
+            if owned:
+                return True
+            if candidate_state != 'unknown':
                 _discard_candidate_connector(candidate_pid, grace_seconds=RECOVERY_DRAIN_SECONDS, expected_url=candidate['metrics_url'])
-            return True
+                return True
 
         if candidate_pid == active_pid:
             with _CONNECTOR_LOCK:
@@ -5361,6 +5373,24 @@ def _reconcile_orphan_candidate() -> bool:
             _finish_reconciled_recovery("improved")
             return True
 
+        if candidate_state == 'unknown':
+            if not _recorded_connector_pid_is_newer(candidate, candidate_pid):
+                if not _unknown_connector_timed_out('candidate', candidate, active_pid):
+                    return False
+                logger.warning('Releasing unidentifiable orphan Tunnel candidate without signalling pid=%s', candidate_pid)
+            with _CONNECTOR_LOCK:
+                if _state_connector('candidate') is not None:
+                    _replace_state_connector('candidate', None)
+                if recorded_pid == candidate_pid:
+                    marker.unlink(missing_ok=True)
+            if recorded_pid is not None and recorded_pid != candidate_pid:
+                return False  # a different marker needs its own reconciliation
+            _finish_reconciled_recovery('failed')
+            return True
+
+        if 'unknown_since' in candidate:
+            candidate.pop('unknown_since')
+            _replace_state_connector('candidate', candidate)
         if candidate_state == "cloudflared" and active_state != "cloudflared":
             if active_state == "unknown":
                 logger.warning("Preserving orphan Tunnel candidate because active process identity is unknown")
@@ -5394,9 +5424,6 @@ def _reconcile_orphan_candidate() -> bool:
             if not runtime.stop_pid(candidate_pid, timeout=8):
                 logger.warning("Could not stop orphan Tunnel candidate pid=%s", candidate_pid)
                 return True
-        elif candidate_state == "unknown":
-            logger.warning("Preserving orphan Tunnel candidate with unknown process identity pid=%s", candidate_pid)
-            return True
 
         with _CONNECTOR_LOCK:
             if _state_path().exists():

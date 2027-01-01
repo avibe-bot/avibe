@@ -559,7 +559,7 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
     """Read the durable hold, never caller-supplied Message metadata."""
     completed_no_write = False
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
-        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
+        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND or event.get("model_arrived"):
             return None
         if event.get("kind") == "start":
             receipt = event.get("receipt") or {}
@@ -582,6 +582,17 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
 def requires_explicit_start_retry(delivery: dict[str, Any]) -> bool:
     """An unwritten permanent failure stays queued until its owner retries it."""
     return explicit_start_retry_receipt(delivery) is not None
+
+
+def waits_for_a_model(delivery: dict[str, Any]) -> bool:
+    """Words refused only because their chat had no model. Those of an older Avibe lack the mark and wait for Send now."""
+    receipt = explicit_start_retry_receipt(delivery)
+    return receipt is not None and receipt.get("until_a_model") is True
+
+
+def model_had_arrived(delivery: dict[str, Any]) -> bool:
+    """Whether it has gone by itself for a model before. Refused again, it only goes on waiting: its sender has been told."""
+    return any(event.get("model_arrived") for event in _history(delivery.get("delivery_history_json"))["events"])
 
 
 def consecutive_prewrite_start_failures(delivery: dict[str, Any]) -> int:
@@ -826,6 +837,8 @@ def _fifo_candidates(
                 return
             continue
         if waiting_for_external_input(row):
+            if automatic and current_parked_carry(row).get("model_arrived"):
+                break  # Words that waited for a model are about to go. Nothing written after them goes first.
             # Ordinary parked carries still need fresh work to release them.
             # A route hold instead has its own recovery owner and keeps its place.
             if automatic and not behind_outage and outage_route(conn, row) is not None:
@@ -1078,6 +1091,10 @@ def _delivery_payload_from_snapshot(
         "state": row.get("state"),
         "requires_explicit_retry": retry_receipt is not None,
         "retry_reason": retry_receipt.get("reason") if retry_receipt is not None else None,
+        # It goes by itself once its chat has a model, and until it has gone: another chat may be first, and be refused.
+        **({"waits_for_model": True} if row.get("state") == "queued" and (
+            (current_parked_carry(row) or {}).get("model_arrived") if retry_receipt is None else retry_receipt.get("until_a_model")
+        ) else {}),
         "created_at": row.get("submitted_at"),
         "submitted_at": row.get("submitted_at"),
         "updated_at": row.get("updated_at"),
@@ -2031,6 +2048,11 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
+        elif (turn["backend"] == "claude" and receipt.get("restart_streak")
+              and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
+            # The first bind after rotation owns a new wire input and writer.
+            # A duplicate bind within that generation may not change either.
+            receipt["run_route"] = dict(execution)
         else:
             receipt.setdefault("run_route", dict(execution))
     bound = cas_turn(
@@ -2057,17 +2079,45 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
 def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
-    try:
-        receipt = json.loads(str(turn.get("start_receipt_json") or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+    return _json_object(turn.get("start_receipt_json"))
+
+
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    if turn.get("backend") != "claude" or turn["state"] != "active":
+        return None
+    since = _start_receipt(turn).get("leftover_since")
+    return since if isinstance(since, str) and since else None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt["leftover_since"] = leftover_since(turn) or utc_now_iso()
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
+
+
+def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
+    """The first input of a new conversation learns its thread at SDK init."""
+    turn = get_turn(conn, turn_id)
+    if not turn or turn["backend"] != "claude" or turn["state"] != "active":
+        return
+    receipt = _start_receipt(turn)
+    route = receipt.get("run_route")
+    if (not primary or not thread or not isinstance(route, dict) or route.get("claude_input") != primary
+            or route.get("thread_id") or not route.get("claude_writer")):
+        return
+    route["thread_id"] = thread
+    cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+             values={"start_receipt_json": _canonical_json(receipt)})
 
 
 def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:
@@ -2113,7 +2163,8 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    keys = (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since")
+    return {key: receipt[key] for key in keys if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2141,6 +2192,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,
@@ -3267,6 +3319,8 @@ def current_parked_carry(delivery: dict[str, Any]) -> dict[str, Any] | None:
         if event.get("kind") == TURN_CARRY_RELEASE_KIND:
             return None
         if event.get("kind") == TURN_CARRY_HISTORY_KIND:
+            if event.get("model_arrived") and requires_explicit_start_retry(delivery):
+                return None  # It went for that model, and its start was refused since. That hold owns it now.
             return event if event.get("wait_for_input") else None
     return None
 
@@ -3363,8 +3417,21 @@ def no_automatic_unknown_start_replay(delivery: dict[str, Any], turn_id: str) ->
     return is_outage_trial(delivery, turn_id) or is_outage_action_delivery(delivery)
 
 
-def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved") -> None:
-    """Transfer a new caller notice to the very same held-input lane."""
+def release_to_a_model(conn: Connection, delivery: dict[str, Any], route: tuple[str, str] | None) -> None:
+    """Its chat has a model now. Behind the Model Hub it joins what is held for that route; else it is an ordinary input."""
+    if route is not None:
+        park_outage_action_delivery(conn, delivery["id"], route, state="queued", model_arrived=True)
+    elif cas_delivery(
+        conn, delivery["id"], expected_version=int(delivery["version"]), expected_states=("queued",),
+        values={}, history_event={"kind": "queue", "reason": "model_arrived", "model_arrived": True},
+    ) is None:
+        raise RuntimeError("Waiting input lost its place")
+
+
+def park_outage_action_delivery(
+    conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved", model_arrived: bool = False,
+) -> None:
+    """Transfer a new caller notice, or words whose model has arrived, to the very same held-input lane."""
     row = get_delivery(conn, delivery_id)
     episode = mark_outage_route_waiting(conn, route)
     updated = cas_delivery(
@@ -3373,6 +3440,7 @@ def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple
             "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
             "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route), "outage_episode": episode,
             **({"quota_wait": True} if row.get("dedupe_key") == f"quota:{row['session_id']}" else {}),
+            **({"model_arrived": True} if model_arrived else {}),
         },
     )
     if updated is None:

@@ -116,6 +116,41 @@ already delivered. Do not submit the original prompt on restart.
   Validate the real service with synthetic work on a managed restart and a
   killed controller. Count the effect at the command, not from a tool request.
 
+## Claude Code: continue only after the original writer has exited
+
+A controller loss can leave a Claude writer alive through the next service
+start. It can finish the command, record the result and even write the answer.
+Record its process identity with the primary input. A warm child of this
+same service is not a leftover; keep the usual stale-runtime release. While
+a previous service's writer is verified alive, keep the Turn open across
+restarts. Recheck without signaling.
+Expose the time the hold began in the running Session's turn state, not as a
+chat message. Notify the queue on each transition, including a continuation
+that does not end the Turn. Retry timed-out reads after 5, 30 and 120 seconds.
+An unverifiable writer takes the existing path: look for the exact final,
+otherwise interrupt and release queued work. Never continue that Turn.
+
+A deliberate Stop pins the original Turn and attempt. Verify the writer's
+birth, launch marker and old controller's absence before signaling. Capture
+only marked commands under this writer since this input, excluding earlier
+servers and their children. Check inside a pidfd where Python supports it
+on Linux, or an opened handle on Windows. On macOS and Linux Python builds
+without pidfd support, check immediately before the PID signal; the check and
+signal are not atomic. Save command identities first; until all have exited,
+a failed Stop cannot authorize a second writer. Test reuse on all
+three paths, the writer exiting during Stop, and two concurrent presses.
+
+Take the exact final first. Otherwise only an unambiguous unfinished
+primary chain may authorize a single fenced continuation. Never infer this
+from a missing final: an error, a later input, a possible answer or a damaged
+chain all lack finals too. Preserve the route, queue, speech and restart rules
+above. Older receipts still allow exact final recovery, not continuation.
+
+Test truncated chains separately from final recovery, then exercise live,
+unknown and recycled process identities, route changes, later input, Stop
+and repeated dispatch loss. Check a managed cut with the real CLI.
+Count the command's own effects separately from answers and Run settlement.
+
 ## Remaining seams
 
 1. Reopen only the original conversation with the original Agent, folder, model

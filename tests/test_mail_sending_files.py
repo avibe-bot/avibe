@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from core import mail_files, mail_goes_up, mail_goes_up_lane, mail_sending
+from core import mail, mail_files, mail_goes_up, mail_goes_up_lane, mail_sending
 from core.mail_store import Answer
 from storage import models
 from tests.mail_files_double import Files
@@ -62,6 +62,34 @@ def _press(out, send=True):
 def _work(out):
     with out.homes.use("Two").engine.connect() as conn:
         return conn.scalars(select(models.mail_friend_work.c.slot).filter_by(kind=mail_goes_up.KIND)).all()
+
+
+def test_no_file_is_summed_while_the_one_writer_is_held(large, monkeypatch):
+    """25 MB three times over is a tenth of a second on a fast computer, and everybody else who writes stands behind it."""
+    import hashlib
+    from contextlib import contextmanager
+
+    held, summed, real, opens = [], [], hashlib.sha256, mail.MailStore._connection
+
+    @contextmanager
+    def connection(self, *args, **more):
+        with opens(self, *args, **more) as conn:
+            held.append(1) if more.get("write") else None
+            try:
+                yield conn
+            finally:
+                held.pop() if more.get("write") else None
+
+    def sha256(data=b"", **more):
+        if held and len(data) > 50_000:
+            summed.append(len(data))
+        return real(data, **more)
+
+    one = large.file()
+    monkeypatch.setattr(mail.MailStore, "_connection", connection)
+    monkeypatch.setattr(hashlib, "sha256", sha256)
+    assert large.send(one)[0] == 0
+    assert not summed
 
 
 def test_the_files_go_up_first_and_then_the_mail_once_with_all_of_them(large):

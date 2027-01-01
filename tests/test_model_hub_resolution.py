@@ -2786,6 +2786,9 @@ def test_inventory_mutations_keep_refresh_and_save_failure_contracts(
     assert response_source["adopted_by"] == [
         {"backend": "claude", "menu_model": model}
         for model in (["claude-opus-4-6", "opus", "opus[1m]"] if discovered else ["claude-opus-4-6"])
+    ] + [
+        # No public catalog here: Vibey starts on the model the built-in menus know.
+        {"backend": "vibey", "menu_model": "claude-opus-4-6"} for _ in discovered[:1]
     ]
     persisted_projection = {
         key: value

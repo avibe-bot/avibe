@@ -10187,6 +10187,7 @@ def direct_rendezvous():
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_dial_faults(payload.get("dial_faults"))
+    rendezvous_state.log_memory_returns(payload.get("memory_returns"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -14235,6 +14236,8 @@ def _session_runtime_projection(
         "pending_activity_output_count": pending_output_count,
         "connection": raw_connection,
     }
+    if not shared_bot and foreground == "running" and isinstance(payload.get("leftover_since"), str):
+        projection["leftover_since"] = payload["leftover_since"]
     backend = str(payload.get("backend") or "").strip()
     if backend:
         projection["backend"] = backend

@@ -128,6 +128,8 @@ _ENGINE_ROUTINE_DRAIN_SECONDS = 30.0
 # requests until the running ones have ended; after an update that would be every conversation of everybody.
 _ENGINE_QUIET_MOMENT_SECONDS = 240.0
 _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
+# How often the list of engines is read. It is most of the time in which a bad engine goes on serving after it is taken back.
+_ENGINE_LOOK_SECONDS = (240.0, 360.0)
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
 # names each one answers to on the way through it:
@@ -1872,7 +1874,7 @@ class CLIProxyEngineAdapter:
                 await self._reconcile_engine(explicit=False)
                 if self.predecessor_serves:
                     await self._succeed_predecessor()
-                delay = random.uniform(720, 1080)
+                delay = random.uniform(*_ENGINE_LOOK_SECONDS)
                 if self.lifecycle._status.get("state") == "deferred":
                     delay = 300
             except asyncio.CancelledError:

@@ -804,6 +804,11 @@ published wheel, compares every byte, and accepts it only beside a newer release
 target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
 they may, so nobody moves to the older one by himself.
 
+Every published list has its withdrawal ready as a draft PR: the next sequence, the newest engine in `revoked`, the older
+one left in `releases`. Make it anew whenever the list changes. To take the engine back it is merged as it is, without a
+new head; `issued_at` is only a record. An Avibe that is running reads the list every 4 to 6 minutes (3.3.0 and older: every
+12 to 18), lets answers finish for at most 5 minutes, and fetches the older engine if it did not bring it along.
+
 One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
 the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
 therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.
@@ -824,8 +829,9 @@ at both download sources; a withdrawn archive need not be available. The asset g
 backs up the packaged engine and current installable releases, not retired non-bundled
 archives. Offline clients learn of a withdrawal when they next receive the index.
 
-The master workflow checks installable bytes before signing. The signer and writer run
-on separate hosted runners. Only the signer can use the channel signing key; only the
+The master workflow checks installable bytes before signing. Other merges may land while it
+waits for the signature: signer and writer stop only if `master` has another list, trust root
+or publishing code (`RESTS_ON`) by then. The signer and writer run on separate hosted runners. Only the signer can use the channel signing key; only the
 writer upload step gets mirror credentials. The writer authenticates the origin, rejects
 stale or conflicting payloads, and replaces the object only if its ETag still matches
 (or the object is absent). An identical payload only needs readback, never another PUT.

@@ -483,6 +483,23 @@ async def emit_replayed_backend_failure(
     await emit_output(controller, context, AgentError(visible, output=notification, delivery=delivery))
 
 
+def _his_own_words(controller: Any, context: Any) -> str | None:
+    """"first" or "again" when a person sent the input of this Turn, by the judgement that lets it go by itself later."""
+    from storage.message_deliveries import get_delivery, model_had_arrived, sent_by_person
+
+    delivery_id = (getattr(context, "platform_specific", None) or {}).get("delivery_id")
+    turns = getattr(controller, "session_turns", None)
+    if not delivery_id or turns is None:
+        return None
+    try:
+        with turns._sqlite_engine().connect() as conn:
+            row = get_delivery(conn, str(delivery_id))
+            return None if row is None or not sent_by_person(conn, row) else "again" if model_had_arrived(row) else "first"
+    except Exception:  # The notice itself must not be lost for a sentence in it.
+        logger.warning("Could not read whose input a notice is about", exc_info=True)
+        return None
+
+
 async def emit_backend_failure(
     controller: Any,
     context: Any,
@@ -524,9 +541,11 @@ async def emit_backend_failure(
     from core.message_context import resolve_context_platform
     from modules.agents.model_hub import (
         MODELS_NEXT_STEP,
+        SUPPLY_REFUSAL_RETRY_REASON,
         is_model_hub_refusal,
         models_next_step_text,
         refusal_fixed_in_models,
+        said_in_a_topic,
         turn_refusal,
     )
 
@@ -629,6 +648,15 @@ async def emit_backend_failure(
         payload = dict(context.platform_specific or {})
         payload.pop("delivery_override", None)
         notice_context = replace(context, platform_specific=payload)
+
+    held = prewrite_failure_evidence(context)
+    if (held.get("until_a_model") and held.get("reason") == SUPPLY_REFUSAL_RETRY_REASON and not said_in_a_topic(context)
+            and (told := await asyncio.to_thread(_his_own_words, controller, context))):
+        # In a topic it is given back as not sent instead: nobody would see it wait there.
+        if told == "again":  # Nothing has changed for him since the first notice, and the strip goes on saying it.
+            await settle_terminal_failure(failure_id)
+            return False
+        visible = i18n_t("errors.sentOnceThereIsAModel", _controller_language(controller), refusal=visible)
 
     # A Model Hub refusal whose fix is in Models ends with where to make it. The Workbench
     # draws notices as plain text, so it gets the step as data and renders its own link;
