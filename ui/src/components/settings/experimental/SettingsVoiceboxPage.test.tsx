@@ -254,6 +254,25 @@ describe('voice hardware settings', () => {
     expect(screen.getByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed)).toBeTruthy();
   });
 
+  it('takes no second press until the status is read again, so a late answer cannot cover a newer one', async () => {
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<Response>((resolve) => { release = () => resolve(answer(installed())); });
+    routeApi({
+      [`GET ${BASE}`]: () => (reads++ === 0 ? answer(installed()) : held as never),
+      [`POST ${BASE}/listener`]: () => answer({ ok: false, error: 'listener_unconfirmed' }, 504),
+    });
+    await renderPage('owner');
+    const turnOn = () => screen.getByRole('button', { name: 'Turn on' }) as HTMLButtonElement;
+    await waitFor(() => expect(turnOn().disabled).toBe(false));
+    fireEvent.click(turnOn());
+    await screen.findByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect([reads, turnOn().disabled]).toEqual([2, true]);
+    release();
+    await waitFor(() => expect(turnOn().disabled).toBe(false));
+  });
+
   it.each([
     ['caller_unverified', 'callerUnverified'],
     ['listener_not_desired', 'listenerNotDesired'],
