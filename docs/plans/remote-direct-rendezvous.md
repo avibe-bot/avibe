@@ -180,6 +180,36 @@ A ready rendezvous answer also carries `client.sign_in` for a registered session
 
 Tests, in `tests/test_direct_rendezvous.py`: `test_the_public_road_says_whether_a_remembered_endpoint_key_is_still_published`, `test_an_instance_that_publishes_nothing_says_not_now_and_never_no`, `test_the_direct_ingress_never_confirms_itself`, `test_a_malformed_question_is_no_answer`, `test_nobody_elses_asking_costs_an_answer_and_each_address_has_its_own_budget`, `test_a_ready_answer_names_the_sign_in_by_an_opaque_tag`; in `tests/test_direct_lasting_admission.py`: `test_an_answer_that_says_lasting_names_its_sign_in_in_the_same_answer`.
 
+## 6b. Reading ahead of the yes
+
+A path dialled from memory carries nothing before the instance has said yes for its endpoint in that stay (section 6a). The dial takes about a tenth of a second at home; the yes travels by the public name and takes a second or more, longer than the page holds its first requests on a return. So within a short window a path that stands may carry the page's **reads** before the yes, and nothing else.
+
+**The rule** (`DirectReadAhead`, iPhone App from `direct` version 4). A return may read ahead when all of these hold:
+
+- **The chain.** The stay before ended with a path to this very endpoint carrying on a yes of that stay, and the App's process has lived since. Nothing of it is stored: after a restart of the App or the phone there is no window. A stay in which nothing carried, or which ended while a path still read ahead, breaks the chain.
+- **The time.** The public name's own last yes for that endpoint is younger than 10 minutes, on a clock that goes on while the phone sleeps and that nobody sets. A rendezvous answer that named the endpoint does not count for this.
+- **The endpoint.** The dial reached it: its own key in the handshake, as for every dial.
+- **The stores.** The page's stores are clean under a sign-in the public name gave (section 6a, `client.sign_in`). Stores that are not clean open no window, then or at the next return.
+- **The page holds its writes.** The page said so with its `direct.status` call (docs/plans/ios-app.md, `direct` version 4), the App still holds that call's answer for this return, and at least 300 ms of the page's hold are left. The App's listener carries the page's connection as it is and cannot tell a read from a write: only the page can hold them.
+- **At once.** The path stands within 300 ms of its dial. Until then the return's rendezvous request waits: it is made inside the page and would travel over that path.
+
+Then the path is reported usable with the yes owed. The page is told `preferred: "direct"` with `yes: "owed"`, lets its reads go and holds everything else. What the App sends by itself (the device channel, health values) waits as it does for a held path, no load of the page is started, and no rendezvous request is made.
+
+**It ends** at the first of:
+
+- **The yes.** The path carries everything; the page is told by a newer status without `yes`, and the rendezvous request that waited is made.
+- **A no.** As for any path that carried (section 6a): forgotten, closed, the page's stores cleaned and the page opened anew by the public name. What the page held goes nowhere.
+- **Three seconds without either.** The path is closed, as after a loss, and the rendezvous is asked by the public name. Nothing is forgotten: it was no word of the instance's. What the page held goes by the public name.
+- **The page calls again without its word**, the background, another selection, a loss of the path.
+
+The public name is asked at the same moment as always; the window changes when the path begins to carry, not what is asked.
+
+**What it does not hold against.** The holding is done by the page, and the page's code comes from the instance. Within the window the computer at the remembered endpoint answers the page's reads; it learns that the phone came back, from which address, and what the page asks for, and it can show its own copy for that time. It does not get what the page holds. A computer whose software was changed inside those ten minutes can serve code in answer to a read the page itself starts; the App starts no load meanwhile.
+
+The instance's side is unchanged. A return that read ahead says so in its `memory_returns` row (`word: "ahead"`).
+
+Tests: `DirectHomeMemoryTests` ("Reading ahead of the yes": the rule alone), `DirectIrohTransportTests` (the same heading), `DirectPathControllerTests` (the same heading), `DirectPathAppTests.testDirectStatusIsVersionFourTakesThePagesWordAndNothingElse`.
+
 ## 7. Phase 1 and Phase 2
 
 - **Phase 1** publishes the endpoint (`DirectRendezvous.publish`) when the transport starts and whenever its addresses change, withdraws it with a reason when the transport stops, and enforces admission (`is_admitted`).
