@@ -101,15 +101,15 @@ class RestartResumeCoordinator:
 def restart_line(steps: tuple[str, ...] | None, at: datetime, running: frozenset[str] | None = frozenset()) -> str:
     from core.agent_input import format_harness_time
 
-    fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () and running is not None else "")
+    fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () else "")
     fact += f"; it is back since {format_harness_time(at)}."
-    if running is None:
-        fact += " Which step was running then is not known: a command may still run."
-    elif steps is None:
+    if steps is None:
         fact += " Which step was running then is not known: a command may have taken effect."
     elif steps:
+        if running and any(steps.count(name) != 1 for name in running):
+            running = None
         for live in (False, True):
-            group = [name for name in steps if (name in running) == live]
+            group = [name for name in steps if (running is not None and name in running) == live]
             if len(group) == 1:
                 verb = "is still running" if live else "was running then"
                 fact += f" {group[0]} {verb}; it may have taken effect even if it is marked as aborted."
@@ -117,6 +117,8 @@ def restart_line(steps: tuple[str, ...] | None, at: datetime, running: frozenset
                 names = ", ".join(group[:-1]) + " and " + group[-1]
                 verb = "are still running" if live else "were running then"
                 fact += f" {names} {verb}; they may have taken effect even if they are marked as aborted."
+    if running is None and steps is not None:
+        fact += " A command may still be running."
     return f"[Harness: {fact} This is not a new request: the work goes on from here]"
 
 

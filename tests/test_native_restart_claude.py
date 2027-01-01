@@ -159,8 +159,8 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
         fact = cut.starts[0][1]
         assert "sink.py" not in fact and "完成剩余工作" not in fact
         assert ("python3 is still running" in fact) == (case == "live_tool")
-        assert ("a command may still run" in fact) == (case == "unreadable_birth")
-        if case not in ("live_tool", "unreadable_birth"):
+        assert ("A command may still be running." in fact) == (case == "unreadable_birth")
+        if case != "live_tool":
             assert "python3 was running then" in fact
         assert not _notices(cut.engine, cut.session_id)
         if case == "repeat":
@@ -194,6 +194,28 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
     else:
         assert all("[Harness: Avibe stopped" not in text for _, text in cut.starts)
         assert len(_notices(cut.engine, cut.session_id)) == 1
+
+
+@pytest.mark.parametrize("steps, running, expected", [
+    (("python3",), {"python3"}, "python3 is still running; it may have taken effect even if it is marked as aborted."),
+    (("python3",), None, "python3 was running then; it may have taken effect even if it is marked as aborted. "
+                         "A command may still be running."),
+    ((), None, "A command may still be running."),
+    (("python3", "python3"), {"python3"}, "python3 and python3 were running then; they may have taken effect even if "
+                                          "they are marked as aborted. A command may still be running."),
+])
+def test_cut_fact_retains_effect_warning_when_the_live_command_is_unclear(steps, running, expected):
+    # A name shared by two commands can't prove that both survived.
+    from datetime import datetime, timezone
+    from core.restart_resume import restart_line
+
+    now = datetime(2026, 12, 28, 3, 0, 1, tzinfo=timezone.utc).astimezone()
+    stamp = now.isoformat(sep=" ")[:19] + " UTC" + now.isoformat()[-6:]
+    where = "" if steps else " between two steps"
+    assert restart_line(steps, now, frozenset(running) if running else None) == (
+        f"[Harness: Avibe stopped and cut this work off{where}; it is back since {stamp}. {expected} "
+        "This is not a new request: the work goes on from here]"
+    )
 
 
 def test_init_may_bind_only_the_accepted_input_once(isolated_state, tmp_path, monkeypatch):
