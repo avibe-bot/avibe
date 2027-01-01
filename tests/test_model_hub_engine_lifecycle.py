@@ -1182,6 +1182,39 @@ def test_interrupted_activation_recovery_restores_explicit_run_intent_only(tmp_p
     assert value["health"] == ("confirmed" if run_intent else "preflight_only")
 
 
+def _cut_off(owner, old, candidate, reason="package"):
+    """The machine went while this engine was being started after an update. Then Avibe starts again."""
+    value = owner.journal.load()
+    value["pending"] = {"id": "b" * 32, "old": old, "candidate": candidate, "run_intent": True, "reason": reason}
+    owner.journal.save(value)
+    owner.supervisor.running = None
+    owner.recover()
+    return owner.journal.load()
+
+
+def test_two_hard_ends_with_good_work_between_them_do_not_lock_the_only_engine(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    for _ in range(3):
+        value = _cut_off(owner, only, only)
+        assert value["active"] == only and value["blocked"] is None and not value["quarantine"]
+        assert supervisor.running == only and not value["interrupted"]
+
+
+@pytest.mark.parametrize("worked_between", [True, False])
+def test_an_engine_that_is_cut_off_twice_in_a_row_is_left_alone(tmp_path, monkeypatch, worked_between):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, _signer, _manifest, _envelope = signed_candidate(owner, tmp_path)
+    before, new = baseline["generation"], candidate.document()
+    assert _cut_off(owner, before, new, "update")["interrupted"] == {candidate.asset_release_tag: 1}
+    if worked_between:
+        owner.activate(candidate)
+        assert not owner.journal.load()["interrupted"]
+    value = _cut_off(owner, before, new, "update")
+    assert (candidate.asset_release_tag in value["quarantine"]) is not worked_between
+    assert supervisor.running == before and value["blocked"] is None
+
+
 @pytest.mark.parametrize("boundary", ["intent", "launch", "commit"])
 @pytest.mark.parametrize("visible", [False, True])
 def test_every_transaction_write_failure_fences_later_actions_and_applied_status(tmp_path, monkeypatch, boundary, visible):
