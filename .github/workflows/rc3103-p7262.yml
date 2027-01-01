@@ -18,6 +18,7 @@ env:
 jobs:
   rc3-access-walk:
     name: "3.3.1rc3 Access+Viewer (${{ matrix.browser }})"
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:

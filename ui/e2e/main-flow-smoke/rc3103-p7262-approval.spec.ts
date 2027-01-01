@@ -87,6 +87,11 @@ async function fillProvisionCard(page: Page, reqId: string, secretValue: string)
   const valInput = dlg.getByRole('textbox', { name: /^(值|Value)$/i }).first();
   await expect(valInput, 'VaultSecretDialog must show textbox 值/Value').toBeVisible({ timeout: 10_000 });
   await valInput.fill(secretValue);
+  // Provision cards default to Protected tier (needs Passkey); pick Standard tier so headless browser seals via avault!
+  const stdBtn = dlg.getByRole('button', { name: /标准档|Standard/i }).first();
+  if ((await stdBtn.count()) > 0 && (await stdBtn.isVisible())) {
+    await stdBtn.click();
+  }
   const saveBtn = dlg.locator('button[type="submit"]').first();
   await expect(saveBtn).toBeEnabled({ timeout: 30_000 });
   await saveBtn.click();
