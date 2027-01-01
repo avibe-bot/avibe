@@ -563,12 +563,16 @@ devices, or run out), its page asks for the instance's `/auth/login`. That leads
 to avibe.bot, which the Workbench view never shows, so the shell refuses it and
 asks the instance itself. Only its refusal counts; while it gives no answer it is
 asked again. Then the windows opened from that Workbench close, the instance list
-covers it and this computer's Workbench replaces it, and the instance is opened
-again as if chosen from the list, at the page it was on. Text typed there and not
-saved yet is handed from the old view's store to the new one, for the same
-instance and account only. An account that ended as well ends at the app's
-sign-in, and that text goes with it. An instance that refuses the new sign-in within a
-minute is not opened a second time by itself; the list offers Retry.
+covers it and it is destroyed, and the instance is opened again as if chosen from
+the list, at the page it was on. Nothing stands behind the list meanwhile; going
+back, or a failed opening, puts this computer's Workbench there. Text typed in the
+old page and not saved yet is handed from its store to the new one's, for the same
+instance and account only. The new sign-in shows the instance the old session's
+cookie, as a browser would, so that an owner's sign-out of it can still end the
+account's sign-in. Only avibe.bot's own answer signs the account out here; that
+leads to the app's sign-in, and the typed text goes too. An instance that refuses
+the new sign-in within a minute is not opened a second time by itself; the list
+offers Retry.
 
 ## Product packages
 

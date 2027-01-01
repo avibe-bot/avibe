@@ -15,7 +15,7 @@ use super::{
     enrollment::EnrollmentFlow,
     loopback::CallbackCopy,
     protocol::*,
-    selection::{Recheck, Selection},
+    selection::{Recheck, Selection, SESSION_COOKIE},
     storage::{ConnectionRecord, ConnectionStore, Credentials, InstanceRecency},
     transport::{Epoch, NativeRendezvous, NativeSession, Transport},
 };
@@ -1032,7 +1032,9 @@ impl Coordinator {
                 }
                 let (instance, origin) =
                     Selection::find(&mut working.account, &mut working.state, &instance_id).await?;
-                if let Some(selection) = self.resume(working, &instance, &origin, epoch).await? {
+                let mut ended = None;
+                let resumed = self.resume(working, &instance, &origin, epoch, &mut ended).await?;
+                if let Some(selection) = resumed {
                     working.state.connection.status = ConnectionStatus::Switching;
                     working.state.connection.pending = Some(selection.target()?);
                     working.state.consent = None;
@@ -1044,6 +1046,7 @@ impl Coordinator {
                             instance,
                             origin.clone(),
                             (self.device)(&instance_id, &origin),
+                            ended,
                             &mut working.state,
                             self.transport.clone(),
                             epoch.clone(),
@@ -1083,7 +1086,8 @@ impl Coordinator {
     /// The session this run kept for `instance` at `origin` (`kept.rs`), once
     /// the instance has said again that it is this account's there and may
     /// be read. `None` when there is none, or the instance refuses it (signed
-    /// out, expired, another account's, bound again): a new sign-in follows.
+    /// out, expired, another account's, bound again): a new sign-in follows,
+    /// and `ended` is the session cookie it refused.
     /// When the instance gives no answer that says either, the session stays
     /// kept and the opening fails, rather than signing in again.
     async fn resume(
@@ -1092,6 +1096,7 @@ impl Coordinator {
         instance: &Instance,
         origin: &url::Url,
         epoch: &Epoch,
+        ended: &mut Option<String>,
     ) -> Result<Option<Selection>, ClientError> {
         let Some(account) = working
             .state
@@ -1136,6 +1141,7 @@ impl Coordinator {
                 }
                 Recheck::Refused => {}
             }
+            *ended = kept.session().cookie_value(SESSION_COOKIE);
             let refused = self.kept.lock().expect("kept sessions").forget(&kept);
             sign_out_sessions(refused);
             return Ok(None);

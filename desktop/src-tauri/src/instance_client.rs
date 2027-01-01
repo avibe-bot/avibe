@@ -18,7 +18,10 @@ use avibe_runtime_host::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tauri::{AppHandle, Manager, Webview};
 use url::Url;
@@ -451,6 +454,8 @@ struct NativeView {
     views: Arc<Mutex<Views>>,
     /// What an ended sign-in left for the next opening of its instance.
     resume: Mutex<Option<Resume>>,
+    /// The instance list could not cover an ended document (`leave_signed_out`).
+    list_missing: AtomicBool,
 }
 /// Of one instance and one account, in memory only, and gone once it is used
 /// or the account is signed out.
@@ -900,6 +905,7 @@ pub fn attach(
         navigation: Mutex::new(None),
         views: Arc::new(Mutex::new(Views::default())),
         resume: Mutex::new(None),
+        list_missing: AtomicBool::new(false),
     });
     #[cfg(any(target_os = "macos", windows))]
     app.manage(AccountPaste {
@@ -3109,7 +3115,13 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
             }
         }
         if let Some(candidate) = views.candidate.as_ref().filter(|view| view.label == label) {
-            return Some(candidate.allows_navigation(destination, &client.view.bundle));
+            let allowed = candidate.allows_navigation(destination, &client.view.bundle);
+            if !(allowed && candidate.disposable && destination.path() == SIGN_IN_PATH) {
+                return Some(allowed);
+            }
+            drop(views);
+            opening_signed_out(app, &client, label, destination);
+            return Some(false);
         }
         if views.runtime.as_ref().is_none_or(|view| view.label != label) {
             return None;
@@ -3131,6 +3143,28 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
         return Some(own);
     }
     None
+}
+
+/// A view still being opened asks for the sign-in page. Before its first page
+/// has loaded, the opening has failed, and says so now instead of waiting for
+/// that page. After it, the request is the page's only one and is followed.
+fn opening_signed_out(app: &AppHandle, client: &Client, label: &str, asked: &Url) {
+    let loading = {
+        let mut pending = client.view.navigation.lock().expect("navigation");
+        if pending.as_ref().is_some_and(|pending| pending.label == label) {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    match loading {
+        Some(loading) => {
+            let _ = loading
+                .completed
+                .send(Err(ClientError::new("instance_authorization_unavailable")));
+        }
+        None => sign_in_ended(app, label, asked),
+    }
 }
 
 /// The open instance's page asks for its sign-in page, which leads to avibe.bot
@@ -3183,6 +3217,17 @@ async fn follow_ended_sign_in(
             .filter(|runtime| runtime.label == label)
             .map(|runtime| runtime.window)
     };
+    // Shown already, and not yet published as the open one.
+    let opening = || {
+        let views = client.view.views.lock().expect("views");
+        views
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.label == label)
+    };
+    while opening() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     if open().is_none() {
         return Ok(());
     }
@@ -3206,7 +3251,7 @@ async fn follow_ended_sign_in(
         if open().is_none() {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let unsent = match app.get_webview(label) {
         Some(view) => unsent_text(&view).await,
@@ -3227,18 +3272,22 @@ async fn follow_ended_sign_in(
             place,
         });
     }
+    client.view.list_missing.store(false, Ordering::SeqCst);
     let result = client.coordinator.open_again(view).await;
+    let failed = result.as_ref().err().map(|error| error.code.as_str());
+    let missing = client.view.list_missing.swap(false, Ordering::SeqCst);
+    // Only what this recovery itself left without its page is given one.
     // Whoever chose something else meanwhile is where they want to be.
-    if !result.as_ref().is_err_and(|error| error.code == "stale_generation") {
-        let state = client.coordinator.state();
-        if state.account.status == AccountStatus::SignedOut {
-            present(app, "account");
-        } else if state.connection.committed.is_local()
-            && !client.view.presentation.lock().expect("presentation").account
-        {
-            // The list could not be opened before: what happened is told there.
-            present(app, "instances");
-        }
+    if matches!(failed, Some("signed_out" | "account_changed")) {
+        present(app, "account");
+    } else if missing
+        && failed != Some("stale_generation")
+        && client.coordinator.state().connection.committed.is_local()
+    {
+        present(app, "instances");
+    } else if let Err(error) = client.view.stand_behind_list().await {
+        // Going back builds it then (`restore`).
+        eprintln!("desktop local view behind the list: {}", error.code);
     }
     result
 }
@@ -3295,7 +3344,13 @@ fn place_after_sign_in(asked: &Url) -> Option<Url> {
         .query_pairs()
         .find_map(|(key, value)| (key == "next").then_some(value))?;
     let place = asked.join(&next).ok()?;
-    (next.starts_with('/') && place.origin() == asked.origin() && !place.path().starts_with("/auth/")).then_some(place)
+    let own = next.starts_with('/')
+        && place.origin() == asked.origin()
+        && place.username().is_empty()
+        && place.password().is_none();
+    // As the instance reads it: a place that leads to the sign-in again opens nothing.
+    let path = percent_encoding::percent_decode_str(place.path()).decode_utf8_lossy();
+    (own && !path.trim_start_matches('/').starts_with("auth/")).then_some(place)
 }
 
 /// Returns a retired role to `views.retired` on error, drop, or panic unless disarmed.
@@ -4064,34 +4119,57 @@ impl NativeView {
             return result;
         }
     }
-    /// Called with the windows lock. The list covers the ended document at once;
-    /// this computer's Workbench then takes its place, and is what the list
-    /// leads back to. The document goes whatever its windows or its store still
-    /// owe (`views.retired` keeps that), and also when the Workbench fails.
+    /// Called with the windows lock. The list covers the ended document, which
+    /// is then out of reach and destroyed, whatever its windows or its store
+    /// still owe (`views.retired` keeps that) and whoever chose what meanwhile.
+    /// Nothing stands behind the list until somebody goes back (`restore`) or
+    /// the opening that follows has ended (`stand_behind_list`): this computer's
+    /// Workbench may be slow or not there at all, and nothing here waits for it.
     async fn leave_signed_out(&self, owner: u64) -> Result<(), ClientError> {
         let locale = self.presentation.lock().expect("presentation").locale.clone();
         let list = account_url(&self.bundle, "instances", locale.as_deref()).ok_or_else(|| failure("account route"))?;
-        let covered = self
-            .open_account(self.presentation_epoch(owner)?, list, None, None)
-            .await
-            .is_ok();
-        let mut replaced = self.replace_local(owner, covered).await;
-        if replaced.is_err() {
-            let ended = self.views.lock().expect("views").runtime.take();
-            self.presentation.lock().expect("presentation").remote = None;
-            if let Some(ended) = ended {
-                if let Some(view) = self.app.get_webview(&ended.label) {
-                    let _ = view.hide();
-                }
-                let _ = self.retire_runtime(ended).await;
-                replaced = self.replace_local(owner, covered).await;
+        let covered = match self.presentation_epoch(owner) {
+            Ok(epoch) => self.open_account(epoch, list, None, None).await.is_ok(),
+            Err(_) => false,
+        };
+        let ended = self.views.lock().expect("views").runtime.take();
+        self.presentation.lock().expect("presentation").remote = None;
+        if let Some(ended) = ended {
+            if let Some(view) = self.app.get_webview(&ended.label) {
+                let _ = view.hide();
+            }
+            if let Err(error) = self.retire_runtime(ended).await {
+                eprintln!("desktop ended document: {}", error.code);
             }
         }
+        if covered {
+            return Ok(());
+        }
+        self.list_missing.store(true, Ordering::SeqCst);
+        self.replace_local(owner, false).await
+    }
+
+    /// The instance was not opened again and the list stays: this computer's
+    /// Workbench stands behind it, as behind any account page.
+    async fn stand_behind_list(&self) -> Result<(), ClientError> {
+        let _windows = self.windows.lock().await;
+        let client = self.app.state::<Client>();
+        let owner = client.coordinator.presentation_owner();
+        {
+            let views = self.views.lock().expect("views");
+            if views.runtime.is_some()
+                || views.account.is_none()
+                || !client.coordinator.state().connection.committed.is_local()
+            {
+                return Ok(());
+            }
+        }
+        self.replace_local(owner, true).await?;
         let views = &mut *self.views.lock().expect("views");
         if let (Some(account), Some(runtime)) = (views.account.as_mut(), views.runtime.as_ref()) {
             account.returning = Some((runtime.label.clone(), runtime.document));
         }
-        replaced
+        Ok(())
     }
     fn local_url(&self) -> Result<Url, ClientError> {
         if let Some(origin) = self.local_origin.lock().ok().and_then(|origin| origin.clone()) {
@@ -4426,7 +4504,7 @@ impl ClientView for NativeView {
                 resume
             });
         let resumed = resume.is_some();
-        let result = async {
+        let result: Result<(), ClientError> = async {
             let prepared = direct::prepare_opening(&self.app, instance_id, rendezvous, epoch.clone(), lan_deadline)
                 .await
                 .map(|route| (route, lan_deadline));
@@ -4453,7 +4531,13 @@ impl ClientView for NativeView {
             Ok(())
         }
         .await;
-        if result.is_err() {
+        if let Err(error) = &result {
+            if resumed && error.code != "stale_generation" {
+                // The place may be what fails: the next try opens the instance itself.
+                if let Some(resume) = self.resume.lock().expect("resumed instance").as_mut() {
+                    resume.place = None;
+                }
+            }
             self.discard_candidate().await?;
         }
         result
@@ -4472,7 +4556,12 @@ impl ClientView for NativeView {
             return self.leave_signed_out(owner).await;
         }
         if destination != RestoreDestination::Local {
-            self.views.lock().expect("views").check_return()?;
+            let views = self.views.lock().expect("views");
+            // An ended sign-in took what stood behind the page (`leave_signed_out`):
+            // going back is to this computer, and its Workbench is built below.
+            if !(target.is_local() && views.runtime.is_none()) {
+                views.check_return()?;
+            }
         }
         if let Some(runtime) = runtime_webview(&self.app) {
             let same = runtime.url().is_ok_and(|url| match &target {
@@ -4637,6 +4726,10 @@ mod tests {
             "javascript:alert(1)",
             "/auth/logout",
             "/x/../auth/login?next=/",
+            "/%61uth/login",
+            "/.//auth/login",
+            "//user:pass@one.avibe.bot/foo",
+            "/\\user:pass@one.avibe.bot/foo",
         ] {
             assert_eq!(place(elsewhere), None, "{elsewhere}");
         }

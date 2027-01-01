@@ -5298,8 +5298,20 @@ async fn an_ended_sign_in_is_made_again_after_its_document_was_left() {
             .skip(1),
     );
     f.http.replies.lock().unwrap().extend(replies);
+    let from = f.http.calls.lock().unwrap().len();
     open_again(&f).await.unwrap();
 
+    // As a browser's would: how the instance finds an owner's sign-out of this
+    // very session that still has to end the account's sign-in.
+    let (calls, cookies) = since(&f, from);
+    for (path, sent) in calls.iter().zip(&cookies) {
+        if matches!(path.as_str(), "/auth/login" | "/auth/callback") {
+            assert!(
+                sent.contains("__Host-vibe_remote_session=instance-only"),
+                "{path}: {sent}"
+            );
+        }
+    }
     assert_eq!(*f.view.destinations.lock().unwrap(), [RestoreDestination::SignedOut]);
     assert!(f.view.restored.lock().unwrap()[0].is_local());
     assert!(
@@ -5383,24 +5395,53 @@ async fn a_device_signed_out_from_the_list_ends_signed_out_of_the_account() {
     }
 }
 
-/// What stands between the app and the instance can answer 403 too. While the
-/// account is good nobody is signed out of it: the opening failed, with Retry.
+/// Only avibe.bot ends the account's sign-in. An instance, or what stands
+/// before it, can refuse at every step and say whatever it likes: the opening
+/// failed, with its Retry, and nobody is signed out.
 #[tokio::test(start_paused = true)]
-async fn a_refused_callback_alone_signs_nobody_out() {
-    let (f, session) = open_and_ended().await;
-    let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
-    let mut asked = selection(&session, "one", ended());
-    asked.truncate(3);
-    replies.extend(asked.into_iter().skip(1));
-    replies.push(("/auth/callback", Reply::Ready(response(403, json!("<html>"), None))));
-    replies.extend((0..3).map(|_| ("/api/mobile/session", ok(session.clone()))));
-    f.http.replies.lock().unwrap().extend(replies);
-    assert!(open_again(&f).await.is_err());
-    let state = f.client.state();
-    assert_eq!(state.account.status, AccountStatus::SignedIn);
-    assert!(!f.private.0.lock().unwrap().is_empty());
-    let failed = state.instance_switch.unwrap();
-    assert!(failed.instance_id == "one" && failed.retryable && failed.error_code.is_some());
+async fn nothing_an_instance_answers_signs_anybody_out_of_the_account() {
+    let says = |code: &str| json!({"error": code});
+    for (step, status, body) in [
+        ("kept", 503, says("signed_out")),
+        ("callback", 403, json!("<html>")),
+        ("callback", 403, says("signed_out")),
+        ("callback", 400, says("account_changed")),
+        ("readiness", 401, says("signed_out")),
+        ("readiness", 500, says("account_changed")),
+    ] {
+        let (f, session) = open_and_ended().await;
+        let answer = Reply::Ready(response(status, body.clone(), None));
+        let mut replies = vec![("/api/mobile/session", ok(session.clone()))];
+        if step == "kept" {
+            replies.push(("/api/session", answer));
+        } else {
+            replies.push(("/api/session", ended()));
+            let mut asked = selection(&session, "one", ended());
+            if step == "callback" {
+                asked.truncate(3);
+                asked.push(("/auth/callback", answer));
+            } else {
+                asked.pop();
+                asked.push(("/api/session", answer));
+            }
+            replies.extend(asked.into_iter().skip(1));
+            if step == "callback" && status == 403 {
+                replies.extend((0..3).map(|_| ("/api/mobile/session", ok(session.clone()))));
+            }
+        }
+        f.http.replies.lock().unwrap().extend(replies);
+        let code = open_again(&f).await.unwrap_err().code;
+        assert!(
+            !matches!(code.as_str(), "signed_out" | "account_changed"),
+            "{step} {status}"
+        );
+        let state = f.client.state();
+        assert_eq!(state.account.status, AccountStatus::SignedIn, "{step} {status} {body}");
+        assert!(!f.private.0.lock().unwrap().is_empty());
+        let failed = state.instance_switch.unwrap();
+        assert!(failed.instance_id == "one" && failed.retryable && failed.error_code.is_some());
+        assert!(f.http.replies.lock().unwrap().is_empty(), "{step} {status}");
+    }
 }
 
 /// New devices are confirmed first and this app is not: the list says so with
@@ -5454,8 +5495,11 @@ async fn a_sign_in_that_ends_at_once_again_is_not_made_in_a_circle() {
     open_again(&f).await.unwrap();
     let from = f.http.calls.lock().unwrap().len();
 
+    let account_good = || (0..4).map(|_| ("/api/mobile/session", ok(session.clone())));
+    f.http.replies.lock().unwrap().extend(account_good());
     open_again(&f).await.unwrap();
-    assert!(since(&f, from).0.is_empty());
+    // avibe.bot is asked about the account, the instance for nothing.
+    assert_eq!(since(&f, from).0, ["/api/mobile/session"; 4]);
     let state = f.client.state();
     assert!(state.connection.committed.is_local());
     let refused = state.instance_switch.unwrap();
@@ -5472,10 +5516,72 @@ async fn a_sign_in_that_ends_at_once_again_is_not_made_in_a_circle() {
     assert!(!f.client.state().connection.committed.is_local());
 }
 
+/// Signed out from the list within a minute of being signed in to again: the
+/// instance is not opened, and the account that ended with it is still noticed.
+#[tokio::test(start_paused = true)]
+async fn an_account_that_ends_right_after_an_opening_is_signed_out_too() {
+    for late in [false, true] {
+        let (f, session) = open_and_ended().await;
+        let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+        replies.extend(
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+                .into_iter()
+                .skip(1),
+        );
+        f.http.replies.lock().unwrap().extend(replies);
+        open_again(&f).await.unwrap();
+        if late {
+            let good = ("/api/mobile/session", ok(session.clone()));
+            f.http.replies.lock().unwrap().push_back(good);
+        }
+        let account_ended = Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/mobile/session", account_ended));
+        assert_eq!(open_again(&f).await.unwrap_err().code, "signed_out", "late: {late}");
+        let state = f.client.state();
+        assert_eq!(state.account.status, AccountStatus::SignedOut);
+        assert!(state.instance_switch.is_none());
+        assert!(f.private.0.lock().unwrap().is_empty());
+        assert!(f.http.replies.lock().unwrap().is_empty());
+    }
+}
+
+/// An opening that failed is not one that was just made: after the person's
+/// Retry opened it, the next end is followed like the first.
+#[tokio::test]
+async fn an_end_after_a_failed_opening_and_its_retry_is_followed() {
+    let (f, session) = open_and_ended().await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", Reply::Failure));
+    assert!(open_again(&f).await.is_err());
+    for retry in [true, false] {
+        let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+        replies.extend(
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+                .into_iter()
+                .skip(1),
+        );
+        f.http.replies.lock().unwrap().extend(replies);
+        if retry {
+            assert!(action(&f.client, ClientAction::RetryInstanceSwitch).await.ok);
+        } else {
+            open_again(&f).await.unwrap();
+        }
+        assert!(!f.client.state().connection.committed.is_local());
+    }
+    assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
 /// The view just opened can be refused before its own opening is finished. It
 /// is then told as such, and not opened once more; and an end that was noticed
 /// in an earlier view never leaves the one opened since.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_end_noticed_while_the_instance_is_just_being_opened_is_not_lost() {
     let (f, session) = open_and_ended().await;
     let first = f.client.committed_view_generation().unwrap();
@@ -5507,6 +5613,8 @@ async fn an_end_noticed_while_the_instance_is_just_being_opened_is_not_lost() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
+    let account_good = (0..4).map(|_| ("/api/mobile/session", ok(session.clone())));
+    f.http.replies.lock().unwrap().extend(account_good);
     release.send(()).unwrap();
     opening.await.unwrap().unwrap();
     refused.await.unwrap().unwrap();

@@ -21,7 +21,7 @@ use url::Url;
 /// Required to recognise the jar; the WebView store is consulted only when this
 /// one has stopped working, and only for the exact committed origin.
 const INSTANCE_COOKIES: [&str; 3] = [
-    "__Host-vibe_remote_session",
+    crate::instance_client::selection::SESSION_COOKIE,
     "__Host-vibe_oauth_device",
     "vibe_csrf_token",
 ];

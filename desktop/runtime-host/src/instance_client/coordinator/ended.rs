@@ -27,8 +27,12 @@ impl Coordinator {
         };
         // No longer the account's: opening it again says why.
         let Some(instance) = instance else { return Some(view) };
+        let open = || {
+            let now = self.inner.lock().expect("client state").update_session.clone();
+            now.is_some_and(|now| Arc::ptr_eq(&now, &session))
+        };
         let mut pause = Duration::from_secs(1);
-        loop {
+        while open() {
             let epoch = self.epoch();
             // The document's cookies, which its instance may have renewed
             // since, are the ones in question.
@@ -40,17 +44,15 @@ impl Coordinator {
             let mut asked = session.session();
             asked.fence(epoch);
             let answer = Selection::resumed(instance.clone(), asked).recheck(&self.state()).await;
-            let open = self.inner.lock().expect("client state").update_session.clone();
-            if open.is_none_or(|open| !Arc::ptr_eq(&open, &session)) {
-                return None;
-            }
             match answer {
+                _ if !open() => return None,
                 Recheck::Ready => return None,
                 Recheck::Refused => return Some(view),
                 Recheck::Unavailable(_) => sleep(pause).await,
             }
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
+        None
     }
 
     /// Leaves the instance of this committed view for this computer, so that
@@ -87,11 +89,12 @@ impl Coordinator {
             )
             .await;
         operation.settle(self.view.settle_retired().await.err());
-        let (owner, left) = left?;
-        left?;
+        // What could not be shown or written down on the way is told by the
+        // opening that follows, if it stands in its way at all.
+        let (owner, _) = left?;
         if just_opened {
             self.switch_refused(owner, instance_id, name);
-            return Ok(());
+            return self.account_still_signed_in(owner).await;
         }
         loop {
             let epoch = self.presentation_epoch(owner)?;
@@ -113,8 +116,33 @@ impl Coordinator {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
-            *reopened = Some((instance_id, Instant::now()));
-            return error.map_or(Ok(()), Err);
+            return match error {
+                Some(error) => Err(error),
+                None => {
+                    *reopened = Some((instance_id, Instant::now()));
+                    Ok(())
+                }
+            };
         }
+    }
+
+    /// Asks avibe.bot, which may hear of a sign-out at the instance a moment
+    /// after the instance refuses. An account that ended is signed out here.
+    async fn account_still_signed_in(&self, owner: u64) -> Result<(), ClientError> {
+        for seconds in [0, 1, 2, 4] {
+            sleep(Duration::from_secs(seconds)).await;
+            let request = ClientRequest {
+                version: 1,
+                request_id: "native-sign-in-ended".into(),
+                expected_generation: self.presentation_epoch(owner)?.value,
+                action: ClientAction::RefreshInstances,
+            };
+            if let Some(error) = self.request(request).await.error {
+                if matches!(error.code.as_str(), "signed_out" | "account_changed") {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 }

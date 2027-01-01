@@ -1536,6 +1536,8 @@ scenarios:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_popup_delayed_native_work_cannot_show_after_source_retirement
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_recovery_finalization_retires_an_approved_loading_remote_popup
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed
   - id: AUTH-SETUP-177
     name: Remote and embedded documents gain no Desktop local capability or account credentials
     status: gap

@@ -36,6 +36,8 @@ def account_native(tmp_path, request):
     local_document_release = threading.Event()
     version_document_entered = threading.Event()
     version_document_release = threading.Event()
+    sign_in_entered = threading.Event()
+    sign_in_release = threading.Event()
     policy = {"grant": "ok", "factor": False}
     identity = {"account": {"id": "synthetic-account", "email": "user@example.test"}, "instances": []}
 
@@ -128,6 +130,9 @@ def account_native(tmp_path, request):
                     status, value = 401, {"error": "signed_out"}
             elif path == "/auth/login":
                 host = headers["host"]
+                if policy.get("hold_sign_in"):
+                    sign_in_entered.set()
+                    assert sign_in_release.wait(timeout=25), "fixture sign-in not released"
                 status = 302
                 location = "https://avibe.bot/oauth/authorize?state=owned&redirect_uri=" + quote(f"https://{host}/auth/callback", safe="")
             elif path == "/api/desktop/instance-authorization":
@@ -210,6 +215,11 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                          else "<!doctype html><html><body>Isolated local Workbench</body></html>")
                 if options.get("apps"):
                     value = value.replace("</body>", '<img src="/fixture-load-blocker.gif"></body>')
+                if headers["host"] == "studio.avibe.bot" and policy.pop("ends_once_shown", None):
+                    # Good until this page has loaded, and ended before it is the open one.
+                    policy["sign_in_ended"] = True
+                    value = value.replace("</body>", "<script>addEventListener('load',()=>setTimeout(()=>{"
+                                          "location='/auth/login?next='+encodeURIComponent('/sessions/kept');},0));</script></body>")
                 if policy.get("document_redirect") and headers["host"] == "studio.avibe.bot":
                     status, location = 302, "https://other.avibe.bot/"
             else:
@@ -380,12 +390,14 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                "local_origin": base, "alternate_origin": alternate_origin,
                "local_document_entered": local_document_entered, "local_document_release": local_document_release,
                "version_document_entered": version_document_entered, "version_document_release": version_document_release,
+               "sign_in_entered": sign_in_entered, "sign_in_release": sign_in_release,
                "revocation_received": revocation_received, "revocation_release": revocation_release}
     finally:
         hold.release.set()
         revocation_release.set()
         local_document_release.set()
         version_document_release.set()
+        sign_in_release.set()
         if process.poll() is None:
             process.terminate()
             try:
@@ -2152,7 +2164,7 @@ def test_w1_remote_session_is_projected_to_disposable_app_and_direct_close_compl
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
-@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still", "window_stays_owed"])
+@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still", "window_stays_owed", "store_stays_owed"])
 def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_native, outcome):
     """AUTH-SETUP-176: the instance ended this app's sign-in (signed out from its
     list of devices, or run out). Its page asks for the sign-in page, as the real
@@ -2174,7 +2186,11 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         "late": {"unreachable": True},
         "still": {},
         "window_stays_owed": {"sign_in_ended": True},
+        "store_stays_owed": {"sign_in_ended": True},
     }[outcome])
+    if outcome == "store_stays_owed":
+        f["send"](action="retire_failure")
+        f["wait"]("control_ready")
     if outcome == "window_stays_owed":
         # What its windows still owe (a locked directory on Windows) keeps no ended document.
         w1_control(f, "fail", phase="destroy-app-windows")
@@ -2246,6 +2262,42 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/")
         assert stored() == [None, None]
     assert f["state"]()["instance_stores"] == 1
+
+
+@pytest.mark.parametrize("escape", ["cancel", "return_local"])
+def test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer(account_native, escape):
+    """AUTH-SETUP-176: nothing stands behind the list then. Whoever does not want
+    to wait gets this computer's Workbench, never the ended page or an error."""
+    f = account_native
+    remote, _ = committed_remote(f)
+    f["policy"].update(sign_in_ended=True, hold_sign_in=True)
+    f["send"](action="eval", label=remote, script="location='/auth/login?next=%2F';")
+    assert f["sign_in_entered"].wait(10)
+    waiting = f["state"]()
+    assert all(view["label"] != remote for view in waiting["views"])
+    assert "view=instances" in active(f)["url"]
+    dispatch(f, {"type": escape})
+    eventually(f, lambda _: (active(f)["url"] or "").startswith(f["local_origin"]))
+    f["sign_in_release"].set()
+    time.sleep(2)
+    settled = f["state"]()
+    assert (active(f)["url"] or "").startswith(f["local_origin"]), "they were taken away again"
+    assert settled["state"]["connection"]["committed"]["kind"] == "local"
+    assert settled["state"]["account"]["status"] == "signed_in" and settled["credential_count"] == 1
+    assert settled["instance_stores"] == 0 and len(settled["views"]) == 1
+
+
+def test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed(account_native):
+    """AUTH-SETUP-176: a page asks for the sign-in only once. It may do so after it
+    has loaded and before the opening is finished."""
+    f = account_native
+    f["identity"]["instances"] = [catalog_entry()]
+    assert password(f)["ok"]
+    f["policy"]["ends_once_shown"] = True
+    dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+    eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept", timeout=20)
+    settled = f["state"]()
+    assert settled["state"]["connection"]["committed"]["kind"] == "remote" and settled["instance_stores"] == 1
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
