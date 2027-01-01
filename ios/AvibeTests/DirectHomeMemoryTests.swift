@@ -311,6 +311,37 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertEqual(faults.pending.count, DirectDialFaults.limit)
     }
 
+    // MARK: Words for a rendezvous request that ended without an accepted answer
+
+    func testRequestFaultsAreCountedByWordAndWhatStoodAndCarriedOnce() {
+        let faults = DirectRequestFaults()
+        XCTAssertEqual(faults.pending, [])
+        for _ in 0..<3 {
+            faults.record(.pageNotReady, with: .path)
+        }
+        faults.record(.failed, with: .nothing)
+        faults.record(.refused401, with: .dial)
+        let rows = faults.pending
+        XCTAssertEqual(rows.map(\.json), [
+            #"{"word":"page_not_ready","with":"path","count":3}"#,
+            #"{"word":"refused_401","with":"dial","count":1}"#,
+            #"{"word":"failed","with":"none","count":1}"#,
+        ])
+        // Counted while the request was on its way: carried by the next one.
+        faults.record(.pageNotReady, with: .path)
+        faults.answered(rows)
+        XCTAssertEqual(faults.pending.map(\.json), [#"{"word":"page_not_ready","with":"path","count":1}"#])
+        faults.answered(rows)
+        XCTAssertEqual(faults.pending.count, 1)
+        // Never more rows than the instance takes.
+        for fault in DirectRequestFault.allCases {
+            for standing in DirectRequestStanding.allCases {
+                faults.record(fault, with: standing)
+            }
+        }
+        XCTAssertEqual(faults.pending.count, DirectRequestFaults.limit)
+    }
+
     // MARK: The page's stores are clean under one sign-in
 
     private let page = PageSignIns.name(account: "acct_1", instance: "inst_1")

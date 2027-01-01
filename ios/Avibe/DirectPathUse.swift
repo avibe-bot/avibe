@@ -521,6 +521,15 @@ final class DirectPathUse: @unchecked Sendable {
     private struct PendingReturn {
         let scope: Scope
         let record: DirectReturnRecord
+        /// Which row this is, for the request that carried it.
+        let serial: Int
+    }
+
+    /// One completed foreground-return visit as a rendezvous request
+    /// carries it, and the row it stands for.
+    struct ReturnReport: Equatable, Sendable {
+        let serial: Int
+        let json: String
     }
 
     private struct PendingTurnCard: Codable {
@@ -628,6 +637,7 @@ final class DirectPathUse: @unchecked Sendable {
     private var nextHandoverID = 0
     /// Completed foreground-return visits, oldest first, capped at `returnLimit`.
     private var returns: [PendingReturn] = []
+    private var returnSerial = 0
     /// Lock Screen card departure checks, oldest first, capped at `turnCardLimit`.
     private var turnCards: [PendingTurnCard] = []
 
@@ -916,18 +926,47 @@ final class DirectPathUse: @unchecked Sendable {
             return
         }
         lock.withLock {
-            returns.append(PendingReturn(scope: scope, record: record))
+            returnSerial += 1
+            returns.append(PendingReturn(scope: scope, record: record, serial: returnSerial))
             if returns.count > Self.returnLimit {
                 returns.removeFirst(returns.count - Self.returnLimit)
             }
         }
     }
 
+    /// `scope`'s completed foreground-return visits that no answered request
+    /// has carried yet, oldest first, at most `returnLimit`. Asking changes
+    /// nothing: a request that fails, or is broken off by the next
+    /// background, reports them again with the next. A short or restless
+    /// return is exactly where a request is broken off, and its row is the
+    /// one that says why. A request that the instance received and whose
+    /// answer never came back carries its rows twice; one sent twice does
+    /// less harm than one lost.
+    func pendingReturns(for scope: Scope) -> [ReturnReport] {
+        lock.withLock {
+            returns
+                .filter { $0.scope == scope }
+                .suffix(Self.returnLimit)
+                .map { ReturnReport(serial: $0.serial, json: $0.record.json(app: returnApp)) }
+        }
+    }
+
+    /// The instance answered a request that carried these rows: they are done.
+    func answered(returns carried: [ReturnReport]) {
+        guard !carried.isEmpty else {
+            return
+        }
+        let done = Set(carried.map(\.serial))
+        lock.withLock {
+            returns.removeAll { done.contains($0.serial) }
+        }
+    }
+
     /// Atomically claims and removes `scope`'s pending foreground-return
-    /// records (oldest first, capped at `returnLimit`) before a rendezvous
-    /// request suspends. Each record is best effort and attempted at most
-    /// once: an overlapping replacement request cannot take the same rows,
-    /// and a failed or cancelled request never reattaches them.
+    /// records (oldest first, capped at `returnLimit`): whoever takes them
+    /// has them once, and nothing reattaches them. The rendezvous request
+    /// does not take: its rows wait for the answer (`pendingReturns`,
+    /// `answered(returns:)`).
     func takePendingReturns(for scope: Scope) -> [String] {
         lock.withLock {
             let matching = returns.indices.filter { returns[$0].scope == scope }

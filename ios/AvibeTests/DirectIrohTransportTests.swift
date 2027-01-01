@@ -2620,6 +2620,56 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.scheduler.pending, [90])
     }
 
+    /// While a path stands, a page that is not there yet is asked again
+    /// after the half second, as without a path: nothing was asked of the
+    /// instance, and the wait of a failed refresh is for those that were.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileAPathStands() async throws {
+        let harness = Harness()
+        _ = try await harness.bringUp(generation: "boot:1")
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.contains(0.5)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(15))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+
+        // Any other failure of that next request waits as a failed refresh does.
+        harness.rendezvous.fail(DirectRendezvousFetchError.failed)
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the refresh is tried again soon") {
+            harness.rendezvous.requests.count == 3 && harness.scheduler.pending.contains(15)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.5))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+    }
+
+    /// The same while a dial is under way: the dial and its lease stay.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileADialIsUnderWay() async throws {
+        let harness = Harness()
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        harness.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.sorted() == [0.5, 300]
+        }
+        XCTAssertEqual(harness.log.count(of: "endpoint.close"), 0)
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+
+        endpoint.connection.resolve(
+            harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        )
+        try await eventually("the dial's path comes up") {
+            harness.reports == [.usable(generation: "boot:1")]
+        }
+    }
+
     func testARefreshThatFailsDuringADialLeavesTheDialAndItsLease() async throws {
         let harness = Harness()
         let endpoint = harness.engine.prepare()
@@ -3139,6 +3189,8 @@ final class DirectIrohTransportTests: XCTestCase {
         private(set) var signIns: [String] = []
         /// What the returns on a path from memory consisted of.
         private(set) var returns: [DirectMemoryReturn] = []
+        /// The requests that ended without an accepted answer: word and what stood.
+        private(set) var requestFaults: [String] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3168,7 +3220,13 @@ final class DirectIrohTransportTests: XCTestCase {
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
                 signInAsked: { [unowned self] _ in self.signIns.append("asked") },
                 returned: { [unowned self] in self.returns.append($0) },
-                clean: { [unowned self] _ in self.isClean }
+                clean: { [unowned self] _ in self.isClean },
+                // Weak, unlike its neighbours: every request that ends without
+                // an accepted answer comes here, also one of a transport that
+                // outlives its test and whose request ends at its own bound.
+                requestFault: { [weak self] fault, standing in
+                    self?.requestFaults.append("\(fault.rawValue) \(standing.rawValue)")
+                }
             )
         }
 
@@ -3649,6 +3707,74 @@ final class DirectIrohTransportTests: XCTestCase {
         harness.rendezvous.held[0].resolve(lastingAnswer)
         try await eventually("the answer is dialled") { next.dials.count == 1 }
         XCTAssertEqual(harness.reports, [])
+    }
+
+    /// Every request that ends without an accepted answer is counted by one
+    /// fixed word and by what stood then: which wait follows depends on both.
+    func testARequestThatEndsWithoutAnAcceptedAnswerIsCountedByWordAndWhatStood() async throws {
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        harness.select()
+        try await eventually("the page is asked again soon") { harness.scheduler.pending == [0.5] }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        // While the dial is under way.
+        harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 503))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the failed refresh is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial"]
+        }
+
+        // While the path stands: an answer for another instance is not accepted.
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        harness.rendezvous.answer(
+            DirectIrohFixtures.ready(client: Memory.kept.endpointID, instanceID: "inst_2")
+        )
+        XCTAssertTrue(harness.scheduler.fire(15))
+        try await eventually("the answer that was not accepted is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial", "rejected path"]
+        }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+    }
+
+    /// A request that is broken off never reaches its own end: it is
+    /// counted where it is broken off, once, and one that was answered is not.
+    func testARequestThatIsBrokenOffIsCountedWhereItIsBrokenOff() async throws {
+        // Nothing stands: the request is under way when the App leaves.
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.select()
+        try await eventually("the rendezvous is asked") { harness.rendezvous.held.count == 1 }
+        XCTAssertEqual(memory.requestFaults, [])
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        try await eventually("the broken-off request is counted") { memory.requestFaults == ["cancelled none"] }
+        // Its late end counts nothing more.
+        harness.rendezvous.held[0].fail(CancellationError())
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(memory.requestFaults, ["cancelled none"])
+
+        // A dial is under way: the refresh is under way when the App leaves.
+        let dialling = Memory()
+        let second = memoryHarness(dialling)
+        let endpoint = second.engine.prepare()
+        second.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        second.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        // The request that was answered is not counted when the App leaves...
+        XCTAssertEqual(dialling.requestFaults, [])
+        XCTAssertTrue(second.scheduler.fire(240))
+        try await eventually("the refresh is under way") { second.rendezvous.held.count == 1 }
+        second.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        // ...and the one under way is, with the dial that stood.
+        try await eventually("the broken-off refresh is counted") { dialling.requestFaults == ["cancelled dial"] }
     }
 
     func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {
