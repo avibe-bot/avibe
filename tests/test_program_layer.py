@@ -571,6 +571,38 @@ def copies(monkeypatch):
     return made
 
 
+def test_on_windows_no_layer_is_fetched_or_offered(channel, monkeypatch):
+    install(channel, 7301)
+    assert channel.layers.status()["ready"]
+    monkeypatch.setattr(program_layer, "sys", SimpleNamespace(platform="win32"))
+    assert (channel.layers.available, channel.layers.status()) == (False, None)
+
+
+def test_a_disk_that_cannot_clone_is_asked_now_and_then_and_named_once(channel, copies, monkeypatch, caplog):
+    from core import program_layer_service
+    from storage import daily_backup
+
+    asked, clock, reason = [], [1000.0], ["this file system cannot clone"]
+
+    def refuse(**_):
+        asked.append(clock[0])
+        raise daily_backup.DailyBackupError(reason[0])
+
+    monkeypatch.setattr(daily_backup, "make_copy", refuse)
+    monkeypatch.setattr(program_layer_service.time, "monotonic", lambda: clock[0])
+    said = lambda: [record.message for record in caplog.records if "No copy of the database" in record.message]  # noqa: E731
+    layers, _ = service(channel)
+    with caplog.at_level("WARNING"):
+        for _minute in range(60):
+            layers.look()
+            clock[0] += 60.0
+        assert len(asked) == 4 and len(said()) == 1
+        reason[0] = "less than 10 GB of the disk are free"
+        clock[0] += 900.0
+        layers.look()
+    assert len(said()) == 2
+
+
 def test_a_round_installs_what_is_offered_and_changes_nothing(channel, copies):
     channel.publish(7301)
     layers, changes = service(channel)

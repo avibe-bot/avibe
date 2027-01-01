@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 import zipfile
 from contextlib import suppress
@@ -206,9 +207,13 @@ class ProgramLayers:
 
     @property
     def available(self) -> bool:
-        """Whether this is a desktop Runtime whose app carries a root key."""
+        """Whether this is a desktop Runtime whose app carries a root key.
 
-        if self.loader is None:
+        Never on Windows: its file system cannot clone the database, and no
+        layer starts without that copy. Offered there, each would be refused.
+        """
+
+        if self.loader is None or sys.platform == "win32":
             return False
         try:
             return bool(json.loads(Path(self.loader.ROOTS_PATH).read_bytes())["roots"])
