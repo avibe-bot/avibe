@@ -15426,8 +15426,13 @@ class SessionTurnManager:
             owner = delivery_store.active_turn(conn, session_id)
         if owner is not None:
             await self._resume_durable_session(session_id)
-        else:
-            await self.drain_delivery_queue(session_id)
+        elif not await self.drain_delivery_queue(session_id):
+            # What is held for a provider is the lane's to start. It may have looked while this Turn still counted as running.
+            from core.runtime_work import RuntimeWorkLane
+
+            supervisor = getattr(self.controller, "runtime_work_supervisor", None)
+            if supervisor is not None:
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
     async def _run_dispatch_allowed(self, turn_id: str, attempt_id: str | None) -> bool:
         """An ordinary Run must durably fence dispatch even if the later native bind fails."""
