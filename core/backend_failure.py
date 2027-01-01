@@ -483,21 +483,21 @@ async def emit_replayed_backend_failure(
     await emit_output(controller, context, AgentError(visible, output=notification, delivery=delivery))
 
 
-def _his_own_words(controller: Any, context: Any) -> bool:
-    """Whether a person sent the input of this Turn, by the judgement that lets it go by itself later."""
-    from storage.message_deliveries import get_delivery, sent_by_person
+def _his_own_words(controller: Any, context: Any) -> str | None:
+    """"first" or "again" when a person sent the input of this Turn, by the judgement that lets it go by itself later."""
+    from storage.message_deliveries import get_delivery, model_had_arrived, sent_by_person
 
     delivery_id = (getattr(context, "platform_specific", None) or {}).get("delivery_id")
     turns = getattr(controller, "session_turns", None)
     if not delivery_id or turns is None:
-        return False
+        return None
     try:
         with turns._sqlite_engine().connect() as conn:
             row = get_delivery(conn, str(delivery_id))
-            return row is not None and sent_by_person(conn, row)
+            return None if row is None or not sent_by_person(conn, row) else "again" if model_had_arrived(row) else "first"
     except Exception:  # The notice itself must not be lost for a sentence in it.
         logger.warning("Could not read whose input a notice is about", exc_info=True)
-        return False
+        return None
 
 
 async def emit_backend_failure(
@@ -651,8 +651,11 @@ async def emit_backend_failure(
 
     held = prewrite_failure_evidence(context)
     if (held.get("until_a_model") and held.get("reason") == SUPPLY_REFUSAL_RETRY_REASON and not said_in_a_topic(context)
-            and await asyncio.to_thread(_his_own_words, controller, context)):
+            and (told := await asyncio.to_thread(_his_own_words, controller, context))):
         # In a topic it is given back as not sent instead: nobody would see it wait there.
+        if told == "again":  # Nothing has changed for him since the first notice, and the strip goes on saying it.
+            await settle_terminal_failure(failure_id)
+            return False
         visible = i18n_t("errors.sentOnceThereIsAModel", _controller_language(controller), refusal=visible)
 
     # A Model Hub refusal whose fix is in Models ends with where to make it. The Workbench

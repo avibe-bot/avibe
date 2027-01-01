@@ -329,7 +329,7 @@ async def test_later_words_do_not_overtake_while_another_chat_goes_first(world, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["avibe", "slack"])
-@pytest.mark.parametrize("case", ["his words", "a task", "a topic", "hub switched off"])
+@pytest.mark.parametrize("case", ["his words", "his words again", "a task", "a topic", "hub switched off"])
 async def test_the_notice_promises_it_only_where_it_holds(world, platform, case):
     from core.backend_failure import emit_backend_failure
     from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
@@ -337,6 +337,9 @@ async def test_the_notice_promises_it_only_where_it_holds(world, platform, case)
     from modules.im import MessageContext
 
     words = await world.refused("first", by="harness" if case == "a task" else "user")
+    if case == "his words again":  # A model looked served, and refused all the same.
+        with world.engine.begin() as conn:
+            store.release_to_a_model(conn, world.row(words), ROUTE)
     context = MessageContext(user_id="U1", channel_id="C1", platform=platform, platform_specific={
         "delivery_id": f"{store.TOPIC_INPUT}1" if case == "a topic" else words,
     })
@@ -350,6 +353,10 @@ async def test_the_notice_promises_it_only_where_it_holds(world, platform, case)
 
     await emit_backend_failure(controller, context, "vibey", str(refusal), display_text=f"❌ {refusal}", cause=refusal)
 
+    if case == "his words again":
+        assert [call.args[1] for call in controller.emit_agent_message.await_args_list] == ["result"], "the Turn ends, without a word"
+        assert controller.emit_agent_message.await_args.kwargs["level"] == "silent"
+        return
     said = controller.emit_agent_message.await_args_list[0].args[2].split("\n")[0]
     assert said == "❌ Vibey 还没有模型供应商。" + ("接上以后，这条消息会自动发送。" if case == "his words" else "")
     assert world.waits("ses_fsm") == [("first", True if case not in ("a task",) else None)]

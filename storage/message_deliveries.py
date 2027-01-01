@@ -590,6 +590,11 @@ def waits_for_a_model(delivery: dict[str, Any]) -> bool:
     return receipt is not None and receipt.get("until_a_model") is True
 
 
+def model_had_arrived(delivery: dict[str, Any]) -> bool:
+    """Whether it has gone by itself for a model before. Refused again, it only goes on waiting: its sender has been told."""
+    return any(event.get("model_arrived") for event in _history(delivery.get("delivery_history_json"))["events"])
+
+
 def consecutive_prewrite_start_failures(delivery: dict[str, Any]) -> int:
     """Count startup failures since Retry, without charging concurrency refusal."""
     count = 0
