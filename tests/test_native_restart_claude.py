@@ -117,16 +117,55 @@ def _survivor(tmp_path, monkeypatch):
     return cut, updates
 
 
-@pytest.mark.parametrize("case", ["cut", "unknown", "alive", "torn", "changed_thread", "input", "uncertain_write",
-                                  "live_tool", "old_server", "unreadable_birth", "repeat", "slow"])
-def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypatch, case):
-    # Exercise startup rather than just the history reader. The same durable
-    # input must never be submitted a second time, even across a lost receipt.
-    from sqlalchemy import select
-    from storage.models import agent_sessions
+@pytest.mark.parametrize('owner', ['chat', 'task', 'watch', 'agent_run'])
+@pytest.mark.parametrize('outcome', ['continue', 'notice', 'stop'])
+def test_disconnected_command_cannot_cancel_accepted_run(isolated_state, tmp_path, monkeypatch, owner, outcome):
+    # A fresh registry and a live disconnect can both see the lost step before Turn recovery.
+    from types import SimpleNamespace
+    from core.session_activities import SessionActivityRegistry
+    from storage.session_activities import SQLiteSessionActivityStore
     from tests.test_backend_failure_retry import _restart
+    from tests.test_native_restart_final import _attach_run, _shutdown
 
     cut, _ = _survivor(tmp_path, monkeypatch)
+    _interrupt(cut, tmp_path, monkeypatch, 'torn' if outcome == 'notice' else 'cut')
+    controller = cut.manager.controller
+    if owner != 'chat':
+        runs, rid = _attach_run(cut, tmp_path, 'claude', owner=owner)
+        service = controller.scheduled_task_service
+        db = SQLiteSessionActivityStore(cut.engine)
+        registry = SessionActivityRegistry(db)
+        controller.agent_service = SimpleNamespace(activities=registry)
+        registry.start(backend='claude', runtime_key='cli', session_id=cut.session_id, activity_id='step',
+                       kind='local_bash', run_id=rid, turn_id=cut.turn_id, foreground=True)
+    if outcome == 'stop':
+        from core.run_settlement import SETTLED_BY_STOPPED
+
+        cut.manager._terminalize_durable_turn(cut.turn_id, 'canceled', settled_by=SETTLED_BY_STOPPED,
+                                              evidence_kind='user_stop', evidence={})
+    assert asyncio.run(_shutdown(cut)) == 0
+    if owner != 'chat':
+        if owner == 'task':
+            controller.shutdown_requested = True
+            ended, = registry.end_runtime('claude', 'cli', retain_terminal_snapshots=True)
+            service.settle_activity_runs(ended)
+            controller.shutdown_requested = False
+        controller.agent_service.activities = SessionActivityRegistry(db)
+        service._recover_activity_lifecycle()
+        assert runs.get_run(rid)['status'] == ('canceled' if outcome == 'stop' else 'running')
+    _restart(cut)
+    assert len(cut.starts) == int(outcome == 'continue')
+    if owner != 'chat':
+        assert runs.get_run(rid)['status'] == {'continue': 'running', 'notice': 'failed', 'stop': 'canceled'}[outcome]
+        asyncio.run(service._drain_failure_notices())
+        asyncio.run(service._drain_failure_notices())
+    assert len(_notices(cut.engine, cut.session_id)) == int(outcome == 'notice')
+
+
+def _interrupt(cut, tmp_path, monkeypatch, case):
+    from sqlalchemy import select
+    from storage.models import agent_sessions
+
     file, = (tmp_path / "claude" / "projects").glob("*/*.jsonl")
     rows = file.read_text().splitlines()
     last = json.loads(rows[-1])
@@ -157,6 +196,18 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
         marked.append(SimpleNamespace(pid=89, name=lambda: "python3", is_running=lambda: True, status=lambda: "running"))
     monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda *args, **kwargs: marked)
     monkeypatch.setattr(runtime, "process_start_seconds", lambda pid: {"live_tool": 110, "old_server": 90}.get(case))
+    return file, last, route
+
+
+@pytest.mark.parametrize("case", ["cut", "unknown", "alive", "torn", "changed_thread", "input", "uncertain_write",
+                                  "live_tool", "old_server", "unreadable_birth", "repeat", "slow"])
+def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypatch, case):
+    # Exercise startup rather than just the history reader. The same durable
+    # input must never be submitted a second time, even across a lost receipt.
+    from tests.test_backend_failure_retry import _restart
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    file, last, route = _interrupt(cut, tmp_path, monkeypatch, case)
     if case == "input":
         _immediate(cut)
     if case == "slow":
