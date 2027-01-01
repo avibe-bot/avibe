@@ -1180,6 +1180,22 @@ but cannot exercise a system passkey. That check needs a signed build on a
 device (or a simulator with the domain in developer mode) and an account with a
 passkey, and remains manual.
 
+### The passkey that lets in a new device
+
+It is the passkey of the avibe.bot account (`docs/plans/new-device-sign-in.md`),
+so `webcredentials:avibe.bot` covers it. The page that asks for it is another
+one: an instance's page for a device that still waits, and its settings, send the
+view to `https://confirm.avibe.bot`, which goes back to the instance by itself.
+`NavigationPolicy` keeps that one origin in the main view as
+`.deviceConfirmation`: neither a sign-in of avibe.bot nor a page of the instance,
+without the bridge. A redirect through it counts toward no live document; its own
+way back is a new navigation of the instance and counts like any. When it cannot
+be reached, the page that sent there stays, with the person's other ways in, and
+says so itself. Both offer this way only where the shell says
+`capabilities.newDevicePasskey >= 1`.
+Whether WKWebView offers the passkey on that page is shown only by a signed build
+on a device with a passkey on the account; that remains manual.
+
 ### Protected Vault passkeys
 
 The entitlement also lists `webcredentials:sandbox.avibe.bot`, the relying
