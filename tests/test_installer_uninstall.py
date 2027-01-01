@@ -1500,23 +1500,29 @@ def test_uninstall_recipes_point_to_the_installer(document, native_windows):
 @posix_only
 def test_process_table_discards_partial_python_output_before_shell_fallback(tmp_path):
     """A failing python3 fast-path must not leak partial stdout lines into the shell fallback."""
-    script = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-    assert 'py_out="$(python3 -I -c' in script
+    called_file = tmp_path / "python3-called.txt"
     harness = tmp_path / "probe.sh"
     harness.write_text(
         f"""#!/usr/bin/env bash
 set -u
+called_file={str(called_file)!r}
 source <(sed -n '/^process_table()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
 source <(sed -n '/^blocking_processes()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
 # Simulate a python3 fast-path that emits an incomplete line then exits non-zero.
 python3() {{
+    printf '%s\\n' "$*" > "$called_file"
     printf 'CORRUPT_PARTIAL_LINE '
     return 1
 }}
-# On Linux (/proc/self/cmdline readable), verify process_table still succeeds via fallback
-# without any corrupted partial line from the failed python3 call.
+# On Linux (/proc/self/cmdline readable), verify the isolated python3 fast-path was
+# invoked, its partial stdout was discarded, and process_table fell back cleanly.
 if [ -r /proc/self/cmdline ]; then
     out="$(process_table)"
+    [ -s "$called_file" ] || exit 97
+    case "$(cat "$called_file")" in
+        *-I*) ;;
+        *) exit 96 ;;
+    esac
     case "$out" in
         CORRUPT_PARTIAL_LINE*|*"CORRUPT_PARTIAL_LINE "*) exit 99 ;;
     esac
