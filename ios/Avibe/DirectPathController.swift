@@ -850,6 +850,10 @@ final class DirectPathController {
         let entries: [HeldReply]
         /// When the wait ends by itself, on `probationClock`.
         let deadlineMs: Int64
+        /// A later `direct.status` call of the same host was answered while
+        /// these replies waited: its document has heard a status since its
+        /// word, and nothing reads ahead of the yes on the older call.
+        var answeredSince = false
         var wake: Task<Void, Never>?
     }
     private var detachedHeldStatusWait: DetachedHeldStatusWait?
@@ -1269,7 +1273,7 @@ final class DirectPathController {
     private func mayReadAhead(for target: DirectTarget) -> Bool {
         let host = target.authority.host
         guard
-            let wait = detachedHeldStatusWait, wait.target == target,
+            let wait = detachedHeldStatusWait, wait.target == target, !wait.answeredSince,
             !wait.entries.isEmpty, wait.entries.allSatisfy({ $0.writesHeld }),
             // The word still stands: no later call of that document, and no
             // other document, has taken it back since the read was held.
@@ -1316,6 +1320,9 @@ final class DirectPathController {
                 )
             )
         } else {
+            if detachedHeldStatusWait?.target.authority.host == origin.host {
+                detachedHeldStatusWait?.answeredSince = true
+            }
             reply(currentStatus(for: origin))
         }
     }

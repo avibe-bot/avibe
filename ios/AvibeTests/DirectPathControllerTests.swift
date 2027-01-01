@@ -6085,6 +6085,18 @@ extension DirectPathControllerTests {
         revoked.harness.transport.report(.standing, for: revoked.target)
         XCTAssertEqual(revoked.harness.transport.readAheadBegun, 0)
         XCTAssertEqual(revoked.harness.transport.readAheadEnded, 0)
+
+        // The page asked again, with its word, after the port was open: that call is answered
+        // at once with the tunnel, so the page has heard a status since the held read. Nothing
+        // is begun on the older call.
+        let asked = try await returnWithAHeldRead(holding: true)
+        let newer = asked.harness.requestStatus("instance-1")
+        XCTAssertEqual(newer.values.count, 1)
+        XCTAssertEqual(newer.values.first??.preferred, .tunnel)
+        XCTAssertEqual(newer.values.first??.yesOwed, false)
+        asked.harness.transport.report(.standing, for: asked.target)
+        XCTAssertEqual(asked.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(asked.held.values, [])
     }
 
     /// A page that calls again without the word while the yes is owed no
