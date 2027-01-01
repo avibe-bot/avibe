@@ -2185,6 +2185,11 @@ jobs:
       - name: Verify Windows Controller control IPC
         run: python -m pytest tests/test_control_ipc.py -q
 
+      # What the desktop app asks before it offers a name. Windows describes a file
+      # by its path and by its open handle in different ways, which no other system does.
+      - name: Verify that this computer's own binding can be read on Windows
+        run: python -m pytest tests/test_desktop_bound_observation.py tests/test_desktop_claim_pipe.py tests/test_desktop_claim_admission.py -q -ra
+
       # Task, Watch, Session and Run changes are applied by the service from the
       # caller's own cwd and inputs, over the Windows descriptor endpoint.
       - name: Verify CLI mutations over Windows control IPC
