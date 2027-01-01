@@ -193,14 +193,73 @@ def selection(value: Any, *, intake: bool = False) -> dict[str, Any]:
     return checked
 
 
+def allowed_schemes(derivation: Any, signing_context: Any = None) -> tuple[str, ...]:
+    """Permitted signing schemes for an HD selection (default first), matching vault-sandbox/src/protectedHdSign.ts."""
+    from storage import vault_arbitrary
+
+    checked = selection(derivation, intake=True)
+    default = vault_hd.signing_scheme(checked)
+    if not vault_arbitrary.is_arbitrary_or_message_context(signing_context):
+        return (default,)
+    kind = signing_context.get("kind")
+    chain = checked["chain"]
+    if chain == "solana":
+        return ("ed25519",)
+    if chain == "evm":
+        return ("ecdsa-secp256k1-recoverable", "ecdsa-secp256k1-der")
+    address_type = checked["address_type"]
+    if kind == vault_arbitrary.BITCOIN_MESSAGE_CONTEXT_KIND:
+        if signing_context.get("standard") == "bip137":
+            if address_type == "p2tr":
+                return ()
+            return ("ecdsa-secp256k1-recoverable",)
+        return ("schnorr-secp256k1-bip341-keypath",) if address_type == "p2tr" else ("ecdsa-secp256k1-der",)
+    if address_type == "p2tr":
+        return ("schnorr-secp256k1-bip341-keypath", "schnorr-secp256k1-bip340")
+    return ("ecdsa-secp256k1-der", "ecdsa-secp256k1-recoverable")
+
+
 def validate_context(derivation: Any, context: Any, *, digest: str | None, message_hex: str | None) -> None:
+    from storage import vault_arbitrary
+
     checked = selection(derivation)
     bitcoin_kind = {"p2pkh": "bitcoin-p2pkh-v1", "p2wpkh": "bitcoin-p2wpkh-v1", "p2tr": "bitcoin-taproot-keypath-v1"}
-    allowed = {"evm": {"evm-transaction", "eip-712-typed-data"},
-               "bitcoin": {bitcoin_kind[checked["address_type"]]} if checked["chain"] == "bitcoin" else set(),
-               "solana": {"solana-transaction-v1"}}
+    allowed = {
+        "evm": {
+            "evm-transaction", "eip-712-typed-data",
+            vault_arbitrary.EIP191_CONTEXT_KIND,
+            vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND,
+            vault_arbitrary.RAW_DIGEST_CONTEXT_KIND,
+        },
+        "bitcoin": (
+            {
+                bitcoin_kind[checked["address_type"]],
+                vault_arbitrary.BITCOIN_MESSAGE_CONTEXT_KIND,
+                vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND,
+                vault_arbitrary.RAW_DIGEST_CONTEXT_KIND,
+            }
+            if checked["chain"] == "bitcoin" else set()
+        ),
+        "solana": {
+            "solana-transaction-v1",
+            vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND,
+            vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND,
+        },
+    }
     if not isinstance(context, dict) or not isinstance(context.get("kind"), str) or context["kind"] not in allowed[checked["chain"]]:
         raise ValueError("protected HD requires the verifiable signing context for its selected chain")
+    kind = context["kind"]
+    if vault_arbitrary.is_arbitrary_or_message_kind(kind):
+        vault_arbitrary.validate_context_shape(context, digest=digest, message_hex=message_hex)
+        if checked["chain"] == "solana":
+            if kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and context.get("hashAlgorithm") != "raw-ed25519":
+                raise ValueError("protected HD Solana arbitrary content requires hashAlgorithm 'raw-ed25519'")
+        else:
+            if kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and context.get("hashAlgorithm") == "raw-ed25519":
+                raise ValueError("raw-ed25519 arbitrary content requires HD chain solana")
+            if kind == vault_arbitrary.BITCOIN_MESSAGE_CONTEXT_KIND and context.get("addressType") != checked["address_type"]:
+                raise ValueError("protected HD Bitcoin message context must match its selected address type")
+        return
     if checked["chain"] == "bitcoin" and checked["address_type"] != "p2tr":
         if message_hex is not None or context.get("addressType") != checked["address_type"]:
             raise ValueError("protected HD Bitcoin context must match its selected address type")
@@ -209,10 +268,10 @@ def validate_context(derivation: Any, context: Any, *, digest: str | None, messa
         vault_solana.validate_context(context, message_hex=message_hex or "")
     elif checked["chain"] == "evm":
         fields = ({"kind", "digestAlgorithm", "chainId", "unsignedTransaction", "digest"}
-                  if context["kind"] == "evm-transaction" else {"kind", "digestAlgorithm", "typedData", "digest"})
+                  if kind == "evm-transaction" else {"kind", "digestAlgorithm", "typedData", "digest"})
         if set(context) != fields or context.get("digest") != digest:
             raise ValueError("protected HD EVM context must bind the exact digest")
-        if context["kind"] == "evm-transaction":
+        if kind == "evm-transaction":
             if context["digestAlgorithm"] != "keccak256" or not isinstance(context["chainId"], str):
                 raise ValueError("invalid protected HD EVM context")
         elif context["digestAlgorithm"] != "eip712":
@@ -220,29 +279,41 @@ def validate_context(derivation: Any, context: Any, *, digest: str | None, messa
 
 
 def verify_signature(public_key: dict[str, Any], derivation: Any, *, digest: str | None,
-                     message_hex: str | None, signature: Any) -> None:
+                     message_hex: str | None, signature: Any, scheme: str | None = None) -> None:
     checked = selection(derivation)
-    der = checked["chain"] == "bitcoin" and checked["address_type"] != "p2tr"
+    actual_scheme = scheme or vault_hd.signing_scheme(checked)
+    der = actual_scheme == vault_bitcoin.ECDSA_SCHEME
     encoded = signature.get("signature") if isinstance(signature, dict) else None
     pattern = r"[0-9a-f]{16,142}" if der else r"[0-9a-f]{128}"
     if (not isinstance(signature, dict) or set(signature) - {"signature", "recovery_id"}
             or not isinstance(encoded, str) or re.fullmatch(pattern, encoded) is None
             or len(encoded) % 2):
         raise ValueError("protected HD requires an exact canonical public signature")
-    if der:
-        vault_signatures.verify_ecdsa(public_key_bytes=bytes.fromhex(public_key["public_key"]),
-            digest_bytes=bytes.fromhex(digest or ""), signature=signature, scheme=vault_bitcoin.ECDSA_SCHEME)
-    elif checked["chain"] == "solana":
+    if actual_scheme == vault_solana.SCHEME:
         if signature.get("recovery_id") is not None:
             raise ValueError("Ed25519 signatures have no recovery id")
         vault_solana.verify_signature(vault_solana.require_public_key(public_key), message_hex or "", signature["signature"])
+    elif actual_scheme in {"ecdsa-secp256k1-der", "ecdsa-secp256k1-recoverable"}:
+        vault_signatures.verify_ecdsa(
+            public_key_bytes=bytes.fromhex(public_key["public_key"]),
+            digest_bytes=bytes.fromhex(digest or ""),
+            signature=signature,
+            scheme=actual_scheme,
+        )
+    elif actual_scheme == "schnorr-secp256k1-bip340":
+        vault_signatures.verify_schnorr(
+            public_key_bytes=bytes.fromhex(public_key["public_key"]),
+            digest_bytes=bytes.fromhex(digest or ""),
+            signature=signature,
+        )
+    elif actual_scheme == "schnorr-secp256k1-bip341-keypath":
+        vault_signatures.verify_taproot(
+            public_key_bytes=bytes.fromhex(public_key["public_key"]),
+            digest_bytes=bytes.fromhex(digest or ""),
+            signature=signature,
+        )
     else:
-        arguments = {"public_key_bytes": bytes.fromhex(public_key["public_key"]),
-                     "digest_bytes": bytes.fromhex(digest or ""), "signature": signature}
-        if checked["chain"] == "bitcoin":
-            vault_signatures.verify_taproot(**arguments)
-        else:
-            vault_signatures.verify_ecdsa(**arguments, scheme="ecdsa-secp256k1-recoverable")
+        raise ValueError(f"unsupported protected HD signature scheme: {actual_scheme}")
 
 
 def account_addresses(item: dict[str, Any]) -> dict[str, str]:

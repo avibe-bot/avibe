@@ -9458,7 +9458,7 @@ def cmd_vault_request(args):
 
 def cmd_vault_sign(args):
     from vibe import api
-    from storage import vault_crypto, vault_service
+    from storage import vault_arbitrary, vault_crypto, vault_protected_hd, vault_service
 
     help_command = "vibe vault sign --help"
     name = getattr(args, "name", "")
@@ -9470,17 +9470,35 @@ def cmd_vault_sign(args):
             if (value := getattr(args, key, None)) is not None
         }
         derivation = api._sign_derivation_from_payload(selection)
+
+        def compressed_public_key() -> str:
+            with _open_vault_engine().connect() as conn:
+                chosen = derivation
+                if chosen is not None and vault_service.get_secret_meta(conn, name).get("protection") == "protected":
+                    chosen = vault_protected_hd.selection(chosen, intake=True)
+                return vault_service.require_compressed_signing_public_key(
+                    vault_service.get_signing_public_key(conn, name, derivation=chosen))
+
+        try:
+            scheme, digest, message_hex, signing_context = vault_arbitrary.build_cli_signing_inputs(
+                args, selection=selection, get_compressed_public_key=compressed_public_key,
+            )
+        except vault_arbitrary.ArbitrarySigningError as exc:
+            raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+        built = signing_context is not None
         scheme, digest, message_hex = api._sign_input_from_payload(
             {
                 **selection,
-                "scheme": getattr(args, "scheme", None),
-                "digest": getattr(args, "digest", None),
-                "message_hex": getattr(args, "message_hex", None),
+                "scheme": scheme if built else getattr(args, "scheme", None),
+                "digest": digest if built else getattr(args, "digest", None),
+                "message_hex": message_hex if built else getattr(args, "message_hex", None),
+                **({"signing_context": signing_context} if built else {}),
             }
         )
-        signing_context = _vault_cli_signing_context(
-            args, digest=digest, message_hex=message_hex, help_command=help_command,
-        )
+        if not built:
+            signing_context = _vault_cli_signing_context(
+                args, digest=digest, message_hex=message_hex, help_command=help_command,
+            )
         engine = _open_vault_engine()
         derivation = api._preflight_hd_signing(engine, name, derivation, scheme, signing_context=signing_context)
         with engine.begin() as conn:
@@ -9496,7 +9514,7 @@ def cmd_vault_sign(args):
             needs_approval = vault_service.sign_needs_approval(conn, name, derivation=derivation)
             if meta.get("protection") == "protected" and signing_context is None:
                 raise TaskCliError(
-                    "protected signing requires --signing-context-json or --signing-context-file",
+                    "protected signing requires a message/content flag (--eip191-message, --bip322-message, --bip137-message, --solana-message, --content-text/--content-file/--content-hex), --signing-context-json/--signing-context-file, or explicit --blind-digest",
                     code="missing_signing_context",
                     help_command=help_command,
                 )
@@ -18635,6 +18653,33 @@ def build_parser(*, account_browser: bool = False):
     vault_signing_context_input.add_argument(
         "--signing-context-file", metavar="PATH",
         help="Context UTF-8 file (<=2 MiB)",
+    )
+    vault_sign_parser.add_argument("--eip191-message", metavar="TEXT", help="Ethereum EIP-191 personal_sign / SIWE text")
+    vault_sign_parser.add_argument("--eip191-message-file", metavar="PATH", help="Ethereum EIP-191 message file (<=64 KiB)")
+    vault_sign_parser.add_argument("--bip322-message", metavar="TEXT", help="Bitcoin BIP-322 simple message (P2TR or P2WPKH)")
+    vault_sign_parser.add_argument("--bip322-message-file", metavar="PATH", help="Bitcoin BIP-322 message file (<=64 KiB)")
+    vault_sign_parser.add_argument("--bip137-message", metavar="TEXT", help="Bitcoin BIP-137 message (P2PKH or P2WPKH)")
+    vault_sign_parser.add_argument("--bip137-message-file", metavar="PATH", help="Bitcoin BIP-137 message file (<=64 KiB)")
+    vault_sign_parser.add_argument("--bitcoin-network", choices=["bitcoin", "testnet", "signet", "regtest"], default=None, help="Bitcoin message network (default bitcoin)")
+    vault_sign_parser.add_argument("--bitcoin-address-type", choices=["p2pkh", "p2wpkh", "p2tr"], default=None, help="Ordinary key Bitcoin message address type")
+    vault_sign_parser.add_argument("--solana-message", metavar="TEXT", help="Solana off-chain UTF-8 message")
+    vault_sign_parser.add_argument("--solana-message-file", metavar="PATH", help="Solana off-chain UTF-8 message file (<=64 KiB)")
+    vault_sign_parser.add_argument("--content-text", metavar="TEXT", help="Arbitrary UTF-8 content to hash and review in sandbox (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-file", metavar="PATH", help="Arbitrary file to hash and review in sandbox (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-hex", metavar="HEX", help="Arbitrary hex bytes to hash and review in sandbox (<=256 KiB)")
+    vault_sign_parser.add_argument(
+        "--hash-algorithm",
+        choices=["sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519"],
+        default=None,
+        help="Hash for --content-* (default sha256 for secp256k1, raw-ed25519 for ed25519)",
+    )
+    vault_sign_parser.add_argument("--hash-tag", metavar="TAG", help="BIP-340 tag for --hash-algorithm bip340-tagged")
+    vault_sign_parser.add_argument("--content-name", metavar="NAME", help="Filename label shown in the Agent box")
+    vault_sign_parser.add_argument("--previous-keys-file", metavar="PATH", help="Previously root-signed program-layer keys.json for diff comparison")
+    vault_sign_parser.add_argument(
+        "--blind-digest",
+        action="store_true",
+        help="Explicit opt-in to sign a bare 32-byte --digest on a Protected secp256k1 key (heaviest warning; refused for ed25519)",
     )
     vault_sign_parser.add_argument(
         "--no-callback",

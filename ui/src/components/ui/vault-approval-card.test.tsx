@@ -1507,3 +1507,104 @@ describe('VaultApprovalCard human-review order, reason, and silence visibility',
     expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
   });
 });
+
+describe('Protected arbitrary and chain-message approval card (vault/sign-any/*)', () => {
+  beforeEach(() => {
+    api.listVaultSecrets.mockResolvedValue({ ok: true, secrets: [] });
+  });
+
+  it('shows length, copy, scheme, and secure-window review line (no hash, no Details) for Protected content contexts in en and zh', async () => {
+    const contentHex = '68656c6c6f20776f726c64'; // 11 bytes
+    const req: VaultRequest = {
+      ...protectedSignRequest,
+      id: 'vrq_any_content',
+      delivery: {
+        scheme: 'ecdsa-secp256k1-der',
+        digest: '11'.repeat(32),
+        signing_context: {
+          kind: 'arbitrary-content-v1',
+          contentHex,
+          hashAlgorithm: 'sha256',
+          digest: '11'.repeat(32),
+        },
+        operation_context: { v: 2, purpose: 'sign', requestId: 'vrq_any_content' },
+      },
+      card: {
+        ...protectedSignRequest.card,
+        secret_name: 'AVIBE_PROGRAM_LAYER_ROOT',
+        reason: 'Approve program-layer keys',
+      },
+    };
+    for (const [lang, copy] of [['en', en], ['zh', zh]] as const) {
+      await i18n.changeLanguage(lang);
+      render(
+        <I18nextProvider i18n={i18n}>
+          <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(screen.getByText(copy.vaults.approval.contentReviewInWindow)).toBeTruthy();
+      expect(screen.queryByText('11'.repeat(32))).toBeNull();
+      expect(screen.queryByText(copy.vaults.approval.details)).toBeNull();
+      expect(screen.queryByText(copy.vaults.approval.rawDigestNote)).toBeNull();
+      cleanup();
+    }
+    await i18n.changeLanguage('en');
+  });
+
+  it('shows rawDigestNote on Protected raw-digest-v1 requests', () => {
+    const digest = '9c'.repeat(32);
+    const req: VaultRequest = {
+      ...protectedSignRequest,
+      id: 'vrq_any_digest',
+      delivery: {
+        scheme: 'ecdsa-secp256k1-recoverable',
+        digest,
+        signing_context: { kind: 'raw-digest-v1', digest },
+      },
+      card: {
+        ...protectedSignRequest.card,
+        secret_name: 'MAIN_WALLET',
+        reason: 'Sign gateway digest',
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(digest)).toBeTruthy();
+    expect(screen.getByText(en.vaults.approval.rawDigestNote)).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.contentReviewInWindow)).toBeNull();
+  });
+
+  it('hides solanaBlockhashHint on Solana off-chain and raw-ed25519 arbitrary messages', () => {
+    const offchainHex = 'ff736f6c616e61206f6666636861696e0000050068656c6c6f';
+    for (const signingContext of [
+      { kind: 'solana-offchain-message-v1', messageHex: offchainHex },
+      { kind: 'arbitrary-content-v1', contentHex: '68656c6c6f', hashAlgorithm: 'raw-ed25519' },
+    ]) {
+      const req: VaultRequest = {
+        ...solanaSignRequest,
+        id: 'vrq_sol_text',
+        delivery: {
+          scheme: 'ed25519',
+          message_hex: signingContext.kind === 'solana-offchain-message-v1' ? offchainHex : '68656c6c6f',
+          signing_context: signingContext,
+        },
+        card: {
+          ...solanaSignRequest.card,
+          protection: 'protected',
+          secret_unlock_material: { name: 'SOLANA_KEY', kind: 'keypair', envelope },
+        },
+      };
+      render(
+        <I18nextProvider i18n={i18n}>
+          <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(screen.queryByText(en.vaults.approval.solanaBlockhashHint)).toBeNull();
+      expect(screen.getByText(en.vaults.approval.contentReviewInWindow)).toBeTruthy();
+      cleanup();
+    }
+  });
+});

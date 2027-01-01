@@ -103,6 +103,7 @@ TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset({
     _LOCKDOWN_MODE_PIN,
     "d0f87242c7d3e08c59dca829ddd6d3c666579bfdb36d90f85327ced2cde45f90",
 })
+ARBITRARY_SIGN_PIN_IDS: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,7 @@ class PinSupport:
     ecdsa_return_types: tuple[str, ...]
     totp_reveal: bool = False
     passkey_change: bool = False
+    arbitrary_sign: bool = False
 
     @property
     def cohort(self) -> dict[str, str]:
@@ -196,6 +198,7 @@ def support_for_pin(pin: Any) -> PinSupport | None:
         pin["manifestHash"],
         totp_reveal=pin_id in TOTP_REVEAL_PIN_IDS,
         passkey_change=pin_id in PASSKEY_CHANGE_PIN_IDS,
+        arbitrary_sign=pin_id in ARBITRARY_SIGN_PIN_IDS,
         **value,
     )
 
@@ -212,3 +215,8 @@ def supports_totp_reveal() -> bool:
 def supports_passkey_change() -> bool:
     support = current_support()
     return bool(support and support.passkey_change)
+
+
+def supports_arbitrary_sign() -> bool:
+    support = current_support()
+    return bool(support and support.arbitrary_sign)
