@@ -164,8 +164,8 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
   master commit to build; the tools stay at master's head. If that commit's
   workflow files differ from master's, GitHub refuses the run's own token the
   release: sign with `publish=false`, run `scripts/android_release_publish.py
-  publish` from master on the signed artifact with a login that has the
-  `workflow` scope and the SHA-256 the sign job printed, then start
+  publish` from master on the signed artifact, with a login that has the
+  `workflow` scope and the SHA-256 of the artifact that was tested, then start
   `release-mirror`. A matching tag is not authorization to
   install a runtime.
 - Other Avibe tags are named in a warning and skipped before asset validation.
