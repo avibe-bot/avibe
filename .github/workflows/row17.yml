@@ -334,6 +334,7 @@ jobs:
           set -a; source row17/engines.env; set +a; read -r HOW REST <<< "${{ matrix.row }}"
           if [ "$REST" = before ]; then RUN=$OLD_RUN; else RUN=$NEW_RUN; fi
           gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci; W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          if [ "$REST" != before ] && [ -d row17/over-engines ]; then python3 row17/lay_over.py "$W" row17/over-engines; fi
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           export PYTHONDONTWRITEBYTECODE=1
           if [ "$HOW" = long ]; then
