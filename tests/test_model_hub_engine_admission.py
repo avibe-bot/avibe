@@ -186,7 +186,7 @@ async def test_explicit_retry_recovers_a_quarantined_required_baseline_without_a
         owner.ensure_running()
     assert owner.journal.load()["blocked"] == "engine_rollback_failed"
     assert tag in owner.journal.load()["quarantine"]
-    owner.check(refresh=False)
+    owner.check()
     with pytest.raises(JournalError):
         owner.stage_required()
     assert tag in owner.journal.load()["quarantine"]
@@ -195,8 +195,7 @@ async def test_explicit_retry_recovers_a_quarantined_required_baseline_without_a
     transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object())
     transport.recover_lifecycle = AsyncMock()
     transport.status = AsyncMock(return_value=object())
-    check = owner.check
-    monkeypatch.setattr(owner, "check", lambda **kwargs: check(refresh=False, **kwargs))
+    monkeypatch.setattr(owner, "read_list", lambda: None)
     if retry_path == "update":
         await transport._reconcile_engine(explicit=True)
     else:
@@ -410,7 +409,7 @@ async def test_operation_lease_and_result_stamp_survive_later_selection():
 
 
 @pytest.mark.asyncio
-async def test_supplied_reconcile_decision_is_revalidated_under_update_lock():
+async def test_the_engine_is_decided_under_the_update_lock_from_the_list_read_before():
     from core.model_hub_engine_channel import ResolutionAction
 
     owner = adapter()
@@ -418,12 +417,54 @@ async def test_supplied_reconcile_decision_is_revalidated_under_update_lock():
     fresh = SimpleNamespace(action=ResolutionAction.BLOCKED, target=None)
     owner.lifecycle = SimpleNamespace(
         withdrawn_current=False,
-        check=lambda **_kwargs: calls.append(True) or fresh,
+        read_list=lambda: calls.append(("read", owner._engine_update_lock.locked())) or "listed",
+        check=lambda listed, **_kwargs: calls.append((listed, owner._engine_update_lock.locked())) or fresh,
         pause_withdrawn=lambda: None,
     )
-    stale = SimpleNamespace(action=ResolutionAction.WITHDRAW, target=SimpleNamespace(asset_release_tag="stale"))
-    await owner._reconcile_engine(explicit=False, decision=stale)
-    assert calls == [True]
+    await owner._reconcile_engine(explicit=False)
+    assert calls == [("read", False), ("listed", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stands", ["the list, by itself", "the list, he pressed check", "a newer engine"])
+async def test_nobody_waits_for_a_net_that_stands_still(tmp_path, monkeypatch, stands):
+    """An address that is reached and never answers held up every new message, and the switch in Models, for up to 48 seconds."""
+    import threading
+    from unittest.mock import AsyncMock
+
+    from tests.test_model_hub_engine_lifecycle import owner_fixture, signed_candidate
+
+    owner, supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    newer, *_ = signed_candidate(owner, tmp_path)
+    owner.ensure_running()
+    supervisor.installer = owner.manager
+    transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object())
+    transport.status = AsyncMock(return_value=SimpleNamespace(health=None))
+    asked, answers = threading.Event(), threading.Event()
+    held = "fetch" if stands == "a newer engine" else "read_list"
+    real = getattr(owner, held)
+
+    def silent(*args):
+        asked.set()
+        assert answers.wait(30)
+        return real(*args)
+
+    monkeypatch.setattr(owner, held, silent)
+    if stands == "the list, he pressed check":
+        jobs = SimpleNamespace(store=lambda _job: None)
+        look = asyncio.create_task(transport._perform_engine_operation(jobs, {}, False))
+    else:
+        look = asyncio.create_task(transport._reconcile_engine(explicit=False))
+    try:
+        assert await asyncio.to_thread(asked.wait, 10)
+        await asyncio.wait_for(transport.ensure_installed(), 1)  # What every new message asks for.
+        if stands == "the list, by itself":
+            await asyncio.wait_for(transport.stop_runtime(), 1)
+            await transport.ensure_installed()
+    finally:
+        answers.set()
+        await look
+    assert owner.journal.load()["active"]["asset_release_tag"] == newer.asset_release_tag or held == "read_list"
 
 
 @pytest.mark.asyncio
@@ -602,7 +643,7 @@ async def test_known_withdrawal_gates_and_expires_while_metadata_publication_is_
     async def oauth_status(self, flow_id):
         return flow_id
 
-    check = asyncio.create_task(run_owned_in_thread(owner.check))
+    check = asyncio.create_task(run_owned_in_thread(lambda: owner.check(listed=owner.read_list())))
     entered = asyncio.create_task(publication_entered.wait())
     try:
         # Only a deadlock watchdog: progress is the publisher's signal, and a
