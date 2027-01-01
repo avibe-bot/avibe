@@ -82,9 +82,11 @@ class SessionDeliveryRecoveryHandler:
             if observation.outage_route is not None and await self.manager.recover_outage_head(observation):
                 return True
             now = self._now()
+            looked_at = {observation.delivery_id, *self.manager.behind_in_turn}
+            self.manager.behind_in_turn = set()
             self._outage_rechecks = {
                 delivery: deadline for delivery, deadline in self._outage_rechecks.items() if deadline > now
-            } | {observation.delivery_id: now + OUTAGE_RECHECK_SECONDS}
+            } | dict.fromkeys(looked_at, now + OUTAGE_RECHECK_SECONDS)
             supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
             if supervisor is not None:
                 supervisor.notify_lane_after(RuntimeWorkLane.SESSION_DELIVERIES, OUTAGE_RECHECK_SECONDS)

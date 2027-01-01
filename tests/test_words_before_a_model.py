@@ -456,6 +456,30 @@ async def test_a_chat_goes_by_the_effort_it_asks_for(world):
 
 
 @pytest.mark.asyncio
+async def test_one_look_at_a_chat_that_is_not_first_speaks_for_all_behind_the_first(world):
+    """Each look reads every waiting chat. With 150 that took a third of a second each, and nobody's turn came."""
+    chats = [f"chat-{n}" for n in range(6)]
+    for sid in chats:
+        _seed_session(world.engine, sid)
+        await world.refused(f"of {sid}", sid)
+    world.model(True)
+
+    def due():
+        return [item for item in world.lane.scan(limit=50, occupied=frozenset())[0] if not item.cursor_only]
+
+    for item in due():
+        await world.lane.process(item)  # Each has its model now and is held for the route.
+    world.lane._outage_rechecks = {}
+    assert [item.partition_key for item in due()] == chats
+    await world.lane.process(due()[-1])
+    assert [item.partition_key for item in due()] == ["chat-0"] and world.said() == []
+    await world.lane.process(due()[0])
+    assert world.said() == ["of chat-0"]
+    world.now += 5  # The others are asked again, as before.
+    assert [item.partition_key for item in due()] == chats[1:]
+
+
+@pytest.mark.asyncio
 async def test_the_hub_looks_at_the_member_that_answers_this_effort(tmp_path):
     from config.v2_config import ModelHubBackendModelConfig, ModelHubModelConfig, ModelHubSourceStateConfig
     from tests.test_model_hub_l3 import _source

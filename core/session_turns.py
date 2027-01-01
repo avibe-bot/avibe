@@ -1096,6 +1096,7 @@ class SessionTurnManager:
         self._end_tasks: set[asyncio.Task] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._draining_backends: set[str] = set()
+        self.behind_in_turn: set[str] = set()  # Held inputs that the last look found behind the one whose turn it is.
         self._deferred_restart_sessions: dict[str, set[str]] = {}
         # Each owner and waiter holds its lock across acquisition and drain.
         self._queue_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -13136,6 +13137,11 @@ class SessionTurnManager:
                                       else await self._trial_eligible(sid, route, {}, cut))
             if binding_cache[sid]:
                 if candidate["id"] != observation.delivery_id:
+                    # Every other look would read all of them again and come to the same one.
+                    self.behind_in_turn |= {
+                        str(other["id"]) for other in candidates
+                        if other["id"] != candidate["id"] and (quota.native_wait(other).get("native_channel") == "direct") == direct
+                    }
                     return False
                 break
         else:
