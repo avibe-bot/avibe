@@ -304,6 +304,7 @@ def test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write(
 
 def test_restart_budget_has_one_authoritative_record_after_upgrade(
     managers,
+    monkeypatch,
 ) -> None:
     """MESSAGE-DELIVERY-352: checkpoint progress cannot override the Turn budget."""
 
@@ -343,6 +344,9 @@ def test_restart_budget_has_one_authoritative_record_after_upgrade(
     }
     with engine.connect() as conn:
         assert restart_streak(conn, turn)[0] == 3
+        # It only waited for an engine that took Avibe down when it was tried: no Turn is to blame for that.
+        monkeypatch.setattr("core.restart_resume.engine_took_avibe_down", True)
+        assert restart_streak(conn, turn)[0] == 2
 
 
 def test_rejected_native_bind_keeps_the_existing_checkpoint_identity(

@@ -50,6 +50,10 @@ A Run's action is either an Agent message (existing) or a command (new).
 A **command task** is a scheduled task whose action is a subprocess instead of
 an Agent message, with a per-definition failure policy:
 
+> Since 3.3.2 `none` is gone (owner's product lead, 2027-01-01): a Task had failed 620
+> times and nobody was told. The default is `auto`, the second matching failure once,
+> and a stored `none` is read as it. What follows about `none` is how it was.
+
 - `on-failure: none` (default) — pure cron. No Agent turn, ever. Success is
   silent; failure produces a durable failure notice through the existing
   non-agent notice ladder.

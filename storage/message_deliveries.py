@@ -635,16 +635,20 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+def _active_turn_query(session_id: str, *columns) -> Select[Any]:
+    # Match the unique partial index: there cannot be two owners to sort.
+    return select(*columns).where(session_turns.c.session_id == session_id, live_turn_predicate()).limit(1)
+
+
 @outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(session_turns)
-        .where(session_turns.c.session_id == session_id)
-        # Match the unique partial index: there cannot be two owners to sort.
-        .where(live_turn_predicate())
-        .limit(1),
-    )
+    return _one(conn, _active_turn_query(session_id, session_turns))
+
+
+@outside_read_family("turn_get")
+def active_turn_created_at(conn: Connection, session_id: str) -> str | None:
+    """The live owner's creation time without dispatch text and receipts."""
+    return conn.scalar(_active_turn_query(session_id, session_turns.c.created_at))
 
 
 #: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.
@@ -2054,7 +2058,7 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
-        elif (turn["backend"] == "claude" and receipt.get("restart_streak")
+        elif (turn["backend"] in ("claude", "opencode") and receipt.get("restart_streak")
               and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
             # The first bind after rotation owns a new wire input and writer.
             # A duplicate bind within that generation may not change either.
@@ -2085,7 +2089,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude", "opencode"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 

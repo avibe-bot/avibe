@@ -34,7 +34,14 @@ RECOVERY_EXHAUSTED_CODE = "model_hub_recovery_exhausted"
 ENGINE_MISSING = "engine_missing"
 ENGINE_HAS_NO_ROOM = "engine_has_no_room"
 ENGINE_IS_REPLACED = "engine_is_replaced"  # Taken back: the answers being written end first, then the older one is fetched.
+ENGINE_DOES_NOT_START = "engine_does_not_start"  # It was given up, and is tried again ever more rarely.
 ENGINE_MISSING_RETRY_SECONDS = 30.0
+ENGINE_TRIES_APART_SECONDS = 60.0  # However many messages come.
+ENGINE_BUSY_SECONDS = 60.0  # Another request is starting it, which has thirty seconds for that.
+#: Claude Code drops a stream that carries only keep-alives after nine minutes (ours opens at four, then five of its idle
+#: time), asks anew twice, and fails in words of its own. Work under way in it ends with ours before the first of these. A
+#: new message waits before it is handed over, without a limit (``modules.agents.model_hub``).
+ENGINE_WAIT_INSIDE_CLAUDE_SECONDS = 480.0
 ENGINE_SOON_SECONDS = 3.0  # An engine that is here has started by then, and nothing needs saying.
 RECOVERY_EXHAUSTED_MESSAGE = "Automatic recovery has ended. Try again or choose another model."
 RETRY_DELAYS = {
@@ -242,6 +249,8 @@ class RecoveryRequest:
     # request ends as one that found the route at rest: the wait itself names its cut.
     asking: PersonQuestion | None = None
     asked: bool = False
+    # Whether this walk has handed a request to the engine: then it may have run, whatever became of it.
+    sent: bool = False
     # The trial slot of an attempt this request has not handed on or settled: an exit in between frees it.
     claim: tuple[str, str, int] | None = None
 

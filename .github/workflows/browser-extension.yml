@@ -39,8 +39,16 @@ concurrency:
 
 jobs:
   extension:
-    runs-on: ubuntu-latest
+    # The Store's page names Windows, so a person's way is tried there as well.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,15 +89,17 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: browser-extension-window
+          name: browser-extension-window-${{ matrix.os }}
           path: browser-extension/test-results
           if-no-files-found: ignore
           retention-days: 14
       - name: From a page to an Agent's Turn, encrypted
+        timeout-minutes: 12
         env:
           AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: '1'
-        run: uv run --no-sync python -m pytest -q -s browser-extension/tests/instance-link-fixture.py
+        run: uv run --no-sync python -m pytest -q -s -o faulthandler_timeout=240 browser-extension/tests/instance-link-fixture.py
       - name: Keep the production folder, now that every test is green
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-extension-${{ github.event_name == 'push' && 'production' || format('pull-request-{0}', github.event.pull_request.number) }}

@@ -75,7 +75,7 @@ from .resolver import (
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
 )
-from .retry import ENGINE_MISSING_RETRY_SECONDS, source_identity
+from .retry import ENGINE_MISSING_RETRY_SECONDS, ENGINE_TRIES_APART_SECONDS, source_identity
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .usage import ServiceCatalogEntry, SourceIdentity
@@ -2373,7 +2373,9 @@ class _ModelHubUsageAndProbeMixin:
         if callable(retry):
             await self._engine_call(retry())
 
-    async def runtime_start(self) -> dict:
+    async def runtime_start(self, *, automatic: bool = False) -> dict:
+        """``automatic``: a page asks for it by itself. It brings a try of a given-up engine forward as a message does, and
+        never one that could take Avibe down: the page would come back with Avibe and do it again."""
         async with self._runtime_lifecycle_lock:
             await self.reconcile_runtime_installation()
             async with self._mutation_lock:
@@ -2386,9 +2388,19 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            await self.retry_locked_engine()
-            await self._prepare_engine_for_demand(wait_for_resume=False)
-            status = await self._engine_call(self.adapter.start())
+            try:
+                due, clock = await self._next_engine_try(), self.recovery.monotonic
+                if not automatic or due is None or (
+                    (not due.cut_off or due.at <= self.now().timestamp() and not due.when_quiet)
+                    and (self._engine_tried is None or clock() - self._engine_tried >= ENGINE_TRIES_APART_SECONDS)
+                ):
+                    if due is not None:
+                        self._engine_tried = clock()
+                    await self.retry_locked_engine()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
+                status = await self._engine_call(self.adapter.start())
+            finally:
+                self.recovery.notify()  # Who waits for the engine goes on, or says when it is tried next.
             self._runtime_resume_failed = False
             self._runtime_resume_deferred = (
                 getattr(status, "health", None) is EngineHealth.INSTALLING

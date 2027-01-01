@@ -2268,7 +2268,12 @@ def _agent_metadata(agent: Any) -> Mapping[str, Any]:
 
 def agent_bot_record(agent: VibeAgent) -> Optional[dict[str, Any]]:
     """The Agent's Bot fields while it is a Bot: a record with a handle and no ``removed_at``."""
-    record = _agent_metadata(agent).get(BOT_METADATA_KEY)
+    return bot_record_from_metadata(_agent_metadata(agent))
+
+
+def bot_record_from_metadata(metadata: Any) -> Optional[dict[str, Any]]:
+    """The same Bot check for a registry projection and a full Agent."""
+    record = metadata.get(BOT_METADATA_KEY) if isinstance(metadata, Mapping) else None
     if not isinstance(record, dict) or not str(record.get("handle") or "").strip() or record.get("removed_at"):
         return None
     return record

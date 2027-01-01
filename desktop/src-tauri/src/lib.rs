@@ -3403,6 +3403,7 @@ fn build_main_window(
 
 /// A Runtime replacement owns a WebView, never another physical main window.
 /// Its native role is assigned by the instance owner only after publication.
+#[allow(clippy::too_many_arguments)]
 fn build_main_child(
     app: &AppHandle,
     label: &str,
@@ -3411,6 +3412,7 @@ fn build_main_child(
     generation: u64,
     destination: &Url,
     direct_route: Option<(direct::shell::AtCreation, tokio::sync::oneshot::Sender<bool>)>,
+    unsent: Option<String>,
 ) -> Option<tauri::Webview> {
     let physical = app.get_window(MAIN_WINDOW)?;
     let config = app
@@ -3467,6 +3469,9 @@ fn build_main_child(
                     instance_client::navigation_loaded(view.app_handle(), view.label(), generation, payload.url());
                 }
             });
+    if let Some(unsent) = unsent {
+        builder = builder.initialization_script(unsent);
+    }
     if let Some(directory) = directory {
         builder = builder.data_directory(directory);
     }

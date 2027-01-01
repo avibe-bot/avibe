@@ -4127,6 +4127,55 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
+    /// The page whose passkey lets in a new device: he presses for it on a
+    /// page that has loaded. The open stays settled, however long he takes,
+    /// with no banner about a sign-in, and so it does on the way back. Where
+    /// the open was still running (its page is covered then, so nobody can
+    /// press), it settles on that page like on any other.
+    @MainActor
+    func testTheDeviceConfirmationKeepsTheOpenSettledThereAndBack() async throws {
+        let there: [(RuntimeNavigationStage, NavigationDestination)] = [
+            (.started, .deviceConfirmation), (.committed, .deviceConfirmation), (.finished, .deviceConfirmation),
+        ]
+        let back: [(RuntimeNavigationStage, NavigationDestination)] = [
+            (.started, .instance), (.committed, .instance), (.finished, .instance),
+        ]
+        for (name, before) in [("from a loaded page", back), ("while the open runs", [(.started, .instance), (.committed, .instance)])] {
+            let timing = RuntimeOpenManualTiming()
+            let reporting = RecordingAwaitingUserReporting()
+            let app = try await makeApp(directTransport: nil, runtimeOpenTiming: timing)
+            app.awaitingUserReporting = reporting
+            let runtime = try await select("instance-1", in: app)
+            let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+            func go(_ events: [(RuntimeNavigationStage, NavigationDestination)]) {
+                for (stage, destination) in events {
+                    app.handleRuntimeNavigation(
+                        RuntimeNavigationEvent(stage: stage, destination: destination),
+                        attemptID: attemptID,
+                        runtime: runtime
+                    )
+                }
+            }
+            if name == "from a loaded page" {
+                // It could not be reached: the page that sent there stays.
+                go(before + [(.started, .deviceConfirmation), (.cancelled, .deviceConfirmation)])
+                XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+                go(there)
+            } else {
+                go(before + there)
+            }
+            timing.advance(by: .seconds(600))
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+            XCTAssertNil(app.runtimeOpenAttempt?.deadline, name)
+            XCTAssertNil(app.runtimeOpenNotice, name)
+            go(back)
+            timing.advance(by: .seconds(600))
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+            XCTAssertEqual(app.route, .browser(runtime), name)
+            XCTAssertEqual(reporting.lines, [], name)
+        }
+    }
+
     /// What #4916 is for stays: a navigation through avibe.bot's sign-in
     /// that lands on the instance's own page is that page, loaded, with no
     /// switch; so is the sign-in round trip of a loaded page that comes
@@ -7814,6 +7863,17 @@ final class DirectPathAppTests: XCTestCase {
     /// the instance again.
     @MainActor
     func testARevertOverASignInPageLeavesThePage() async throws {
+        try await revertLeavesThePage(at: .authentication)
+    }
+
+    /// The same for the page of a new device's passkey.
+    @MainActor
+    func testARevertOverTheDeviceConfirmationLeavesThePage() async throws {
+        try await revertLeavesThePage(at: .deviceConfirmation)
+    }
+
+    @MainActor
+    private func revertLeavesThePage(at page: NavigationDestination) async throws {
         let transport = StandInDirectTransport()
         let app = try await makeApp(directTransport: transport)
         let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
@@ -7826,7 +7886,7 @@ final class DirectPathAppTests: XCTestCase {
         let target = try XCTUnwrap(transport.selections.last)
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
         app.handleRuntimeNavigation(
-            RuntimeNavigationEvent(stage: .committed, destination: .authentication),
+            RuntimeNavigationEvent(stage: .committed, destination: page),
             attemptID: opened,
             runtime: runtime
         )
@@ -7846,6 +7906,17 @@ final class DirectPathAppTests: XCTestCase {
     /// again only when the view is back on the instance.
     @MainActor
     func testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack() async throws {
+        try await dropReopensWhenTheInstanceIsBack(from: .authentication)
+    }
+
+    /// The same for the page of a new device's passkey.
+    @MainActor
+    func testADropOverTheDeviceConfirmationReopensOnlyWhenTheInstanceIsBack() async throws {
+        try await dropReopensWhenTheInstanceIsBack(from: .deviceConfirmation)
+    }
+
+    @MainActor
+    private func dropReopensWhenTheInstanceIsBack(from page: NavigationDestination) async throws {
         let transport = StandInDirectTransport()
         let app = try await makeApp(directTransport: transport)
         let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
@@ -7861,14 +7932,14 @@ final class DirectPathAppTests: XCTestCase {
         try await Task.sleep(for: .seconds(1))
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
         app.handleRuntimeNavigation(
-            RuntimeNavigationEvent(stage: .committed, destination: .authentication),
+            RuntimeNavigationEvent(stage: .committed, destination: page),
             attemptID: opened,
             runtime: runtime
         )
 
         transport.report(.lost(.idle), for: target)
         // Past the controller's own 10 s for the link to come back: the
-        // drop is counted, and nothing is opened over the sign-in page.
+        // drop is counted, and nothing is opened over that page.
         try await Task.sleep(for: .seconds(13))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
         XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized).mode, .direct)

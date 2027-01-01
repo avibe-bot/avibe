@@ -462,7 +462,7 @@ class AgentService:
 
         async def show_wait() -> None:
             nonlocal early_bubble
-            if not gate.lock.locked():  # Else the chat's bubble is the running Turn's.
+            if early_bubble is None and not gate.lock.locked():  # Else the chat's bubble is the running Turn's.
                 try:
                     await self._begin_turn_status(request.context)
                 finally:  # A Stop may come while it is being posted.
@@ -473,7 +473,7 @@ class AgentService:
             if early_bubble is not None:
                 await self._retire_status_bubble(request.context, early_bubble)
 
-        from modules.agents.model_hub import wait_for_own_sign_in
+        from modules.agents.model_hub import wait_for_own_sign_in, wait_for_the_engine
 
         try:
             # Before the gate: a Turn that holds it counts as running, so nobody could sign in again meanwhile and a
@@ -481,6 +481,7 @@ class AgentService:
             # Nothing overtakes it here only because the Turn owner admits one Turn per Session at a time. An input that
             # came by another road would (see the queue note below).
             await wait_for_own_sign_in(self.controller, agent.name, request, on_wait=show_wait)
+            await wait_for_the_engine(self.controller, agent.name, request, on_wait=show_wait)
         except BaseException:
             await leave_unhanded()
             raise

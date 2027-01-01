@@ -13,12 +13,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from core.model_hub_engine_manifest import release_revision
 from core.os_errors import local_os_errno
@@ -248,8 +249,22 @@ class EngineLifecycleView:
         }
 
 
-# Nothing may run any more, and only a person's Retry tries again. A withdrawn engine is not among them.
+# Nothing may run any more before it is tried once more. A withdrawn engine is not among them.
 LOCKED = frozenset({"engine_no_authorized_recovery_target", "engine_rollback_failed"})
+# When, in seconds. An engine that failed while Avibe lived costs nobody anything. One whose start Avibe did not outlive
+# stops everybody's work each time, so it gets few tries, and from then on one a day.
+AGAIN_AFTER_FAILED = (300, 600, 1200, 2400, 3600)
+AGAIN_AFTER_CUT_OFF = (300, 1200, 3600, 86400)
+# Kept in the journal's ``interrupted``, whose whole numbers older versions carry along unread, until an engine has come up.
+_CUT_OFF, _FAILED, _AGAIN = "episode:cut_off", "episode:failed", "episode:again"
+
+
+class NextTry(NamedTuple):
+    at: float
+    #: Avibe itself was gone after an earlier start: only the clock and a person's Retry try again.
+    cut_off: bool
+    #: Every quick try was cut off too: only while nobody's work is running.
+    when_quiet: bool
 
 
 class EngineLifecycle:
@@ -276,6 +291,8 @@ class EngineLifecycle:
         self.predecessor: dict[str, Any] | None = None
         self._selected_release: str | None = None  # As the journal has it, without a read for each request.
         self._ready = False
+        #: Nothing may run, yet all that needs no running engine goes on: his providers can be added and changed.
+        self.given_up = False
         self._start_context = threading.local()
         self._status: dict[str, Any] = {"state": "recovering", "legacy": None}
         # Recover observations only. A cached execution/availability decision
@@ -288,6 +305,7 @@ class EngineLifecycle:
             if isinstance(history.get(key), str):
                 self._status[key] = history[key]
         self._preflight_passed: set[EngineGeneration] = set()
+        self._begun: str | None = None  # The start this process wrote down last. Another's that stands unfinished was cut off.
         # Owner-local serialization must precede the supervisor lock and the
         # cross-process mutation fence. It closes the gap between a readiness
         # check and the activation/start transaction for concurrent callers.
@@ -370,6 +388,41 @@ class EngineLifecycle:
     def _quarantine(self, generation: EngineGeneration, value: dict[str, Any], reason: str) -> None:
         value["quarantine"][self._failure_key(generation, value)] = reason
         value["staged"] = [g for g in value["staged"] if not self._quarantined(g, value)]
+
+    @staticmethod
+    def _again_after(counts: dict[str, int]) -> int:
+        """Once Avibe was cut off, the careful steps hold until an engine has come up. What cannot be told apart is a cut-off."""
+        cut_off, failed = counts.get(_CUT_OFF, 0), counts.get(_FAILED, 0)
+        steps, count = (AGAIN_AFTER_CUT_OFF, cut_off) if cut_off else (AGAIN_AFTER_FAILED, failed)
+        return steps[min(max(count, 1), len(steps)) - 1]
+
+    def _give_up(self, value: dict[str, Any], *, cut_off: bool) -> None:
+        """Nothing may run any more. Written before the next try, so whatever ends Avibe meanwhile brings it no nearer."""
+        counts = value["interrupted"]
+        kind = _CUT_OFF if cut_off else _FAILED
+        counts[kind] = counts.get(kind, 0) + 1
+        counts[_AGAIN] = int(time.time()) + self._again_after(counts)
+
+    def next_try(self) -> NextTry | None:
+        """When an engine that was given up is tried again. None: none was, or it was taken back."""
+        from core.model_hub_engine_channel import ResolutionAction
+
+        value = self.journal.load()
+        if value is None or value["blocked"] not in LOCKED:
+            return None
+        bundled = value["active"] is None or self.package_transition_required(value)
+        tag = self.manager.bundled_manifest().payload.get("asset_release_tag") if bundled else value["active"]["asset_release_tag"]
+        if self.channel.resolve(current=tag, allow_adoption=False).action in {ResolutionAction.WITHDRAW, ResolutionAction.BLOCKED}:
+            return None
+        counts, latest = value["interrupted"], int(time.time()) + self._again_after(value["interrupted"])
+        if counts.get(_AGAIN, 0) > latest:  # The clock was set back. Written down, or it would stay one step away for ever.
+            with self.mutation():
+                value = self._load()
+                counts = value["interrupted"]
+                counts[_AGAIN] = min(counts.get(_AGAIN, 0), latest)
+                self._save(value)
+        cut_off = counts.get(_CUT_OFF, 0)
+        return NextTry(counts.get(_AGAIN, 0), bool(cut_off), cut_off >= len(AGAIN_AFTER_CUT_OFF))
 
     def authorize(self, generation: EngineGeneration, *, value: dict[str, Any], verify_installed: bool = True, manifest_bytes=None) -> None:
         """Re-authorize one retained identity without reviving old channel memory."""
@@ -557,12 +610,17 @@ class EngineLifecycle:
                 from vibe.model_hub_runtime.home_repair import settle_processes
 
                 settle_processes(self, value)
+            tested = value["preflight"] if value["blocked"] in LOCKED else None
             self._recover_preflight(value)
             launch = value["launch"]
             self.supervisor.recover_processes(launch["fingerprint"] if launch else None)
             pending = value["pending"]
+            gave_up = cut_off = bool(tested)
+            if tested:  # A try of an engine that had been given up got no further than its test.
+                self._quarantine(EngineGeneration.read(tested["generation"], self.manager.runtime_dir), value, "activation_interrupted")
             selected = pending["old"] if pending else value["active"]
-            if pending and pending["reason"] in {"update", "required", "confirmation", "package"}:
+            # A recovery starts it again by itself, so one that takes Avibe down then would do so without an end.
+            if pending and pending["reason"] in {"update", "required", "confirmation", "package", "recovery"}:
                 candidate = EngineGeneration.read(pending["candidate"], self.manager.runtime_dir)
                 key = self._failure_key(candidate, value)
                 if value["health"] == "confirmed" and value["active"] == pending["candidate"]:
@@ -570,6 +628,8 @@ class EngineLifecycle:
                 value["interrupted"][key] = value["interrupted"].get(key, 0) + 1
                 if value["interrupted"][key] > 1:
                     self._quarantine(candidate, value, "activation_interrupted")
+                    gave_up = True
+                    cut_off = pending["id"] != self._begun  # Else this very Avibe saw it fail, for want of room on the disk perhaps.
             target = self._recovery_target(selected, value=value)
             # Also where none has been settled yet: two hard ends during the first starts leave an engine that may not run.
             refused = target is None and (selected is not None or self.manager.bundled_manifest() is not None
@@ -587,9 +647,14 @@ class EngineLifecycle:
             if target is not None:
                 value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != target.asset_release_tag]
             value["staged"] = [g for g in value["staged"] if not self._quarantined(g, value)]
+            reasons = value["quarantine"].values()
+            if refused and (gave_up or reasons and _AGAIN not in value["interrupted"]):
+                # Without a time, an older version gave it up.
+                self._give_up(value, cut_off=cut_off if gave_up else "activation_interrupted" in reasons)
             self._save(value)
             self.recovered = True
             self._ready = not value["blocked"]
+            self.given_up = value["blocked"] in LOCKED
             if self._ready:
                 self.withdrawn_current = False
             self._status["state"] = "blocked" if value["blocked"] else "idle"
@@ -677,7 +742,18 @@ class EngineLifecycle:
                 self.authorize(target, value=value)
                 if value["health"] == "preflight_only" or self.supervisor.is_running():
                     return self._activate_locked(target, value=value, run_intent=True, reason="confirmation")
-                return self._start(target)
+                try:
+                    return self._start(target)
+                except Exception as failure:
+                    from vibe.model_hub_runtime.state import EngineCredentialHelperUnavailableError
+
+                    if not self._infrastructure_failure(failure) and not isinstance(failure, EngineCredentialHelperUnavailableError):
+                        # It has worked before, so one failure is not held against it. The next start has to prove itself
+                        # again, or every request would start one that fails, without an end and without a word.
+                        value = self._load()
+                        value["health"] = "preflight_only"
+                        self._save(value)
+                    raise
 
     def restart_running(self, *, only_lost: bool = False) -> None:
         """Config/credential repair may restart only the committed generation.
@@ -850,6 +926,8 @@ class EngineLifecycle:
                 with self.mutation():
                     value = self._load() or self.journal.empty()
                     self._quarantine(generation, value, "preflight_failed")
+                    if value["blocked"] in LOCKED:
+                        self._give_up(value, cut_off=False)
                     self._save(value)
                     self._status.update(state="rolled_back", last_result="preflight_failed")
                     self.publish_status()
@@ -884,12 +962,13 @@ class EngineLifecycle:
     def _activate_locked(self, generation: EngineGeneration, *, value, run_intent: bool, reason: str):
         retained_previous = value["previous"]
         old = value["previous"] if reason == "confirmation" else value["active"]
+        self._begun = uuid.uuid4().hex
         value["pending"] = {
-            "id": uuid.uuid4().hex, "old": old, "candidate": generation.document(),
+            "id": self._begun, "old": old, "candidate": generation.document(),
             "run_intent": run_intent, "reason": reason,
         }
         # If this does not return, do not signal the old process.
-        self._ready = False
+        self._ready = self.given_up = False
         self._status.update(state="activating", last_result=None, reason=None)
         self._save(value)
         try:
@@ -966,7 +1045,9 @@ class EngineLifecycle:
                 ):
                     self._quarantine(previous, value, type(rollback_failure).__name__)
                 value.update(pending=None, launch=None, blocked="engine_rollback_failed")
+                self._give_up(value, cut_off=False)
                 self._save(value)
+                self.given_up = True
                 self._status["state"] = "blocked"
             raise failure
         value = self._load()
@@ -976,7 +1057,7 @@ class EngineLifecycle:
         value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != generation.asset_release_tag]
         if run_intent:
             # It has started and answered, so what cut it off before was not the engine. Only two in a row count against it.
-            for key in (generation.asset_release_tag, f"install:{generation.install_dir}"):
+            for key in (generation.asset_release_tag, f"install:{generation.install_dir}", _CUT_OFF, _FAILED, _AGAIN):
                 value["interrupted"].pop(key, None)
         try:
             self._save(value)
@@ -1051,22 +1132,25 @@ class EngineLifecycle:
 
     def retry_required(self) -> None:
         """Explicit owner retry, never fresh-start or selection authority."""
+        def clear(*keys):
+            for key in keys:
+                failed = value["quarantine"].pop(key, None) is not None or key in value["interrupted"]
+                value["interrupted"].pop(key, None)
+                if failed and value["blocked"] in LOCKED:
+                    value["interrupted"][key] = 1  # It gets one try: cut off again, it is given up again.
+
         with self.mutation():
             value = self._load() or self.journal.empty()
             if value["active"] is None or self.package_transition_required(value):
                 # The new package owns its baseline: its own engine gets the retry, never its stale predecessor.
                 bundled = self._existing_bundled()
                 tag = self.manager.bundled_manifest().payload.get("asset_release_tag")
-                for key in (tag, f"install:{bundled.install_dir}" if bundled else None):
-                    value["quarantine"].pop(key, None)
-                    value["interrupted"].pop(key, None)
+                clear(tag, *([f"install:{bundled.install_dir}"] if bundled else []))
                 self._save(value)
                 self._preflight_passed.discard(bundled)
                 return
             generation = EngineGeneration.read(value["active"], self.manager.runtime_dir)
-            for key in (generation.asset_release_tag, f"install:{generation.install_dir}"):
-                value["quarantine"].pop(key, None)
-                value["interrupted"].pop(key, None)
+            clear(generation.asset_release_tag, f"install:{generation.install_dir}")
             # Validate every other authority BEFORE publishing the clearance.
             # Corrupt bytes are repairable; lost provenance/minimum/withdrawal
             # authorization is not. A failed sibling's quarantine stays intact.

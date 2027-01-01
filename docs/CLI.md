@@ -1166,7 +1166,7 @@ Use `vibe task add --help` and `vibe task update --help` for the full command su
 - `--cron` and `--at` scheduling
 - `--name`, `--timezone`, and message file support
 - `--shell` / trailing `-- <argv>` for a scheduled command with no Agent turn,
-  with `--on-failure {none,agent}`, a per-run `--timeout` (default 21600
+  with `--on-failure agent`, a per-run `--timeout` (default 21600
   seconds, 0 = none), and `--cwd` for the directory the command runs in
 
 Tasks tolerate up to five minutes of lateness. If an Agent Task missed its time by
@@ -1199,7 +1199,7 @@ an IM channel or thread that has no Session yet, create one with
 
 For a new recurring command, no failure flag is needed. The first failure stays in Run history. The second consecutive matching failure is handed to the creating Session, or the maintainer named by `--session-id`. With no maintainer, or if the handoff fails, Avibe uses a failure notice. Further matches do not repeat the report. Success resets the count; a different failure starts a new pair. One-shot commands notify immediately.
 
-Explicit `--on-failure none` only records failures in Run history and sends nothing; `--on-failure agent` starts a turn on every failure. Existing tasks keep their stored policy. Older versions recorded `none` even when the flag was omitted.
+`--on-failure agent` starts a turn on every failure. There is no way to fail in silence: `--on-failure none` is gone. Where it is still written, or stored by an older version, a task has the default.
 
 `vibe task update` can change a command task's `--shell`,
 argv, `--timeout`, or `--cwd`, but switching a task between message and command

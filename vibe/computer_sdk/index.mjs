@@ -10,6 +10,8 @@ import {
 const DEFAULT_WAIT_MS = 5000;
 const POLL_INTERVAL_MS = 100;
 const DIALOG_REQUEST_BUDGET_MS = 100_000;
+const FILE_SELECTION_BUDGET_MS = 180_000;
+const FILE_READBACK_BUDGET_MS = 9_000;
 const EFFECT_STATUSES = new Set([
   "confirmed",
   "partial",
@@ -955,6 +957,52 @@ class WindowHandle {
       );
       cacheWindowObservation(this, result);
       return observation;
+    });
+  }
+
+  async selectFile(path, { readBack } = {}) {
+    return sdkStep("window.selectFile", async () => {
+      const state = windowState.get(this);
+      state.snapshot = undefined;
+      state.snapshotKey = undefined;
+      state.snapshotHasScreenshot = false;
+      const result = await callHandleTool(
+        this, "select_file", windowArguments(this, { path }),
+        performance.now() + FILE_SELECTION_BUDGET_MS,
+      );
+      const handoff = structured(result);
+      if (handoff.status !== "handoff_unverified" || handoff.committed !== true || handoff.panel_closed !== true) {
+        throw new ControllerError("The file selection outcome is unknown.", {
+          code: "file_selection_outcome_unknown", ambiguous: true,
+        });
+      }
+      if (typeof readBack !== "function") return handoff;
+      try {
+        const readback = structured(await callHandleTool(
+          this, "select_file_readback", windowArguments(this),
+          performance.now() + FILE_READBACK_BUDGET_MS,
+        ));
+        const deadline = performance.now() + FILE_READBACK_BUDGET_MS;
+        let timer;
+        try {
+          const outcome = await Promise.race([
+            Promise.resolve().then(() => readBack(sanitizePublic(readback.observation))),
+            new Promise((resolve) => { timer = setTimeout(() => resolve("unknown"), FILE_READBACK_BUDGET_MS); }),
+          ]);
+          if (outcome !== "ready") return handoff;
+        } finally {
+          clearTimeout(timer);
+        }
+        const confirmed = structured(await callHandleTool(
+          this, "select_file_readback", windowArguments(this, { observation_id: readback.observation_id }), deadline,
+        ));
+        if (confirmed.status === "confirmed" && confirmed.effect === "confirmed") {
+          return { ...handoff, status: "confirmed", effect: "confirmed" };
+        }
+      } catch {
+        // Readback cannot undo the handoff or authorize repeating selection.
+      }
+      return handoff;
     });
   }
 

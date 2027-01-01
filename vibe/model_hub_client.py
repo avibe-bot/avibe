@@ -511,8 +511,8 @@ class ModelHubRemoteService:
             {"force": force, "offline": offline},
         )
 
-    async def runtime_start(self) -> dict:
-        return await _rpc("runtime_start")
+    async def runtime_start(self, *, automatic: bool = False) -> dict:
+        return await _rpc("runtime_start", {"automatic": automatic})
 
     async def runtime_stop(self) -> dict:
         return await _rpc("runtime_stop")

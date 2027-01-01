@@ -35,6 +35,7 @@ from core.runtime_work import OUTAGE_RECHECK_SECONDS
 from modules.im import MessageContext
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic, reserve_write_lock, session_is_runtime_owned
 from storage.background import (
+    command_failure_policy,
     COMMAND_SNAPSHOT_METADATA_KEY,
     SQLiteBackgroundTaskStore,
     failure_owner_session_id,
@@ -1137,14 +1138,8 @@ class ScheduledTask:
 
     @property
     def on_failure(self) -> str:
-        """What a failed command run should do; ``"none"`` when unset.
-
-        Kept in ``metadata`` rather than a column: it is a command-task-only policy,
-        and the CLI owns validating which values are accepted.
-        """
-
-        value = str((self.metadata or {}).get("on_failure") or "none").strip().lower()
-        return value or "none"
+        """Kept in ``metadata`` rather than a column: it is a command-task-only policy (``command_failure_policy``)."""
+        return command_failure_policy(self.metadata)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

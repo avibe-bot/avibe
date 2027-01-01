@@ -771,6 +771,55 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(use.takePendingReturns(for: otherScope).count, 1)
     }
 
+    /// A return's row waits for the answer: a request that fails carries it
+    /// again with the next, and only an answered one ends it.
+    func testAReturnsRowStaysUntilARequestThatCarriedItIsAnswered() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "105.1")
+        let otherScope = DirectPathUse.Scope(store: scope.store, host: "instance-two.example")
+        use.recordReturn(DirectReturnRecord(ageSeconds: 10, bg: .off, endMs: 650, result: .otherOnly), scope: scope)
+        use.recordReturn(DirectReturnRecord(ageSeconds: 99, bg: .off, endMs: 300, result: .idle), scope: otherScope)
+
+        // A request takes the row with it and is broken off: nothing is answered.
+        let first = use.pendingReturns(for: scope)
+        XCTAssertEqual(first.count, 1)
+        // The next return ends meanwhile; the next request carries both.
+        use.recordReturn(DirectReturnRecord(ageSeconds: 20, bg: .off, endMs: 800, result: .direct), scope: scope)
+        let second = use.pendingReturns(for: scope)
+        XCTAssertEqual(second.count, 2)
+        XCTAssertEqual(second.first, first.first)
+        XCTAssertTrue(second[0].json.contains(#""age_s":10"#), second[0].json)
+        XCTAssertTrue(second[1].json.contains(#""age_s":20"#), second[1].json)
+
+        // A third return ends while that request is under way; its answer
+        // ends the two it carried and not the third.
+        use.recordReturn(DirectReturnRecord(ageSeconds: 30, bg: .off, endMs: 900, result: .direct), scope: scope)
+        use.answered(returns: second)
+        let third = use.pendingReturns(for: scope)
+        XCTAssertEqual(third.count, 1)
+        XCTAssertTrue(third[0].json.contains(#""age_s":30"#), third[0].json)
+        // An answer that comes twice, or late for rows already done, ends nothing more.
+        use.answered(returns: second)
+        XCTAssertEqual(use.pendingReturns(for: scope), third)
+        use.answered(returns: third)
+        XCTAssertEqual(use.pendingReturns(for: scope), [])
+        // The other instance's row was never touched.
+        XCTAssertEqual(use.pendingReturns(for: otherScope).count, 1)
+    }
+
+    /// Never more than the newest eight wait, whatever fails.
+    func testTheRowsThatWaitAreTheNewestEight() {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "105.1")
+        for age in 1...11 {
+            use.recordReturn(DirectReturnRecord(ageSeconds: age, bg: .off, endMs: 100, result: .idle), scope: scope)
+        }
+        let waiting = use.pendingReturns(for: scope)
+        XCTAssertEqual(waiting.count, DirectPathUse.returnLimit)
+        XCTAssertTrue(waiting[0].json.contains(#""age_s":4,"#), waiting[0].json)
+        XCTAssertTrue(waiting[7].json.contains(#""age_s":11,"#), waiting[7].json)
+    }
+
     func testTurnCardRecordsEncodeExactInstanceContractAndClampBounds() throws {
         let clock = DirectPathUseTestClock()
         let use = DirectPathUse(seconds: { clock.now }, app: "92.2")

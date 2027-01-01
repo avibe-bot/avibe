@@ -213,6 +213,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       try {
         const payload = await getJson<WorkbenchSessionBootstrap>(
           `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`,
+          // A chat that is gone is said by the page itself.
+          { expectedCodes: ['not_found'] },
         ).catch((error) => {
           forgetRefusedSession(sessionId, error);
           throw error;

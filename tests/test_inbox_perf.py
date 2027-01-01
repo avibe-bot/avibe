@@ -514,6 +514,29 @@ def test_unread_counts_by_session_filters_excluded_sessions_per_group_and_keeps_
         engine.dispose()
 
 
+def test_badge_reads_bot_identities_without_profiles_or_promoted_projects(isolated_state):
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            for name, fields in (
+                ("ordinary", {}), ("blank", {"handle": " "}), ("kept", {"session_id": " chat ", "from_chat": {"project_id": "p"}}),
+                ("gone", {"removed_at": "then"}), ("disabled", {}), ("archived", {}),
+            ):
+                conn.execute(agents.insert().values(
+                    id=name, name=name, normalized_name=name, backend="vibey", source="user", enabled=int(name != "disabled"),
+                    archived_at="then" if name == "archived" else None, created_at="then", updated_at="then",
+                    metadata_json=json.dumps({"bot": {"handle": name, **fields}}), system_prompt="not a badge field",
+                ))
+        ids, plans = _capture_plans(engine, current_bot_session_ids)
+        assert ids == {"ses_ordinary", "chat"}
+        assert len(plans) == 1 and "system_prompt" not in plans[0][0], plans
+        with engine.begin() as conn:
+            conn.execute(agents.update().where(agents.c.id == "kept").values(enabled=0))
+            assert current_bot_session_ids(conn) == {"ses_ordinary"}
+    finally:
+        engine.dispose()
+
+
 def test_current_bot_session_predicate_non_correlated_and_null_safe(isolated_state):
     """Bot classification must materialize active bot session ids once (LIST SUBQUERY)
     and keep both positive and negated predicates NULL-safe for nullable columns.

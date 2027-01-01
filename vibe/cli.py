@@ -1643,7 +1643,6 @@ def _task_add_examples_text() -> str:
         By default, a recurring command reports the second matching failure once; a one-shot
           reports its first failure. Reports go to --session-id or the creating Session.
           Only if that Session is absent or cannot accept the report does the user get a notice.
-          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -3052,10 +3051,12 @@ def _task_kind(task) -> str:
     return "command" if (shell_command or command) else "message"
 
 
-def _task_on_failure(task) -> str:
-    _shell_command, _command, metadata = _task_command_fields(task)
-    value = str(metadata.get("on_failure") or "none").strip().lower()
-    return value or "none"
+def _task_on_failure(task) -> Optional[str]:
+    """A message task has no such policy."""
+    from storage.background import command_failure_policy
+
+    shell_command, command, metadata = _task_command_fields(task)
+    return command_failure_policy(metadata) if shell_command or command else None
 
 
 def _task_command_preview(task) -> str:
@@ -12486,10 +12487,15 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
-    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+    if sys.platform in ("darwin", "win32") and private_desktop_runtime_root() is not None:
         # Both the service and the terminal trampoline prepend the private bin.
         # Only the remaining entries describe what a terminal can resolve.
-        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        in_terminal = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if in_terminal and is_desktop_trampoline(in_terminal[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=in_terminal[0]))
+            return items
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        vibe_paths = in_terminal
         if not vibe_paths and is_desktop_trampoline(preferred_vibe):
             _add_doctor_item(
                 items,
@@ -12498,9 +12504,6 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
                 i18n_t("doctor.action.desktopTerminalPath", language),
                 copy_action=True,
             )
-            return items
-        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
-            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
             return items
 
     active_vibe_path: Path | None = None
@@ -17285,6 +17288,7 @@ def build_parser(*, account_browser: bool = False):
         ("drag", "Drag an observed target"),
         ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
+        ("select-file", "Select one local file in an open macOS file picker"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
     ):
@@ -19308,9 +19312,10 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
-        help="Override the default: only record the failure (none), or report every failure (agent)",
+        help="Report every failure, not only a repeated one",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -19357,7 +19362,8 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -19939,6 +19945,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Desktop mode also requires the instance switch at Controller dispatch.
     ("computer", "observe", "desktop"): "member",
     ("computer", "desktop-input"): "member",
+    ("computer", "select-file"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",

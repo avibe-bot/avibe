@@ -66,6 +66,43 @@ Keep the normal script-readable result and the existing Stop boundary.
 Do not infer an Antigravity final from ACP session metadata or an OpenCode
 final from an idle server. OpenCode's existing live poll owner remains responsible.
 
+### OpenCode: from a lost poll to the same Turn
+
+A saved conversation alone doesn't establish that its writer stopped. Keep
+[owner mismatch handling](opencode-restart-owner-wait.md) and live poll recovery
+first. Server death is not command death: a detached shell outlived its server
+in a simulated crash. Require a managed stop that observed the exact wire
+attempt on a descendant before signalling and confirmed the observed tree
+exited. Keep only attempt IDs in the existing stop receipt. Missing evidence,
+a surviving command, and older receipts do not qualify. Prepare a replacement's
+cold directory outside startup and Session admission, then restore afresh
+through the same transport and ownership gates. Only the exact accepted poll
+can hand off to the shared restart receipt. Check native history in the
+same directory, reject another writer, queued input or ambiguous answer, and
+check again before writing. Carry the accepted selection and original Turn,
+Delivery and Run. Give the cut fact its own native attempt. Never resubmit the
+original request, create or fork a conversation, or run an old command. Stop,
+a newer immediate input and the restart streak keep their usual priority.
+When the evidence doesn't suffice use today's interruption path, not a new UI.
+
+On macOS system shells can hide their environment. An active session alone
+cannot identify an unmarked command: language servers and older helpers can
+belong to the same generation. While polling a single active session, bind
+only the exact running Bash call to a unique matching direct shell with its
+own process group. Keep the wire attempt, call identity, PID and birth, not
+its arguments. A managed tree stop must see the same live shell and confirm
+exit. Check the call again against native history. Missing, stale or ambiguous
+evidence keeps the old behavior. Test a hidden environment, stale helpers,
+PID reuse, amended calls and surviving children; compare a real managed
+restart before and after with the system shell in a disposable Mac guest.
+
+Verify with a real poll and SQLite: a dead writer with a uniquely attributable
+unfinished command must no longer fail immediately; the existing live and
+mismatch tests never exercise this handoff. Change each proof independently,
+including a second loss during dispatch. Compare installed managed restart
+with controller-only loss mid-command; count effects and answers on the original
+Run independently of native message count.
+
 ## Codex: continue the interrupted Turn
 
 A stored final wins. Otherwise require the exact bound thread, latest native

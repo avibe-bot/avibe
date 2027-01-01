@@ -754,6 +754,43 @@ async def wait_for_own_sign_in(
             publish_recovery_changed(controller, turn_id)
 
 
+async def wait_for_the_engine(
+    controller: Any, backend: str, request: Any, *, on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Hold a Turn that would go through the Model Hub while its engine does not start, however long that takes.
+
+    The gateway waits inside the model request, where the program's own clock runs. Here it has not begun. Shown and
+    stopped like the wait above.
+    """
+
+    router = getattr(controller, "model_hub_runtime", None)
+    if backend not in MODEL_HUB_BACKENDS or backend == "vibey" or not isinstance(router, ModelHubRuntimeRouter):
+        return  # Vibey has no clock for its gateway.
+    subagent = request.subagent_model is not None
+    model = str((request.subagent_model if subagent else request.vibe_agent_model) or "").strip()
+    effort = request.subagent_reasoning_effort if subagent else request.vibe_agent_reasoning_effort
+    from core.model_hub_progress import publish_recovery_changed
+
+    turn_id = str((getattr(request.context, "platform_specific", None) or {}).get("turn_token") or "")
+
+    def observe(wait: dict | None) -> None:
+        if turn_id and wait is not None:
+            router.own_sign_in_waits[turn_id] = {**wait, "request_id": "launch"}
+            publish_recovery_changed(controller, turn_id)
+
+    try:
+        if not model or not await router.goes_through_a_given_up_engine(cast(BackendName, backend), model, effort):
+            return
+        if on_wait is not None:
+            await on_wait()
+        await router.service.wait_while_the_engine_is_given_up(observe)
+    except ModelHubError:
+        return  # Switched off meanwhile, for one. The launch says what is wrong.
+    finally:
+        if router.own_sign_in_waits.pop(turn_id, None) is not None:
+            publish_recovery_changed(controller, turn_id)
+
+
 def said_in_a_topic(context: Any) -> bool:
     payload = getattr(context, "platform_specific", None) or {}
     return str(payload.get("delivery_id") or "").startswith(TOPIC_INPUT)
@@ -1125,6 +1162,19 @@ class ModelHubRuntimeRouter:
         if resolution.channel == "direct" or resolution.source is not None or not cooling:
             return None
         return min(cooling, key=lambda hop: parse_model_hub_timestamp(hop.retry_at))
+
+    async def goes_through_a_given_up_engine(
+        self, backend: BackendName, requested_model: str, reasoning_effort: str | None = None,
+    ) -> bool:
+        try:
+            if await self.service._next_engine_try() is None:  # Asked first: it is one small file.
+                return False
+            config = await asyncio.to_thread(self.service.store.load)
+            _, resolution = await self._resolve_turn(config, backend, requested_model, reasoning_effort=reasoning_effort)
+        except Exception:
+            logger.warning("Whether %s goes through the Model Hub engine is not known", backend, exc_info=True)
+            return False
+        return resolution.source is not None and resolution.source.supply_channel == "hub"
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:
@@ -1983,7 +2033,8 @@ class ModelHubRuntimeRouter:
                 {
                     "name": provider_spec["name"],
                     "npm": provider_spec["npm"],
-                    "options": {"apiKey": gateway_token, "baseURL": base_url},
+                    # The gateway bounds every wait for a provider itself, and for its engine it may wait for hours.
+                    "options": {"apiKey": gateway_token, "baseURL": base_url, "headerTimeout": False},
                     "models": {},
                 },
             )
