@@ -9,7 +9,7 @@ from sqlalchemy import event
 
 from core.agent_core.agent.checkpoint_work import Step
 from core.agent_core.ai.provider import Done, ProviderError, TextDelta
-from core.agent_core.harness.context import MIND_FILE, MIND_PLACEHOLDERS
+from core.agent_core.harness.context import MIND_FILE, MIND_PLACEHOLDERS, request_tokens
 from core.agent_core.messages import ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
 from core.agent_core.tools.base import ToolResult
 from core.agent_core.tools.read import ReadTool
@@ -319,6 +319,49 @@ async def test_resumed_overflow_still_tries_a_smaller_summary(engine, session, t
     assert _texts(harness, "result") == ["noted", "answered"]
     (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
     assert row.payload["mode"] == "rolling" and row.payload["checkpoint"]
+
+
+@pytest.mark.parametrize("again", [False, True])
+async def test_a_resumed_roll_the_provider_refuses_is_followed_by_the_trimmed_one_alone(engine, session, tmp_path, again):
+    """In place of a drop, which would write no memory at all. ``again``: that one is refused too."""
+    boundary = Barrier()
+    refused = [ProviderError("overflow", "prompt is too long", False, status=400)]
+    harness = setup_checkpoint(engine, tmp_path, *[[Done(assistant("noted"))]] * 9,
+                               refused, [Done(assistant("not a checkpoint"))], boundary.stream)
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": 4_096}
+    for _ in range(10):
+        await _turn(harness, tokens(15_000))
+    request = harness.request(tokens(24_000))
+    await boundary.stop(harness, request, asyncio.create_task(harness.agent.handle_message(request)))
+    harness.new_agent()
+    before = len(harness.provider.requests)
+    harness.provider.scripts.extend([refused, refused if again else [Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, "new input")
+    assert _texts(harness, "result")[-1] == "answered" and len(harness.provider.requests) == before + 3
+    roll, trimmed = (request_tokens(r.system, (), r.messages) for r in harness.provider.requests[before:before + 2])
+    assert trimmed < 0.6 * roll  # Half its history, and the request to condense.
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["mode"] == ("dropped" if again else "rolling") and bool(row.payload["checkpoint"]) != again
+    assert "did not fit when this was written" in row.payload["summary"]
+    assert "Read them in the earlier record" in row.payload["summary"]
+
+
+async def test_a_resumed_trimmed_checkpoint_that_is_refused_is_not_tried_once_more(engine, session, tmp_path):
+    boundary = Barrier()
+    refused = [ProviderError("overflow", "prompt is too long", False, status=400)]
+    harness = setup_checkpoint(engine, tmp_path, *[[Done(assistant("noted"))]] * 9,
+                               refused, refused, [Done(assistant("not a checkpoint"))], boundary.stream)
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": 4_096}
+    for _ in range(10):
+        await _turn(harness, tokens(15_000))
+    request = harness.request(tokens(24_000))
+    await boundary.stop(harness, request, asyncio.create_task(harness.agent.handle_message(request)))
+    harness.new_agent()
+    before = len(harness.provider.requests)
+    harness.provider.scripts.extend([refused, [Done(assistant("answered"))]])
+    await _turn(harness, "new input")
+    assert _texts(harness, "result")[-1] == "answered" and len(harness.provider.requests) == before + 2
+    assert not any(row.kind == "compaction" for row in await harness.context_rows())  # It can still go out, so whole.
 
 
 @pytest.mark.parametrize("edit", [False, True])

@@ -354,6 +354,13 @@ KEPT_INPUTS_WIN = (
 )
 #: A drop that leaves out a previous checkpoint too large for the route says so (section 8 c).
 CHECKPOINT_OMITTED = "An earlier checkpoint was too large for this model and was omitted"
+#: A memory written without reading some of the messages it stands for says which (section 8 b, c). The numbers are
+#: ``context_seq``, as a memo entry's.
+LEFT_OUT = "[Messages {spans} did not fit when this was written: nothing of them is here{words}.{look}]"
+LEFT_OUT_WORDS = " except the user's words shown above"  # Not all of them: the memo has its own budget (``fit_memo``).
+LEFT_OUT_LOOK = " Read them in the earlier record before you rely on that part."
+#: Read back from a stored summary, where only the harness can write a line right before ``<artifacts>`` (``_framed``).
+_LEFT_OUT = re.compile(r"^(\[Messages (#\d+ to #\d+(?: and #\d+ to #\d+)*) did not fit .*\]\n)<artifacts>$", re.MULTILINE)
 
 
 # --- what the adapter supplies ----------------------------------------------------
@@ -2083,6 +2090,27 @@ def carry_skills(
     return tuple(carried)
 
 
+def left_out_line(summary: str) -> str:
+    """The line a stored summary has right before ``<artifacts>``, with its line break, or nothing."""
+    found = _LEFT_OUT.search(summary)
+    return found[1] if found else ""
+
+
+def _left_out(view: ContextView, skipped: int) -> list[tuple[int, int]]:
+    """The ``context_seq`` spans no memory holds after ``skipped`` units went unread, with those the previous memory
+    named. Kept in the summary's text alone: an Avibe before this line cannot load a row with a field it does not know."""
+    if not skipped or skipped <= view.pinned:
+        return []
+    spans: list[tuple[int, int]] = []
+    previous = view.compaction.payload if view.compaction is not None else {}
+    if found := _LEFT_OUT.search(previous.get("summary", "")):
+        spans = [(int(first), int(last)) for first, last in re.findall(r"#(\d+) to #(\d+)", found[2])]
+    first, last = view.units[view.pinned].seq, summarized_to_seq(view, skipped)
+    if spans and spans[-1][1] == previous.get("summarized_to_seq"):  # nothing in between was ever read
+        first = spans.pop()[0]
+    return [*spans, (first, last)]
+
+
 def summarized_to_seq(view: ContextView, cut: int) -> int:
     previous = view.compaction.payload.get("summarized_to_seq", 0) if view.compaction is not None else 0
     seqs = [entry.context_seq for unit in view.units[:cut] for entry, _ in unit.entries if entry is not None]
@@ -2149,6 +2177,7 @@ def render_summary(
     skills: Sequence[CarriedSkill] = (),
     checkpoint_omitted: bool = False,
     keeps_inputs: bool = False,
+    left_out: Sequence[tuple[int, int]] = (),
 ) -> str:
     """The checkpoint message (section 7): the mind, the memo, and the now, then what the harness adds."""
     lines = ["<context-checkpoint>"]
@@ -2161,6 +2190,9 @@ def render_summary(
             lines += [_framed(checkpoint), ""]
     elif checkpoint_omitted:
         lines.append(CHECKPOINT_OMITTED + ("; see the earlier record." if earlier_record else "."))
+    if left_out:
+        spans = " and ".join(f"#{first} to #{last}" for first, last in left_out)
+        lines.append(LEFT_OUT.format(spans=spans, words=LEFT_OUT_WORDS if memo else "", look=LEFT_OUT_LOOK if earlier_record else ""))
     # Only what is exact is counted: the stored paths the route does not show. Ones pushed out are marked, never
     # counted, and the earlier record, when there is one, holds them.
     earlier = "- and earlier ones" + (" (see the earlier record)" if earlier_record else "")
@@ -2207,6 +2239,7 @@ def compaction_payload(
     mind_shown: Optional[str] = None,
     memo: Sequence[MemoItem] = (),
     skills: Sequence[CarriedSkill] = (),
+    skipped: int = 0,
     reset_seq: Optional[int] = None,
 ) -> dict[str, Any]:
     """The ``Compaction`` row for a cut before ``view.units[cut]``; ``tokens_after_estimate`` is the caller's.
@@ -2218,7 +2251,8 @@ def compaction_payload(
     ``turn_inputs``: the ``context_seq`` of each input the in-flight Turn consumed, its first and every steer; those
     in the head stay as they were (``kept_inputs``, section 5). ``mind`` is the whole mind the row keeps and
     ``mind_shown`` what the checkpoint shows of it, cut to its sections' limits (section 10); ``memo`` the user's
-    messages and ``skills`` the skills it carries (section 7).
+    messages and ``skills`` the skills it carries (section 7). ``skipped``: how many of ``view.units``, from the front,
+    a trimmed checkpoint's model did not read; of what a drop moves out, no model reads anything.
     """
     previous_row = view.compaction
     previous = previous_row.payload if previous_row is not None else {}
@@ -2248,6 +2282,7 @@ def compaction_payload(
             earlier_record=earlier_record,
             checkpoint_omitted=checkpoint_omitted,
             keeps_inputs=bool(kept),
+            left_out=_left_out(view, cut if mode == "dropped" else skipped),
         ),
         "checkpoint": checkpoint,
         "state": list(state),
