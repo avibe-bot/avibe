@@ -288,7 +288,7 @@ export class LinkController {
           case 'done': this.ended = undefined; break;
         }
       }
-    } catch { this.issue = 'request-ended'; }
+    } catch { this.issue = command.type === 'decide' || command.type === 'take-back' ? 'request-ended' : 'action-failed'; }
     this.changed();
     return true;
   }

@@ -15,7 +15,7 @@ import './style.css';
 
 const time = (seconds: number) => new Intl.DateTimeFormat(popupLanguage, { timeStyle: 'short' }).format(seconds * 1000);
 const issueText = {
-  'tab-changed': t('tabChanged'), 'request-ended': t('requestEnded'),
+  'tab-changed': t('tabChanged'), 'request-ended': t('requestEnded'), 'action-failed': t('actionFailed'),
   'consent-lost': t('browserConsentLost'), 'extension-updated': t('browserExtensionUpdated'),
 };
 
