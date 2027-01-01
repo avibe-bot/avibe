@@ -180,7 +180,9 @@ for backend in chats:
         print("       its chat:", json.dumps(rows(backend), ensure_ascii=False)[:1500], flush=True)
 for backend in late:
     sent = sum(word == f"{backend.upper()}3-OK" for _at, _path, word in SEEN)
+    ordinary = sum(word == f"{backend.upper()}1-OK" for _at, _path, word in SEEN)  # A fresh chat too, with a healthy engine.
     must(answers(late[backend], f"{backend.upper()}3-OK") == 1, f"{backend}, sent once the engine was given up: answered once by itself (at the provider {sent} times)")
+    must(sent <= ordinary, f"{backend}: a fresh chat with a healthy engine asks the provider {ordinary} times, this one {sent}")
     others = [row for row in rows(late[backend]) if row[0] != "user" and "-OK" not in row[2]]
     must(not others, f"{backend}, sent once the engine was given up: nothing else was said in its chat: {others}")
 if MINUTES > 25 and "claude" in chats:
