@@ -110,7 +110,7 @@ def test_it_learns_of_no_partner_that_it_has_not_met(met):
     """Carol has a face and a mailbox, and has never written there."""
     _rounds(met, 5, 700)
     assert _work(met, "One", "face_told") == {("face_told", "alice@Two")}
-    assert {slot for _, slot in _work(met, "Two")} == {"alice@One"}
+    assert {slot for kind, slot in _work(met, "Two")} == {"alice@One", "@One"}
 
 
 @pytest.mark.parametrize("lies, told", [(dict(), True), (dict(quiet="blocked"), False), (dict(stranger="avibe"), False)], ids=["came through", "in Junk", "with the strangers"])
@@ -126,7 +126,7 @@ def test_only_a_letter_that_came_through_counts_as_having_met(met, lies, told):
     assert (("face_told", "carol@Two") in _work(met, "One")) is told
 
 
-def test_it_goes_once_and_again_when_it_changes_and_after_thirty_days(met, monkeypatch):
+def test_it_goes_once_and_again_when_it_changes_and_after_a_week(met, monkeypatch):
     said, build = [], mail_faces.Faces.content
     monkeypatch.setattr(mail_faces.Faces, "content", lambda self, conn, kind, body, uid: said.append(json.loads(body)) or build(self, conn, kind, body, uid))
     _rounds(met, 6, 700)
@@ -147,7 +147,7 @@ def test_it_goes_once_and_again_when_it_changes_and_after_thirty_days(met, monke
     assert len(said) == 3  # Nothing over there any more, and nothing to tell.
     _set(met, "One", "alice", FOX)
     _rounds(met, 2)
-    met.relay.advance(29 * 86400)
+    met.relay.advance(6 * 86400)
     _rounds(met, 1)
     assert len(said) == 4
     met.relay.advance(86400)
@@ -436,6 +436,28 @@ def test_a_face_that_may_be_there_is_taken_back_when_he_chooses_none(met, monkey
     assert not _seen(met) and not _work(met, "One", "face_there")
 
 
+def test_whoever_updates_later_has_the_faces_of_the_others_at_once_and_it_goes_to_and_fro_once(homes, monkeypatch):  # noqa: F811
+    """Seen on two real Avibes, 01-01: One was new and told its face, Two was old and threw it away. Then Two was updated, and would have waited for it."""
+    said, hears, tells, build = [], mail_faces.heard, mail_faces.Faces.due, mail_faces.Faces.content
+    homes.start()
+    homes.tick("Two")
+    _set(homes, "One", "alice", FOX)
+    _set(homes, "Two", "bob", OWL)
+    _friend(homes, name="alice", entry_id="an-entry", since="2026-01-01T00:00:00+00:00")
+    assert homes.send().outcome == Outcome.ACCEPTED
+    with monkeypatch.context() as old:
+        old.setattr(mail_faces, "heard", lambda conn, scope, *more: scope["local_instance_id"] == "One" and hears(conn, scope, *more))
+        old.setattr(mail_faces.Faces, "due", lambda self, *more: tells(self, *more) if self.scope["local_instance_id"] == "One" else [])
+        _rounds(homes, 3, 700)
+    assert not _seen(homes) and ("face_told", "alice@Two") in _work(homes, "One")
+    monkeypatch.setattr(mail_faces.Faces, "content", lambda self, conn, kind, body, uid: said.append((self.scope["local_instance_id"], json.loads(body)["name"])) or build(self, conn, kind, body, uid))
+    _rounds(homes, 5)
+    assert _seen(homes) == {"alice@one": FOX}
+    assert said == [("Two", "bob"), ("One", "alice"), ("Two", "bob")]
+    _rounds(homes, 12, 3600)
+    assert len(said) == 3
+
+
 def test_a_version_before_this_one_throws_it_away_unread(met, monkeypatch):
     """Of what comes, the one line that asks `heard` is all that is new. Without it the code of 3.3.0 stands there."""
     monkeypatch.setattr(mail_faces, "heard", lambda *_: False)
@@ -499,7 +521,7 @@ def test_a_partner_that_is_told_of_no_more_loses_its_face_after_forty_days(met):
     assert ("face", "alice@One") in _work(met, "Two")
     met.relay.advance(2 * 86400)
     store.expire_holds()
-    assert not _work(met, "Two")
+    assert _work(met, "Two") == {("face_knows", "@One")}
 
 
 def test_what_came_under_the_old_pair_or_before_a_block_never_lands(met):
