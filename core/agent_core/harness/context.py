@@ -354,9 +354,10 @@ KEPT_INPUTS_WIN = (
 )
 #: A drop that leaves out a previous checkpoint too large for the route says so (section 8 c).
 CHECKPOINT_OMITTED = "An earlier checkpoint was too large for this model and was omitted"
-#: A memory written without reading some of the messages it stands for says which (section 8 b, c). Their user's words
-#: are in the memo; the numbers are ``context_seq``, as a memo entry's.
-LEFT_OUT = "[Messages {spans} did not fit when this was written: nothing of them is here but the user's words.{look}]"
+#: A memory written without reading some of the messages it stands for says which (section 8 b, c). The numbers are
+#: ``context_seq``, as a memo entry's.
+LEFT_OUT = "[Messages {spans} did not fit when this was written: nothing of them is here{words}.{look}]"
+LEFT_OUT_WORDS = " but the user's words"
 LEFT_OUT_LOOK = " Read them in the earlier record before you rely on that part."
 #: Read back from a stored summary, where only the harness can write a line right before ``<artifacts>`` (``_framed``).
 _LEFT_OUT = re.compile(r"^\[Messages (#\d+ to #\d+(?: and #\d+ to #\d+)*) did not fit .*\]\n<artifacts>$", re.MULTILINE)
@@ -2186,7 +2187,7 @@ def render_summary(
         lines.append(CHECKPOINT_OMITTED + ("; see the earlier record." if earlier_record else "."))
     if left_out:
         spans = " and ".join(f"#{first} to #{last}" for first, last in left_out)
-        lines.append(LEFT_OUT.format(spans=spans, look=LEFT_OUT_LOOK if earlier_record else ""))
+        lines.append(LEFT_OUT.format(spans=spans, words=LEFT_OUT_WORDS if memo else "", look=LEFT_OUT_LOOK if earlier_record else ""))
     # Only what is exact is counted: the stored paths the route does not show. Ones pushed out are marked, never
     # counted, and the earlier record, when there is one, holds them.
     earlier = "- and earlier ones" + (" (see the earlier record)" if earlier_record else "")

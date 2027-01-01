@@ -557,12 +557,20 @@ estimated size (a summary can be larger than what it replaces):
 - (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, the Session
   is cooling (§10), or the whole context cannot fit a forked request. A provider overflow moves on to (b).
   During cooldown a required reduction starts with the old-prefix roll in (b), not the same full request.
-- (b) **Rolling**: if the full checkpoint would overflow or the provider refused it for size, retry once with
-  the recent half by tokens, omitting more whole units from the front to fit with `M`. Keep the previous checkpoint,
-  forget the old usage anchor, and say what was omitted in the prompt. Fold at the normal cut, so verbatim recent
-  messages and current inputs stay. A failed retry goes to (c). If no units to summarize would remain before the
-  verbatim tail, or a successful checkpoint still leaves too much context, roll the old prefix up to the cut nearest
-  half the tokens, moved earlier until its fork fits (§5), at most twice per request.
+- (b) **Rolling**: if the full checkpoint would overflow or the provider refused it for size, roll the old prefix up
+  to the cut nearest half the tokens, moved earlier until its fork fits (§5), at most twice per request. That forgets
+  nothing: what a roll does not read stays word for word. After two rolls a request that can fit, and that the
+  provider has not refused, goes out as it is.
+  Only then, or when no prefix fits or the provider refused a roll for its size, one **trimmed** checkpoint per
+  request reads the recent half by tokens, omitting more whole units from the front to fit with `M`, and after a
+  refused roll at most half of that roll's history. It may follow a refused roll although the run's bound (§10) is
+  used up by it: a drop would write no memory at all. Keep the previous checkpoint, forget the old usage anchor, and
+  say what was omitted in the prompt. Fold at the normal cut, so verbatim recent messages and current inputs stay.
+  A trimmed checkpoint that fails, or has nothing to read before the verbatim tail (on a window below about 90,000
+  tokens after a refused roll), goes to (c). So does a roll that failed for another reason than its size.
+  A trimmed checkpoint and a drop say in their own message which messages nobody read for them, by `context_seq`, and
+  that the earlier record has them. A drop keeps the previous checkpoint, so it keeps what that one left out as well.
+  The spans are only in that text: a row with a field an older Avibe does not know could not be loaded there (§7).
 - (c) **Dropped**: when no checkpoint request can help (one failed for this request other than by overflow, a rolling
   one failed, no rolling prefix can fit, the rolls are used up, or the run takes no more checkpoints, §10), no model
   is called:

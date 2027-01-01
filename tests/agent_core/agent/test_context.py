@@ -981,6 +981,11 @@ def test_a_memory_says_which_messages_nobody_read_for_it_and_a_drop_keeps_saying
     first = units[0].seq
     units, said = condense(1, checkpoint="the same memory")
     assert said == [skipped, f"#{first} to #{units[0].seq}"]  # one span: a drop right after a drop
+    # The user's words are only claimed where they stand.
+    assert "nothing of them is here. Read them" in rows.rows[-1].payload["summary"]
+    more(2)
+    _, said = condense(2, memo=(MemoItem(1, "go", False),), checkpoint="the same memory")
+    assert "nothing of them is here but the user's words. Read them" in rows.rows[-1].payload["summary"] and len(said) == 2
     more(2)
     _, said = condense(2, mode="normal", checkpoint="a new memory, written over all of it")
     assert said == []
