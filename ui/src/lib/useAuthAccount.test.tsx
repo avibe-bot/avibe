@@ -3,7 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { pathAfterSession, reportRemoteAuthorizationState } from './remoteAuth';
-import { leadThisTab, markSignedOut, signedOutHere } from './signedOutHere';
+import { leadsItself, leadThisTab, markSignedOut, signedOutHere } from './signedOutHere';
 import { useAuthAccount } from './useAuthAccount';
 
 const api = vi.hoisted(() => ({ getAuthSession: vi.fn(async () => ({ remote: true, authenticated: true, email: 'max@example.test' })), signOut: vi.fn() }));
@@ -45,6 +45,28 @@ it('goes by avibe.bot only where a page can go there and come back', async () =>
   try { await press(); } finally { delete window.__AVIBE_DESKTOP_SHELL__; }
   expect(api.signOut.mock.calls).toEqual([[true, false]]);
   expect(went.mock.calls).toEqual([['/new-device/wait?left']]);
+});
+
+it('shows nothing of the page he left when the browser brings it back from memory', async () => {
+  const replaced = vi.fn();
+  const at = (pathname: string) => vi.stubGlobal('location', { ...window.location, pathname, search: '', assign: went, replace: replaced });
+  const back = (persisted: boolean) => window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted }));
+  at('/chat/1');
+  api.signOut.mockResolvedValue({ ok: true, go: 'https://avibe.bot/oauth/sign-out?link=x' });
+  await press();
+  expect(leadsItself()).toBe(true);
+  back(false);
+  expect(replaced).not.toHaveBeenCalled();
+  back(true);
+  expect(replaced.mock.calls).toEqual([['/new-device/wait?left']]);
+  expect(leadsItself()).toBe(false);
+  // The page that says so stays, and so does one of somebody who is in.
+  at('/new-device/wait');
+  back(true);
+  at('/chat/1');
+  markSignedOut(false);
+  back(true);
+  expect(replaced).toHaveBeenCalledOnce();
 });
 
 it('is not overtaken by what a page does by itself when its session ends', async () => {

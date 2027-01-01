@@ -39,3 +39,13 @@ export function noteSignedIn(): void {
   if (before) markSignedOut(false);
   before = false;  // Once: from now on this page is one that was open before.
 }
+
+// By the browser's Back a page can come from memory as he left it: with what he read there, and still on its way out. Nothing of it is
+// for whoever sits here now.
+if (typeof window !== 'undefined') {
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted || !signedOutHere() || window.location.pathname.startsWith('/new-device/')) return;
+    leads = false;
+    window.location.replace(SIGNED_OUT_PATH);
+  });
+}
