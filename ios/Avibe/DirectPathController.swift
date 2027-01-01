@@ -2811,6 +2811,10 @@ final class DirectPathController {
     /// background by then, or when the connection was given up meanwhile.
     func planAfterRememberedPath(for authority: DirectAuthority, connectID: UUID = UUID()) async -> DirectConnectPlan? {
         if selectedTarget?.authority == authority, transport.waitsForRememberedPath {
+            // The return's first connection is the one that arrives first,
+            // not the one planned first: its time is taken now, and `plan`
+            // finds it taken under the same `connectID`.
+            _ = claimReturnConnect(host: authority.host, store: websiteDataStore.identifier, connectID: connectID)
             let began = probationClock.now()
             let goesOn = await transport.rememberedPathDecided()
             noteReturnWait(milliseconds: probationClock.now() - began)
