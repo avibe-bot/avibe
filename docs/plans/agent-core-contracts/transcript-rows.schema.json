@@ -538,6 +538,21 @@
           "type": "string",
           "description": "Present when the side turn sent its one corrective follow-up (C-10 fork.md section 7 step 4): the problem the purpose's check named in it; for a checkpoint, the C-9 validator's (context.md section 6)."
         },
+        "refused": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "description": "Each reply the purpose's check refused, also where the follow-up then healed it: its first 300 characters, and how many it had.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "characters"],
+            "properties": {
+              "text": {"type": "string", "maxLength": 300},
+              "characters": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
         "messages": {
           "type": "array",
           "description": "In-memory audits and older rows only. New SQLite audits omit this side conversation, including partials, tool results and repair follow-ups.",
