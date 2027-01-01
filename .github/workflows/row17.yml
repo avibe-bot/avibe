@@ -309,6 +309,39 @@ jobs:
           if [ "${{ matrix.must }}" = backrc ]; then gh release download gh-v3.3.1rc3 -R "$GITHUB_REPOSITORY" -p '*.whl' -D rc; PYTHONDONTWRITEBYTECODE=1 python3 row17/words_back.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$(find rc -name '*.whl' | head -1)"; exit; fi
           case "${{ matrix.must }}" in key|off|nocatalog) if [ "${{ matrix.must }}" = nocatalog ]; then echo "127.0.0.1 models.dev" | sudo tee -a /etc/hosts; curl -sS -m 5 https://models.dev/api.json -o /dev/null && exit 1; fi; PYTHONDONTWRITEBYTECODE=1 python3 row17/words_key_only.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"; exit;; esac
           PYTHONDONTWRITEBYTECODE=1 python3 row17/words_first.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
+  engines:
+    if: contains(github.event.head_commit.message, '[engines]') || contains(github.event.head_commit.message, '[longwait]')
+    name: An engine that does not start, ${{ matrix.row }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","kills before","fails before","long 45"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 45"]' || '["kills after","fails after","kills before","fails before"]') }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          set -a; source row17/engines.env; set +a; read -r HOW REST <<< "${{ matrix.row }}"
+          if [ "$REST" = before ]; then RUN=$OLD_RUN; else RUN=$NEW_RUN; fi
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci; W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          export PYTHONDONTWRITEBYTECODE=1
+          if [ "$HOW" = long ]; then
+            sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
+            python3 row17/long_wait.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$REST"
+          else
+            python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
+          fi
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
     name: An import and a disk that is away, ${{ matrix.must }}

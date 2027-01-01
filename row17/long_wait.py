@@ -1,0 +1,161 @@
+"""How long do Claude Code, Codex, OpenCode and Vibey wait for an engine that does not start, and what stands in the chat then?
+long_wait.py WORK VENV MINUTES. The engine only fails; the time is the real one, only the tries come sooner. The provider is ours."""
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path[:0] = ["halfb", "row17"]
+import fake_engine  # noqa: E402
+import kit  # noqa: E402
+
+WORK, VENV, MINUTES = Path(sys.argv[1]).resolve(), sys.argv[2], float(sys.argv[3])
+STATE, PORT, SEEN, bad = WORK / "engine", 18973, [], []
+MODELS = {"claude": "claude-sonnet-4-6", "codex": "gpt-6.3-astra", "opencode": "gpt-6.3-astra", "vibey": "gpt-6.3-astra"}
+
+
+def must(ok, what):
+    print(("ok  " if ok else "BAD ") + what, flush=True)
+    if not ok:
+        bad.append(what)
+
+
+class Provider(BaseHTTPRequestHandler):
+    """Says back the word it was asked for, in both formats."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, kind, data):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.send("application/json", json.dumps({"object": "list", "data": [{"id": each, "object": "model", "type": "model", "display_name": each} for each in sorted(set(MODELS.values()))], "has_more": False}).encode())
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode(errors="replace")
+        if "count_tokens" in self.path:
+            return self.send("application/json", b'{"input_tokens": 9}')
+        asked = re.findall(r"WORD-([A-Z]+[0-9])", body)
+        word = f"{asked[-1]}-OK" if asked else "fine"
+        SEEN.append((time.time(), self.path, word))
+        stream = json.loads(body or "{}").get("stream")
+        if self.path.split("?")[0].endswith("/messages"):
+            message = {"id": "msg_1", "type": "message", "role": "assistant", "model": MODELS["claude"], "stop_reason": None, "stop_sequence": None, "content": [], "usage": {"input_tokens": 9, "output_tokens": 1}}
+            if not stream:
+                return self.send("application/json", json.dumps({**message, "stop_reason": "end_turn", "content": [{"type": "text", "text": word}]}).encode())
+            events = [("message_start", {"message": message}), ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                      ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": word}}), ("content_block_stop", {"index": 0}),
+                      ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}}), ("message_stop", {})]
+        else:
+            part = {"type": "output_text", "text": word, "annotations": []}
+            item = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "content": [part]}
+            reply = {"id": "resp_1", "object": "response", "created_at": 1, "status": "in_progress", "model": MODELS["codex"], "output": [], "usage": None}
+            done = {**reply, "status": "completed", "output": [item], "usage": {"input_tokens": 9, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 3, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 12}}
+            if not stream:
+                return self.send("application/json", json.dumps(done).encode())
+            at = {"output_index": 0, "item_id": "msg_1", "content_index": 0}
+            events = [("response.created", {"response": reply}), ("response.output_item.added", {"output_index": 0, "item": {**item, "status": "in_progress", "content": []}}),
+                      ("response.content_part.added", {**at, "part": {**part, "text": ""}}), ("response.output_text.delta", {**at, "delta": word}), ("response.output_text.done", {**at, "text": word}),
+                      ("response.content_part.done", {**at, "part": part}), ("response.output_item.done", {"output_index": 0, "item": item}), ("response.completed", {"response": done})]
+        self.send("text/event-stream", "".join(f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': n, **data})}\n\n" for n, (kind, data) in enumerate(events)).encode())
+
+
+server = ThreadingHTTPServer(("127.0.0.1", PORT), Provider)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+cached, packed = fake_engine.wrap(VENV, STATE, True)
+s = kit.Service(VENV, WORK)
+for folder in (WORK / "home", s.home, kit.PROBE):
+    folder.mkdir(parents=True, exist_ok=True)
+(STATE / "mode").write_text("runs")
+s.python(kit.SEED)
+runtime = Path(s.python("from vibe.model_hub_runtime.installer import EngineRuntimeManager as M; print(M().runtime_dir)").strip().splitlines()[-1])
+(runtime / "downloads").mkdir(parents=True, exist_ok=True)
+(runtime / "downloads" / cached).write_bytes(packed)
+s.vibe("start")
+print("==", s.until(lambda: s.api("version")["current"], 120, "the service answers"), flush=True)
+backends = s.until(lambda: (lambda have: have if "vibey" in have else None)([each["backend"] for each in s.api("agents")["agents"]]), 60, "the backends are there")
+print("    Agents:", [(each["name"], each["backend"]) for each in s.api("agents")["agents"]], flush=True)
+sources = {}
+for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):
+    sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 120, f"the {protocol} provider is taken")
+chats = {}
+for backend, model in MODELS.items():
+    agent = next((each["name"] for each in s.api("agents")["agents"] if each["backend"] == backend), None)
+    if agent is None:
+        print(f"    no {backend} here", flush=True)
+        continue
+    if backend != "vibey":
+        try:
+            s.api(f"models/agents/{backend}/mode", {"mode": "hub"}, "PATCH")
+        except RuntimeError as error:
+            print(f"    {backend} to the Model Hub:", str(error)[:300], flush=True)
+    have = s.api(f"models/agents/{backend}/models")["agent"].get("catalog_models") or []
+    if model not in {each.get("id") for each in have}:
+        s.api(f"models/agents/{backend}/models", {"baseline": have, "models": [*have, {"id": model, "origin": "manual"}]}, "PUT")
+    s.api(f"models/agents/{backend}/chain?model={model}", {"hops": [{"source_id": sources["anthropic" if backend == "claude" else "openai_responses"], "model_id": model}]}, "PUT")
+    chats[backend] = s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": backend})["id"]
+
+
+def rows(backend):
+    try:
+        return [(r["author"], r.get("type"), (r.get("text") or "")[:260]) for r in s.page(chats[backend])]
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return []
+
+
+def answers(backend, word):
+    return sum(author != "user" and word in text for author, _kind, text in rows(backend))
+
+
+for backend in list(chats):
+    s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}1")
+time.sleep(1)
+for backend in list(chats):
+    try:
+        s.until(lambda: answers(backend, f"{backend.upper()}1-OK"), 120, f"{backend} answers through the Model Hub")
+        print(f"ok  {backend} answers through the Model Hub", flush=True)
+    except SystemExit:
+        print(f"    {backend} does not answer here, left out:", rows(backend), flush=True)
+        chats.pop(backend)
+(STATE / "mode").write_text("fails")
+subprocess.run(["pkill", "-9", "-f", f"{STATE}/real"])
+time.sleep(2)
+began = time.time()
+for backend in chats:
+    s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}2")
+told, last = {}, {}
+while time.time() - began < MINUTES * 60:
+    for backend in chats:
+        now = [row for row in rows(backend) if row[0] != "user"][1:]
+        state = s.api(f"sessions/{chats[backend]}/turn-state")
+        line = (state.get("foreground"), [w.get("reason") for w in state.get("model_recovery") or []], now)
+        if last.get(backend) != line:
+            last[backend] = line
+            told.setdefault(backend, []).append((round((time.time() - began) / 60, 1), line))
+            print(f"    minute {(time.time() - began) / 60:5.1f} {backend}: {json.dumps(line, ensure_ascii=False)[:700]}", flush=True)
+    time.sleep(5)
+(STATE / "mode").write_text("runs")
+there = time.time()
+while time.time() - there < 180 and not all(answers(backend, f"{backend.upper()}2-OK") for backend in chats):
+    time.sleep(1)
+time.sleep(10)
+for backend in chats:
+    sent = sum(word == f"{backend.upper()}2-OK" for _at, _path, word in SEEN)
+    must(answers(backend, f"{backend.upper()}2-OK") == 1, f"{backend}: answered once by itself after {MINUTES} minutes (at the provider {sent} times)")
+    if answers(backend, f"{backend.upper()}2-OK") != 1:
+        print("       its chat:", json.dumps(rows(backend), ensure_ascii=False)[:1500], flush=True)
+if bad:
+    print(s.tail(120), flush=True)
+s.stop()
+print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)
+sys.exit(bool(bad))
