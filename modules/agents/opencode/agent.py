@@ -107,6 +107,7 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 from .caller_context import (
+    tells_who_calls,
     add_allowed_message_id as add_caller_context_allowed_message_id,
     bind_session as bind_caller_context_session,
     refresh_session as refresh_caller_context_session,
@@ -122,6 +123,8 @@ from .poll_loop import (
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
 )
+from storage import turn_speech
+from storage.db import get_cached_sqlite_engine
 from storage.opencode_owner import native_id, poll_owner
 from .restart_resume import persist as persist_resume_checkpoint
 from .server import (
@@ -1068,6 +1071,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         )
         self._runtime.durable_poll_generations = self._durable_poll_generations
         self._runtime.on_generation_ready = self._attach_generation_activation
+        self._runtime.on_version = self._note_version
         self._runtime.on_generation_stopping = self._on_generation_stopping
         self._runtime.holds_activities = self._generation_holds_activities
         self._session_manager = OpenCodeSessionManager(self.settings_manager, self.name)
@@ -1358,6 +1362,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         registry = getattr(getattr(self, "controller", None), "runtime_activation", None)
         if registry is not None:
             generation.identity = registry.attach(self.name, f"opencode:{generation.generation_id}")
+
+    async def _note_version(self, version: Optional[str]) -> None:
+        """Where a command cannot say which chat calls it, ``vibe send`` has no voice: from the next Turn on those chats are
+        answered by the final message, as before, and by ``vibe send`` again once OpenCode is a newer one."""
+        try:
+            await asyncio.to_thread(turn_speech.note_program, get_cached_sqlite_engine(), self.name, tells_who_calls(version))
+        except Exception:
+            logger.warning("Could not note how OpenCode %s speaks", version, exc_info=True)
 
     def _retire_generation_activation(self, generation: OpenCodeGeneration) -> None:
         registry = getattr(getattr(self, "controller", None), "runtime_activation", None)
