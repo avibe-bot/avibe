@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { expect, test, type Page } from '@playwright/test';
+import { stubVoiceWorklet } from '../support/browserTest';
 
 type FtmReady = {
   base_url: string;
@@ -115,6 +116,7 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
   try {
     expect(ready.version).toBe(process.env.TARGET_VERSION || '3.3.0rc10');
     const ctx = await browser.newContext({ viewport: DESKTOP, locale: 'zh-CN' });
+    await stubVoiceWorklet(ctx);
     page = await ctx.newPage();
     page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
     page.on('response', (r) => {

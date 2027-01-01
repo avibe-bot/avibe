@@ -1,9 +1,7 @@
 name: 3.3.1rc1 Part 1 (FTM Cr+WK Desk+Phone + NotesFree Cr+WK + Todo7260 Cr+WK)
 
 on:
-  push:
-    branches:
-      - scratch/rc3101-part1
+  workflow_dispatch:
 
 permissions:
   contents: read

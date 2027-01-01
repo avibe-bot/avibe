@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { stubVoiceWorklet } from '../support/browserTest';
 
 type FtmReady = {
   base_url: string;
@@ -174,13 +175,15 @@ async function startFreshHome(opts: { poisonReply?: boolean; holdEngine?: boolea
 }
 
 async function makeCleanContext(browser: Browser, device: 'desktop' | 'phone', lang: 'zh' | 'en'): Promise<BrowserContext> {
-  // ZERO addInitScript, ZERO storage seeded!
+  // ZERO storage seeded; only stubVoiceWorklet per UI lead 60173 #2 (Linux WebKit voice worklet freeze).
   const locale = lang === 'zh' ? 'zh-CN' : 'en-US';
-  return browser.newContext(
+  const ctx = await browser.newContext(
     device === 'desktop'
       ? { viewport: DESKTOP, locale }
       : { viewport: PHONE, hasTouch: true, isMobile: true, locale },
   );
+  await stubVoiceWorklet(ctx);
+  return ctx;
 }
 
 /** UI lead rule #2: capture BOTH a screenshot AND the full visible text + button list of EVERY screen before leaving it! */
