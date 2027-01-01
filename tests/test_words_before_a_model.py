@@ -475,8 +475,7 @@ async def test_one_look_at_a_chat_that_is_not_first_speaks_for_all_behind_the_fi
     assert [item.partition_key for item in due()] == ["chat-0"] and world.said() == []
     await world.lane.process(due()[0])
     assert world.said() == ["of chat-0"]
-    world.now += 5  # The others are asked again, as before.
-    assert [item.partition_key for item in due()] == chats[1:]
+    assert [item.partition_key for item in due()] == chats[1:]  # One has gone, so the next is looked for at once.
 
 
 @pytest.mark.asyncio
@@ -514,3 +513,48 @@ async def test_an_engine_at_rest_serves_the_next_message_and_the_operators_switc
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0")
     assert await service.route_that_serves("vibey", "menu-alias") is None
     assert not await service.supplies_itself("vibey")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success_after", [0.05, 0.3])
+async def test_ten_waiting_chats_go_within_seconds_of_the_first_success(world, monkeypatch, success_after):
+    """HFR-518. The alarm rang for the chat that was looked at first and found the others not due yet. Nobody set it again, and
+    they stood still until the clock that runs every half minute. Real manager, real store, real lane."""
+    import asyncio
+    import time
+
+    from core import runtime_recovery
+    from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
+
+    monkeypatch.setattr(runtime_recovery, "OUTAGE_RECHECK_SECONDS", 0.2)
+    for n in range(10):
+        _seed_session(world.engine, f"chat-{n}")
+        await world.refused(f"of chat-{n}", f"chat-{n}")
+    world.model(True)
+    run, went = world.manager._run, []
+    supervisor = world.manager.controller.runtime_work_supervisor = RuntimeWorkSupervisor()
+
+    async def answered_later(turn_id):
+        await asyncio.sleep(success_after)
+        with world.engine.begin() as conn:
+            first = store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+            _complete_started(conn, turn_id)
+        if first:
+            supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+
+    async def goes(*args, **kwargs):
+        await run(*args, **kwargs)
+        went.append(time.monotonic())
+        asyncio.get_running_loop().create_task(answered_later(kwargs["logical_turn_id"]))
+
+    world.manager._run = goes
+    supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(world.manager))
+    await supervisor.activate()
+    try:
+        end = time.monotonic() + 10
+        while len(went) < 10 and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(success_after + 0.1)
+    finally:
+        await supervisor.stop()
+    assert len(went) == 10
