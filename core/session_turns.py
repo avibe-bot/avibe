@@ -3449,6 +3449,12 @@ class SessionTurnManager:
             if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
                 deliveries[:] = continuation
                 dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
+            elif not outage_trial and len(deliveries) > 1:
+                for index, group in delivery_store.answered_steer_boundaries(conn, deliveries):
+                    if all(self._has_resolvable_delivery_input(conn, row) for row in group):
+                        del deliveries[index:]
+                        dispatch_text = _segment_dispatch_text(deliveries)
+                        break
         stale_retries = [
             (delivery, reason)
             for delivery in deliveries
@@ -9270,6 +9276,10 @@ class SessionTurnManager:
                 run = rows.get(run_id)
                 if run is None or delivery_store.is_failure_notice_run(run["source_kind"], run["source_actor"]):
                     continue
+                # A continued steer was already worked on. Only an explicit waiter is owed a failure.
+                if (kind == 'exhausted' and exhausted_details.get(input_id, {}).get('callback_only')
+                        and not str(run['callback_session_id'] or '').strip()):
+                    continue
                 try:
                     run_metadata = json.loads(run["metadata_json"] or "{}")
                 except (TypeError, ValueError):
@@ -9400,6 +9410,7 @@ class SessionTurnManager:
         exhausted = [
             input_id for input_id in dict.fromkeys(settled.get("exhausted_input_ids") or [])
             if input_id not in notice_inputs
+            and not exhausted_details.get(input_id, {}).get('callback_only')
             and input_id not in routed_exhausted_inputs
             and input_id not in harness_session_inputs
         ]
