@@ -467,6 +467,67 @@ async def test_nobody_waits_for_a_net_that_stands_still(tmp_path, monkeypatch, s
     assert owner.journal.load()["active"]["asset_release_tag"] == newer.asset_release_tag or held == "read_list"
 
 
+async def _fetching(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from tests.test_model_hub_engine_lifecycle import owner_fixture, signed_candidate
+
+    owner, supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    newer, signer, manifest, _envelope = signed_candidate(owner, tmp_path)
+    owner.ensure_running()
+    supervisor.installer = owner.manager
+    transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object())
+    transport.status = AsyncMock(return_value=SimpleNamespace(health=None))
+    return owner, transport, newer, signer, manifest
+
+
+@pytest.mark.asyncio
+async def test_an_engine_taken_back_while_a_slow_line_fetches_it_is_not_taken(tmp_path, monkeypatch):
+    from tests.engine_channel_support import manifest_bytes, release_entry, signed, tombstone
+
+    owner, transport, newer, signer, manifest = await _fetching(tmp_path, monkeypatch)
+    before, fetch = owner.journal.load()["active"], owner.fetch
+
+    def slow(decision):
+        fetch(decision)
+        withdrawn = signed(signer, 11, releases=[
+            release_entry(manifest), release_entry(manifest_bytes(version="v8.0.30", build=1)),
+        ], revoked=[tombstone(newer.asset_release_tag, "model-hub-engine-v8.0.30-1")])
+        owner.channel._fetch = lambda: withdrawn
+
+    monkeypatch.setattr(owner, "fetch", slow)
+    monkeypatch.setattr(owner, "activate", lambda *_args, **_kwargs: pytest.fail("the engine taken back was taken"))
+    await transport._reconcile_engine(explicit=False)
+    assert owner.journal.load()["active"] == before
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_did_not_come_down_whole_rests_an_hour_and_the_list_is_read_on(tmp_path, monkeypatch):
+    from vibe.model_hub_runtime import adapter as module
+    from vibe.model_hub_runtime.journal import JournalError
+
+    owner, transport, newer, _signer, _manifest = await _fetching(tmp_path, monkeypatch)
+    now, tries, reads, fetch, read = [1000.0], [], [], owner.fetch, owner.read_list
+
+    def breaks(_decision):
+        tries.append(now[0])
+        raise JournalError("model_hub_engine_archive_download_failed")
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(owner, "fetch", breaks)
+    monkeypatch.setattr(owner, "read_list", lambda: reads.append(now[0]) or read())
+    for _ in range(14):  # Every five minutes, a little over an hour.
+        await transport._reconcile_engine(explicit=False)
+        now[0] += 300
+    assert tries == [1000.0, 4600.0] and len(reads) == 14
+    with pytest.raises(JournalError):  # He presses the button: then it is tried, and he is told.
+        await transport._reconcile_engine(explicit=True)
+    monkeypatch.setattr(owner, "fetch", fetch)
+    now[0] += 3600
+    await transport._reconcile_engine(explicit=False)
+    assert owner.journal.load()["active"]["asset_release_tag"] == newer.asset_release_tag
+
+
 @pytest.mark.asyncio
 async def test_successful_activation_rollback_reopens_routine_admission(tmp_path, monkeypatch):
     from tests.test_model_hub_engine_lifecycle import owner_fixture, signed_candidate

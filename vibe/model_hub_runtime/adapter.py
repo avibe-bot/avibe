@@ -130,6 +130,8 @@ _ENGINE_QUIET_MOMENT_SECONDS = 240.0
 _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
 # How often the list of engines is read. It is most of the time in which a bad engine goes on serving after it is taken back.
 _ENGINE_LOOK_SECONDS = (240.0, 360.0)
+# A line that never brings an engine down whole would fetch its 50 MB from the beginning all day.
+_ENGINE_FETCH_REST_SECONDS = 3600.0
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
 # names each one answers to on the way through it:
@@ -1766,6 +1768,7 @@ class CLIProxyEngineAdapter:
         self._lifecycle_recovery_lock = asyncio.Lock()
         self._engine_update_lock = asyncio.Lock()
         self._engine_fetch_lock = asyncio.Lock()
+        self._engine_fetch_failed: tuple[Any, float] | None = None
         self._lifecycle_stop = asyncio.Event()
         self._lifecycle_task: asyncio.Task | None = None
         self._engine_operation_task: asyncio.Task | None = None
@@ -2061,9 +2064,20 @@ class CLIProxyEngineAdapter:
         while (newer := await self._reconcile_as_listed(
             listed, fetched, explicit=explicit, withdrawal_only=withdrawal_only,
         )) is not None:
-            async with self._engine_fetch_lock:
-                await run_owned_in_thread(self.lifecycle.fetch, newer)
-            fetched = newer.target
+            rests = self._engine_fetch_failed
+            if not explicit and rests and rests[0] == newer.target and time.monotonic() - rests[1] < _ENGINE_FETCH_REST_SECONDS:
+                return
+            try:
+                async with self._engine_fetch_lock:
+                    await run_owned_in_thread(self.lifecycle.fetch, newer)
+            except Exception as exc:
+                self._engine_fetch_failed = newer.target, time.monotonic()
+                if explicit:
+                    raise
+                logger.warning("Model Hub engine %s was not fetched: %s; once more in an hour", newer.target.asset_release_tag, exc)
+                return
+            # On a slow line that took minutes, in which it may have been taken back.
+            listed, fetched = await run_owned_in_thread(self.lifecycle.read_list), newer.target
 
     async def _reconcile_as_listed(self, listed, fetched, *, explicit: bool, withdrawal_only: bool):
         """Settle on the engine the list names. Returns the decision for a newer one that has to be fetched first."""
