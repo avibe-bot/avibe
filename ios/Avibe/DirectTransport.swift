@@ -954,6 +954,18 @@ protocol DirectTransporting: AnyObject, Sendable {
     @MainActor
     var readsAhead: Bool { get }
 
+    /// A path from memory is being dialled at this return and may read
+    /// ahead of the yes: a connection of the page for this instance waits,
+    /// 300 ms at most, until that is decided, rather than be sent by the
+    /// public name a moment before the path stands.
+    @MainActor
+    var waitsForRememberedPath: Bool { get }
+
+    /// Returns when that wait is over, at once where none runs. False when
+    /// the App is in the background by then.
+    @MainActor
+    func rememberedPathDecided() async -> Bool
+
     /// The path the live connection runs on, and the last attempts.
     @MainActor
     var pathDiagnostics: DirectPathDiagnostics { get }
@@ -1035,5 +1047,16 @@ extension DirectTransporting {
     @MainActor
     var readsAhead: Bool {
         false
+    }
+
+    /// And has no path to wait for.
+    @MainActor
+    var waitsForRememberedPath: Bool {
+        false
+    }
+
+    @MainActor
+    func rememberedPathDecided() async -> Bool {
+        true
     }
 }

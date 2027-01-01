@@ -3910,6 +3910,147 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(memory.events.filter { $0 == "reject" || $0 == "forget" || $0 == "reload" }, [])
     }
 
+    // MARK: A connection waits for the remembered path
+
+    /// What a connection that waited sees when it is let go: whether it
+    /// goes on, whether the wait still runs, whether the path reads ahead,
+    /// and whether the path had already been reported usable.
+    private func waitingConnection(_ harness: Harness) -> Task<[Bool], Never> {
+        Task { @MainActor () -> [Bool] in
+            let goesOn = await harness.transport.rememberedPathDecided()
+            return [
+                goesOn,
+                harness.transport.waitsForRememberedPath,
+                harness.transport.readsAhead,
+                harness.reports.last == .usable(generation: "boot:1"),
+            ]
+        }
+    }
+
+    /// A stay that carried is over, and the App comes back within the
+    /// window: the return's wait for the remembered path runs.
+    private func comeBackWaiting(
+        _ memory: Memory,
+        _ harness: Harness,
+        pageHoldsItsWrites: Bool
+    ) async throws -> (endpoint: DirectIrohFakeEndpoint, waiting: [Task<[Bool], Never>]) {
+        try await endAStayThatCarried(memory, harness)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        // The stay is over and the App in the background: there is nothing
+        // to wait for, it is decided at once, and nothing is planned there.
+        let inTheBackground = await harness.transport.rememberedPathDecided()
+        XCTAssertFalse(inTheBackground)
+        harness.clock.now += 60
+        if pageHoldsItsWrites {
+            harness.onReport = { [unowned harness] report in
+                if report == .standing {
+                    harness.transport.beginReadingAhead()
+                }
+            }
+        }
+        let endpoint = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        // In the first step after the system's notice, before anything else
+        // has run: the wait stands, so a connection that comes as the port
+        // opens meets it.
+        XCTAssertTrue(harness.transport.waitsForRememberedPath)
+        let waiting = [waitingConnection(harness), waitingConnection(harness)]
+        try await eventually("dialled again on the return") { endpoint.dials.count == 1 }
+        try await eventually("and the public name is asked again") { memory.asked.count == 2 }
+        XCTAssertTrue(harness.transport.waitsForRememberedPath)
+        return (endpoint, waiting)
+    }
+
+    func testConnectionsThatWaitAreLetGoOnceWhenTheRememberedPathCarries() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        _ = try await stand(back.endpoint, harness)
+        // Both are let go, after the path began to carry and was reported.
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, true, true])
+        }
+        // One that comes now finds no wait, and the stay has no second one.
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        let later = await harness.transport.rememberedPathDecided()
+        XCTAssertTrue(later)
+    }
+
+    func testConnectionsThatWaitAreLetGoAtOnceWhenThePathStandsWithoutThePagesWord() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: false)
+
+        _ = try await stand(back.endpoint, harness)
+        // No window: they go on at that moment, not when the 300 ms are over.
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+    }
+
+    func testConnectionsThatWaitAreLetGoWhenTheTimeIsOverAndOneThatComesThenDoesNotWait() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        // The path does not stand in time.
+        XCTAssertTrue(harness.scheduler.fire(0.3))
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        // One that comes at this very moment is decided at once.
+        let onTheEdge = await harness.transport.rememberedPathDecided()
+        XCTAssertTrue(onTheEdge)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        // The path that stands afterwards opens no window and no second wait.
+        _ = try await stand(back.endpoint, harness)
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+    }
+
+    func testAConnectionThatWaitedIsNotPlannedWhenTheAppHasGoneToTheBackground() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw.first, false)
+        }
+    }
+
+    func testConnectionsThatWaitAreLetGoAtOnceWhenTheDialFromMemoryFails() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        back.endpoint.connection.fail(DirectIrohError.timedOut)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        // The App's own request, which waited with them, is made now too.
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+        try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
+    }
+
     func testWithoutAYesInThreeSecondsThePathIsClosedAndNothingIsForgotten() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
