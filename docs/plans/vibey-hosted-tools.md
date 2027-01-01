@@ -315,7 +315,13 @@ The evidence store, its record and its owner are the capability model's §3. v2 
 
   `native` is `assumed` when all of these hold, and `unsupported` otherwise:
   - `runs_on` holds for the hop's (Source, model) and the tool (§3.1);
-  - no current negative `call` evidence exists for it (§3.2).
+  - no current negative `call` evidence exists for it (§3.2);
+  - the provider returns what a search brought, or the turn has nothing else to search with. OpenAI returns only the
+    addresses of the pages (the overlay's `results_in_history: false`), so nobody but the answer that searched sees
+    their content. An agent goes on after a search, for it speaks by a tool, and GPT then took back what it had just
+    said rightly, or searched again and again (nine of nine chats on a real relay, 2027-01-02). `web_search` is then
+    the function, and the turn's own Source runs it first while "prefer the model's own search" is on, as an
+    Antigravity Source does (§6): the same provider and key, and the result stays in the conversation.
 
   `replay` is `assumed` when `native` is, the protocol replays natively (`anthropic`, `openai_responses`), and no
   current negative `replay` evidence exists.

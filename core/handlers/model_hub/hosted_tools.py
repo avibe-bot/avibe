@@ -670,10 +670,22 @@ def _model_uses_own_source_google_search(model_id: str | None) -> bool:
     return bool(model_id and model_id.strip())
 
 
-def _own_source_google_executor(
-    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
+def _forgets_its_search(source: ModelHubSourceConfig, model_id: str, *, spec_for: SpecLookup) -> bool:
+    """Whether only the answer that searched sees what it found. OpenAI returns the pages' addresses and no content.
+
+    The model then takes back what it has just said rightly, or searches again, as soon as it goes on working; and an
+    agent goes on after each search, for it speaks by a tool.
+    """
+
+    spec = runs_on(source, model_id, "web_search", spec_for=spec_for)
+    return spec is not None and not spec.results_in_history
+
+
+def _own_source_executor(
+    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None, *,
+    spec_for: SpecLookup,
 ) -> Optional[ExecutorCandidate]:
-    """The turn's own Source Google Search executor, or None for a Source that has none."""
+    """The turn's own Source as its search executor, where its model cannot search itself or would forget what it found."""
 
     if source_id is None or not _model_uses_own_source_google_search(primary_model_id):
         return None
@@ -681,7 +693,7 @@ def _own_source_google_executor(
         if (
             candidate.source.id == source_id
             and candidate.kind == "model"
-            and _antigravity(candidate.source)
+            and (_antigravity(candidate.source) or _forgets_its_search(candidate.source, primary_model_id or "", spec_for=spec_for))
             and (candidate.settings or {}).get("enabled", True)
         ):
             return candidate
@@ -703,7 +715,7 @@ def freeze_turn_tools(
     for tool in tools:
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
-            _own_source_google_executor(candidates, primary_source_id, primary_model_id)
+            _own_source_executor(candidates, primary_source_id, primary_model_id, spec_for=spec_for)
             if tool == "web_search" and prefer_native
             else None
         )
@@ -739,10 +751,15 @@ def hop_hosted_tools(
     """``HopResolution.hosted_tools`` for one hop of a turn (C-6 item 7)."""
 
     entries: dict[str, dict[str, Any]] = {}
+    # Searched apart, what was found stays in the conversation. With nothing to search with, its own is better than none.
+    apart = turn.prefer_native is False or (
+        any(slot.enabled for slot in turn.executors.get("web_search", ()))
+        and _forgets_its_search(source, model_id, spec_for=spec_for)
+    )
     for tool in sorted(turn.tools):
         facts = (
             HostedToolFacts(native="unsupported", replay="unsupported")
-            if (tool == "web_search" and turn.prefer_native is False)
+            if (tool == "web_search" and apart)
             or (tool == "x_search" and turn.rewrite is not None and tool in turn.rewrite.config.tools)
             else hosted_tool_facts(source, model_id, tool, evidence=evidence, spec_for=spec_for)
         )

@@ -101,6 +101,7 @@
               "web_search": {
                 "declaration": {"type": "web_search"},
                 "include": ["web_search_call.action.sources"],
+                "results_in_history": false,
                 "price": {"unit": "call", "usd_per_1k": 10, "as_of": "2026-10-13", "url": "https://developers.openai.com/api/docs/pricing"}
               }
             }
