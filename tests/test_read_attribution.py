@@ -127,6 +127,74 @@ def test_outside_families_only_subdivide_uncovered_time(monkeypatch):
     assert _conserved()["outside_by_family"]["mixed"]["read_bytes"] == 4
 
 
+def test_checkout_windows_only_split_remaining_outside(monkeypatch, tmp_path):
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.db import create_sqlite_engine
+
+    engine = create_sqlite_engine(tmp_path / "private.sqlite")
+    clock = [0]
+    monkeypatch.setattr(reads, "_reader", lambda: (clock[0], 2 * clock[0]))
+    _conserved()
+    try:
+        with engine.connect() as conn:
+            clock[0] += 3
+            with reads.outside_read_family("message_get"):
+                clock[0] += 5
+            with reads.track_read_op("who_snapshot"):
+                clock[0] += 7
+            conn.invalidate()
+            clock[0] += 11
+        with engine.connect() as conn:
+            clock[0] += 13
+            conn.detach()
+            clock[0] += 17
+
+        # Exercise the real store owner, including its error exit and a
+        # checkout which overlaps another family. No statement text escapes.
+        from sqlalchemy import event
+        from sqlalchemy.exc import OperationalError
+
+        store = object.__new__(SQLiteBackgroundTaskStore)
+        store.engine = engine
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def advance(*_):
+            clock[0] += 19
+
+        with pytest.raises(OperationalError):
+            store.active_run_ids({"private-run"})
+        with engine.connect(), pytest.raises(OperationalError):
+            store.active_run_ids({"private-run"})
+        clock[0] += 23
+        part = _conserved()
+        assert {k: v["read_bytes"] for k, v in part["outside_by_family"].items()} == {
+            "other": 51, "db_other": 16, "message_get": 5, "db_background": 19, "db_mixed": 19,
+        }
+        assert part["single"]["who_snapshot"]["read_bytes"] == 7
+        assert "private" not in repr(part)
+
+        # A finalizer can return a connection during a snapshot. Re-entering
+        # the sample must not charge the same bytes twice or strand the owner.
+        held = engine.connect()
+        calls = []
+
+        def returning():
+            calls.append(1)
+            if len(calls) == 1:
+                held.close()
+            return clock[0], 2 * clock[0]
+
+        monkeypatch.setattr(reads, "_reader", returning)
+        clock[0] += 29
+        _conserved()
+        assert len(calls) == 1
+        outside = reads.read_stats_snapshot()["partition"]["outside_by_family"]["other"]["read_bytes"]
+        clock[0] += 31
+        assert _conserved()["outside_by_family"]["other"]["read_bytes"] == outside + 31
+    finally:
+        engine.dispose()
+
+
 def test_lookup_entered_under_another_threads_operation_survives_it(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

@@ -51,6 +51,7 @@ from typing import Any, Callable
 import sqlalchemy
 from sqlalchemy import Engine, event
 
+from core.read_attribution import db_checkout
 from storage.definition_invalidation import DefinitionWriter
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ class CensusConnection(DefinitionWriter):
     """A sqlite3 connection that ends the census's record of a loop transaction."""
 
     _census: list[Any] | None = None
+    _end_checkout: Callable[[], None] | None = None
     # Boundary and change count exclude read snapshots; None marks a known reservation.
     _window: tuple[float, int | None] = (float("inf"), 0)
 
@@ -208,6 +210,55 @@ def track_autocommit_write(conn: Any) -> contextlib.AbstractContextManager[Any]:
 
 def watch_engine(engine: Engine) -> None:
     event.listen(engine, "checkout", _on_checkout)
+    event.listen(engine, "checkin", _end_checkout)
+    event.listen(engine, "detach", _end_checkout)
+    event.listen(engine, "invalidate", _end_checkout)
+
+
+_DB_SITES = {
+    "core.session_turns": "db_turns",
+    "storage.background": "db_background",
+    "storage.background_definitions": "db_background",
+    "storage.sessions_service": "db_sessions",
+    "storage.agent_transcript": "db_transcript",
+    "core.web_push_notifications": "db_notifications",
+    "core.live_activities": "db_notifications",
+    "core.bots": "db_agents",
+    "core.vibe_agents": "db_agents",
+    "vibe.ui_server": "db_ui",
+    "vibe.api": "db_ui",
+}
+
+
+def _checkout_owner() -> str:
+    # Same bounded walk as the writer census. Only look at module names,
+    # never locals, statement text or parameters. Keep no frame references.
+    frame = sys._getframe(1)
+    for _ in range(_MAX_FRAMES):
+        if frame is None:
+            break
+        if not frame.f_code.co_filename.startswith(_INTERNAL_PREFIXES):
+            module = frame.f_globals.get("__name__", "")
+            if module.startswith("modules.agents.vibey."):
+                return "db_vibey"
+            if module in _DB_SITES:
+                return _DB_SITES[module]
+            if module.startswith("core."):
+                return "db_core"
+            if module.startswith("storage."):
+                return "db_storage"
+            break
+        frame = frame.f_back
+    return "db_other"
+
+
+def _end_checkout(connection, _record, _exception=None) -> None:
+    # A hard invalidation can be followed by a checkin with no connection.
+    # A detached handle can outlive (and never check in to) its pool slot.
+    if isinstance(connection, CensusConnection) and connection._end_checkout is not None:
+        finish, connection._end_checkout = connection._end_checkout, None
+        with contextlib.suppress(Exception):
+            finish()
 
 
 def _record(conn: Any) -> list[Any] | None:
@@ -244,6 +295,8 @@ def _on_checkout(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
         return
     dbapi_connection.observe_definitions()
     dbapi_connection._window = time.perf_counter(), dbapi_connection.total_changes
+    with contextlib.suppress(Exception):  # Diagnostics must never refuse a checkout.
+        dbapi_connection._end_checkout = db_checkout(_checkout_owner())
     if threading.get_ident() != _loop_thread:
         return
     dbapi_connection._census = [dbapi_connection._window[0], False, False]
