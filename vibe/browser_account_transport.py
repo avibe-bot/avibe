@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from config.v2_config import V2Config
 from vibe import remote_access
+from vibe.system_secrets import request_credentials
 
 _MAX_PUBLICATION_REPLY_BYTES = 4096
 # 256 group IDs x 200 code points x 12 JSON bytes for escaped astral
@@ -334,7 +335,7 @@ def request(
 ) -> Response:
     """Send once after connect; only pre-write connect failures may try another address."""
 
-    credentials = config.remote_access.vibe_cloud.runtime_credentials()
+    credentials = request_credentials(config.remote_access.vibe_cloud)
     if not credentials:
         raise ValueError("Missing browser account credentials")
     base, instance, secret = credentials

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import mimetypes
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urljoin
@@ -132,7 +132,7 @@ class AudioTranscript:
 class AudioAsrRuntimeConfig:
     base_url: str
     instance_id: str
-    device_secret: str
+    device_secret: str = field(repr=False)
 
 
 class AudioAsrTimeoutError(TimeoutError):
@@ -169,7 +169,8 @@ class AudioAsrService:
         # service and the config projections that gate the ASR controls can
         # never disagree about whether the pairing is usable.
         cloud = getattr(getattr(self.config, "remote_access", None), "vibe_cloud", None)
-        credentials = cloud.runtime_credentials() if cloud is not None else None
+        from vibe.system_secrets import request_credentials
+        credentials = request_credentials(cloud) if cloud is not None else None
         if credentials is None:
             return None
         base_url, instance_id, device_secret = credentials
