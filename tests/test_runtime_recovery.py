@@ -1429,3 +1429,55 @@ async def test_a_held_head_on_the_last_page_leaves_the_next_wake_a_full_scan(tmp
         engine.dispose()
 
     assert processed == ["ses-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waits_for", ["a model", "a provider"])
+async def test_many_waiting_chats_all_go_wherever_the_first_of_them_stands(monkeypatch, waits_for):
+    """HFR-518: seen with 150 chats: each look at one that could not go yet sent the lane back to its beginning, and so did
+    the next deadline. Past about seventy it never reached the chat whose turn it was, and everybody stood still for good."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from core import runtime_recovery
+    from core.runtime_recovery import SessionDeliveryRecoveryHandler
+    from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
+
+    monkeypatch.setattr(runtime_recovery, "OUTAGE_RECHECK_SECONDS", 0.05)  # Shorter than one pass over all of them.
+    chats = [f"chat-{n:03d}" for n in range(150)]
+    waiting, went, everybody = set(chats), [], asyncio.Event()
+
+    class Manager:
+        controller = SimpleNamespace()
+
+        def scan_runtime_delivery_recovery(self, *, limit, occupied, cursor=None, deferred_outage_ids=frozenset()):
+            rows = [
+                SimpleNamespace(
+                    session_id=chat, delivery_id=f"msg-{chat}", awaits_input=False, awaits_explicit_retry=waits_for == "a model",
+                    waits_for_a_model=waits_for == "a model", outage_route=None if waits_for == "a model" else ("vibey", "m"),
+                )
+                for chat in chats if chat in waiting and chat not in occupied and (cursor is None or chat > cursor)
+            ]
+            return rows[:limit], len(rows) > limit
+
+        async def _look(self, observation):
+            await asyncio.sleep(0.001)
+            if not went and observation.session_id != chats[-1]:  # Its success lets the others go, and it stands last.
+                return False
+            waiting.remove(observation.session_id)
+            went.append(observation.session_id)
+            if not waiting:
+                everybody.set()
+            return True
+
+        release_to_its_model = recover_outage_head = _look
+
+    manager = Manager()
+    supervisor = manager.controller.runtime_work_supervisor = RuntimeWorkSupervisor()
+    supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(manager))
+    await supervisor.activate()
+    try:
+        await asyncio.wait_for(everybody.wait(), 20)
+    finally:
+        await supervisor.stop()
+    assert went[0] == chats[-1] and sorted(went) == chats
