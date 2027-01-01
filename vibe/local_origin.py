@@ -180,7 +180,7 @@ def _generation(errors, *, settings=True):
                 pid = int(stream.read())
                 if pid <= 0:
                     raise ValueError
-                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns)
+                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns, ())
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -190,11 +190,14 @@ def _generation(errors, *, settings=True):
             continue
         pid = record.get('pid')
         if type(pid) is int and pid > 0:
-            times, stamp = hints.get(pid, ((), None))
+            times, stamp, tokens = hints.get(pid, ((), None, ()))
             started = record.get('started_at')
             if type(started) in (int, float):
                 times += (started,)
-            hints[pid] = (times, stamp)
+            receipt = record.get('network_policy')
+            if isinstance(receipt, dict) and isinstance(receipt.get('start'), str) and receipt['start']:
+                tokens += (receipt['start'],)
+            hints[pid] = (times, stamp, tokens)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path if settings else None
     except FileNotFoundError:
@@ -403,13 +406,16 @@ class _Connectors:
         for pid, hint in hints.items():
             if self._retry_at is None and previous.get(pid) == hint and old_files == files:
                 continue
-            starts, _ = hint
+            starts, _, tokens = hint
             try:
                 process = _process(pid)
                 if process in self._retired:
                     continue
-                # Wall time is only for the initial association with a launch record.
+                # An in-place exec keeps the same lifetime. A scan may still see
+                # the interpreter, even with different clocks in the two readers.
                 recorded = any(abs(process.create_time() - started) <= 2 for started in starts)
+                if not recorded and tokens:
+                    recorded = remote_access.runtime.process_start_token(pid) in tokens
                 if recorded or binaries.matches(os.path.normcase(process._proc.exe())):
                     self._known.add(process)
             except psutil.NoSuchProcess:
