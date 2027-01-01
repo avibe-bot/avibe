@@ -93,28 +93,43 @@ EDIT_SCHEMA: Mapping[str, Any] = {
 }
 
 
+#: What models call the three fields, without case and underscores; ``old_string`` and ``old_text`` are habits from
+#: other edit tools (Gemini writes one of them in every second job).
+_FIELDS = {
+    "oldtext": "oldText", "oldstring": "oldText", "newtext": "newText", "newstring": "newText", "replaceall": "replaceAll",
+}
+
+
+def _named_as_here(edit: Any) -> Any:
+    """The same edit under the schema's names; a name that is already there keeps its value."""
+    if not isinstance(edit, dict):
+        return edit
+    renamed = {key: _FIELDS.get(str(key).replace("_", "").lower(), key) for key in edit}
+    return {name: edit[key] for key, name in renamed.items() if name == key or name not in edit}
+
+
 def _is_single_edit(value: Any) -> bool:
     return isinstance(value, dict) and isinstance(value.get("oldText"), str) and isinstance(value.get("newText"), str)
 
 
 def prepare_edit_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """Pi's repairs: ``edits`` sent as a JSON string or a single object, and the legacy top-level pair."""
-    args = dict(arguments)
+    """Pi's repairs: ``edits`` sent as a JSON string or a single object, and the legacy top-level pair. Avibe's: the
+    names other edit tools give the fields."""
+    args = _named_as_here(dict(arguments))
     edits = args.get("edits")
     if isinstance(edits, str):
         try:
             parsed = json.loads(edits)
         except ValueError:
             parsed = None
-        if isinstance(parsed, list):
-            args["edits"] = parsed
-        elif _is_single_edit(parsed):
-            args["edits"] = [parsed]
-    elif _is_single_edit(edits):
-        args["edits"] = [edits]
+        edits = parsed if isinstance(parsed, (list, dict)) else edits
+    if isinstance(edits, list):
+        args["edits"] = [_named_as_here(edit) for edit in edits]
+    elif _is_single_edit(single := _named_as_here(edits)):
+        args["edits"] = [single]
     if isinstance(args.get("oldText"), str) and isinstance(args.get("newText"), str):
         listed = list(args["edits"]) if isinstance(args.get("edits"), list) else []
-        listed.append({"oldText": args.pop("oldText"), "newText": args.pop("newText")})
+        listed.append({name: args.pop(name) for name in ("oldText", "newText", "replaceAll") if name in args})
         args["edits"] = listed
     return args
 

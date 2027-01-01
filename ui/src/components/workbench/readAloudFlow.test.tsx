@@ -129,6 +129,7 @@ beforeEach(async () => {
   // Fresh each time: whether the player can is kept as long as the page stands.
   vi.resetModules();
   aloud = await import('../../lib/readAloud');
+  await aloud.loadReadAloud();
   (await import('../../lib/voiceConsent')).noteVoiceStatus({ available: true, consent: 'granted', read_aloud: true });
   const { renderHook } = await import('@testing-library/react');
   const { result } = renderHook(() => aloud.useAloud('m'));
