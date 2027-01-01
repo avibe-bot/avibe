@@ -11,7 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import stat
+import subprocess
+import sys
 import threading
 from unittest.mock import AsyncMock
 
@@ -490,6 +493,55 @@ async def test_stop_during_picker_observation_precedes_all_file_admission(monkey
     assert result["structuredContent"]["code"] == "file_selection_interrupted"
     assert not holder["driver"].entered.is_set() and not policy.exists()
     await server.close()
+
+
+def test_server_exit_does_not_wait_for_a_stalled_file_open(selection_root):
+    # Only a separate interpreter exercises Python's worker join at shutdown.
+    # Keep stdin open without writing until the child has exited.
+    child = """
+import asyncio
+import os
+from pathlib import Path
+import sys
+import threading
+from pytest import MonkeyPatch
+from tests.test_computer_file_selection import _arguments, _attempt, _server, _wait_until
+
+async def main():
+    root = tuple(map(Path, sys.argv[1:]))
+    with MonkeyPatch.context() as patch:
+        server, holder, policy = _server(patch, root)
+        entered = threading.Event()
+        original = os.open
+
+        def stalled_open(name, *args, **kwargs):
+            if name == root[0].name and 'dir_fd' in kwargs:
+                entered.set()
+                os.read(0, 1)
+            return original(name, *args, **kwargs)
+
+        patch.setattr(os, 'open', stalled_open)
+        attempt = asyncio.create_task(server.select_file(_arguments(root), _attempt()))
+        await _wait_until(entered.is_set)
+        await server.close()
+        result = await attempt
+        assert result['structuredContent']['code'] == 'file_selection_interrupted'
+        assert not policy.exists() and not holder['driver'].entered.is_set()
+        print('closed', flush=True)
+
+asyncio.run(main())
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", child, *selection_root],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            assert select.select([process.stdout], [], [], 20)[0], "server.close() did not finish"
+            assert process.stdout.readline().strip() == "closed"
+            assert process.wait(timeout=3) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 @pytest.mark.parametrize("interrupt", [True, False], ids=["stop", "deadline"])

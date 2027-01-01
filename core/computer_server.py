@@ -8,7 +8,6 @@ desktop state on every call and replaces only its short-lived upstream proxy.
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ctypes
 from copy import deepcopy
@@ -82,6 +81,7 @@ from core.computer_script_handles import (
     parse_handle_descriptor,
     validate_handle_is_current,
 )
+from core.daemon_pool import DaemonPool
 
 _TARGET_LOCK_WAIT_SECONDS = 5.0
 _LEGACY_LEASE_FILE = "computer-lease.json"
@@ -1477,7 +1477,8 @@ class ComputerUseServer:
         self._unsettled_selection: _UnsettledFileSelection | None = None
         self._file_settlement_lock = asyncio.Lock()
         self._file_settlement_task: asyncio.Task[bool] | None = None
-        self._file_io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computer-use-file")
+        # A stalled file open must not hold up interpreter shutdown on restart.
+        self._file_io_executor = DaemonPool(1, thread_name_prefix="computer-use-file")
         self._file_io_owner: FileSelection | None = None
         self._file_io_closing = False
         self._file_audit_failed = threading.Event()
