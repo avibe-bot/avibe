@@ -104,6 +104,20 @@ describe('quiet Model Hub recovery label', () => {
     expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
   });
 
+  it('says when an engine that does not start is tried again, and that the message goes by itself', () => {
+    const { result, rerender } = mount([progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start + 20 * 60_000).toISOString() })]);
+    expect(result.current).toEqual({ active: true, label: null });
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current).toEqual({
+      active: true, engineDoesNotStart: true,
+      label: 'Model Hub did not start. It is tried again in 20 min, and this message is answered by itself once it runs.',
+    });
+    rerender({ snapshot: [progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start + 24 * 3600_000).toISOString() })], working: true });
+    expect(result.current.label).toContain('within 24 hours');
+    rerender({ snapshot: [progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start).toISOString() })], working: true });
+    expect(result.current.label).toContain('tried again soon');
+  });
+
   it('reveals at server start + 5s when a reload lands between display ticks', () => {
     vi.setSystemTime(start + 3250);
     const { result } = mount();

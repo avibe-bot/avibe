@@ -2386,9 +2386,12 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            await self.retry_locked_engine()
-            await self._prepare_engine_for_demand(wait_for_resume=False)
-            status = await self._engine_call(self.adapter.start())
+            try:
+                await self.retry_locked_engine()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
+                status = await self._engine_call(self.adapter.start())
+            finally:
+                self.recovery.notify()  # Who waits for the engine goes on, or says when it is tried next.
             self._runtime_resume_failed = False
             self._runtime_resume_deferred = (
                 getattr(status, "health", None) is EngineHealth.INSTALLING

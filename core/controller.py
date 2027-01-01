@@ -554,6 +554,7 @@ class Controller:
         stores_started = time.monotonic()
         self.agent_auth_service = AgentAuthService(self)
         from core.backend_restart import BackendRestartCoordinator
+        from core.model_hub_progress import only_waits_for_the_engine
 
         self.backend_restart_coordinator = BackendRestartCoordinator(
             self,
@@ -564,6 +565,7 @@ class Controller:
             self.model_hub_service.migration_guard = self.backend_restart_coordinator.migration_guard
             self.model_hub_service.migration_reconcile_auth = self.backend_restart_coordinator.reconcile_migration_auth
             self.model_hub_service.on_verified_route_inference = self.session_turns.record_verified_outage_recovery
+            self.model_hub_service.only_waits_for_the_engine = lambda: only_waits_for_the_engine(self)
         self.backend_restart_coordinator.restore_migration_blocks()
 
         self.vibe_agent_store = VibeAgentStore()

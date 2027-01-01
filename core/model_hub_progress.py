@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.handlers.model_hub.resolver import parse_model_hub_timestamp
+from core.handlers.model_hub.retry import ENGINE_DOES_NOT_START
 from vibe.i18n import t
 
 
@@ -24,6 +25,18 @@ def recovery_snapshot(controller: Any, turn_id: str | None) -> list[dict]:
     if not callable(read):
         return []
     return read(turn_id.strip())
+
+
+def only_waits_for_the_engine(controller: Any) -> bool:
+    """Whether every Turn that runs waits for an engine that does not start, so that a try interrupts nobody's work."""
+
+    manager = getattr(controller, "session_turns", None)
+    return all(
+        any(wait.get("reason") == ENGINE_DOES_NOT_START for wait in recovery_snapshot(
+            controller, (getattr(entry.context, "platform_specific", None) or {}).get("turn_token"),
+        ))
+        for entry in tuple(getattr(manager, "in_flight", {}).values()) if not entry.task.done()
+    )
 
 
 def publish_recovery_changed(controller: Any, turn_id: str) -> None:
@@ -74,17 +87,25 @@ def recovery_status_text(
             return t("modelHub.recovery.attempting", language)
         if phase != "waiting":
             continue
+        no_start = snapshot.get("reason") == ENGINE_DOES_NOT_START
         retry_at = snapshot.get("next_eligible_at")
         if isinstance(retry_at, str):
             try:
                 remaining = (parse_model_hub_timestamp(retry_at) - observed_at).total_seconds()
             except (ValueError, OverflowError):
                 remaining = 0
+            if remaining > 0 and no_start:
+                minutes = math.ceil(remaining / 60)
+                if minutes > 60:
+                    return t("modelHub.recovery.engine_does_not_start_hours", language, hours=math.ceil(minutes / 60))
+                return t("modelHub.recovery.engine_does_not_start_minutes", language, minutes=minutes)
             if remaining > 0:
                 seconds = math.ceil(remaining)
                 if seconds >= 90:  # Rounded up, as the page does (ui/src/lib/modelHubRecovery.ts).
                     return t("modelHub.recovery.waiting_minutes", language, minutes=math.ceil(seconds / 60))
                 return t("modelHub.recovery.waiting", language, seconds=seconds)
+        if no_start:
+            return t("modelHub.recovery.engine_does_not_start", language)
         # A read-side clock can establish eligibility, never actual recovery.
         return t("modelHub.recovery.pending", language)
     return None

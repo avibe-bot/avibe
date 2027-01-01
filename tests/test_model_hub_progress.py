@@ -12,6 +12,7 @@ import pytest
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.model_hub_progress import (
+    only_waits_for_the_engine,
     publish_recovery_changed,
     recovery_snapshot,
     recovery_status_text,
@@ -98,6 +99,30 @@ def test_an_engine_that_is_replaced_is_told_in_its_own_words():
     assert recovery_status_text(controller, "turn-exact", "zh", now=NOW) == "正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。"
     assert "is replacing a component" in recovery_status_text(controller, "turn-exact", "en", now=NOW)
     assert "比平时久" in recovery_status_text(controller, "turn-exact", "zh", now=NOW + timedelta(minutes=10))
+
+
+@pytest.mark.parametrize("seconds,in_chinese,in_english", [
+    (1190, "20 分钟后会自动再试", "tried again in 20 min,"), (86400, "24 小时内会自动再试", "within 24 hours"),
+    (-1, "正在找机会再试", "tried again soon"),
+])
+def test_an_engine_that_does_not_start_is_told_with_its_next_try(seconds, in_chinese, in_english):
+    at = (NOW + timedelta(seconds=seconds)).isoformat()
+    controller = controller_for([snapshot(reason="engine_does_not_start", source_id=None, next_eligible_at=at)])
+    assert in_chinese in recovery_status_text(controller, "turn-exact", "zh", now=NOW)
+    assert in_english in recovery_status_text(controller, "turn-exact", "en", now=NOW)
+
+
+@pytest.mark.parametrize("reason,only", [("engine_does_not_start", True), ("rate_limited", False), (None, False)])
+def test_a_try_that_could_take_avibe_down_sees_whose_work_it_would_interrupt(reason, only):
+    controller = controller_for([snapshot(reason=reason)] if reason else [])
+    assert only_waits_for_the_engine(controller)  # Nobody works.
+    turn = SimpleNamespace(
+        task=SimpleNamespace(done=lambda: False), context=SimpleNamespace(platform_specific={"turn_token": "turn-exact"}),
+    )
+    controller.session_turns = SimpleNamespace(in_flight={"ses-1": turn})
+    assert only_waits_for_the_engine(controller) is only
+    turn.task.done = lambda: True
+    assert only_waits_for_the_engine(controller)
 
 
 @pytest.mark.parametrize("minutes", [0, 11])
@@ -278,7 +303,7 @@ def test_the_page_is_given_the_wait_without_the_provider_behind_it():
 
     body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
     assert _session_runtime_projection(body)["model_recovery"] == [snapshot(source_id=None, reason=None)]
-    for reason in ("engine_missing", "engine_is_replaced"):
+    for reason in ("engine_missing", "engine_is_replaced", "engine_does_not_start"):
         ours = {**body, "model_recovery": [snapshot(reason=reason)]}
         assert _session_runtime_projection(ours)["model_recovery"] == [snapshot(source_id=None, reason=reason)]
     # A partner's work may be in a room this guest cannot see.
