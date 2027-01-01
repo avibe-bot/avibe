@@ -7,15 +7,18 @@ start carries none of these marks and is taken for a person, and so is whoever d
 from __future__ import annotations
 
 import ctypes
+from functools import partial
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import NamedTuple
 
 import psutil
 
 from config import paths
 from core.caller_context import AVIBE_SESSION_ID_ENV
+from core.daemon_pool import DaemonPool
 
 
 class Caller(NamedTuple):
@@ -24,6 +27,12 @@ class Caller(NamedTuple):
     name: str
     agent: str | None = None
     session: str | None = None
+
+
+#: Our own user's program, and it does not let us look. Not the same as seen to be an Agent's.
+HIDES = "hides from us"
+#: The system shows the connection, but not whose it is. Our Agents run as we do.
+ANOTHER_USER = "another user's program"
 
 
 class CallerGone(Exception):
@@ -38,11 +47,54 @@ def local_caller(client: tuple, server: tuple, *, require_identity: bool = False
             if require_identity:
                 raise CallerGone
             if _hides(client, server):
-                return Caller("a program that hides", "hides from us")
-            return Caller("another user's program")  # Our Agents run as we do.
+                return Caller("a program that hides", HIDES)
+            return Caller(ANOTHER_USER)
     except psutil.Error as exc:
         raise CallerGone from exc
     return caller_for_pid(pid)
+
+
+class Crowded(Exception):
+    """Too many ask at once. Nobody was looked at, so this says nothing of who it is."""
+
+
+class Looks:
+    """``local_caller`` for requests: few at a time, and given up after ``seconds``, which raises TimeoutError.
+
+    Waiting for a place is no look, or a crowd would hide everybody in it. A look that is given up keeps its place until it has really
+    ended. Once all of them hang, nobody can be looked at, and that is said at once.
+    """
+
+    def __init__(self, *, places: int = 2, seconds: float = 2.0, line: float = 10.0) -> None:
+        self.seconds, self.line, self._places = seconds, line, places
+        self._free = threading.BoundedSemaphore(places)
+        self._pool = DaemonPool(places, thread_name_prefix="local-caller")
+        self._overdue: set = set()
+
+    def at(self, client: tuple, server: tuple) -> Caller:
+        if self._all_hang():
+            raise TimeoutError
+        if not self._free.acquire(timeout=self.line):
+            raise TimeoutError if self._all_hang() else Crowded
+        try:
+            look = self._pool.submit(partial(local_caller, client, server))
+        except BaseException:
+            self._free.release()
+            raise
+        look.add_done_callback(lambda _: self._free.release())
+        try:
+            return look.result(self.seconds)
+        finally:
+            if not look.done():
+                self._overdue.add(look)
+                look.add_done_callback(self._overdue.discard)
+
+    def _all_hang(self) -> bool:
+        return len(self._overdue) >= self._places
+
+
+#: Shared by everything in this process that asks for a request.
+looks = Looks()
 
 
 def caller_for_pid(pid: int) -> Caller:

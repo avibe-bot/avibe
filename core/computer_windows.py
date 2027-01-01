@@ -10,8 +10,12 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+import time
 
 from core.private_fs import windows_security
+
+_ERROR_PIPE_BUSY = 231
+_PIPE_BUSY_SECONDS = 0.5
 
 
 def windows_config_stamp(path: Path) -> list[int]:
@@ -260,9 +264,16 @@ class WindowsAdmission:
         with self.peer(shell_pid, session):
             # Never permit a server to impersonate this Runtime. READ_CONTROL
             # is needed for the security descriptor on this connected handle.
-            pipe = self.kernel.CreateFileW(endpoint, 0xC0020000, 0, None, 3, 0x00110000, None)
-            if pipe in (None, ctypes.c_void_p(-1).value):
-                raise AdmissionRefused("daemon_unreachable")
+            deadline = time.monotonic() + _PIPE_BUSY_SECONDS
+            while True:
+                pipe = self.kernel.CreateFileW(endpoint, 0xC0020000, 0, None, 3, 0x00110000, None)
+                if pipe not in (None, ctypes.c_void_p(-1).value):
+                    break
+                # The driver offers one free place at a time. Busy only means
+                # that somebody else has just taken it, never another driver.
+                if ctypes.get_last_error() != _ERROR_PIPE_BUSY or time.monotonic() >= deadline:
+                    raise AdmissionRefused("daemon_unreachable")
+                time.sleep(0.01)
             try:
                 self.private_pipe(pipe)
                 pid = wintypes.DWORD()

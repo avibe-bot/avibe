@@ -357,6 +357,7 @@ describe('unbindFromWire', () => {
 describe('claimProblem', () => {
   it('keeps the local outcome names and says an unknown code with the code', () => {
     expect(claimProblem('link_required')).toEqual({ code: 'link_required' });
+    expect(claimProblem('agent_opened_this')).toEqual({ code: 'agent_opened_this' });
     expect(claimProblem('claim_in_progress', { claimId: 'c1' })).toEqual({ code: 'claim_in_progress', claimId: 'c1' });
     expect(claimProblem('rate_limited', { seconds: 30 })).toEqual({ code: 'rate_limited', seconds: 30 });
     expect(claimProblem('control_plane_unreachable')).toEqual({ code: 'unreachable' });
@@ -540,6 +541,7 @@ describe('rebindFromWire', () => {
     expect(rebindRefusal('reset_not_eligible')).toEqual({ code: 'unknown', raw: 'reset_not_eligible' });
     expect(rebindRefusal('claim_unavailable')).toEqual({ code: 'expired' });
     expect(rebindRefusal('invalid_return')).toEqual({ code: 'invalid_return' });
+    expect(rebindRefusal('agent_opened_this')).toEqual({ code: 'agent_opened_this' });
     expect(rebindFromWire({ binding_state: 'a_new_state' })).toEqual({ state: 'unknown' });
     expect(rebindFromWire(null)).toEqual({ state: 'unknown' });
   });
