@@ -235,6 +235,16 @@ class ConnectProxyTest {
     }
 }
 
+/** On Linux the port can take a connection for some milliseconds after close(), until the thread has left accept(). */
 internal fun assertListenerClosed(port: Int) {
-    assertThrows(IOException::class.java) { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 1000) } }
+    val deadline = System.nanoTime() + 1_000_000_000L
+    while (true) {
+        try {
+            Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 1000) }
+        } catch (_: IOException) {
+            return
+        }
+        if (System.nanoTime() >= deadline) throw AssertionError("Port $port still takes connections one second after closing.")
+        Thread.sleep(1)
+    }
 }
