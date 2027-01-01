@@ -28,9 +28,11 @@ const digestOnly = () => (
   </div>
 );
 
-export default frames([
+const designFrames = frames([
   { name: 'content', title: '审批 · 保护档签任意内容 · 只说多长，内容在安全窗口里看', width: 640, height: 430, status: 'approved', fixtures: vaultFixtures(), render: keyList },
   { name: 'digest', title: '审批 · 保护档只有摘要 · 标准档今天的那句提醒', width: 640, height: 500, status: 'approved', fixtures: vaultFixtures(), render: digestOnly },
   { name: 'content-phone', title: '审批 · 保护档签任意内容 · 手机', width: 390, height: 480, status: 'approved', fixtures: vaultFixtures(), render: keyList },
   { name: 'digest-phone', title: '审批 · 保护档只有摘要 · 手机', width: 390, height: 560, status: 'approved', fixtures: vaultFixtures(), render: digestOnly },
 ]);
+
+export default designFrames;
