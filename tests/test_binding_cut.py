@@ -251,5 +251,57 @@ async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkey
     assert all(b'private' not in message.values() for message in messages)
 
 
+async def test_connection_opened_before_the_keys_were_sealed(tmp_path, monkeypatch):
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    plain = _pair(tmp_path, monkeypatch)
+    sealed = V2Config.load()
+    cloud = sealed.remote_access.vibe_cloud
+    cloud.instance_secret = ''
+    cloud.instance_secret_ref, cloud.instance_secret_generation = 'ref', 'generation'
+    sent = []
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await send({'type': 'websocket.accept'})
+        for i in range(30):
+            if i == 3:
+                ready.set()
+                await resume.wait()
+            await send({'type': 'websocket.send', 'text': str(i)})
+
+    async def send(message):
+        sent.append(message)
+
+    task = asyncio.create_task(binding_cut.serve(app, {'type': 'websocket'}, None, send, plain))
+    await asyncio.wait_for(ready.wait(), 3)
+    binding_cut.latest = binding_cut.Cut(binding_cut.identity(sealed), 'word', True)
+    n = len(sent)
+    resume.set()
+    await task
+    assert sent[n:] == [{'type': 'websocket.close', 'code': 1012}]
+
+
+async def test_new_pairing_after_the_word_is_left_alone(tmp_path, monkeypatch):
+    old = _pair(tmp_path, monkeypatch)
+    new = V2Config.load()
+    new.remote_access.vibe_cloud.instance_secret = 'replacement'
+    monkeypatch.setattr(binding_cut, 'latest', binding_cut.Cut(binding_cut.identity(old), 'word', True))
+    sent = []
+
+    async def app(scope, receive, send):
+        await send({'type': 'websocket.accept'})
+        for i in range(12):
+            await asyncio.sleep(0.1)
+            await send({'type': 'websocket.send', 'text': str(i)})
+        await send({'type': 'websocket.close'})
+
+    async def send(message):
+        sent.append(message)
+
+    await binding_cut.serve(app, {'type': 'websocket'}, None, send, new)
+    assert [m['text'] for m in sent if m['type'] == 'websocket.send'] == [str(i) for i in range(12)]
+
+
 if __name__ == '__main__':
     asyncio.run(_listener(Path(sys.argv[1])))

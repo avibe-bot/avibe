@@ -65,7 +65,12 @@ async def serve(app, scope, receive, send, config):
     def check():
         nonlocal revoked
         cut = latest
-        if revoked or (cut and cut.binding == binding and (cut.active or cut is not admitted)):
+        # Whatever came in before the word ends by it, under whatever name: moving the keys into the sealed
+        # store renames this same pairing while its connections stay open.
+        # An old word cannot close a new pairing: it is published only under the config lock
+        # while the same pairing is still current.
+        newer = cut is not admitted
+        if revoked or (cut and (cut.active and newer or cut.binding == binding and (cut.active or newer))):
             if not revoked:
                 revoked = True
                 if asyncio.current_task() is not owner:
