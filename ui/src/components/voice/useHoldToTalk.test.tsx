@@ -5121,8 +5121,8 @@ describe('plain release within 500 ms converts to a tap', () => {
     }
   });
 
-  it.each([[1_200, 'mic-failed', 0], [300, null, 1]] as const)(
-    'let go after %d ms while the recording part is on its way: outcome %s, taps %d', async (ms, outcome, taps) => {
+  it.each([[1_200, 'let go', 'mic-failed', 0], [300, 'let go', null, 1], [1_200, 'slides away', 'mic-failed', 0], [150, 'slides away', null, 0]] as const)(
+    'after %d ms he %s while the recording part is on its way: outcome %s, taps %d', async (ms, how, outcome, taps) => {
       let arrive!: (runtime: voiceRuntimeLoader.VoiceRuntime) => void;
       const runtime = await loadVoiceRuntime();
       const loadSpy = vi.spyOn(voiceRuntimeLoader, 'loadVoiceRuntime')
@@ -5131,10 +5131,14 @@ describe('plain release within 500 ms converts to a tap', () => {
       try {
         const el = await mount();
         onTap.mockClear();
+        telemetry.emit.mockClear();
         down(el);
         await elapse(ms);
-        up(el);
+        if (how === 'let go') up(el);
+        else move(el, 440);
         expect([hold.phase, hold.outcome]).toEqual(['idle', outcome]);
+        const failures = telemetry.emit.mock.calls.filter(([event]) => event.entry === 'hold' && event.outcome === 'failed');
+        expect(failures).toHaveLength(outcome ? 1 : 0);
         expect(onTap).toHaveBeenCalledTimes(taps);
         // The part that comes now starts nothing for a finger that is gone.
         arrive(runtime);
