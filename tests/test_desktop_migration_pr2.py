@@ -532,10 +532,11 @@ def test_managed_mode_vibe_start_reuses_own_runtime_and_refuses_foreign_runtime(
 # ---------------------------------------------------------------------------
 
 
-def test_trampoline_smoke_argv_parses_with_real_cli_and_rejects_flag_version(capsys):
+def test_trampoline_smoke_argv_parses_with_real_cli_and_flag_version_is_no_json(capsys):
     """P0 regression guard: HostTakeoverOps::verify_installed_trampoline runs
     `vibe version --json` through the trampoline; prove the real CLI parser
-    accepts `version --json`, emits JSON with `"version"`, and rejects `--version`."""
+    accepts `version --json` and emits JSON with `"version"`. `--version` is the
+    plain line for a person: no JSON, so it cannot take that place."""
     import vibe
 
     parser = cli.build_parser()
@@ -548,7 +549,8 @@ def test_trampoline_smoke_argv_parses_with_real_cli_and_rejects_flag_version(cap
 
     with pytest.raises(SystemExit) as exited:
         parser.parse_args(["--version"])
-    assert exited.value.code == 2
+    assert exited.value.code == 0
+    assert capsys.readouterr().out == f"avibe-os {vibe.__version__}\n"
 
 
 def test_plain_stop_proceeds_when_target_process_env_is_unreadable(monkeypatch, tmp_path):
