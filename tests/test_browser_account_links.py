@@ -104,7 +104,7 @@ def test_devices_list_localizes_browser_links_without_editing_rows(evidence, mon
         conn.execute(registry.links.update().where(registry.links.c.epoch == epoch).values(display_name=stored_name))
         link, _ = browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, now)
     with TestClient(ui_server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 55123)) as client:
-        for language, label in (("en-US", "Browser extension"), ("zh-CN", "浏览器扩展")):
+        for language, label in (("en-US", "Browser extension"), ("zh-CN", "浏览器插件")):
             response = client.get("/api/devices", headers={"Accept-Language": language})
             assert response.status_code == 200, response.text
             row, = [row for row in response.json()["mine"] if row["id"] == link["device_id"]]
