@@ -715,5 +715,38 @@ describe('voice realtime client protocol', () => {
     expect(onError2).toHaveBeenCalledTimes(1);
     expect(isRealtimeNetworkError(onError2.mock.calls[0]?.[0])).toBe(false);
   });
+
+  it('surfaces standby_replay_overflow instead of silently retrying a truncated prefix when > 128 frames arrive before ready', async () => {
+    const slowStandby = new FakeSocket();
+    slowStandby.autoReady = false;
+    slowStandby.readyState = WebSocket.OPEN;
+    const openSocket = vi.fn();
+    const onError = vi.fn();
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket,
+      takeStandby: () => ({
+        connection: { socket: slowStandby as unknown as WebSocket, capabilities: [] },
+        alreadyOpen: true,
+        openedAt: Date.now(),
+      }),
+      onError,
+    });
+
+    const started = session.start();
+    await vi.waitFor(() => expect(slowStandby.sent).toHaveLength(1));
+    // Server acks so zombie timer stops, then 129 frames arrive before `ready`, overflowing replay.
+    slowStandby.emit('message', { data: JSON.stringify({ type: 'ack' }) });
+    for (let i = 0; i < 129; i += 1) {
+      expect(session.sendPcm(new Int16Array([i, i + 1]))).toBe(true);
+    }
+    slowStandby.close(1006, 'dropped');
+    await expect(started).rejects.toThrow('standby_replay_overflow');
+    // Must NOT open a fresh realtime socket with truncated audio; surfaces error so HTTP takes over.
+    expect(openSocket).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]?.message).toBe('standby_replay_overflow');
+  });
 });
 

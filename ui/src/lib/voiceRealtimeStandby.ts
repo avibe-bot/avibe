@@ -20,12 +20,6 @@ export type VoiceRealtimeStandbyLease = {
   openedAt: number;
 };
 
-type StandbyOpener = (
-  path: string,
-  protocol: string,
-  signal?: AbortSignal,
-) => Promise<AvibeWebSocketConnection>;
-
 type StandbyState = {
   id: number;
   principal: string | null;
@@ -43,7 +37,6 @@ let chatSurfaceCount = 0;
 let activeVoiceSessions = 0;
 let lastFailureAt = 0;
 let lastNudgeAt = 0;
-let opener: StandbyOpener = openAvibeWebSocket;
 let detachGlobalListeners: (() => void) | null = null;
 const memoryLastUsedByPrincipal = new Map<string, number>();
 
@@ -197,7 +190,7 @@ export type WarmStandbyOptions = {
  * never auto-renews when the 85 s idle timer closes it.
  */
 export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean {
-  if (typeof opener !== 'function') return false;
+  if (typeof openAvibeWebSocket !== 'function') return false;
   if (standby) return false;
   if (activeVoiceSessions > 0) return false;
   if (!options?.allowWithoutChatSurface && chatSurfaceCount <= 0) return false;
@@ -227,7 +220,7 @@ export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean 
 
   let opening: Promise<AvibeWebSocketConnection>;
   try {
-    opening = Promise.resolve(opener(
+    opening = Promise.resolve(openAvibeWebSocket(
       VOICE_REALTIME_STANDBY_PATH,
       VOICE_REALTIME_PROTOCOL,
       entry.abortController.signal,
@@ -375,34 +368,5 @@ export function takeVoiceRealtimeStandbySocket(): VoiceRealtimeStandbyLease | nu
     connection: entry.connection,
     alreadyOpen: socket.readyState === WebSocket.OPEN,
     openedAt: entry.openedAt,
-  };
-}
-
-export function setVoiceRealtimeStandbyOpenerForTests(next: StandbyOpener | null): void {
-  opener = next ?? openAvibeWebSocket;
-}
-
-export function resetVoiceRealtimeStandbyForTests(): void {
-  closeVoiceRealtimeStandby('test_reset');
-  chatSurfaceCount = 0;
-  activeVoiceSessions = 0;
-  lastFailureAt = 0;
-  lastNudgeAt = 0;
-  opener = openAvibeWebSocket;
-  memoryLastUsedByPrincipal.clear();
-  detachGlobalListeners?.();
-}
-
-export function readVoiceRealtimeStandbyDebugForTests(): {
-  hasStandby: boolean;
-  readyState: number | null;
-  chatSurfaceCount: number;
-  activeVoiceSessions: number;
-} {
-  return {
-    hasStandby: standby !== null,
-    readyState: standby?.connection?.socket.readyState ?? null,
-    chatSurfaceCount,
-    activeVoiceSessions,
   };
 }

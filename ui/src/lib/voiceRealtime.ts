@@ -163,6 +163,7 @@ export class VoiceRealtimeSession {
   private errorNotified = false;
   private pendingAudio: string[] = [];
   private standbySentAudio: string[] = [];
+  private standbyReplayOverflow = false;
   private capturingStandbyReplay = false;
   private standbyFailHook: ((error: Error) => void) | null = null;
   private standbySessionActive = false;
@@ -262,6 +263,7 @@ export class VoiceRealtimeSession {
     this.socket = socket;
     this.capturingStandbyReplay = fromStandby;
     this.standbySentAudio = [];
+    this.standbyReplayOverflow = false;
     this.invalidateHandshakeToken = () => {
       this.invalidateHandshakeToken = null;
       if (!this.aborted && !this.options.signal?.aborted) invalidate?.();
@@ -360,6 +362,7 @@ export class VoiceRealtimeSession {
         handshakeCompleted = true;
         this.capturingStandbyReplay = false;
         this.standbySentAudio = [];
+        this.standbyReplayOverflow = false;
         this.standbyFailHook = null;
         this.invalidateHandshakeToken = null;
         clearStandbyAckTimer();
@@ -377,7 +380,7 @@ export class VoiceRealtimeSession {
     try {
       const handshakeDeadline = Date.now() + VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS;
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
-      this.wsOpenMs = Math.max(0, Date.now() - socketCreatedAt);
+      this.wsOpenMs = standbyLease?.alreadyOpen ? 0 : Math.max(0, Date.now() - socketCreatedAt);
       const { reply, userPrevious, vocabulary } = await contextPromise;
       if (this.aborted) throw asError('realtime_aborted');
       if (!voiceSendAllowed()) throw asError('realtime_consent_withdrawn');
@@ -420,6 +423,8 @@ export class VoiceRealtimeSession {
         && !handshakeCompleted
         && !this.aborted
         && !this.options.signal?.aborted
+        && !this.standbyReplayOverflow
+        && this.standbySentAudio.length + this.pendingAudio.length <= MAX_PENDING_AUDIO_FRAMES
         && code !== 'realtime_aborted'
         && code !== 'realtime_consent_withdrawn'
         && !NON_RETRYABLE_STANDBY_SERVER_CODES.has(code)
@@ -438,7 +443,7 @@ export class VoiceRealtimeSession {
         this.startSent = false;
         this.capturingStandbyReplay = false;
         if (this.standbySentAudio.length > 0) {
-          this.pendingAudio = [...this.standbySentAudio, ...this.pendingAudio].slice(0, MAX_PENDING_AUDIO_FRAMES);
+          this.pendingAudio = [...this.standbySentAudio, ...this.pendingAudio];
           this.standbySentAudio = [];
         }
         if (socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) {
@@ -450,9 +455,20 @@ export class VoiceRealtimeSession {
         }
         return 'retry';
       }
+      const terminalFailure = (
+        fromStandby
+        && !handshakeCompleted
+        && (
+          this.standbyReplayOverflow
+          || this.standbySentAudio.length + this.pendingAudio.length > MAX_PENDING_AUDIO_FRAMES
+        )
+      )
+        ? asError('standby_replay_overflow')
+        : error;
       this.capturingStandbyReplay = false;
       this.standbySentAudio = [];
-      this.fail(error);
+      this.standbyReplayOverflow = false;
+      this.fail(terminalFailure);
       return 'failed';
     } finally {
       cleanupHandshakeListeners();
@@ -486,8 +502,12 @@ export class VoiceRealtimeSession {
       const frame = this.pendingAudio.shift()!;
       try {
         this.socket.send(JSON.stringify({ type: 'audio', audio: frame }));
-        if (this.capturingStandbyReplay && this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
-          this.standbySentAudio.push(frame);
+        if (this.capturingStandbyReplay) {
+          if (this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
+            this.standbySentAudio.push(frame);
+          } else {
+            this.standbyReplayOverflow = true;
+          }
         }
       } catch {
         if (this.standbyFailHook) {
@@ -531,8 +551,12 @@ export class VoiceRealtimeSession {
     }
     try {
       this.socket.send(JSON.stringify({ type: 'audio', audio }));
-      if (this.capturingStandbyReplay && this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
-        this.standbySentAudio.push(audio);
+      if (this.capturingStandbyReplay) {
+        if (this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
+          this.standbySentAudio.push(audio);
+        } else {
+          this.standbyReplayOverflow = true;
+        }
       }
       this.options.onWireSend?.(backedUpBeforeSend);
       return true;
@@ -574,6 +598,7 @@ export class VoiceRealtimeSession {
     this.aborted = true;
     this.capturingStandbyReplay = false;
     this.standbySentAudio = [];
+    this.standbyReplayOverflow = false;
     this.standbyFailHook = null;
     this.invalidateHandshakeToken = null;
     this.pendingAudio = [];
