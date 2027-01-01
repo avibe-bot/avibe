@@ -3513,7 +3513,7 @@ def validate_signing_pairing(
     context_kind = signing_context.get("kind") if isinstance(signing_context, dict) else None
     if not exact_message:
         if (
-            context_kind in {vault_solana.CONTEXT_KIND, vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND}
+            context_kind in (vault_solana.CONTEXT_KIND, vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND)
             or (context_kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and signing_context.get("hashAlgorithm") == "raw-ed25519")
         ):
             raise InvalidSigningContextError(f"a {context_kind} signing_context requires scheme ed25519")
@@ -3528,7 +3528,7 @@ def validate_signing_pairing(
         if vault_arbitrary.is_arbitrary_or_message_context(signing_context):
             if context_kind == vault_arbitrary.RAW_DIGEST_CONTEXT_KIND:
                 raise InvalidSigningContextError("ed25519 signs exact raw message bytes and does not support raw-digest-v1")
-            if context_kind not in {vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND, vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND}:
+            if context_kind not in (vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND, vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND):
                 raise InvalidSigningContextError(f"{context_kind} cannot be used with scheme ed25519")
             if context_kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and signing_context.get("hashAlgorithm") != "raw-ed25519":
                 raise InvalidSigningContextError("ed25519 arbitrary content requires hashAlgorithm 'raw-ed25519'")

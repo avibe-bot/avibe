@@ -462,6 +462,35 @@ def test_bip322_digests_equal_the_signing_pages(public_key, message, taproot, se
     assert vault_arbitrary.compute_bip322_simple_digest(raw, public_key, "p2wpkh") == segwit
 
 
+def test_bip322_works_where_openssl_has_no_ripemd160(monkeypatch):
+    """Many OpenSSL 3 builds leave the hash out (steward 65171)."""
+    wanted = {kind: vault_arbitrary.compute_bip322_simple_digest(b"hi", BIP322_OFFICIAL_PUB, kind) for kind in ("p2tr", "p2wpkh")}
+    real_new = hashlib.new
+
+    def without_ripemd160(name, *args, **kwargs):
+        if name == "ripemd160":
+            raise ValueError("unsupported hash type ripemd160")
+        return real_new(name, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "new", without_ripemd160)
+    for kind, digest in wanted.items():
+        assert vault_arbitrary.compute_bip322_simple_digest(b"hi", BIP322_OFFICIAL_PUB, kind) == digest
+
+
+@pytest.mark.parametrize("value", [["sha256"], {"a": 1}, None, 7, True])
+@pytest.mark.parametrize("field", ["hashAlgorithm", "standard", "network", "addressType", "digestAlgorithm", "digest", "kind"])
+def test_a_field_that_is_no_string_gets_our_own_refusal(field, value):
+    context = {"kind": "arbitrary-content-v1", "contentHex": "6869", "hashAlgorithm": "sha256", "digest": hashlib.sha256(b"hi").hexdigest()}
+    if field in {"standard", "network", "addressType", "digestAlgorithm"}:
+        context = {
+            "kind": "bitcoin-message-v1", "standard": "bip137", "network": "bitcoin", "addressType": "p2pkh",
+            "messageHex": "6869", "digestAlgorithm": "bip137-bitcoin-message", "digest": vault_arbitrary.compute_bip137_digest(b"hi"),
+        }
+    vault_arbitrary.validate_context_shape(context, digest=context["digest"], message_hex=None)
+    with pytest.raises(vault_arbitrary.ArbitrarySigningError):
+        vault_arbitrary.validate_context_shape({**context, field: value}, digest=context["digest"], message_hex=None)
+
+
 def test_bip322_taproot_against_the_signature_printed_in_the_bip():
     witness = base64.b64decode("AUHd69PrJQEv+oKTfZ8l+WROBHuy9HKrbFCJu7U1iK2iiEy1vMU5EfMtjc+VSHM7aU0SDbak5IUZRVno2P5mjSafAQ==")
     assert witness[:2] == b"\x01\x41" and witness[-1] == 1  # one item of 65 bytes, SIGHASH_ALL

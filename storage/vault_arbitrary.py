@@ -125,7 +125,7 @@ def compute_bip322_simple_digest(message_bytes: bytes, compressed_public_key_hex
     pub_bytes = bytes.fromhex(compressed_public_key_hex)
     if len(pub_bytes) != 33 or pub_bytes[0] not in (2, 3):
         raise ArbitrarySigningError("compressed 33-byte secp256k1 public key required for BIP-322")
-    h160 = hashlib.new("ripemd160", _sha256(pub_bytes)).digest()
+    h160 = vault_addresses._hash160(pub_bytes)
     if address_type == "p2tr":
         spk = b"\x51\x20" + vault_addresses.taproot_output_key_xonly(pub_bytes).to_bytes(32, "big")
     else:
@@ -255,6 +255,11 @@ def _check_digest(value: Any, *, field: str = "digest") -> str:
     return value
 
 
+def _check_one_of(value: Any, allowed: frozenset[str] | set[str], message: str) -> None:
+    if not isinstance(value, str) or value not in allowed:
+        raise ArbitrarySigningError(message)
+
+
 def _check_exact_fields(context: dict[str, Any], required: set[str], optional: set[str], label: str) -> None:
     keys = set(context)
     extra = keys - required - optional
@@ -312,12 +317,9 @@ def validate_context_shape(
         standard = context["standard"]
         network = context["network"]
         address_type = context["addressType"]
-        if standard not in {"bip322-simple", "bip137"}:
-            raise ArbitrarySigningError("unsupported Bitcoin message standard")
-        if network not in BITCOIN_NETWORKS:
-            raise ArbitrarySigningError("unsupported Bitcoin network")
-        if address_type not in {"p2pkh", "p2wpkh", "p2tr"}:
-            raise ArbitrarySigningError("unsupported Bitcoin addressType")
+        _check_one_of(standard, {"bip322-simple", "bip137"}, "unsupported Bitcoin message standard")
+        _check_one_of(network, BITCOIN_NETWORKS, "unsupported Bitcoin network")
+        _check_one_of(address_type, {"p2pkh", "p2wpkh", "p2tr"}, "unsupported Bitcoin addressType")
         if standard == "bip322-simple" and address_type == "p2pkh":
             raise ArbitrarySigningError("BIP-322 simple requires p2wpkh or p2tr; use bip137 for p2pkh")
         if standard == "bip137" and address_type == "p2tr":
@@ -379,8 +381,7 @@ def validate_context_shape(
             "arbitrary-content-v1",
         )
         hash_alg = context["hashAlgorithm"]
-        if hash_alg not in ARBITRARY_HASH_ALGORITHMS:
-            raise ArbitrarySigningError(f"unsupported hashAlgorithm: {hash_alg!r}")
+        _check_one_of(hash_alg, ARBITRARY_HASH_ALGORITHMS, f"unsupported hashAlgorithm: {str(hash_alg)[:64]!r}")
         content_hex = _check_hex_bytes(context["contentHex"], field="contentHex", max_bytes=MAX_ARBITRARY_CONTENT_BYTES, allow_empty=True)
         out: dict[str, Any] = {"kind": ARBITRARY_CONTENT_CONTEXT_KIND, "contentHex": content_hex, "hashAlgorithm": hash_alg}
         if hash_alg == "bip340-tagged":
