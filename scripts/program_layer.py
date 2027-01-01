@@ -277,32 +277,27 @@ def admit(source_sha: str, *, api: Any, index: Mapping[str, Any], repo: Path = R
 
     merged = _git("tag", "--merged", source_sha, "--list", "v*", "gh-v*", repo=repo).decode().split()
     tags = sorted((tag for tag in merged if _TAG_RE.fullmatch(tag)), key=_version_key, reverse=True)[:12]
-    over: dict[str, int] = {}
-    usable: list[tuple[str, list[Merge]]] = []
-    for tag in tags:
-        merges = merges_since(tag, source_sha, repo=repo)
-        if carries_over(tag, source_sha, merges, repo=repo):
-            over[_version(tag)] = place - len(merges)
-            usable.append((tag, merges))
-    base = next((tag for tag, _merges in usable if _published_wheel(api, tag)), None)
-    if base is None:
+    # Over the newest released app alone. What came into it without a mark reaches an older app by that release and
+    # not by a layer: whoever still runs the older one installs the release first.
+    base = next((tag for tag in tags if _published_wheel(api, tag)), None)
+    merges = merges_since(base, source_sha, repo=repo) if base else []
+    if base is None or not carries_over(base, source_sha, merges, repo=repo):
         raise LayerError("no released app can carry this commit; the next RC brings it")
 
-    longest = max((merges for _tag, merges in usable), key=len)
+    sealed = place - len(merges)
     touched: dict[str, int] = {}
-    for merge in longest:
+    for merge in merges:
         for kind in touches(merge.files):
             touched.setdefault(kind, merge.place)
     consents = []
-    settled = max(published, over[_version(base)])
-    for merge in longest:
-        if merge.place > settled:
+    for merge in merges:
+        if merge.place > published:
             number, head_sha, merged_at = backstop._merged_pull(api, merge.sha)
             if needs_consent(merge.files):
                 consents.append(_consent(api, merge, number, head_sha, merged_at))
     return Plan(
         name=f"{place}-{source_sha[:12]}", version=f"{_version(base)}.post{place}", source_sha=source_sha,
-        over=over, touched=touched, consents=consents, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
+        over={_version(base): sealed}, touched=touched, consents=consents, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
     )
 
 
