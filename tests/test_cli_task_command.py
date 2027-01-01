@@ -3915,29 +3915,26 @@ def test_task_add_requires_a_message_or_a_command(monkeypatch) -> None:
     assert payload["code"] == "missing_task_action"
 
 
-@pytest.mark.parametrize("command", ["add", "update"])
-def test_none_is_gone_and_says_what_to_do(command, capsys) -> None:
-    """A Task had failed 620 times and nobody was told (2027-01-01)."""
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["task", command, *(["task_x"] if command == "update" else ["--cron", "0 3 * * *", "--shell", "x"]), "--on-failure", "none"])
-    said = json.loads(capsys.readouterr().err)
-    assert said["code"] == "invalid_arguments" and "none is gone" in said["error"] and "Leave --on-failure out" in said["error"]
-    assert "none" not in said["usage"] or "--on-failure agent" in said["usage"]
+def test_the_help_names_agent_alone(capsys) -> None:
+    for command in ("add", "update"):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args(["task", command, "--help"])
+        said = capsys.readouterr().out
+        assert "none}" not in said and "on-failure none" not in said and ("--on-failure agent" in said) == (command == "add")
 
 
 # --- caller-context defaulting --------------------------------------------
 
 
-def test_the_none_of_an_older_command_is_the_default(
+def test_none_is_taken_as_the_default_and_says_so(
     tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
 ) -> None:
-    """``vibe`` can be older than the service for a moment. Its failures go to the Session that made the Task."""
+    """Refused, a script that still writes it would get no Task at all. A Task had failed 620 times and nobody was told (2027-01-01)."""
 
     _agent_shell_caller(monkeypatch)
     db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
     store = _command_task_store(tmp_path)
-    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh"])
-    args.on_failure = "none"
+    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", "--on-failure", "none"])
 
     with (
         patch("vibe.cli.paths.get_state_dir", return_value=db_path.parent),
@@ -3948,7 +3945,9 @@ def test_the_none_of_an_older_command_is_the_default(
         result = cli.cmd_task_add(args)
 
     assert result == 0
-    payload = json.loads(capsys.readouterr().out)
+    out, said = capsys.readouterr()
+    assert said.startswith("--on-failure none is gone. This Task has the default:") and said.count("\n") == 1
+    payload = json.loads(out)
     definition = payload["definition"]
     assert (definition["session_id"], definition["on_failure"]) == ("sesCaller", "auto")
     assert definition["metadata"]["created_by"]["caller"]["session_id"] == "sesCaller"
@@ -4359,6 +4358,20 @@ def test_task_update_rejects_command_flags_on_message_task(tmp_path: Path, monke
     assert payload["code"] == "task_mode_immutable"
     assert payload["details"]["kind"] == "message"
     assert payload["details"]["flags"] == ["--shell"]
+
+
+def test_an_update_with_none_changes_nothing_of_a_stored_one_and_says_so(tmp_path: Path, monkeypatch, capsys) -> None:
+    _bare_terminal_caller(monkeypatch)
+    store = _command_task_store(tmp_path)
+    task = _stored_command_task(store, cwd=str(tmp_path))
+    with patch.object(lent, "task_store", store):
+        assert cli.cmd_task_update(_parse_task_update(task.id, ["--on-failure", "none", "--name", "Nightly"])) == 0
+        out, said = capsys.readouterr()
+        assert said.startswith("--on-failure none is gone.") and json.loads(out)["definition"]["on_failure"] == "auto"
+        every = _stored_command_task(store, cwd=str(tmp_path), metadata={"on_failure": "agent"})
+        assert cli.cmd_task_update(_parse_task_update(every.id, ["--on-failure", "none"])) == 1  # As any change of it.
+    assert "is gone" not in capsys.readouterr().err
+    assert store.get_task(task.id).metadata["on_failure"] == "auto"
 
 
 def test_task_update_rejects_failure_handling_change(tmp_path: Path, monkeypatch) -> None:

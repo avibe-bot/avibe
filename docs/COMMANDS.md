@@ -896,7 +896,7 @@ Important options:
 - `--cwd <dir>`
 - `--timezone`
 
-A command runs without an Agent turn. By default a recurring command reports the second consecutive matching failure once, to its creating Session or explicit `--session-id`. If no maintainer is available, a failure notice takes its place. A successful Run clears the incident; a changed error starts a new pair. One-shot failures are reported immediately. `--on-failure agent` reports every failure. `none` is gone: a task stored with it has the default.
+A command runs without an Agent turn. By default a recurring command reports the second consecutive matching failure once, to its creating Session or explicit `--session-id`. If no maintainer is available, a failure notice takes its place. A successful Run clears the incident; a changed error starts a new pair. One-shot failures are reported immediately. `--on-failure agent` reports every failure. `none` is gone: a task made or stored with it has the default.
 `--timeout` bounds each command run (default 21600 seconds, `0` = no timeout).
 `--cwd` is where the command runs; with `--on-failure agent` bound to an existing
 Session it means only that, and the escalation Session keeps its own working

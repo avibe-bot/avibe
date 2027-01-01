@@ -793,7 +793,7 @@ IM 频道或话题，请用 `--create-session`（或 `--create-session-per-run`�
 
 Agent 定时任务错过时间超过五分钟（Avibe 停着、电脑睡眠或触发丢失），会在 Avibe 恢复后补跑一次；错过多少次都只补一次，并告诉 Agent 原定时间和错过的次数。停得久了，补跑会分批开始。命令超过五分钟不补跑：周期命令每次中断记一次失败，按失败处理设置报告；一次性命令记为失败并发通知。Watch 不受影响。
 
-`--on-failure agent` 每次失败都启动 Agent。失败不再能悄悄过去：`--on-failure none` 已去掉；存成 `none` 的旧任务按默认处理（旧版本在省略参数时也会存成 `none`）。
+`--on-failure agent` 每次失败都启动 Agent。失败不再能悄悄过去：`--on-failure none` 已去掉；仍这样写，或旧版本存成 `none` 的任务，都按默认处理。
 
 `vibe task update` 可以修改命令任务的
 `--shell`、argv、`--timeout` 或 `--cwd`，但在 message 形态与 command 形态之间切换、

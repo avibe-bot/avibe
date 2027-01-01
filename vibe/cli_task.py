@@ -159,9 +159,20 @@ def _validate_task_action_matrix(
         )
 
 
+#: Refused, a script that still writes it would get no Task at all. It goes two stable versions after 3.3.2.
+NONE_IS_GONE = ("--on-failure none is gone. This Task has the default: a recurring command reports its second matching failure once, "
+                "a one-shot its first.")
+
+
+def _told_that_none_is_gone(args, code: int) -> int:
+    if code == 0 and getattr(args, "on_failure", None) == "none":
+        print(NONE_IS_GONE, file=sys.stderr)
+    return code
+
+
 def cmd_task_add(args):
     from vibe import cli
-    return cli._control_command("task.add", args)
+    return _told_that_none_is_gone(args, cli._control_command("task.add", args))
 
 
 def _task_add(args, invocation: _ServiceInvocation) -> dict:
@@ -734,7 +745,7 @@ def _task_update_pure_command(args, store, task, invocation: _ServiceInvocation,
     )
     metadata = dict(task.metadata or {})
     if getattr(args, "on_failure", None) is not None:
-        metadata["on_failure"] = args.on_failure
+        metadata["on_failure"] = task.on_failure  # No other gets here. A stored ``none`` is written anew.
 
     changes = {
         "name": name,
@@ -797,7 +808,7 @@ def _task_update_pure_command(args, store, task, invocation: _ServiceInvocation,
 
 def cmd_task_update(args):
     from vibe import cli
-    return cli._control_command("task.update", args)
+    return _told_that_none_is_gone(args, cli._control_command("task.update", args))
 
 
 def _task_update(args, invocation: _ServiceInvocation) -> dict:
@@ -848,6 +859,8 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
                 details={"task_id": args.task_id, "kind": "message", "flags": command_flags},
             )
         requested_on_failure = getattr(args, "on_failure", None)
+        if requested_on_failure == "none":
+            requested_on_failure = "auto"
         if requested_on_failure is not None and requested_on_failure != task.on_failure:
             raise cli.TaskCliError(
                 f"cannot change failure handling from '{task.on_failure}' to '{requested_on_failure}'",

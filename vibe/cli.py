@@ -3059,16 +3059,6 @@ def _task_on_failure(task) -> Optional[str]:
     return "agent" if str(metadata.get("on_failure") or "").strip().lower() == "agent" else "auto"
 
 
-class _OnFailure(argparse._StoreAction):
-    """``agent`` alone. ``none`` is still known, to say that it is gone; a service takes it from an older command as the default."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        if values == "none":
-            raise argparse.ArgumentError(self, "none is gone: a task that fails tells somebody. Leave --on-failure out, then a "
-                                               "recurring command reports its second matching failure once, and a one-shot its first.")
-        super().__call__(parser, namespace, values, option_string)
-
-
 def _task_command_preview(task) -> str:
     from core.command_runner import command_line_preview
 
@@ -19304,8 +19294,7 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        action=_OnFailure,
-        choices=["agent", "none"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
         metavar="agent",
         default=None,
         help="Report every failure, not only a repeated one",
@@ -19355,8 +19344,7 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        action=_OnFailure,
-        choices=["agent", "none"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
         metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
