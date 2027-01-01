@@ -7,6 +7,7 @@ import time
 SLOW_HOSTS = ("dl.avibe.bot", "github.com", "githubusercontent.com")
 RATE, passed = [0], []  # bytes a second; 0 is as it comes
 OFF_UNTIL = [0.0]  # no net before this moment
+BREAK = {}  # after so many bytes a connection to SLOW_HOSTS is cut ("cut") or says nothing more ("stall")
 SILENT, held = set(), []  # hosts that are reached and then never say a word: the handshake hangs
 
 
@@ -42,6 +43,11 @@ class Line(socketserver.BaseRequestHandler):
             while data := far.recv(16384):
                 self.request.sendall(data)
                 total += len(data)
+                if BREAK and host.endswith(SLOW_HOSTS) and total > BREAK["after"]:
+                    held.append((host, total, BREAK["how"], time.strftime("%H:%M:%S")))
+                    while BREAK["how"] == "stall" and self.request.recv(65536):
+                        pass
+                    return
                 if rate:
                     time.sleep(len(data) / rate)
             passed.append((host, total, round(time.monotonic() - opened, 1), time.strftime("%H:%M:%S")))
