@@ -5140,7 +5140,9 @@ def _restart_exited_connector(
     return True
 
 
-def _retry_undelivered_connector(trial: connector_delivery.Trial) -> bool:
+def _retry_undelivered_connector(
+    trial: connector_delivery.Trial, origin: tunnel_quality.RequestPathSample | None,
+) -> bool:
     """Expire a first launch only after an eligible public delivery window."""
     from vibe import binding_cut, binding_health, connection_settings
 
@@ -5187,8 +5189,7 @@ def _retry_undelivered_connector(trial: connector_delivery.Trial) -> bool:
                 if (registered is None or not connector_policy.first_use()
                         or binding_cut.held() or binding_health.connector_start_denial(config)
                         or not network_interfaces(require_up=True)['interfaces']
-                        or not trial.cancel(unless_answered=True,
-                                            require_failure_within=RECOVERY_READY_TIMEOUT_SECONDS if registered else None)
+                        or not trial.cancel(unless_answered=True, registered=registered, origin=origin)
                         or not runtime.stop_pid(pid, timeout=8, process=process)):
                     return False
                 if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
@@ -5291,13 +5292,13 @@ def _quality_monitor_loop(
                 # first tick back, send a question before considering a retry.
                 delivery.arm({}, None)
                 trial = None
-            if trial and _retry_undelivered_connector(trial):
+            bind = (loaded.ui.setup_host, _effective_ui_port(loaded)) if loaded is not None else None
+            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, bind)
+            if trial and _retry_undelivered_connector(trial, origin_probe.completed(context)):
                 # Discard evidence about a generation that was just retired.
                 delivery.arm({}, None)
                 time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
                 continue
-            bind = (loaded.ui.setup_host, _effective_ui_port(loaded)) if loaded is not None else None
-            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, bind)
             tick = time.monotonic()
             request_path_sample = request_probe.poll(context, public_health_url if probe_allowed else None, window_start=tick)
             # On healthy routes one control suffices. Cover the full duration when a
@@ -5307,7 +5308,8 @@ def _quality_monitor_loop(
             automatic = (not rejected and loaded is not None and loaded.remote_access.vibe_cloud.enabled
                          and _automatic_recovery_enabled(loaded))
             profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
-            cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
+            cover = bool(trial or (probe_allowed and automatic and (
+                suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile))))
             def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
                 return origin_target.resolve(generation, cfg, url, cover)
             origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)

@@ -507,7 +507,7 @@ class BackgroundRequestPathProbe:
                 # Freeze any generation-bound observation at dispatch. Even a
                 # delayed worker can never borrow a later window's authority.
                 if self._window_session is not None:
-                    self._client = self._window_session(self._session)
+                    self._client = self._window_session(self._session, window_start)
                 self._context = context
                 self._started_at = now
                 self._window_start = window_start
@@ -530,6 +530,13 @@ class BackgroundOriginControl(BackgroundRequestPathProbe):
         super().__init__(factory)
         self._public = public
         self._budget = public._budget + 0.75  # allow a final control after public timeout
+
+    def completed(self, context: object) -> RequestPathSample | None:
+        """Read the finished control before either poll dispatches another window."""
+        with self._lock:
+            if self._closed or self._reported or self._context != context or self._finished_at is None:
+                return None
+            return self._collect(self._finished_at - self._started_at)
 
     def _measure(self, target) -> None:
         url, host, cover = target()
