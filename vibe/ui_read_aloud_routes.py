@@ -10,6 +10,7 @@ import logging
 from starlette.responses import StreamingResponse
 
 from core import speech_stream
+from core.cloud_line import CloudLine
 from vibe.i18n import t
 from vibe.ui_compat import Response, g, jsonify, request
 
@@ -85,10 +86,13 @@ async def _message_aloud(session_id: str, message_id: str):
     A page that can play a piece while it is being made says ``"stream": true`` with it and gets events
     (``core.speech_stream``), unless avibe.bot has it only in one piece: the answer's type says which.
 
+    ``{"soon": true}`` instead: he may press in a moment. It opens the line to avibe.bot and sends nothing over it.
+
     Whoever may write in this chat may ask, and only for what a partner said in it: the page names the message, the words
     are taken from it here. Asked again on every piece, since a right can end while a long message is being read.
     """
     from core import reactions, read_aloud
+    from core.audio_asr import AudioAsrService
     from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
     from core.services import settings as settings_service
     from vibe import ui_server
@@ -100,7 +104,8 @@ async def _message_aloud(session_id: str, message_id: str):
         return ui_server._coded_error_response(code, t(f"readAloud.{code}", language), status, **more)
 
     body = request.json
-    number = body.get("piece") if isinstance(body, dict) else None
+    soon = isinstance(body, dict) and body.get("soon") is True
+    number = 0 if soon else body.get("piece") if isinstance(body, dict) else None
     if type(number) is not int or number < 0:
         return refuse("invalid_piece", 400)
     streamed = body.get("stream") is True
@@ -130,6 +135,11 @@ async def _message_aloud(session_id: str, message_id: str):
         return refuse("nothing_to_read", 422)
     if number >= len(pieces):
         return refuse("not_found", 404)
+    line = ui_server.app.cloud_line
+    if soon:
+        if runtime := await AudioAsrService(config).runtime_config(require_asr=False):
+            await line.open(runtime.base_url)
+        return Response(status=204)
 
     # What sounds, as it comes, and nothing more once all of it is through.
     sounds: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -142,8 +152,9 @@ async def _message_aloud(session_id: str, message_id: str):
 
     async def speak(again: bool = True):
         try:
-            return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE, mp3=True,
-                                     on_sound=on_sound if streamed else None)
+            async with line.use() as lines:
+                return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE, mp3=True,
+                                         on_sound=on_sound if streamed else None, lines=lines)
         except VoiceUpstreamFailure as failure:
             # What has begun to sound is paid for: only another tap asks for it again.
             if failure.detail != 502 or not again or begun:
@@ -175,4 +186,6 @@ async def _message_aloud(session_id: str, message_id: str):
 
 
 def register_read_aloud_routes(app) -> None:
+    app.cloud_line = CloudLine()
+    app.add_event_handler("shutdown", app.cloud_line.close)
     app.route("/api/sessions/<session_id>/messages/<message_id>/aloud", methods=["POST"])(message_aloud)

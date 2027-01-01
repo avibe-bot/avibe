@@ -336,6 +336,8 @@ class OpenCodeRuntime:
         # Wired by the agent.
         self.durable_poll_generations: Optional[Callable[[], Mapping[str, Optional[str]]]] = None
         self.on_generation_ready: Optional[Callable[[OpenCodeGeneration], None]] = None
+        # Told which version serves from now on.
+        self.on_version: Optional[Callable[[Optional[str]], Awaitable[None]]] = None
         self.on_generation_stopping: Optional[Callable[[OpenCodeGeneration, bool], Awaitable[None]]] = None
         # Whether a generation still runs an Activity it started; a graceful
         # stop declines while it does.
@@ -437,6 +439,8 @@ class OpenCodeRuntime:
                     # Never longer than any lease is granted, whatever the clock did.
                     self._hold_lease(lease_id, binding, min(expires_at - now, MAX_LEASE_SECONDS))
             self._adopted = True
+            if serving is not None and self.on_version is not None:
+                await self.on_version(serving.binary_version)
 
     async def _durable_polls(self) -> Optional[Mapping[str, Optional[str]]]:
         provider = self.durable_poll_generations
@@ -651,6 +655,8 @@ class OpenCodeRuntime:
             raise RuntimeError("OpenCode server did not exit")
 
     async def _start(self, spec: Any) -> OpenCodeGeneration:
+        if self.on_version is not None:
+            await self.on_version(spec.binary_version)  # Before there is a process that a cancelled wait would leave behind.
         try:
             generation = await start_generation(
                 spec,

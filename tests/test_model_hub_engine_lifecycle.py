@@ -1259,9 +1259,11 @@ def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch
                 await asyncio.wait_for(by_itself(), 20)
             assert still_locked()
         await under_dependencies(update=False)  # A check only looks. That is why the page offers "Retry" there.
-        assert still_locked()
+        assert still_locked() and await adapter.engine_locked()
         await (adapter.retry_locked_engine() if pressed == "Retry under Models" else under_dependencies(update=True))
+        await asyncio.wait_for(adapter.ensure_installed(), 20)  # As every start and every request does.
         await asyncio.wait_for(adapter.start(), 20)
+        assert not await adapter.engine_locked()
 
     from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
@@ -1269,6 +1271,20 @@ def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch
     value = owner.journal.load()
     assert supervisor.running == value["active"] == only and value["blocked"] is None
     assert not value["quarantine"] and not value["interrupted"] and owner.status()["state"] != "blocked"
+
+
+@pytest.mark.parametrize("record", ["not locked", "unreadable"])
+def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
+    """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""
+    import asyncio
+
+    owner, _supervisor, adapter, _only = _locked(tmp_path, monkeypatch, True)
+    if record == "unreadable":
+        owner.journal.path.write_text("{")
+    else:
+        owner.journal.save({**owner.journal.load(), "blocked": None})
+    monkeypatch.setattr(adapter, "recover_lifecycle", lambda: asyncio.sleep(60))  # Avibe has just started.
+    asyncio.run(asyncio.wait_for(adapter.retry_locked_engine(), 5))
 
 
 @pytest.mark.parametrize("settled", [True, False])
@@ -1288,6 +1304,7 @@ def test_a_retry_does_not_bring_an_engine_that_still_fails_or_was_taken_back(tmp
     async def pressed():
         with pytest.raises((JournalError, EngineUnavailableError)):
             await asyncio.wait_for(adapter.retry_locked_engine(), 20)
+            await asyncio.wait_for(adapter.ensure_installed(), 20)
             await asyncio.wait_for(adapter.start(), 20)
 
     asyncio.run(pressed())

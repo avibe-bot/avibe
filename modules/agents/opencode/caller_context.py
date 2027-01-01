@@ -16,9 +16,10 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from config import paths
 from config.json_time import utc_now as _utc_now
@@ -27,6 +28,9 @@ from core.caller_context import caller_context_from_platform_payload
 PLUGIN_FILENAME = "avibe-caller-context.js"
 BINDINGS_FILENAME = "opencode_caller_context.json"
 BINDING_TTL_HOURS = 24
+#: The first OpenCode that asks a plugin for the environment of a command (``shell.env``). One before it runs every command alike,
+#: so none can say which chat calls it.
+TELLS_WHO_CALLS = (1, 1, 50)
 
 
 PLUGIN_SOURCE = r"""
@@ -194,6 +198,12 @@ export const AvibeCallerContextPlugin = async () => ({
 class PluginInstallResult:
     path: Path
     changed: bool
+
+
+def tells_who_calls(version: Optional[str]) -> bool:
+    """Whether a command in this OpenCode knows its chat. A version that cannot be read is taken for a new one."""
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version or "")
+    return found is None or tuple(map(int, found.groups())) >= TELLS_WHO_CALLS
 
 
 def binding_path() -> Path:
