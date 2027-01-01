@@ -395,7 +395,7 @@ describe('direct version 4 write-hold window', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(shell.calls).toHaveLength(5);
     await shell.fail(4);
-    expect(connections.pageWritesHeld()).toBe(false);
+    expect(connections.pageWritesHeld()).toBe(true); // By the word of the return's own call.
     expect(rawFetch).toHaveBeenCalledTimes(0);
 
     // At 6.1 s, the return read answers seq 3 with yes: 'owed': new write hold

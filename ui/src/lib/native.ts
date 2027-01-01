@@ -1621,6 +1621,17 @@ function holdRequestsForReturn(answered: Promise<unknown>, gateSockets = false):
     release();
   };
   const timer = window.setTimeout(end, DIRECT_RETURN_HOLD_MS);
+  if (gateSockets && pageCanHoldWrites()) {
+    // This return's call said that the page holds its writes, and that stands until its answer has been
+    // read: a page that stood still can outlast the hold above with `yes: 'owed'` on its way to it.
+    const releaseWrites = holdPageWrites();
+    const bound = window.setTimeout(releaseWrites, DIRECT_YES_OWED_POLL_MS);
+    const answerRead = () => {
+      window.clearTimeout(bound);
+      releaseWrites();
+    };
+    answered.then(answerRead, answerRead);
+  }
   void answered.then(end, end);
 }
 
