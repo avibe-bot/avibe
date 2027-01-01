@@ -10895,8 +10895,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 return  # It runs, perhaps by a person's Retry, or it was taken back.
             if self._runtime_resume_stopped or not self.store.load().enabled:
                 raise ModelHubError("engine_down", status=503)
-            asked, self._engine_asked = self._engine_asked, False
-            wait = 0.0 if asked and not due.cut_off else due.at - self.now().timestamp()
+            wait = 0.0 if self._engine_asked and not due.cut_off else due.at - self.now().timestamp()
             if self._engine_tried is not None:
                 wait = max(wait, self._engine_tried + ENGINE_TRIES_APART_SECONDS - self.recovery.monotonic())
             if wait <= 0 and due.when_quiet and not self.only_waits_for_the_engine():
@@ -10911,6 +10910,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 await self._engine_call(self.adapter.start())
             except ModelHubError as exc:
                 logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
+            self._engine_asked = False  # Who came meanwhile shares this try.
 
     async def _wait_for_an_engine_that_does_not_start(self, observer: Callable[[dict | None], None] | None) -> None:
         """As on a new machine: the request stays, says why, and goes on by itself. A Stop ends its waiting at once."""

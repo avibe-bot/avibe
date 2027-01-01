@@ -1158,6 +1158,29 @@ def test_what_a_waiting_message_says_and_what_the_next_one_brings(tmp_path, at_o
     asyncio.run(run())
 
 
+def test_a_message_within_the_minute_after_a_try_brings_the_next_one_when_it_is_over(tmp_path, at_once):
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=2)
+        on, sleeping = asyncio.Event(), asyncio.Event()
+
+        async def sleep(seconds):
+            sleeping.set()
+            await on.wait()
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        first = engine.ask([])
+        await asyncio.wait_for(sleeping.wait(), 5)
+        engine.clock.advance(30)
+        second = engine.ask([])
+        await asyncio.sleep(0.05)
+        on.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        assert engine.tries == [0, 60]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("ends", ["he stops it", "the Model Hub is switched off", "Avibe stops", "the engine is taken back"])
 def test_nobody_waits_and_no_engine_is_tried(tmp_path, at_once, ends):
     async def run():
