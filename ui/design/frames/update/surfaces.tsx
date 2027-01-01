@@ -218,7 +218,7 @@ export function SelfUpdateBlockedFrame({
   );
 }
 
-/** Standalone Runtime whose unattended automatic update paused after repeated failures: quiet neutral note with Update button. */
+/** Standalone Runtime whose unattended automatic update failed repeatedly: its known cause, or else the quiet paused note. */
 export function AutoUpdatePausedFrame({
   info,
   checkedAt,

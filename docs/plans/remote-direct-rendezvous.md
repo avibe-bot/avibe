@@ -208,9 +208,11 @@ The public name is asked at the same moment as always; the window changes when t
 
 **What it does not hold against.** The holding is done by the page, and the page's code comes from the instance. Within the window the computer at the remembered endpoint answers the page's reads; it learns that the phone came back, from which address, and what the page asks for, and it can show its own copy for that time. It does not get what the page holds. A computer whose software was changed inside those ten minutes can serve code in answer to a read the page itself starts; the App starts no load meanwhile.
 
-The instance's side is unchanged. A return that read ahead says so in its `memory_returns` row (`word: "ahead"`).
+The instance's answers are unchanged. A return that read ahead says so in its `memory_returns` row (`word: "ahead"`).
 
 Tests: `DirectHomeMemoryTests` ("Reading ahead of the yes": the rule alone), `DirectIrohTransportTests` (the same heading), `DirectPathControllerTests` (the same heading), `DirectPathAppTests.testDirectStatusIsVersionFourTakesThePagesWordAndNothingElse`.
+
+**What the instance sees.** `direct first_write` records the first HTTP request other than GET, HEAD or OPTIONS on an observed direct link, not whether it succeeded. A ready offer for that peer between its previous close and open means `link=asked`; otherwise `link=memory`. `word` is whichever came first: a public `yes` since that close or a ready `answer` for that peer after open on a request outside the direct ingress. Without a known close, look back 300 seconds for the offer and count yeses from open. During read-ahead the rendezvous request waits for the yes, so the first word is always `yes`. Only `memory` with `word=none` gives `before_yes=yes`; with either word it gives `no`, and other links give `na`. The line gives the client kind and milliseconds from open to write, last ready offer to open and first word to write (`-1` if unknown). The web process measures when it learns of events: a yes is anonymous and neither word proves receipt. Overlapping links of one peer share one `unknown` sample; no observed open means no line. WebSockets are not counted. Only 64 links and 256 peer histories are kept in memory.
 
 ## 7. Phase 1 and Phase 2
 

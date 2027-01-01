@@ -299,6 +299,12 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
       cache_hint_eligible: false,
     },
   };
+  const processLimitInfo: VersionInfo = {
+    ...pausedInfo,
+    auto_update_status: {
+      state: 'retrying', target_version: '3.2.13', count: 3, reason: 'process_limit', next_attempt_at: 1793606400,
+    },
+  };
   return [
     {
       name: `auto-update-paused${suffix}`,
@@ -329,6 +335,38 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
           checkedAt={CHECKED_AT}
           phone
           info={pausedInfo}
+        />
+      ),
+    },
+    {
+      name: `process-limit${suffix}`,
+      title: `更新面板 · 同时运行的程序太多 · 桌面 · ${lang}`,
+      width: 384,
+      height: 560,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <AutoUpdatePausedFrame
+          checkedAt={CHECKED_AT}
+          phone={false}
+          info={processLimitInfo}
+        />
+      ),
+    },
+    {
+      name: `process-limit-phone${suffix}`,
+      title: `更新面板 · 同时运行的程序太多 · 手机 · ${lang}`,
+      width: IPHONE_17_PRO.width,
+      height: 800,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <AutoUpdatePausedFrame
+          checkedAt={CHECKED_AT}
+          phone
+          info={processLimitInfo}
         />
       ),
     },

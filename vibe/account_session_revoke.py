@@ -22,15 +22,22 @@ def verified_reference(claims):
 
 def pairing_epoch(config, *, instance_id=None):
     """Identity of the authenticated issuer pairing, even while remote access is Off."""
+    return credential_scope(config, instance_id=instance_id)[0]
+
+
+def credential_scope(config, *, instance_id=None) -> tuple[str | None, str | None]:
+    """A verdict belongs to one proof. The original, sealed or not, owns untagged verdicts."""
     if config is None:
-        return None
+        return None, None
     from vibe.system_secrets import resolve_remote_access
     cloud, _ = resolve_remote_access(config)
     if not cloud.instance_id:
-        return None
-    return pairing_epoch_for_identity(
+        return None, None
+    epoch = pairing_epoch_for_identity(
         cloud.backend_url, cloud.instance_id if instance_id is None else instance_id, cloud.instance_secret,
     )
+    proof = getattr(cloud, '_instance_proof', None)
+    return epoch, proof.generation if proof else None
 
 
 def pairing_epoch_for_identity(backend_url, instance_id, instance_secret):
