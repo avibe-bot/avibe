@@ -10,6 +10,8 @@ import { beginRequestVia, noteRequestVia } from './liveStreamVia';
 import { notePageFirst } from './pageReport';
 
 let inFlight = 0;
+/** Non-read requests that have left the wrapper and have no answer yet. */
+let writesUnderWay = 0;
 const sockets = new Set<WebSocket>();
 let installed = false;
 /**
@@ -175,11 +177,14 @@ export function installPageFetchCounting(): void {
     // Only a request sent after the return's hold can be its first answer.
     const awaited = awaitedReturn;
     let response: Response;
+    if (!readOnly) writesUnderWay += 1;
     try {
       response = await original(input, init);
     } catch (error) {
       done();
       throw error;
+    } finally {
+      if (!readOnly) writesUnderWay -= 1;
     }
     // How this request arrived, where the instance said so on its answer.
     const via = response.headers.get('X-Avibe-Via');
@@ -310,12 +315,15 @@ function serviceWorkerControlled(): boolean {
 /**
  * Whether this document can guarantee that no same-origin non-read leaves
  * while a write hold is active: the `window.fetch` wrapper is installed, no
- * same-origin iframe is mounted, no tracked write-capable socket is open, and
- * no service worker controls the document.
+ * same-origin iframe is mounted, no tracked write-capable socket is open, no
+ * service worker controls the document, and no write has already left and waits
+ * for its answer (a timer that ran on the return before the page knew of it:
+ * its connection may reach the App only once the path carries).
  */
 export function pageCanHoldWrites(): boolean {
   if (!installed) return false;
   pruneClosedSockets();
+  if (writesUnderWay > 0) return false;
   if (sockets.size > 0) return false;
   if (sameOriginFrameMounted()) return false;
   if (serviceWorkerControlled()) return false;
