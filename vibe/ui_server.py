@@ -72,7 +72,6 @@ from core.computer_use import (
     desktop_computer_use_shell_is_live,
     effective_computer_use_status,
 )
-from core.daemon_pool import DaemonPool
 from core.show_pages import (
     SHOW_CLI_EVENT_TOKEN_HEADER,
     SHOW_EVENT_WRITE_TOKEN_COOKIE,
@@ -10340,14 +10339,6 @@ def _direct_rebind_denial():
     return None
 
 
-#: A look at who sent a request is given up after this, and he counts as the person.
-_CALLER_LOOK_SECONDS = 2.0
-#: Two looks at a time. Waiting for a place is no look: who finds none is told to come again, so that a crowd hides nobody.
-_CALLER_PLACE_SECONDS = 10.0
-_CALLER_PLACES = threading.BoundedSemaphore(2)
-_CALLER_LOOKS = DaemonPool(2, thread_name_prefix="binding-caller")
-
-
 def _kept_for_the_person(step: str) -> tuple[str, int] | None:
     """Why this request does not get ``step``, which only the person at this computer takes: to bind it, or to take a binding away.
 
@@ -10356,23 +10347,18 @@ def _kept_for_the_person(step: str) -> tuple[str, int] | None:
     does: a wrong refusal shuts a new user out. What a request says of its way here (headers, address) is its own word and spares
     nobody the look; only who has signed in is not looked at. Reads processes, so never on the event loop.
     """
-    from vibe.local_caller import ANOTHER_USER, HIDES, local_caller
+    from vibe.local_caller import ANOTHER_USER, HIDES, Crowded, looks
 
     if getattr(_request_authorization_context(), "is_remote", False):
         return None
     scope = request._request.scope
-    if not _CALLER_PLACES.acquire(timeout=_CALLER_PLACE_SECONDS):
+    try:
+        caller, unseen = looks.at(tuple(scope["client"]), tuple(scope["server"])), None
+    except Crowded:
         logger.warning("Remote access: %s put off, too many ask at once", step)
         return "rate_limited", 429
-    try:
-        look = _CALLER_LOOKS.submit(lambda: local_caller(tuple(scope["client"]), tuple(scope["server"])))
-        try:
-            caller, unseen = look.result(_CALLER_LOOK_SECONDS), None
-        except Exception as exc:
-            look.cancel()
-            caller, unseen = None, type(exc).__name__
-    finally:
-        _CALLER_PLACES.release()
+    except Exception as exc:
+        caller, unseen = None, type(exc).__name__
     if caller and caller.agent and caller.agent != HIDES:
         # Both words come from that program itself.
         logger.warning("Remote access: %s refused, only the user does this: %.80r, %s, says it is of Session %.80r",

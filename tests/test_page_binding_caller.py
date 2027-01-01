@@ -93,10 +93,10 @@ def went_through(reached, response):
 @pytest.mark.parametrize('path', STEPS)
 @pytest.mark.parametrize('how', ['started by Avibe', 'carries a Session', 'in the shell of one', 'kept with Avibe by the system'])
 def test_a_program_of_an_agent_is_refused_before_anything_happens(reached, look, caplog, path, how):
-    looks = look(Caller('curl\nforged line', how, 'ses1\nforged too'))
+    began = look(Caller('curl\nforged line', how, 'ses1\nforged too'))
     with caplog.at_level(logging.WARNING, logger=ui_server.logger.name):
         response = ask(path)
-    assert (response.status_code, word(response.get_json())) == (403, 'agent_opened_this') and not reached and len(looks) == 1
+    assert (response.status_code, word(response.get_json())) == (403, 'agent_opened_this') and not reached and len(began) == 1
     line, = [each.getMessage() for each in caplog.records if 'only the user does this' in each.getMessage()]
     assert 'curl' in line and how in line and 'ses1' in line and '\n' not in line
 
@@ -114,10 +114,10 @@ def broken():
     (Caller('Safari'), None), (Caller(ANOTHER_USER), ANOTHER_USER), (Caller('a program that hides', HIDES), HIDES),
     (gone, 'CallerGone'), (broken, 'RuntimeError')], ids=['his browser', 'another user', 'hides', 'gone', 'broken'])
 def test_whoever_was_not_seen_to_be_one_counts_as_the_person(reached, look, caplog, path, found, logged):
-    looks = look(found)
+    began = look(found)
     with caplog.at_level(logging.WARNING, logger=ui_server.logger.name):
         response = ask(path)
-    assert went_through(reached, response.get_json()) and len(looks) == 1
+    assert went_through(reached, response.get_json()) and len(began) == 1
     lines = [each.getMessage() for each in caplog.records if 'could not be seen' in each.getMessage()]
     assert lines == [] if logged is None else len(lines) == 1 and lines[0].endswith(logged)
 
@@ -125,23 +125,23 @@ def test_whoever_was_not_seen_to_be_one_counts_as_the_person(reached, look, capl
 @pytest.mark.parametrize('extra', [{'X-Forwarded-For': '10.0.0.7'}, {'Forwarded': 'for=10.0.0.7'}, {'CF-Connecting-IP': '10.0.0.7'}])
 @pytest.mark.parametrize('path', STEPS)
 def test_a_header_spares_no_program_the_look(reached, look, path, extra):
-    looks = look(AGENT)
+    began = look(AGENT)
     response = ask(path, **extra)
     assert not reached
     # Most steps are closed to whoever says that he was sent on. Where one is not, he is looked at as everybody is.
-    assert word(response.get_json()) in (['agent_opened_this'] if looks else ['direct_loopback_required', 'remote_access_host_mismatch'])
+    assert word(response.get_json()) in (['agent_opened_this'] if began else ['direct_loopback_required', 'remote_access_host_mismatch'])
 
 
 @pytest.mark.parametrize('path', [f'{REMOTE}{each}/cancel' for each in ('claims/c1', 'rebind/claims/c1', 'rebind/sign-in/c1')])
 def test_to_leave_it_is_open_to_everybody(reached, look, path):
-    looks = look(AGENT)
-    assert word(ask(path, {}).get_json()) != 'agent_opened_this' and not looks
+    began = look(AGENT)
+    assert word(ask(path, {}).get_json()) != 'agent_opened_this' and not began
 
 
 def test_the_return_of_the_browser_is_not_looked_at(reached, look):
-    looks = look(AGENT)
+    began = look(AGENT)
     answer = browser_at().get('/remote/claim/callback?claim_id=c1&state=s', base_url='http://localhost')
-    assert answer.status_code == 303 and not looks
+    assert answer.status_code == 303 and not began
 
 
 @pytest.mark.parametrize('damaged', [False, True])
@@ -170,34 +170,76 @@ def test_a_refused_answer_leaves_the_question_to_the_person(pairing_host, look, 
     assert word(press(answer, confirmation).get_json()) == 'confirmation_expired' and done == ['i1']
 
 
-def test_a_look_that_hangs_is_given_up_and_does_not_come_later(reached, look, monkeypatch):
-    free = threading.Event()
-    monkeypatch.setattr(ui_server, '_CALLER_LOOK_SECONDS', 0.1)
-    monkeypatch.setattr(ui_server, '_CALLER_LOOKS', ui_server.DaemonPool(2, thread_name_prefix='hangs'))
-    looks = look(lambda: free.wait(30) and AGENT)
+@pytest.fixture
+def looks(monkeypatch):
+    """Looks of this test alone, so that one that hangs here holds up no other test."""
+    def with_times(**times):
+        monkeypatch.setattr(local_caller, 'looks', local_caller.Looks(**times))
+        return local_caller.looks
+    return with_times
+
+
+def test_where_every_look_hangs_everybody_counts_as_the_person_at_once(reached, look, looks):
+    free, ours = threading.Event(), looks(seconds=0.1)
+    began = look(lambda: free.wait(30) and AGENT)
     try:
-        for _ in range(3):
+        for _ in range(2):
             assert word(ask(REMOTE + 'claims').get_json()) == 'behind_it'
+        since = time.monotonic()
+        for _ in range(5):
+            assert word(ask(REMOTE + 'claims').get_json()) == 'behind_it'
+        assert time.monotonic() - since < 5 and len(began) == 2  # No more of them wait behind the two that hang.
     finally:
         free.set()
-    assert reached == ['bind'] * 3
-    after = look(AGENT)
-    assert word(ask(REMOTE + 'claims').get_json()) == 'agent_opened_this' and len(after) == 1
-    assert len(looks) == 2  # The third never began, so it was taken out of the line.
+    assert reached == ['bind'] * 7
+    until = time.monotonic() + 10
+    while ours._overdue and time.monotonic() < until:
+        time.sleep(0.005)
+    look(AGENT)
+    assert word(ask(REMOTE + 'claims').get_json()) == 'agent_opened_this'
 
 
-def test_who_finds_no_place_is_told_to_come_again(reached, look, monkeypatch):
-    looks = look(Caller('Safari'))
-    monkeypatch.setattr(ui_server, '_CALLER_PLACE_SECONDS', 0.05)
-    for _ in range(2):
-        ui_server._CALLER_PLACES.acquire()
+@pytest.mark.asyncio
+async def test_one_look_that_hangs_takes_no_time_from_the_others(reached, look, looks):
+    """One place is left for two, and each needs most of what one may. The second waits for the first and is looked at all the same."""
+    free, hangs = threading.Event(), threading.Event()
+
+    def found():
+        if not hangs.is_set():
+            hangs.set()
+            free.wait(30)
+        else:
+            time.sleep(1.2)
+        return AGENT
+
+    began = look(found)
+    looks(seconds=2.0)
     try:
-        for path in STEPS:
-            response = ask(path)
-            assert (response.status_code, word(response.get_json())) == (429, 'rate_limited')
+        assert word((await asyncio.to_thread(ask, REMOTE + 'claims')).get_json()) == 'behind_it' and reached == ['bind']
+        answers = await asyncio.gather(*(asyncio.to_thread(ask, REMOTE + 'claims') for _ in range(2)))
+        assert [word(each.get_json()) for each in answers] == ['agent_opened_this'] * 2
     finally:
-        ui_server._CALLER_PLACES.release(2)
-    assert not reached and not looks and went_through(reached, ask(REMOTE + 'claims').get_json())
+        free.set()
+    assert reached == ['bind'] and len(began) == 3
+
+
+def test_who_finds_no_place_is_told_to_come_again(reached, look, looks):
+    began, ours = look(Caller('Safari')), looks(line=0.05)
+    for _ in range(2):
+        ours._free.acquire()
+    for path in STEPS:
+        response = ask(path)
+        assert (response.status_code, word(response.get_json())) == (429, 'rate_limited')
+    ours._free.release(2)
+    assert not reached and not began and went_through(reached, ask(REMOTE + 'claims').get_json())
+
+
+def test_a_look_that_cannot_begin_is_one_that_saw_nothing_and_gives_its_place_back(reached, look, looks, monkeypatch):
+    ours = looks(line=0.05)
+    monkeypatch.setattr(ours, '_pool', SimpleNamespace(submit=lambda _look: broken()))
+    for _ in range(5):
+        assert word(ask(REMOTE + 'claims').get_json()) == 'behind_it'
+    assert reached == ['bind'] * 5
 
 
 def raw(port, path, *, keep=True):
@@ -210,10 +252,10 @@ def raw(port, path, *, keep=True):
 
 
 @pytest.mark.asyncio
-async def test_a_crowd_hides_nobody(reached, look, monkeypatch):
+async def test_a_crowd_hides_nobody(reached, look, looks):
     """Twelve at once, and together their looks last longer than one may: waiting in line is not a look that failed."""
-    looks = look(lambda: time.sleep(0.15) or AGENT)
-    monkeypatch.setattr(ui_server, '_CALLER_LOOK_SECONDS', 0.5)
+    began = look(lambda: time.sleep(0.15) or AGENT)
+    looks(seconds=0.5)
     async with _listener() as client:
         async def one():
             reader, writer = await asyncio.open_connection('127.0.0.1', client.base_url.port)
@@ -224,7 +266,7 @@ async def test_a_crowd_hides_nobody(reached, look, monkeypatch):
                 writer.close()
         answers = await asyncio.gather(*(one() for _ in range(12)))
     assert all(b' 403 ' in each.split(b'\r\n')[0] and b'agent_opened_this' in each for each in answers)
-    assert not reached and len(looks) == 12
+    assert not reached and len(began) == 12
 
 
 PROGRAM = '''
