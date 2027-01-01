@@ -10300,6 +10300,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 settlement_generation = generation
                 inventory_member = listed
                 if recovery_request is not None:
+                    recovery_request.sent = True
                     recovery_request.claim = source.id, target_model, generation
                     recovery_request.owed_hops.discard((source.id, target_model))
                     recovery_request.attempt_count += 1
@@ -10986,6 +10987,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         started_again = False
         try:
             while True:
+                pending.sent = False
                 try:
                     resolved = await self.resolve(**kwargs, recovery_request=pending)
                     pending.claim = None  # The handle's owner settles it.
@@ -11019,7 +11021,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         unavailable = await self._read_unavailable_native_sources(self.store.load(), kwargs["backend"])
                         if self.recovery.may_ask(asking):
                             raise self._question_lost(asking, pending, unavailable, **kwargs) from exc
-                    if exc.code == "engine_down" and exc.status == 503:  # No engine, so nothing was sent.
+                    if exc.code == "engine_down" and not pending.sent:
                         if await self._next_engine_try() is not None:
                             await self._wait_for_an_engine_that_does_not_start(recovery_observer)
                             continue

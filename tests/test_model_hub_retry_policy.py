@@ -28,7 +28,7 @@ from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_inference_wait import WIRE as INFERENCE_WIRE
 from tests.test_model_hub_l3 import (
-    NOW, _assert_valid, _canonicalize_fixed_test_routes, _outcome, _service, _source,
+    NOW, InvokeHandle, _assert_valid, _canonicalize_fixed_test_routes, _outcome, _service, _source,
 )
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
@@ -1066,6 +1066,40 @@ def test_the_first_failure_of_an_engine_that_worked_is_not_told(tmp_path, at_onc
         engine.service.adapter.next_engine_try, engine.service.adapter.ensure_installed = next_engine_try, ensure_installed
         assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
         assert len(asked) == (2 if second == "comes up" else 4) and len(engine.service.adapter.invocations) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fails", ["as it starts", "once it was asked", "as it answers"])
+def test_only_what_never_left_is_asked_again(tmp_path, at_once, fails):
+    """What the engine was handed may have run, whatever became of it. Sent again, it would cost twice."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0)
+        adapter, calls = engine.service.adapter, []
+        invoke = adapter.invoke
+
+        async def once(*args, on_admitted=None):
+            calls.append(1)
+            if len(calls) > 1:
+                return await invoke(*args, on_admitted=on_admitted)
+            if fails == "as it starts":  # As the adapter tells it: an outcome, and nothing was admitted.
+                return InvokeHandle(_outcome(RawOutcomeKind.NETWORK_ERROR, source_id="src_recovery01", code="engine_down"))
+            if fails == "once it was asked":
+                on_admitted()
+                raise RuntimeError("the connection to the engine broke")
+            handle = await invoke(*args, on_admitted=on_admitted)
+            handle.outcome = AsyncMock(side_effect=RuntimeError("its answer was lost"))
+            return handle
+
+        adapter.invoke = once
+        if fails == "as it starts":
+            assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+            assert len(calls) == 2
+        else:
+            with pytest.raises(ModelHubError, match="engine_down"):
+                await asyncio.wait_for(engine.ask([]), 20)
+            assert len(calls) == 1
 
     asyncio.run(run())
 
