@@ -24,6 +24,7 @@ from sqlalchemy.engine import Connection
 
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
+from vibe.authorization import AuthorizationContext
 from vibe.health_refusal_log import log_device_cause
 from vibe.i18n import notice_headers, notice_language
 
@@ -1589,6 +1590,47 @@ def _local_instance_display(
     return {
         "name": name,
         "public_url": f"https://{parsed.netloc.lower().rstrip('.')}",
+    }
+
+
+def current_permissions_response(context: AuthorizationContext) -> dict[str, Any]:
+    """Shape the answer for this reader only after choosing the live or cached result."""
+    result = get_current_permissions()
+    if context.can_manage_instance:
+        return response_payload(result)
+
+    from storage import projects_service
+
+    projection = result.projection
+    published = {p["project_id"] for p in projection["projects"] if p["sync"]["status"] != "deleted"}
+    with get_cached_sqlite_engine().connect() as conn:
+        # Read names and applied access in one snapshot, just as for the project list.
+        conn.exec_driver_sql("BEGIN")
+        projects = projects_service.list_projects(conn, authorization_context=context)
+
+    email = _principal_identity("email", context.email or "")
+    entries = [
+        {"kind": "email", "value": entry["value"], "role": entry["role"]}
+        for entry in projection["access"]["entries"]
+        if context.email and _principal_identity(entry["kind"], entry["value"]) == email
+    ]
+    return {
+        "ok": True,
+        "source": result.source,
+        "offline": result.offline,
+        "cached_at": result.cached_at,
+        "scope": "self",
+        "projection": {
+            "instance": {"id": projection["instance"]["id"]},
+            "access": {
+                "self": {"email": context.email, "role": context.instance_role},
+                "entries": entries,
+            },
+            "projects": [
+                {"project_id": project["id"], "display_name": project["display_name"]}
+                for project in projects if project["id"] in published
+            ],
+        },
     }
 
 

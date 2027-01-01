@@ -34,10 +34,15 @@ use `X-Vibe-Device-Secret` against:
 - `GET /api/v1/instances/{instance_id}/permissions/resources/{resource_kind}/{resource_id}/access`
 - `PUT /api/v1/instances/{instance_id}/permissions/resources/{resource_kind}/{resource_id}/access`
 
-Reads require the existing authenticated instance session. Mutations require
-`AuthorizationContext.can_manage_instance` both in the central HTTP policy and
-again in the handler. Backend `local_mutation_allowed` remains an independent
-write gate for Cloud-owned policy.
+Reads require the existing authenticated instance session. `GET /api/permissions`
+returns the full projection for the owner and managers. For a viewer, branch on
+`scope: "self"` before reading `projection`: it contains only `instance.id`,
+`access.self` (session email and role), `access.entries` (the viewer's direct
+email entry, if any), and `projects` (ID and local display name of published
+projects the viewer can open). This applies to live and cached answers alike.
+
+The HTTP policy requires the owner for permission mutations. Backend
+`local_mutation_allowed` remains an independent write gate for Cloud-owned policy.
 
 Resource writes contain `access_level`, `group_ids`, and
 `if_match_revision`. The browser also sends the local-only

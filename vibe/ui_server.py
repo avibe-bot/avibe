@@ -3531,8 +3531,8 @@ async def current_instance_permissions_get(starlette_request: FastAPIRequest):
         if authorization_context is None or not authorization_context.can_read_instance:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
-            result = await asyncio.to_thread(permissions.get_current_permissions)
-            response = jsonify(permissions.response_payload(result))
+            payload = await asyncio.to_thread(permissions.current_permissions_response, authorization_context)
+            response = jsonify(payload)
             response.headers["Cache-Control"] = "private, no-store"
             return response
         except Exception as error:
@@ -3583,7 +3583,7 @@ async def current_instance_permissions_project_access_put(
         from vibe import permissions
 
         authorization_context = getattr(g, "authorization_context", None)
-        if authorization_context is None or not authorization_context.can_manage_instance:
+        if authorization_context is None or not authorization_context.can_manage_access_members:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             body = await starlette_request.body()

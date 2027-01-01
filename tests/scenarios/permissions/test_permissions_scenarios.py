@@ -5,6 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from storage import project_access_service, projects_service
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
 from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
 from tests.ui_server_test_helpers import NOTICE_LANGUAGE_CASES
 from vibe.ui_server import app
@@ -52,6 +55,10 @@ def test_permissions_003_viewer_mutation_fails_before_backend_contact(harness) -
     )
 
     assert read.status_code == 200
+    assert read.get_json()["projection"]["access"] == {
+        "self": {"email": "viewer@example.com", "role": "viewer"},
+        "entries": [],
+    }
     assert write.status_code == 403
     assert write.get_json()["error"] == "instance_access_forbidden"
     assert len(harness.backend_requests) == before
@@ -320,3 +327,109 @@ def test_permissions_012_show_page_resource_kind_is_retired(harness) -> None:
     assert write.status_code == 422
     assert write.get_json() == {"ok": False, "error": "invalid_resource_kind"}
     assert len(harness.backend_requests) == before
+
+
+def test_permissions_029_viewer_answer_holds_no_other_person_in_any_field(harness, tmp_path) -> None:
+    """PERMISSIONS-029: the same viewer scope on live and cached reads."""
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    viewer_email = "viewer@example.com"
+    peer_email = "peer@example.com"
+
+    def restrict(conn, pid, revision, email):
+        result = project_access_service.apply_project_access_intent(conn, {
+            "project_id": pid, "revision": revision, "mode": "restricted",
+            "bindings": [{"principal_kind": "email", "principal_value": email, "access_role": "viewer"}],
+        })
+        assert result.outcome == "applied"
+
+    def create(conn, name):
+        folder = tmp_path / name
+        folder.mkdir()
+        return projects_service.create_project(conn, str(folder), display_name=name)["id"]
+
+    with engine.begin() as conn:
+        readable = create(conn, "Shared")
+        restricted = create(conn, "Restricted")
+        archived = create(conn, "Archived")
+        create(conn, "Local only")
+        restrict(conn, readable, 1, viewer_email)
+        restrict(conn, restricted, 1, peer_email)
+        projects_service.archive_project(conn, archived)
+
+    # Desired and applied policies deliberately disagree in both directions.
+    full = harness.projection
+    full["instance"].update(name="Example", public_url=REMOTE_ORIGIN, owner_id="owner-id")
+    full["access"]["entries"] = [
+        {"kind": "email", "value": "Viewer@example.com", "role": "viewer", "added_by": peer_email},
+        {"kind": "email", "value": peer_email, "role": "member"},
+        {"kind": "email_domain", "value": "example.com", "role": "viewer"},
+        {"kind": "organization_group", "value": "group-1", "role": "viewer"},
+    ]
+    project = full["projects"][0]
+    full["projects"] += [dict(project, project_id=pid, display_name=name) for pid, name in (
+        (restricted, "Restricted"), (archived, "Archived"), ("absent", "Absent"),
+    )]
+    project.update(project_id=readable, display_name="Former name", access={
+        "mode": "restricted", "revision": 2,
+        "bindings": [{"principal_kind": "email", "principal_value": peer_email, "access_role": "editor"}],
+    })
+    full["policy_sync"]["projects"].update(active=4, in_sync=4)
+    full["extra"] = {"author": peer_email}
+
+    def read(client, source):
+        response = client.get("/api/permissions", base_url=REMOTE_ORIGIN)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "private, no-store"
+        answer = response.get_json()
+        assert answer["source"] == source
+        assert answer["offline"] == (source == "cache")
+        return answer
+
+    owner = harness.remote_client("owner")
+    manager = harness.remote_client("member")
+    viewer = harness.remote_client("viewer")
+    for client in (owner, manager):
+        answer = read(client, "live")
+        assert "scope" not in answer
+        assert answer["projection"] == full
+
+    assert viewer.get(f"/api/projects/{readable}", base_url=REMOTE_ORIGIN).status_code == 200
+    assert viewer.get(f"/api/projects/{restricted}", base_url=REMOTE_ORIGIN).status_code == 404
+    harness.backend_available = False
+    cached = read(viewer, "cache")
+    harness.backend_available = True
+    live = read(viewer, "live")
+    for answer in (cached, live):
+        assert set(answer) == {"ok", "source", "offline", "cached_at", "scope", "projection"}
+        assert answer["scope"] == "self"
+        assert answer["projection"] == {
+            "instance": {"id": "inst-current"},
+            "access": {
+                "self": {"email": viewer_email, "role": "viewer"},
+                "entries": [{"kind": "email", "value": "Viewer@example.com", "role": "viewer"}],
+            },
+            "projects": [{"project_id": readable, "display_name": "Shared"}],
+        }
+
+    harness.backend_available = False
+    with engine.begin() as conn:
+        restrict(conn, readable, 2, peer_email)
+    assert read(viewer, "cache")["projection"]["projects"] == []
+    assert read(manager, "cache")["projection"] == full
+
+
+def test_permissions_029_viewer_local_read_failure_is_closed(harness, monkeypatch) -> None:
+    """PERMISSIONS-029: an unavailable local decision is not a grant."""
+    ensure_sqlite_state()
+    viewer = harness.remote_client("viewer")
+    assert harness.remote_client("owner").get("/api/permissions", base_url=REMOTE_ORIGIN).status_code == 200
+    harness.backend_available = False
+
+    def unavailable(*args, **kwargs):
+        raise OSError("local read failed")
+
+    monkeypatch.setattr(projects_service, "list_projects", unavailable)
+    response = viewer.get("/api/permissions", base_url=REMOTE_ORIGIN)
+    assert response.status_code == 503
+    assert response.get_json() == {"ok": False, "error": "permissions_unavailable"}

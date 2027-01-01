@@ -370,3 +370,15 @@ scenarios:
     given: A signed caller names a Session it may not drive (such as a Bot session for a Member or any Session for a Viewer), by Session id or by defaulting to its own, or repoints a stored definition at a destination it may or may not use
     when: A Run and a Task or Watch definition are produced or retargeted through the real CLI
     then: Each producer refuses before writing, leaving Run definition Session and Scope counts and the stored row unchanged, an edit that replaces its Session is judged on the destination it chooses rather than the one it abandons, work that becomes per-run resolves the Agent each future fire will select with its follow-the-Session marker read from the edit's final policy, and Member (including verified legacy wire editor), Owner and local callers keep their reach while Viewers are refused and saved automation control keeps the definition's own authority
+
+  - id: PERMISSIONS-029
+    name: A viewer gets only their own entry and the projects they can open
+    status: covered
+    kind: authorization
+    layer: scenario
+    test:
+      - tests/scenarios/permissions/test_permissions_scenarios.py::test_permissions_029_viewer_answer_holds_no_other_person_in_any_field
+      - tests/scenarios/permissions/test_permissions_scenarios.py::test_permissions_029_viewer_local_read_failure_is_closed
+    given: A viewer, a manager and the owner use the same paired instance
+    when: They read Permissions online and from the offline cache
+    then: A viewer gets their own entry and only projects readable locally at request time, or an error if local access cannot be checked
