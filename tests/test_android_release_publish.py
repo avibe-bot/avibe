@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from runpy import run_path
 import subprocess
@@ -461,7 +462,10 @@ def test_android_release_workflow_enforces_backstop_digest_pinning_serialization
     assert jobs["build"]["permissions"] == {"actions": "read", "contents": "read"}
     assert jobs["sign"]["permissions"] == {"contents": "read"}
     assert jobs["sign"]["environment"] == "android-release"
-    assert jobs["sign"]["outputs"] == {"signed_apk_sha256": "${{ steps.sign.outputs.signed_apk_sha256 }}"}
+    assert jobs["sign"]["outputs"] == {
+        "signed_apk_sha256": "${{ steps.sign.outputs.signed_apk_sha256 }}",
+        "source_sha": "${{ needs.build.outputs.source_sha }}",
+    }
     assert jobs["publish"]["permissions"] == {"actions": "read", "contents": "write"}
     assert jobs["publish"]["concurrency"] == {"group": "android-release-publish", "cancel-in-progress": False}
     assert "environment" not in jobs["publish"]
@@ -507,3 +511,138 @@ def test_android_release_workflow_enforces_backstop_digest_pinning_serialization
         check=False,
     )
     assert check.returncode == 0, check.stderr
+
+
+def _android_release_jobs() -> dict:
+    return yaml.safe_load((ROOT / ".github/workflows/android-release.yml").read_text(encoding="utf-8"))["jobs"]
+
+
+@pytest.fixture
+def source_repo(tmp_path):
+    """Master with two Android packages (-9, then -10) and one commit that never reached it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(name: str) -> str:
+        git("commit", "-q", "--allow-empty", "-m", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "master")
+    shas = {"old": commit("old")}
+    git("tag", "android-v0.1.0-9")
+    shas["released"] = commit("released")
+    git("tag", "android-v0.1.0-10")
+    git("tag", "android-vnext")
+    shas["proven"] = commit("proven")
+    git("checkout", "-q", "-b", "side")
+    shas["side"] = commit("side")
+    git("checkout", "-q", "master")
+    shas["head"] = commit("head")
+    step = next(step for step in _android_release_jobs()["build"]["steps"] if step.get("id") == "source")
+
+    def resolve(source: str):
+        output = tmp_path / "output"
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=repo, capture_output=True, text=True,
+            env={**env, "INPUT_SOURCE_SHA": source, "WORKFLOW_SHA": shas["head"], "GITHUB_OUTPUT": str(output)},
+        )
+        built = git("-C", "source", "rev-parse", "HEAD") if (repo / "source").exists() else None
+        return result, output.read_text(encoding="utf-8"), built
+
+    return shas, resolve
+
+
+@pytest.mark.parametrize(("source", "expected"), [("", "head"), ("proven", "proven"), ("released", "released")])
+def test_android_release_builds_exactly_the_resolved_source(source_repo, source, expected):
+    shas, resolve = source_repo
+    result, output, built = resolve(shas.get(source, source))
+    assert result.returncode == 0, result.stderr
+    assert output == f"source_sha={shas[expected]}\n"
+    assert built == shas[expected]
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("master", "40-character"),
+        ("abbreviated", "40-character"),
+        ("uppercase", "40-character"),
+        ("padded", "40-character"),
+        ("f" * 40, "not on master"),
+        ("side", "not on master"),
+        ("old", "older than refs/tags/android-v0.1.0-10"),
+    ],
+)
+def test_android_release_refuses_an_inadmissible_source(source_repo, source, reason):
+    shas, resolve = source_repo
+    proven = shas["proven"]
+    forms = {"abbreviated": proven[:12], "uppercase": "A" * 40, "padded": f"{proven} "}
+    result, output, built = resolve(forms.get(source) or shas.get(source, source))
+    assert result.returncode == 1
+    assert reason in result.stdout
+    assert output == "" and built is None
+
+
+@pytest.mark.parametrize(
+    ("event", "publish", "source", "required"),
+    [
+        ("workflow_dispatch", True, "", True),
+        ("workflow_dispatch", True, SOURCE_SHA, True),
+        ("workflow_dispatch", False, SOURCE_SHA, True),
+        ("workflow_dispatch", False, "", False),
+        ("pull_request", None, "", False),
+    ],
+)
+def test_android_release_requires_the_exact_proof_of_a_named_source(event, publish, source, required):
+    """The full run and the iPhone gate of that SHA; tests/test_ci_release_backstop.py holds their refusals."""
+    from tests.test_release_verification import _workflow_value
+
+    steps = _android_release_jobs()["build"]["steps"]
+    proof = next(step for step in steps if "scripts/ci_release_backstop.py" in str(step.get("run", "")))
+    values = {"github.event_name": event, "inputs.publish": publish, "inputs.source_sha": source}
+    assert _workflow_value(proof["if"], values, {"true": True}) is required
+    order = [step.get("id") or step.get("name") for step in steps]
+    assert order.index("source") < order.index(proof["name"]) < order.index("Build release APK without secrets")
+
+
+def test_android_release_uses_the_workflow_commit_only_for_its_tools():
+    """Everything that is built, proven, named or published follows the source commit."""
+    def uses(value, path=()):
+        if isinstance(value, dict):
+            return [hit for key, item in value.items() for hit in uses(item, (*path, key))]
+        if isinstance(value, list):
+            return [hit for index, item in enumerate(value) for hit in uses(item, (*path, index))]
+        return [path] if "github.sha" in str(value).lower() or "GITHUB_SHA" in str(value) else []
+
+    jobs = _android_release_jobs()
+    found = set()
+    for job, *_rest, index, _block, key in uses(jobs):
+        step = jobs[job]["steps"][index]
+        found.add((job, step.get("id") or step["uses"].split("@")[0], key))
+    assert found == {
+        ("build", "source", "WORKFLOW_SHA"),
+        ("sign", "actions/checkout", "ref"),
+        ("publish", "actions/checkout", "ref"),
+    }
+    assert jobs["build"]["outputs"] == {"source_sha": "${{ steps.source.outputs.source_sha }}"}
+    expected = {"build": "steps.source", "sign": "needs.build", "publish": "needs.sign"}
+    for job, origin in expected.items():
+        for step in jobs[job]["steps"]:
+            for value in (step.get("env", {}).get("RELEASE_SHA"), str(step.get("with", {}).get("name", ""))):
+                if value and "${{" in value:
+                    assert f"{origin}.outputs.source_sha" in value, (job, step.get("name"))
+    for step in jobs["build"]["steps"]:
+        for text in (str(step.get("run", "")), str(step.get("with", {}).get("path", ""))):
+            for line in text.splitlines():
+                if "android/app/" in line or "gradlew" in line or "npm ci" in line:
+                    assert "source/" in line, line

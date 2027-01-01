@@ -1,4 +1,5 @@
 name: Android release APK
+run-name: ${{ inputs.source_sha && format('Android release APK {0}', inputs.source_sha) || '' }}
 
 on:
   workflow_dispatch:
@@ -7,6 +8,10 @@ on:
         description: "Publish the verified signed APK as an immutable GitHub Release (mirrored to dl.avibe.bot)"
         type: boolean
         default: true
+      source_sha:
+        description: "Full SHA of the proven master commit to build and release; empty builds master's head"
+        type: string
+        default: ''
   pull_request:
     paths:
       - '.github/workflows/android-release.yml'
@@ -40,6 +45,8 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
       - name: Require the trusted release ref for manual runs
         if: github.event_name == 'workflow_dispatch'
@@ -80,12 +87,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      # The workflow and its scripts stay at github.sha; only the App is built from the source commit.
+      - name: Resolve the source commit
+        id: source
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          refuse() { echo "::error::source_sha $1"; exit 1; }
+          if [[ -n "$INPUT_SOURCE_SHA" ]]; then
+            [[ "$INPUT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || refuse 'must be a full lowercase 40-character commit SHA.'
+            git merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" || refuse 'is not on master.'
+            last=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname)' 'refs/tags/android-v[0-9]*')
+            [[ -z "$last" ]] || git merge-base --is-ancestor "$last" "$INPUT_SOURCE_SHA" || refuse "is older than $last."
+          fi
+          source_sha=${INPUT_SOURCE_SHA:-$WORKFLOW_SHA}
+          git worktree add --detach source "$source_sha"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
       - name: Require exact full master backstop before signing approval
-        if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish == true || inputs.source_sha != '')
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ steps.source.outputs.source_sha }}
         run: >-
           python3 -ES scripts/ci_release_backstop.py
           --repository "$RELEASE_REPOSITORY"
@@ -102,9 +127,9 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS"
-          npm ci --prefix ui
-          ./android/gradlew --project-dir android --no-daemon :app:assembleRelease
-          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          npm ci --prefix source/ui
+          ./source/android/gradlew --project-dir source/android --no-daemon :app:assembleRelease
+          apk=source/android/app/build/outputs/apk/release/app-release-unsigned.apk
           python3 -ES android/tests/iroh_apks.py --release-apk "$apk"
           tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           "$tools/aapt" dump badging "$apk" | sed -n '1p' | grep -F "package: name='bot.avibe.android' "
@@ -117,13 +142,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 scripts/android_release_publish.py preflight \
             --build-tools "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS" \
-            --unsigned-apk android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            --unsigned-apk source/android/app/build/outputs/apk/release/app-release-unsigned.apk \
             --source-sha "$RELEASE_SHA" \
             --repo "$RELEASE_REPOSITORY"
       - name: Hand the unsigned APK to the signing job
@@ -131,7 +156,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-release-unsigned
-          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          path: source/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
           retention-days: 1
 
@@ -147,6 +172,7 @@ jobs:
     environment: android-release
     outputs:
       signed_apk_sha256: ${{ steps.sign.outputs.signed_apk_sha256 }}
+      source_sha: ${{ needs.build.outputs.source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,7 +205,7 @@ jobs:
       - name: Upload verified release APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: avibe-android-release-${{ github.sha }}
+          name: avibe-android-release-${{ needs.build.outputs.source_sha }}
           path: ${{ runner.temp }}/android-signed/avibe-android-release.apk
           if-no-files-found: error
           retention-days: 7
@@ -209,14 +235,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ needs.sign.outputs.source_sha }}
         run: >-
           python3 -ES scripts/ci_release_backstop.py
           --repository "$RELEASE_REPOSITORY"
           --source-sha "$RELEASE_SHA"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: avibe-android-release-${{ github.sha }}
+          name: avibe-android-release-${{ needs.sign.outputs.source_sha }}
           path: ${{ runner.temp }}/android-signed
       - name: Install Android verification tools
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;$ANDROID_BUILD_TOOLS"'
@@ -225,7 +251,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_REF: ${{ github.ref }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ needs.sign.outputs.source_sha }}
           EXPECTED_APK_SHA256: ${{ needs.sign.outputs.signed_apk_sha256 }}
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
