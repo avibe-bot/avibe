@@ -2756,3 +2756,370 @@ def test_resource_access_route_surfaces_cloud_authority_failure(monkeypatch) -> 
         "ok": False,
         "error": "permission_authority_cloud",
     }
+
+
+def _seed_role_permissions_world(harness):
+    """Populate a rich projection + matching local SQLite projects & policies covering:
+    - proj_open: active locally, inherit
+    - proj_granted_email: active locally, restricted, grants viewer@example.com + other secret email
+    - proj_granted_domain: active locally, restricted, grants example.com (mixed case in projection)
+    - proj_granted_group: active locally, restricted, grants group-1 (Viewer's org group)
+    - proj_secret: active locally, restricted to alice@secret.example + group-secret (Viewer NOT admitted)
+    - proj_archived: archived/disabled locally, inherit (Viewer cannot open)
+    - proj_prior_computer: remote-only, absent from local SQLite (e.g. post-transfer/rebind)
+    - proj_sync_gap: active locally (still inherit), already restricted to alice@secret.example in fresh projection
+    - proj_stale_cache: active locally (restricted to alice@secret.example), still inherit in stale projection
+    """
+    from storage import project_access_service
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import scope_settings, scopes
+
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    now = "2027-01-01T00:00:00Z"
+
+    def _add_local_project(pid: str, name: str, *, enabled: bool = True) -> None:
+        sid = project_access_service.project_scope_id(pid)
+        with engine.begin() as conn:
+            conn.execute(
+                scopes.insert().values(
+                    id=sid,
+                    platform="avibe",
+                    scope_type="project",
+                    native_id=pid,
+                    display_name=name,
+                    is_private=0,
+                    supports_threads=1,
+                    metadata_json="{}",
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    updated_at=now,
+                )
+            )
+            if not enabled:
+                conn.execute(
+                    scope_settings.insert().values(
+                        scope_id=sid,
+                        enabled=0,
+                        settings_version=1,
+                        settings_json="{}",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+    for pid, name, enabled in (
+        ("proj_open", "Open Project", True),
+        ("proj_granted_email", "Viewer Email Project", True),
+        ("proj_granted_domain", "Viewer Domain Project", True),
+        ("proj_granted_group", "Viewer Group Project", True),
+        ("proj_secret", "Secret Restricted Project", True),
+        ("proj_archived", "Archived Project", False),
+        ("proj_sync_gap", "Sync Gap Project", True),
+        ("proj_stale_cache", "Stale Cache Project", True),
+    ):
+        _add_local_project(pid, name, enabled=enabled)
+
+    with engine.begin() as conn:
+        for intent in (
+            {
+                "project_id": "proj_granted_email",
+                "organization_id": "org-1",
+                "revision": 1,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "email", "principal_value": "viewer@example.com", "access_role": "viewer"},
+                    {"principal_kind": "email", "principal_value": "coauthor@secret.example", "access_role": "editor"},
+                ],
+            },
+            {
+                "project_id": "proj_granted_domain",
+                "organization_id": "org-1",
+                "revision": 1,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "email_domain", "principal_value": "example.com", "access_role": "viewer"},
+                ],
+            },
+            {
+                "project_id": "proj_granted_group",
+                "organization_id": "org-1",
+                "revision": 1,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "organization_group", "principal_value": "group-1", "access_role": "viewer"},
+                    {"principal_kind": "email", "principal_value": "lead@secret.example", "access_role": "editor"},
+                ],
+            },
+            {
+                "project_id": "proj_secret",
+                "organization_id": "org-1",
+                "revision": 1,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "email", "principal_value": "alice@secret.example", "access_role": "viewer"},
+                    {"principal_kind": "organization_group", "principal_value": "group-secret", "access_role": "editor"},
+                ],
+            },
+            {
+                "project_id": "proj_stale_cache",
+                "organization_id": "org-1",
+                "revision": 2,
+                "mode": "restricted",
+                "bindings": [
+                    {"principal_kind": "email", "principal_value": "alice@secret.example", "access_role": "viewer"},
+                ],
+            },
+        ):
+            res = project_access_service.apply_project_access_intent(conn, intent)
+            assert res.outcome == "applied", res
+
+    def _proj(pid: str, name: str, mode: str, bindings: list[dict], sync_status: str = "in_sync") -> dict:
+        return {
+            "project_id": pid,
+            "organization_id": "org-1",
+            "display_name": name,
+            "access": {"mode": mode, "revision": 1, "bindings": bindings},
+            "sync": {
+                "status": sync_status,
+                "desired_access_revision": 1,
+                "applied_access_revision": 0 if sync_status == "pending" else 1,
+                "last_synced_at": now,
+            },
+        }
+
+    harness.projection["access"] = {
+        "owner": {"email": "owner@example.com", "role": "owner"},
+        "entries": [
+            {"kind": "email", "value": "member@example.com", "role": "member"},
+            {"kind": "email", "value": "viewer@example.com", "role": "viewer"},
+            {"kind": "email_domain", "value": "partner.example", "role": "viewer"},
+            {"kind": "organization_group", "value": "group-1", "role": "viewer"},
+        ],
+    }
+    harness.projection["directory"] = {
+        "members": [
+            {"id": "mem-1", "email": "org-member@example.com", "organization_role": "member", "group_ids": ["group-1"]},
+            {"id": "mem-2", "email": "org-admin@example.com", "organization_role": "admin", "group_ids": ["group-secret"]},
+        ],
+        "groups": [
+            {"id": "group-1", "name": "Design", "archived_at": None},
+            {"id": "group-secret", "name": "Board", "archived_at": None},
+        ],
+    }
+    harness.projection["projects"] = [
+        _proj("proj_open", "Open Project", "inherit", [], "in_sync"),
+        _proj(
+            "proj_granted_email",
+            "Viewer Email Project",
+            "restricted",
+            [
+                {"principal_kind": "email", "principal_value": "Viewer@Example.com", "access_role": "viewer"},
+                {"principal_kind": "email", "principal_value": "coauthor@secret.example", "access_role": "editor"},
+            ],
+            "in_sync",
+        ),
+        _proj(
+            "proj_granted_domain",
+            "Viewer Domain Project",
+            "restricted",
+            [{"principal_kind": "email_domain", "principal_value": "Example.COM", "access_role": "viewer"}],
+            "pending",
+        ),
+        _proj(
+            "proj_granted_group",
+            "Viewer Group Project",
+            "restricted",
+            [
+                {"principal_kind": "organization_group", "principal_value": "group-1", "access_role": "viewer"},
+                {"principal_kind": "email", "principal_value": "lead@secret.example", "access_role": "editor"},
+            ],
+            "in_sync",
+        ),
+        _proj(
+            "proj_secret",
+            "Secret Restricted Project",
+            "restricted",
+            [
+                {"principal_kind": "email", "principal_value": "alice@secret.example", "access_role": "viewer"},
+                {"principal_kind": "organization_group", "principal_value": "group-secret", "access_role": "editor"},
+            ],
+            "error",
+        ),
+        _proj("proj_archived", "Archived Project", "inherit", [], "in_sync"),
+        _proj(
+            "proj_prior_computer",
+            "Prior Computer Project",
+            "restricted",
+            [{"principal_kind": "email", "principal_value": "former@old.example", "access_role": "viewer"}],
+            "offline",
+        ),
+        _proj(
+            "proj_sync_gap",
+            "Sync Gap Project",
+            "restricted",
+            [{"principal_kind": "email", "principal_value": "alice@secret.example", "access_role": "viewer"}],
+            "pending",
+        ),
+        _proj("proj_stale_cache", "Stale Cache Project", "inherit", [], "in_sync"),
+    ]
+    harness.projection["policy_sync"] = {
+        "status": "error",
+        "projects": {"active": 9, "error": 1, "offline": 1, "applying": 2, "in_sync": 5},
+        "resources": {"active": 2, "error": 1, "offline": 0, "applying": 0, "in_sync": 1},
+    }
+
+
+def test_permissions_get_owner_sees_all_projects_and_addresses() -> None:
+    """Owner (local and remote) keeps the full /api/permissions projection unchanged."""
+    from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
+
+    harness = PermissionsScenarioHarness()
+    try:
+        _seed_role_permissions_world(harness)
+        for response in (
+            harness.local_client().get("/api/permissions"),
+            harness.remote_client("owner").get("/api/permissions", base_url=REMOTE_ORIGIN),
+        ):
+            assert response.status_code == 200
+            projection = response.get_json()["projection"]
+            assert projection["access"]["owner"]["email"] == "owner@example.com"
+            assert len(projection["access"]["entries"]) == 4
+            assert len(projection["directory"]["members"]) == 2
+            assert len(projection["directory"]["groups"]) == 2
+            assert {p["project_id"] for p in projection["projects"]} == {
+                "proj_open", "proj_granted_email", "proj_granted_domain", "proj_granted_group",
+                "proj_secret", "proj_archived", "proj_prior_computer", "proj_sync_gap", "proj_stale_cache",
+            }
+            secret = next(p for p in projection["projects"] if p["project_id"] == "proj_secret")
+            assert len(secret["access"]["bindings"]) == 2
+            assert projection["policy_sync"]["projects"]["active"] == 9
+    finally:
+        harness.close()
+
+
+def test_permissions_get_manager_sees_all_projects_and_addresses() -> None:
+    """Manager (member) keeps the full /api/permissions projection unchanged."""
+    from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
+
+    harness = PermissionsScenarioHarness()
+    try:
+        _seed_role_permissions_world(harness)
+        response = harness.remote_client("member").get("/api/permissions", base_url=REMOTE_ORIGIN)
+        assert response.status_code == 200
+        projection = response.get_json()["projection"]
+        assert projection["access"]["owner"]["email"] == "owner@example.com"
+        assert len(projection["access"]["entries"]) == 4
+        assert len(projection["directory"]["members"]) == 2
+        assert len(projection["directory"]["groups"]) == 2
+        assert {p["project_id"] for p in projection["projects"]} == {
+            "proj_open", "proj_granted_email", "proj_granted_domain", "proj_granted_group",
+            "proj_secret", "proj_archived", "proj_prior_computer", "proj_sync_gap", "proj_stale_cache",
+        }
+        secret = next(p for p in projection["projects"] if p["project_id"] == "proj_secret")
+        assert len(secret["access"]["bindings"]) == 2
+        assert projection["policy_sync"]["projects"]["active"] == 9
+    finally:
+        harness.close()
+
+
+def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -> None:
+    """Viewer sees only projects they may open (live and cached/offline), with zero addresses,
+    no directory, no hidden counts, and without mutating the shared cache for Owners/Managers."""
+    from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
+    from vibe import remote_access
+
+    harness = PermissionsScenarioHarness()
+    try:
+        _seed_role_permissions_world(harness)
+        harness.config.remote_access.vibe_cloud.instance_kind = "organization"
+        harness.config.save()
+        viewer = app.test_client()
+        viewer_cookie = remote_session_cookie(
+            harness.config,
+            "viewer@example.com",
+            "subject-viewer",
+            session_claims={
+                "vibe_instance_id": "inst-current",
+                "vibe_instance_role": "viewer",
+                "vibe_instance_access_source": "organization_group",
+                "vibe_instance_kind": "organization",
+                "vibe_organization_id": "org-1",
+                "vibe_organization_member_id": "mem-viewer",
+                "vibe_organization_role": "member",
+                "vibe_membership_version": "mv-1",
+                "vibe_group_ids": ["group-1"],
+                "vibe_instance_authorization_revision": harness.projection["instance"]["authorization_revision"],
+            },
+        )
+        viewer.set_cookie(remote_access.SESSION_COOKIE_NAME, viewer_cookie, domain="permissions.avibe.bot")
+
+        for offline in (False, True):
+            harness.backend_available = not offline
+            response = viewer.get("/api/permissions", base_url=REMOTE_ORIGIN)
+            assert response.status_code == 200
+            body = response.get_json()
+            assert body["offline"] is offline
+            projection = body["projection"]
+            # Schema stays completely valid.
+            permissions._validated_projection(projection, "inst-current")  # noqa: SLF001
+
+            # Only the 4 locally active projects the Viewer may open survive.
+            visible_ids = {p["project_id"] for p in projection["projects"]}
+            assert visible_ids == {
+                "proj_open",
+                "proj_granted_email",
+                "proj_granted_domain",
+                "proj_granted_group",
+            }
+            # No addresses or bindings on any returned project, access list, owner, or directory.
+            assert all(p["access"]["bindings"] == [] for p in projection["projects"])
+            assert projection["access"]["owner"] == {"email": None, "role": "owner"}
+            assert projection["access"]["entries"] == []
+            assert projection["directory"] == {"members": [], "groups": []}
+
+            # Policy sync counts reflect ONLY visible projects (3 in_sync + 1 pending), zero resources.
+            assert projection["policy_sync"] == {
+                "status": "applying",
+                "projects": {"active": 4, "error": 0, "offline": 0, "applying": 1, "in_sync": 3},
+                "resources": {"active": 0, "error": 0, "offline": 0, "applying": 0, "in_sync": 0},
+            }
+
+            # Raw JSON contains zero forbidden emails, domains, group IDs, or hidden project names.
+            raw_json = json.dumps(body)
+            for forbidden in (
+                "owner@example.com",
+                "member@example.com",
+                "viewer@example.com",
+                "coauthor@secret.example",
+                "lead@secret.example",
+                "alice@secret.example",
+                "former@old.example",
+                "partner.example",
+                "org-member@example.com",
+                "org-admin@example.com",
+                "group-1",
+                "group-secret",
+                "Secret Restricted Project",
+                "Archived Project",
+                "Prior Computer Project",
+                "Sync Gap Project",
+                "Stale Cache Project",
+                "proj_secret",
+                "proj_archived",
+                "proj_prior_computer",
+                "proj_sync_gap",
+                "proj_stale_cache",
+            ):
+                assert forbidden not in raw_json, f"Viewer /api/permissions leaked {forbidden!r}"
+
+        # Shared offline cache was never mutated by the Viewer read: Owner still gets full projection.
+        owner_cached = harness.remote_client("owner").get("/api/permissions", base_url=REMOTE_ORIGIN)
+        assert owner_cached.status_code == 200
+        owner_proj = owner_cached.get_json()["projection"]
+        assert owner_proj["access"]["owner"]["email"] == "owner@example.com"
+        assert len(owner_proj["access"]["entries"]) == 4
+        assert len(owner_proj["projects"]) == 9
+    finally:
+        harness.close()
