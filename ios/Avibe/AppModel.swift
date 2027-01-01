@@ -4479,7 +4479,8 @@ final class AppModel: ObservableObject {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
         // a reset, a sign-out, an account change, or any other operation
-        // does. Direct authorization keeps asking `isCurrentRuntime`.
+        // does. Direct authorization asks the same (the controller's
+        // closure, and the page for the rendezvous request).
         guard sessionCoordinator.keepsSelectedRuntime(runtime) else {
             return false
         }
