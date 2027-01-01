@@ -12,12 +12,12 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MethodType
-from typing import Any, Awaitable, Callable, Collection, Final, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol, Sequence, cast
+from typing import Any, Awaitable, Callable, Collection, Final, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Protocol, Sequence, cast
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, literal_column, select
@@ -298,6 +298,7 @@ from .resolver import (
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
     ENGINE_HAS_NO_ROOM,
+    ENGINE_IS_REPLACED,
     ENGINE_MISSING,
     ENGINE_MISSING_RETRY_SECONDS,
     ENGINE_SOON_SECONDS,
@@ -10318,7 +10319,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     # Native content is never translated: the pinned hop must speak the request's protocol.
                     raise _pin_unavailable()
                 if recovery_request is None or self._engine_was_ready:
-                    await self._prepare_engine_for_demand(already_synced=engine_prepared)
+                    with self._says_when_the_engine_is_replaced(recovery_request):
+                        await self._prepare_engine_for_demand(already_synced=engine_prepared)
                 else:
                     await self._wait_for_the_first_engine(recovery_request.observer)
                 engine_prepared = True
@@ -10811,6 +10813,29 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
             if self._runtime_resume_stopped or not self.store.load().enabled:
                 raise ModelHubError("engine_down", status=503)
+
+    @contextmanager
+    def _says_when_the_engine_is_replaced(self, recovery_request: RecoveryRequest | None) -> Iterator[None]:
+        """A request that comes while an engine is taken back waits for the next one, which takes minutes."""
+
+        withdrawn = getattr(self.adapter, "withdrawn", None)
+        if recovery_request is None or withdrawn is None:
+            yield
+            return
+        waiting = RecoveryRequest(self.recovery, observer=recovery_request.observer, reason=ENGINE_IS_REPLACED)
+
+        def say() -> None:
+            if withdrawn.is_set():
+                waiting.start()
+                waiting.publish("waiting")
+
+        soon = asyncio.get_running_loop().call_later(ENGINE_SOON_SECONDS, say)
+        try:
+            yield
+        finally:
+            soon.cancel()
+            if waiting.started is not None:
+                waiting.clear()
 
     async def _wait_for_the_first_engine(self, observer: Callable[[dict | None], None] | None) -> None:
         """On a new machine a request waits for the engine, however long the net is away, and says so.

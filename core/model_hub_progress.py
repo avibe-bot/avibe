@@ -66,10 +66,10 @@ def recovery_status_text(
         phase = snapshot.get("phase")
         if snapshot.get("reason") == "engine_has_no_room":
             return t("modelHub.recovery.engine_has_no_room", language)
-        if snapshot.get("reason") == "engine_missing":
+        if snapshot.get("reason") in {"engine_missing", "engine_is_replaced"}:
             if age >= ENGINE_MISSING_LONG_WAIT_SECONDS:
                 return t("modelHub.recovery.engine_missing_long", language)
-            return t("modelHub.recovery.engine_missing", language)
+            return t(f"modelHub.recovery.{snapshot['reason']}", language)
         if phase == "attempting":
             return t("modelHub.recovery.attempting", language)
         if phase != "waiting":
