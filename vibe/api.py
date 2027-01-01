@@ -9591,16 +9591,20 @@ def _program_change() -> str | None:
     and a refused change stops nothing: a page could not tell either by itself.
     """
 
+    from core.program_layer import ProgramLayers
     from vibe import runtime
-    from vibe.upgrade import RestartState, restart_record_is_pending
+    from vibe.restart_supervisor import restart_under_way
+    from vibe.upgrade import RestartState
 
-    path = runtime.get_restart_status_path()
-    record = runtime.read_json(path) or {}
+    record = runtime.read_json(runtime.get_restart_status_path()) or {}
     if not record.get("program"):
         return None
-    if restart_record_is_pending(record, path):
+    if restart_under_way() is not None:
         return "changing"
-    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
+    if record.get("state") == RestartState.SUCCEEDED.value:
+        return None
+    # A program whose job ended before accepting it leaves again by itself.
+    return "changing" if ProgramLayers().unaccepted() else "failed"
 
 
 def change_program(program: str) -> dict:
