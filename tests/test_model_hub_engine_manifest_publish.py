@@ -223,6 +223,33 @@ def test_withdrawal_survives_a_missed_promotion_upload(monkeypatch):
     assert bucket.puts == 1 and channel.authenticate(bucket.stored, roots=signer.roots(), verifier=LocalVerifier())[1].raw == desired.raw
 
 
+@pytest.mark.parametrize('merged', ['nothing', 'something else', *publish.RESTS_ON])
+def test_other_merges_do_not_stop_a_publication_that_waits_for_its_signature(tmp_path, monkeypatch, merged):
+    def commit(text, *paths):
+        for path in paths:
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text(text)
+        publish.git(tmp_path, 'add', '.')
+        publish.git(tmp_path, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', text)
+        return publish.git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
+
+    def github(path):
+        if path.endswith('/git/ref/heads/master'):
+            return {'object': {'sha': master}}
+        name, rev = path.split('/contents/')[1].split('?ref=')
+        return {'sha': publish.git(tmp_path, 'rev-parse', f'{rev}:{name}').decode().strip()}
+
+    publish.git(tmp_path, 'init', '-q')
+    head = commit('prepared', *publish.RESTS_ON)
+    master = head if merged == 'nothing' else commit('merged meanwhile', 'README.md' if merged == 'something else' else merged)
+    monkeypatch.setattr(publish.rehearsal, 'api', github)
+    if merged in publish.RESTS_ON:
+        with pytest.raises(publish.Error, match=f'master has another {merged}'):
+            publish.assert_current(tmp_path, head)
+    else:
+        publish.assert_current(tmp_path, head)
+
+
 def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_path, monkeypatch):
     signer, verifier, bucket = Signer(), LocalVerifier(), Origin()
     roots = signer.roots()
