@@ -204,8 +204,8 @@ for backend in late:
     must(sent <= ordinary, f"{backend}: a fresh chat with a healthy engine asks the provider {ordinary} times, this one {sent}")
     others = [row for row in rows(late[backend]) if row[0] != "user" and "-OK" not in row[2]]
     must(not others, f"{backend}, sent once the engine was given up: nothing else was said in its chat: {others}")
-if MINUTES > 25 and "claude" in chats:
-    must(ended is not None and 19 < ended < 25, f"work inside Claude Code ended in our words before its half hour: minute {ended}")
+if MINUTES > 9 and not inside and "claude" in chats:
+    must(ended is not None and 7.5 < ended < 9, f"work inside Claude Code ended in our words before it asked anew: minute {ended}")
 if bad:
     print(s.tail(120), flush=True)
 if "trace" in sys.argv:
