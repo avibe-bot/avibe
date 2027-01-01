@@ -29,25 +29,48 @@ type InventoryKind =
 
 type InventoryKey = `${string}::${InventoryKind}`;
 
-const ALLOWED_SITES: Record<InventoryKey, string> = {
-  'components/workbench/TerminalView.tsx::new WebSocket':
-    'Tracked by trackPageSocket (omits writes: held while open) and awaits pageWritesUnblocked() before opening.',
-  'lib/workbenchEventSource.ts::new WebSocket':
-    'Same-origin event stream; only sends "ping" liveness frames, never writes.',
-  'lib/workbenchEventSource.ts::new EventSource':
-    'Same-origin SSE fallback; read-only HTTP GET.',
-  'lib/avibeFetch.ts::new WebSocket':
-    'Connects to avibe.bot cloud voice endpoint, not the instance origin.',
-  'components/devices/claimFlow.ts::form.submit':
-    'Top-level form navigation to avibe.bot for device claim, not the instance origin.',
-  'components/onboarding/providers/gatewayBootstrap.ts::non-window fetch call':
-    'Injected deps.fetch parameter; production callers pass apiFetch (which calls window.fetch).',
-  'lib/pageConnections.ts::saved/indirect fetch':
-    'The fetch wrapper itself: binds and replaces window.fetch inside installPageFetchCounting().',
-  'lib/webPush.ts::serviceWorker.register':
-    'Registers /push-sw.js (which POSTs /api/web-push/subscriptions on pushsubscriptionchange) only when hasNativeCapability("push") is false; pageCanHoldWrites() also requires no active serviceWorker.controller.',
-  'lib/webPushBindingRepair.ts::serviceWorker.register':
-    'Registers /push-sw.js for loopback browser push repair only; never runs in the remote native shell, and pageCanHoldWrites() requires no active serviceWorker.controller.',
+type AllowedSite = {
+  count: number;
+  reason: string;
+};
+
+const ALLOWED_SITES: Record<InventoryKey, AllowedSite> = {
+  'components/workbench/TerminalView.tsx::new WebSocket': {
+    count: 1,
+    reason: 'Tracked by trackPageSocket (omits writes: held while open) and awaits pageSocketsUnblocked() before opening.',
+  },
+  'lib/workbenchEventSource.ts::new WebSocket': {
+    count: 1,
+    reason: 'Same-origin event stream; only sends "ping" liveness frames, never writes.',
+  },
+  'lib/workbenchEventSource.ts::new EventSource': {
+    count: 1,
+    reason: 'Same-origin SSE fallback; read-only HTTP GET.',
+  },
+  'lib/avibeFetch.ts::new WebSocket': {
+    count: 1,
+    reason: 'Connects to avibe.bot cloud voice endpoint, not the instance origin.',
+  },
+  'components/devices/claimFlow.ts::form.submit': {
+    count: 1,
+    reason: 'Top-level form navigation to avibe.bot for device claim, not the instance origin.',
+  },
+  'components/onboarding/providers/gatewayBootstrap.ts::non-window fetch call': {
+    count: 2,
+    reason: 'Injected deps.fetch parameter; production callers pass apiFetch (which calls window.fetch).',
+  },
+  'lib/pageConnections.ts::saved/indirect fetch': {
+    count: 2,
+    reason: 'The fetch wrapper itself: binds and replaces window.fetch inside installPageFetchCounting().',
+  },
+  'lib/webPush.ts::serviceWorker.register': {
+    count: 1,
+    reason: 'Registers /push-sw.js (which POSTs /api/web-push/subscriptions on pushsubscriptionchange) only when hasNativeCapability("push") is false; pageCanHoldWrites() also requires no active serviceWorker.controller.',
+  },
+  'lib/webPushBindingRepair.ts::serviceWorker.register': {
+    count: 1,
+    reason: 'Registers /push-sw.js for loopback browser push repair only; never runs in the remote native shell, and pageCanHoldWrites() requires no active serviceWorker.controller.',
+  },
 };
 
 const SRC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -152,15 +175,18 @@ function collectPatternNames(pattern: unknown, out: Set<string>): void {
 const CANDIDATE_RE =
   /\b(?:WebSocket|EventSource|XMLHttpRequest|sendBeacon|submit|requestSubmit|fetch|serviceWorker)\b/;
 
-function scanFile(filePath: string): Set<InventoryKind> {
+function scanFile(filePath: string): Map<InventoryKind, number> {
   const source = readFileSync(filePath, 'utf8');
-  if (!CANDIDATE_RE.test(source)) return new Set();
+  if (!CANDIDATE_RE.test(source)) return new Map();
   const parsed = parseSync(filePath, source);
   if (parsed.errors.length > 0) {
     throw new Error(`Failed to parse ${filePath}: ${parsed.errors[0].message}`);
   }
 
-  const hits = new Set<InventoryKind>();
+  const hits = new Map<InventoryKind, number>();
+  const record = (kind: InventoryKind) => {
+    hits.set(kind, (hits.get(kind) ?? 0) + 1);
+  };
 
   const visit = (
     node: unknown,
@@ -196,9 +222,9 @@ function scanFile(filePath: string): Set<InventoryKind> {
         : callee.type === 'MemberExpression'
           ? memberPropertyName(callee)
           : null;
-      if (name === 'WebSocket') hits.add('new WebSocket');
-      if (name === 'EventSource') hits.add('new EventSource');
-      if (name === 'XMLHttpRequest') hits.add('XMLHttpRequest');
+      if (name === 'WebSocket') record('new WebSocket');
+      if (name === 'EventSource') record('new EventSource');
+      if (name === 'XMLHttpRequest') record('XMLHttpRequest');
     }
 
     // 2. `XMLHttpRequest` referenced as any runtime value
@@ -208,15 +234,15 @@ function scanFile(filePath: string): Set<InventoryKind> {
       && !(parent?.type === 'MemberExpression' && parentKey === 'property' && !parent.computed)
       && !(parent?.type === 'Property' && parentKey === 'key' && !parent.computed)
     ) {
-      hits.add('XMLHttpRequest');
+      record('XMLHttpRequest');
     }
     if (node.type === 'MemberExpression' && memberPropertyName(node) === 'XMLHttpRequest') {
-      hits.add('XMLHttpRequest');
+      record('XMLHttpRequest');
     }
 
     // 3. `sendBeacon` (navigator.sendBeacon or any member/identifier reference)
     if (node.type === 'MemberExpression' && memberPropertyName(node) === 'sendBeacon') {
-      hits.add('sendBeacon');
+      record('sendBeacon');
     }
     if (
       node.type === 'Identifier'
@@ -224,7 +250,7 @@ function scanFile(filePath: string): Set<InventoryKind> {
       && !(parent?.type === 'MemberExpression' && parentKey === 'property' && !parent.computed)
       && !(parent?.type === 'Property' && parentKey === 'key' && !parent.computed)
     ) {
-      hits.add('sendBeacon');
+      record('sendBeacon');
     }
 
     // 4. Call expressions: form submit, non-window fetch(), serviceWorker.register()
@@ -233,10 +259,10 @@ function scanFile(filePath: string): Set<InventoryKind> {
       if (callee.type === 'MemberExpression' && isNode(callee.object)) {
         const prop = memberPropertyName(callee);
         if (prop === 'submit' || prop === 'requestSubmit') {
-          hits.add('form.submit');
+          record('form.submit');
         }
         if (prop === 'fetch' && !isWindowGlobalExpr(callee.object)) {
-          hits.add('non-window fetch call');
+          record('non-window fetch call');
         }
         if (prop === 'register') {
           const obj = unwrapChain(callee.object);
@@ -244,7 +270,7 @@ function scanFile(filePath: string): Set<InventoryKind> {
             (obj.type === 'Identifier' && obj.name === 'serviceWorker')
             || (obj.type === 'MemberExpression' && memberPropertyName(obj) === 'serviceWorker')
           ) {
-            hits.add('serviceWorker.register');
+            record('serviceWorker.register');
           }
         }
       }
@@ -269,9 +295,9 @@ function scanFile(filePath: string): Set<InventoryKind> {
             : prop.computed && prop.key.type === 'Literal' && typeof prop.key.value === 'string'
               ? prop.key.value
               : null;
-          if (keyName === 'fetch' && fromWindowOrRealm) hits.add('saved/indirect fetch');
-          if (keyName === 'sendBeacon' && (fromNavigator || fromWindowOrRealm)) hits.add('sendBeacon');
-          if (keyName === 'XMLHttpRequest' && fromWindowOrRealm) hits.add('XMLHttpRequest');
+          if (keyName === 'fetch' && fromWindowOrRealm) record('saved/indirect fetch');
+          if (keyName === 'sendBeacon' && (fromNavigator || fromWindowOrRealm)) record('sendBeacon');
+          if (keyName === 'XMLHttpRequest' && fromWindowOrRealm) record('XMLHttpRequest');
         }
       }
     }
@@ -279,9 +305,9 @@ function scanFile(filePath: string): Set<InventoryKind> {
       const isDirectCall = parent?.type === 'CallExpression' && parentKey === 'callee';
       const isTypeof = parent?.type === 'UnaryExpression' && parent.operator === 'typeof';
       if (isOtherRealmExpr(node.object)) {
-        hits.add('saved/indirect fetch');
+        record('saved/indirect fetch');
       } else if (isWindowGlobalExpr(node.object) && !isDirectCall && !isTypeof) {
-        hits.add('saved/indirect fetch');
+        record('saved/indirect fetch');
       }
     }
     if (node.type === 'Identifier' && node.name === 'fetch' && !nextShadowed) {
@@ -299,7 +325,7 @@ function scanFile(filePath: string): Set<InventoryKind> {
         || (parent?.type === 'ExportSpecifier')
         || (parent?.type === 'LabeledStatement' && parentKey === 'label');
       if (!isDirectCall && !isTypeof && !isNonValuePosition) {
-        hits.add('saved/indirect fetch');
+        record('saved/indirect fetch');
       }
     }
 
@@ -315,31 +341,28 @@ function scanFile(filePath: string): Set<InventoryKind> {
 
 describe('page write-hold send-channel inventory', () => {
   it('accounts for every send path in ui/src that can bypass window.fetch', () => {
-    const found = new Set<InventoryKey>();
+    const found: Record<string, number> = {};
     for (const file of collectSourceFiles(SRC_ROOT)) {
       const rel = relative(SRC_ROOT, file).replace(/\\/g, '/');
-      for (const kind of scanFile(file)) {
-        found.add(`${rel}::${kind}`);
+      for (const [kind, count] of scanFile(file)) {
+        found[`${rel}::${kind}`] = count;
       }
     }
 
-    const expected = new Set(Object.keys(ALLOWED_SITES) as InventoryKey[]);
-    const unexpected = [...found].filter((entry) => !expected.has(entry)).sort();
-    const stale = [...expected].filter((entry) => !found.has(entry)).sort();
+    const expected: Record<string, number> = {};
+    for (const [key, entry] of Object.entries(ALLOWED_SITES)) {
+      expected[key] = entry.count;
+    }
 
     expect(
-      unexpected,
-      `Unlisted send path(s) found — place behind holdPageWrites/pageWritesReleased or document in ALLOWED_SITES: ${unexpected.join(', ')}`,
-    ).toEqual([]);
-    expect(
-      stale,
-      `Stale entry(s) in ALLOWED_SITES no longer present in ui/src: ${stale.join(', ')}`,
-    ).toEqual([]);
+      found,
+      'Every send path (and exact count per file/kind) must match ALLOWED_SITES — place new sites behind the write hold or document them here.',
+    ).toEqual(expected);
   }, 15_000);
 
-  it('keeps TerminalView WebSocket gated on pageWritesUnblocked and tracked by trackPageSocket', () => {
+  it('keeps TerminalView WebSocket gated on pageSocketsUnblocked and tracked by trackPageSocket', () => {
     const terminalSource = readFileSync(resolve(SRC_ROOT, 'components/workbench/TerminalView.tsx'), 'utf8');
-    expect(terminalSource).toContain('pageWritesUnblocked');
+    expect(terminalSource).toContain('pageSocketsUnblocked');
     expect(terminalSource).toContain('trackPageSocket');
   });
 });

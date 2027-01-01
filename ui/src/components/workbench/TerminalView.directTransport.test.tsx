@@ -612,4 +612,23 @@ describe('TerminalView when the native shell closes connections on a lost path',
       else Reflect.deleteProperty(document, 'visibilityState');
     }
   });
+
+  it('opens immediately during holdPageRequests() below direct v4 and on desktop', async () => {
+    vi.resetModules();
+    installShell({ direct: 3 });
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endHandover = connections.holdPageRequests();
+    try {
+      render(<TerminalView sessionId="term-v3-handover" />);
+      await act(async () => {
+        statusAnswers[0]({ preferred: 'direct', sequence: 1, closure: 0 });
+      });
+      // A non-socket-gating hold (hand-over or v2/v3 return) must not block sockets.
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-v3-handover');
+    } finally {
+      endHandover();
+    }
+  });
 });

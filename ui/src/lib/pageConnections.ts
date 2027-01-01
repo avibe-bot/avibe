@@ -17,6 +17,13 @@ let installed = false;
  */
 const holds = new Set<Promise<void>>();
 /**
+ * Return holds on `direct` version 4 (non-desktop): while a return's
+ * `direct.status` call with `{ writes: 'held' }` is in flight, new
+ * write-capable sockets wait alongside fetches so none can open before a
+ * `yes: 'owed'` answer arrives.
+ */
+const socketHolds = new Set<Promise<void>>();
+/**
  * Write-only holds (`direct` version 4, while confirmation over the public
  * name is still owed): same-origin non-read requests (anything other than GET
  * or HEAD) and new write-capable sockets wait until every write hold ends,
@@ -173,17 +180,23 @@ export async function pageRequestsReleased(): Promise<void> {
 /**
  * Holds this document's new same-origin requests until the returned function
  * is called. Holds may overlap (a hand-over and a return): requests go only
- * when every one of them has ended. New WebSockets are not held: each opens
- * a connection of its own, which takes the path new connections prefer.
+ * when every one of them has ended. New WebSockets are not held unless
+ * `gateSockets` is true (used while a `direct` version 4 return's status read
+ * is pending).
  */
-export function holdPageRequests(): () => void {
+export function holdPageRequests(options?: { gateSockets?: boolean }): () => void {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
   holds.add(held);
+  if (options?.gateSockets) socketHolds.add(held);
+  let ended = false;
   return () => {
+    if (ended) return;
+    ended = true;
     holds.delete(held);
+    if (options?.gateSockets) socketHolds.delete(held);
     release();
   };
 }
@@ -202,8 +215,8 @@ export function pageWritesHeld(): boolean {
 }
 
 /**
- * Whether any hold that blocks same-origin writes is open: an all-request hold
- * (hand-over, return negotiation) or a write-only hold (`yes: 'owed'`).
+ * Whether any hold that blocks same-origin non-read fetches is open: an
+ * all-request hold (hand-over, return) or a write-only hold (`yes: 'owed'`).
  */
 export function pageWritesBlocked(): boolean {
   return holds.size > 0 || writeHolds.size > 0;
@@ -211,13 +224,32 @@ export function pageWritesBlocked(): boolean {
 
 /**
  * Resolves once neither an all-request hold nor a write-only hold is open.
- * Re-checked in a loop so a hold opened while another ends (for example,
- * `yes: 'owed'` opening a write hold before a return's hold releases) is
- * waited for too.
+ * Re-checked in a loop so a hold opened while another ends is waited for too.
  */
 export async function pageWritesUnblocked(): Promise<void> {
   while (holds.size > 0 || writeHolds.size > 0) {
     if (holds.size > 0) await pageRequestsReleased();
+    if (writeHolds.size > 0) await pageWritesReleased();
+  }
+}
+
+/**
+ * Whether new write-capable sockets must wait: either a `direct` version 4
+ * return's status read is pending (`socketHolds`) or a `yes: 'owed'` write
+ * hold is active (`writeHolds`). Always false below version 4 and on desktop.
+ */
+export function pageSocketsBlocked(): boolean {
+  return socketHolds.size > 0 || writeHolds.size > 0;
+}
+
+/**
+ * Resolves once neither a `direct` version 4 return hold nor a write-only hold
+ * is open. Re-checked in a loop so a `yes: 'owed'` write hold opened before
+ * the return hold releases is waited for too.
+ */
+export async function pageSocketsUnblocked(): Promise<void> {
+  while (socketHolds.size > 0 || writeHolds.size > 0) {
+    if (socketHolds.size > 0) await Promise.all(Array.from(socketHolds));
     if (writeHolds.size > 0) await pageWritesReleased();
   }
 }

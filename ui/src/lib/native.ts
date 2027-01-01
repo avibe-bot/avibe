@@ -1261,11 +1261,9 @@ const DIRECT_BASELINE_WAIT_MS = 1500;
 
 // If no newer status arrives after `yes: 'owed'`, the page asks `direct.status`
 // again after 4 s and, if that read fails or still says owed, once more after
-// 2 s before releasing unconditionally (each fallback read is also capped at
-// 2 s so an unanswered bridge call cannot wedge writes). The shell closes an
-// unconfirmed direct path by itself after 3 s, so by then nothing can reach
-// the unconfirmed endpoint, whereas a page that never sends again would be the
-// worse harm.
+// 2 s before releasing unconditionally (each fallback wait is capped at 2 s).
+// The shell closes an unconfirmed direct path after 3 s; releasing after the
+// two fallback checks ensures writes are never held without a bound.
 const DIRECT_YES_OWED_POLL_MS = 4_000;
 const DIRECT_YES_OWED_RETRY_MS = 2_000;
 const DIRECT_YES_OWED_POLL_TIMEOUT_MS = 2_000;
@@ -1355,16 +1353,22 @@ function releaseDirectWriteHold(tracker: DirectTracker): void {
   active.release();
 }
 
-async function readDirectStatusBounded(
+async function pollDirectStatusBounded(
   native: AvibeNative,
+  tracker: DirectTracker,
   timeoutMs: number,
-): Promise<NativeDirectStatus | null> {
+): Promise<void> {
   let timer: number | null = null;
+  // Always observe the real answer whenever it settles (even past the cap);
+  // the timeout only bounds how long the fallback chain waits before moving on.
+  const observed = readDirectStatus(native).then((status) => {
+    if (status) observeDirectStatus(native, tracker, status, true);
+  });
   try {
-    return await Promise.race([
-      readDirectStatus(native),
-      new Promise<null>((resolve) => {
-        timer = window.setTimeout(() => resolve(null), timeoutMs);
+    await Promise.race([
+      observed,
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, timeoutMs);
       }),
     ]);
   } finally {
@@ -1382,14 +1386,12 @@ function armDirectWriteHoldFallback(
   active.timer = window.setTimeout(() => {
     if (tracker.writeHold?.generation !== generation) return;
     active.timer = null;
-    void readDirectStatusBounded(native, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then((first) => {
-      if (first) observeDirectStatus(native, tracker, first, true);
+    void pollDirectStatusBounded(native, tracker, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then(() => {
       if (tracker.writeHold?.generation !== generation) return;
       active.timer = window.setTimeout(() => {
         if (tracker.writeHold?.generation !== generation) return;
         active.timer = null;
-        void readDirectStatusBounded(native, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then((second) => {
-          if (second) observeDirectStatus(native, tracker, second, true);
+        void pollDirectStatusBounded(native, tracker, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then(() => {
           if (tracker.writeHold?.generation === generation) {
             releaseDirectWriteHold(tracker);
           }
@@ -1552,9 +1554,9 @@ const DIRECT_RETURN_HOLD_MS = 1_000;
  * open, so that answer is the signal. With no answer in time the requests go
  * as they always did; none fails for the hold.
  */
-function holdRequestsForReturn(answered: Promise<unknown>): void {
+function holdRequestsForReturn(answered: Promise<unknown>, gateSockets = false): void {
   const started = Date.now();
-  const release = holdPageRequests();
+  const release = holdPageRequests(gateSockets ? { gateSockets: true } : undefined);
   let ended = false;
   const end = () => {
     if (ended) return;
@@ -1607,6 +1609,7 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
   // app's does not. And only a page whose requests are counted can hold them
   // (`installPageFetchCounting`, `direct` version 2).
   const holdsOnReturn = native.platform !== 'desktop' && nativeDirectHandoverAvailable();
+  const gatesSocketsOnReturn = supportsDirectWriteHold(native);
   const onReturn = () => {
     if (tracker.readForHidden === tracker.hiddenCount) return;
     tracker.readForHidden = tracker.hiddenCount;
@@ -1621,7 +1624,7 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
         if (answer) observeDirectStatus(native, tracker, answer, true);
       });
     }
-    if (read && holdsOnReturn) holdRequestsForReturn(read);
+    if (read && holdsOnReturn) holdRequestsForReturn(read, gatesSocketsOnReturn);
   };
   // On the window, capturing: it runs before every listener on the document,
   // so the hold is in place before another listener of the same return sends

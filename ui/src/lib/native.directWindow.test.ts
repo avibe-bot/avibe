@@ -340,13 +340,16 @@ describe('direct version 4 write-hold window', () => {
     expect(connections.pageWritesHeld()).toBe(false);
     expect(rawFetch).toHaveBeenCalledTimes(2);
 
-    // Case 3: unanswered fallback polls still release via the 2 s per-poll cap.
+    // Case 3: unanswered fallback polls still release via the 2 s per-poll cap,
+    // and a late answer to a timed-out fallback poll is still observed.
+    const onClosure = vi.fn();
+    native.onNativeDirectClosure(onClosure);
     hideAndShow();
     const post3 = window.fetch('/api/three', { method: 'POST' });
     await shell.answer(6, status(5, 'direct', { yes: 'owed' }));
     await vi.advanceTimersByTimeAsync(4_000);
     expect(shell.calls).toHaveLength(8);
-    // 1st fallback never settles -> times out at +2 s, then waits 2 s retry, then 2nd fallback times out at +2 s.
+    // 1st fallback (index 7) never settles before its 2 s cap -> waits 2 s retry -> 2nd fallback (index 8) times out at +2 s.
     await vi.advanceTimersByTimeAsync(5_999);
     expect(connections.pageWritesHeld()).toBe(true);
     expect(rawFetch).toHaveBeenCalledTimes(2);
@@ -354,6 +357,10 @@ describe('direct version 4 write-hold window', () => {
     await post3;
     expect(connections.pageWritesHeld()).toBe(false);
     expect(rawFetch).toHaveBeenCalledTimes(3);
+
+    // Late answer to the timed-out 1st fallback arrives after the cap: its higher closure is still observed.
+    await shell.answer(7, { preferred: 'tunnel', sequence: 6, closure: 1 });
+    expect(onClosure).toHaveBeenCalledTimes(1);
   });
 
   it('restarts the fallback timer for a newer window and keeps POST held if an old timer fires during a return hold', async () => {
