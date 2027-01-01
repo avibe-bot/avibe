@@ -18068,8 +18068,6 @@ def build_parser(*, account_browser: bool = False):
 
     def _who_parse_known_args(args=None, namespace=None):
         tokens = list(args or ())
-        if '-h' in tokens or '--help' in tokens:
-            return _who_base_parse(tokens, namespace)
         skip_next = False
         first_pos = None
         for tok in tokens:
@@ -18085,6 +18083,8 @@ def build_parser(*, account_browser: bool = False):
             break
         if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
+        if '-h' in tokens or '--help' in tokens:  # Also behind an address, which is none of its subcommands.
+            return _who_base_parse(['--help'], namespace)
         return who_read.parse_known_args(tokens, namespace)
 
     who.parse_known_args = _who_parse_known_args
