@@ -1,6 +1,7 @@
 """How long does a message wait while the engine list is read, or a new engine is fetched? lock.py WORK SOURCE, with the Python of the installed Avibe.
 
 MODE silent: the address of the list is reached and never answers. MODE slow: the real list and the real mirror over a line of RATE bytes a second.
+MODE stop: the engine stands still on its way, and he stops Avibe.
 One message after the other is written, each as soon as the one before is answered.
 """
 import json
@@ -52,6 +53,16 @@ try:
             write()
             time.sleep(1)
         e.say("the list is asked and its address never answers", asked=scene.line.held, longest_wait=max(w or 1500 for _, w in waits), messages=len(waits), **a.facts())
+    elif MODE == "stop":
+        scene.line.BREAK.update(after=5_000_000, how="stall")
+        a.api("/api/dependencies/model-hub-engine/update", {})
+        e.until(lambda: scene.line.held, "the engine stands still on its way", 120)
+        time.sleep(3)
+        write()
+        at = time.monotonic()
+        a.stop()
+        left = [each for each in __import__("subprocess").run(["pgrep", "-af", str(a.home)], capture_output=True, text=True).stdout.splitlines() if "pgrep" not in each]
+        e.say("he stops Avibe while the engine stands still on its way", took=round(time.monotonic() - at, 1), still_running=[each[:160] for each in left], message_before=waits[-1])
     else:
         scene.line.RATE[0] = RATE
         a.api("/api/dependencies/model-hub-engine/update", {})
