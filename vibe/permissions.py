@@ -523,7 +523,7 @@ def _validated_resource_result(
 
 
 def _runtime_credentials(config: V2Config) -> tuple[str, str, str]:
-    credentials = request_credentials(config.remote_access.vibe_cloud)
+    credentials = config.remote_access.vibe_cloud.runtime_credentials()
     if credentials is None:
         raise PermissionsNotPairedError("permissions_not_paired")
     return credentials
@@ -1057,8 +1057,12 @@ def _backend_request(
     notice_language: str | None = None,
     credentials: tuple[str, str, str] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    # Guard the response by pairing identity, not the proof used by this request.
     credentials = credentials or _runtime_credentials(config)
-    backend_url, instance_id, instance_secret = credentials
+    transport = request_credentials(config.remote_access.vibe_cloud)
+    if not transport:
+        raise PermissionsNotPairedError('permissions_not_paired')
+    backend_url, instance_id, instance_secret = transport
     if expected_instance_id is not None and expected_instance_id != instance_id:
         raise PermissionsPairingChangedError("permissions_pairing_changed")
     endpoint = (

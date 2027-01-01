@@ -50,6 +50,17 @@ def seal(config):
     return V2Config.load()
 
 
+NAME = 'fixture-instance_secret'
+PROOF = 'fixture-renewed-device'
+DOCUMENT = system.json.dumps({'v': 1, 'name': NAME, 'proof': PROOF})
+
+
+def publish(value=DOCUMENT):
+    system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+        {'sys.remote.vibe_cloud.default.instance_secret': value})
+    return V2Config.load()
+
+
 def identities(config):
     cloud = config.remote_access.vibe_cloud
     identity = remote._pairing_identity_from_cloud(cloud)
@@ -244,13 +255,15 @@ def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monk
 
 @pytest.mark.parametrize('source,enabled,suppressed', [
     ('new', True, False), ('plain', True, False), ('sealed', True, False),
-    ('sealed', True, True), ('sealed', False, False),
+    ('sealed', True, True), ('sealed', False, False), ('renewed', True, False), ('renewed', True, True),
     ('new', True, 'refused'), ('plain', True, 'refused'), ('sealed', True, 'refused'),
 ])
 def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, caplog, source, enabled, suppressed):
     caplog.set_level('INFO', logger='vibe.remote_access')
-    if source == 'sealed':
+    if source in ('sealed', 'renewed'):
         seal(paired)
+        if source == 'renewed':
+            assert system.instance_proof(system.require_remote_access(publish())) == PROOF
     elif source == 'new':
         V2Config.default().save()
     sealing = api.avault_system_seal
@@ -270,7 +283,8 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, ca
     monkeypatch.setattr(remote, 'status', lambda *a, **kw: {'ok': True, 'running': True, 'paired': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     result = remote.pair('vrp_test', 'https://backend.test')
-    if suppressed == 'refused' and source != 'sealed':
+    assert PROOF not in caplog.text and PROOF not in repr(result)
+    if suppressed == 'refused' and source not in ('sealed', 'renewed'):
         assert result['ok'] and not remote._pending_pairing_path().exists()
         cloud = V2Config.load().remote_access.vibe_cloud
         assert cloud.instance_secret == 'new-instance-secret' and not cloud.has_sealed_credentials()
@@ -287,14 +301,17 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, ca
         return
     if enabled and suppressed:
         assert not result['ok'] and result['pairing']['recoverable']
-        assert remote._pending_pairing_path().exists()
-        assert system.require_remote_access(V2Config.load()).instance_secret == 'fixture-instance_secret'
+        assert PROOF not in remote._pending_pairing_path().read_text()
+        current = system.require_remote_access(V2Config.load())
+        assert current.instance_secret == NAME
+        assert system.instance_proof(current) == (PROOF if source == 'renewed' else NAME)
         return
     assert result['ok'], result.get('error')
     assert not remote._pending_pairing_path().exists()
     config = V2Config.load()
     assert all(bool(getattr(config.remote_access.vibe_cloud, f.field + '_ref')) == enabled for f in system.REMOTE_FIELDS)
-    assert system.require_remote_access(config).instance_secret == 'new-instance-secret'
+    current = system.require_remote_access(config)
+    assert current.instance_secret == system.instance_proof(current) == 'new-instance-secret'
     assert ('new-instance-secret' in paths.get_config_path().read_text()) != enabled
 
 
@@ -438,15 +455,17 @@ def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch)
 
     def run(command, *, input, env, **kwargs):
         key = command[-1]
+        if any(PROOF in str(arg) for arg in (*command, *env, *env.values())):
+            pytest.fail('instance proof escaped stdin')
         launched.append((command[1:-1], env['AVAULT_HOME'], 'AVAULT_STORE' in env))
         envelope = {'domain': 'system', 'key': key, 'id': input.decode()}
         stdout = system.json.dumps(envelope).encode() if 'seal' in command else system.json.loads(input)['id'].encode()
         return SimpleNamespace(returncode=0, stdout=stdout, stderr=b'')
 
     monkeypatch.setattr(api.subprocess, 'run', run)
-    remote_key, own = system.REMOTE_FIELDS[0].key, str(tmp_path / 'state' / 'vault' / 'remote-access')
-    envelope = system._verify(remote_key, b'fixture')
-    assert system._unseal([{'key': remote_key, 'envelope': envelope}])[0]['plaintext_bytes'] == b'fixture'
+    remote_key, own = 'sys.remote.vibe_cloud.default.instance_secret', str(tmp_path / 'state' / 'vault' / 'remote-access')
+    envelope = system._verify(remote_key, DOCUMENT.encode())
+    assert system._unseal([{'key': remote_key, 'envelope': envelope}])[0]['plaintext_bytes'] == DOCUMENT.encode()
     assert launched == [(['--store', 'file', 'system', operation, '--key'], own, False) for operation in ('seal', 'unseal', 'unseal')]
     launched.clear()
     system._verify('sys.im.slack.default.bot_token', b'fixture')

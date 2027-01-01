@@ -10898,13 +10898,13 @@ def _device_viewer():
 
 
 def _device_issuer_scope(viewer):
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
     from vibe.remote_access import device_binding
     binding, _, _, caller = viewer
     config = _load_remote_access_config()
     if config and (binding == device_binding(config) or (not binding and not caller)):
-        return pairing_epoch(config)
-    return None
+        return credential_scope(config)
+    return None, None
 
 
 def _device_owner_scope(viewer):
@@ -11447,7 +11447,7 @@ async def device_list():
             now = int(time.time())
             snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity,
                                            **storage)
-            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, viewer[2], now)
+            sign_outs = recent(conn, _device_issuer_scope(viewer)[0] or binding, subject, viewer[2], now)
             guard_fields.update(_devices_waiting(conn, viewer, scope[1]))
             return *snap, sign_outs, viewer[2]
 
@@ -11843,7 +11843,7 @@ def device_sign_out(device_id=None):
     if device_id == 'host':
         return jsonify({'error': 'host_has_no_session'}), 400
     ensure_sqlite_state()
-    issuer_scope = _device_issuer_scope(viewer)
+    issuer_scope, proof_generation = _device_issuer_scope(viewer)
     host_epoch = issuer_scope if binding and not caller else None
     try:
         context = _request_authorization_context()
@@ -11857,6 +11857,7 @@ def device_sign_out(device_id=None):
                                       retired_channel_devices=retired_channel_devices, **selection,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
+                                      proof_generation=proof_generation,
                                       # Only the real owner's action (or this computer): never a
                                       # maintenance admin's, which has the owner role but not the source.
                                       by_owner=delegate)

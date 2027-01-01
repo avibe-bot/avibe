@@ -53,7 +53,12 @@ def enrolled_elsewhere(conn, *, epoch, subject, reference, now):
         refs.c.digest == digest, sessions.c.cookie_exp > now, sessions.c.expires_at > now, ~signed_out).limit(1)) is not None
 
 
-def revoke_late(conn, *, epoch, subject, reference, now):
+def refusal_key(epoch, generation):
+    """The bare epoch holds the rate limit and legacy refusal; a new proof gets its own gate."""
+    return f'{epoch}:{generation}' if generation else epoch
+
+
+def revoke_late(conn, *, epoch, subject, reference, now, proof_generation=None):
     """Queue avibe.bot's sign-out of one exact account session, met at a later sign-in.
 
     Never restarts an existing job, whatever its state. With the pairing already refused there is
@@ -63,17 +68,17 @@ def revoke_late(conn, *, epoch, subject, reference, now):
     if conn.scalar(select(jobs.c.digest).where(jobs.c.digest == digest)):
         return
     values = dict(digest=digest, epoch=epoch, created_at=now, attempts=0, answers=0)
-    if conn.scalar(select(pairings.c.refused).where(pairings.c.epoch == epoch)):
+    if conn.scalar(select(pairings.c.refused).where(pairings.c.epoch == refusal_key(epoch, proof_generation))):
         conn.execute(jobs.insert().values(**values, reference=None, status='refused', reason='credential', next_at=None))
     else:
         conn.execute(jobs.insert().values(**values, reference=reference, status='pending', reason='queued', next_at=now))
 
 
-def _job(conn, row, now):
+def _job(conn, row, now, proof_generation):
     """Return the current immutable outcome or join/create exactly one dispatch."""
     if row.prior_status:
         return row.prior_status, row.prior_reason, None
-    if conn.scalar(select(pairings.c.refused).where(pairings.c.epoch == row.epoch)):
+    if conn.scalar(select(pairings.c.refused).where(pairings.c.epoch == refusal_key(row.epoch, proof_generation))):
         return 'refused', 'credential', None
     old = conn.execute(select(jobs.c.status, jobs.c.reason).where(jobs.c.digest == row.digest)).first()
     if old and old.status != 'unconfirmed':
@@ -105,7 +110,8 @@ def receipt_group(viewer_subject, subject, login_role):
     return 'mine' if role == 'owner' else 'others'
 
 
-def stage(conn, *, binding, actor, delegate, caller, keeper_device, target, selection, push_devices, now, receipt_scope=None):
+def stage(conn, *, binding, actor, delegate, caller, keeper_device, target, selection, push_devices, now,
+          receipt_scope=None, proof_generation=None):
     """Called under the same BEGIN IMMEDIATE as the local tombstone writes."""
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 
@@ -158,7 +164,7 @@ def stage(conn, *, binding, actor, delegate, caller, keeper_device, target, sele
             reason = 'shared_sign_in'
         else:
             if row.digest not in cache:
-                cache[row.digest] = _job(conn, row, now)
+                cache[row.digest] = _job(conn, row, now, proof_generation)
             outcomes[key][cache[row.digest]] += 1
             continue
         outcomes[key][('not_applicable', reason, None)] += 1

@@ -139,6 +139,7 @@ class Binding:
     paired: bool
     instance_kind: str
     backend_origin: str
+    proof_generation: str | None = None
 
     @property
     def pairing(self) -> tuple[str, str]:
@@ -150,7 +151,7 @@ _binding_failure_logged: tuple[Any, ...] | None = None
 
 
 def _binding_from_config(config: Any) -> Binding:
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
     cloud = config.remote_access.vibe_cloud
     active = ""
     try:
@@ -167,10 +168,12 @@ def _binding_from_config(config: Any) -> Binding:
     except ValueError:
         backend = ""
     from vibe.remote_access import device_binding
+    epoch, generation = credential_scope(config)
     return Binding(
         active_host=active,
         instance_id=str(cloud.instance_id or "").strip(),
-        epoch=pairing_epoch(config),
+        epoch=epoch,
+        proof_generation=generation,
         registry_binding=device_binding(config),
         paired=bool(cloud.is_runtime_paired()),
         instance_kind=str(cloud.instance_kind or ""),
@@ -733,7 +736,7 @@ def begin_cleanup_response(raw_host: str | None) -> bool | None:
             return None
         try:
             if (binding != current_binding() or not _cleanup_allowed_locked(host, binding)
-                    or binding_health.rejected_at_epoch(binding.epoch) is not None):
+                    or binding_health.rejected_at_epoch(binding.epoch, binding.proof_generation) is not None):
                 return False
             with _DRAINED:
                 _inflight.setdefault(host, []).append(lease)
@@ -847,7 +850,7 @@ def _read_is_stale_locked(read: _StateRead) -> bool:
     """
 
     from vibe.binding_health import rejected_at_epoch
-    if read.epoch != _authority_epoch or rejected_at_epoch(read.binding.epoch) is not None:
+    if read.epoch != _authority_epoch or rejected_at_epoch(read.binding.epoch, read.binding.proof_generation) is not None:
         return True
     current = current_binding()
     if current is None or current.pairing != read.binding.pairing:
