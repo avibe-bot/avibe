@@ -469,7 +469,7 @@ def test_only_a_live_confined_registration_counts(serving, launch, monkeypatch, 
     assert not (paths.get_state_dir() / 'connector-macos-26.6.2.json').exists()
 
 
-@pytest.mark.parametrize('mode', ['three', 'recover', 'unknown', 'late_success', 'busy', 'denied', 'not_stopped'])
+@pytest.mark.parametrize('mode', ['three', 'recover', 'unknown', 'late_success', 'busy', 'denied', 'cut', 'not_stopped'])
 def test_unregistered_managed_start_retries_only_its_own_empty_generations(serving, launch, monkeypatch, mode):
     remote._pid_path().unlink()
     remote._state_path().unlink()
@@ -507,6 +507,8 @@ def test_unregistered_managed_start_retries_only_its_own_empty_generations(servi
     assert not remote._retry_unregistered_connector(original)
     if mode == 'denied':
         monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
+    elif mode == 'cut':
+        monkeypatch.setattr('vibe.binding_cut.held', lambda: True)
     monkeypatch.setattr(remote, 'RECOVERY_READY_TIMEOUT_SECONDS', 0)
     for _ in range(4):
         remote._retry_unregistered_connector(remote._state_connector('active'))

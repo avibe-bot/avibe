@@ -818,6 +818,7 @@ def _spawn_connector(
         if candidate:
             return launch(confined=require_policy or connector_policy.candidate_requires_policy(
                 previous, _read_pid(), ui_port))
+        from vibe import binding_cut
         from vibe.binding_health import connector_start_denial
 
         reason = None if require_policy else connector_policy.failures()
@@ -825,7 +826,7 @@ def _spawn_connector(
             try:
                 return launch(confined=True)
             except connector_policy.HandoverFailed as error:
-                if require_policy or not error.launcher_failed or connector_start_denial(config):
+                if require_policy or not error.launcher_failed or binding_cut.held() or connector_start_denial(config):
                     raise
                 reason = connector_policy.failures('launcher')
                 if not reason:
@@ -834,7 +835,7 @@ def _spawn_connector(
         # consume a failed replacement or an ambiguous slot as a first start.
         with _connector_lifecycle(timeout=0, required=True):
             live = V2Config.load()
-            if (connector_start_denial(live) or not connector_requested()
+            if (binding_cut.held() or connector_start_denial(live) or not connector_requested()
                     or not live.remote_access.vibe_cloud.enabled or _resolve_binary(live) != command[0]
                     or _runtime_signature(live, command[0]) != _runtime_signature(config, command[0])
                     or _effective_ui_port(live) != ui_port or _launch_state(primary=True) != previous
@@ -5081,7 +5082,7 @@ def _restart_exited_connector(
 
 def _retry_unregistered_connector(active: dict) -> bool:
     """Only a still-unregistered first launch can expire, once per generation."""
-    from vibe import binding_health, connection_settings
+    from vibe import binding_cut, binding_health, connection_settings
 
     policy = active.get('network_policy')
     if not isinstance(policy, dict) or policy.get('state') != 'applied':
@@ -5101,13 +5102,14 @@ def _retry_unregistered_connector(active: dict) -> bool:
                 config = V2Config.load()
                 pid = active['pid']
                 binary = policy['binary']
-                if (not connector_requested() or binding_health.connector_start_denial(config)
+                if (not connector_requested() or binding_cut.held() or binding_health.connector_start_denial(config)
                         or not config.remote_access.vibe_cloud.enabled or resolve_remote_access(config)[1].error
                         or _resolve_binary(config) != binary or not connector_policy.managed_macos(config, binary)
                         or _running_signature(pid) != _runtime_signature(config, binary)):
                     return False
                 process = psutil.Process(pid)
                 if (connector_policy.registration(active) is not False or not connector_policy.first_use()
+                        or binding_cut.held() or binding_health.connector_start_denial(config)
                         or not runtime.stop_pid(pid, timeout=8, process=process)):
                     return False
                 if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
