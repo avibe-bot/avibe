@@ -1197,7 +1197,7 @@
     "browserExtensionPaused": "Browser extension access is paused while Remote access is unavailable.",
     "browserExtensionUnpaired": "Bind this computer to use browser extension access. You can turn off the saved setting now.",
     "browserExtensionPairingUnavailable": "This computer has to be bound before browser extension access can be turned on. Check Remote access, then try again.",
-    "browserExtensionClosed": "Browser extension access is off. Actions allowed before you turned it off may still go through. If you turn it back on, hand over each tab again.",
+    "browserExtensionClosed": "Browser extension access is off. Text an Agent was already reading may still arrive. If you turn it back on, hand over each tab again.",
     "browserLanTitle": "Let the browser extension connect over Wi-Fi",
     "browserLanDisclosure": "Avibe’s account service temporarily stores this instance’s local IP address and port so your signed-in extension can find it. macOS may ask you to allow incoming connections.",
     "consoleServerHint": "Saving these values restarts only the Web UI server.",
@@ -7100,11 +7100,11 @@
   },
   "chat": {
     "browserHandover": {
-      "online": "Browser handover · Online",
-      "offline": "Browser handover · Offline",
+      "online": "Tab handed over · Online",
+      "offline": "Tab handed over · Offline",
       "waiting": "Waiting for your reply",
       "takeBack": "Take back",
-      "takeBackFailed": "Could not take back the browser handover. Try again."
+      "takeBackFailed": "Could not take back the tab. Try again."
     },
     "back": "Back",
     "untitled": "Untitled topic",
@@ -10911,7 +10911,7 @@
     "accountNote": "Your account finds your instances. Page content never goes through the account service.",
     "setup": "Connect this browser to",
     "consent": "Agents on these instances can ask for a tab. Each hand-over still takes your click.",
-    "encrypted": "Page content is encrypted so that only this browser and the instance you hand a tab to can see it.",
+    "encrypted": "Page content is encrypted on its way to the instance. What the Agent reads there can go to the AI model service it uses.",
     "noRequest": "No Agent is asking for a tab",
     "requestWait": "When an Agent asks in its chat, come back here from the tab you want to hand over.",
     "noInstance": "No instance connected",

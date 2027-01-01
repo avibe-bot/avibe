@@ -1197,7 +1197,7 @@
     "browserExtensionPaused": "远程访问不可用时，浏览器插件连接已暂停。",
     "browserExtensionUnpaired": "绑定这台电脑后才能使用浏览器插件连接。你现在仍可关闭已保存的设置。",
     "browserExtensionPairingUnavailable": "开启浏览器插件连接前，这台电脑要先绑定好。请检查远程访问后重试。",
-    "browserExtensionClosed": "已关闭浏览器插件连接。关闭前已获准的操作可能稍后才送达。重新开启后，如需让 Agent 读标签页，请重新交出。",
+    "browserExtensionClosed": "已关闭浏览器插件连接。Agent 关闭前正在读的内容，可能还会送到。重新开启后，如需让 Agent 读标签页，请重新交出。",
     "browserLanTitle": "允许浏览器插件通过同一 Wi-Fi 直连",
     "browserLanDisclosure": "Avibe 账号服务会短暂保存这台实例的局域网 IP 和端口，方便已登录的插件找到它。macOS 可能会询问是否允许传入连接。",
     "consoleServerHint": "保存这些值只会重启 Web UI 服务，不会重启主服务。",
@@ -7100,11 +7100,11 @@
   },
   "chat": {
     "browserHandover": {
-      "online": "浏览器交出 · 在线",
-      "offline": "浏览器交出 · 离线",
+      "online": "已交出标签页 · 在线",
+      "offline": "已交出标签页 · 离线",
       "waiting": "等待你回复",
       "takeBack": "收回",
-      "takeBackFailed": "无法收回浏览器交出，请重试。"
+      "takeBackFailed": "没能收回标签页，请重试。"
     },
     "back": "返回",
     "untitled": "未命名话题",
@@ -10911,7 +10911,7 @@
     "accountNote": "账号只用来找到你的实例，页面内容不经过账号服务。",
     "setup": "把这个浏览器连接到",
     "consent": "这些实例里的 Agent 可以请求标签页，每次交出仍要你点一下。",
-    "encrypted": "页面内容加密传输，只有这个浏览器和你交出标签页的那个实例能看到。",
+    "encrypted": "页面内容会加密传到你交出标签页的那个实例。Agent 读到的内容，可能会发给它用的 AI 模型服务。",
     "noRequest": "没有 Agent 在请求标签页",
     "requestWait": "Agent 在会话里请求后，请在要交出的标签页上打开 Avibe。",
     "noInstance": "还没有连接实例",

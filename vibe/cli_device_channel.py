@@ -1010,7 +1010,8 @@ _TAB_EPILOG = _text(
     2. `vibe device tab request DEVICE_ID`, then tell the user what "next" says.
     3. `vibe device tab status REQUEST_ID --wait 60`, until it is accepted.
     4. `vibe device tab snapshot HOLD_ID` prints the visible text of the page.
-       Passwords, one-time codes and card numbers are masked. Run it again
+       Form fields it recognizes as passwords, codes or card details are
+       masked; a code or number in the page's own text is not. Run it again
        if the page changes; at another address it needs a new request.
 
     Do all of it in one Turn: when the Turn ends, a request nobody answered
@@ -1036,7 +1037,7 @@ _LIST_EPILOG = _text(
 def add_device_parser(subparsers, *, account_browser: bool = False) -> None:
     root = subparsers.add_parser(
         "device",
-        help="Linked devices: alarm, reminder, health (voicebox: optional voice hardware)",
+        help="Linked devices: alarm, reminder, health, a tab in the user's Chrome (voicebox: optional voice hardware)",
         description="The devices linked to this instance and what each can do, as in Settings > Devices.",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1185,13 +1186,13 @@ def cmd_device(args) -> int:
 #: ``next`` by the answer to ``vibe device tab``: what to run, or what to tell the user.
 TAB_NEXT = {
     "requested": (
-        "Tell the user now: open the page to hand over, click the Avibe icon in Chrome's toolbar, then \"Hand over this tab\". "
+        "Tell the user now: open the page to hand over, click the Avibe icon in Chrome's toolbar (it may be behind the puzzle icon), then \"Hand over this tab\" (「交出这个标签页」). "
         "Then run `vibe device tab status {request_id} --wait 60` in this same Turn: the request ends with it, or after 5 minutes."
     ),
     "pending": "Not answered yet. Run it again in this same Turn while the user may still answer.",
     "accepted": "Run `vibe device tab snapshot {hold_id}`. The tab goes back to the user when this Turn ends.",
     "declined": "The user declined. Ask again only if they want you to.",
-    "request_expired": "Nobody answered in time. Ask again only if the user still wants it.",
+    "request_expired": "Nobody answered in time, or that Chrome is no longer connected. Ask again only if the user still wants it.",
     "request_cancelled": "The request was withdrawn. Ask again only if the user still wants it.",
 }
 TAB_ERROR_NEXT = {

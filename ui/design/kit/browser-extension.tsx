@@ -788,7 +788,7 @@ function SecurityLine() {
   return (
     <div className="flex items-start gap-2 text-2xs leading-4 text-muted">
       <Lock className="mt-px size-3 shrink-0" />
-      <span>{t('页面内容加密传输，只有这个浏览器和你交出标签页的那个实例能看到。', 'Page content is encrypted so that only this browser and the instance you hand a tab to can see it.')}</span>
+      <span>{t('页面内容会加密传到你交出标签页的那个实例。Agent 读到的内容，可能会发给它用的 AI 模型服务。', 'Page content is encrypted on its way to the instance. What the Agent reads there can go to the AI model service it uses.')}</span>
     </div>
   );
 }

@@ -16,7 +16,10 @@ vibe device list
    `vibe device voicebox` is a separate, optional hardware entry, not for phones.
 3. A page open in the user's own Chrome: if the list shows a browser, follow
    `vibe device tab --help`. The user hands the tab over with a click, and
-   you can only read it. If it shows none, this way is not open to them yet.
+   you can only read it: what is in password, code and card fields it
+   recognizes is masked, anything written in the page itself, such as a code
+   in an open mail, is read. If it shows none, no Chrome of theirs is
+   connected and confirmed here: say so.
 4. `vibe device alarm --help` (or `reminder`, `health`) lists its commands;
    the `--help` of the command you run says what its output means.
 5. Say it happened only on `state` `done`; otherwise follow `next`. If it
