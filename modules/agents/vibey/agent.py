@@ -3877,9 +3877,10 @@ class VibeyAgent(BaseAgent):
                 sql_text(
                     # Initial batches come from one Session's FIFO/request; steer
                     # acceptance checks Turn ownership; both use that Session's
-                    # snapshot. Seek distinct (state, session_id) prefixes rather
-                    # than walking completed Turns or hydrating their deliveries.
-                    """with recursive states(state) as (
+                    # snapshot. For each Turn state jump from one owner to the
+                    # next possible input, then to the first owner at or beyond
+                    # it. No matching Session can lie in either skipped gap.
+                    f"""with recursive states(state) as (
                         select min(state) from session_turns indexed by ix_session_turns_recovery_owner
                         where backend = :backend
                         union all
@@ -3893,7 +3894,11 @@ class VibeyAgent(BaseAgent):
                         union all
                         select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
                                        where backend = :backend and state = owners.state
-                                       and session_id > owners.session_id)
+                                       and session_id >= (
+                                           select min(session_id) from messages indexed by ix_messages_vibey_recovery_input
+                                           where {VIBEY_RECOVERY_INPUT_PREDICATE}
+                                             and session_id > owners.session_id
+                                       ))
                         from owners where session_id is not null
                     ), vibey_sessions as materialized (
                         select distinct session_id from owners where session_id is not null
