@@ -439,27 +439,33 @@ _DIAL_FAULT_WORDS = (
 _DIAL_FAULT_SOURCES = ("memory", "answer")
 
 
-def log_dial_faults(entries: Any) -> None:
-    """Log the App's count of dials that ended without a link, by word and source.
+def _log_fault_counts(entries: Any, key: str, words: tuple[str, ...], values: tuple[str, ...], line: str) -> None:
+    """Log one batch of the App's fault counts, or nothing.
 
-    ``dial_faults`` is 1 to 8 rows of exactly ``word``, ``from`` and
-    ``count``; a word and source pair may appear once. No address, key or
-    time. A malformed batch is ignored in full and changes nothing else.
+    A batch is 1 to 8 rows of exactly ``word``, ``key`` and ``count``; a pair
+    of word and ``key`` value may appear once. No address, key or time. A
+    malformed batch is ignored in full and changes nothing else.
     """
     if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
         return
     seen: set[tuple[str, str]] = set()
     for row in entries:
-        if not isinstance(row, dict) or row.keys() != {"word", "from", "count"}:
+        if not isinstance(row, dict) or row.keys() != {"word", key, "count"}:
             return
-        word, source, count = row["word"], row["from"], row["count"]
-        if (not isinstance(word, str) or word not in _DIAL_FAULT_WORDS
-                or not isinstance(source, str) or source not in _DIAL_FAULT_SOURCES
-                or type(count) is not int or not 1 <= count < 2**31 or (word, source) in seen):
+        word, value, count = row["word"], row[key], row["count"]
+        if (not isinstance(word, str) or word not in words
+                or not isinstance(value, str) or value not in values
+                or type(count) is not int or not 1 <= count < 2**31 or (word, value) in seen):
             return
-        seen.add((word, source))
+        seen.add((word, value))
     for row in entries:
-        logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
+        logger.info(line, row["word"], row[key], row["count"])
+
+
+def log_dial_faults(entries: Any) -> None:
+    """Log the App's count of dials that ended without a link, by word and source (``from``)."""
+    _log_fault_counts(entries, "from", _DIAL_FAULT_WORDS, _DIAL_FAULT_SOURCES,
+                      "direct rendezvous dial_fault word=%s from=%s count=%d client=ios")
 
 
 # Why a rendezvous request of the iPhone App ended without an accepted answer,
@@ -482,26 +488,9 @@ _REQUEST_FAULT_STANDING = ("path", "dial", "none")
 
 
 def log_request_faults(entries: Any) -> None:
-    """Log the App's count of rendezvous requests that ended without an accepted answer.
-
-    ``request_faults`` is 1 to 8 rows of exactly ``word``, ``with`` and
-    ``count``; a pair of word and what stood may appear once. No address, key
-    or time. A malformed batch is ignored in full and changes nothing else.
-    """
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
-        return
-    seen: set[tuple[str, str]] = set()
-    for row in entries:
-        if not isinstance(row, dict) or row.keys() != {"word", "with", "count"}:
-            return
-        word, standing, count = row["word"], row["with"], row["count"]
-        if (not isinstance(word, str) or word not in _REQUEST_FAULT_WORDS
-                or not isinstance(standing, str) or standing not in _REQUEST_FAULT_STANDING
-                or type(count) is not int or not 1 <= count < 2**31 or (word, standing) in seen):
-            return
-        seen.add((word, standing))
-    for row in entries:
-        logger.info("direct rendezvous request_fault word=%s with=%s count=%d client=ios", row["word"], row["with"], row["count"])
+    """Log the App's count of rendezvous requests that ended without an accepted answer, by word and what stood (``with``)."""
+    _log_fault_counts(entries, "with", _REQUEST_FAULT_WORDS, _REQUEST_FAULT_STANDING,
+                      "direct rendezvous request_fault word=%s with=%s count=%d client=ios")
 
 
 _MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
