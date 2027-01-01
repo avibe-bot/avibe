@@ -510,6 +510,7 @@ def test_sqlite_engines_share_compiled_sql_cache_and_honor_opt_out(tmp_path):
     run_migrations(db_a)
     run_migrations(db_b)
 
+    assert sqlite_db.SQLITE_COMPILED_CACHE_CAPACITY == 1000
     sqlite_db._SHARED_SQLITE_COMPILED_CACHE.clear()
     eng_a = sqlite_db.create_sqlite_engine(db_a)
     eng_b = sqlite_db.create_sqlite_engine(db_b)

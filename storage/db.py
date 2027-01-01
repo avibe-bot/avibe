@@ -61,7 +61,7 @@ SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 #: explicitly execute ``PRAGMA synchronous = FULL`` (2). Non-WAL rollback-journal
 #: databases are never lowered from SQLite's ``FULL`` default.
 SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4096
-SQLITE_COMPILED_CACHE_CAPACITY = 2000
+SQLITE_COMPILED_CACHE_CAPACITY = 1000
 
 
 class _SharedSQLiteCompiledCache(LRUCache):
