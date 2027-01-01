@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Clock, Copy, ExternalLink, Globe, Info, KeyRound, Link2, Loader2, LockKeyhole, PenTool, Puzzle, RefreshCw, ShieldCheck, Tag, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { errorMessage } from '@/lib/errorMessage';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 
 import {
@@ -322,6 +323,19 @@ function formatFallbackFetchEgress(delivery: { mode?: string; host?: string; met
   return `${method} ${delivery.host.trim()}`;
 }
 
+/** In place of a card whose request no longer waits: nothing here can be approved or refused any more. */
+export function VaultRequestEnded({ onClose }: { onClose: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-3">
+      <p role="status" className="mr-6 text-sm text-foreground">{t('vaults.requests.deviceOpenNotPending')}</p>
+      <div className="flex justify-end">
+        <Button type="button" variant="ghost" onClick={onClose}>{t('vaults.approval.close')}</Button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Full approval surface for a single pending vault request (access or sign), rendering
  * the daemon's approval card (ui/design: vault/approval/*). Standard and protected tiers are
@@ -331,9 +345,11 @@ function formatFallbackFetchEgress(delivery: { mode?: string; host?: string; met
  */
 export const VaultApprovalCard: React.FC<{
   request: VaultRequest;
+  /** Answered on another device, withdrawn or expired while this card stood open. */
+  ended?: boolean;
   onResolved: (outcome: ApprovalOutcome) => void;
   onCancel: () => void;
-}> = ({ request, onResolved, onCancel }) => {
+}> = ({ request, ended = false, onResolved, onCancel }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
   const vault = useProtectedVault();
@@ -561,7 +577,12 @@ export const VaultApprovalCard: React.FC<{
         .catch((err: unknown) => {
           // This attempt moved the app to the browser hand-off, whose note now says what happened.
           if (isVaultPasskeyFallback(err)) return;
-          setError(vaultErrorMessage(t, err, t('vaults.approval.errors.failed'), i18n?.language));
+          const raw = errorMessage(err);
+          // Cancel was pressed in the secure window itself: nothing to explain, the request still waits.
+          if (raw === 'operation-cancelled') return;
+          setError(raw === 'passkey-cancelled'
+            ? t('vaults.protectedUnlock.errors.cancelled')
+            : vaultErrorMessage(t, err, t('vaults.approval.errors.failed'), i18n?.language));
           setNeedsAvaultAuthorization(isAvaultAuthorizationRequired(err));
           const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : null;
           setCanRetry(code === 'sandbox_unreachable' || code === 'sandbox_offline');
@@ -759,6 +780,9 @@ export const VaultApprovalCard: React.FC<{
       </div>
     );
   }
+
+  // An answer on its way from here finishes first and says itself how it went.
+  if (ended && !busy && !resolved) return <VaultRequestEnded onClose={onCancel} />;
 
   // The named fields each secret of an access request hands over; a one-value secret has none to name.
   const fieldGroups = isSign || isDelete || isTotp || isKeypair ? [] : memberNames.flatMap((name) => {
