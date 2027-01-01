@@ -75,8 +75,8 @@ def successor(previous, desired, *, unlisted={}, recorded={}, origin=False):
         return
     if previous and desired.sequence <= previous.sequence:
         raise Error('changed bytes require a higher sequence')
+    known = {**recorded, **producer._identities(previous)} if previous else {}
     if previous:
-        known = {**recorded, **producer._identities(previous)}
         channel.check_successor(known, previous.revoked, desired)
         for tag, identity in known.items():
             if not desired.release(tag) and not desired.tombstone(tag) and unlisted.get(tag) != identity:
@@ -89,13 +89,13 @@ def successor(previous, desired, *, unlisted={}, recorded={}, origin=False):
             if not origin:
                 raise Error('new withdrawal cannot name a withdrawn fallback')
             continue
-        target = previous and previous.release(w.asset_release_tag)
+        target = known.get(w.asset_release_tag)
         # A lagging origin may never have seen the retired master entry. The
         # merge preflight already checked that withdrawal against the actual
         # base manifest (or the floor for an unlisted packaged engine).
         if origin and target is None:
             continue
-        minimum = target.minimum if target else channel.stable_version(OLDEST_READER)
+        minimum = channel.stable_version(target.min_avibe_version) if target else channel.FIRST_CHANNEL_AVIBE_VERSION
         if desired.release(w.rollback_to).minimum > minimum:
             raise Error('rollback target needs a newer Avibe than an affected client')
 

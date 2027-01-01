@@ -80,9 +80,9 @@ def test_preflight_requires_explicit_permanent_retirement(tmp_path, monkeypatch,
 
 def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_path, monkeypatch, revision):
     """Who has it keeps it, nobody else fetches it. Raising its minimum instead is refused by every client that knows it."""
-    a, b = [release_entry(manifest_bytes(build=i)) for i in (1, 2)]
+    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.13') for i in (1, 2)]
     monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
-    record = {B: {'min_avibe_version': '3.2.6', 'manifest_sha256': hashlib.sha256(manifest_bytes(build=2)).hexdigest()}}
+    record = {B: {'min_avibe_version': '3.2.13', 'manifest_sha256': hashlib.sha256(manifest_bytes(build=2)).hexdigest()}}
     both, fewer = revision(1, [a, b], []), revision(2, [a], [], unlisted=record)
     publish.preflight(tmp_path, both, fewer, harness=tmp_path)
     signer, client = Signer(), channel.ChannelStateStore(tmp_path / 'client')
@@ -250,14 +250,14 @@ def test_withdraw_historical_fallback_without_offering_it(tmp_path, monkeypatch,
 
 def test_withdrawal_survives_a_missed_promotion_upload(monkeypatch):
     signer, bucket = Signer(), Origin()
-    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.13') for i in (1, 2)]
+    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.8') for i in (1, 2)]
     def make(seq, entries, revoked=()):
         return channel.parse_payload(json.dumps(payload_document(seq, releases=entries, revoked=list(revoked))).encode())
     origin, merged = make(1, [a]), make(2, [a, b])
     desired = make(3, [a], [tombstone(B, A)])
     publish.successor(merged, desired)
     with pytest.raises(publish.Error, match='newer Avibe'):
-        publish.successor(origin, desired)  # packaged-only B still needs a fallback for the oldest Avibe that can read the list
+        publish.successor(origin, desired)  # packaged-only B still needs a 3.2.6 fallback at merge
     bucket.stored = envelope_bytes(signer, origin.raw)
     monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
     publish.write_index(desired, envelope_bytes(signer, desired.raw), bucket=bucket, roots=signer.roots(),
