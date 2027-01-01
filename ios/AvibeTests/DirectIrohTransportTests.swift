@@ -3010,6 +3010,8 @@ final class DirectIrohTransportTests: XCTestCase {
         var unconfirmed = false
         private(set) var events: [String] = []
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
+        /// What the public name said of the sign-in, in order: a tag, "none", or "asked".
+        private(set) var signIns: [String] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3035,7 +3037,9 @@ final class DirectIrohTransportTests: XCTestCase {
                 confirmed: { [unowned self] _, _ in self.events.append("confirmed") },
                 dialledLocally: { [unowned self] in self.events.append("local") },
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
-                notHome: { [unowned self] _ in self.events.append("reload") }
+                notHome: { [unowned self] _ in self.events.append("reload") },
+                publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
+                signInAsked: { [unowned self] _ in self.signIns.append("asked") }
             )
         }
 
@@ -3471,6 +3475,87 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.rendezvous.requests.last?.clientEndpointID, Memory.kept.endpointID)
         XCTAssertEqual(harness.engine.secrets.last, Memory.kept.secret)
         try await eventually("and the public name is asked") { memory.asks == 1 }
+    }
+
+    func testAnAnswerUnderWhichAPathWasInstalledIsNotByThePublicName() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        _ = try await carryOnTheYes(memory, harness)
+        // The request was started while no path stood, and a path was installed before its
+        // answer came: by which way the request went cannot be told, so it names no sign-in.
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is taken") { memory.events.contains { $0.hasPrefix("remember") } }
+        XCTAssertEqual(memory.signIns, [])
+    }
+
+    func testAHeldPathThatEndedIsNotAdoptedByAnAnswerEither() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let held = try await holdPath(memory, harness)
+        held.connection.drop("closed by peer: idle (code 2)")
+        let next = harness.engine.prepare()
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is dialled afresh") { next.dials.count == 1 }
+        XCTAssertEqual(harness.reports, [])
+    }
+
+    func testAHeldPathThatTheInstanceClosedMeanwhileIsNotReportedAtTheYes() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let held = try await holdPath(memory, harness)
+        // The instance closes a connection that has had no stream for five minutes.
+        held.connection.drop("closed by peer: idle (code 2)")
+        let next = harness.engine.prepare()
+        memory.asked[0].resolve(.current)
+        try await eventually("the yes is taken") { memory.events.contains("confirmed") }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        // Not usable and lost in one breath: nothing is reported, and the answer's own dial follows.
+        XCTAssertEqual(harness.reports, [])
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is dialled") { next.dials.count == 1 }
+        XCTAssertEqual(harness.reports, [])
+    }
+
+    func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {
+        let other = String(repeating: "2e", count: 16)
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(lastingAnswer)
+        harness.select()
+        try await eventually("the answer is dialled") { endpoint.dials.count == 1 }
+        // The first answer of the stay came while no path stood: by the public name.
+        XCTAssertEqual(memory.signIns, [Memory.tag])
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+
+        // A renewal rides the path: what it says of the sign-in, the far end of the path said.
+        // "Ready, not lasting" under another tag forgets the endpoint and names nothing.
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID, signIn: other))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the renewal is taken") { memory.events.last == "forget" }
+        XCTAssertEqual(memory.signIns, [Memory.tag])
+        // Nor does a sign-in that is asked for over the path.
+        harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 401))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the refusal is taken") { memory.events.filter { $0 == "forget" }.count == 2 }
+        XCTAssertEqual(memory.signIns, [Memory.tag])
+
+        // Away and back: no path stands, and the public name leads to another home's sign-in.
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        let second = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID, signIn: other))
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("the answer is dialled") { second.dials.count == 1 }
+        XCTAssertEqual(memory.signIns, [Memory.tag, other])
+        // And a sign-in asked for by the public name is one.
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 401))
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("the public name asks for a sign-in") { memory.signIns == [Memory.tag, other, "asked"] }
     }
 
     func testADialThatEndedAtTheBindLeavesNoMarkOfALocalDial() async throws {
