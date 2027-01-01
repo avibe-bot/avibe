@@ -1234,7 +1234,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       // f1: Go to main chat FIRST and wait until the failure reason stands there!
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(
-        page.locator('main').getByText(/intentional_part2_turn_failure_7392|中断了|已中断|拒绝|失败|Interrupted/i).first(),
+        page.locator('main').getByText(/intentional_part2_turn_failure_7392/).first(),
         'f1: Failure reason must stand in main chat before checking the topic',
       ).toBeVisible({ timeout: 45_000 });
       steps.f1_main_chat_reason_confirmed = true;
