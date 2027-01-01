@@ -175,9 +175,9 @@ _CARRY_SQL = """
             SELECT c.id,c.state,c.turn_id,c.delivery_history_json UNION ALL
             SELECT n.id,n.state,n.turn_id,n.delivery_history_json FROM copies AS p CROSS JOIN message_deliveries AS n
             ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
-        ) SELECT 1 FROM copies AS r WHERE r.state='retired' OR r.state IN ('claimed','accepted') AND NOT EXISTS (
-            SELECT 1 FROM json_each(r.history,'$.events') AS a
-            WHERE json_extract(a.value,'$.turn_id')=r.turn_id AND json_extract(a.value,'$.continue_context')=1
+        ) SELECT 1 FROM copies WHERE copies.state='retired' OR copies.state IN ('claimed','accepted') AND NOT EXISTS (
+            SELECT 1 FROM json_each(copies.history,'$.events') AS a
+            WHERE json_extract(a.value,'$.turn_id')=copies.turn_id AND json_extract(a.value,'$.continue_context')=1
         )
     )) END
 """
