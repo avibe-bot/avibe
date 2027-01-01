@@ -29,7 +29,7 @@ async function launch(more = []) {
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker', { timeout: 20_000 });
   assert.equal(new URL(worker.url()).hostname, extensionId);
   const openPopup = async () => {
-    for (const page of context.pages()) if (page.url() === popupURL) await page.close();
+    for (const page of context.pages()) if (page.url() === popupURL || page.url().startsWith(account)) await page.close();
     const background = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
     const opened = context.waitForEvent('page', { predicate: (page) => page.url() === popupURL || page.url() === 'about:blank' });
     await background.evaluate((url) => chrome.windows.create({ url, type: 'popup', width: 400, height: 660 }), popupURL);
@@ -62,7 +62,7 @@ const refuses = async (promise, ...why) => { const error = await promise.then(()
     const button = window.page.locator('form[method="dialog"] button[type="submit"]');
     assert.equal((await button.textContent()).trim(), 'Sign in');
     assert.equal(window.loader, before.loader);
-    return { keysBefore: before.keys, keysAfter: [...new URL(window.page.url()).searchParams.keys()], loads: window.asks().length, windows: context.pages().length };
+    return { keysBefore: before.keys, keysAfter: [...new URL(window.page.url()).searchParams.keys()], step: window.step, windows: context.pages().length };
   }));
   await row('real page: closed by hand without a press, the extension says', async () => {
     const own = await begin();

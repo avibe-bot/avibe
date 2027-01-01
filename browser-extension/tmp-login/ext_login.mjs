@@ -2,9 +2,12 @@
 // "Connect". No import, no secret, no file, no output. Every error and every state is a fixed word; no address, account or
 // token of a page is returned.
 //
-// The proof: Chrome gives each loaded document one loaderId. history.replaceState keeps it, every load gives a new one, a
-// reload of the same address too. The window's main frame has loaded exactly the one redirect chain that began with the
-// extension's request, so the document that stands there at its end belongs to that request. check() asks again each time.
+// The proof has two halves, and check() asks for both again each time:
+// 1. WHERE IT CAME FROM. Chrome loads this window out of sight and shows it when its page is ready, so nobody can watch the
+//    request. But the window's own history keeps, for its one entry, the address that was asked for (userTypedURL) beside the
+//    address the redirect led to. The first has to be the extension's request, the second the page for exactly that request.
+// 2. THAT IT IS STILL THE SAME. Each loaded document has one loaderId. history.replaceState keeps it, every load gives a new
+//    one, a reload of the same address too.
 const AUTHORIZE = '/api/browser-extension/auth/authorize';
 const CONSENT = '/oauth/extension/consent';
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -67,76 +70,61 @@ function consentAddress(raw, { account, asked }) {
  * Returns { state: 'login' | 'consent', window }, or throws.
  */
 export async function openExtensionSignIn({ context, popup, account, client, extensionId, alive = () => {}, within = 15_000 }) {
-  const loads = [];
-  const note = (request) => { if (request.isNavigationRequest()) loads.push(request); };
-  const frameOf = (request) => { try { return request.frame(); } catch { return null; } };
-  const first = () => loads.filter((request) => {
-    if (request.redirectedFrom()) return false;
-    try {
-      const url = new URL(request.url());
-      return url.origin === account && url.pathname === AUTHORIZE;
-    } catch { return false; }
-  });
-  context.on('request', note);
-  const forget = () => context.off('request', note);
+  const opened = [];
+  const note = (page) => opened.push(page);
+  context.on('page', note);
   try {
     alive();
     await popup.getByRole('button', { name: 'Sign in to Avibe', exact: true }).click();
-    let page;
-    let chain;
-    for (const until = Date.now() + within; ; await pause(100)) {
+    for (const until = Date.now() + within; !opened.length; await pause(100)) {
       alive();
-      const asked = first();
-      if (asked.length > 1) fail('two_requests');
-      page = asked.length ? frameOf(asked[0])?.page() : undefined;
-      if (page && page !== popup) {
-        chain = [];
-        for (let request = asked[0]; request; request = request.redirectedTo()) chain.push(request);
-        const end = new URL(chain.at(-1).url()).pathname;
-        if (chain.length > 1 && (end === '/login' || end === CONSENT) && page.url() === chain.at(-1).url()) break;
-      }
       if (Date.now() > until) fail('no_sign_in_window');
     }
-    const asked = extensionRequest(new URL(chain[0].url()), { client, extensionId });
-    if (chain.length !== 2) fail('redirects');
-    return await new SignInWindow({ page, cdp: await context.newCDPSession(page), loads, frameOf, forget, account, client, extensionId, asked, alive }).take(2);
-  } catch (error) {
-    forget();
-    throw error;
+    const [page] = opened;
+    const own = new SignInWindow({ page, cdp: await context.newCDPSession(page), account, client, extensionId, alive });
+    await own.take(0);
+    if (opened.length !== 1) fail('two_windows');
+    return { state: own.state, window: own };
+  } finally {
+    context.off('page', note);
   }
 }
 
 class SignInWindow {
   constructor(own) { Object.assign(this, own, { byPassword: false, pressed: false }); }
 
-  /** Every document the window's main frame has asked for, redirects included. */
-  asks() { return this.loads.filter((request) => this.frameOf(request) === this.page.mainFrame()); }
-
-  async tree() {
+  /** The document that stands there, and the address that was asked for when the window came to it. */
+  async now() {
     const { frameTree } = await this.cdp.send('Page.getFrameTree');
     if (frameTree.childFrames?.length) fail('frame_inside');
-    return { loader: frameTree.frame.loaderId, url: frameTree.frame.url + (frameTree.frame.urlFragment ?? '') };
+    const { currentIndex, entries } = await this.cdp.send('Page.getNavigationHistory');
+    const url = frameTree.frame.url + (frameTree.frame.urlFragment ?? '');
+    if (currentIndex !== entries.length - 1 || entries[currentIndex].url !== url) fail('history');
+    return { loader: frameTree.frame.loaderId, url, step: currentIndex, came: entries[currentIndex].userTypedURL };
   }
 
-  /** Takes the document that stands at the end of a chain already looked at; `expected` loads and no other led to it. */
-  async take(expected) {
+  /** Takes the page the window has come to at step `step` of its history, if the extension's request led there. */
+  async take(step) {
     await this.page.waitForLoadState('domcontentloaded', { timeout: 10_000 });
-    const { loader, url } = await this.tree();
-    const state = new URL(url).pathname === CONSENT ? 'consent' : 'login';
-    if (state === 'consent') consentAddress(url, this); else loginAddress(url, this);
-    if (this.asks().length !== expected) fail('another_load');
-    Object.assign(this, { loader, state, expected });
-    return { state, window: this };
+    const now = await this.now();
+    if (now.step !== step) fail('another_load');
+    const request = extensionRequest(at(now.came, this.account, AUTHORIZE), this);
+    if (this.asked && !same(request, this.asked)) fail('another_request');
+    this.asked = request;
+    const state = new URL(now.url).pathname === CONSENT ? 'consent' : 'login';
+    if (state === 'consent') consentAddress(now.url, this); else loginAddress(now.url, this);
+    Object.assign(this, { loader: now.loader, came: now.came, state, step });
+    return { state };
   }
 
   /** The same document, the same request, no other load: throws otherwise. Call it right before every use of the page. */
   async check() {
     this.alive();
     if (this.page.isClosed()) fail('window_closed');
-    const { loader, url } = await this.tree();
-    if (loader !== this.loader) fail('another_document');
-    if (this.state === 'consent') consentAddress(url, this); else loginAddress(url, this);
-    if (this.asks().length !== this.expected) fail('another_load');
+    const now = await this.now();
+    if (now.loader !== this.loader) fail('another_document');
+    if (now.step !== this.step || now.came !== this.came) fail('another_load');
+    if (this.state === 'consent') consentAddress(now.url, this); else loginAddress(now.url, this);
     return { state: this.state };
   }
 
@@ -165,16 +153,10 @@ class SignInWindow {
     const seconds = clock();
     while (seconds() * 1000 < within) {
       this.alive();
-      if (this.page.isClosed()) {
-        this.forget();
-        return { state: 'closed', seconds: seconds() };
-      }
+      if (this.page.isClosed()) return { state: 'closed', seconds: seconds() };
       const path = new URL(this.page.url()).pathname;
       if (path === CONSENT) {
-        const chain = this.asks().slice(this.expected);
-        if (chain.length !== 2 || chain[1].redirectedFrom() !== chain[0]) fail('redirects');
-        if (!same(extensionRequest(at(chain[0].url(), this.account, AUTHORIZE), this), this.asked)) fail('another_request');
-        await this.take(this.expected + 2);
+        await this.take(this.step + 1);
         return { state: 'consent', seconds: seconds() };
       }
       if (path !== '/login' && path !== AUTHORIZE) return { state: 'elsewhere', seconds: seconds() };
@@ -206,10 +188,7 @@ class SignInWindow {
     await button.click({ noWaitAfter: true, timeout: 3_000 }).catch((error) => { if (!this.page.isClosed()) throw error; });
     while (seconds() * 1000 < within) {
       this.alive();
-      if (this.page.isClosed()) {
-        this.forget();
-        return { state: 'closed', seconds: seconds() };
-      }
+      if (this.page.isClosed()) return { state: 'closed', seconds: seconds() };
       await pause(50);
     }
     const url = new URL(this.page.url());
@@ -222,7 +201,6 @@ class SignInWindow {
 
   /** Closes the window by hand, without a press. */
   async close() {
-    this.forget();
     if (!this.page.isClosed()) await this.page.close();
     return { state: 'closed_by_hand' };
   }
