@@ -191,11 +191,11 @@ class LiveActivityService:
                 prepared = await self._joined_worker(self._prepare, row["activity_id"], pending)
                 if prepared is None:
                     continue
-                body, subscription = prepared
+                body, subscription, decision = prepared
                 # The lock is held through the bounded send, but no DB transaction is.
                 # Shield/join the worker on cancellation: a replacement publisher may not
                 # overtake a still-running HTTP request during controller shutdown.
-                await self._joined_worker(self._deliver, row["activity_id"], subscription, body)
+                await self._joined_worker(self._deliver, row["activity_id"], subscription, body, decision)
 
     @staticmethod
     async def _joined_worker(operation, *args):
@@ -226,6 +226,7 @@ class LiveActivityService:
                     subscription = store.subscription(conn, row["owner_user_key"], row["push_registration_id"])
                     if subscription is None:
                         stop_reason = "registration_unavailable"
+                decision = None
                 if stop_reason is None:
                     context = None
                     if row["owner_user_key"] != "local":
@@ -409,7 +410,7 @@ class LiveActivityService:
                 if queued["priority"] == 10 and queued["phase"] == "needsYou":
                     body["alert"] = "needsYou"
             store.update(conn, activity_id, last_timestamp=stamp, updated_at=now)
-            return body, deliverable
+            return body, deliverable, decision
 
     @staticmethod
     def _current_send(conn, activity_id, body):
@@ -422,10 +423,11 @@ class LiveActivityService:
             return row
         return None
 
-    def _deliver(self, activity_id, subscription, body):
+    def _deliver(self, activity_id, subscription, body, decision):
+        from core.web_push_notifications import delivery_held
         from storage.web_push_cutover import may_dispatch
 
-        if not may_dispatch(self.engine, subscription):
+        if not may_dispatch(self.engine, subscription) or delivery_held(decision):
             return
         now = int(self.clock())
         try:
