@@ -97,6 +97,7 @@ fn nsis_prepares_after_copy_and_fails_without_dialogs_in_unattended_modes() {
         hook.contains(r#"Rename "$INSTDIR\computer-use\cua-driver.exe" "$INSTDIR\computer-use\cua-driver.old.$1.exe""#)
     );
     assert!(hook.contains(r#"cua-driver.stale"#));
+    assert!(hook.contains("GetFileTime"));
     assert!(!hook.contains("taskkill") && !hook.contains("Stop-Process"));
     assert!(hook.contains(r#"ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --prepare-runtime' $0"#));
     assert!(hook.contains("ClearErrors") && hook.contains("${If} ${Errors}"));

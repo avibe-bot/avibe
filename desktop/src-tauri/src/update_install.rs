@@ -779,12 +779,19 @@ fn verify_windows_rollback_backup_with_command(
         return BackupVerification::Invalid;
     }
     let backup_driver = backup_cu_dir.join("cua-driver.exe");
-    let current_driver = current_dir.join("computer-use").join("cua-driver.exe");
-    let need_driver =
-        std::fs::symlink_metadata(&backup_driver).is_ok() || std::fs::symlink_metadata(&current_driver).is_ok();
-    if need_driver && !is_real_windows_entry(&backup_driver, false) {
-        return BackupVerification::Invalid;
-    }
+    // Computer Use is optional (e.g. antivirus may have removed the old driver
+    // before the update): absence in the backup never blocks rollback, while any
+    // entry present at backup_driver must be a real, signed executable.
+    let verify_backup_driver = match std::fs::symlink_metadata(&backup_driver) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) => {
+            if !is_real_windows_entry(&backup_driver, false) {
+                return BackupVerification::Invalid;
+            }
+            true
+        }
+        Err(_) => return BackupVerification::Invalid,
+    };
     // Fail-closed Authenticode verification pinned to our publisher SimpleName +
     // code-signing EKU (no issuer/expiry/thumbprint pin so certificate rotation works).
     // Exit 2 distinguishes a completed negative verification from a runtime/module
@@ -818,7 +825,7 @@ fn verify_windows_rollback_backup_with_command(
         .env("AVIBE_RB_VERSION", expected_version)
         .env(
             "AVIBE_RB_BACKUP_DRIVER",
-            if need_driver {
+            if verify_backup_driver {
                 strip_windows_verbatim(&backup_driver.to_string_lossy())
             } else {
                 String::new()
@@ -1345,6 +1352,39 @@ mod tests {
                 "3.2.15",
                 Some(payload_sha),
                 std::process::Command::new(&invalid_script),
+            ),
+            BackupVerification::Invalid
+        );
+        // Absence of optional cua-driver.exe in the backup does not block rollback even when the
+        // new app has one; AVIBE_RB_BACKUP_DRIVER stays empty until a backup driver actually exists.
+        std::fs::create_dir_all(current_dir.join("computer-use")).unwrap();
+        std::fs::write(current_dir.join("computer-use/cua-driver.exe"), b"new-driver").unwrap();
+        let ok_if_no_driver = root.path().join("ok-if-no-driver.cmd");
+        std::fs::write(
+            &ok_if_no_driver,
+            "@if defined AVIBE_RB_BACKUP_DRIVER (if not \"%AVIBE_RB_BACKUP_DRIVER%\"==\"\" exit /b 2)\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&ok_if_no_driver),
+            ),
+            BackupVerification::Valid
+        );
+        // Once a driver file exists in the backup, it must be passed to Authenticode verification.
+        std::fs::create_dir_all(backup_dir.join("computer-use")).unwrap();
+        std::fs::write(backup_dir.join("computer-use/cua-driver.exe"), b"backup-driver").unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&ok_if_no_driver),
             ),
             BackupVerification::Invalid
         );

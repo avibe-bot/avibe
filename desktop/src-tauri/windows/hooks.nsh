@@ -8,12 +8,16 @@ LangString AvibeRuntimePrepareFailed 2052 "无法准备 Avibe Runtime。请重�
 
 Var AvibeRenamedDriver
 Var AvibeDriverBlocked
+Var AvibeDriverTimeHi
+Var AvibeDriverTimeLo
 
 !macro NSIS_HOOK_PREINSTALL
   Push $0
   Push $1
   StrCpy $AvibeRenamedDriver ""
   StrCpy $AvibeDriverBlocked 0
+  StrCpy $AvibeDriverTimeHi ""
+  StrCpy $AvibeDriverTimeLo ""
   Delete "$INSTDIR\computer-use\cua-driver.old.*.exe"
   ${If} ${FileExists} "$INSTDIR\computer-use\cua-driver.exe"
     StrCpy $1 0
@@ -45,6 +49,12 @@ Var AvibeDriverBlocked
     ${EndIf}
     ${If} ${FileExists} "$INSTDIR\computer-use\cua-driver.exe"
       StrCpy $AvibeDriverBlocked 1
+      ClearErrors
+      GetFileTime "$INSTDIR\computer-use\cua-driver.exe" $AvibeDriverTimeHi $AvibeDriverTimeLo
+      ${If} ${Errors}
+        StrCpy $AvibeDriverTimeHi ""
+        StrCpy $AvibeDriverTimeLo ""
+      ${EndIf}
     ${EndIf}
   ${EndIf}
   ClearErrors
@@ -56,6 +66,20 @@ Var AvibeDriverBlocked
   Push $0
   Push $1
   StrCpy $AvibeRenamedDriver ""
+  ${If} $AvibeDriverBlocked == 1
+    ${IfNot} ${FileExists} "$INSTDIR\computer-use\cua-driver.exe"
+      StrCpy $AvibeDriverBlocked 0
+    ${ElseIf} $AvibeDriverTimeHi != ""
+      ClearErrors
+      GetFileTime "$INSTDIR\computer-use\cua-driver.exe" $0 $1
+      ${IfNot} ${Errors}
+        ${If} $0 != $AvibeDriverTimeHi
+        ${OrIf} $1 != $AvibeDriverTimeLo
+          StrCpy $AvibeDriverBlocked 0
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} $AvibeDriverBlocked == 1
     ClearErrors
     FileOpen $1 "$INSTDIR\computer-use\cua-driver.stale" w
