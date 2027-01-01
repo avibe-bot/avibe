@@ -286,6 +286,12 @@ def _visible_action(action):
     return proxy
 
 
+def _visible_actions(actions):
+    """Without subcommands of which none is to be seen: ``{}`` tells nobody anything."""
+    shown = [_visible_action(action) for action in actions]
+    return [action for action in shown if not isinstance(action, argparse._SubParsersAction) or action._choices_actions]
+
+
 class VibeArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.error_help_command = kwargs.pop("error_help_command", None)
@@ -307,7 +313,7 @@ class VibeArgumentParser(argparse.ArgumentParser):
         formatter = self._get_formatter()
         formatter.add_usage(
             self.usage,
-            [_visible_action(action) for action in self._actions],
+            _visible_actions(self._actions),
             self._mutually_exclusive_groups,
         )
         return formatter.format_help()
@@ -320,14 +326,14 @@ class VibeArgumentParser(argparse.ArgumentParser):
         formatter = self._get_formatter()
         formatter.add_usage(
             self.usage,
-            [_visible_action(action) for action in self._actions],
+            _visible_actions(self._actions),
             self._mutually_exclusive_groups,
         )
         formatter.add_text(self.description)
         for action_group in self._action_groups:
             formatter.start_section(action_group.title)
             formatter.add_text(action_group.description)
-            formatter.add_arguments([_visible_action(action) for action in action_group._group_actions])
+            formatter.add_arguments(_visible_actions(action_group._group_actions))
             formatter.end_section()
         formatter.add_text(self.epilog)
         return formatter.format_help()
@@ -2763,7 +2769,7 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
             file=sys.stderr,
         )
         raise SystemExit(1)
-    human = flag in {"--message-file", "--title", "who set", "who set --when"}
+    human = flag in {"--message-file", "--title"}
     if path != "-":
         if not human:
             return Path(path).read_text(encoding="utf-8")
@@ -4871,122 +4877,32 @@ def _who_not_found(exc: Exception, args) -> str | None:
     return None
 
 
+#: For whoever remembers it. Since 3.3.0 every program writes the slip, and the line others see is made of that (the owner, 2026-12-29).
+WHO_SET_IS_GONE = "Not set: `vibe who set` is gone. Others see what stands under `doing` in your closing slip, the JSON object that ends your Turn."
+
+
 def cmd_who(args) -> int:
-    from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import cmd_who_friend, cmd_who_label, render
+    from core.services.who import WhoNotFound
+    from vibe.who_output import cmd_who_friend, cmd_who_label
 
     if args.who_command in ('add', 'remove'):
         return cmd_who_friend(args)
+    if args.who_command == 'set':
+        print(WHO_SET_IS_GONE, file=sys.stderr)
+        return 1
     if getattr(args, 'label', None) or getattr(args, 'unlabel', None):
         return cmd_who_label(args)
-    setting = args.who_command == 'set'
-    help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
-        if not setting:
-            is_json, data = _who_read_result(args)
-            if is_json:
-                print(_json_text(data, stream=sys.stdout))
-            else:
-                print(data)
-            return 0
-        caller_context = caller_context_from_env()
-        caller = _default_session_id_from_caller(caller_context)
-        target = args.session_id
-        now = datetime.now(timezone.utc)
-        setting_when = getattr(args, "when", None) is not None
-        if target or args.bot or args.all or getattr(args, "q", None):
-            raise ValueError('vibe who set writes only the caller Session\'s own line.')
-        if not caller:
-            if setting_when:
-                print("This needs a Session: run it from inside one.", file=sys.stderr)
-                return 1
-            raise TaskCliError(
-                'vibe who set requires an Avibe Agent caller Session.',
-                code='missing_caller_session',
-                hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
-                help_command='vibe who set --help',
-            )
-        target = caller
-        if setting_when:
-            when_line = args.when
-            if when_line == '-':
-                when_line = _read_utf8_input('-', flag='who set --when').removesuffix('\n').removesuffix('\r')
-            from core.services import who as who_service
-
-            set_when_fn = getattr(who_service, "set_when", None)
-            if not callable(set_when_fn):
-                raise TaskCliError(
-                    "This Avibe does not support `vibe who set --when` yet.",
-                    code="unsupported_operation",
-                    help_command=help_command,
-                )
-            engine = _open_session_engine(read_only=False)
-            try:
-                try:
-                    with engine.begin() as conn:
-                        set_when_fn(conn, target, when_line)
-                except ValueError as exc:
-                    if str(exc) == "invalid_when":
-                        raise ValueError(
-                            "Keep --when to one line of at most 200 characters, with ordinary spaces and no tabs or joined emoji, or empty to remove it."
-                        ) from exc
-                    raise
-                except LookupError as exc:
-                    raise WhoNotFound(f"No Session {target}.") from exc
-                with engine.connect() as conn:
-                    conn.exec_driver_sql("BEGIN")
-                    payload = Roster(conn, None, now).snapshot(
-                        session_id=target, handle=args.bot, all_rows=args.all)
-            finally:
-                engine.dispose()
-            if args.json:
-                _print_cli_payload('who', **payload)
-            else:
-                print(render(payload))
-            return 0
-        line = None if args.clear else args.line or ''
-        if line == '-':
-            line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
-
-        engine = _open_session_engine(read_only=False)
-        try:
-            handle = None
-            changed = False
-            with engine.begin() as conn:
-                handle = bot_handle_for_session(conn, target)
-                if handle:
-                    reserve_write_lock(conn)
-                    if visible_bot_session_agent_id(conn, target):
-                        previous = conn.exec_driver_sql(
-                            "SELECT line FROM session_who_lines WHERE session_id=?", (target,)
-                        ).scalar()
-                        changed = previous != (line.strip() if line is not None else None)
-                set_line(conn, target, line, now)
-            if changed:
-                publish_bots_changed(handle, order_only=True)
-            with engine.connect() as conn:
-                # sqlite3 does not begin a read transaction for a bare SELECT.
-                # Pin one snapshot before even the Bot lookup, through ranking and
-                # row assembly. Closing the connection releases it before rendering.
-                conn.exec_driver_sql("BEGIN")
-                payload = Roster(conn, None, now).snapshot(
-                    session_id=target, handle=args.bot, all_rows=args.all)
-        finally:
-            engine.dispose()
-        if args.json:
-            _print_cli_payload('who', **payload)
-        else:
-            print(render(payload))
+        is_json, data = _who_read_result(args)
+        print(_json_text(data, stream=sys.stdout) if is_json else data)
         return 0
     except Exception as exc:
-        if not setting and (sentence := _who_not_found(exc, args)):
+        if sentence := _who_not_found(exc, args):
             print(sentence, file=sys.stderr)
             return 1
         if isinstance(exc, WhoNotFound):
             exc = TaskCliError(str(exc), code='not_found')
-        _print_task_error(exc, help_command=help_command)
+        _print_task_error(exc, help_command='vibe who --help')
         return 1
 
 
@@ -13642,27 +13558,39 @@ def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, 
     observed = desktop_update_controller_instance_sync()
     check_instance(observed)
     issued = data.get("issued_unix")
-    if (observed != instance or data.get("lease_confirmed") is not True
-            or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
+    if (observed != instance or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
         _log_desktop_update_unconfirmed()
         return None
     options = {"runtime_id": runtime_id, "holder": holder, "instance": instance}
-    renewed, matched = desktop_update_handoff_sync("renew", token, **options)
-    check_instance(matched)
-    check_instance(desktop_update_controller_instance_sync())
-    if renewed == Status.CONFIRMED:
-        return None
-    if renewed == Status.REFUSED and matched == instance:
-        # A cold launch may have lost its lease. Start one fresh grace only on
-        # the original Controller, and only if it could answer the renew.
+    if data.get("lease_confirmed") is True:
+        renewed, matched = desktop_update_handoff_sync("renew", token, **options)
+        check_instance(matched)
+        check_instance(desktop_update_controller_instance_sync())
+        if renewed == Status.CONFIRMED:
+            return None
+        if renewed != Status.REFUSED or matched != instance:
+            _log_desktop_update_unconfirmed()
+            return None
+        # The existing lease disappeared. Only the original answering peer
+        # may accept a new attempt.
         token = str(uuid4())
+    elif data.get("prepare_at_cut") is not True:
+        _log_desktop_update_unconfirmed()
+        return None
+    # A verified Windows install reaches here with an identity pin, not a
+    # lease. The existing prepare bounds grace for all work admitted so far.
+    confirmed = False
+    try:
         prepared, matched = desktop_update_handoff_sync("prepare", token, **options)
         check_instance(matched)
-        if prepared == Status.CONFIRMED:
-            check_instance(desktop_update_controller_instance_sync())
-            return token, holder, instance
-        desktop_update_handoff_sync("abort", token, **options)
         check_instance(desktop_update_controller_instance_sync())
+        if prepared == Status.CONFIRMED:
+            confirmed = True
+            return token, holder, instance
+    finally:
+        if not confirmed:
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                desktop_update_handoff_sync("abort", token, **options)
     _log_desktop_update_unconfirmed()
     return None
 
@@ -18112,13 +18040,8 @@ def build_parser(*, account_browser: bool = False):
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
     _add_json_flag(who)
     who_commands = who.add_subparsers(dest='who_command')
-    who_set = who_commands.add_parser('set', help="Write this Session's own line",
-                                      error_help_command='vibe who set --help')
-    own = who_set.add_mutually_exclusive_group()
-    own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
-    own.add_argument('--clear', action='store_true', help='Remove the own line')
-    own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
-    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+    who_set = who_commands.add_parser('set', add_help=False)
+    who_set.parse_known_args = lambda args=None, namespace=None: (namespace or argparse.Namespace(), [])  # Whatever stands behind it.
     who_add = who_commands.add_parser(
         'add',
         help='Propose a friend on another Avibe to your user.',
@@ -18134,6 +18057,7 @@ def build_parser(*, account_browser: bool = False):
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
     from vibe import cli_send as _cli_send
 
+    _hide_subcommands(who_commands, 'set')
     _hide_subcommands(who_commands, 'add', 'remove', when=lambda: not _cli_send.caller_has_mailbox())
 
     who_read = VibeArgumentParser(
@@ -18156,8 +18080,6 @@ def build_parser(*, account_browser: bool = False):
 
     def _who_parse_known_args(args=None, namespace=None):
         tokens = list(args or ())
-        if '-h' in tokens or '--help' in tokens:
-            return _who_base_parse(tokens, namespace)
         skip_next = False
         first_pos = None
         for tok in tokens:
@@ -18173,6 +18095,8 @@ def build_parser(*, account_browser: bool = False):
             break
         if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
+        if '-h' in tokens or '--help' in tokens:  # Also behind an address, which is none of its subcommands.
+            return _who_base_parse(['--help'], namespace)
         return who_read.parse_known_args(tokens, namespace)
 
     who.parse_known_args = _who_parse_known_args
@@ -20310,7 +20234,7 @@ def _desktop_update_drain(argv: list[str]) -> int:
 
         if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
             return 3
-        if len(argv) not in (4, 5, 6) or argv[0] not in {"prepare", "renew", "abort"}:
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"identify", "prepare", "renew", "abort"}:
             return 3
         operation, token, expected_runtime_id, holder, *rest = argv
         instance = rest[0] if rest else None
@@ -20320,13 +20244,27 @@ def _desktop_update_drain(argv: list[str]) -> int:
                 return 3
         except ValueError:
             return 3
-        if (operation == "prepare" and rest) or (operation != "prepare" and not instance):
+        if (operation in {"identify", "prepare"} and rest) or (operation in {"renew", "abort"} and not instance):
             return 3
         if next_holder is not None and operation != "renew":
             return 3
         if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
             return 3
         from vibe import internal_client
+
+        if operation == "identify":
+            from vibe import runtime
+
+            # A descriptor alone is not proof of an owner. The same live
+            # service-lock process must bracket the read, with no mutating IPC.
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            generation = internal_client.desktop_update_controller_instance_sync()
+            if owner is None or generation is None:
+                return 5
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            # If the owner moved, keep the original pin for refusal at the
+            # cut but do not authorize a fresh grace period.
+            return 0 if runtime.desktop_update_controller_owner(expected_runtime_id) == owner else 5
 
         helper = getattr(internal_client, "desktop_update_handoff_sync", None)
         if helper is None:

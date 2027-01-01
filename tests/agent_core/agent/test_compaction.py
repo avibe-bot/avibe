@@ -1721,6 +1721,8 @@ async def test_a_checkpoint_turn_that_replies_with_a_meta_note_fails_after_its_o
     (audit,) = [payload for _, _, payload in agent.store.audits]  # the checkpoint-turn audits
     assert audit["outcome"] == "failed" and audit["repair"] == NO_BLOCK
     assert json.dumps(audit["messages"], ensure_ascii=False).count(_E2E_NOTE) == 2
+    # Those are not stored. The beginning of each refused reply is.
+    assert audit["refused"] == [{"text": _E2E_NOTE[:300], "characters": len(_E2E_NOTE)}] * 2
     # The denial told the model where its files and its now belong; the repair named what was missing.
     denied = model.checkpoint_requests[1].messages[-1]
     assert "Write your now as your reply text" in denied.content[0].text

@@ -315,7 +315,7 @@ export type BotCard = {
   session_id: string;
   /** Interruption sentence (`null` under the current server contract). */
   when?: null;
-  /** Partner's own status line (`vibe who set`). Absent when not permitted or not known. */
+  /** Partner's own status line (out of its closing slip). Absent when not permitted or not known. */
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
   line_set_at?: string | null;

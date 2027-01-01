@@ -841,27 +841,32 @@ describe('ChatPage optimistic send', () => {
   });
 
   it('keeps a message the server holds until it can hand it over in the chat, and never in the queue', async () => {
-    await openChat();
-    const { post, result } = send('while nobody is there');
-    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
-    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
-    await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
-    await act(async () => result);
-    // Shown once, and as a row of the chat: the queue strip draws none of its own.
-    const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
-    expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
-    expect(rows()).toHaveLength(1);
-    // Nothing works on it yet.
-    expect(mocks.composer!.busy).toBe(false);
-    await new Promise((done) => setTimeout(done, 5_200));
-    expect([rows().length, eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([1, ['while nobody is there'], null]);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await openChat();
+      const { post, result } = send('while nobody is there');
+      const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
+      mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+      await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
+      await act(async () => result);
+      // Shown once, and as a row of the chat: the queue strip draws none of its own.
+      const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
+      expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
+      expect(rows()).toHaveLength(1);
+      // Nothing works on it yet; advance past the 5s unconfirmed window deterministically.
+      expect(mocks.composer!.busy).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+      expect([rows().length, eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([1, ['while nobody is there'], null]);
 
-    // Handed over: the row it becomes takes its place, also before the queue is read again.
-    act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
-    expect(document.querySelector('[data-undelivered]')).toBeNull();
-  }, 12_000);
+      // Handed over: the row it becomes takes its place, also before the queue is read again.
+      act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
+      expect(rows()).toHaveLength(1);
+      expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
+      expect(document.querySelector('[data-undelivered]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   // Owner, 2026-12-30: it queues, and he is not to notice.
   it('keeps a message that met a Turn just ending in the chat, and never in the queue', async () => {

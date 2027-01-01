@@ -17,7 +17,7 @@ use avibe_runtime_host::computer_use::{
     COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_STATE_FILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE_MARKER,
 };
 use avibe_runtime_host::computer_use_windows::{interactive_session, require_ordinary_user, verify_owned_pipe};
-use avibe_runtime_host::LoopbackOrigin;
+use avibe_runtime_host::{BootstrapLog, LoopbackOrigin, BOOTSTRAP_LOG_NAME};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -161,8 +161,19 @@ impl Paths {
             snapshot: resources.join("tools-windows-v0.31.0.json"),
         })
     }
+    fn driver_issue(&self) -> Option<&'static str> {
+        let stale = self.driver.with_file_name("cua-driver.stale");
+        match std::fs::symlink_metadata(&stale) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Some("stale"),
+        }
+        if !self.driver.is_file() {
+            return Some("missing");
+        }
+        None
+    }
     fn assets_valid(&self, profile: ToolProfile) -> bool {
-        self.driver.is_file()
+        self.driver_issue().is_none()
             && profile.assets_valid(
                 &profile.asset_path(&self.policy),
                 &profile.asset_path(&self.snapshot),
@@ -203,6 +214,8 @@ struct RuntimeState {
     endpoint: PathBuf,
     profile: ToolProfile,
     assets_valid: bool,
+    diagnostics: BootstrapLog,
+    logged_driver_issue: Option<&'static str>,
     retry_start: bool,
     pending_off: bool,
     started: Instant,
@@ -221,12 +234,21 @@ impl RuntimeState {
         // A non-ready startup record uses the released pair until the Runtime
         // answers. A missing unselected pair must not latch an asset error.
         let profile = ToolProfile::Legacy;
+        let diagnostics = BootstrapLog::at(app.path().app_local_data_dir()?.join(BOOTSTRAP_LOG_NAME));
+        let driver_issue = paths.driver_issue();
+        if let Some(reason) = driver_issue {
+            diagnostics.record("computer-use.driver-unavailable", &[("reason", reason.to_owned())]);
+        }
         let assets_valid = paths.assets_valid(profile);
         let mut lifecycle = match &stored {
             StoredComputerUseState::Current(record) => ComputerUseLifecycle::from_record(record),
             _ => ComputerUseLifecycle::off(),
         };
-        lifecycle.recover_on_launch();
+        if driver_issue.is_some() && lifecycle.enabled() {
+            lifecycle.set_error("assets_invalid");
+        } else {
+            lifecycle.recover_on_launch();
+        }
         view.lock().expect("computer-use view").invalid_state = matches!(stored, StoredComputerUseState::Invalid(_));
         let state = Self {
             app,
@@ -244,6 +266,8 @@ impl RuntimeState {
             endpoint: PathBuf::new(),
             profile,
             assets_valid,
+            diagnostics,
+            logged_driver_issue: driver_issue,
             retry_start: false,
             pending_off: false,
             started: Instant::now(),
@@ -331,6 +355,17 @@ impl RuntimeState {
         self.apply_state(directive).await
     }
 
+    fn sync_driver_issue(&mut self) {
+        let issue = self.paths.driver_issue();
+        if issue != self.logged_driver_issue {
+            self.logged_driver_issue = issue;
+            if let Some(reason) = issue {
+                self.diagnostics
+                    .record("computer-use.driver-unavailable", &[("reason", reason.to_owned())]);
+            }
+        }
+    }
+
     async fn reprobe(&mut self) {
         let Some(origin) = &self.origin else { return };
         let probe = probe_capabilities(origin).await;
@@ -352,10 +387,13 @@ impl RuntimeState {
         };
         let changed = self.profile != profile;
         self.profile = profile;
+        self.sync_driver_issue();
         self.assets_valid = self.paths.assets_valid(profile);
         if !self.assets_valid {
             self.retry_start = false;
-            let fail = self.lifecycle.enabled() && self.lifecycle.phase() != ComputerUsePhase::Error;
+            let fail = self.lifecycle.enabled()
+                && (self.lifecycle.phase() != ComputerUsePhase::Error
+                    || self.lifecycle.reason() != Some("assets_invalid"));
             if fail {
                 self.lifecycle.set_error("assets_invalid");
             }

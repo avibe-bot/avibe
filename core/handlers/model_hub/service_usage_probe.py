@@ -663,6 +663,7 @@ class _ModelHubUsageAndProbeMixin:
             if stopping.is_set():
                 return
             await self._restore_readable_credentials_logged()
+            await self._show_ended_sign_ins()
             await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
 

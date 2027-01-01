@@ -1350,7 +1350,7 @@ const PetSurface: React.FC = () => {
               <Button variant="link" size="sm" className="px-0" onClick={() => void petBridge.open('avibe://settings')}>{t('pet.openInAvibe')}</Button>
             </div>
           ) : null}
-          {inputShown && <div ref={inputAreaRef}>{voice.busy ? <Marquee text={voice.finishing ? '' : voice.preview} listeningLabel={t(voice.finishing ? 'pet.voice.finishing' : 'pet.voice.listening')} /> : (
+          {inputShown && <div ref={inputAreaRef}>{voice.busy ? <Marquee text={voice.finishing || voice.weakConnection ? '' : voice.preview} listeningLabel={t(voice.finishing ? 'pet.voice.finishing' : voice.weakConnection ? 'voice.weakConnection' : 'pet.voice.listening')} /> : (
           <>
           {voice.error && <p className="pet-mini-input-note" role="status">{t(`pet.voice.${voice.error}`)}</p>}
           <PetComposerInput
@@ -1503,6 +1503,7 @@ function useHitRegions(rootRef: React.RefObject<HTMLDivElement | null>, epoch?: 
 function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCaptureEnd }: { enabled: boolean; epoch: PetSurfaceEpoch; draft: string; keepTarget: string | null; onOpenComposer: (text?: string) => void; onCaptureEnd: () => void }) {
   const [asr, setAsr] = useState<{ epoch: PetSurfaceEpoch; enabled: boolean; available: boolean; checked: boolean; maxFileBytes?: number; allowed?: boolean }>({ epoch, enabled, available: false, checked: false });
   const [preview, setPreview] = useState('');
+  const [weakConnection, setWeakConnection] = useState(false);
   const [listening, setListening] = useState(false);
   // Stop has been requested; capture and cleanup still run until `done`.
   const [finishing, setFinishing] = useState(false);
@@ -1589,6 +1590,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
         maxFileBytes: asrForEpoch.maxFileBytes,
         ...(useNativeCapture ? { nativeCapture: true } : {}),
         onPreview: (text) => { if (epoch.isCurrent() && desktopVoiceLock.current(lockToken) && captureRef.current === capture) setPreview(text); },
+        onWeakConnection: (weak) => { if (epoch.isCurrent() && desktopVoiceLock.current(lockToken) && captureRef.current === capture) setWeakConnection(weak); },
         ...(keepTarget ? { keep: { target: keepTarget, intent: 'insert' as const } } : {}),
       }),
       ending: false,
@@ -1601,12 +1603,13 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
       if (captureRef.current === capture) {
         captureRef.current = null;
         onCaptureEnd();
-        setListening(false); setFinishing(false); setPreview('');
+        setListening(false); setFinishing(false); setPreview(''); setWeakConnection(false);
       }
       capture.dictation.abort();
     });
     setListening(true);
     setFinishing(false);
+    setWeakConnection(false);
     setError(null);
     const settle = () => {
       if (captureRef.current !== capture || !epoch.isCurrent() || !desktopVoiceLock.current(lockToken)) return false;
@@ -1615,6 +1618,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
       setListening(false);
       setFinishing(false);
       setPreview('');
+      setWeakConnection(false);
       return !capture.cancelled;
     };
     // Whichever of start/done rejects first settles; the other is a no-op.
@@ -1659,6 +1663,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
     setListening(false);
     setFinishing(false);
     setPreview('');
+    setWeakConnection(false);
   }, [epoch, enabled, onCaptureEnd]);
   useEffect(() => () => setError(null), [epoch, enabled]);
   return {
@@ -1668,6 +1673,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
     finishing,
     busy: listening || finishing,
     preview,
+    weakConnection,
     error,
     clearError,
     start,

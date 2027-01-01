@@ -1191,6 +1191,8 @@ async def test_adapter_maps_vendor_statuses_to_sanitized_quota_failures(response
         await adapter.subscription_quota("src_claude", "anthropic", "cred_a")
     assert caught.value.reason == reason
     assert caught.value.retry_after_seconds == retry_after
+    # A 403 can mean the region as well: only a 401 says that this sign-in is refused.
+    assert caught.value.unauthorized is (response["status_code"] == 401)
 
 
 async def test_adapter_honours_a_future_http_date_retry_after():

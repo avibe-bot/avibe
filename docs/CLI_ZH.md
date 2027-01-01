@@ -120,22 +120,13 @@ vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Sess
 vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
 vibe who qa@harbor --label Client --unlabel Friend   # 给联系人加一个标签、去掉另一个；伙伴（product）同样
-vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
-vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
-Waiting for `vibe agent run` reviewers on PR 4539
-MSG_END
-vibe who set --clear
-vibe who set --when - <<'MSG_END'                  # 告诉别人何时应唤醒本 Session、何时消息可稍后再看（最多 200 字，空文本清除）
-now if something is broken, else later
-MSG_END
 ```
 
-`doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
+`doing:` 是 Session 最近自己写的那一行，取自它每个 Turn 结尾收尾单里的 `doing`；没写过，或者已经过时，就显示 `last asked:`（单行、
 截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
 改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
-的方式脱敏。若 Session 或伙伴设置了 `--when` 提示卡，按显式地址查询时（`vibe who ADDRESS`、
-`--bot`、`--session-id` 或 `ADDRESS/NUMBER`）会显示 `when:` 行；列表视图和 `--q` 搜索不显示。
+的方式脱敏。
 
 `--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
 id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
@@ -148,8 +139,8 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 `waiting_on` 和 `others`；`bots` 和 `sessions`（含 `yours`、`live`、`recent_6h`、`recent`）
 只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带 `backend`。
 
-`vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
-伙伴命令一样，`vibe who` 对管理这台 Avibe 的人开放。
+和其他伙伴命令一样，`vibe who` 对管理这台 Avibe 的人开放。`vibe who set` 已经取消：它什么都不改，
+只说明这一行现在从哪里来。
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
@@ -871,8 +862,7 @@ MSG_END
   这样的事，仍可使用；只有不在任何 Session 里的脚本还用它说明自己不等最后的回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
-  下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
+  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
   5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe send --withdraw ADDRESS/NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
@@ -1035,8 +1025,7 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe agent models <agent>` 会列出可用的值。
 
 命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
-`session_id`、`scope_id` 和 `visibility`。若接收方设置了 `--when`
-提示卡，本 Session 首次发给它以及该提示卡变更后的首次发送会在 `run` 对象中包含 `when`。如果当前 Session 发给该接收方的
+`session_id`、`scope_id` 和 `visibility`。如果当前 Session 发给该接收方的
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。
 
 结果是一条消息：新 Session 的输入会告诉它，做完了、需要决定、或者有问题改变了计划时，用

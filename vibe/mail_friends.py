@@ -10,7 +10,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_asks, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
+from core import mail, mail_asks, mail_faces, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
@@ -146,7 +146,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     is_owner = context.is_instance_owner
     if action == "own" and not is_owner:
         raise InstanceAuthorizationError("owner")
-    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file", "threads", "thread")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file", "face", "threads", "thread")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
@@ -229,6 +229,9 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             if action == "file":
                 settings.validate(action, data)
                 return mail_list.file(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
+            if action == "face":
+                settings.validate(action, data)
+                return dict(png=mail_faces.picture(conn, book.scope, data["id"]))
             if action == "read":
                 settings.validate(action, data)
                 return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))

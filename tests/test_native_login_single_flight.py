@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -73,6 +75,277 @@ class _Controller:
 
     def _get_lang(self) -> str:
         return "en"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["cwd", "settings", "cli", "backup"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_silent_claude_login_does_not_hold_another_chat_or_resume_late(
+    tmp_path, monkeypatch, guard_loop_folders, blocked, cancel,
+):
+    """AUTH-SETUP-216: exercise startup before the first irreversible operation."""
+    from modules import claude_sdk_compat
+    from vibe import claude_config
+
+    project = tmp_path / 'offline'
+    home = tmp_path / 'claude'
+    home.mkdir()
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(home))
+    monkeypatch.setattr(claude_sdk_compat, 'CLAUDE_SDK_AVAILABLE', True)
+    settings = home / 'settings.json'
+    original = '{"env":{"ANTHROPIC_BASE_URL":"https://relay.invalid"}}'
+    settings.write_text(original)
+    controller = _Controller()
+    controller.session_handler = SimpleNamespace(get_working_path=lambda _: str(project))
+    service = AgentAuthService(controller)
+    service._run_utility_command = AsyncMock(return_value=(True, None))
+    client = AsyncMock()
+    monkeypatch.setattr(claude_sdk_compat, 'ClaudeSDKClient', lambda **kwargs: client)
+    service._send_claude_control_request = AsyncMock(return_value={})
+    guard_loop_folders(project, home)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    workers = []
+    target, name = {
+        'cwd': (os.path, 'exists'), 'cli': (service, '_get_cli_binary'),
+        'backup': (claude_config, 'read_claude_oauth_settings_backup'),
+        'settings': (claude_config, 'read_claude_settings_env'),
+    }[blocked]
+    original_read = getattr(target, name)
+
+    def stall(*args, **kwargs):
+        if blocked != 'cwd' or args[0] == str(project):
+            workers.append(threading.current_thread())
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(8)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, stall)
+    context = MessageContext(user_id='u', channel_id='stalled')
+
+    async def start():
+        await service.start_setup(context, backend='claude', force_reset=True, claude_login_method='console')
+
+    task = asyncio.create_task(start())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert workers[0] is not threading.current_thread() and workers[0].daemon
+        # A different conversation can still request the ordinary login choices.
+        other = MessageContext(user_id='someone', channel_id='healthy')
+        await asyncio.wait_for(service.start_setup(other, backend='claude'), 2)
+        assert not task.done() and len(controller.im_client.sent) == 2
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        else:
+            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(asyncio.gather(*(start() for _ in range(4))), 2)
+            assert controller.im_client.sent.count(service._t('error.folder_silent')) == 5
+        assert len(workers) == 1 and workers[0].is_alive()
+        assert not service._flows_by_id
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        for worker in workers:
+            if worker is not threading.current_thread() and worker.name == 'folder-read':
+                await asyncio.to_thread(worker.join, 2)
+    assert not workers[0].is_alive()
+    service._run_utility_command.assert_not_called()
+    client.connect.assert_not_called()
+    assert not service._flows_by_id and not project.exists()
+    assert settings.read_text() == original and not claude_config.get_claude_oauth_settings_backup_path().exists()
+    lease = await service._acquire_native_lease('claude')
+    lease.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["web_config", "before_clear", "verify"])
+@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+async def test_web_claude_login_drops_late_inputs(tmp_path, monkeypatch, guard_loop_folders, stage, ending):
+    """Even the timeout response must not re-enter a disk-backed Web config."""
+    from modules import claude_sdk_compat
+    from vibe import claude_config
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    monkeypatch.setattr(claude_sdk_compat, "CLAUDE_SDK_AVAILABLE", True)
+    settings = home / "settings.json"
+    original = '{"env":{"ANTHROPIC_BASE_URL":"https://relay.invalid"}}'
+    settings.write_text(original)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    workers = []
+
+    def block():
+        workers.append(threading.current_thread())
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(8)
+
+    class WebController:
+        @property
+        def config(self):
+            if stage == "web_config":
+                block()
+            return SimpleNamespace(claude=SimpleNamespace(cli_path="claude"), language="en")
+
+    service = AgentAuthService(WebController())
+    guard_loop_folders(home)
+    original_read = claude_config.read_claude_settings_env
+
+    def read_settings():
+        block()
+        return original_read()
+
+    if stage != "web_config":
+        monkeypatch.setattr(claude_config, "read_claude_settings_env", read_settings)
+    prepare = AsyncMock()
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    client = _synthetic_claude_client()
+    client.connect = AsyncMock()
+    monkeypatch.setattr(claude_sdk_compat, "ClaudeSDKClient", lambda **_: client)
+    service._send_claude_control_request = AsyncMock(return_value={})
+    flow = WebAuthFlow(flow_id="waiting", backend="claude", claude_client=client)
+    if stage == "verify":
+        action = service._wait_for_claude_completion_web(flow)
+    else:
+        action = service.start_web_setup(
+            "claude", force_reset=stage == "web_config", on_irreversible_start=prepare,
+        )
+    task = asyncio.create_task(action)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert workers[0].daemon and workers[0] is not threading.current_thread()
+        assert service.get_web_flow_status("another")["error"] == "flow_not_found"
+        if ending == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        else:
+            result = await asyncio.wait_for(task, 5)
+            if stage != "verify":
+                flow = result
+            assert flow.state == "failed" and flow.error == service._web_folder_error()
+        assert len(workers) == 1 and workers[0].is_alive()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if workers and workers[0].name == "folder-read":
+            await asyncio.to_thread(workers[0].join, 2)
+    assert not workers[0].is_alive()
+    assert not service._claude_oauth_batch and flow.state != "success"
+    assert settings.read_text() == original and not claude_config.get_claude_oauth_settings_backup_path().exists()
+    prepare.assert_not_called()
+    spawn.assert_not_called()
+    client.connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_silent_verification_reports_before_owned_rollback_then_accepts_retry(tmp_path, monkeypatch):
+    from core.folder_health import FolderTimeout
+    from vibe import claude_config
+
+    home = tmp_path / "profile"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    backup = {"ANTHROPIC_BASE_URL": "https://relay.invalid"}
+    claude_config.restore_claude_settings_env(backup)
+    controller = _Controller()
+    service = AgentAuthService(controller)
+    lease = await service._acquire_native_lease("claude")
+    attempt = await service._begin_claude_oauth_attempt()
+    flow = WebAuthFlow(flow_id="verifying", backend="claude", native_lease=lease,
+                       claude_client=_synthetic_claude_client(), claude_oauth_attempt=attempt)
+    service._flow_registry.put(flow)
+    service._send_claude_control_request = AsyncMock(return_value={})
+    service._verify_web_login = AsyncMock(side_effect=FolderTimeout(str(home), started=True))
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    restore = claude_config.restore_claude_settings_env
+
+    def slow_restore(values):
+        loop.call_soon_threadsafe(started.set)
+        release.wait(8)
+        restore(values)
+
+    monkeypatch.setattr(claude_config, "restore_claude_settings_env", slow_restore)
+    service._arm_flow_waiter(flow, service._wait_for_claude_completion_web(flow))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert flow.error == service._t("error.folder_silent") and flow.state == "failed"
+        assert claude_config.read_claude_oauth_settings_backup() == backup
+        assert not claude_config.read_claude_settings_env()
+        context = MessageContext(user_id="user", channel_id="retry")
+        await asyncio.wait_for(service.start_setup(context, backend="claude", claude_login_method="console"), 1)
+        retry = await asyncio.wait_for(service.start_web_setup("claude"), 1)
+        assert retry.error == controller.im_client.sent[-1] == service._t("command.setup.loginFinishing")
+        assert "loginFinishing" not in retry.error
+        assert not flow.waiter_task.done()
+        lease.assert_owned("claude")
+    finally:
+        release.set()
+        await asyncio.wait_for(flow.waiter_task, 2)
+    assert claude_config.read_claude_settings_env() == backup
+    assert claude_config.read_claude_oauth_settings_backup() is None
+    (await service._acquire_native_lease("claude")).release()
+
+
+@pytest.mark.asyncio
+async def test_killed_after_clear_restarts_with_a_still_silent_profile(tmp_path, monkeypatch, guard_loop_folders):
+    """The only evidence left by the killed login lives on disk."""
+    import sys
+    from vibe import claude_config
+
+    home = tmp_path / "profile"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    backup = {"ANTHROPIC_BASE_URL": "https://relay.invalid"}
+    claude_config.restore_claude_settings_env(backup)
+    child = await asyncio.create_subprocess_exec(sys.executable, "-c", """
+import asyncio, os
+from core.agent_auth_service import AgentAuthService
+service = AgentAuthService(None)
+async def interrupt():
+    lease = await service._acquire_native_lease('claude')
+    await service._begin_claude_oauth_attempt()
+    os._exit(42)
+asyncio.run(interrupt())
+""")
+    try:
+        assert await asyncio.wait_for(child.wait(), 20) == 42
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert not claude_config.read_claude_settings_env()
+    read = claude_config.read_claude_oauth_settings_backup
+    assert read() == backup
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def silent_backup():
+        loop.call_soon_threadsafe(started.set)
+        release.wait(8)
+        return read()
+
+    guard_loop_folders(home)
+    monkeypatch.setattr(claude_config, "read_claude_oauth_settings_backup", silent_backup)
+    controller = _Controller()
+    restarted = AgentAuthService(controller)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        other = MessageContext(user_id="other", channel_id="healthy")
+        await asyncio.wait_for(restarted.start_setup(other, backend="claude"), 2)
+        assert controller.im_client.sent and restarted._claude_recovery.is_alive()
+        assert await asyncio.to_thread(read) == backup
+        with pytest.raises(BackendLoginInProgressError):
+            await restarted._acquire_native_lease("claude")
+    finally:
+        release.set()
+        await asyncio.to_thread(restarted._claude_recovery.join, 2)
+    assert await asyncio.to_thread(claude_config.read_claude_settings_env) == backup
+    assert await asyncio.to_thread(read) is None
+    (await restarted._acquire_native_lease("claude")).release()
 
 
 @pytest.mark.asyncio

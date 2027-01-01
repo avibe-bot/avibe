@@ -6551,6 +6551,7 @@
       "background": "底色",
       "hue": "色相 {{hue}}",
       "defaultHint": "不选也行：默认用名称的第一个字配一个由名称决定的颜色。",
+      "contactsSee": "和它写信的联系人里，用 Avibe 的会看到这个头像。",
       "dropHint": "拖入图片，或点击选择",
       "formats": "PNG、JPG、WebP，自动裁成圆形",
       "unsupported": "请选择 PNG、JPG 或 WebP 图片。",
@@ -9736,6 +9737,7 @@
     },
     "noText": "还没有文字",
     "liveUnavailable": "实时转写暂不可用，松手后整段识别",
+    "weakConnection": "网络不稳，说完再一起识别",
     "pending": {
       "title": "还没转写的语音",
       "ready": "语音已转好",

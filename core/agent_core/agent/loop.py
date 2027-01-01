@@ -3581,6 +3581,10 @@ class Agent:
                             reply = SideReply(message, rounds, total_usage(), left, closed)
                             await save_step(checked=left, complete=True)
                             break
+                        # The stored audit leaves ``messages`` out. Without the beginning of what was refused nobody could say why
+                        # GPT had given 7 tokens in place of its memory (2026-12-31), nor see it where the follow-up healed it.
+                        refused = checkpoint_text(message)
+                        finished.setdefault("refused", []).append({"text": refused[:300], "characters": len(refused)})
                         if repaired is not None or turn.repair is None:
                             # Its text stays in the audit only; the caller's context is untouched.
                             error = f"The {turn.purpose} turn's reply is not a {turn.purpose}: {problem}."

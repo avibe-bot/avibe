@@ -561,8 +561,7 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   prints the same order.
 - When a `user` message is accepted into a Bot's Session, the controller
   publishes `bots.changed` with `order_only: true` for that Bot, so every open
-  client reads the order again while keeping cached routes warm (`vibe who set`
-  uses the same flag when updating a Bot's status line). An IM binding (D6)
+  client reads the order again while keeping cached routes warm. An IM binding (D6)
   inherits this, since its messages are accepted the same way.
 - One order everywhere Bots are listed on the Web: the desktop strip, the
   phone's Workbench strip, the switch sheet, the `@` list, the Agents page, and
@@ -635,7 +634,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--ask` for an answer, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--ask` for an answer, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.

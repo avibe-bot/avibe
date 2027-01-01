@@ -1123,7 +1123,13 @@ def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlit
     """, str(db))
 
 
-def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
+@pytest.mark.parametrize(('enabled', 'expected'), [
+    ((), []),
+    (('wechat',), ['cryptography.hazmat.primitives.ciphers']),
+    (('slack', 'discord'), ['slack_sdk.web.async_client', 'discord']),
+])
+def test_service_preloads_only_frameworks_while_device_staging(monkeypatch, enabled, expected):
+    import importlib
     from vibe import device_cutover_handoff as handoff
 
     staging = threading.Event()
@@ -1142,15 +1148,30 @@ def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
         if threading.current_thread() is threading.main_thread() and name == 'uvicorn':
             assert staging.wait(5)
             events.append('framework')
-            preloaded.set()
+            if not enabled:
+                preloaded.set()
         return original(name, *args, **kwargs)
 
+    imported = importlib.import_module
+    requested = []
+
+    def sdk(name, *args, **kwargs):
+        if name in ('slack_sdk.web.async_client', 'discord', 'cryptography.hazmat.primitives.ciphers'):
+            requested.append((name, threading.current_thread(), staging.is_set()))
+            if name == 'slack_sdk.web.async_client':
+                raise ImportError('optional package unavailable')
+            preloaded.set()
+            return None
+        return imported(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, 'import_module', sdk)
     monkeypatch.setattr(main, 'acquire_service_instance_lock', lambda: None)
     monkeypatch.setattr(main, 'prepare_sqlite_state', lambda config: events.append('sqlite'))
     monkeypatch.setattr(handoff, 'prepare_device_storage', stage)
     monkeypatch.setattr(builtins, '__import__', load)
     with main._shipping_preparation() as prepare:
-        prepare(object())
+        prepare(SimpleNamespace(enabled_platforms=lambda: enabled))
         assert prepare.device_storage.state == 'ready'
         assert events[:3] == ['sqlite', 'device', 'framework']
         assert 'staged' in events
+        assert requested == [(name, threading.main_thread(), True) for name in expected]
