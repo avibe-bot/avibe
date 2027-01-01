@@ -62,7 +62,7 @@ open class MainActivity : Activity() {
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
     private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
     private val webViewSupportNoticeKey by lazy {
-        webViewNoticeKey(runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+        webViewNoticeKey(webViewUserAgent())
     }
     private val initialPageColor get() = getColor(R.color.page_background)
 
@@ -118,7 +118,9 @@ open class MainActivity : Activity() {
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
         if (!directFixture && !isolatedProcess) {
-            if (!prepareLauncherStorage()) {
+            // A WebView with profiles is far newer; only the older path has to ask for its version.
+            val tooOld = webFeatures.storage == AccountStorage.PROCESS && webViewCannotSignIn(webViewUserAgent())
+            if (tooOld || !prepareLauncherStorage()) {
                 showAccountUnavailable()
                 return
             }
@@ -408,6 +410,8 @@ open class MainActivity : Activity() {
         if (forceCompatibility()) activity.putExtra(FORCE_COMPATIBILITY, true)
         startActivityForResult(activity, COMPATIBILITY_ACTIVITY)
     }
+
+    private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
 
     private fun showAccountUnavailable() {
         screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))

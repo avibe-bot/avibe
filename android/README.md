@@ -46,13 +46,14 @@ validated LAN path keep using Cloudflare. This release does not use remote
 hole punching or an Iroh relay.
 
 The minimum supported WebView engine is Chromium 111 (decision of December 17,
-2026). Older engines can still open Workbench and see a dismissible notice
-once per Chromium major. Selecting **Got it** remembers the acknowledgement
-across app restarts and in-place app upgrades. Clearing app data or
-reinstalling starts fresh. Chromium 111 and later never show the notice.
-Keep the existing compatibility path for missing `MULTI_PROFILE` or
-`DOCUMENT_START_SCRIPT`. Engines below the floor receive no new styling
-workarounds.
+2026). Engines from 99 to 110 can still open Workbench and see a dismissible
+notice once per Chromium major. Below 99, which has no CSS cascade layers, the
+sign-in page has no layout: the App asks for a WebView update instead of
+opening it. Selecting **Got it** remembers the acknowledgement across app
+restarts and in-place app upgrades. Clearing app data or reinstalling starts
+fresh. Chromium 111 and later never show the notice. Keep the existing
+compatibility path for missing `MULTI_PROFILE` or `DOCUMENT_START_SCRIPT`.
+Engines below the floor receive no new styling workarounds.
 
 The Gradle build packages the shared mobile Web UI and uses Python 3 to
 generate its grouped open-source notices. Install the locked npm dependencies
