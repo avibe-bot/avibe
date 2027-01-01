@@ -119,8 +119,8 @@ he already has: nobody sets up a second one.
   lets nobody in. Nothing of the Vault's is involved.
 - **One counts from the first touch this Avibe has checked**, asked for in the settings by the owner, on a confirmed device or at the
   computer, and only while the switch is on: with it off, anybody signed in as him could prepare one of his own. The press that turns
-  the switch on asks for that touch once in the life of a pairing, where the account has a passkey and none counts; he may skip it, and
-  the row under the switch keeps the way. Off and on asks nothing again and counts nothing new.
+  the switch on asks for that touch once in the life of a pairing, where the account has a passkey, none counts and the page can ask; he
+  may skip it, and the row under the switch keeps the way. Off and on asks nothing again and counts nothing new.
 - **The touch** is made on `confirm.avibe.bot` (`avibe-bot/confirm-page`): public, served as it lies in the repository, no server
   function, no connection, never framed. It makes no keys. avibe.bot's own sign-in accepts only its own origin and this Avibe only that
   page's, so neither answer can be used at the other door. No key is named to that page, in the settings neither: one that is not found
@@ -131,9 +131,9 @@ he already has: nobody sets up a second one.
 - **Home judges** (`storage/device_passkeys.py`): its own bytes, unused, within two minutes; its own address; the page's origin, not
   framed; the person verified; the signature by the public half written down at the first touch, which is never replaced; the counter as
   seen here. And at every touch avibe.bot is asked again: without its answer there is no third way, the other two stay.
-- **What ends it**: taken away at avibe.bot; another owner or pairing; and a sign-out from elsewhere, or by the mail's link, of one of his
-  own devices. Passkeys are synced: the same one may lie on the phone he lost, and whoever has that phone and its code would be back at
-  once. Then none of his counts until he touches one again. The row names the device and says to replace the passkey at avibe.bot first
+- **What ends it**: taken away at avibe.bot; another owner or pairing; and the end from elsewhere of one of his own
+  devices that was let in: signed out, by the mail's link, or by a late no (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced: the same one may lie on the phone he lost, and whoever has that phone and its code would be back at
+  once. Then none of his counts until he touches one again, and a touch asked for before is too late. The row names the device and says to replace the passkey at avibe.bot first
   if it is lost. An entry that is gone already, his own sign-out on the device itself, and other people's devices take nothing.
 - **The way there and back**: the waiting page goes to `confirm.avibe.bot/#…`, which comes back to `/new-device/passkey#…`; the settings
   come back to `/settings/devices/passkey#…`, at the computer to `127.0.0.1`. Everything stands behind the `#`, out of every log, and
@@ -143,13 +143,16 @@ he already has: nobody sets up a second one.
   warns of nothing: anybody can make up a link to that page.
 - **For whom**: the owner's own account only, and only once one counts. The waiting page tells nobody how many there are, nor which.
   Five wrong answers end this way for that request; the others stay.
-- **What it does not hold against**: whoever has his passkey passes the sign-in at avibe.bot and this way with it.
+- **What it does not hold against**: whoever has his passkey passes the sign-in at avibe.bot and this way with it; nor against avibe.bot
+  itself, which serves that page.
 - **Not there**: for an Avibe under a domain of its own, for an organisation, in a page saved to the home screen, and in the iPhone app
   until it names the capability `newDevicePasskey`. The Desktop app signs in by itself and has no waiting page; at the computer itself it
-  gives the touch in the browser beside it, and in its window to another computer's Avibe it offers none.
+  gives the touch in the browser beside it, and in its window to another computer's Avibe it offers none. There the row in the settings
+  says that it can be turned on in a browser.
 
 ## Going back to an older version
 
 All tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
 signed out in either direction. The switch means nothing to an older version: there new devices come in unasked. Back
-on this version, whoever came in meanwhile has to be confirmed.
+on this version, whoever came in meanwhile has to be confirmed. A device that was signed out while an older version ran took no passkey
+along: if it was lost, the passkey has to be replaced at avibe.bot.

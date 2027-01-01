@@ -119,8 +119,6 @@ const designFrames = frames([
   settings('row-none-phone', '那一行 · 手机 · 账号里没有通行密钥：通往 avibe.bot 的账号页', 'phone', { state: 'none' }),
   settings('row-there-phone', '那一行 · 手机 · 有一把，还没有启用：一个按钮', 'phone', { state: 'there' }),
   settings('row-stopped-phone', '那一行 · 手机 · 退出过一台设备，所以停用了：写着为什么', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
-  settings('row-elsewhere-phone', '那一行 · 手机 · 有一把，还没有启用，这里打不开那一页（主屏幕上的网页、旧版 App）：说在哪里可以', 'phone', { state: 'there' }, { on: true }, false),
-  settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 退出过一台设备，这里打不开那一页', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }, { on: true }, false),
   settings('row-counts-phone', '那一行 · 手机 · 启用了：它的名字', 'phone', { state: 'counts', names: [KEY_PHONE] }),
   settings('row-counts-two-phone', '那一行 · 手机 · 两把都启用了', 'phone', { state: 'counts', names: [KEY_PHONE, KEY_MAC] }),
   settings('row-none-desktop', '那一行 · 电脑上 · 账号里没有通行密钥', 'host', { state: 'none' }),
@@ -128,6 +126,10 @@ const designFrames = frames([
   settings('row-stopped-desktop', '那一行 · 电脑上 · 退出过一台设备，所以停用了', 'host', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
   settings('row-counts-desktop', '那一行 · 电脑上 · 启用了', 'host', { state: 'counts', names: [KEY_PHONE] }),
   settings('row-missed-desktop', '那一行 · 电脑上 · 从那一页回来，没有完成', 'host', { state: 'there', failed: true }),
+  settings('row-there-elsewhere-phone', '那一行 · 手机 · 这里打不开那一页（旧版 App、主屏幕上的网页）：写着在哪里启用，没有按钮', 'phone', { state: 'there' }, { on: true }, false),
+  settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 停用了，这里打不开那一页', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }, { on: true }, false),
+  settings('row-there-elsewhere-desktop', '那一行 · 桌面 · 这里打不开那一页（桌面应用里打开的是另一台电脑的 Avibe）', 'host', { state: 'there' }, { on: true }, false),
+  settings('row-stopped-elsewhere-desktop', '那一行 · 桌面 · 停用了，这里打不开那一页', 'host', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }, { on: true }, false),
   settings('row-off-desktop', '「设备」页 · 电脑上 · 开关关着：没有那一行', 'host', { state: 'there' }, { on: false }),
 ]);
 

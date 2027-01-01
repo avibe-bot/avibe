@@ -119,8 +119,11 @@ it('takes the touch in the browser beside the Desktop app, and sees it when he i
 it.each(['the Desktop app at another computer', 'an iPhone App of before'])('says how it stands, and where it can be done, in a place that cannot open that page (%s)', async (where) => {
   if (where.startsWith('the Desktop')) window.__AVIBE_DESKTOP_SHELL__ = true; else window.avibeNative = { capabilities: {} } as never;
   await mount();
-  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未启用请在浏览器里打开 Avibe 启用。'));
+  await waitFor(() => expect(row()?.textContent).toBe('通行密钥未启用 · 在浏览器里启用'));
   expect(screen.queryByRole('button', { name: /^启用/ })).toBeNull();
+  home.stopped = 'iPhone 17 Pro';
+  await comesBack();
+  await waitFor(() => expect(row()?.textContent).toMatch(/再启用。在浏览器里启用$/));
   // The one offer after the switch is not used up here.
   const turned = vi.spyOn(devicesApi, 'setGuard').mockResolvedValue({ known: 1, touch: false });
   fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));

@@ -476,7 +476,8 @@ export const NO_ANSWER_MS = 700;
 /** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: the passkey of his avibe.bot account as
  *  a way to let a new device in. Nothing is made or deleted here. Three states, and the reason where one was
  *  turned off: none on the account (the way to its page at avibe.bot), one that does not count yet (the button),
- *  those that count (the names he gave them there). Not drawn while the lines after the switch ask. */
+ *  those that count (the names he gave them there). Not drawn while the lines after the switch ask.
+ *  Without `onEnable` this place cannot open the page for the touch: the row says where it can be given. */
 export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnable?: () => void }) {
   const { t } = useTranslation();
   // With a button in it the row keeps the height it has without one.
@@ -499,14 +500,13 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
       </a>
     );
   }
-  const enable = (word: string) => onEnable && (
+  const enable = onEnable && (
     <Button variant="secondary" size="xs" aria-disabled={passkey.busy} data-passkey-enable="" className={cn('shrink-0', RESTING)} onClick={() => { if (!passkey.busy) onEnable(); }}>
       {passkey.busy && <LoaderCircle className="motion-safe:animate-spin" />}
-      {word}
+      {t('devices.guard.passkey.enable')}
     </Button>
   );
-  // In a place that cannot open that page the row says where it can be done.
-  const elsewhere = passkey.state === 'there' && !onEnable && <p className="leading-relaxed">{t('devices.guard.passkey.elsewhere')}</p>;
+  const elsewhere = onEnable ? null : t('devices.guard.passkey.elsewhere');
   const missed = passkey.failed && <span role="alert" className="text-gold-ink">{t('devices.guard.failed')}</span>;
   if (passkey.state === 'there' && passkey.stopped) {
     // Why it was turned off comes before the button that turns it on again: the sentence ends at the button.
@@ -522,25 +522,22 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
             />
           </p>
           {missed}
-          {elsewhere}
+          {elsewhere && <p>{elsewhere}</p>}
         </div>
-        <span className="self-end">{enable(t('devices.guard.passkey.enable'))}</span>
+        {enable && <span className="self-end">{enable}</span>}
       </div>
     );
   }
   const withButton = onEnable && passkey.state === 'there';
   return (
-    <div data-passkey-row={passkey.state} className={cn(shell, withButton ? 'py-1.5' : 'py-2.5')}>
-      <div className="flex items-center justify-between gap-3">
-        {label}
-        <span className="flex min-w-0 items-center gap-2.5">
-          {missed || (passkey.state === 'counts'
-            ? <span role={passkey.fresh ? 'status' : undefined} className={cn('min-w-0 text-right leading-relaxed [overflow-wrap:anywhere]', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
-            : <span>{t('devices.guard.passkey.off')}</span>)}
-          {passkey.state === 'there' && enable(t('devices.guard.passkey.enable'))}
-        </span>
-      </div>
-      {elsewhere}
+    <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3', withButton ? 'py-1.5' : 'py-2.5')}>
+      {label}
+      <span className="flex min-w-0 items-center gap-2.5">
+        {missed || (passkey.state === 'counts'
+          ? <span role={passkey.fresh ? 'status' : undefined} className={cn('min-w-0 text-right leading-relaxed [overflow-wrap:anywhere]', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
+          : <span>{[t('devices.guard.passkey.off'), elsewhere].filter(Boolean).join(t('devices.partSeparator'))}</span>)}
+        {passkey.state === 'there' && enable}
+      </span>
     </div>
   );
 }
