@@ -815,6 +815,10 @@ it, and it can be withdrawn or listed again later. The record stays until then. 
 listed, not even when it returns: every client that knows it refuses the whole list (`release_mutated`) and learns of no
 withdrawal either.
 
+A new engine is offered only to Avibe 3.3.1 and later (`FETCHES_BESIDE`; the preflight refuses a lower minimum). Older ones
+hold up every new message while they fetch one: 47 seconds at 10 Mbit/s, and about six minutes again and again where a
+download stands still. Only the way back of a withdrawal may reach them.
+
 One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
 the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
 therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.

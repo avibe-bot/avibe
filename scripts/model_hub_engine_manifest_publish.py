@@ -26,6 +26,9 @@ RESTS_ON = (MANIFEST, ROOTS, '.github/workflows/model-hub-engine-manifest.yml',
 # The first Avibe that can read an engine built from our fork. It never leaves: whoever took an engine from a list has to
 # read of its withdrawal in every later one.
 OLDEST_READER = '3.2.12'
+# The first Avibe that fetches a new engine without holding up its chats. Older ones would for minutes, again and again on a
+# line that never brings it down whole (2027-01-01), so nothing new is offered to them.
+FETCHES_BESIDE = '3.3.1'
 Error = producer.ProducerError
 
 
@@ -186,6 +189,8 @@ def preflight(repo, base, head, *, harness):
         if tag in receipts and set(receipts[tag]) == {'shipped_in'}:
             verify_way_back(repo, base, desired, release, receipts[tag]['shipped_in'])
             continue
+        if release.minimum < channel.stable_version(FETCHES_BESIDE):
+            raise Error(f'an engine is offered only to Avibe {FETCHES_BESIDE} and later: older ones hold up their chats while they fetch it')
         if tag not in receipts or set(receipts[tag]) != {'run', 'attempt'}:
             raise Error('promotion needs a designated rehearsal run and attempt')
         candidate = rehearsal.verify(harness, tag=tag, previous=previous, **receipts[tag])
