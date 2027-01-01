@@ -12,7 +12,7 @@ import json
 import secrets
 from typing import Any, Mapping
 
-from sqlalchemy import exists, func, literal, or_, select
+from sqlalchemy import String, cast, exists, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, known_devices
@@ -107,6 +107,8 @@ def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject:
 
 def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: int) -> None:
     """Whoever waits is not let in by this: their request ends, and they sign in like anybody else."""
+    from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+
     if not conn.execute(state_meta.delete().where(state_meta.c.key == _KEY)).rowcount:
         return
     conn.execute(state_meta.delete().where(state_meta.c.key >= _RUNG, state_meta.c.key < _RUNG + "g"))
@@ -115,6 +117,11 @@ def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: 
     waiting = select(known.c.key).where(known.c.binding == binding, known.c.standing == WAITING)
     conn.execute(mails.delete().where(mails.c.device_key.in_(waiting)))
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing == WAITING).values(waits_until=now))
+    # Nor who signed in under an older version, which does not know the switch: that session has not held here, and now it is over.
+    confirmed = exists().where(known.c.session_id == sessions.c.session_id, known.c.standing == KNOWN)
+    conn.execute(insert(state_meta).from_select(["key", "value_json", "updated_at"], select(
+        literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + sessions.c.session_id, cast(sessions.c.expires_at, String), literal(str(now)),
+    ).where(sessions.c.binding == binding, sessions.c.expires_at > now, ~confirmed)).on_conflict_do_nothing(index_elements=["key"]))
     device_activity.record(conn, kind="guardOff", binding=binding, subject=None, device="host", now=now, actor=actor, actor_subject=actor_subject)
 
 
