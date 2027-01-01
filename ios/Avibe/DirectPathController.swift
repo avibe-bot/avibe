@@ -853,6 +853,9 @@ final class DirectPathController {
         var connectMs = -1
         var backend: DirectReturnRecord.Backend = .none
         var firstMs = -1
+        /// Looked at once, when the path first became usable in the visit.
+        var lackLooked = false
+        var lack: DirectReturnRecord.Lack = .none
     }
     private var activeReturnVisit: ActiveReturnVisit?
     /// Relay closes decided on the main actor that the listener has not
@@ -1396,7 +1399,8 @@ final class DirectPathController {
             backend: visit.backend,
             firstMs: visit.firstMs,
             endMs: endMs,
-            result: result
+            result: result,
+            lack: visit.lack
         )
         pathUse.recordReturn(record, scope: visit.scope)
     }
@@ -1468,6 +1472,45 @@ final class DirectPathController {
         }
         visit.prefMs = DirectReturnRecord.clampObservedMs(probationClock.now() - visit.startedAtMs)
         activeReturnVisit = visit
+    }
+
+    /// What kept the path from being preferred at the moment it became
+    /// usable in this return, looked at once: nothing when it was preferred
+    /// then.
+    private func noteReturnLack(for target: DirectTarget) {
+        guard
+            var visit = activeReturnVisit,
+            !visit.lackLooked,
+            visit.scope.host == target.authority.host,
+            visit.scope.store == target.storeIdentifier
+        else {
+            return
+        }
+        visit.lackLooked = true
+        if visit.prefMs == -1 {
+            visit.lack = directLack(for: target)
+        }
+        activeReturnVisit = visit
+    }
+
+    /// The first thing `directAuthorized` finds missing for `target`.
+    private func directLack(for target: DirectTarget) -> DirectReturnRecord.Lack {
+        guard
+            target.storeIdentifier == websiteDataStore.identifier,
+            routeOwner.routes(target.authority.host, store: target.storeIdentifier)
+        else {
+            return .route
+        }
+        guard isUsable else {
+            return .probation
+        }
+        guard listenerState == .ready else {
+            return .listener
+        }
+        guard isCurrentRuntime(target.runtime) else {
+            return .account
+        }
+        return .other
     }
 
     private func noteReturnHeldStatusRelease(_ reason: HeldStatusRelease) {
@@ -2289,10 +2332,12 @@ final class DirectPathController {
                 currentPath = nil
                 negativeReportSelection = target.selection
                 updatePreference()
+                noteReturnLack(for: target)
                 releaseDetachedHeldStatus(.negative, for: target)
                 return
             }
             adoptedPathIsUsable(for: target)
+            noteReturnLack(for: target)
             return
         case .peerBeganAgain:
             // The link that was lost did not die of its path: the rise it

@@ -757,8 +757,12 @@ final class AppModel: ObservableObject {
             DirectPathController(
                 websiteDataStore: websiteDataStore,
                 transport: transport,
+                // Current, or held only by an operation that keeps the
+                // account, its store and the selection: the App asks the
+                // control plane about its push registration at every
+                // return, and the direct path does not wait for that.
                 isCurrentRuntime: { [weak self] runtime in
-                    self?.sessionCoordinator.isCurrentRuntime(runtime) ?? false
+                    self?.sessionCoordinator.keepsSelectedRuntime(runtime) ?? false
                 },
                 probationStore: DirectProbationDefaultsStore(defaults: defaults),
                 controlPlaneHost: controlPlane.baseURL.host,
@@ -4717,7 +4721,7 @@ final class AppModel: ObservableObject {
             DirectIrohSelection(target) == selection,
             target.storeIdentifier == websiteDataStore.identifier,
             route.runtime == target.runtime,
-            sessionCoordinator.isCurrentRuntime(target.runtime),
+            sessionCoordinator.keepsSelectedRuntime(target.runtime),
             let runtimeController
         else {
             return nil
