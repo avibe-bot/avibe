@@ -186,6 +186,8 @@ try {
     @'
 Unicode true
 !include MUI2.nsh
+!include FileFunc.nsh
+!include LogicLib.nsh
 !if "${USE_HOOKS}" == "1"
   !include "${HOOKS_NSH}"
 !endif
@@ -245,6 +247,13 @@ Section Install
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 SectionEnd
+; As Tauri's own template tells its uninstaller that it is part of an update.
+Function un.onInit
+  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+  ${EndIf}
+FunctionEnd
 Section Uninstall
   ReadEnvStr $0 "AVIBE_TEST_ABORT_UNINSTALL"
   StrCmp $0 "1" 0 +3
@@ -499,17 +508,19 @@ try {
         $foreign = @{
             'another command' = "@echo off`r`nrem mine`r`nrem mine too`r`nexit /b 0`r`n"
             'a launcher of a take-over' = "@echo off`r`nrem AVIBE_DESKTOP_TRAMPOLINE_V1`r`nrem Managed by Avibe Desktop. Do not edit by hand.`r`n"
+            'only the third line is the same' = "@echo off`r`nrem mine`r`nrem Avibe Desktop standalone launcher`r`n"
             'one line' = 'vibe'
         }
         try {
-            foreach ($name in @('ours') + @($foreign.Keys)) {
-                $content = if ($name -eq 'ours') { $ours } else { $foreign[$name] }
+            foreach ($name in @('ours', 'ours, in an update') + @($foreign.Keys)) {
+                $content = if ($name -like 'ours*') { $ours } else { $foreign[$name] }
+                $unArguments = if ($name -eq 'ours, in an update') { @('/S', '/UPDATE') } else { @('/S') }
                 [IO.File]::WriteAllText($command, $content)
                 $case4dDir = Join-Path $hookRoot 'case4d-uninstall'
                 $exit4d = Invoke-Nsis $fixedInstaller $case4dDir
                 Assert-Hook ($exit4d -eq 0) "Case 4d install exited $exit4d"
                 Assert-Hook ([IO.File]::ReadAllText($command) -ceq $content) "Case 4d installing changed vibe.cmd ($name)"
-                $un4d = Microsoft.PowerShell.Management\Start-Process -FilePath (Join-Path $case4dDir 'uninstall.exe') -ArgumentList @('/S') -Wait -PassThru
+                $un4d = Microsoft.PowerShell.Management\Start-Process -FilePath (Join-Path $case4dDir 'uninstall.exe') -ArgumentList $unArguments -Wait -PassThru
                 $hookProcs.Add($un4d)
                 $deadline4d = [DateTime]::UtcNow.AddSeconds(15)
                 while ((Test-Path -LiteralPath $case4dDir) -or ($name -eq 'ours' -and (Test-Path -LiteralPath $command))) {
@@ -518,7 +529,7 @@ try {
                 }
                 if ($name -ne 'ours') {
                     Start-Sleep -Milliseconds 500
-                    Assert-Hook ((Test-Path -LiteralPath $command) -and [IO.File]::ReadAllText($command) -ceq $content) "Case 4d uninstall touched somebody else's vibe.cmd ($name)"
+                    Assert-Hook ((Test-Path -LiteralPath $command) -and [IO.File]::ReadAllText($command) -ceq $content) "Case 4d uninstall touched a vibe.cmd that has to stay ($name)"
                 }
             }
         } finally {

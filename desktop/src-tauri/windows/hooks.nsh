@@ -127,22 +127,30 @@ Var AvibeDriverTimeLo
   RMDir /REBOOTOK "$INSTDIR\computer-use"
   RMDir "$INSTDIR"
   ; The command the App has put within reach of a terminal (runtime-host/src/terminal.rs).
-  ; Only its own, told by the third line; any other vibe.cmd there stays.
+  ; Only its own, told by the first three lines; any other vibe.cmd there stays.
   ${If} $UpdateMode != 1
     Push $0
     Push $1
+    Push $2
+    Push $3
     StrCpy $1 ""
+    StrCpy $2 ""
+    StrCpy $3 ""
     ClearErrors
     FileOpen $0 "$LOCALAPPDATA\Microsoft\WindowsApps\vibe.cmd" r
     ${IfNot} ${Errors}
       FileRead $0 $1
-      FileRead $0 $1
-      FileRead $0 $1
+      FileRead $0 $2
+      FileRead $0 $3
       FileClose $0
     ${EndIf}
-    ${If} $1 == "rem Avibe Desktop standalone launcher$\r$\n"
+    ${If} $1 S== "@echo off$\r$\n"
+    ${AndIf} $2 S== "rem AVIBE_DESKTOP_TRAMPOLINE_V1$\r$\n"
+    ${AndIf} $3 S== "rem Avibe Desktop standalone launcher$\r$\n"
       Delete "$LOCALAPPDATA\Microsoft\WindowsApps\vibe.cmd"
     ${EndIf}
+    Pop $3
+    Pop $2
     Pop $1
     Pop $0
   ${EndIf}

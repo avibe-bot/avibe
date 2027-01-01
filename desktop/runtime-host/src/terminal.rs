@@ -117,11 +117,14 @@ fn windows_entry(pointer: &Path) -> Option<PathBuf> {
 }
 
 /// Whether a terminal of this user already finds some `vibe` of his, whatever kind of file it is.
+/// `commands` is where ours would stand. A folder on a PATH can lie on a network that does not
+/// answer, so this is asked without any lock.
 #[cfg(windows)]
-fn another_answers(install_root: &Path) -> bool {
+fn another_answers(install_root: &Path, commands: &Path) -> bool {
     let mut folders: Vec<PathBuf> = env::var_os("PATH")
         .map(|path| env::split_paths(&path).collect())
         .unwrap_or_default();
+    folders.push(commands.to_path_buf());
     // Where the install script puts it, which an app started before that does not see on its PATH.
     folders.extend(env::var_os(crate::launcher::UV_TOOL_BIN_DIR_ENV).map(PathBuf::from));
     folders.extend(env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".local").join("bin")));
@@ -143,14 +146,15 @@ pub(crate) fn install(install_root: &Path) {
     let (Some(entry), Some(app)) = (windows_entry(&pointer), pointer.parent()) else {
         return;
     };
+    let Some(commands) = entry.parent() else { return };
+    if !absent(&entry) || !commands.is_dir() || migration_owns_launcher(app) || another_answers(install_root, commands)
+    {
+        return;
+    }
     let _guard = pointer_write_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !entry.parent().is_some_and(Path::is_dir)
-        || !is_current_runtime_pointer_usable(&pointer)
-        || migration_owns_launcher(app)
-        || another_answers(install_root)
-    {
+    if !is_current_runtime_pointer_usable(&pointer) || migration_owns_launcher(app) {
         return;
     }
     let Ok(script) = render_standalone_launcher(&pointer) else {
