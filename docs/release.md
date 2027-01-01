@@ -824,8 +824,9 @@ at both download sources; a withdrawn archive need not be available. The asset g
 backs up the packaged engine and current installable releases, not retired non-bundled
 archives. Offline clients learn of a withdrawal when they next receive the index.
 
-The master workflow checks installable bytes before signing. The signer and writer run
-on separate hosted runners. Only the signer can use the channel signing key; only the
+The master workflow checks installable bytes before signing. Other merges may land while it
+waits for the signature: signer and writer stop only if `master` has another list, trust root
+or publishing code (`RESTS_ON`) by then. The signer and writer run on separate hosted runners. Only the signer can use the channel signing key; only the
 writer upload step gets mirror credentials. The writer authenticates the origin, rejects
 stale or conflicting payloads, and replaces the object only if its ETag still matches
 (or the object is absent). An identical payload only needs readback, never another PUT.
