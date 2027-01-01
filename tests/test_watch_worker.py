@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from core import command_runner, watch_worker
+from core import command_runner, watch_anchor, watch_worker
 from core.process_isolation import (
     PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
@@ -268,11 +268,11 @@ def test_posix_watch_worker_survives_term_until_waiter_exits(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process group contract")
-def test_group_drain_needs_only_pids_and_rechecks_after_a_failed_listing(monkeypatch) -> None:
+def test_group_drain_only_reads_peer_status_and_rechecks_after_a_failed_listing(monkeypatch) -> None:
     leader = os.getpid()
     group = os.getpgrp()
     anchor, vanished, unrelated, child = range(leader + 1, leader + 5)
-    snapshots = iter([None, [leader, anchor, vanished, unrelated, child], [leader, anchor, unrelated]])
+    snapshots = iter([None, [leader, anchor, vanished, unrelated, child], [leader, anchor, unrelated, child]])
 
     def pids():
         snapshot = next(snapshots)
@@ -286,6 +286,16 @@ def test_group_drain_needs_only_pids_and_rechecks_after_a_failed_listing(monkeyp
             raise ProcessLookupError
         return group if pid == child else group + 1
 
+    states = iter([psutil.STATUS_RUNNING, psutil.STATUS_ZOMBIE])
+
+    class Peer:
+        def __init__(self, pid):
+            assert pid == child
+
+        def status(self):
+            return next(states)
+
+    monkeypatch.setattr(psutil, "Process", Peer)
     monkeypatch.setattr(psutil, "pids", pids)
     monkeypatch.setattr(psutil, "process_iter", lambda *_: pytest.fail("hydrated unrelated processes"))
     monkeypatch.setattr(os, "getpgid", pgid)
@@ -336,91 +346,130 @@ def test_posix_watch_worker_waits_for_descendant_after_command_root_exits() -> N
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process group identity contract")
-def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
+def test_posix_anchor_outlives_killed_supervisor_but_not_its_last_descendant(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    marker = "surviving-anchor-marker"
+    # SCT-040: don't lose recovery proof while work is alive, or keep a
+    # definition occupied forever after even the last grandchild has finished.
+    marker = new_process_identity_marker()
     home = tmp_path / "home-a"
     home.mkdir()
     monkeypatch.setenv("AVIBE_HOME", str(home))
-    env = process_identity_subprocess_env(marker)
     waiter_pid_path = tmp_path / "waiter.pid"
+    release = tmp_path / "release"
+    finished = tmp_path / "finished"
+    waiter = (
+        "import os, signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        + _atomic_write_pid_snippet(waiter_pid_path)
+        + "deadline = time.monotonic() + 15\n"
+        + f"while not Path({str(release)!r}).exists():\n"
+        "    if time.monotonic() >= deadline: raise SystemExit(1)\n"
+        "    time.sleep(0.03)\n"
+        f"Path({str(finished)!r}).touch()"
+    )
+    root = (
+        "import subprocess,sys; "
+        f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {waiter!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+    )
     process = subprocess.Popen(
-        _supervisor_command(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
+        _supervisor_command(), stdin=subprocess.PIPE, env=process_identity_subprocess_env(marker),
         **_supervisor_isolation_kwargs(),
     )
-    assert process.stdin is not None
-    process.stdin.write(
-        watch_worker.encode_watch_worker_spec(
-            command=[
-                sys.executable,
-                "-c",
-                (
-                    "import os,signal,time; from pathlib import Path; "
-                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                    + _atomic_write_pid_snippet(waiter_pid_path)
-                    + "time.sleep(30)"
-                ),
-            ],
-            shell_command=None,
-        )
-    )
-    process.stdin.close()
-
+    logger = logging.getLogger(__name__)
+    anchor = None
     try:
+        assert process.stdin is not None
+        with process.stdin:
+            process.stdin.write(watch_worker.encode_watch_worker_spec(
+                command=[sys.executable, "-I", "-B", "-c", root], shell_command=None,
+            ))
         waiter_pid = _wait_for_pid_file(waiter_pid_path)
         identity = psutil.Process(process.pid)
         expected = PersistedProcessIdentity(
-            pid=process.pid,
-            create_time=identity.create_time(),
+            pid=process.pid, create_time=identity.create_time(),
             worker_fingerprint=fingerprint_process_marker(marker),
         )
-        os.kill(process.pid, signal.SIGKILL)
-        process.wait(timeout=10)
-
-        assert psutil.pid_exists(waiter_pid)
+        # Observe the actual child, not a process found by command line or age.
+        deadline = time.monotonic() + 5
+        while len(children := identity.children()) != 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+        anchor, = children
+        assert anchor.environ()[PROCESS_IDENTITY_ENV] == marker
+        assert os.getpgid(waiter_pid) == process.pid
+        process.kill()
+        process.wait(timeout=5)
+        os.killpg(process.pid, signal.SIGTERM)
+        time.sleep(0.5)  # allow EOF and a pair of empty scans to run
         with monkeypatch.context() as m:
             m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "home-b")))
-            assert process_group_identity_status(process.pid, expected, logging.getLogger(__name__), "copy") == "foreign"
-        assert (
-            process_group_identity_status(
-                process.pid,
-                expected,
-                logging.getLogger(__name__),
-                "test watch",
-            )
-            == "match"
-        )
+            assert process_group_identity_status(process.pid, expected, logger, "copy") == "foreign"
+        assert process_group_identity_status(process.pid, expected, logger, "test watch") == "match"
+        release.touch()
+        deadline = time.monotonic() + 6
+        while anchor.is_running():
+            with suppress(psutil.NoSuchProcess):
+                if anchor.status() == psutil.STATUS_ZOMBIE:
+                    break
+            assert time.monotonic() < deadline, "anchor still alive after the last worker exited"
+            time.sleep(0.05)
+        assert finished.exists(), "the descendant must finish on its own"
     finally:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        release.touch()
         if process.poll() is None:
-            process.wait(timeout=10)
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+        elif anchor is not None and anchor.is_running():
+            with suppress(psutil.NoSuchProcess):
+                anchor.kill()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX identity anchor")
-@pytest.mark.parametrize("use_fallback", [False, True])
+def test_anchor_needs_two_complete_empty_observations_after_eof(monkeypatch) -> None:
+    # A failed read between empty observations is not proof. Exercise the
+    # non-procfs path with a live peer, then a zombie and an unrelated group.
+    rows = iter([
+        b"1 1 S\n",  # incomplete (no self)
+        b"2 1 S\n3 1 T\n",  # stopped peer
+        b"2 1 S\n3 1 Z+\n",
+        b"truncated\n",
+        b"2 1 S\n4 4 S\n",
+        b"2 1 S\n",
+    ])
+
+    def ps(argv, **kwargs):
+        assert argv[0] == "/bin/ps" and not kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, next(rows))
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "darwin")
+        m.setattr(os, "read", lambda fd, n: b"")
+        m.setattr(os, "getpid", lambda: 2)
+        m.setattr(os, "getpgrp", lambda: 1)
+        m.setattr(subprocess, "run", ps)
+        m.setattr(time, "sleep", lambda _: None)
+        watch_anchor.main()
+    assert not list(rows)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX identity anchor")
 def test_posix_identity_anchor_writes_no_bytecode_into_its_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    use_fallback: bool,
 ) -> None:
     # A desktop Runtime verifies its installed tree byte for byte, so one .pyc
     # written by a helper makes the next launch repair it. The anchor's
     # environment is replaced by the marker alone, so it cannot inherit the
-    # caller's PYTHONDONTWRITEBYTECODE. Verify both the native sleep anchor and
-    # the isolated Python fallback expose the marker while writing zero bytecode
-    # into a scratch runtime tree.
+    # caller's PYTHONDONTWRITEBYTECODE. The isolated helper must ignore
+    # modules beside it and write no bytecode into the scratch runtime tree.
     tree = tmp_path / "runtime"
     tree.mkdir()
     script = tree / "watch_worker.py"
     shutil.copyfile(watch_worker.__file__, script)
+    shutil.copyfile(watch_anchor.__file__, tree / "watch_anchor.py")
     imported = tree / "imported"
     (tree / "psutil.py").write_text(
         f"from pathlib import Path\nPath({str(imported)!r}).write_text('imported')\n",
@@ -428,8 +477,6 @@ def test_posix_identity_anchor_writes_no_bytecode_into_its_tree(
     )
     monkeypatch.setattr(watch_worker, "__file__", str(script))
     monkeypatch.setenv(PROCESS_IDENTITY_ENV, "bytecode-free-anchor")
-    if use_fallback:
-        monkeypatch.setattr(watch_worker, "_find_posix_sleep_binary", lambda: None)
 
     anchor = watch_worker._start_posix_identity_anchor()
     try:
