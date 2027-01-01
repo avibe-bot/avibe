@@ -4442,7 +4442,8 @@ class Controller:
         self.model_hub_turn_gateway = None
         self.model_hub_runtime = None
         self.model_hub_engine_adapter = get_model_hub_engine_adapter()
-        restart_resume.engine_took_avibe_down = self.model_hub_engine_adapter.engine_start_was_cut_off() is True
+        cut_off = getattr(self.model_hub_engine_adapter, "engine_start_was_cut_off", None)
+        restart_resume.engine_took_avibe_down = callable(cut_off) and cut_off() is True
         self._model_hub_snapshot_refresh_pending = threading.Event()
         self._model_hub_snapshot_reconcile_task = None
         self._model_hub_snapshot_reconcile_loop_task = None

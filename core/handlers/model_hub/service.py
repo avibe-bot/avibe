@@ -11024,8 +11024,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if exc.code == "engine_down" and not pending.sent:
                         if await self._next_engine_try() is not None:
                             await self._wait_for_an_engine_that_does_not_start(recovery_observer)
+                            pending.started = None  # No provider was waited for meanwhile.
                             continue
-                        if not started_again:  # It may have worked until now. The second failure decides, before he hears of one.
+                        # It may have worked until now. The second failure decides, before he hears of one.
+                        if not started_again and not pending.expired:
                             started_again = True
                             continue
                     projection = exc.turn_outcome

@@ -1070,6 +1070,26 @@ def test_the_first_failure_of_an_engine_that_worked_is_not_told(tmp_path, at_onc
     asyncio.run(run())
 
 
+def test_the_time_without_an_engine_does_not_count_against_the_wait_for_a_provider(tmp_path, at_once):
+    """The provider stumbles, then the engine is given up for twenty minutes. Two minutes are all a provider gets."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0)
+        service = engine.service
+        service.adapter.outcomes.appendleft(_outcome(RawOutcomeKind.HTTP_ERROR, status=503, code="server_error", source_id="src_recovery01"))
+        invoke = service.adapter.invoke
+
+        async def then_the_engine_goes(*args, **kwargs):
+            service.adapter.invoke, engine.comes_up = invoke, 3
+            return await invoke(*args, **kwargs)
+
+        service.adapter.invoke = then_the_engine_goes
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert engine.tries[-1] >= 1200 and len(service.adapter.invocations) == 2
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("fails", ["as it starts", "once it was asked", "as it answers"])
 def test_only_what_never_left_is_asked_again(tmp_path, at_once, fails):
     """What the engine was handed may have run, whatever became of it. Sent again, it would cost twice."""
