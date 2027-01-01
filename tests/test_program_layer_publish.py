@@ -551,3 +551,11 @@ def test_the_workflow_takes_what_a_job_made_by_its_id_and_gives_the_key_to_the_s
     assert {jobs[name]["environment"] for name in holders} == {"program-layer-signer"}
     assert not any("secrets." in json.dumps(jobs[name]) for name in ("admit", "check"))
     assert "program_layer_check" not in json.dumps([jobs[name] for name in holders])  # What runs the layer.
+
+
+def test_the_root_key_of_this_checkout_signed_its_list_of_layer_keys():
+    assert publisher.layer_keys()[1]
+    envelope = json.loads((publisher.SEAL / "keys.json").read_bytes())
+    envelope["signature"] = envelope["signature"][:-2] + ("01" if envelope["signature"].endswith("00") else "00")
+    with pytest.raises(publisher.LayerError):
+        publisher.layer_keys(json.dumps(envelope).encode())

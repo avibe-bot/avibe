@@ -708,6 +708,7 @@ vibe session update --session-id sesk8m4q2p7x --hidden       # 只在后台；--
 vibe session queue list --session-id sesk8m4q2p7x            # 按 FIFO 顺序列出排队消息
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的队头
+vibe session condense                                        # Agent 把自己的对话压缩成记忆
 ```
 
 `--mine` 与 `--project` 互斥，两者都可与 `--type` 或 `--q` 组合。`--q TITLE` 按标题子串过滤（不区分大小写）。带有 `--project` 或 `--q`（且未带 `--mine`）时，结果同时包含调用方按话题列表规则可读的活跃伙伴话题；`--mine` 保持不变。

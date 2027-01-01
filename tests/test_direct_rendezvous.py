@@ -891,6 +891,17 @@ def return_logs(monkeypatch, caplog):
     return messages
 
 
+def test_a_return_says_what_kept_a_usable_path_from_being_preferred(return_logs):
+    for lack in ("probation", "account", "listener", "route", "other"):
+        direct_rendezvous.log_returns([dict(_RETURN_ROW, lack=lack)])
+        assert return_logs.pop() == f"{_RETURN_LINE} lack={lack}"
+    # Any other value is no word: the row is logged as it always was.
+    for bad in ("none", "account\nforged", "", 1, None, ["account"]):
+        direct_rendezvous.log_returns([dict(_RETURN_ROW, lack=bad)])
+        assert return_logs.pop() == _RETURN_LINE
+    assert not return_logs
+
+
 def test_returns_leave_the_offer_and_path_use_unchanged(instance, return_logs, monkeypatch):
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
@@ -1069,6 +1080,33 @@ def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, cap
                         ("age_min", True), ("age_min", -1), ("age_min", 1441),
                         ("held", False), ("held", 1.0), ("held", -1), ("held", 2**31)))):
         assert ask(invalid) == []
+
+
+def test_memory_returns_log_four_numbers_and_one_word_each_and_change_nothing(instance, caplog):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    plain = _post(client, _body()).get_json()
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    caplog.clear()
+    rows = [{"asked_ms": 3, "answered_ms": 1180, "dialled_ms": 95, "carried_ms": 1184, "word": "yes"},
+            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 120, "carried_ms": 640, "word": "answer"},
+            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 110, "carried_ms": 131, "word": "ahead"}]
+    answer = _post(client, {**_body(), "memory_returns": rows}).get_json()
+    assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
+        k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
+    lines = [r.getMessage() for r in caplog.records if "return_from_memory" in r.getMessage()]
+    assert lines == [
+        "direct rendezvous return_from_memory asked_ms=3 answered_ms=1180 dialled_ms=95 carried_ms=1184 word=yes client=ios",
+        "direct rendezvous return_from_memory asked_ms=2 answered_ms=-1 dialled_ms=120 carried_ms=640 word=answer client=ios",
+        "direct rendezvous return_from_memory asked_ms=2 answered_ms=-1 dialled_ms=110 carried_ms=131 word=ahead client=ios",
+    ]
+    for bad in ([], rows * 5, [{**rows[0], "word": "192.168.1.20"}], [{**rows[0], "asked_ms": -2}],
+                [{**rows[0], "carried_ms": 600001}], [{**rows[0], "dialled_ms": True}], [{**rows[0], "host": "x"}],
+                [rows[0], {"word": "yes"}], "yes", [{k: v for k, v in rows[0].items() if k != "word"}]):
+        caplog.clear()
+        assert _post(client, {**_body(), "memory_returns": bad}).get_json()["status"] == "ready"
+        assert not [r for r in caplog.records if "return_from_memory" in r.getMessage()]
 
 
 def test_dial_faults_log_one_fixed_word_and_source_each_and_change_nothing(instance, caplog):

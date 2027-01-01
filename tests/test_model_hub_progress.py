@@ -93,6 +93,13 @@ def test_a_first_engine_that_is_still_fetched_is_told_in_its_own_words():
     )
 
 
+def test_an_engine_that_is_replaced_is_told_in_its_own_words():
+    controller = controller_for([snapshot(reason="engine_is_replaced", source_id=None, next_eligible_at=None)])
+    assert recovery_status_text(controller, "turn-exact", "zh", now=NOW) == "正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。"
+    assert "is replacing a component" in recovery_status_text(controller, "turn-exact", "en", now=NOW)
+    assert "比平时久" in recovery_status_text(controller, "turn-exact", "zh", now=NOW + timedelta(minutes=10))
+
+
 @pytest.mark.parametrize("minutes", [0, 11])
 def test_a_full_disk_is_named_and_not_the_connection(minutes):
     controller = controller_for([snapshot(reason="engine_has_no_room", source_id=None, next_eligible_at=None)])
@@ -271,8 +278,9 @@ def test_the_page_is_given_the_wait_without_the_provider_behind_it():
 
     body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
     assert _session_runtime_projection(body)["model_recovery"] == [snapshot(source_id=None, reason=None)]
-    missing = {**body, "model_recovery": [snapshot(reason="engine_missing")]}
-    assert _session_runtime_projection(missing)["model_recovery"] == [snapshot(source_id=None, reason="engine_missing")]
+    for reason in ("engine_missing", "engine_is_replaced"):
+        ours = {**body, "model_recovery": [snapshot(reason=reason)]}
+        assert _session_runtime_projection(ours)["model_recovery"] == [snapshot(source_id=None, reason=reason)]
     # A partner's work may be in a room this guest cannot see.
     assert "model_recovery" not in _session_runtime_projection(body, shared_bot=True)
     assert "model_recovery" not in _session_runtime_projection({**body, "foreground": "idle"})

@@ -279,6 +279,7 @@
     "modelHubDisabled": "本实例已停用模型网关，{backend}没有可用的模型。",
     "modelGatewayOff": "模型网关已关闭，{backend}没有可用的模型。请前往「模型」页点击「重试」，然后选择模型。",
     "modelSourceRequired": "{backend}还没有模型供应商。请在「模型」页添加 API Key 或订阅。",
+    "sentOnceThereIsAModel": "{refusal}接上以后，这条消息会自动发送。",
     "modelsNextStepImUrl": "管理这个 Avibe 的人可以在「模型」页处理：{url}",
     "modelsNextStepIm": "管理这个 Avibe 的人可以在 Avibe 工作台的「模型」页处理。",
     "opencodeModelProviderRequired": "请在 Avibe 中选择带供应商的 OpenCode 模型，或配置它的 Model Hub 路由。",
@@ -1740,6 +1741,7 @@
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
       "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engine_is_replaced": "正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。",
       "engine_has_no_room": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
       "engine_missing_long": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",

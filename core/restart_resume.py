@@ -98,18 +98,27 @@ class RestartResumeCoordinator:
         return RestartResumeDecision("unavailable", "restart_resume_not_eligible")
 
 
-def restart_line(steps: tuple[str, ...] | None, at: datetime) -> str:
+def restart_line(steps: tuple[str, ...] | None, at: datetime, running: frozenset[str] | None = frozenset()) -> str:
     from core.agent_input import format_harness_time
 
     fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () else "")
     fact += f"; it is back since {format_harness_time(at)}."
     if steps is None:
         fact += " Which step was running then is not known: a command may have taken effect."
-    elif len(steps) == 1:
-        fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
     elif steps:
-        names = ", ".join(steps[:-1]) + " and " + steps[-1]
-        fact += f" {names} were running then; they may have taken effect even if they are marked as aborted."
+        if running and any(steps.count(name) != 1 for name in running):
+            running = None
+        for live in (False, True):
+            group = [name for name in steps if (running is not None and name in running) == live]
+            if len(group) == 1:
+                verb = "is still running" if live else "was running then"
+                fact += f" {group[0]} {verb}; it may have taken effect even if it is marked as aborted."
+            elif group:
+                names = ", ".join(group[:-1]) + " and " + group[-1]
+                verb = "are still running" if live else "were running then"
+                fact += f" {names} {verb}; they may have taken effect even if they are marked as aborted."
+    if running is None and steps is not None:
+        fact += " A command may still be running."
     return f"[Harness: {fact} This is not a new request: the work goes on from here]"
 
 
@@ -220,6 +229,9 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         return "unavailable"
     if backend != "vibey":
         route = deliveries.recorded_execution(turn)
+        if backend == "claude" and (not route.get("claude_input") or not route.get("claude_writer")
+                                    or not route.get("permission_mode") or not isinstance(route.get("disallowed_tools"), list)):
+            return "unavailable"
         if (not all(isinstance(route.get(key), str) and route[key].strip() for key in ("agent_id", "model", "cwd", "thread_id"))
                 or route.get("channel") not in ("direct", "native_cli", "hub")
                 or session["agent_id"] != route["agent_id"]

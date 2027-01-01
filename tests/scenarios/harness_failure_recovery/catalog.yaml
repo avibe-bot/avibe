@@ -4619,6 +4619,15 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_delegation_safety_net.py::test_prewrite_return_or_one_notice
+  - id: HFR-518
+    name: many chats that wait for a model, a provider or a quota all go, wherever the first of them stands
+    status: covered
+    kind: liveness
+    layer: contract
+    backend: shared
+    # A look at one that cannot go yet, and the deadline of the next look, let a scan under way reach its end.
+    # Each of them began it anew: past about seventy chats the lane never came to the one whose turn it was.
+    test: tests/test_runtime_recovery.py::test_many_waiting_chats_all_go_wherever_the_first_of_them_stands
   - id: HFR-516
     name: an initiating Agent or Bot sender owns a failed Agent Turn without losing separate obligations
     status: covered

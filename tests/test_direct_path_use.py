@@ -158,6 +158,26 @@ def test_page_report_accepts_only_a_bounded_optional_hold(word):
         assert direct_path_use.page_sample([f"{word};hold={ms}"]) == (word, ms)
 
 
+def test_page_report_may_say_a_returns_first_answer_after_the_rest():
+    first = direct_path_use.page_first
+    assert first(["asked"]) is None and first(["asked;hold=7"]) is None
+    assert first(["on_path;first=742;via=direct;held=300"]) == (742, "direct", 300)
+    assert direct_path_use.page_sample(["on_path;first=742;via=direct;held=300"]) == ("on_path", None)
+    assert first(["idle;hold=1000;first=60000;via=other;held=1000"]) == (60000, "other", 1000)
+    assert direct_path_use.page_sample(["idle;hold=1000;first=0;via=other;held=0"]) == ("idle", 1000)
+    # Any bad part discards the whole field, the word and the hold with it.
+    for bad in (
+        "on_path;first=742", "on_path;first=742;via=direct", "on_path;first=742;held=300;via=direct",
+        "on_path;first=60001;via=direct;held=300", "on_path;first=742;via=tunnel;held=300",
+        "on_path;first=742;via=direct;held=1001", "on_path;first=0742;via=direct;held=300",
+        "on_path;first=742;via=direct;held=300;hold=1", "on_path;first=742;via=direct;held=300;",
+        "on_path;first=;via=direct;held=300", "arbitrary;first=742;via=direct;held=300",
+        "on_path;first=742;via=direct;held=300;first=1;via=other;held=1",
+    ):
+        assert first([bad]) is None, bad
+        assert direct_path_use.page_sample([bad]) is None, bad
+
+
 @pytest.mark.parametrize("fields", [
     [], [""], ["arbitrary;hold=7"], ["Asked"], ["asked "], ["asked; hold=1"],
     ["asked;hold="], ["asked;hold=00"], ["asked;hold=012"], ["asked;hold=+1"],
@@ -183,6 +203,13 @@ def test_page_fields_follow_only_accepted_api_requests_in_the_same_session_minut
         return answer
 
     assert get(owner, "/api/inbox", "quiet_request;hold=1000").status_code == 200
+    assert not [line for line in _lines(caplog) if line.startswith("direct page return")]
+    assert get(owner, "/api/session", "quiet_request;first=742;via=other;held=1000").status_code == 200
+    assert get(owner, "/health", "asked;first=1;via=direct;held=1").status_code == 200
+    assert get(app.test_client(), "/api/inbox", "asked;first=2;via=direct;held=2").status_code == 401
+    assert [line for line in _lines(caplog) if line.startswith("direct page return")] == [
+        "direct page return first_ms=742 via=other held_ms=1000",
+    ]
     assert get(viewer, "/api/session", "idle;hold=0").get_json()["authenticated"] is True
     assert get(owner, "/api/session", "asked;hold=2").get_json()["authenticated"] is True
     assert get(owner, "/api/session", "asked").status_code == 200
@@ -197,7 +224,8 @@ def test_page_fields_follow_only_accepted_api_requests_in_the_same_session_minut
     clock.now += 60
     counts.flush()
     assert _lines(caplog) == [
-        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=0 other=5"
+        "direct page return first_ms=742 via=other held_ms=1000",
+        "direct path_use ingress session=1 role=owner client=web minutes_ago=1 direct=0 other=6"
         " page_last=asked page_seen=asked,quiet_request hold_count=2 hold_max_ms=1000",
         "direct path_use ingress session=2 role=member client=web minutes_ago=1 direct=0 other=1"
         " page_last=idle page_seen=idle hold_count=1 hold_max_ms=0",

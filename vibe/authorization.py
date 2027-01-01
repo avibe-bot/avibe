@@ -792,8 +792,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/context-rewrite/(?:detail|list|preview-edit|save)$"),
-        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
-        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter)$"),
+        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
+        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|topic-list|source-filter)$"),
         ("DELETE", r"^/api/settings/experimental/source-filter/log(?:/[^/]+)?$"),
         # MCP Hub management; /api/mcp/oauth/callback stays Viewer/public below.
         ("POST", r"^/api/mcp(?:/discover)?$"),

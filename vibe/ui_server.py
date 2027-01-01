@@ -65,7 +65,7 @@ from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
-from core.read_attribution import requested_read_stats, track_read_op
+from core.read_attribution import count_logical, requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
@@ -1878,14 +1878,17 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
                 pass
         if client is None:
             client = "web"
+    page_fields = request.headers.getlist("x-avibe-page") if request.path.startswith("/api/") else None
     direct_path_use.counts.note(
         session_key,
         direct=direct,
         owner=owner,
         client=client,
-        page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
-              if request.path.startswith("/api/") else None),
+        page=direct_path_use.page_sample(page_fields) if page_fields is not None else None,
     )
+    first = direct_path_use.page_first(page_fields) if page_fields is not None else None
+    if first is not None:
+        direct_path_use.log_page_first(first)
 
 
 def _resolved_remote_session_payload(config: V2Config) -> dict[str, Any] | None:
@@ -6437,7 +6440,6 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-_WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 _DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
@@ -6618,34 +6620,9 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
-
-
-@app.get(_WHITEBOARD_SETTING, include_in_schema=False)
-@app.put(_WHITEBOARD_SETTING, include_in_schema=False)
-async def session_whiteboard_setting(starlette_request: FastAPIRequest):
-    async def handler():
-        from core.handlers.request_preview import preview_caller
-        from storage import session_digest
-        from vibe import internal_client
-
-        authority = getattr(g, "authorization_context", None)
-        if not manages(authority):
-            return jsonify({"ok": False, "code": "not_owner"}), 403
-        if request.method == "PUT":
-            try:
-                result = await internal_client.session_digest({'authority': preview_caller(authority), 'settings': request.json})
-            except Exception as exc:
-                logger.warning('Session whiteboard unavailable: %s', type(exc).__name__)
-                return _editor_refusal('unavailable')
-            code = result.get('code')
-            return jsonify(result), 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(code, 503)
-        data = await _session_db(lambda: _projects_engine().connect(), session_digest.settings)
-        return jsonify(data)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_EDIT_SETTING, include_in_schema=False)
@@ -10188,6 +10165,7 @@ def direct_rendezvous():
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_dial_faults(payload.get("dial_faults"))
+    rendezvous_state.log_memory_returns(payload.get("memory_returns"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -14384,17 +14362,19 @@ def _session_runtime_projection(
         "pending_activity_output_count": pending_output_count,
         "connection": raw_connection,
     }
+    if not shared_bot and foreground == "running" and isinstance(payload.get("leftover_since"), str):
+        projection["leftover_since"] = payload["leftover_since"]
     backend = str(payload.get("backend") or "").strip()
     if backend:
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_MISSING
+        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
 
         # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
         # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM} else None}
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED} else None}
             for wait in waits if isinstance(wait, dict)
         ]
     return projection
@@ -19242,6 +19222,8 @@ def inbox_list():
                 authorization_context=getattr(g, "authorization_context", None),
                 resolve_mentions=True,
             )
+        mode = "targeted" if only_session else "counts_only" if counts_only else "feed"
+        count_logical("ui_inbox_list", **{mode: 1})
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session

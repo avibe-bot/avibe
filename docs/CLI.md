@@ -874,6 +874,7 @@ vibe session update --session-id sesk8m4q2p7x --speed fast   # or --speed standa
 vibe session queue list --session-id sesk8m4q2p7x            # queued messages in FIFO order
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # promote the exact queue head
+vibe session condense                                        # an Agent turns its own conversation into memory
 ```
 
 Session list rows are lean and include `id`, title/project/agent fields when

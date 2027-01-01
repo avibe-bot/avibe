@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from core.message_context import resolve_context_platform
-from core.prompt_registry import FAMILY_SECTIONS, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
+from core.prompt_registry import FAMILY_SECTIONS, GPT_CHECKPOINT, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
 from modules.im import MessageContext
 
 logger = logging.getLogger(__name__)
@@ -462,7 +462,11 @@ def build_system_prompt_blocks(
         from vibe.models_dev_catalog import model_vendor
 
         if section := FAMILY_SECTIONS.get(model_vendor(model) or ""):
-            blocks.append(render_prompt_block(section))
+            block = render_prompt_block(section)
+            if slip and backend == "vibey" and section == FAMILY_SECTIONS["openai"]:  # Another program condenses by itself.
+                text = block.text.rstrip("\n")
+                block = RenderedPromptBlock(block.module_id, f"{text} {GPT_CHECKPOINT}{block.text[len(text):]}")
+            blocks.append(block)
     if bot is not None:
         blocks.extend(_bot_blocks(bot))
     if context is not None and backend != "vibey":

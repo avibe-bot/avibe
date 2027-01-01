@@ -45,6 +45,42 @@ def test_claude_parallel_reads_require_the_whole_batch(tmp_path, monkeypatch, ca
     assert answer == ("both reads finished" if case == "closed" else None)
 
 
+@pytest.mark.parametrize("case", ["input", "call", "paired", "partial", "error", "later", "other", "question", "end", "torn"])
+def test_claude_cut_needs_an_unfinished_primary_chain(tmp_path, monkeypatch, case):
+    """No final alone cannot distinguish a cut from a question, a damaged file or another input."""
+    from modules.agents.native_sessions.claude import interrupted_steps, encode_project_path
+
+    rows = [json.loads(line) for line in (Path(__file__).parent / "fixtures/claude_parallel_reads.jsonl").read_bytes().splitlines()]
+    root = rows[3]
+    if case == "input":
+        rows = rows[:18]
+    elif case in {"call", "question", "torn"}:
+        rows = rows[:19]
+        rows[-1]["message"]["content"][0].update(
+            name="AskUserQuestion" if case == "question" else "Bash", input={"command": "/bin/echo private"},
+        )
+    elif case == "paired":
+        rows = rows[:22]
+    elif case == "partial":
+        rows[-1]["message"]["stop_reason"] = None
+    elif case == "error":
+        rows = rows[:22]
+        rows[-1]["isApiErrorMessage"] = True
+    elif case == "later":
+        rows = rows[:22]
+        rows.append(dict(root, uuid="later", parentUuid=rows[-1]["uuid"]))
+    elif case == "other":
+        rows = rows[:22]
+        rows[-1]["cwd"] = "/other"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    file = tmp_path / "projects" / encode_project_path(root["cwd"]) / (root["sessionId"] + ".jsonl")
+    file.parent.mkdir(parents=True)
+    file.write_text("".join(json.dumps(row) + "\n" for row in rows) + ("{" if case == "torn" else ""))
+    route = {"cwd": root["cwd"], "claude_input": root["uuid"]}
+    assert interrupted_steps(root["sessionId"], route) == {"input": (), "call": ("echo",), "paired": ()}.get(case)
+    assert interrupted_steps(root["sessionId"], dict(route, claude_input="missing")) is None
+
+
 def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
     home = tmp_path / "codex"
     home.mkdir()

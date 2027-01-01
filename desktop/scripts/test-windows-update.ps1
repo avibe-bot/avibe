@@ -438,6 +438,26 @@ public class Installer {
             if ([DateTime]::UtcNow -gt $deadline) { throw 'Restored old app was not relaunched after rollback' }
             Start-Sleep -Milliseconds 100
         }
+
+        # Rollback must succeed when the new app has a signed driver but the saved backup lacks one
+        # (e.g. antivirus removed cua-driver.exe before the update).
+        $rbNoDrv = New-SignedRollbackCase 'absent-backup-driver'
+        Remove-Item -LiteralPath (Join-Path $rbNoDrv.Bak 'computer-use\cua-driver.exe') -Force
+        Invoke-AvibeRollback ([pscustomobject]@{
+            directory=$rbNoDrv.Inst; staging=$rbNoDrv.Stage; executable=(Join-Path $rbNoDrv.Inst 'app.exe');
+            backup=$rbNoDrv.Bak; version='3.1.1'; expectedRuntimeId=$rbNoDrv.RtId; pid=2147483647
+        })
+        if ((Get-FileHash (Join-Path $rbNoDrv.Inst 'app.exe')).Hash -ne (Get-FileHash $old).Hash) {
+            throw 'Rollback with absent backup driver did not restore old executable'
+        }
+        if (Test-Path -LiteralPath (Join-Path $rbNoDrv.Inst 'computer-use\cua-driver.exe')) {
+            throw 'Rollback with absent backup driver unexpectedly left a driver behind'
+        }
+        $deadlineNoDrv = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $rbNoDrv.Inst 'ran-old'))) {
+            if ([DateTime]::UtcNow -gt $deadlineNoDrv) { throw 'Rollback with absent backup driver did not relaunch old app' }
+            Start-Sleep -Milliseconds 100
+        }
     }
 
     $negCases = if ($isDisposableCiRunner) {
@@ -639,6 +659,55 @@ try {
     if (-not $execDenied) { throw 'ExecuteFile deny did not reject CreateProcess with Win32 ERROR_ACCESS_DENIED (5)' }
     Remove-Item -LiteralPath $aclExe -Force
     if (Test-Path -LiteralPath $aclExe) { throw 'ExecuteFile deny unexpectedly prevented deleting the file' }
+
+    # Prove Windows PowerShell 5.1 Authenticode check fails when inheriting PowerShell 7's
+    # PSModulePath (capturing the exact error text) and succeeds once PSModulePath is removed.
+    if ($isDisposableCiRunner) {
+        $pwshExe = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        if ($null -eq $pwshExe) { throw 'Expected pwsh.exe on GitHub-hosted windows-latest runner' }
+        $ps7ModulePath = (& $pwshExe.Source -NoProfile -NonInteractive -Command '$env:PSModulePath' | Out-String).Trim()
+        if ([string]::IsNullOrWhiteSpace($ps7ModulePath)) { throw 'Could not read PSModulePath from PowerShell 7' }
+        $winPs51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $checkScript = "`$ErrorActionPreference='Stop'; `$s=Get-AuthenticodeSignature -LiteralPath `$env:AVIBE_CHECK_PE; if (`$s.Status -ne 'Valid') { exit 2 }; exit 0"
+        $psiBad = [Diagnostics.ProcessStartInfo]::new($winPs51)
+        $psiBad.UseShellExecute = $false
+        $psiBad.RedirectStandardOutput = $true
+        $psiBad.RedirectStandardError = $true
+        $psiBad.Arguments = "-NoProfile -NonInteractive -Command `"$checkScript`""
+        $psiBad.EnvironmentVariables['AVIBE_CHECK_PE'] = $old
+        $psiBad.EnvironmentVariables['PSModulePath'] = $ps7ModulePath
+        $procBad = [Diagnostics.Process]::Start($psiBad)
+        $badOutTask = $procBad.StandardOutput.ReadToEndAsync()
+        $badErrTask = $procBad.StandardError.ReadToEndAsync()
+        $procBad.WaitForExit()
+        $badOut = $badOutTask.GetAwaiter().GetResult()
+        $badErr = $badErrTask.GetAwaiter().GetResult()
+        $badExit = $procBad.ExitCode
+        $procBad.Dispose()
+        Write-Output ("PS5.1-with-PS7-PSModulePath exit={0} stderr={1}" -f $badExit, ($badErr.Trim() -replace '[\r\n]+', ' | '))
+        if ($badExit -eq 0 -or $badExit -eq 2) {
+            throw "Expected PS 5.1 with inherited PS 7 PSModulePath to fail before signature check (got exit=$badExit out=$badOut)"
+        }
+
+        $psiGood = [Diagnostics.ProcessStartInfo]::new($winPs51)
+        $psiGood.UseShellExecute = $false
+        $psiGood.RedirectStandardOutput = $true
+        $psiGood.RedirectStandardError = $true
+        $psiGood.Arguments = "-NoProfile -NonInteractive -Command `"$checkScript`""
+        $psiGood.EnvironmentVariables['AVIBE_CHECK_PE'] = $old
+        $psiGood.EnvironmentVariables.Remove('PSModulePath')
+        $procGood = [Diagnostics.Process]::Start($psiGood)
+        $goodOutTask = $procGood.StandardOutput.ReadToEndAsync()
+        $goodErrTask = $procGood.StandardError.ReadToEndAsync()
+        $procGood.WaitForExit()
+        $null = $goodOutTask.GetAwaiter().GetResult()
+        $goodErr = $goodErrTask.GetAwaiter().GetResult()
+        $goodExit = $procGood.ExitCode
+        $procGood.Dispose()
+        if ($goodExit -ne 0) {
+            throw "Expected PS 5.1 with PSModulePath removed to verify signature (got exit=$goodExit stderr=$goodErr)"
+        }
+    }
 
     # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
     foreach ($liveScript in @(

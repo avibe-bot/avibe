@@ -648,3 +648,105 @@ fn stale_marker_or_missing_driver_marks_windows_assets_invalid() {
     assert_eq!(paths.driver_issue(), None);
     assert!(paths.assets_valid(ToolProfile::Legacy));
 }
+
+#[test]
+fn stale_driver_error_recovers_automatically_after_healed_install() {
+    let root = tempfile::tempdir().unwrap();
+    let cu = root.path().join("computer-use");
+    let legacy = cu.join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cua-driver");
+    std::fs::copy(source.join("legacy/policy.yaml"), legacy.join("policy.yaml")).unwrap();
+    std::fs::copy(
+        source.join("legacy/tools-windows-v0.31.0.json"),
+        legacy.join("tools-windows-v0.31.0.json"),
+    )
+    .unwrap();
+    let paths = Paths {
+        state_dir: root.path().join("state"),
+        driver: cu.join("cua-driver.exe"),
+        policy: cu.join("policy.yaml"),
+        snapshot: cu.join("tools-windows-v0.31.0.json"),
+    };
+    std::fs::write(&paths.driver, b"old-driver").unwrap();
+    let stale = cu.join("cua-driver.stale");
+    std::fs::write(&stale, b"blocked\r\n").unwrap();
+
+    // 1. Persisted enabled state sees the stale marker on launch and latches Error("assets_invalid").
+    let store = ComputerUseStateStore::new(paths.state_dir.join(COMPUTER_USE_STATE_FILE));
+    let before = ComputerUseRecord {
+        schema_version: COMPUTER_USE_SCHEMA_VERSION,
+        enabled: true,
+        state: ComputerUsePhase::Ready,
+        reason: None,
+        shell_pid: std::process::id(),
+        instance_id: "before-update".to_owned(),
+        generation: 1,
+        driver_version: COMPUTER_USE_DRIVER_VERSION.to_owned(),
+        tool_snapshot: paths.tool_snapshot(ToolProfile::Legacy),
+        socket_path: Some(PathBuf::from(r"\\.\pipe\avibe-cua-before-1")),
+        proxy_executable: Some(paths.driver.clone()),
+        host_bundle_id: Some("bot.avibe.desktop".to_owned()),
+    };
+    store.write(&before).unwrap();
+    let stale_lifecycle = restored_lifecycle(
+        &store.read(),
+        paths.driver_issue(),
+        paths.assets_valid(ToolProfile::Legacy),
+    );
+    assert!(stale_lifecycle.enabled());
+    assert_eq!(stale_lifecycle.phase(), ComputerUsePhase::Error);
+    assert_eq!(stale_lifecycle.reason(), Some("assets_invalid"));
+    assert!(!stale_lifecycle.recovering());
+    let persisted_error = ComputerUseRecord {
+        state: stale_lifecycle.phase(),
+        reason: stale_lifecycle.reason().map(str::to_owned),
+        socket_path: None,
+        proxy_executable: None,
+        host_bundle_id: None,
+        ..before
+    };
+    store.write(&persisted_error).unwrap();
+
+    // 2. Subsequent good install replaces the driver and clears cua-driver.stale.
+    std::fs::remove_file(&stale).unwrap();
+    std::fs::write(&paths.driver, b"new-driver").unwrap();
+    assert_eq!(paths.driver_issue(), None);
+    assert!(paths.assets_valid(ToolProfile::Legacy));
+
+    // 3. On next launch, Computer Use recovers to Ready automatically without any toggle press.
+    let mut healed = restored_lifecycle(
+        &store.read(),
+        paths.driver_issue(),
+        paths.assets_valid(ToolProfile::Legacy),
+    );
+    assert!(healed.enabled());
+    assert!(healed.recovering());
+    assert_eq!(healed.phase(), ComputerUsePhase::NeedsRuntime);
+    let cap = healed.capabilities(RuntimeSupport::Supported, Grants::all());
+    assert!(!cap.spawn_daemon);
+    assert_eq!(healed.phase(), ComputerUsePhase::Starting);
+    let start = healed.retry_recovery(RuntimeSupport::Supported, Grants::all(), Duration::ZERO, false);
+    assert!(start.spawn_daemon);
+    let ready = healed.startup_health(HealthResult::Pass, Duration::from_secs(1));
+    assert!(ready.write_state);
+    assert_eq!(healed.phase(), ComputerUsePhase::Ready);
+    assert_eq!(healed.reason(), None);
+
+    // 4. An explicitly disabled state stays Off even when assets heal.
+    let disabled = ComputerUseRecord {
+        enabled: false,
+        state: ComputerUsePhase::Off,
+        reason: None,
+        ..persisted_error
+    };
+    store.write(&disabled).unwrap();
+    let off = restored_lifecycle(
+        &store.read(),
+        paths.driver_issue(),
+        paths.assets_valid(ToolProfile::Legacy),
+    );
+    assert!(!off.enabled());
+    assert_eq!(off.phase(), ComputerUsePhase::Off);
+    assert!(!off.recovering());
+}

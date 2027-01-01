@@ -7379,6 +7379,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineIsReplaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
@@ -7884,7 +7885,9 @@
       "retryHint": "Automatic startup retries stopped after failure. Your input is retained. Resolve the error, then use Send now or Retry on the failure notice.",
       "retryHintAgentUnavailable": "The Agent can't run, so your input is kept. Use Continue on Vibey on the failure notice, or Send now once the Agent is back.",
       "waitingForModel": "Waiting for a model · {{count}}",
+      "waitsForModelHint": "Sent by itself once a model is connected. Until then you can recall or remove it.",
       "retryHintNoModel": "Connect a model, then send.",
+      "leftoverHint": "Work from before the restart is still running. Your message is handled when it ends. To not wait, open ⋯ above and choose Stop now.",
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",

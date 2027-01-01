@@ -54,11 +54,18 @@ _OPS = _WORKERS | frozenset({
     "ui_turn_summaries", "ui_runs_list", "ui_sse_enrichment", "ui_logs_read",
     "runtime_work_item", "transcript_tool_settle", "tool_read_file", "prompt_snapshot_load",
 })
+# Synchronous lookup windows subdivide only time outside the named operations.
+# These are fixed entry points, never SQL text, arguments or caller-provided keys.
+_OUTSIDE_FAMILIES = frozenset({
+    "message_get", "message_list", "unread", "event_list", "turn_get", "delivery_get",
+    "queue_list", "session_get", "run_get", "skill_scan",
+})
 _LANE_FIELDS = ("scans", "occupied_placeholders", "skipped_backoff", "release_race_rewinds", "immediate_wakes",
                 "timer_wakes", "zero_delay_wakes", "workers_started", "backoffs", "cursor_only")
 _WATCH_FIELDS = ("reload_calls", "actual_reloads", "resident_rows", "lock_wait_ms", "reload", "fence",
                  "mark_start", "mark_result", "snapshot_persist", "state_flush_retries")
 _LOGICAL_FIELDS = {
+    "ui_inbox_list": ("counts_only", "targeted", "feed"),
     "request_artifact_io": ("written_bytes", "begins", "removed", "retained"),
     "hub_state_io": ("written_bytes", "read_bytes", "flushes", "event_appends"),
     "model_catalog_read": ("read_bytes", "cache_hits", "cache_misses"),
@@ -129,6 +136,8 @@ class _Partition:
     watermark: _Bytes | None = None
     startup: _Bytes = (0, 0)
     outside: _Bucket = field(default_factory=_Bucket)
+    families: Counter[str] = field(default_factory=Counter)
+    outside_by_family: dict[str, _Bucket] = field(default_factory=dict)
     single: dict[str, _Bucket] = field(default_factory=dict)
     overlap_same: dict[str, _Bucket] = field(default_factory=dict)
     overlap_multi: _Bucket = field(default_factory=_Bucket)
@@ -145,6 +154,10 @@ class _Partition:
         current = max(before[0], current[0]), max(before[1], current[1])
         if not self.active:
             bucket = self.outside
+            family = next(iter(self.families), "other") if len(self.families) < 2 else "mixed"
+            detail = self.outside_by_family.setdefault(family, _Bucket())
+            detail.read_bytes += current[0] - before[0]
+            detail.write_bytes += current[1] - before[1]
         elif len(self.active) == 1:
             op, count = next(iter(self.active.items()))
             group = self.single if count == 1 else self.overlap_same
@@ -159,6 +172,7 @@ class _Partition:
     def snapshot(self) -> dict:
         return {
             "outside": vars(self.outside).copy(), "overlap_multi": vars(self.overlap_multi).copy(),
+            "outside_by_family": {key: vars(value).copy() for key, value in self.outside_by_family.items()},
             "single": {key: vars(value).copy() for key, value in self.single.items()},
             "overlap_same": {key: vars(value).copy() for key, value in self.overlap_same.items()},
             "active": dict(self.active), "in_flight": sum(self.active.values()),
@@ -174,6 +188,31 @@ _sequence = 0
 _lanes: dict[str, dict[str, int]] = {}
 _watch = dict.fromkeys(_WATCH_FIELDS, 0)
 _logical = {key: dict.fromkeys(fields, 0) for key, fields in _LOGICAL_FIELDS.items()}
+
+
+@contextmanager
+def outside_read_family(name: str) -> Iterator[None]:
+    """Split the outside bucket without changing operation overlap or exclusivity.
+
+    A named span can start or end on another thread during a lookup. Remember
+    the family even inside it, but only sample transitions in uncovered time.
+    """
+    if type(name) is not str or name not in _OUTSIDE_FAMILIES:
+        yield
+        return
+    with _lock:
+        if not _partition.active and not _partition.families[name]:
+            _partition.advance()
+        _partition.families[name] += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            if not _partition.active and _partition.families[name] == 1:
+                _partition.advance()
+            _partition.families[name] -= 1
+            if not _partition.families[name]:
+                del _partition.families[name]
 
 
 def count_runtime(lane, key: str) -> None:

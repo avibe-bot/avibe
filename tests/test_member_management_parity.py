@@ -335,7 +335,6 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
-    # + 2 Owner-only Session whiteboard setting methods.
     # + 2 Owner-only desktop control setting methods.
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
@@ -372,7 +371,7 @@ def test_complete_registered_api_management_inventory():
     # + 1 question anybody may ask the public name: is this endpoint key still published (GET /api/direct/confirm).
     # + 1 the face of a partner on another Avibe, for whoever may read his Contacts (GET /api/mail/face), under the check of the friends.
     # + 3 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
-    assert len(endpoints) == 557
+    assert len(endpoints) == 555
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
                                ("POST", "/api/devices/passkeys/ask", "owner")):

@@ -51,9 +51,9 @@ def revision(tmp_path):
     path = tmp_path / publish.MANIFEST
     path.parent.mkdir()
     publish.git(tmp_path, 'init', '-q')
-    def commit(sequence, entries, revoked, rehearsals=None):
+    def commit(sequence, entries, revoked, rehearsals=None, **more):
         payload = payload_document(sequence, releases=entries, revoked=revoked)
-        path.write_text(json.dumps({'payload': payload, 'rehearsals': rehearsals or {}}))
+        path.write_text(json.dumps({'payload': payload, 'rehearsals': rehearsals or {}, **more}))
         publish.git(tmp_path, 'add', '.')
         publish.git(tmp_path, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
         return publish.git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
@@ -76,6 +76,48 @@ def test_preflight_requires_explicit_permanent_retirement(tmp_path, monkeypatch,
         with pytest.raises((publish.Error, channel.ChannelError), match='withdrawal'):
             publish.preflight(tmp_path, base, head, harness=tmp_path)
         assert not checked
+
+
+def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_path, monkeypatch, revision):
+    """Who has it keeps it, nobody else fetches it. Raising its minimum instead is refused by every client that knows it."""
+    a, b = [release_entry(manifest_bytes(build=i), minimum='3.2.13') for i in (1, 2)]
+    monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
+    record = {B: {'min_avibe_version': '3.2.13', 'manifest_sha256': hashlib.sha256(manifest_bytes(build=2)).hexdigest()}}
+    both, fewer = revision(1, [a, b], []), revision(2, [a], [], unlisted=record)
+    publish.preflight(tmp_path, both, fewer, harness=tmp_path)
+    signer, client = Signer(), channel.ChannelStateStore(tmp_path / 'client')
+
+    def reads(rev):
+        payload, _, unlisted = publish.manifest(tmp_path, rev)
+        publish.write_index(payload, envelope_bytes(signer, payload.raw), bucket=bucket, roots=signer.roots(), verifier=LocalVerifier(),
+                            public=lambda: bucket.stored, assert_current=lambda: None, unlisted=unlisted)
+        env, payload = channel.authenticate(bucket.stored, roots=signer.roots(), verifier=LocalVerifier())
+        client.accept(env, payload, floor=0)
+        return [channel.resolve(payload, bundled=A, current=runs, hold=None, avibe_version='3.2.14', host_platform='linux-amd64').action.value
+                for runs in (A, B)]
+
+    bucket = Origin()
+    assert reads(both) == ['adopt', 'keep']
+    assert reads(fewer) == ['keep', 'keep']
+    withdrawn = revision(3, [a], [tombstone(B, A)])
+    publish.preflight(tmp_path, fewer, withdrawn, harness=tmp_path)
+    assert reads(withdrawn) == ['keep', 'withdraw']
+
+    higher = revision(4, [a, release_entry(manifest_bytes(build=2), minimum='3.3.1')], [])
+    for before in (both, fewer):  # Nor when it returns: its clients still remember it.
+        with pytest.raises(channel.ChannelError, match='minimum'):
+            publish.preflight(tmp_path, before, higher, harness=tmp_path)
+    for forgotten in ({}, {B: {**record[B], 'min_avibe_version': '3.3.1'}}):
+        without = revision(5, [a], [], unlisted=forgotten)
+        for before in (both, fewer):
+            with pytest.raises(publish.Error, match='unlisted'):
+                publish.preflight(tmp_path, before, without, harness=tmp_path)
+    for other in ({}, {B: {**record[B], 'min_avibe_version': '3.3.1'}}):  # Nor in two steps, the list itself untouched.
+        with pytest.raises(publish.Error, match='only together'):
+            publish.preflight(tmp_path, fewer, revision(2, [a], [], unlisted=other), harness=tmp_path)
+    monkeypatch.setattr(publish.rehearsal, 'verify', lambda *_, **__: pytest.fail('no rehearsal is named'))
+    with pytest.raises(publish.Error, match='rehearsal'):  # The very same engine may return, with its evidence.
+        publish.preflight(tmp_path, fewer, revision(6, [a, b], []), harness=tmp_path)
 
 
 @pytest.mark.parametrize(('case', 'refused'), [
@@ -187,7 +229,7 @@ def test_withdraw_historical_fallback_without_offering_it(tmp_path, monkeypatch,
     signer, verifier, bucket = Signer(), LocalVerifier(), Origin()
     # Origin missed B's withdrawal; do not mistake its historical record for a new decision.
     bucket.stored = envelope_bytes(signer, publish.manifest(tmp_path, first)[0].raw)
-    desired, _ = publish.manifest(tmp_path, retired_a)
+    desired, *_ = publish.manifest(tmp_path, retired_a)
     checked.clear()
     publish.write_index(desired, envelope_bytes(signer, desired.raw), bucket=bucket, roots=signer.roots(),
                         verifier=verifier, public=lambda: bucket.stored, assert_current=lambda: None)
@@ -223,6 +265,33 @@ def test_withdrawal_survives_a_missed_promotion_upload(monkeypatch):
     assert bucket.puts == 1 and channel.authenticate(bucket.stored, roots=signer.roots(), verifier=LocalVerifier())[1].raw == desired.raw
 
 
+@pytest.mark.parametrize('merged', ['nothing', 'something else', *publish.RESTS_ON])
+def test_other_merges_do_not_stop_a_publication_that_waits_for_its_signature(tmp_path, monkeypatch, merged):
+    def commit(text, *paths):
+        for path in paths:
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text(text)
+        publish.git(tmp_path, 'add', '.')
+        publish.git(tmp_path, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', text)
+        return publish.git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
+
+    def github(path):
+        if path.endswith('/git/ref/heads/master'):
+            return {'object': {'sha': master}}
+        name, rev = path.split('/contents/')[1].split('?ref=')
+        return {'sha': publish.git(tmp_path, 'rev-parse', f'{rev}:{name}').decode().strip()}
+
+    publish.git(tmp_path, 'init', '-q')
+    head = commit('prepared', *publish.RESTS_ON)
+    master = head if merged == 'nothing' else commit('merged meanwhile', 'README.md' if merged == 'something else' else merged)
+    monkeypatch.setattr(publish.rehearsal, 'api', github)
+    if merged in publish.RESTS_ON:
+        with pytest.raises(publish.Error, match=f'master has another {merged}'):
+            publish.assert_current(tmp_path, head)
+    else:
+        publish.assert_current(tmp_path, head)
+
+
 def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_path, monkeypatch):
     signer, verifier, bucket = Signer(), LocalVerifier(), Origin()
     roots = signer.roots()
@@ -232,7 +301,8 @@ def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_p
         return channel.parse_payload(json.dumps(payload_document(n, releases=entries, revoked=list(revoked)),
                                                 sort_keys=True, separators=(',', ':')).encode())
     live = make(2, [a, b]); withdrawal = make(3, [a], [tombstone(B, A)])
-    checked = []
+    checked, waited = [], []
+    monkeypatch.setattr(publish.time, 'sleep', waited.append)
     def available(path, _):
         checked.append(publish.q.load_candidate(path).asset_release_tag)
     monkeypatch.setattr(publish.q, 'require_published', available)
@@ -254,6 +324,18 @@ def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_p
     with pytest.raises(publish.Error, match='pending'):
         upload(withdrawal, public=lambda: stale)
     assert checked == [A] and bucket.puts == 2  # withdrawn B was never fetched
+    assert waited == [5, 10, 20, 30, 30]
+    answers = [stale, None]
+
+    def slow():
+        if not answers:
+            return bucket.stored
+        if (answer := answers.pop()) is None:
+            raise publish.Error('the published index cannot be read: URLError')
+        return answer
+
+    upload(withdrawal, public=slow)
+    assert waited[5:] == [5, 10]  # Seen at the first list: written, and the address still said 404 for some seconds.
     upload(withdrawal)
     assert client(B) == ('withdraw', A) and bucket.puts == 2
     with pytest.raises(channel.ChannelError, match='withdrawal'):

@@ -186,6 +186,19 @@ def test_evidence_led_principle_is_shared_by_production_export_and_studio(monkey
 
 
 @pytest.mark.parametrize("backend", AGENT_BACKENDS)
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "deepseek-v4-flash", "claude-opus-5-6", "gemini-4-neon-high", ""])
+@pytest.mark.parametrize("slip", [True, False])
+def test_gpt_reads_that_its_memory_is_not_its_closing_slip(backend, model, slip):
+    """It handed in the slip in place of the memory it was asked for, or packed the memory into it (2027-01-01)."""
+    line = "hedging everything. Asked by a <context-checkpoint-request>, make your final message the checkpoint it asks for, not the slip.\n\n"
+    context = MessageContext(user_id="u", channel_id="c", platform="avibe", platform_specific={"agent_session_id": "sesabc1234567", "speaks_by_send": True, "slip": slip})
+    prompt = build_system_prompt_injection(backend=backend, model=model, context=context, speaks_by_send=True, topics=True, slip=slip)
+    assert ("It is your closing slip" in prompt) is slip
+    reads_it = slip and backend == "vibey" and model.startswith("gpt")
+    assert (line in prompt) is reads_it and prompt.count("context-checkpoint-request") == int(reads_it)
+
+
+@pytest.mark.parametrize("backend", AGENT_BACKENDS)
 @pytest.mark.parametrize("model,section", [
     ("gpt-5.5", "gpt-reporting-prompt"), ("openai/gpt-5.4-codex", "gpt-reporting-prompt"), ("avibe-0123456789abcdef01234567/o3", "gpt-reporting-prompt"),
     ("deepseek-v4-flash", "deepseek-news-prompt"), ("deepseek/deepseek-chat", "deepseek-news-prompt"), ("avibe-0123456789abcdef01234567/deepseek-v4-pro", "deepseek-news-prompt"),
