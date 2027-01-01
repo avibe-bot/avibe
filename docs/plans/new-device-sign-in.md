@@ -86,7 +86,8 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 - **Turning it off** lets nobody in silently: who waits has to sign in again.
 - **The address changes**: a browser keeps its cookies per address. The page that is open at the change takes a pass
   along, good once and for ten minutes; the other devices ask again. An hour after the change no cookie of the old address
-  counts any more, also where the name is taken back.
+  counts any more, also where the name is taken back. Where the Avibe also has a domain of its own, devices there ask again
+  too, an hour after the change.
 - **The Desktop app** opening another computer's Avibe names itself by a cookie made from its installation. Up to 3.3.0
   it has none: with the switch on it cannot come in.
 - **The Chrome extension** has no session here: avibe.bot vouches for its account and it holds a link of its own. The link is
