@@ -5,12 +5,14 @@ word and never the mail's. Nothing a mail names is fetched here, and no file is 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
+from functools import cached_property
 from uuid import uuid4
 
 from sqlalchemy import func, select
@@ -83,6 +85,11 @@ class File:
     name: str
     type: str
     data: bytes
+
+    @cached_property
+    def sum(self) -> bytes:
+        """Once for each file, however often it is asked: 25 MB take a moment, and where a mail is written down the one writer is held."""
+        return hashlib.sha256(self.data).digest()
 
 
 @dataclass(frozen=True)

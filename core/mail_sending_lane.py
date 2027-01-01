@@ -123,7 +123,10 @@ class OutgoingMail(Beside):
             elif asks:
                 self._ask(here[0])
         except Exception as exc:  # Never its words: they may hold the mail.
-            logger.warning("Ordinary mail waits: %s", type(exc).__name__)
+            from core.mail_relay import RelayError
+
+            why = exc.why or exc.code.value if isinstance(exc, RelayError) else type(exc).__name__  # Our own words for what went wrong.
+            logger.warning("Ordinary mail waits: %s", why)
             self.rest_until = time.monotonic() + _REST
             return _REST
         with self.engine.connect() as conn:
