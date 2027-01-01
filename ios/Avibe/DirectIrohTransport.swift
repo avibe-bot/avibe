@@ -482,31 +482,7 @@ final class DirectIrohTransport {
     /// from memory that may read ahead: the request is made inside the
     /// page and would travel over that path. `aheadWaited`: it has waited
     /// once in this stay and does not again.
-    ///
-    /// A connection of the page for this instance waits for it too
-    /// (`rememberedPathDecided`): one that is sent by the public name a
-    /// moment before the path stands keeps the page's requests on that way.
-    /// THE ONE END OF THE WAIT is here, whatever ended it: the path stands
-    /// and carries, it stands without the page's word, the dial failed, the
-    /// time is over, another network, the background, another selection.
-    /// Each waiting connection is released exactly once. None of them runs
-    /// before the step that ended the wait has finished: releasing only
-    /// marks them, and nothing below gives the main actor away between the
-    /// end of the wait and the report the controller takes up
-    /// (`beginReadingAhead` to `install` to the report is one call).
-    private var aheadWait = false {
-        didSet {
-            guard oldValue, !aheadWait else {
-                return
-            }
-            let waiting = pathWaiters
-            pathWaiters = []
-            for waiter in waiting {
-                waiter.resume()
-            }
-        }
-    }
-    private var pathWaiters: [CheckedContinuation<Void, Never>] = []
+    private var aheadWait = false
     private var aheadWaited = false
     private var aheadWaitTimer: (any DirectIrohTimer)?
     /// Milliseconds on a clock that goes on while the phone sleeps.
@@ -1214,25 +1190,6 @@ final class DirectIrohTransport {
             self?.endWaitToReadAhead()
         }
         return true
-    }
-
-    /// Whether a connection for this instance waits now for the remembered
-    /// path of this return: at most `DirectReadAhead.standMs`, once in a stay.
-    var waitsForRememberedPath: Bool {
-        aheadWait
-    }
-
-    /// Returns when that wait is over, at once where none runs: so one
-    /// that arrives as the wait ends never waits for another. False when
-    /// the App is in the background by then: nothing is planned for a
-    /// connection there.
-    func rememberedPathDecided() async -> Bool {
-        if aheadWait {
-            await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
-                pathWaiters.append(waiter)
-            }
-        }
-        return !isInBackground
     }
 
     /// The wait is over without a path that reads ahead: the rendezvous
@@ -2184,8 +2141,6 @@ final class DirectIrohTransport {
                     // outlives the dial (a question still under way stays).
                     endPublicWord()
                 }
-                // No path will stand: what waited for it waits no longer.
-                endWaitToReadAhead()
                 ensureAsking()
                 return
             }
