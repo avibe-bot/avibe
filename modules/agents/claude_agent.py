@@ -677,7 +677,7 @@ class ClaudeAgent(BaseAgent):
             "agent_id": getattr(request, "vibe_agent_id", None),
             "cwd": request.working_path,
             "thread_id": getattr(client, "_vibe_native_session_id", None),
-            "selection": getattr(request, "vibe_agent_model", None),
+            "selection": launch.requested_model if launch else getattr(request, "vibe_agent_model", None),
             "model": getattr(client, "_vibe_current_model", None),
             "reasoning_effort": getattr(client, "_vibe_reasoning_effort", None),
             "channel": launch.channel if launch else "direct",

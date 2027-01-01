@@ -1971,7 +1971,8 @@ class SessionHandler(BaseHandler):
             raise ClaudeBackendDisabledError("claude backend disabled")
 
         self.claude_system_prompts[composite_key] = final_system_prompt
-        setattr(client, "_vibe_current_model", effective_model)
+        # Match the SDK's actual launch and subsequent cached set_model calls.
+        setattr(client, "_vibe_current_model", runtime_model or None)
         self.bind_claude_runtime_session(
             client,
             base_session_id,
