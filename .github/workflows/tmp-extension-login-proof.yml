@@ -1,0 +1,32 @@
+name: TEMPORARY extension login proof
+on:
+  pull_request:
+    paths: ['browser-extension/tmp-login/**', '.github/workflows/tmp-extension-login-proof.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: The package of the walk, from its own run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 53130167411 -R "$GITHUB_REPOSITORY" -n browser-extension-production -D "$RUNNER_TEMP/package"
+          (cd "$RUNNER_TEMP/package/extension" && sha256sum -c ../SHA256SUMS && sha256sum ../SHA256SUMS)
+      - run: |
+          npm ci --prefix browser-extension --no-audit --no-fund
+          (cd browser-extension && npx playwright install --with-deps chromium)
+          mkdir -p "$RUNNER_TEMP/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=avibe.bot -addext subjectAltName=DNS:avibe.bot -keyout "$RUNNER_TEMP/tls/key.pem" -out "$RUNNER_TEMP/tls/cert.pem"
+      - working-directory: browser-extension
+        run: xvfb-run -a node tmp-login/proof.mjs "$RUNNER_TEMP/package/extension" "$RUNNER_TEMP/tls"
