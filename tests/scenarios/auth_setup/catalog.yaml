@@ -2163,7 +2163,7 @@ scenarios:
       the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
     supporting_tests:
       - tests/test_known_devices.py
-  - id: AUTH-SETUP-972
+  - id: AUTH-SETUP-973
     name: The owner's passkey lets in the new device that asked, and no other
     status: covered
     kind: authorization
