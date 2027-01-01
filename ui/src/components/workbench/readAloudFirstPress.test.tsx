@@ -54,6 +54,20 @@ const partComesLater = () => {
     return importOriginal();
   });
 };
+/** What the press does once its part is here, or could not come. Loading the real file takes as long as it takes, so this waits
+ *  for that very load and not for some ticks; the press has been waiting for it longer, so it goes first. */
+const partIsHere = async () => {
+  const load = aloud.loadReadAloud();
+  arrive();
+  await act(() => load);
+  await settle();
+};
+const partIsRefused = async (error: Error) => {
+  const load = aloud.loadReadAloud();
+  refuse(error);
+  await act(() => load.catch(() => undefined));
+  await settle();
+};
 const tap = () => act(() => { Player.inTap = true; aloud.readAloud('s', WORDS); Player.inTap = false; });
 
 beforeEach(async () => {
@@ -93,18 +107,15 @@ describe('a press before the part that reads is here', () => {
     expect([player().log, player().loop, now()]).toEqual([[['blob:silence', true]], true, 'waiting']);
     await settle();
     expect([now(), asked]).toEqual(['waiting', []]);
-    arrive();
-    await settle();
+    await partIsHere();
     expect([now(), asked.length, Player.all.length]).toEqual(['speaking', 1, 1]);
     expect(player().log.at(-1)).toEqual(['blob:0', true]);
   });
 
   it('fetches the part once, for the idle page and for the press', async () => {
-    const early = aloud.loadReadAloud();
+    void aloud.loadReadAloud();
     tap();
-    arrive();
-    await early;
-    await settle();
+    await partIsHere();
     expect([tries, now()]).toEqual([1, 'speaking']);
   });
 
@@ -121,20 +132,17 @@ describe('a press before the part that reads is here', () => {
     tap();
     act(ends);
     expect([now(), player().paused]).toEqual([null, true]);
-    arrive();
-    await settle();
+    await partIsHere();
     expect([now(), asked, player().log.length]).toEqual([null, [], 1]);
   });
 
   it('says so where the part cannot be loaded, and the next press tries again', async () => {
     tap();
-    refuse(new TypeError('Failed to fetch dynamically imported module'));
-    await settle();
+    await partIsRefused(new TypeError('Failed to fetch dynamically imported module'));
     expect([now(), player().paused, asked]).toEqual(['failed', true, []]);
     partComesLater();
-    arrive();
     tap();
-    await settle();
+    await partIsHere();
     expect([now(), asked.length, tries]).toEqual(['speaking', 1, 2]);
   });
 
@@ -142,8 +150,7 @@ describe('a press before the part that reads is here', () => {
     const take = voice.claimVoiceCapture(() => {});
     tap();
     expect(Player.all).toHaveLength(0);
-    arrive();
-    await settle();
+    await partIsHere();
     expect([now(), asked]).toEqual(['recording', []]);
     take.release();
   });
