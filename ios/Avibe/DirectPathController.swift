@@ -886,9 +886,11 @@ final class DirectPathController {
         /// Looked at once, when the path first became usable in the visit.
         var lackLooked = false
         var lack: DirectReturnRecord.Lack = .none
-        /// Connections that waited for the remembered path, and the longest wait.
+        /// Connections that waited for the remembered path, and the longest
+        /// wait; `waitingSince`: when those that still wait began.
         var waited = 0
         var waitMs = -1
+        var waitingSince: [Int64] = []
     }
     private var activeReturnVisit: ActiveReturnVisit?
     /// Relay closes decided on the main actor that the listener has not
@@ -1471,6 +1473,11 @@ final class DirectPathController {
         }
         activeReturnVisit = nil
         let endMs = DirectReturnRecord.clampObservedMs(probationClock.now() - visit.startedAtMs)
+        // A connection that still waits has waited until here.
+        var waitMs = visit.waitMs
+        for began in visit.waitingSince {
+            waitMs = max(waitMs, DirectReturnRecord.clampObservedMs(probationClock.now() - began))
+        }
         let result: DirectReturnRecord.Result
         if visit.firstMs >= 0 {
             result = .direct
@@ -1500,7 +1507,7 @@ final class DirectPathController {
             result: result,
             lack: visit.lack,
             waited: visit.waited,
-            waitMs: visit.waitMs
+            waitMs: waitMs
         )
         pathUse.recordReturn(record, scope: visit.scope)
     }
@@ -1574,13 +1581,32 @@ final class DirectPathController {
         activeReturnVisit = visit
     }
 
-    /// A connection waited for the remembered path of this return.
-    private func noteReturnWait(milliseconds: Int64) {
+    /// A connection begins to wait for the remembered path of this return.
+    /// Counted now: a return that ends while it waits still says so.
+    private func noteReturnWaitBegan(at began: Int64) -> UInt64? {
         guard var visit = activeReturnVisit else {
-            return
+            return nil
         }
         visit.waited = min(visit.waited + 1, DirectReturnRecord.maxWaited)
-        visit.waitMs = max(visit.waitMs, DirectReturnRecord.clampObservedMs(milliseconds))
+        visit.waitingSince.append(began)
+        activeReturnVisit = visit
+        return visit.generation
+    }
+
+    /// That connection waits no longer, in the return it began to wait in:
+    /// a return that has ended meanwhile took its wait up to its own end
+    /// (`finishActiveReturnVisit`).
+    private func noteReturnWaitEnded(visitGeneration: UInt64?, began: Int64) {
+        guard
+            let visitGeneration,
+            var visit = activeReturnVisit,
+            visit.generation == visitGeneration,
+            let index = visit.waitingSince.firstIndex(of: began)
+        else {
+            return
+        }
+        visit.waitingSince.remove(at: index)
+        visit.waitMs = max(visit.waitMs, DirectReturnRecord.clampObservedMs(probationClock.now() - began))
         activeReturnVisit = visit
     }
 
@@ -2816,8 +2842,9 @@ final class DirectPathController {
             // finds it taken under the same `connectID`.
             _ = claimReturnConnect(host: authority.host, store: websiteDataStore.identifier, connectID: connectID)
             let began = probationClock.now()
+            let visitGeneration = noteReturnWaitBegan(at: began)
             let goesOn = await transport.rememberedPathDecided()
-            noteReturnWait(milliseconds: probationClock.now() - began)
+            noteReturnWaitEnded(visitGeneration: visitGeneration, began: began)
             guard goesOn, !Task.isCancelled else {
                 return nil
             }

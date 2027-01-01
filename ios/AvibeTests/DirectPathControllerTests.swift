@@ -6154,6 +6154,12 @@ extension DirectPathControllerTests {
             await controller.planAfterRememberedPath(for: authority) == nil
         }
         try await eventually { transport.rememberedPathAsked == 1 }
+        // The return ends while it waits: its row counts it all the same.
+        harness.clearPendingReturns(for: authority.host)
+        harness.enterBackground()
+        let row = try XCTUnwrap(try harness.pendingReturnObjects(for: authority.host).last)
+        XCTAssertEqual(row["waited"] as? Int, 1)
+        XCTAssertNotNil(row["wait_ms"] as? Int)
         transport.endRememberedPathWait(inForeground: false)
         let refused = await waiting.value
         XCTAssertTrue(refused)
