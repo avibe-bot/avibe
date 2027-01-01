@@ -154,6 +154,28 @@ describe('the question about a new device, on whatever page is open', () => {
     await pass(0);
   });
 
+  it('is never for a moment ready for the next device because it was for the one before', async () => {
+    list = [knock('a'), knock('b')];
+    render(<NewDeviceAsk />);
+    await screen.findByText('Safari a');
+    await settled();
+    // A finger that comes down in the very moment the next one stands there.
+    const pressed = new Promise<void>((done) => {
+      const seen = new MutationObserver(() => {
+        if (!card()?.textContent?.includes('Safari b')) return;
+        seen.disconnect();
+        [...card()!.querySelectorAll('button')].find((each) => each.textContent === '是我')!.click();
+        done();
+      });
+      seen.observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    list = [knock('b')];
+    announceDevicesWaiting();
+    await pressed;
+    expect(api.answerWaiting).not.toHaveBeenCalled();
+    await act(async () => {});
+  });
+
   it('says aloud that it is here and what became of it, and takes no focus', async () => {
     list = [knock('a', { group: 'others', account: 'sara@example.test' })];
     render(<><input aria-label="mine" /><NewDeviceAsk /></>);
