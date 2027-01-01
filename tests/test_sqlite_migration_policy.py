@@ -459,6 +459,7 @@ def upgrade():
     op.execute("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)")
     op.execute("INSERT INTO state_meta VALUES('compatibility_epoch', '1', 'now')")
     op.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+    op.execute("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
     op.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE)")
     op.execute("INSERT INTO parent VALUES(1)")
     op.execute("INSERT INTO child VALUES(10, 1)")
@@ -472,7 +473,7 @@ down_revision = {BRIDGE_REVISION!r}
 COMPATIBILITY_EPOCH = 1
 def upgrade():
     op.execute("CREATE TEMP TABLE child(id INTEGER PRIMARY KEY)")
-    op.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))")
+    op.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, unrelated_id INTEGER REFERENCES unrelated(id))")
 """,
         encoding="utf-8",
     )
@@ -483,7 +484,6 @@ down_revision = '20261109_0077'
 COMPATIBILITY_EPOCH = 1
 def upgrade():
     op.execute("DROP TABLE temp.child")
-    op.execute("DROP TABLE other")
 """,
         encoding="utf-8",
     )

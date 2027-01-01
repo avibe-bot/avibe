@@ -1510,7 +1510,7 @@ source <(sed -n '/^process_table()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
 source <(sed -n '/^blocking_processes()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
 # Simulate a python3 fast-path that emits an incomplete line then exits non-zero.
 python3() {{
-    printf '22 1 '
+    printf 'CORRUPT_PARTIAL_LINE '
     return 1
 }}
 # On Linux (/proc/self/cmdline readable), verify process_table still succeeds via fallback
@@ -1518,7 +1518,7 @@ python3() {{
 if [ -r /proc/self/cmdline ]; then
     out="$(process_table)"
     case "$out" in
-        *"22 1 "*) exit 99 ;;
+        CORRUPT_PARTIAL_LINE*|*"CORRUPT_PARTIAL_LINE "*) exit 99 ;;
     esac
     [ -n "$out" ] || exit 98
 fi

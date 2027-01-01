@@ -236,15 +236,26 @@ def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
 
 
 def test_dev_state_guard_handles_partially_initialized_migrations_module(monkeypatch, tmp_path):
-    """A partially initialized storage.migrations entry in sys.modules must never raise AttributeError."""
+    """A partially initialized storage.migrations entry falls back to the stdlib guard without AttributeError."""
     import types
+    import storage
+    from config import paths
     from storage import dev_state_guard
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    default_home = tmp_path / "fake_user_home"
+    default_home.mkdir()
+    (default_home / paths.AVIBE_HOME_DIRNAME).symlink_to(home, target_is_directory=True)
+
+    monkeypatch.setenv("AVIBE_HOME", str(home))
     monkeypatch.delenv(dev_state_guard.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
+    monkeypatch.setattr(dev_state_guard.Path, "home", classmethod(lambda cls: default_home))
     partial = types.ModuleType("storage.migrations")
     monkeypatch.setitem(sys.modules, "storage.migrations", partial)
-    dev_state_guard.guard_source_checkout_default_state_bootstrap()
+    monkeypatch.setattr(storage, "migrations", partial, raising=False)
+    with pytest.raises(dev_state_guard.UnsafeDefaultStateMigrationError):
+        dev_state_guard.guard_source_checkout_default_state_bootstrap()
 
 
 def test_legacy_attach_stage_paired_start_rejects_replaced_registry_before_writing(monkeypatch, tmp_path):
