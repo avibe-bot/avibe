@@ -118,7 +118,7 @@ internal class NativeBridge(
         emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
     }
 
-    /** The view is destroyed next and takes its script and listener along. Removing them first can crash WebView. */
+    /** The view is destroyed next and takes its script and listener along; see [MobileOnboardingView.close]. */
     fun close() {
         installed = false
         compatibilitySource = null

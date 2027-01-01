@@ -339,10 +339,8 @@ internal class InstanceWebView(
         destroyed = true
         voice.invalidate()
         documents.cancel(this)
-        if (!rendererGone) {
-            view.stopLoading()
-            bridge.close()
-        }
+        bridge.close()
+        if (!rendererGone) view.stopLoading()
         view.destroy()
     }
 

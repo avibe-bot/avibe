@@ -172,7 +172,10 @@ internal class MobileOnboardingView(
         }
     }
 
-    /** The message listeners go with the view. Removing them first can crash WebView while the page still sends. */
+    /**
+     * The message listeners go with the view. Do not remove them first: up to Chromium 125 that frees what the
+     * page's first message on a listener still calls, and the App crashes.
+     */
     fun close() {
         closed = true
         view.stopLoading()
