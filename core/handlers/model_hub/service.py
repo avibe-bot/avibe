@@ -10914,10 +10914,27 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
             self._engine_asked = False  # Who came meanwhile shares this try.
 
-    async def wait_while_the_engine_is_given_up(self, observer: Callable[[dict | None], None] | None) -> None:
+    @property
+    def had_an_engine(self) -> bool:
+        return self._engine_was_ready
+
+    async def has_no_engine(self) -> bool:
+        """Whether a request would wait for one: it was given up, or a new machine has none yet."""
+        return await self._next_engine_try() is not None or (
+            not self._engine_was_ready and (await self.adapter.status()).installed_version is None
+        )
+
+    async def wait_for_an_engine(self, observer: Callable[[dict | None], None] | None) -> None:
         """For a message that has not been handed to its program yet."""
-        while await self._next_engine_try() is not None:
-            await self._wait_for_an_engine_that_does_not_start(observer)
+        while await self.has_no_engine():
+            if await self._next_engine_try() is not None:
+                await self._wait_for_an_engine_that_does_not_start(observer)
+                continue
+            try:
+                await self._wait_for_the_first_engine(observer)
+            except ModelHubError:
+                if await self._next_engine_try() is None:
+                    raise
 
     async def _wait_for_an_engine_that_does_not_start(
         self, observer: Callable[[dict | None], None] | None, *, until: float | None = None,
