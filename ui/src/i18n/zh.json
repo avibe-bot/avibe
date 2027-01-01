@@ -7883,7 +7883,7 @@
       "retryHintAgentUnavailable": "Agent 无法运行，原输入已保留。可以点失败提示上的“切换到 Vibey 继续”，或在 Agent 恢复后点“立即发送”。",
       "waitingForModel": "等待接上模型 · {{count}}",
       "retryHintNoModel": "接上模型后再发送。",
-      "leftoverHint": "Avibe 重启前的工作还在运行，结束后就处理你的消息。不想等，按停止。",
+      "leftoverHint": "Avibe 重启前的工作还在运行，结束后就处理你的消息。不想等，点上面的 ⋯，选「急停」。",
       "openModels": "去接模型",
       "title": "排队中 · {{count}}",
       "sendNow": "立即发送",
