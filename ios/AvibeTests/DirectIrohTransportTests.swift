@@ -3890,13 +3890,18 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.rendezvous.requests.count, 1)
         XCTAssertFalse(harness.scheduler.pending.contains(0.3))
         XCTAssertTrue(harness.scheduler.pending.contains(3))
-        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        // The row of this return waits for the yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes])
         // The page's reads go over it.
         let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
         stream.cancel()
 
         memory.asked[1].resolve(.current)
         try await eventually("the yes is taken") { harness.reports.last == .confirmed }
+        // Now it is reported, once, with the time of the yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        XCTAssertNotEqual(memory.returns.last?.answeredMs, -1)
+        XCTAssertNotEqual(memory.returns.last?.carriedMs, -1)
         XCTAssertFalse(harness.transport.readsAhead)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
         XCTAssertFalse(harness.scheduler.pending.contains(3))
@@ -3928,6 +3933,9 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports.last, .lost(.superseded))
         XCTAssertFalse(harness.transport.readsAhead)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
+        // The return's row is reported with the path's end, without a yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        XCTAssertEqual(memory.returns.last?.answeredMs, -1)
         try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
         await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
         try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
@@ -3938,6 +3946,7 @@ final class DirectIrohTransportTests: XCTestCase {
         memory.asked[1].resolve(.current)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertEqual(memory.returns.count, 2)
     }
 
     func testTheYesAndTheThreeSecondsAtOneMomentEndTheReadingAheadOnce() async throws {
