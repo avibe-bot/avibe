@@ -176,6 +176,34 @@ describe('the question about a new device, on whatever page is open', () => {
     await act(async () => {});
   });
 
+  it('begins to wait anew when he comes back to the page', async () => {
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const press = () => fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    const seen = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const look = (state: DocumentVisibilityState) => { seen.mockReturnValue(state); act(() => { document.dispatchEvent(new Event('visibilitychange')); }); };
+    try {
+      list = [knock('a'), knock('b')];
+      render(<NewDeviceAsk />);
+      await pass(NO_ANSWER_MS);
+      look('hidden');
+      list = [knock('b')];
+      act(() => announceDevicesWaiting());
+      await pass(0);
+      expect(screen.getByText('Safari b')).toBeTruthy();
+      await pass(60_000);
+      look('visible');
+      press();
+      await pass(NO_ANSWER_MS - 1);
+      press();
+      expect(api.answerWaiting).not.toHaveBeenCalled();
+      await pass(1);
+      press();
+      expect(api.answerWaiting).toHaveBeenCalledExactlyOnceWith('b', true);
+      await pass(0);
+    } finally { seen.mockRestore(); }
+  });
+
   it('says aloud that it is here and what became of it, and takes no focus', async () => {
     list = [knock('a', { group: 'others', account: 'sara@example.test' })];
     render(<><input aria-label="mine" /><NewDeviceAsk /></>);

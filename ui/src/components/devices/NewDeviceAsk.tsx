@@ -68,11 +68,21 @@ export function NewDeviceAsk() {
   const device = answered?.device ?? standing[0];
   const asked = device?.id;
   const ready = useRef(false);
-  // Before the next one is painted: no press may find it ready because the one before was.
+  // Before the next one is painted: no press may find it ready because the one before was. Time out of sight does not count:
+  // he may have left one device here and come back to another.
   useLayoutEffect(() => {
-    ready.current = false;
-    const timer = window.setTimeout(() => { ready.current = true; }, NO_ANSWER_MS);
-    return () => window.clearTimeout(timer);
+    let timer: number | undefined;
+    const wait = () => {
+      ready.current = false;
+      window.clearTimeout(timer);
+      if (document.visibilityState === 'visible') timer = window.setTimeout(() => { ready.current = true; }, NO_ANSWER_MS);
+    };
+    wait();
+    document.addEventListener('visibilitychange', wait);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', wait);
+    };
   }, [asked]);
   const more = answered ? 0 : standing.length - 1;
   const other = device?.group === 'others';
