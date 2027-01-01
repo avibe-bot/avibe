@@ -1378,6 +1378,22 @@ def test_an_engine_that_takes_avibe_down_while_it_recovers_is_given_up_too(tmp_p
     assert owner.next_try().cut_off and supervisor.running is None
 
 
+def test_a_clock_that_is_set_back_does_not_keep_the_next_try_one_step_away_for_ever(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vibe.model_hub_runtime import lifecycle
+
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    owner, *_ = _locked(tmp_path, monkeypatch, True)
+    assert owner.next_try().at == clock[0] + 300
+    clock[0] -= 365 * 86400
+    due = owner.next_try().at
+    assert due == clock[0] + 300
+    clock[0] += 200
+    assert owner.next_try().at == due  # It comes nearer.
+
+
 @pytest.mark.parametrize("record", ["not locked", "unreadable"])
 def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
     """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""

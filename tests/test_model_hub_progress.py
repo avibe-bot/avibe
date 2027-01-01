@@ -12,10 +12,10 @@ import pytest
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.model_hub_progress import (
-    only_waits_for_the_engine,
     publish_recovery_changed,
     recovery_snapshot,
     recovery_status_text,
+    waits_for_the_engine,
 )
 from core.session_turns import SessionTurnManager, Turn
 from tests.test_model_hub_l3 import _outcome
@@ -114,15 +114,20 @@ def test_an_engine_that_does_not_start_is_told_with_its_next_try(seconds, in_chi
 
 @pytest.mark.parametrize("reason,only", [("engine_does_not_start", True), ("rate_limited", False), (None, False)])
 def test_a_try_that_could_take_avibe_down_sees_whose_work_it_would_interrupt(reason, only):
+    from core.update_checker import UpdateChecker
+
     controller = controller_for([snapshot(reason=reason)] if reason else [])
-    assert only_waits_for_the_engine(controller)  # Nobody works.
+    checker = SimpleNamespace(controller=controller)
+    assert waits_for_the_engine(controller) == {}  # Nobody works.
+    assert not UpdateChecker._waits_for_the_engine(checker)
     turn = SimpleNamespace(
         task=SimpleNamespace(done=lambda: False), context=SimpleNamespace(platform_specific={"turn_token": "turn-exact"}),
     )
     controller.session_turns = SimpleNamespace(in_flight={"ses-1": turn})
-    assert only_waits_for_the_engine(controller) is only
+    assert waits_for_the_engine(controller) == {"ses-1": only}
+    assert UpdateChecker._waits_for_the_engine(checker) is only  # The new version may bring an engine that starts.
     turn.task.done = lambda: True
-    assert only_waits_for_the_engine(controller)
+    assert waits_for_the_engine(controller) == {}
 
 
 @pytest.mark.parametrize("minutes", [0, 11])

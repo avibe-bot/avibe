@@ -835,11 +835,18 @@ class UpdateChecker:
     def _is_idle(self) -> bool:
         """Check if the system is idle (no active sessions and no recent activity)."""
         # Check for active agent sessions
-        if self._has_active_sessions():
+        if self._has_active_sessions() and not self._waits_for_the_engine():
             logger.debug("Not idle: has active sessions")
             return False
 
         return self._quiet_for_idle_window()
+
+    def _waits_for_the_engine(self) -> bool:
+        """Whether all that runs waits for a Model Hub engine that does not start. A new version may bring one that does."""
+        from core.model_hub_progress import waits_for_the_engine
+
+        running = waits_for_the_engine(self.controller)
+        return bool(running) and all(running.values())
 
     def _quiet_for_idle_window(self) -> bool:
         """Check that no message has arrived within ``idle_minutes``."""

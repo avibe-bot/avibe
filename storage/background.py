@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
+from typing import Any, Callable, Collection, Iterable, Optional, Sequence, TypeVar
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
@@ -2055,7 +2055,7 @@ def _read_cron_blocker(conn, statement):
                 raise
 
 
-def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> bool:
+def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str], resting_sessions: Collection[str] = ()) -> bool:
     """The writer serializes automatic Agent ticks with Turn acceptance and rebinding."""
     r, d = agent_runs.c, message_deliveries.c
     unaccepted = select(d.id).where(d.id == r.delivery_id, d.state.in_(_UNSTARTED_DELIVERY_STATES)).exists()
@@ -2063,7 +2063,8 @@ def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> boo
         r.definition_id == values["definition_id"], literal_column("+agent_runs.source_kind") == "scheduler",
         literal_column("+agent_runs.run_type") == "scheduled",
         func.unlikely(r.status.in_(_status_query_values("queued") + _status_query_values("running"))),
-        or_(r.delivery_id.is_(None), unaccepted),
+        # A Turn that only waits for its engine has begun nothing either.
+        or_(r.delivery_id.is_(None), unaccepted, *([r.session_id.in_(resting_sessions)] if resting_sessions else [])),
     ).limit(1)
     try:
         blocker = _read_cron_blocker(conn, statement)
@@ -2893,6 +2894,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         *,
         cron_due_at: Optional[str] = None,
         cron_fire: task_recovery.CronFire | None = None,
+        resting_sessions: Collection[str] = (),
         paced: bool = False,
         command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
@@ -3090,7 +3092,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         and definition["schedule_type"] == "cron" and snapshot is None):
                     metadata.pop("quota_skipped_ticks", None)
                     # This extends, rather than replaces, the scheduler guard below.
-                    if _skip_unstarted_cron(conn, definition, values, cron_due_at):
+                    if _skip_unstarted_cron(conn, definition, values, cron_due_at, resting_sessions):
                         return None
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]

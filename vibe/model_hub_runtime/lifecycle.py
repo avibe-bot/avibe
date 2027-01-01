@@ -414,10 +414,15 @@ class EngineLifecycle:
         tag = self.manager.bundled_manifest().payload.get("asset_release_tag") if bundled else value["active"]["asset_release_tag"]
         if self.channel.resolve(current=tag, allow_adoption=False).action in {ResolutionAction.WITHDRAW, ResolutionAction.BLOCKED}:
             return None
-        counts, step = value["interrupted"], self._again_after(value["interrupted"])
+        counts, latest = value["interrupted"], int(time.time()) + self._again_after(value["interrupted"])
+        if counts.get(_AGAIN, 0) > latest:  # The clock was set back. Written down, or it would stay one step away for ever.
+            with self.mutation():
+                value = self._load()
+                counts = value["interrupted"]
+                counts[_AGAIN] = min(counts.get(_AGAIN, 0), latest)
+                self._save(value)
         cut_off = counts.get(_CUT_OFF, 0)
-        # A clock that was set back does not move it further away than it was.
-        return NextTry(min(counts.get(_AGAIN, 0), time.time() + step), bool(cut_off), cut_off >= len(AGAIN_AFTER_CUT_OFF))
+        return NextTry(counts.get(_AGAIN, 0), bool(cut_off), cut_off >= len(AGAIN_AFTER_CUT_OFF))
 
     def authorize(self, generation: EngineGeneration, *, value: dict[str, Any], verify_installed: bool = True, manifest_bytes=None) -> None:
         """Re-authorize one retained identity without reviving old channel memory."""

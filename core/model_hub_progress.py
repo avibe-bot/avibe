@@ -27,16 +27,16 @@ def recovery_snapshot(controller: Any, turn_id: str | None) -> list[dict]:
     return read(turn_id.strip())
 
 
-def only_waits_for_the_engine(controller: Any) -> bool:
-    """Whether every Turn that runs waits for an engine that does not start, so that a try interrupts nobody's work."""
+def waits_for_the_engine(controller: Any) -> dict[str, bool]:
+    """Each Session with a running Turn, and whether that Turn waits for an engine that does not start."""
 
-    manager = getattr(controller, "session_turns", None)
-    return all(
-        any(wait.get("reason") == ENGINE_DOES_NOT_START for wait in recovery_snapshot(
+    in_flight = getattr(getattr(controller, "session_turns", None), "in_flight", {})
+    return {
+        session_id: any(wait.get("reason") == ENGINE_DOES_NOT_START for wait in recovery_snapshot(
             controller, (getattr(entry.context, "platform_specific", None) or {}).get("turn_token"),
         ))
-        for entry in tuple(getattr(manager, "in_flight", {}).values()) if not entry.task.done()
-    )
+        for session_id, entry in tuple(in_flight.items()) if not entry.task.done()
+    }
 
 
 def publish_recovery_changed(controller: Any, turn_id: str) -> None:

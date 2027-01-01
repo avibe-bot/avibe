@@ -582,7 +582,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     evidenceRef.current = { runtimeRead, gatewayEnabled, capability };
 
     React.useEffect(() => {
-      if (!active || resumeStep === null || attemptedRef.current === gatewayToken) return;
+      if (!active || attemptedRef.current === gatewayToken) return;
+      if (resumeStep === null) {
+        pressedRef.current = null; // It runs already: what he asked for is done, and a later start is this screen's own.
+        return;
+      }
       const runtime = resumeRuntimeRef.current;
       if (runtime === null) return;
       attemptedRef.current = gatewayToken;
