@@ -24,6 +24,14 @@ export function markSignedOut(on: boolean): void {
   } catch { /* Then only this tab knows. */ }
 }
 
+// This tab is the one he signs out in: where it goes, the answer says. Its own event stream ends before that one is there, and would
+// lead it to the page that says so at once, past avibe.bot.
+let leads = false;
+export const leadsItself = (): boolean => leads;
+export function leadThisTab(on: boolean): void {
+  leads = on;
+}
+
 // A page that was loaded with the mark and is in: he came back by another way than that button. One that was open before says
 // nothing: it may have asked while the sign-out was on its way.
 let before = typeof window !== 'undefined' && signedOutHere();

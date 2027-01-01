@@ -1,6 +1,7 @@
 """A device that signs in for the first time: recorded at home, told once, and ended by the link in its mail."""
 
 import json
+import threading
 import time
 
 import httpx
@@ -588,6 +589,40 @@ def test_a_refusal_of_this_computers_old_proof_does_not_keep_the_sign_in_at_avib
     left = browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True})
     assert left.get_json()["ok"] is True and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
     assert ([row["status"] for row in rows(asked_to_end)] or ["nothing"]) == [asked]
+
+
+GOES_BY = "https://avibe.bot/oauth/sign-out?link=x"
+
+
+@pytest.mark.parametrize(("who", "asks", "status", "url", "goes"), [
+    ("guest", True, 200, GOES_BY, True), ("guest", True, 200, "https://avibe.bot.example/oauth/sign-out?link=x", False), ("guest", True, 200, None, False),
+    ("guest", True, 404, GOES_BY, False), ("guest", None, 200, GOES_BY, False), ("owner", True, 200, GOES_BY, False)])
+def test_whose_sign_in_this_avibe_cannot_name_goes_by_avibe_bot(install, monkeypatch, who, asks, status, url, goes):
+    """Signed out here at once. The browser is sent by avibe.bot only where that says so, and never anywhere else."""
+    import io
+    from types import SimpleNamespace
+
+    asked = []
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{'a' * 43}" if who == "owner" else None)
+    monkeypatch.setattr("vibe.account_session_revoke.post_once", lambda _credentials, suffix, body, read:
+                        asked.append((suffix, body)) or read(SimpleNamespace(status=status, read=io.BytesIO(json.dumps({"url": url}).encode()).read)))
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser, who, role="owner" if who == "owner" else "member")
+    left = browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True, "goes_on": asks}).get_json()
+    assert left == {"ok": True, **({"go": GOES_BY} if goes else {})}
+    assert [each for each in asked if each[0] == "/sign-out-link"] == ([("/sign-out-link", {"host": ORIGIN.removeprefix("https://")})] if who == "guest" and asks else [])
+    assert browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+
+
+def test_nobody_waits_for_an_avibe_bot_that_does_not_answer(monkeypatch):
+    from vibe import account_session_revoke
+
+    answer = threading.Event()
+    monkeypatch.setattr(account_session_revoke, "post_once", lambda *_: answer.wait(10))
+    before = time.monotonic()
+    assert account_session_revoke.way_out(("https://avibe.bot", "inst_123", "secret"), "max-app.avibe.bot", patience=0.05) is None
+    assert time.monotonic() - before < 5
+    answer.set()
 
 
 @pytest.mark.parametrize(("ended", "again"), [("accepted", False), ("refused", False), ("unconfirmed", True)])

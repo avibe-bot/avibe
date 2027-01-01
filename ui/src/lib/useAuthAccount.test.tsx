@@ -3,7 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { pathAfterSession, reportRemoteAuthorizationState } from './remoteAuth';
-import { markSignedOut, signedOutHere } from './signedOutHere';
+import { leadThisTab, markSignedOut, signedOutHere } from './signedOutHere';
 import { useAuthAccount } from './useAuthAccount';
 
 const api = vi.hoisted(() => ({ getAuthSession: vi.fn(async () => ({ remote: true, authenticated: true, email: 'max@example.test' })), signOut: vi.fn() }));
@@ -16,6 +16,7 @@ beforeEach(() => {
   api.signOut.mockReset();
   shell.native = false;
   markSignedOut(false);
+  leadThisTab(false);
   vi.stubGlobal('location', { ...window.location, pathname: '/chat/1', search: '', assign: went });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -34,20 +35,30 @@ it.each([
   api.signOut.mockImplementation(answer);
   await press();
   expect(went.mock.calls).toEqual([[to]]);
-  expect(api.signOut.mock.calls).toEqual([[account]]);
+  expect(api.signOut.mock.calls).toEqual([[account, account]]);
   expect(signedOutHere()).toBe(marked);
 });
 
+it('goes by avibe.bot only where a page can go there and come back', async () => {
+  api.signOut.mockResolvedValue({ ok: true });
+  window.__AVIBE_DESKTOP_SHELL__ = true;
+  try { await press(); } finally { delete window.__AVIBE_DESKTOP_SHELL__; }
+  expect(api.signOut.mock.calls).toEqual([[true, false]]);
+  expect(went.mock.calls).toEqual([['/new-device/wait?left']]);
+});
+
 it('is not overtaken by what a page does by itself when its session ends', async () => {
-  // The sign-out ends this tab's own event stream, which asks how it stands and then goes to the sign-in. Another tab does the same.
+  // The sign-out ends this tab's own event stream, which asks how it stands and then leads to where a signed-out page goes: past
+  // avibe.bot, before the answer has said that the way goes by there.
+  const way = 'https://avibe.bot/oauth/sign-out?link=x';
   api.signOut.mockImplementation(async () => {
     reportRemoteAuthorizationState('login_required');
     await new Promise((done) => setTimeout(done, 50));
-    return { ok: true };
+    return { ok: true, go: way };
   });
   await press();
-  await waitFor(() => expect(went.mock.calls.length).toBe(2), { timeout: 3_000 });
-  expect([...new Set(went.mock.calls.flat())]).toEqual(['/new-device/wait?left']);
+  await new Promise((done) => setTimeout(done, 300));
+  expect(went.mock.calls).toEqual([[way]]);
   expect(pathAfterSession('/chat/1')).toBe('/new-device/wait?left');
   markSignedOut(false);
   expect(pathAfterSession('/chat/1')).toBe('/auth/login?next=%2Fchat%2F1');

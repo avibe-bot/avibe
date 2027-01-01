@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import re
+import threading
 from urllib.parse import quote, urlsplit
 
 _REF = re.compile(r"asr1_[A-Za-z0-9_-]{43}\Z", re.ASCII)
@@ -53,6 +54,24 @@ def dispatch(credentials, reference):
     if not _REF.fullmatch(reference):
         return None
     return post_once(credentials, '/account-sessions/revoke', {'account_session_ref': reference}, lambda response: response.status)
+
+
+def way_out(credentials, host, *, patience=3.0):
+    """Where a browser passes by avibe.bot, so that its own sign-in there ends as well, and comes back to ``host``. None where nobody
+    says so in time, as an avibe.bot that does not know the question yet: then the person is signed out here only."""
+    url = credentials[0].rstrip('/') + '/oauth/sign-out?'
+    said = []
+
+    def read(response):
+        answer = json.loads(response.read(4096)) if response.status == 200 else None
+        go = answer.get('url') if isinstance(answer, dict) else None
+        if isinstance(go, str) and go.startswith(url):
+            said.append(go)
+
+    asking = threading.Thread(target=post_once, args=(credentials, '/sign-out-link', {'host': host}, read), daemon=True)
+    asking.start()
+    asking.join(patience)  # Names and addresses are looked up in there too, and no one of them has a limit of its own.
+    return said[0] if said else None
 
 
 def post_once(credentials, suffix, body, read):

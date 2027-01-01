@@ -8762,6 +8762,19 @@ def revoke_browser_session_with_cleanup(
     return True, bool(deferred)
 
 
+def account_sign_in_is_known(payload: Mapping[str, Any]) -> bool:
+    """Whether this Avibe itself can end the avibe.bot sign-in behind this session. In doubt yes: then nothing goes on from here."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_account_signout import is_known
+
+    try:
+        with get_cached_sqlite_engine().connect() as conn:
+            return is_known(conn, payload.get(_SESSION_BROWSER_ID_KEY))
+    except Exception:
+        logger.warning("could not look up the account sign-in of a session", exc_info=True)
+        return True
+
+
 def publish_browser_session_revoked(session_id: str) -> None:
     try:
         # The transport's door closes with the session, not at its next renewal:
