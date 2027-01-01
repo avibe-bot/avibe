@@ -435,6 +435,27 @@ describe('placeVaultProvisionRequests', () => {
     expect(placeVaultProvisionRequests([...later, word], [asked]).byMessageId.get('agent-3')).toEqual([asked]);
   });
 
+  it('places a background child provision mirrored to the parent chat at the end only when from_elsewhere is set', () => {
+    const base = request('mirrored-child', 'provision', '2026-07-30T10:00:01Z', null, {
+      session_id: 'child',
+      message_id: 'child-input-msg',
+      turn_id: 'child-turn',
+      run_id: 'child-run',
+    });
+    const mirrored = { ...base, from_elsewhere: true };
+    const parentMessages = [message('parent-user-1', '2026-07-30T10:00:00Z', 'user')];
+
+    // Exact server answer for the parent chat above: one card at the end, never attached to an unrelated parent row.
+    const withFlag = placeVaultProvisionRequests(parentMessages, [mirrored]);
+    expect(withFlag.awaitingReply).toEqual([mirrored]);
+    expect(withFlag.byMessageId.size).toBe(0);
+
+    // Without from_elsewhere, child-input-msg is unresolved in the parent transcript and the card is dropped.
+    const withoutFlag = placeVaultProvisionRequests(parentMessages, [base]);
+    expect(withoutFlag.awaitingReply).toEqual([]);
+    expect(withoutFlag.byMessageId.size).toBe(0);
+  });
+
   it('keeps the form of a turn that said nothing in sight when he goes on writing', () => {
     const said = [message('user-1', '2026-07-30T10:00:00Z', 'user')];
     const later = [...said, message('user-2', '2026-07-30T10:00:05Z', 'user'), message('agent-2', '2026-07-30T10:00:06Z')];

@@ -265,6 +265,9 @@ _RETURN_WORDS = {
     "backend": ("public", "direct", "none"),
     "result": ("direct", "other_only", "idle", "unknown"),
 }
+# Optional: what kept a path that had become usable from being preferred at
+# that moment. A row without it, or with another word, is logged without it.
+_RETURN_LACKS = ("probation", "account", "listener", "route", "other")
 
 
 def _return_fields(row: Any) -> dict[str, int | str] | None:
@@ -286,6 +289,8 @@ def _return_fields(row: Any) -> dict[str, int | str] | None:
         fields[key] = max(-1, min(value, 600000))
     app = row.get("app")
     fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
+    lack = row.get("lack")
+    fields["lack"] = f" lack={lack}" if isinstance(lack, str) and lack in _RETURN_LACKS else ""
     return fields
 
 
@@ -305,7 +310,7 @@ def log_returns(entries: Any) -> None:
             "direct return age_s=%(age_s)d bg=%(bg)s off_ms=%(off_ms)d bind_ms=%(bind_ms)d on_ms=%(on_ms)d"
             " select_ms=%(select_ms)d usable_ms=%(usable_ms)d pref_ms=%(pref_ms)d release_ms=%(release_ms)d"
             " reason=%(reason)s old_public=%(old_public)d connect_ms=%(connect_ms)d backend=%(backend)s"
-            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios",
+            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios%(lack)s",
             fields,
         )
     if dropped:
@@ -453,6 +458,35 @@ def log_dial_faults(entries: Any) -> None:
         seen.add((word, source))
     for row in entries:
         logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
+
+
+_MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
+_MEMORY_RETURN_WORDS = ("yes", "answer")
+
+
+def log_memory_returns(entries: Any) -> None:
+    """Log what the iPhone App's returns on a path from memory consisted of.
+
+    ``memory_returns`` is 1 to 8 rows of exactly ``asked_ms``, ``answered_ms``,
+    ``dialled_ms``, ``carried_ms`` and ``word``: milliseconds from the dial to
+    the public name's question asked and answered, the dial through and the
+    first carrying (-1 where that did not happen), and on whose word the path
+    began to carry. Numbers and one fixed word; no address, key or time of
+    day. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {*_MEMORY_RETURN_MS, "word"}:
+            return
+        if (not isinstance(row["word"], str) or row["word"] not in _MEMORY_RETURN_WORDS
+                or any(type(row[key]) is not int or not -1 <= row[key] <= 600000 for key in _MEMORY_RETURN_MS)):
+            return
+    for row in entries:
+        logger.info(
+            "direct rendezvous return_from_memory asked_ms=%(asked_ms)d answered_ms=%(answered_ms)d"
+            " dialled_ms=%(dialled_ms)d carried_ms=%(carried_ms)d word=%(word)s client=ios", row,
+        )
 
 
 def log_path_guard(entries: Any) -> None:
@@ -923,6 +957,10 @@ class DirectRendezvous:
             while len(self._lasting) >= _MAX_LASTING:
                 del self._lasting[next(iter(self._lasting))]
             self._lasting[peer] = asked
+            total = len(self._lasting)
+        # Until now only the end of a lasting admission left a line, so a log
+        # could not say whether one had ever been given. A count, no key.
+        logger.info("direct lasting admissions given=1 total=%d", total)
 
     def allow_lasting(self, allowed: bool, *, publisher: object | None = None) -> None:
         """The server's word on lasting admission as a whole; off ends every one of them."""

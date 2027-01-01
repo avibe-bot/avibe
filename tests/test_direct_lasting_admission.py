@@ -364,8 +364,9 @@ def _phone(config, rendezvous, monkeypatch, subject="owner", role="owner", key=P
     return cookie, browser
 
 
-def test_the_app_is_told_once_its_key_carried_a_signed_request(home, monkeypatch):
+def test_the_app_is_told_once_its_key_carried_a_signed_request(home, monkeypatch, caplog):
     config, rendezvous, _ = home
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
     cookie = login(config, "owner", "owner", installation="phone")
     browser = client(cookie)
     # Through the tunnel, any number of times: asked for, not yet given.
@@ -381,6 +382,9 @@ def test_the_app_is_told_once_its_key_carried_a_signed_request(home, monkeypatch
     finally:
         patch.__exit__(None, None, None)
     assert _lasting_keys(rendezvous) == [PHONE]
+    # The log says that one was given: a count and no key.
+    given = [r.getMessage() for r in caplog.records if "lasting admissions given" in r.getMessage()]
+    assert given == ["direct lasting admissions given=1 total=1"] and PHONE not in " ".join(given)
     assert _rendezvous_request(browser, lasting=True).get_json()["client"]["lasting"] is True
     # An App of before sends no word and gets none.
     assert "lasting" not in _rendezvous_request(client(login(config, "owner", "owner", installation="old")), OTHER).get_json()["client"]
