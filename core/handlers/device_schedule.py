@@ -512,7 +512,10 @@ def _after_enqueue(ctx, request, *, observation=None):
     # The transport receives no title until it calls admit at its local handoff.
     def admit():
         admission = Admission()
+        from vibe.binding_health import member_push_held
         with release(handoff=admission) as (db, private, owner, now, row, req):
+            if row['subject'] != owner.subject and member_push_held(epoch=owner.pairing_epoch):
+                raise MobileError('push_delivery_unavailable', 409)
             target = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
             admission.push_deadline = req['deadline']
             if (not target or (row['epoch'], row['credential_hash'], _encryption_target(target)) != reserved_target

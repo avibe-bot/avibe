@@ -1168,6 +1168,32 @@ async def test_start_error_backs_off_then_publishes_without_tunnel_change(report
         assert len(attempts) == 2 and attempts[1] - attempts[0] >= 0.2
 
 
+async def test_binding_cut_ignores_yes_until_a_fresh_report_on_release(reports, monkeypatch):
+    from vibe import binding_cut
+
+    config = _config()
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    async with _owner(config, reports) as (owner, calls, cert, rv):
+        module.register_active_lifecycle(owner)
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        ticket = owner.runtime_status_request(config)
+        key = binding_cut.identity(config)
+        await asyncio.to_thread(binding_cut.publish, binding_cut.Cut(key, 'one', True))
+        owner.submit_runtime_status_response(ticket, {'direct_access_allowed': True})
+        await _wait(lambda: 'ingress_stop' in calls, timeout=1)
+        assert not rv.endpoint and owner.runtime_status_request(config) is None
+        reports.clear()
+        binding_cut.publish(binding_cut.Cut(key, 'one', False))
+        await _wait(lambda: any(kw['event'] == 'heartbeat' for _, kw in reports))
+        owner.submit_runtime_status_response(ticket, {'direct_access_allowed': True})
+        await asyncio.sleep(0)
+        assert owner._permission_allowed is False and calls.count('supervisor_start') == 1
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        assert calls.count('supervisor_start') == 2
+
+
 async def test_permission_denial_missing_field_and_resume_stop_serving(reports):
     config = _config()
     async with _owner(config, reports) as (owner, calls, cert, rv):

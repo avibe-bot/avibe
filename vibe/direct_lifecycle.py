@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from config import paths
 from config.v2_config import V2Config
+from vibe import binding_cut
 from vibe.connection_settings import relay_enrollment_status, suspend_elapsed
 from vibe.direct_certificates import CertificateResult, DirectCertificateClient
 from vibe.direct_rendezvous import LASTING_RENEW_SECONDS, DirectRendezvous, rendezvous as default_rendezvous
@@ -452,10 +453,26 @@ class DirectAccessLifecycle:
                 event="direct_paths_enabled" if signature[0] else "direct_paths_disabled",
             )
 
+    def binding_changed(self, cut: binding_cut.Cut) -> None:
+        self._submit(self._observe_cut, cut)
+
+    def _observe_cut(self, cut: binding_cut.Cut) -> None:
+        if self._shutdown or cut.binding != binding_cut.identity(self._config):
+            return
+        # Invalidate reports already on the wire, including across a brief cut.
+        with self._state_lock:
+            self._binding_epoch = object()
+        if cut.active:
+            self._deny('permission_denied')
+        elif not self._pairing_suspended and not binding_cut.held(self._config):
+            from vibe import remote_access
+            remote_access._report_runtime_status_async(copy.deepcopy(self._config), event='heartbeat')
+
     def runtime_status_request(self, config: V2Config) -> PermissionRequest | None:
         signature = _config_signature(config)
         with self._state_lock:
-            if self._shutdown or self._pairing_suspended or signature != self._signature or not signature[0]:
+            if (self._shutdown or self._pairing_suspended or binding_cut.held(config)
+                    or signature != self._signature or not signature[0]):
                 return None
             self._request_sequence += 1
             return PermissionRequest(self._generation, signature, self._request_sequence, self._binding_epoch)
@@ -469,7 +486,8 @@ class DirectAccessLifecycle:
 
     def _observe_permission(self, ticket: PermissionRequest, result: dict[str, Any], received: float) -> None:
         if (ticket.binding_epoch is not self._binding_epoch or ticket.signature != self._signature
-                or ticket.sequence <= self._last_response_sequence or self._pairing_suspended):
+                or ticket.sequence <= self._last_response_sequence or self._pairing_suspended
+                or binding_cut.held(self._config)):
             return
         self._last_response_sequence = ticket.sequence
         allowed = result.get("direct_access_allowed") is True
@@ -830,6 +848,8 @@ class DirectAccessLifecycle:
             return "disabled", "shutdown", None
         if config is None or not config.remote_access.vibe_cloud.direct:
             return "disabled", "setting_off", None
+        if binding_cut.held(config):
+            return 'error', 'permission_denied', None
         if self._pairing_suspended or not _is_paired(config):
             return "error", "pairing_changed" if self._pairing_suspended else "unpaired", None
         if managed_direct_hostname(config) is None:

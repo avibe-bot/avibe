@@ -454,6 +454,13 @@ def _evaluate_record_authorization(
             disposition=None,
             reason="personal access resolved from the persisted signed snapshot",
         )
+    # Only the personal owner above may use a signed snapshot through a
+    # binding cut. A cached watermark, even refreshed on retry, cannot lift it.
+    from vibe.binding_health import member_push_held
+
+    if member_push_held(config):
+        return OwnerAuthorizationDecision(user_key, policy, None, False, _REVISION_DISPOSITIONS['unavailable'][0],
+                                          'notification authorization unavailable')
     # Unsigned claims need a refresh even when revision sync is not configured.
     revision_state = (
         remote_access.session_authorization_revision_state(config, record)
@@ -2309,6 +2316,14 @@ def _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unr
                 if workspace and issuer_deadline is not None and time.monotonic() >= issuer_deadline:
                     _record_workspace_skip(attempt, "workspace_issuer_expired")
                     continue
+                # A previous endpoint may have kept this delivery waiting
+                # across the cut. Check again just before handing off text.
+                decision = decisions.get(delivery_owner)
+                if decision and decision.context and _requires_revision_check(decision.policy, decision.context):
+                    from vibe.binding_health import member_push_held
+                    if member_push_held():
+                        attempt['owners'][delivery_owner]['disposition'] = _REVISION_DISPOSITIONS['unavailable'][0]
+                        continue
                 try:
                     send_web_push(
                         subscription=subscription,

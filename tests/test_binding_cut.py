@@ -1,0 +1,249 @@
+"""Real sockets through the UI's binding gate, without an issuer, tmux or a user shell."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+import socket
+import sys
+
+import httpx
+import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from config.v2_config import V2Config
+from vibe import binding_cut, binding_health, remote_access, ui_server
+
+
+HOST = 'computer.example.test'
+
+
+def _pair(root, monkeypatch):
+    monkeypatch.setenv('AVIBE_HOME', str(root))
+    config = V2Config.default()
+    config.ui.trusted_public_origins = ['https://mine.example.test']
+    cloud = config.remote_access.vibe_cloud
+    cloud.enabled = True
+    cloud.instance_id = 'computer'
+    cloud.instance_secret = 'test-device'
+    cloud.public_url = 'https://' + HOST
+    config.save()
+    return config
+
+
+async def _listener(root):
+    import uvicorn
+    from starlette.websockets import WebSocket
+    from core import file_browser_service, terminal_service
+    from vibe.ui_files_routes import _FileContentStreamingResponse
+
+    terminal_service.resolve_tmux_binary = lambda: None
+    service = terminal_service.TerminalService()
+    # Pause after the first real file read, not after all bytes are in TCP buffers.
+    async def routes(scope, receive, send):
+        if scope['type'] == 'websocket':
+            ws = WebSocket(scope, receive, send)
+            await ws.accept()
+            if scope['path'].startswith('/api/terminal/'):
+                await service.handle_websocket(ws, 'fixture', initial_cwd=str(root))
+            else:
+                await ws.send_text('connected')
+                await ws.receive()
+            return
+        if scope['path'] == '/file':
+            stream = file_browser_service.open_file_content_stream(str(root / 'sample.txt'), download=True)
+            response = _FileContentStreamingResponse(stream, chunk_size=65536,
+                                                      headers={'Content-Length': str(stream.content_length)})
+
+            async def first(message):
+                await send(message)
+                if message['type'] == 'http.response.body':
+                    await asyncio.Event().wait()
+
+            await response(scope, receive, first)
+            return
+        await send({'type': 'http.response.start', 'status': 200})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    app = ui_server._SetupNetworkMiddleware(routes)
+    server = uvicorn.Server(uvicorn.Config(app, lifespan='off', proxy_headers=False, log_level='critical'))
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        while not server.started and not task.done():
+            await asyncio.sleep(.01)
+        print(listener.getsockname()[1], flush=True)
+        remote_access.instance_address.note_generation_hint = lambda _value: None
+        remote_access._device_json_request = lambda *_: pytest.fail('unexpected fallback')
+        while (command := await asyncio.to_thread(sys.stdin.readline)).strip():
+            answer = {'authorization_revision': 41, 'hostname_generation': 0}
+            if command.strip() == 'cut':
+                answer['binding_ending'] = True
+            binding_health.read_revision = lambda _: answer
+            result = await asyncio.to_thread(remote_access.sync_authorization_revision_once,
+                                             monitor=binding_health.RevisionMonitor())
+            print(result['ok'], flush=True)
+        server.should_exit = True
+        await task
+
+
+@asynccontextmanager
+async def _running(root):
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, '-m', 'tests.test_binding_cut', str(root),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        env={**os.environ, 'HOME': str(root), 'SHELL': str(root / 'recorder')},
+    )
+
+    async def ask(command):
+        child.stdin.write(command + b'\n')
+        assert await asyncio.wait_for(child.stdout.readline(), 10) == b'True\n'
+
+    try:
+        port = int(await asyncio.wait_for(child.stdout.readline(), 30))
+        async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}', headers={'Host': HOST}, trust_env=False) as client:
+            yield client, port, ask
+    finally:
+        child.stdin.close()
+        try:
+            await asyncio.wait_for(child.wait(), 10)
+        except asyncio.TimeoutError:
+            child.kill()
+            await child.wait()
+            raise
+        assert child.returncode == 0
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires the POSIX web terminal')
+@pytest.mark.reap_processes
+async def test_cut_live_pty_events_download_and_first_read_after_restart(tmp_path, monkeypatch):
+    cfg = _pair(tmp_path, monkeypatch)
+    recorder = tmp_path / 'recorder'
+    recorder.write_text('#!/bin/sh\nexec /usr/bin/tee received\n')
+    recorder.chmod(0o700)
+    (tmp_path / 'sample.txt').write_bytes(b'x' * 131072)
+    async with _running(tmp_path) as (client, port, ask):
+        def ws(path):
+            return connect('ws://' + HOST + path, host='127.0.0.1', port=port, proxy=None)
+
+        async with (ws('/api/terminal/test') as terminal, ws('/api/events') as events,
+                    client.stream('GET', '/file') as download):
+            assert 'ready' in await terminal.recv() and await events.recv() == 'connected'
+            await terminal.send(b'before\n')
+            async with asyncio.timeout(3):
+                while not (tmp_path / 'received').exists() or not (tmp_path / 'received').stat().st_size:
+                    await asyncio.sleep(.01)
+            chunks = download.aiter_raw(chunk_size=65536)
+            assert await anext(chunks) == b'x' * 65536
+            await ask(b'cut')
+            async with asyncio.timeout(1):
+                try:
+                    await terminal.send(b'after\n')
+                except ConnectionClosed:
+                    pass
+                await asyncio.gather(events.wait_closed(), terminal.wait_closed())
+                assert events.close_code == terminal.close_code == 1012
+                with pytest.raises(httpx.RemoteProtocolError):
+                    await anext(chunks)
+            assert (tmp_path / 'received').read_bytes() == b'before\n'
+        response = await client.get('/health')
+        assert response.status_code == 503 and response.headers['cache-control'] == 'no-store'
+        assert (await client.get('/', headers={'Host': '127.0.0.1'})).status_code == 200
+        assert binding_health.member_push_held(cfg)
+    async with _running(tmp_path) as (client, _, ask):
+        await ask(b'cut')
+        assert (await client.get('/')).status_code == 503
+        await ask(b'normal')
+        assert (await client.get('/')).status_code == 200 and not binding_health.member_push_held(cfg)
+        await ask(b'cut')
+        cfg.remote_access.vibe_cloud.instance_secret = 'replacement'
+        cfg.save()
+        assert (await client.get('/')).status_code == 200 and not binding_health.member_push_held(cfg)
+
+
+async def test_local_and_personal_proxy_are_not_bound_connections(tmp_path, monkeypatch):
+    cfg = _pair(tmp_path, monkeypatch)
+    monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
+    monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    ready = asyncio.Queue()
+    resume = asyncio.Event()
+
+    async def handler(scope, receive, send):
+        await send({'type': 'websocket.accept'})
+        ready.put_nowait(True)
+        await resume.wait()
+        await send({'type': 'websocket.send', 'text': 'still here'})
+
+    async def open_socket(peer, headers):
+        sent = []
+
+        async def send(frame):
+            sent.append(frame)
+
+        scope = dict(type='websocket', scheme='ws', path='/api/events', client=(peer, 5678), headers=headers)
+        await ui_server._SetupNetworkMiddleware(handler)(scope, None, send)
+        return sent[-1]
+
+    local = asyncio.create_task(open_socket('127.0.0.1', [(b'host', b'localhost')]))
+    proxy = asyncio.create_task(open_socket('192.0.2.10', [(b'host', b'localhost'), (b'x-forwarded-proto', b'https'),
+                                                         (b'x-forwarded-host', b'mine.example.test')]))
+    try:
+        for _ in range(2):
+            await asyncio.wait_for(ready.get(), 3)
+        binding_cut.publish(binding_cut.Cut(binding_cut.identity(cfg), 'one', True))
+        assert (await open_socket('127.0.0.1', [(b'host', HOST.encode())]))['code'] == 1012
+        resume.set()
+        assert await asyncio.gather(local, proxy) == [{'type': 'websocket.send', 'text': 'still here'}] * 2
+    finally:
+        local.cancel()
+        proxy.cancel()
+        await asyncio.gather(local, proxy, return_exceptions=True)
+
+
+@pytest.mark.parametrize('direction', ['upload', 'audio', 'show', 'paste'])
+async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkeypatch, direction):
+    from core.terminal_service import TerminalService
+    cfg = _pair(tmp_path, monkeypatch)
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    messages = []
+    websocket = direction in ('show', 'paste')
+
+    def end():
+        binding_cut.publish(binding_cut.Cut(binding_cut.identity(cfg), 'one', True))
+
+    async def receive():
+        end()
+        return {'type': 'http.request', 'body': b'private'}
+
+    async def send(message):
+        messages.append(message)
+
+    async def app(scope, receive, send):
+        if direction == 'upload':
+            await receive()
+        else:
+            await send({'type': 'websocket.accept'} if websocket else {'type': 'http.response.start', 'status': 200})
+            end()
+            if direction == 'paste':
+                # A frame was already handed off, then authority or PTY readiness waited.
+                with (tmp_path / 'sink').open('wb') as sink:
+                    await TerminalService()._write_all(sink.fileno(), b'private', scope['vibe_check_binding'])
+            else:
+                await send({'type': 'websocket.send', 'bytes': b'private'} if websocket else
+                           {'type': 'http.response.body', 'body': b'private'})
+        pytest.fail('message passed a closed gate')
+
+    scope = {'type': 'websocket' if websocket else 'http'}
+    await binding_cut.serve(app, scope, receive, send, cfg)
+    if websocket:
+        assert messages[-1] == {'type': 'websocket.close', 'code': 1012}
+    else:
+        assert messages[0]['status'] == (503 if direction == 'upload' else 200)
+    assert all(b'private' not in message.values() for message in messages)
+
+
+if __name__ == '__main__':
+    asyncio.run(_listener(Path(sys.argv[1])))

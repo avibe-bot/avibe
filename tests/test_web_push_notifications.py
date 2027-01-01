@@ -2099,6 +2099,48 @@ def test_unknown_instance_kind_selects_policy_from_record_claim_shape(monkeypatc
     engine.dispose()
 
 
+def test_member_push_observes_another_process_cut_without_losing_the_owner(workspace_push, monkeypatch):
+    import subprocess
+    import sys
+    from vibe import binding_health
+
+    w = workspace_push
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id='proj', session_id='outside', title='test',
+                                      now='2026-07-11T00:00:00Z')
+        keys = ['remote:alice', 'remote:bob']
+        records = [_remote_authorization_record(key, instance_role=role, instance_access_source=source,
+                                                instance_kind='personal', authorization_revision=41)
+                   for key, role, source in zip(keys, ['owner', 'member'], ['owner', 'email'])]
+        _append_user_prompt(conn, scope_id=scope, session_id='outside', user_keys=keys, records=records)
+
+    def reply():
+        with w.engine.begin() as conn:
+            result = _append_result(conn, scope_id=scope, session_id='outside')
+        w.sent.clear()
+        w.send({'session_id': 'outside', 'message_id': result['id']})
+        return {item['subscription']['user_key'] for item in w.sent}
+
+    assert reply() == set(keys)  # Warm the controller's revision cache.
+    before = binding_health.before_question()
+    subprocess.run([sys.executable, '-c', '''
+from config.v2_config import V2Config
+from vibe import binding_health as health
+health.observe_answer(V2Config.load(), health.before_question(), ending=True)
+'''], check=True, timeout=15)
+    assert reply() == {'remote:alice'}
+    # A retry, ACL mutation, sign-in/refresh and late scheduled 200 all leave the cut intact.
+    monkeypatch.setattr(remote_access, '_device_json_request', lambda *_: {'authorization_revision': 41})
+    assert remote_access.sync_authorization_revision_once(w.config)['ok']
+    remote_access.acknowledge_authorization_revision(w.config, 41)
+    remote_access._replace_authorization_revision(w.config, 41)
+    binding_health.observe_answer(w.config, before, ending=False)
+    assert remote_access.current_authorization_revision(w.config) == 41
+    assert reply() == {'remote:alice'}
+    binding_health.observe_answer(w.config, binding_health.before_question(), ending=False)
+    assert reply() == set(keys)
+
+
 def _push_session_fixture(conn, *, scope_native_id: str, session_id: str, title: str, now: str):
     from storage.settings_service import upsert_scope as _upsert_scope
 

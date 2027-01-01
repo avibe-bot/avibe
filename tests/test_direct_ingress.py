@@ -571,6 +571,27 @@ async def test_tunnel_carries_websockets_and_unbuffered_streams(tmp_path):
     assert rest == b"data: two\n\n"
 
 
+async def test_binding_cut_fences_an_open_direct_stream_before_sidecar_shutdown(avibe_config, tmp_path, monkeypatch):
+    from vibe import binding_cut
+    avibe_config.remote_access.vibe_cloud.instance_secret = 'direct-fixture'
+    avibe_config.save()
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    app = ui_server._DirectIngressLiveHostMiddleware(_Probe())
+    async with _running(app, tmp_path) as harness:
+        context = _client_context(harness.certificate.cafile)
+        status, sock = await asyncio.to_thread(_connect, harness.transport_port)
+        assert status == 200
+        async with websocket_connect(
+            f'wss://{HOSTNAME}/ws', sock=sock, ssl=context, server_hostname=HOSTNAME, proxy=None,
+        ) as websocket:
+            await websocket.send('ping')
+            assert await websocket.recv() == 'ping'
+            binding_cut.publish(binding_cut.Cut(binding_cut.identity(avibe_config), 'one', True))
+            await asyncio.wait_for(websocket.wait_closed(), 1)
+            assert websocket.close_code == 1012
+        assert (await asyncio.to_thread(_through_ingress, harness, _request('/health', HOSTNAME)))[0] == 503
+
+
 async def test_reloaded_certificate_serves_the_next_handshake(tmp_path):
     async with _running(_Probe(), tmp_path) as harness:
         renewed = _issue_certificate(tmp_path, HOSTNAME, name="renewed")
