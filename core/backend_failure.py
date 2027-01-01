@@ -550,9 +550,9 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
-    from storage.message_deliveries import NATIVE_RESTART_BACKENDS
+    from storage.message_deliveries import NATIVE_CUT_BACKENDS
 
-    if backend_name in NATIVE_RESTART_BACKENDS and getattr(controller, "shutdown_requested", False) is True:
+    if backend_name in NATIVE_CUT_BACKENDS and getattr(controller, "shutdown_requested", False) is True:
         # The gateway and native transport are shutting down. Neither can settle
         # an already accepted Turn on the strength of a teardown error.
         owns_cut = getattr(getattr(controller, "session_turns", None), "preserve_native_cut", None)

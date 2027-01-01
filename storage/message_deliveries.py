@@ -2083,10 +2083,15 @@ def bind_native_start(
     return bound
 
 
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
+# Teardown must not settle a bound Claude Turn on pipe loss. The shutdown
+# flush still settles unfinished Runs; startup takes a final or reports the
+# interruption for a direct Turn. Neither path reopens the conversation.
+NATIVE_CUT_BACKENDS = NATIVE_RESTART_BACKENDS | {"claude"}
+
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
-RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 

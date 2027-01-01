@@ -1,4 +1,4 @@
-"""MESSAGE-DELIVERY-030: only a proven cut can continue in the original conversation."""
+"""MESSAGE-DELIVERY-030: hold the original writer, recover its final or report interruption."""
 import asyncio
 import json
 
@@ -117,11 +117,10 @@ def _survivor(tmp_path, monkeypatch):
     return cut, updates
 
 
-@pytest.mark.parametrize("case", ["cut", "unknown", "alive", "torn", "changed_thread", "input", "uncertain_write",
-                                  "live_tool", "old_server", "unreadable_birth", "repeat", "slow"])
+@pytest.mark.parametrize("case", ["cut", "managed", "unknown", "alive", "torn", "changed_thread", "input", "slow"])
 def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypatch, case):
-    # Exercise startup rather than just the history reader. The same durable
-    # input must never be submitted a second time, even across a lost receipt.
+    # A complete route and open tool used to qualify for automatic reopen.
+    # Exercise the real notice owners, not just the history reader.
     from sqlalchemy import select
     from storage.models import agent_sessions
     from tests.test_backend_failure_retry import _restart
@@ -147,16 +146,48 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
         assert store.cas_turn(conn, cut.turn_id, expected_version=turn["version"], expected_states=("active",),
                               values={"start_receipt_json": json.dumps(receipt)})
     monkeypatch.setattr(process_isolation, "writer_state", lambda owner: case if case in ("unknown", "alive") else "gone")
-    # A marked process isn't necessarily part of this cut: an earlier
-    # server could even have the same executable as the open command.
-    from types import SimpleNamespace
-    from vibe import runtime
+    monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda *args, **kwargs: [])
+    if case == "managed":
+        # A bound Run used to bypass the shutdown interruption writer. At
+        # startup its presence suppresses the direct conversation notice.
+        from core.session_activities import SessionActivityRegistry
+        from storage.session_activities import SQLiteSessionActivityStore
+        from tests.test_native_restart_final import _attach_run, _shutdown
 
-    marked = []
-    if case in ("live_tool", "old_server", "unreadable_birth"):
-        marked.append(SimpleNamespace(pid=89, name=lambda: "python3", is_running=lambda: True, status=lambda: "running"))
-    monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda *args, **kwargs: marked)
-    monkeypatch.setattr(runtime, "process_start_seconds", lambda pid: {"live_tool": 110, "old_server": 90}.get(case))
+        runs, run_id = _attach_run(cut, tmp_path, "claude")
+        activities = SQLiteSessionActivityStore(cut.engine)
+        SessionActivityRegistry(activities).start(
+            backend="claude", runtime_key="runtime", session_id=cut.session_id,
+            activity_id="tool", kind="background_task", run_id=run_id,
+        )
+        assert asyncio.run(_shutdown(cut)) == 1
+        assert runs.get_run(run_id)["status"] == "failed"
+        # Recovered Activities are settled before Turn recovery. A disconnect
+        # must not get to cancel the Run and erase the interruption notice.
+        activity, = SessionActivityRegistry(activities).drain_recovered_terminals()
+        assert activity.status == "disconnected"
+        service = cut.manager.controller.scheduled_task_service
+        assert service.settle_activity_runs(activity, recovered=True) == []
+    if case == "cut":
+        # Direct turns have no Run to settle in the shutdown flush. A silent
+        # runner release must leave startup its one chance to report the cut.
+        from core.run_settlement import SETTLED_BY_NO_TERMINAL_RESULT
+        from core.services.dispatch import TurnDispatchOutcome
+
+        async def dispatch(controller, context, text, **kwargs):
+            controller.shutdown_requested = True
+            return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_NO_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+        async def shutdown():
+            manager, sid = cut.manager, cut.session_id
+            with monkeypatch.context() as patch:
+                patch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+                await type(manager)._run(manager, sid, cut.context(sid), "work", logical_turn_id=cut.turn_id,
+                                         durable_preallocated=True)
+                await asyncio.wait_for(manager.in_flight[sid].task, 2)
+            manager.controller.shutdown_requested = False
+
+        asyncio.run(shutdown())
     if case == "input":
         _immediate(cut)
     if case == "slow":
@@ -175,47 +206,20 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
     if case == "alive":
         assert not cut.starts and not _notices(cut.engine, cut.session_id)
         assert asyncio.run(cut.manager.turn_state_async(cut.session_id))["leftover_since"]
-    elif case in ("cut", "slow", "uncertain_write", "live_tool", "old_server", "unreadable_birth", "repeat"):
-        assert len(cut.starts) == 1
-        assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
-        fact = cut.starts[0][1]
-        assert "sink.py" not in fact and "完成剩余工作" not in fact
-        assert ("python3 is still running" in fact) == (case == "live_tool")
-        assert ("A command may still be running." in fact) == (case == "unreadable_birth")
-        if case != "live_tool":
-            assert "python3 was running then" in fact
-        assert not _notices(cut.engine, cut.session_id)
-        if case == "repeat":
-            # Unlike losing an uncertain write, cutting a re-bound generation
-            # earns one continuation of its own, subject to the streak limit.
-            from uuid import uuid4
-
-            for generation in (2, 3):
-                asyncio.run(cut.manager.fence_native_restart(cut.contexts[-1]))
-                anchor = str(uuid4())
-                second = dict(route, claude_input=anchor, claude_writer=dict(route["claude_writer"], pid=88 + generation))
-                with cut.engine.begin() as conn:
-                    turn = store.get_turn(conn, cut.turn_id)
-                    assert store.bind_native_start(
-                        conn, cut.turn_id, expected_version=turn["version"], runtime_key="same",
-                        runtime_turn_id=f"runtime-{generation}", native_turn_id=f"native-{generation}", execution=second,
-                    )
-                with file.open("a") as stream:
-                    stream.write(json.dumps(dict(last, type="user", uuid=anchor, parentUuid=last["uuid"],
-                                                 message=dict(role="user", content=cut.starts[-1][1]))) + "\n")
-                _restart(cut)
-                assert len(cut.starts) == 2
-                assert len(_notices(cut.engine, cut.session_id)) == generation - 2
-                if generation == 2:
-                    assert cut.contexts[-1].platform_specific["native_restart"]["claude_input"] == anchor
-                    assert "between two steps" in cut.starts[-1][1]
-        if case == "uncertain_write":
-            asyncio.run(cut.manager.fence_native_restart(cut.contexts[0]))
-            _restart(cut)
-            assert len(cut.starts) == 1 and len(_notices(cut.engine, cut.session_id)) == 1
     else:
-        assert all("[Harness: Avibe stopped" not in text for _, text in cut.starts)
-        assert len(_notices(cut.engine, cut.session_id)) == 1
+        if case == "managed":
+            asyncio.run(service._drain_failure_notices())
+            assert runs.get_run(run_id)["status"] == "failed"
+        if case == "input":
+            assert all("[Harness: Avibe stopped" not in text for _, text in cut.starts)
+        else:
+            assert not cut.starts
+        notice, = _notices(cut.engine, cut.session_id)
+        assert notice["text"] and notice["metadata"]["turn_id"] == cut.turn_id
+        with cut.engine.connect() as conn:
+            turn = store.get_turn(conn, cut.turn_id)
+            assert turn["terminal_outcome"] == "failed"
+            assert turn["terminal_evidence_kind"] == ("service_shutdown" if case == "managed" else "restart_runtime_missing")
 
 
 @pytest.mark.parametrize("steps, running, expected", [

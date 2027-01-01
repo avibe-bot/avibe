@@ -13968,7 +13968,7 @@ class SessionTurnManager:
             return False
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
-            return bool(turn and turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS and turn["state"] == "active"
+            return bool(turn and turn["backend"] in delivery_store.NATIVE_CUT_BACKENDS and turn["state"] == "active"
                         and turn["start_receipt_outcome"] == "accepted"
                         and delivery_store.recorded_execution(turn).get("thread_id")
                         and not stop_requested(conn, turn))
