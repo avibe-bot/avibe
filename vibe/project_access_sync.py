@@ -297,11 +297,11 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
 
 
 def _worker_loop(initial_config: V2Config | None) -> None:
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
 
     config = initial_config
     delay = 0
-    refused_epoch = None
+    refused_scope = None
     retry_at = 0.0
     backoff = DEFAULT_POLL_SECONDS
     while True:
@@ -309,23 +309,22 @@ def _worker_loop(initial_config: V2Config | None) -> None:
             time.sleep(delay)
         try:
             config = config or V2Config.load()
-            if refused_epoch:
-                # Re-read settings on the ordinary cadence so a new pairing does
-                # not inherit the previous computer's five-minute retry window.
-                if not config.remote_access.vibe_cloud.enabled or pairing_epoch(config) != refused_epoch:
-                    refused_epoch = None
+            if refused_scope:
+                # A new proof, even on the same pairing, gets the ordinary cadence.
+                if not config.remote_access.vibe_cloud.enabled or credential_scope(config) != refused_scope:
+                    refused_scope = None
                     backoff = DEFAULT_POLL_SECONDS
                 elif time.monotonic() < retry_at:
                     continue
             result = sync_project_access_once(config)
             if not result.get('skipped'):
-                refused_epoch = None
+                refused_scope = None
                 backoff = DEFAULT_POLL_SECONDS
             delay = int(result.get("poll_after_seconds") or DEFAULT_POLL_SECONDS)
         except _DeviceRefused:
-            if not refused_epoch:
+            if not refused_scope:
                 logger.warning('Project access sync paused: invalid_device_secret')
-                refused_epoch = pairing_epoch(config)
+                refused_scope = credential_scope(config)
             backoff = min(backoff * 2, MAX_POLL_SECONDS)
             retry_at = time.monotonic() + backoff
             delay = DEFAULT_POLL_SECONDS

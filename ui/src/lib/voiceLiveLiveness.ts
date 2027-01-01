@@ -21,6 +21,11 @@ const NON_NETWORK_REALTIME_CODES = new Set([
   'cancelled',
   'unsupported',
   'not_paired',
+  'model_quota_exhausted',
+  'model_service_not_configured',
+  'realtime_disabled',
+  'instance_access_revoked',
+  'invalid_token',
 ]);
 
 /** Whether a realtime failure reflects a degraded or dropped network path rather than an

@@ -1257,7 +1257,19 @@ def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_pa
     assert "hint" not in UpdateState.load().package_status("1.0")  # Only the CLI recommends pruning.
 
 
-def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("diagnostic", "reason"), [
+    ("uv: No space left on device (os error 28)", "enospc"),
+    ("ThreadPoolBuildError { kind: IOError(Os { code: 11, kind: WouldBlock, "
+     'message: "Resource temporarily unavailable" }) }\nFailed to read package.whl', "process_limit"),
+    ("fork: retry: Resource temporarily unavailable", "process_limit"),
+    ("pthread_create failed: EAGAIN", "process_limit"),
+    ("RuntimeError: can't start new thread", "process_limit"),
+    (None, "process_limit"),  # installer itself could not be spawned
+    ("lock: Resource temporarily unavailable (os error 11)", "install_failed"),
+    ("ThreadPoolBuildError: permission denied", "permission_denied"),
+    ("connection reset: Resource temporarily unavailable", "network_unreachable"),
+])
+def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path, diagnostic, reason):
     launcher = tmp_path / "bin" / "vibe"
     old = tmp_path / "old" / "vibe"
     root = tmp_path / "generations"
@@ -1279,15 +1291,17 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     monkeypatch.setattr(api, "build_upgrade_plan", lambda **kwargs: plan)
     monkeypatch.setattr(api, "get_running_vibe_path", lambda: str(launcher))
     monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
-    monkeypatch.setattr(
-        api.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(plan.command, 1, stdout="", stderr="uv: No space left on device (os error 28)"),
-    )
+    def fail_install(*args, **kwargs):
+        if diagnostic is None:
+            import errno
 
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return subprocess.CompletedProcess(plan.command, 1, stdout="", stderr=diagnostic)
+
+    monkeypatch.setattr(api.subprocess, "run", fail_install)
     result = api.do_upgrade(auto_restart=False)
 
-    assert result["install_failure"] == "enospc"
+    assert result["install_failure"] == reason
     assert not candidate.parent.parent.exists()
     assert result["ok"] is False
     assert result["upgrade_result"] == {

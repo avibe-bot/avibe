@@ -213,6 +213,7 @@ class EngineSupervisor:
         self._process_factory = process_factory
         self._port_allocator = port_allocator or _allocate_loopback_port
         self._lock = threading.RLock()
+        self._route_is_read = False  # Whoever holds the lock just now only looks a request's route up.
         self._process: subprocess.Popen[bytes] | None = None
         self._connection: EngineConnection | None = None
         self._last_check: str | None = None
@@ -565,37 +566,52 @@ class EngineSupervisor:
             return False
         return self.lifecycle is None or not self.lifecycle.is_older(generation.asset_release_tag)
 
-    def native_route_current(self, route: NativeRoute) -> bool:
+    def native_route_current(self, route: NativeRoute) -> bool | None:
         """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.
 
-        Lifecycle work owns this lock while replacing the launch/config. A busy supervisor is not
-        evidence that the previous projection still serves this request. Never wait on it here.
+        Lifecycle work owns this lock while replacing the launch/config: ``None``, which is no answer.
+        Another request that looks its own route up holds it too, and nothing changes under it. Never
+        wait on it here.
         """
-        if not self._lock.acquire(blocking=False):
-            return False
-        try:
+        def current():
             return (self._connection is route.connection and self._is_running_locked()
                     and self._generation is not None and self._generation.runtime_version == route.engine_version
                     and route.launch == f"{self._native_launch}:{self._config_generation}")
+
+        if not self._lock.acquire(blocking=False):
+            return current() if self._route_is_read else None
+        try:
+            return current()
         finally:
             self._lock.release()
 
     def native_route(self, source_id: str, model: str) -> NativeRoute | None:
-        """Snapshot only: do not start or probe an old/stopped engine to discover capability."""
+        """Snapshot only: do not start or probe an old/stopped engine to discover capability.
+
+        Never call it from lifecycle work. That holds this re-entrant lock too, and ``native_route_current``
+        would take its half-done change for the engine that serves.
+        """
         with self._lock:
-            if not self.native_responses_enabled or not self._native_launch or not self._is_running_locked() or self._connection is None:
-                return None
-            source = self.state_store.get_source(source_id)
-            if source is None or not eligible_source(source):
-                return None
-            if (model not in (*source.model_ids, *source.route_model_ids)
-                    or self.state_store.credential_metadata(source.credential_ref).get("kind") != "api_key"):
-                return None
-            version = self._generation.runtime_version if self._generation is not None else None
-            if not isinstance(version, str) or not version.strip() or version != version.strip():
-                return None  # No disk/version guess for a managed launch we cannot name.
-            return NativeRoute(source.source_id, source.credential_ref, source.prefix, model,
-                               f"{self._native_launch}:{self._config_generation}", version, self._connection)
+            self._route_is_read = True
+            try:
+                return self._native_route_locked(source_id, model)
+            finally:
+                self._route_is_read = False
+
+    def _native_route_locked(self, source_id: str, model: str) -> NativeRoute | None:
+        if not self.native_responses_enabled or not self._native_launch or not self._is_running_locked() or self._connection is None:
+            return None
+        source = self.state_store.get_source(source_id)
+        if source is None or not eligible_source(source):
+            return None
+        if (model not in (*source.model_ids, *source.route_model_ids)
+                or self.state_store.credential_metadata(source.credential_ref).get("kind") != "api_key"):
+            return None
+        version = self._generation.runtime_version if self._generation is not None else None
+        if not isinstance(version, str) or not version.strip() or version != version.strip():
+            return None  # No disk/version guess for a managed launch we cannot name.
+        return NativeRoute(source.source_id, source.credential_ref, source.prefix, model,
+                           f"{self._native_launch}:{self._config_generation}", version, self._connection)
 
     def _prepare_instance_locked(self):
         if self.lifecycle is not None:

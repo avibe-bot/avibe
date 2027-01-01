@@ -52,6 +52,7 @@ def test_cloud_init_configures_vibe_user_service_and_ui():
     assert "#cloud-config" in data
     assert "name: vibey" in data
     assert "User=vibey" in data
+    assert "TasksMax=infinity" in data
     assert '"default_cwd": "/home/vibey/work"' in data
     assert "ExecStart=/bin/bash -lc 'vibe'" in data
     assert '"setup_host": "0.0.0.0"' in data
@@ -65,8 +66,18 @@ def test_cloud_init_configures_vibe_user_service_and_ui():
     assert "owner: root:root" in data
 
 
-def test_profile_yaml_sets_resources_and_devices():
-    data = incus_tenant.profile_yaml(tenant_spec(cpus="4", memory="8GiB", disk="80GiB"))
+@pytest.mark.parametrize("limit", ["0", "2048", "4095", "unlimited", "4k"])
+def test_rejects_undersized_or_invalid_tenant_before_provisioning(limit):
+    with pytest.raises(incus_tenant.TenantError, match="4096"):
+        tenant_spec(processes=limit)
+
+
+@pytest.mark.parametrize("limit", ["4096", "16384"])
+def test_profile_yaml_sets_resources_and_devices(limit):
+    spec = tenant_spec(cpus="4", memory="8GiB", disk="80GiB", processes=limit)
+    data = incus_tenant.profile_yaml(spec)
+    assert f'limits.processes: "{limit}"' in data
+    assert f"limits.processes={limit}" in incus_tenant.project_create_config(spec)
 
     assert 'limits.cpu: "4"' in data
     assert 'limits.memory: "8GiB"' in data

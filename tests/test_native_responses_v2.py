@@ -98,7 +98,8 @@ async def test_managed_version_is_pinned_through_the_write_and_commit(engine, tm
             monkeypatch.setattr(wire, 'observe', rotated)
         outcome = (await gw.exchange(client, hop))[-1]
         if when == 'before-commit':
-            assert outcome == {'disposition': 'unknown'} and len(hub.frames) == 1
+            # The answer is whole and is kept. Nothing may build on it.
+            assert outcome['disposition'] == 'committed' and outcome['reusable'] is False and len(hub.frames) == 1
         else:
             gw.assert_http_handback(outcome)
             assert not hub.frames
