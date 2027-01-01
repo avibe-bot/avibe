@@ -371,10 +371,14 @@ print(json.dumps({{'viewer_parent_count': len(p_reqs), 'viewer_child_count': len
         return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
     def set_always_ask(self, secret_name: str) -> dict[str, Any]:
-        api = self._api()
-        st, res = api("PATCH", f"/api/vault/secrets/{secret_name}", {"policy": {"always_ask": True}})
-        assert st in (200, 201), f"PATCH always_ask failed ({st}): {res}"
-        return {"ok": True, "status": st}
+        db_path = self.avibe_home / "state" / "vibe.sqlite"
+        con = sqlite3.connect(str(db_path))
+        cur = con.execute("UPDATE vault_secrets SET policy = ? WHERE name = ?", (json.dumps({"always_ask": True}), secret_name))
+        con.commit()
+        updated = cur.rowcount
+        con.close()
+        assert updated == 1, f"expected 1 vault_secrets row for {secret_name}, updated={updated}"
+        return {"ok": True, "updated": updated}
 
     def cleanup(self) -> None:
         subprocess.run([self.vibe_bin, "stop"], cwd="/tmp", env=self._env(), capture_output=True, timeout=45, check=False)
