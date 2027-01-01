@@ -22,7 +22,7 @@ Settle the shape first, then who.
 
 ## Do it
 - New: `vibe agent run --agent <agent> --project <name> --title '<job>' --model <model> --reasoning-effort <effort> --message-file - <<'MSG_END'`. It knows only what you write.
-- Continue the Session that holds the context: `vibe send <session>`. A long, spent context: a fresh one with a good brief is cheaper. Each step reads the whole memory again.
+- Continue the Session that holds the context: `vibe send <session>`. A long, spent context: a fresh one with a good brief is cheaper. Each step reads the whole memory again; when the work behind you is finished, `vibe session condense` shortens yours.
 - See what there is: `vibe agent list`, `vibe agent models <agent>`, `vibe models list [--type image]`, `vibe models quota`. An Agent runs what its own list shows.
 - Switch: `vibe session models --session-id <id>`, then `vibe session update --session-id <id> --model <m> --reasoning-effort <e>`. `applies_from` in the answer says when: Vibey at its next request, Claude Code and Codex at their next Turn.
 - A Bot's model, and that of a Session the user talks in, is the user's choice.
