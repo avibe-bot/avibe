@@ -1,0 +1,68 @@
+name: 3.3.1rc6 UI walk
+on:
+  push:
+    branches: [scratch/rc3107-ui-walk]
+permissions:
+  contents: read
+env:
+  TARGET_VERSION: "3.3.1rc6"
+  WHL: /tmp/wheel/avibe_os-3.3.1rc6-py3-none-any.whl
+jobs:
+  walk:
+    name: "3.3.1rc6 ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
+          - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: The published wheel, and no other
+        run: |
+          set -euo pipefail
+          curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/wheel; curl -fsSL "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc6/avibe_os-3.3.1rc6-py3-none-any.whl" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = 25893010
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = ee77e6976709d9602f6791852ee21c9c9f09227ed060245a7df5e77aff835271
+          uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
+          (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
+          for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - name: Playwright
+        working-directory: ui
+        run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Walk
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: zh
+          FTM_LABEL: ${{ matrix.label }}
+          FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
+          P2_DEVICE: ${{ matrix.device }}
+          P2_LABEL: ${{ matrix.label }}
+          P2_ONLY: ${{ matrix.only }}
+        run: |
+          case "${{ matrix.kind }}" in
+            ftm) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc309-first-ten-min.spec.ts --grep "FTM Full";;
+            notes) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc3010-notes-free.spec.ts;;
+            todo) set -- --config=playwright.rc37-row5.config.ts e2e/main-flow-smoke/rc3011-todo-ordinary.spec.ts --grep "RC11 #7260";;
+            part2) set -- --config=playwright.rc3101-part2.config.ts e2e/main-flow-smoke/rc3101-part2-new.spec.ts;;
+          esac
+          npx playwright test --project=${{ matrix.browser }} "$@"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: walk-${{ matrix.label }}
+          path: ui/e2e/.artifacts
+          retention-days: 3

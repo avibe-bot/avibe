@@ -991,6 +991,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       const stripText2 = await stripSlot2.innerText();
       expect(stripText2, '#7264 d1: Partner strip must show 老友阿木 after re-adding').toContain('老友阿木');
       expect(stripText2, '#7264 d1: Partner strip must show 🚀 after re-adding').toContain('🚀');
+      if (device === 'phone') await expect(page.locator('[data-topic-root] a, [data-topic-root] button').first()).toBeVisible({ timeout: 10_000 });
       await shot(page, outDir, 'd1d-partner-restored-in-strip');
       steps.restoredInStrip = { restoredName, stripText2 };
 
@@ -1250,4 +1251,75 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctx.close().catch(() => {});
     }
   });
+
+  // ==========================================================================
+  // CASE g (#7598): the first hold while the recording part is not here yet, and where it cannot be fetched
+  // ==========================================================================
+  for (const mode of ['late', 'let go before', 'never'] as const) {
+    test(`g (#7598): a hold while the recording part is ${mode}`, async ({ browser }) => {
+      test.skip(!ONLY_CASES.includes('g'), 'P2_ONLY excludes g');
+      test.setTimeout(120_000);
+      const key = `g-${mode.replace(/ /g, '-')}`;
+      const seen: { t: number; text: string }[] = [];
+      const rec: Record<string, unknown> = { case: key, ok: false, seen };
+      const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true, voiceWorklet: 'real', engine });
+      const page = await ctx.newPage();
+      const token = `P2_G_${mode.replace(/ /g, '').toUpperCase()}_${device.toUpperCase()}`;
+      let asked = 0;
+      let bring: () => void = () => {};
+      const here = new Promise<void>((r) => { bring = r; });
+      await page.route(/\/assets\/voiceRuntime-[^/]+\.js/, async (route) => {
+        asked += 1;
+        if (mode === 'never') return route.abort('internetdisconnected');
+        await here;
+        return route.continue();
+      });
+      try {
+        await ctrlPost(ready.control_url, '/__control/set-asr-text', { text: `${token} 第一次按住说的话` });
+        await page.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await clearComposer(page);
+        const target = page.locator('[contenteditable="true"]').locator('visible=true').first();
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+        await page.waitForTimeout(1_500); // voice is offered only once /api/asr/status is here
+        const box = (await target.boundingBox())!;
+        const at = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+        const cdp = device === 'phone' ? await ctx.newCDPSession(page) : null;
+        const t0 = Date.now();
+        const look = async (until: number) => {
+          while (Date.now() - t0 < until) {
+            const text = await page.evaluate(() => [...document.querySelectorAll('[role="dialog"], [role="status"], [role="alert"], [data-voice-hint], [data-hold-to-talk]')]
+              .map((e) => `${e.getAttribute('role') ?? ''}${e.getAttribute('data-hold-to-talk') ?? ''}:${(e as HTMLElement).innerText.replace(/\s+/g, ' ').slice(0, 90)}`).join(' | '));
+            if (seen.at(-1)?.text !== text) seen.push({ t: Date.now() - t0, text });
+            await page.waitForTimeout(80);
+          }
+        };
+        if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...at, id: 1 }] });
+        else { await page.mouse.move(at.x, at.y); await page.mouse.down(); }
+        await look(1_400);
+        await shot(page, outDir, `${key}-1-held`);
+        if (mode === 'late') { bring(); await look(4_500); }
+        rec.releasedAt = Date.now() - t0;
+        if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        else await page.mouse.up();
+        await look((rec.releasedAt as number) + 600);
+        await shot(page, outDir, `${key}-2-let-go`);
+        if (mode === 'let go before') bring();
+        await look((rec.releasedAt as number) + 6_000);
+        await shot(page, outDir, `${key}-3-after`);
+        const db = await ctrlGet<{ count: number }>(ready.control_url, `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(token)}`);
+        rec.asked = asked;
+        rec.sentRows = db.count;
+        expect(asked, 'the recording part was asked for, and held back or refused').toBeGreaterThan(0);
+        expect(db.count, `a take whose part came ${mode}`).toBe(mode === 'late' ? 1 : 0);
+        rec.ok = true;
+      } catch (err) {
+        rec.error = err instanceof Error ? err.message : String(err);
+        throw err;
+      } finally {
+        bring();
+        await writeCaseReport(outDir, key, rec);
+        await ctx.close().catch(() => {});
+      }
+    });
+  }
 });
