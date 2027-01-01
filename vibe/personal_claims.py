@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 import json
 import secrets
@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from typing import ClassVar
+from urllib.parse import quote
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -126,6 +127,13 @@ class _BoundSource(_Source):
 
     def client(self):
         return ConstrainedClaimsClient(self.backend, self.instance, self.secret)
+
+
+def link_to(url: str, instance: str) -> str:
+    """The link of a claim, leading to one Avibe: avibe.bot knows which one this computer had only if a claim told it once.
+
+    A signpost for the page and no proof of anything, for whoever likes can write one. Without it the link works as well."""
+    return f"{url}?avibe={quote(instance, safe='')}"
 
 
 def unanswered(record) -> bool:
@@ -391,6 +399,8 @@ class _Flow:
                 raise ClaimError("sign_in_unavailable") from None
             self.mode = OLDER_MODE[self.mode]
             ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
+        if self.own:
+            ticket = replace(ticket, url=link_to(ticket.url, source.instance))
         self.ticket = ticket
         self._cleanup_client = client
         self._check_time()

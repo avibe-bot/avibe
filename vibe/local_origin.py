@@ -8,6 +8,7 @@ import errno
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -37,12 +38,14 @@ _RUNNING_LOCK = threading.Lock()
 class _Origin(Enum):
     CONNECTOR = auto()
     LOCAL = auto()
+    SEPARATE = auto()
     UNAVAILABLE = auto()
     RETRY = auto()
 
     @property
-    def local(self) -> bool:
-        return self in (_Origin.LOCAL, _Origin.UNAVAILABLE)
+    def permits(self) -> bool:
+        # This check can only limit an independent grant, never confer one.
+        return self in (_Origin.LOCAL, _Origin.SEPARATE, _Origin.UNAVAILABLE)
 
     @property
     def settled(self) -> bool:
@@ -62,15 +65,39 @@ def _failure(exc: Exception, *, socket_read=False) -> _Origin:
         code = getattr(exc, 'winerror', None)
         if exc.errno in _RESOURCE_ERRORS or code in {4, 8, 14, 1450, 1455, 10024, 10035, 10055}:
             return _Origin.RETRY
-        if socket_read and (isinstance(exc, ConnectionError) or exc.errno in _SOCKET_CLOSED
-                            or code in {6, 10009, 10038, 10052, 10053, 10054, 10057, 10058, 10060}):
+        if socket_read and _socket_closed(exc):
             return _Origin.RETRY
     return _Origin.UNAVAILABLE
 
 
+def _socket_closed(exc: Exception) -> bool:
+    return isinstance(exc, OSError) and (isinstance(exc, ConnectionError) or exc.errno in _SOCKET_CLOSED or getattr(
+        exc, 'winerror', None) in {6, 10009, 10038, 10052, 10053, 10054, 10057, 10058, 10060})
+
+
+def _address(value):
+    # The socket, interface and process tables can spell the same IP differently.
+    ip = ipaddress.ip_address(value)
+    if getattr(ip, 'scope_id', None) is not None:
+        ip = ipaddress.ip_address(ip.packed)
+    return getattr(ip, 'ipv4_mapped', None) or ip
+
+
 def _endpoint(pair):
-    ip = ipaddress.ip_address(pair[0])
-    return getattr(ip, 'ipv4_mapped', None) or ip, pair[1]
+    return _address(pair[0]), pair[1]
+
+
+def _interface_has_address(peer) -> bool:
+    for records in psutil.net_if_addrs().values():
+        for record in records:
+            if record.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            try:
+                if _address(record.address) == peer:
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def _preparation_pressure(exc):
@@ -161,6 +188,21 @@ def _unread(sock) -> int:
     return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
+def _mac_start(receipt):
+    # Only a canonical Darwin process_start_token can supersede the older
+    # wall-clock hint. Other platforms and damaged records keep that hint.
+    if sys.platform != 'darwin' or not isinstance(receipt, dict):
+        return None
+    token = receipt.get('start')
+    if not isinstance(token, str):
+        return None
+    try:
+        start = float(token)
+    except ValueError:
+        return None
+    return start if math.isfinite(start) and start > 0 and repr(start) == token else None
+
+
 def _generation(errors, *, settings=True):
     try:
         state = json.loads(remote_access._state_path().read_bytes())
@@ -180,7 +222,7 @@ def _generation(errors, *, settings=True):
                 pid = int(stream.read())
                 if pid <= 0:
                     raise ValueError
-                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns)
+                hints[pid] = ((), os.fstat(stream.fileno()).st_mtime_ns, ())
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -190,11 +232,14 @@ def _generation(errors, *, settings=True):
             continue
         pid = record.get('pid')
         if type(pid) is int and pid > 0:
-            times, stamp = hints.get(pid, ((), None))
+            times, stamp, tokens = hints.get(pid, ((), None, ()))
             started = record.get('started_at')
-            if type(started) in (int, float):
+            token = _mac_start(record.get('network_policy'))
+            if token is not None:
+                tokens += (token,)
+            elif type(started) in (int, float):
                 times += (started,)
-            hints[pid] = (times, stamp)
+            hints[pid] = (times, stamp, tokens)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path if settings else None
     except FileNotFoundError:
@@ -403,13 +448,16 @@ class _Connectors:
         for pid, hint in hints.items():
             if self._retry_at is None and previous.get(pid) == hint and old_files == files:
                 continue
-            starts, _ = hint
+            starts, _, tokens = hint
             try:
                 process = _process(pid)
                 if process in self._retired:
                     continue
-                # Wall time is only for the initial association with a launch record.
-                recorded = any(abs(process.create_time() - started) <= 2 for started in starts)
+                # On macOS _process already checked the same raw birth time
+                # as process_start_token. Don't reopen the PID across exec.
+                recorded = (bool(tokens) and process._ident[1] in tokens) or any(
+                    abs(process.create_time() - started) <= 2 for started in starts
+                )
                 if recorded or binaries.matches(os.path.normcase(process._proc.exe())):
                     self._known.add(process)
             except psutil.NoSuchProcess:
@@ -623,7 +671,13 @@ class _Connection:
 
     async def inspect(self, client, server):
         try:
-            result = await self._run(client, server)
+            # Only the transport endpoints and this computer's interfaces count.
+            # A different LAN client needs no slot in the origin worker pool.
+            peer = _address(client[0])
+            same_machine = peer.is_loopback or peer == _address(server[0])
+            if not same_machine:
+                same_machine = await asyncio.wait_for(asyncio.to_thread(_interface_has_address, peer), _LOOKUP_TIMEOUT)
+            result = await self._run(client, server) if same_machine else _Origin.SEPARATE
         except asyncio.TimeoutError:
             self.table.unavailable('lookup_timeout')
             result = _Origin.RETRY
@@ -668,7 +722,18 @@ async def _inspect(scope) -> _Origin:
 async def check(scope, *, challenge=False) -> bool:
     if not challenge and _probe(scope):
         return True
-    return (await _inspect(scope)).local
+    return (await _inspect(scope)).permits
+
+
+def hung_up(scope) -> bool:
+    """Whether the other end of this connection has left, as our own side of it shows. What cannot be read is no."""
+    sock = getattr(scope.get('state', {}).get(_KEY), 'sock', None)
+    if sock is None:
+        return False
+    try:
+        return not _connected(sock)
+    except Exception as exc:
+        return _socket_closed(exc)
 
 
 def allowed(scope) -> bool:
@@ -679,4 +744,4 @@ def allowed(scope) -> bool:
     if _RESULT not in state:
         connection.table.unavailable('unprepared')
         return True
-    return state[_RESULT].local
+    return state[_RESULT].permits

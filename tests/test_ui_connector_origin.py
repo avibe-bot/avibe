@@ -26,7 +26,7 @@ from config import paths
 from config.v2_config import V2Config
 from core import surface_v1
 from tests.fixtures.device_serving_origin import joined_origin_scans
-from tests.ui_server_test_helpers import _save_config, remote_session_cookie
+from tests.ui_server_test_helpers import _mock_interface, _save_config, remote_session_cookie
 from vibe import device_listener_readiness as proof, local_caller, local_origin, remote_access, runtime, ui_server as ui
 
 
@@ -248,6 +248,122 @@ async def test_declared_loopback_proxy_on_and_off(bound, connector, lookups, mon
         assert (await client.get('/api/session', headers=headers)).status_code == 200
         _nonlocal(await connector(client, headers))
     assert 'reason=unprepared' not in caplog.text
+
+
+@pytest.mark.parametrize('transport', ['http', 'websocket'])
+@pytest.mark.parametrize(('route', 'peer', 'inspection', 'admitted'), [
+    ('proxy', '192.168.2.8', 'connector', False),
+    ('proxy', '192.168.2.8', 'ordinary', True),
+    ('proxy', '192.168.2.9', 'separate', True),
+    ('bound-proxy', '192.168.2.8', 'connector', False),
+    ('bound-proxy', '192.168.2.8', 'ordinary', True),
+    ('proxy', '::ffff:192.168.2.8', 'connector', False),
+    ('proxy', 'fe80::8', 'connector', False),
+    ('setup', '192.168.2.3', 'connector', False),
+    ('setup', '192.168.2.8', 'connector', False),
+    ('setup', '192.168.2.8', 'ordinary', True),
+    ('setup', '192.168.2.9', 'separate', True),
+    ('setup', '192.168.2.8', 'unavailable', True),
+    ('setup', '192.168.2.8', 'retry', False),
+    ('setup', '192.168.2.8', 'interfaces-unavailable', True),
+    ('setup', '192.168.2.8', 'interfaces-retry', False),
+    ('forwarded-setup', '192.168.2.8', 'connector', False),
+    ('forwarded-setup', '192.168.2.9', 'separate', True),
+    ('wildcard', '192.168.2.8', 'connector', False),
+    ('docker', '192.168.2.8', 'connector', False),
+    ('docker', '192.168.2.9', 'separate', True),
+    ('no-grant', '192.168.2.8', 'unused', False),
+])
+async def test_interface_origin(monkeypatch, transport, route, peer, inspection, admitted):
+    config = V2Config.default()
+    host = '192.168.2.3'
+    config.ui.setup_host = '*' if route == 'wildcard' else host
+    if route == 'bound-proxy':
+        cloud = config.remote_access.vibe_cloud
+        cloud.instance_id, cloud.backend_url = 'fixture', 'https://backend.test'
+        monkeypatch.setattr(cloud, 'has_credential', lambda name: name == 'instance_secret')
+    monkeypatch.setattr(ui, 'position_snapshot', lambda **kw: (config, ui.binding_state(config)))
+    monkeypatch.setattr(ui, '_is_containerized_runtime', lambda: False)
+    monkeypatch.setattr(ui, '_docker_default_gateway_addresses', lambda: set())
+    monkeypatch.delenv('VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS', raising=False)
+    headers = {}
+    if route in ('proxy', 'bound-proxy', 'forwarded-setup'):
+        monkeypatch.setenv(ui.TRUSTED_PROXY_IPS_ENV, '192.168.2.0/24,fe80::8')
+        monkeypatch.setenv(ui.TRUSTED_PUBLIC_ORIGINS_ENV, 'https://desk.example.test')
+        headers = {'x-forwarded-host': host if route == 'forwarded-setup' else 'desk.example.test',
+                   'x-forwarded-proto': 'https', 'x-forwarded-for': '192.168.2.8' if peer == '192.168.2.9' else '192.168.2.9'}
+        host = 'localhost'
+    if route in ('docker', 'no-grant'):
+        host = 'localhost'
+    if route == 'docker':
+        monkeypatch.setenv('VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS', '1')
+        monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_BIND_HOST', host)
+        monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_PEER_IPS', peer)
+
+    client = (peer, 50123)
+    server = ('fe80::3' if peer == 'fe80::8' else '192.168.2.3', 5123)
+    interfaces = [SimpleNamespace(family=socket.AF_INET, address=ip, netmask='255.255.255.0')
+                  for ip in ('192.168.2.3', '192.168.2.8')]
+    interfaces.append(SimpleNamespace(family=socket.AF_INET6, address='fe80::8%en0'))
+    enumerated, inspected = [], []
+
+    def addresses():
+        enumerated.append(threading.get_ident())
+        if inspection == 'interfaces-unavailable':
+            raise PermissionError()
+        if inspection == 'interfaces-retry':
+            raise OSError(errno.EMFILE, 'test')
+        return {'en0': interfaces}
+
+    def rows(kind):
+        inspected.append(threading.get_ident())
+        if inspection == 'unavailable':
+            raise psutil.AccessDenied()
+        if inspection == 'retry':
+            raise OSError(errno.EMFILE, 'test')
+        if inspection == 'ordinary':
+            return []
+        address = peer.removeprefix('::ffff:') + ('%en0' if peer == 'fe80::8' else '')
+        return [SimpleNamespace(laddr=(address, client[1]), raddr=server)]
+
+    monkeypatch.setattr(psutil, 'net_if_addrs', addresses)
+    process = SimpleNamespace(pid=42, net_connections=rows, is_running=lambda: True)
+    table = local_origin._Connectors()
+    monkeypatch.setattr(table, '_refresh', lambda: ((process,), local_origin._Origin.LOCAL))
+    monkeypatch.setattr(local_origin, '_process', lambda pid: process)
+    monkeypatch.setattr(local_origin, '_connected', lambda sock: True)
+    monkeypatch.setattr(local_origin, '_unread', lambda sock: 0)
+    connection = local_origin._Connection(table, None)
+    decisions = []
+
+    async def observe(scope, receive, send):
+        conn = ui.HTTPConnection(scope)
+        decisions.append(ui._websocket_is_local_request(conn, config))
+        if transport == 'http':
+            with ui.app.test_request_context('/') as req:
+                req._request.scope.update(scope)
+                decisions.append(ui._is_local_request(config))
+                assert not ui._is_direct_loopback_connection()
+                if 'setup' in route or route == 'wildcard':
+                    decisions.append(ui._is_setup_host_request(config))
+
+    with ui.app.test_request_context('/api/session', base_url='http://' + host, headers=headers) as req:
+        scope = dict(req._request.scope, type=transport, client=client, server=server,
+                     state={local_origin._KEY: connection})
+        send = AsyncMock()
+        await ui._SetupNetworkMiddleware(observe)(scope, AsyncMock(), send)
+    if route == 'bound-proxy' and not admitted:
+        assert not decisions
+        refusal = send.await_args_list[0].args[0]
+        assert refusal.get('status') == 503 if transport == 'http' else refusal.get('code') == 1008
+    else:
+        assert decisions and all(value is admitted for value in decisions)
+    assert len(inspected) == int(inspection in ('connector', 'ordinary', 'retry', 'unavailable'))
+    assert threading.get_ident() not in inspected + enumerated
+    if peer == server[0] or inspection == 'unused':
+        assert not enumerated
+    if inspection.endswith(('unavailable', 'retry')):
+        assert connection.lookup is None
 
 
 @pytest.mark.parametrize('source', ['previous', 'legacy', 'record', 'config'])
@@ -1397,6 +1513,7 @@ async def test_connector_loopback_address_forms(bound, mapped):
 
 async def test_docker_bridge_origin_never_looks_up_processes(bound, monkeypatch, lookups):
     _record()
+    _mock_interface(monkeypatch, '172.17.0.2', 24, 'eth0')
     monkeypatch.setenv('VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS', '1')
     monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_BIND_HOST', '127.0.0.1')
     monkeypatch.setenv('VIBE_REMOTE_DOCKER_LOOPBACK_PEER_IPS', '172.17.0.1')

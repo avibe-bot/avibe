@@ -101,6 +101,9 @@ struct NativeShellMetadata: Equatable {
     let direct: Bool
     /// Whether it also answers `direct.handover`: `direct` version 2.
     let directHandover: Bool
+    /// Whether `direct.status` takes the page's word that it holds its
+    /// writes, and says when the yes is owed: `direct` version 4.
+    let directReadAhead: Bool
     /// Whether it answers `direct.preference` and `direct.setPreference`:
     /// the `directPreference` capability.
     let directPreference: Bool
@@ -124,12 +127,14 @@ struct NativeShellMetadata: Equatable {
         directPreference: Bool = false,
         directOnly: Bool = false,
         directMeasure: Bool = false,
-        pageDiagnostics: Bool = false
+        pageDiagnostics: Bool = false,
+        directReadAhead: Bool = false
     ) {
         self.shellVersion = shellVersion
         self.userAgentVersion = userAgentVersion
         self.direct = direct
         self.directHandover = direct && directHandover
+        self.directReadAhead = direct && directHandover && directReadAhead
         self.directPreference = direct && directPreference
         self.directOnly = direct && directPreference && directOnly
         self.directMeasure = direct && directMeasure
@@ -142,7 +147,8 @@ struct NativeShellMetadata: Equatable {
         preference: Bool = false,
         directOnly: Bool = false,
         measure: Bool = false,
-        pageDiagnostics: Bool = false
+        pageDiagnostics: Bool = false,
+        readAhead: Bool = false
     ) -> NativeShellMetadata {
         NativeShellMetadata(
             shellVersion: shellVersion,
@@ -152,7 +158,8 @@ struct NativeShellMetadata: Equatable {
             directPreference: preference,
             directOnly: directOnly,
             directMeasure: measure,
-            pageDiagnostics: pageDiagnostics
+            pageDiagnostics: pageDiagnostics,
+            directReadAhead: readAhead
         )
     }
 
@@ -160,8 +167,10 @@ struct NativeShellMetadata: Equatable {
         var capabilities = Self.capabilities
         if direct {
             // Version 2 added `direct.handover`; version 3 reports the
-            // kind of path (`path`) in the status and its events.
-            capabilities["direct"] = directHandover ? 3 : 1
+            // kind of path (`path`) in the status and its events; version 4
+            // takes the page's word that it holds its writes
+            // (`direct.status({ writes: "held" })`) and says `yes: "owed"`.
+            capabilities["direct"] = directHandover ? (directReadAhead ? 4 : 3) : 1
         }
         if directPreference {
             // This device's path choice for the instance: automatic, or the
@@ -599,7 +608,8 @@ enum NativeBridgeConfiguration {
             preference: directPreference != nil,
             directOnly: directPreference?.acceptsDirectOnly == true,
             measure: directPreference?.measure != nil,
-            pageDiagnostics: directPageDiagnostics != nil
+            pageDiagnostics: directPageDiagnostics != nil,
+            readAhead: directPreference?.writesHeld != nil
         )
         metadata.deviceLink = deviceLinkEnabled
         let configuration = WKWebViewConfiguration()
@@ -1870,11 +1880,16 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 reply(replyHandler, error: .unsupported)
                 return
             }
-            guard request.params.isEmpty else {
+            // `direct` version 4: the page may say that it holds its writes.
+            let writesHeld = request.params.count == 1 && request.params["writes"] as? String == "held"
+            guard
+                request.params.isEmpty
+                    || (writesHeld && directHandover != nil && directPreference?.writesHeld != nil)
+            else {
                 reply(
                     replyHandler,
                     error: .invalidArgument(
-                        "direct.status does not accept parameters."
+                        "direct.status accepts only { writes: \"held\" }."
                     )
                 )
                 return
@@ -1889,6 +1904,23 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     replyHandler(nil, nil)
                     return
                 }
+                // The page's word is noted before its call is answered. It
+                // counts only from the document this WebView was made for,
+                // and only while that is the sole document of the store
+                // with this host: another one has given no word, and its
+                // requests would go the same way. Every other call takes
+                // the word back.
+                var holds = false
+                if
+                    writesHeld, let sourceWebView, let url = sourceWebView.url,
+                    WebOrigin(url: url, requiresHTTPS: false) == instanceOrigin
+                {
+                    holds = DirectWebViewRegistry.shared.otherDocument(
+                        than: sourceWebView,
+                        host: instanceOrigin.host
+                    ) == .sole
+                }
+                self.directPreference?.writesHeld?(instanceOrigin, holds)
                 directStatus(instanceOrigin) { [weak self] status in
                     guard let self else {
                         replyHandler(nil, nil)

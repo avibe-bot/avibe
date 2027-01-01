@@ -14,7 +14,10 @@ import time
 def main(launcher: str) -> None:
     from tests.test_pairing_recovery import _response
     from tests.test_personal_claims import Peer
-    from vibe import cli, personal_claims, remote_access, runtime
+    from vibe import cli, local_caller, personal_claims, remote_access, runtime
+
+    # Whoever runs the scenario plays the person, and may be an Agent. The marks of one (its environment) still count.
+    local_caller.an_agent_runs_this = lambda: False
 
     stage = Path(launcher).parent
 

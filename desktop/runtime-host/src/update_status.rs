@@ -27,6 +27,8 @@ use crate::update_control::{deserialize_control_status, ControlStatus};
 const UPDATE_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const UPDATE_STATUS_FILE: &str = "update-status.json";
 pub const DESKTOP_UPDATE_REQUEST_FILE: &str = "desktop-update-request.json";
+const SHELL_CONNECTION_SCHEMA_VERSION: u32 = 1;
+pub const SHELL_CONNECTION_FILE: &str = "shell-connection.json";
 pub const REMOTE_REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(30);
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -517,6 +519,53 @@ impl UpdateStatusStore {
     }
 }
 
+/// Persisted marker beside `update-status.json` while the desktop shell is
+/// detached from Avibe and passively reconnecting. Absent whenever the shell
+/// is attached, stopped by the user, or not running.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct ShellConnectionRecord {
+    schema_version: u32,
+    state: String,
+    shell_pid: u32,
+    started_at: String,
+}
+
+impl ShellConnectionRecord {
+    fn reconnecting_now() -> Self {
+        Self {
+            schema_version: SHELL_CONNECTION_SCHEMA_VERSION,
+            state: "reconnecting".to_owned(),
+            shell_pid: std::process::id(),
+            started_at: chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellConnectionStore {
+    path: PathBuf,
+}
+
+impl ShellConnectionStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn set_reconnecting(&self) -> io::Result<()> {
+        let record = ShellConnectionRecord::reconnecting_now();
+        let payload = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        crate::trampoline::atomic_write_bytes(&self.path, &payload, true, None)
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,5 +1037,26 @@ mod tests {
             assert!(!reconciled.has_update);
             assert_eq!(reconciled.latest, None);
         }
+    }
+
+    #[test]
+    fn shell_connection_store_writes_and_clears_atomically() {
+        let dir = scratch_dir("shell-connection");
+        let path = dir.join(SHELL_CONNECTION_FILE);
+        let store = ShellConnectionStore::new(path.clone());
+        assert!(!path.exists());
+        store.clear().unwrap(); // idempotent when absent
+
+        store.set_reconnecting().unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("reconnecting marker written")).expect("valid JSON");
+        assert_eq!(record["schema_version"], SHELL_CONNECTION_SCHEMA_VERSION);
+        assert_eq!(record["state"], "reconnecting");
+        assert_eq!(record["shell_pid"], std::process::id());
+        assert!(chrono::DateTime::parse_from_rfc3339(record["started_at"].as_str().expect("started_at")).is_ok());
+
+        store.clear().unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

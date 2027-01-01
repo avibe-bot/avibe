@@ -31,7 +31,7 @@ vi.mock('@/context/ApiContext', async (original) => ({ ...await original<typeof 
 vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: mockShowToast }) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('./vault-approval-dialog', () => ({
-  VaultApprovalDialog: ({ request }: { request: VaultRequest | null }) => (request ? <div role="dialog">{`approve:${request.id}`}</div> : null),
+  VaultApprovalDialog: ({ request, ended }: { request: VaultRequest | null; ended?: boolean }) => (request ? <div role="dialog">{`${ended ? 'ended' : 'approve'}:${request.id}`}</div> : null),
 }));
 vi.mock('./vault-secret-dialog', () => ({
   VaultSecretDialog: ({ request }: { request: VaultRequest }) => <div role="dialog">{`provide:${request.id}`}</div>,
@@ -264,6 +264,23 @@ it.each([
   expect(Boolean(screen.queryByText('vaults.protected'))).toBe(isProtected);
   fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.review' }));
   expect(screen.getByRole('dialog').textContent).toBe('approve:vrq_btc');
+});
+
+it.each([
+  ['signed on another device', { ok: true, request: { id: 'vrq_s', status: 'approved' } }, 'ended:vrq_s'],
+  ['gone', { ok: false, code: 'request_not_found' }, 'ended:vrq_s'],
+  ['only past the end of a short list', { ok: true, request: { id: 'vrq_s', status: 'pending' } }, 'approve:vrq_s'],
+  ['not readable just now', { ok: false }, 'approve:vrq_s'],
+])('tells an open dialog what became of a request that left the list: %s', async (_label, reply, said) => {
+  mockApi.getVaultRequest.mockReset().mockResolvedValue(reply);
+  const view = render(section('vaults', [request('vrq_s', 'sign')]));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.review' }));
+  view.rerender(section('vaults', [request('vrq_s', 'sign')]));
+  expect(mockApi.getVaultRequest).not.toHaveBeenCalled();
+  view.rerender(section('vaults', []));
+  await waitFor(() => expect(mockApi.getVaultRequest).toHaveBeenCalledWith('vrq_s', expect.anything()));
+  await new Promise((done) => setTimeout(done, 0));
+  await waitFor(() => expect(screen.getByRole('dialog').textContent).toBe(said));
 });
 
 it('keeps a focused hand-off unconsumed if loading its lazy dialog fails', async () => {

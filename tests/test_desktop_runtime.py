@@ -2420,3 +2420,133 @@ def test_fast_desktop_endpoint_origin_fields_matches_effective_ui_bind_host(
     )
     expected_bind_host = runtime.effective_ui_bind_host(fake_config)
     assert desktop_origin(bind_host, port) == desktop_origin(expected_bind_host, 6123)
+
+
+@pytest.mark.parametrize("timeout_stage", ["health", "ready", "ready_body", "ready_http_error_body"])
+@pytest.mark.parametrize("exc_kind", ["timeout", "url_timeout"])
+@pytest.mark.parametrize("argv_style", ["modern", "legacy"])
+def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
+    tmp_path, monkeypatch, timeout_stage, exc_kind, argv_style
+):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
+    runtime.ensure_dirs()
+    paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
+
+    class OkResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class StalledBodyResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            raise TimeoutError("timed out reading body")
+
+    class StalledErrorBody(urllib.error.HTTPError):
+        def __init__(self, url: str):
+            super().__init__(url, 503, "Service Unavailable", hdrs=None, fp=None)
+
+        def read(self, *_args, **_kwargs):
+            raise TimeoutError("timed out reading error body")
+
+    def raise_timeout():
+        if exc_kind == "timeout":
+            raise TimeoutError("timed out")
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    def fake_urlopen(url, timeout):
+        del timeout
+        if timeout_stage == "health" and url.endswith("/health"):
+            raise_timeout()
+        if timeout_stage == "ready" and url.endswith("/ready"):
+            raise_timeout()
+        if timeout_stage == "ready_body" and url.endswith("/ready"):
+            return StalledBodyResponse()
+        if timeout_stage == "ready_http_error_body" and url.endswith("/ready"):
+            raise StalledErrorBody(url)
+        return OkResponse()
+
+    if argv_style == "modern":
+        cmdline = runtime.ui_server_argv(sys.executable, "127.0.0.1", 5123)
+        cmd_str = " ".join(cmdline)
+    else:
+        cmdline = None
+        cmd_str = "from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', 5123)"
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, "get_process_command", lambda pid: cmd_str if pid == 12345 else None)
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(cmdline=lambda: cmdline) if (pid == 12345 and cmdline is not None) else (_ for _ in ()).throw(runtime.psutil.NoSuchProcess(pid)),
+    )
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda *a, **kw: pytest.fail("timed-out live UI must not be stopped"))
+    monkeypatch.setattr(runtime, "spawn_background", lambda *a, **kw: pytest.fail("timed-out live UI must not be replaced"))
+
+    info = runtime.ProcessStartInfo()
+    assert runtime.start_ui("127.0.0.1", 5123, start_info=info) == 12345
+    assert info.pid == 12345
+    assert info.reused is True
+
+
+@pytest.mark.parametrize("case", ["default_without_opt_in", "different_port", "different_host", "connection_refused"])
+def test_start_ui_still_replaces_when_not_opted_in_target_differs_or_connection_refused(tmp_path, monkeypatch, case):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+    from vibe.login_path import runtime_environment
+
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    if case == "default_without_opt_in":
+        monkeypatch.delenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
+    runtime.ensure_dirs()
+    paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
+    stopped = []
+    spawned_envs = []
+
+    def fake_urlopen(url, timeout):
+        del url, timeout
+        if case == "connection_refused":
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        raise TimeoutError("timed out")
+
+    old_host = "0.0.0.0" if case == "different_host" else "127.0.0.1"
+    old_port = 5124 if case == "different_port" else 5123
+    cmdline = runtime.ui_server_argv(sys.executable, old_host, old_port)
+
+    def fake_spawn(_args, pid_path, _stdout_name, _stderr_name, env=None):
+        spawned_envs.append(env or {})
+        pid_path.write_text("67890", encoding="utf-8")
+        return 67890
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, "get_process_command", lambda pid: " ".join(cmdline) if pid == 12345 else None)
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(cmdline=lambda: cmdline) if pid == 12345 else (_ for _ in ()).throw(runtime.psutil.NoSuchProcess(pid)),
+    )
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
+    monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
+
+    assert runtime.start_ui("127.0.0.1", 5123) == 67890
+    assert stopped == [12345]
+    assert spawned_envs and DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in spawned_envs[0]
+    assert DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in runtime_environment({DESKTOP_KEEP_UNRESPONSIVE_UI_ENV: "1"})

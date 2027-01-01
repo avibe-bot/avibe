@@ -215,10 +215,12 @@ def still_runs() -> bool:
 
 def _inside_avibe() -> bool:
     from core.caller_context import started_by_avibe
+    from vibe import local_caller
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
 
-    return started_by_avibe() or current_invocation_authority() is not None or _cli_invocation_authority() is not None
+    return (started_by_avibe() or current_invocation_authority() is not None or _cli_invocation_authority() is not None
+            or local_caller.an_agent_runs_this())  # Also without the marks that its surroundings carry.
 
 
 def _refuse(key: str, **values) -> int:

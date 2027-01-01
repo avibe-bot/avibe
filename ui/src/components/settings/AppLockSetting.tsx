@@ -4,12 +4,13 @@ import { Info, KeyRound, Loader2, ShieldCheck, TriangleAlert } from 'lucide-reac
 
 import { appLockActions, type AppLockActions, type AppLockDevice } from '../../lib/appLock';
 import type { AppLockPolicy, AppLockStatus } from '../../lib/appLockContract';
+import { isDesktopShellReconnectingError } from '../../lib/desktopShell';
 import { cn } from '../../lib/utils';
 import { Select } from '../ui/select';
 import { SettingsPanel } from './SettingsPrimitives';
 
 /** What the panel says under its choice while it is not idle. */
-export type AppLockSettingActivity = 'idle' | 'verifying' | 'failed';
+export type AppLockSettingActivity = 'idle' | 'verifying' | 'failed' | 'reconnecting';
 
 /**
  * App Lock, a per-device preference the shell owns (ui/design: app-lock/settings/*). The shell
@@ -62,8 +63,8 @@ export const AppLockSetting: React.FC = () => {
       setStatus(result.status);
       // `unavailable` is explained by the status itself (no passcode).
       setActivity(result.ok || result.reason === 'unavailable' ? 'idle' : 'failed');
-    } catch {
-      setActivity('failed');
+    } catch (error: unknown) {
+      setActivity(isDesktopShellReconnectingError(error) ? 'reconnecting' : 'failed');
     }
   };
 
@@ -143,6 +144,9 @@ function AppLockNote({ device, status, activity }: { device: AppLockDevice; stat
   const { t } = useTranslation();
   if (activity === 'verifying') {
     return <Note tone="muted" icon={<Loader2 className="animate-spin" />}>{t('settings.general.appLock.verifying')}</Note>;
+  }
+  if (activity === 'reconnecting') {
+    return <Note tone="muted" icon={<Info />}>{t('common.desktopShellReconnecting')}</Note>;
   }
   if (activity === 'failed') {
     return <Note tone="error" icon={<TriangleAlert />}>{t('settings.general.appLock.failed')}</Note>;

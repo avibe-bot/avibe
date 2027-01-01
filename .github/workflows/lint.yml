@@ -2446,10 +2446,20 @@ jobs:
       - name: Verify the powershell tool
         run: python -m pytest -q -ra tests/agent_core/tools/test_powershell.py
 
+      # The Arm smoke job runs this file without project dependencies. Only the
+      # restart cases need vibe.runtime. Keep the full file on agent-only PRs.
       - name: Verify locked Windows installer failures and upgrade recovery guidance
+        if: matrix.os != 'windows-11-arm' || fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] != 'run'
         run: >-
           python -m pytest -q -ra
           tests/test_windows_install_release.py tests/test_install_network_guidance.py tests/test_install_status.py
+
+      - name: Verify Windows restart prompts and upgrade recovery guidance on Arm
+        if: matrix.os == 'windows-11-arm' && fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
+        run: >-
+          python -m pytest -q -ra
+          tests/test_windows_install_release.py::test_powershell_running_service_restart_prompt
+          tests/test_install_network_guidance.py tests/test_install_status.py
 
       # Its job object is the one the watch worker uses; no other job runs
       # this file on Windows.

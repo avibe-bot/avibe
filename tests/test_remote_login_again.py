@@ -31,9 +31,40 @@ def test_the_same_avibe_comes_back_after_one_yes(damaged, terminal, capsys):
     assert said.index("come back here") < said.index("Account:") < said.index("Ready.") < said.index("connect Health once more")
     assert _state() == "ok" and _cloud().instance_id == "inst_A" and local._installation_id() == damaged.installation
     assert damaged.peer.calls[0][1]["mode"] == "login" and remote_login.state() == "bound"
+    assert "https://avibe.bot/connect/ABCD234567?avibe=inst_A\n" in said and "inst_A" not in str(damaged.peer.calls[0])
 
 
-@pytest.mark.parametrize("computer,said_so", [(None, "If\nthat is a different computer, it can no longer be opened remotely"), ("Mac mini", "This address opens Mac mini now.")])
+@pytest.mark.parametrize("instance,written", [("inst_eikkvq9q6WQbZ8H1", "inst_eikkvq9q6WQbZ8H1"), ("inst_a&b=c#d/e f", "inst_a%26b%3Dc%23d%2Fe%20f")])
+def test_the_link_leads_to_one_avibe_as_the_page_reads_it(instance, written):
+    """avibe.bot takes ``inst_`` with 8 to 64 letters, digits, "_" and "-" (lib/claims/user-code.ts) and overlooks the rest."""
+    from vibe.personal_claims import link_to
+
+    assert link_to("https://avibe.bot/connect/ABCD234567", instance) == "https://avibe.bot/connect/ABCD234567?avibe=" + written
+
+
+def test_a_damaged_binding_writes_no_traceback_into_the_terminal(damaged, terminal, capfd, caplog):
+    """What the command says itself is enough. A logger without a handler writes warnings to the terminal."""
+    from vibe import instance_address
+
+    _grants(damaged.peer)
+    terminal.answers = ["y"]
+    with caplog.at_level("INFO", logger=instance_address.logger.name):
+        assert instance_address.current_binding() is None and _login() == 0
+    lines = [each for each in caplog.records if each.name == instance_address.logger.name]
+    assert lines and all(each.levelname == "INFO" and not each.exc_info for each in lines) and "Traceback" not in "".join(capfd.readouterr())
+
+
+def test_a_real_fault_of_the_same_settings_is_still_logged(damaged, monkeypatch, caplog):
+    from vibe import instance_address
+
+    with caplog.at_level("INFO", logger=instance_address.logger.name):
+        assert instance_address.current_binding() is None
+        monkeypatch.setattr(instance_address, "_binding_from_config", lambda _config: 1 / 0)
+        assert instance_address.current_binding() is None and instance_address.current_binding() is None
+    assert [each.levelname for each in caplog.records if each.name == instance_address.logger.name] == ["INFO", "WARNING"]
+
+
+@pytest.mark.parametrize("computer,said_so", [(None, "If that is a different\ncomputer, it can no longer be opened remotely"), ("Mac mini", "avibe.bot lists the computer at this address as Mac mini.")])
 def test_the_computer_that_has_it_now_is_named_before_the_question(damaged, terminal, capsys, computer, said_so):
     """Also one with the name of this computer: servers and cloned machines share theirs."""
     _grants(damaged.peer)

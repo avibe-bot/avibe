@@ -2,6 +2,7 @@
 // it: an agent asks to use a secret, a skill asks for its tagged set, an agent asks to sign or to delete.
 // The chat cards and the floating approval bar open the same dialog.
 import type { VaultRequest } from '@/context/ApiContext';
+import { VaultApprovalDialog } from '@/components/ui/vault-approval-dialog';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 
 import { frames } from '../../frame';
@@ -18,6 +19,9 @@ const pending = (request: VaultRequest) => vaultFixtures({
   '/api/config': { ...settingsConfig, language: isEn ? 'en' : 'zh' },
 });
 const review = ['role=button[name="{t:vaults.requests.review}"]'];
+const noop = () => {};
+// Signed on the phone while the same card stood open on the desktop.
+const ended = () => <VaultApprovalDialog request={signRequest} ended onResolved={noop} onClose={noop} />;
 
 // A new Bitcoin signing request as a list carries it (protected Bitcoin contract rev0.4 §4.3, #3871):
 // no card, delivery or session, but its key's name and tier, so the row reads like a Taproot one. A
@@ -324,6 +328,24 @@ const designFrames = frames([
     fixtures: pending(signRequest),
     click: review,
     render: phone,
+  },
+  {
+    name: 'ended',
+    title: '审批 · 卡片开着时，请求已在别处处理',
+    width: 1000,
+    height: 360,
+    status: 'shipped',
+    fixtures: vaultFixtures(),
+    render: ended,
+  },
+  {
+    name: 'ended-phone',
+    title: '审批 · 卡片开着时，请求已在别处处理 · 手机',
+    width: 390,
+    height: 480,
+    status: 'shipped',
+    fixtures: vaultFixtures(),
+    render: ended,
   },
   {
     name: 'summary-row',

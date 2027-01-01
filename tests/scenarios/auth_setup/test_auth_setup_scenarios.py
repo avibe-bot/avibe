@@ -797,12 +797,12 @@ async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
 
 
 def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, monkeypatch):
-    """AUTH-SETUP-968: remote access turned on at the computer's own page -> he puts it into his organisation at
-    avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
+    """AUTH-SETUP-968: a program that Avibe started asks for what the page asks for, and nothing begins -> remote access
+    turned on at the computer's own page -> he puts it into his organisation at avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
     back with the token -> the ordinary key is redeemed, once -> the page reads where the Avibe belongs -> his
-    sign-in opens it at its address, and nobody without one."""
+    sign-in opens it at its address, and nobody without one -> that program cannot take the binding away either."""
     from config.v2_config import V2Config
-    from vibe import personal_claims, remote_access, ui_server
+    from vibe import local_caller, personal_claims, remote_access, ui_server
 
     here, address, token = "http://localhost", "https://fixture.avibe.bot", "t" * 42 + "A"
     computer, stranger = ui_server.app.test_client(), ui_server.app.test_client()
@@ -810,8 +810,16 @@ def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, 
     def open_from_afar(**signed_in):
         return ui_server.app.test_client().get("/api/config", base_url=address, headers={"X-Forwarded-Proto": "https", **signed_in}).status_code
 
+    def asks(who, path, body):
+        monkeypatch.setattr(local_caller, "local_caller", lambda *_ends, **_how: who)
+        return computer.post(path, base_url=here, json=body, headers=csrf_headers(computer, here))
+
+    person, program = local_caller.Caller("Safari"), local_caller.Caller("curl", "started by Avibe", "ses1")
     choose_organisation(claim_peer, shared=True)
-    begun = computer.post("/api/remote-access/claims", base_url=here, json={"locale": "zh"}, headers=csrf_headers(computer, here))
+    for path, body in (("/api/remote-access/claims", {"locale": "zh"}), ("/api/remote-access/vibe-cloud/pair", {"pairing_key": ORDINARY_KEY})):
+        assert asks(program, path, body).status_code == 403
+    assert not claim_peer.calls and not sent.bodies and not remote_access.pending_pairing_record_exists()
+    begun = asks(person, "/api/remote-access/claims", {"locale": "zh"})
     assert begun.status_code == 201
     claim = begun.get_json()
     back = "/remote/claim/callback?claim_id=" + claim["claim_id"] + "&state=" + callback_proof(claim)
@@ -830,6 +838,8 @@ def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, 
         "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
         "vibe_instance_authorization_revision": 1})
     assert (open_from_afar(Cookie=f"{remote_access.SESSION_COOKIE_NAME}={cookie}"), open_from_afar()) == (200, 401)
+    assert asks(program, "/api/remote-access/unbind/preview", {}).get_json()["error"] == "agent_opened_this"
+    assert asks(person, "/api/remote-access/unbind/preview", {}).get_json()["instance_id"] == "inst_A"
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):

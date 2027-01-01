@@ -53,6 +53,10 @@ function switchRefusal(code: string): SwitchRefusal['reason'] | null {
   return code === 'tunnel_unhealthy' || code === 'connection_change_busy' ? code : 'unknown';
 }
 
+/** Why unbinding did not begin. An Agent cannot take a binding away, nor can a window that it opened. */
+const unbindFailure = (error: unknown) =>
+  (error instanceof DevicesApiError && error.code === 'agent_opened_this' ? 'agentOpened' as const : 'failed' as const);
+
 const REFRESH_MS = 30_000;
 /** A running unbinding is read again this often. */
 const FOLLOW_UNBIND_MS = 3_000;
@@ -210,7 +214,7 @@ export function ConnectionPage() {
   const [unbindConfirm, setUnbindConfirm] = useState<UnbindConfirmState | undefined>();
   const [unbindOpening, setUnbindOpening] = useState(false);
   const [unbindPressed, setUnbindPressed] = useState(false);
-  const [unbindFailed, setUnbindFailed] = useState(false);
+  const [unbindFailed, setUnbindFailed] = useState<false | 'failed' | 'agentOpened'>(false);
   const unbindConfirmation = useRef<string | null>(null);
   /** Which press of this page (unbinding, or binding as new deleting first) has no report read
    *  since. An unbinding the instance accepted is reported at once, so a read begun after the press
@@ -244,7 +248,7 @@ export function ConnectionPage() {
         // Pressed, and the instance reports nothing: nothing began. Said, never silent.
         if (!snapshot.unbind && pressedAt !== null) {
           followingUnbind.current = false;
-          setUnbindFailed(true);
+          setUnbindFailed('failed');
         }
       }
     } catch {
@@ -911,7 +915,7 @@ export function ConnectionPage() {
       return unbindReport.reason === 'ineligible' ? { state: 'notChanged' } : { state: 'ineligible' };
     }
     return unbindFailed
-      ? (unbindOpening ? { state: 'failed', busy: true } : { state: 'failed' })
+      ? { state: 'failed', ...(unbindOpening && { busy: true }), ...(unbindFailed === 'agentOpened' && { agentOpened: true }) }
       : (unbindOpening ? { state: 'ready', busy: true } : { state: 'ready' });
   }, [host, owner, unbindFailed, unbindOpening, unbindReport, unbindRunning]);
   const unbindConfirmRef = useLatestRef(unbindConfirm);
@@ -944,9 +948,9 @@ export function ConnectionPage() {
           releaseAt: currentAddress?.releaseAtIfChangedNow,
           holdDays: currentAddress?.holdDays,
         });
-      } catch {
+      } catch (error) {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
-        if (alive.current && unbindAbort.current === controller) setUnbindFailed(true);
+        if (alive.current && unbindAbort.current === controller) setUnbindFailed(unbindFailure(error));
         void readDevices();
       } finally {
         if (unbindAbort.current === controller) {
@@ -970,7 +974,7 @@ export function ConnectionPage() {
         // A lost answer from afar is expected: remote access stops before the answer arrives.
         if (alive.current && (error instanceof LostAnswer || (error instanceof DevicesApiError && error.code === 'operation_in_progress'))) markUnbindPressed();
         // Refused before it began (an expired confirmation, a binding that changed): said, and it can be pressed again.
-        else if (alive.current) setUnbindFailed(true);
+        else if (alive.current) setUnbindFailed(unbindFailure(error));
       } finally {
         if (alive.current) setUnbindConfirm(undefined);
         await readDevices();

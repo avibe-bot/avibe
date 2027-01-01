@@ -124,8 +124,12 @@ withdrawal is written. The first layer ever also waits for `resume`.
    half goes into `roots.json`, and an app with it is released.
 2. `scripts/model_hub_engine_signing_key.py --for program-layer` makes the layer
    key into the `program-layer-signer` environment, which only `master` may use.
-3. `scripts/program_layer.py keys` prints a digest, the root key signs it, and
-   the same command with that signature writes `desktop/program-layer/keys.json`.
+3. `scripts/program_layer.py keys --to-sign FILE` writes the list as the root key
+   signs it. `vibe vault sign ROOT_KEY --content-file FILE` shows a person that
+   list before the key signs; from the second list on, add
+   `--previous-keys-file desktop/program-layer/keys.json`, and the window also
+   shows what is new and what is gone. The same `keys` command with `--signature`
+   instead of `--to-sign` writes `desktop/program-layer/keys.json`.
 4. After its merge, a person presses `rehearse`. The next green commit is signed.
    Its files are put into the `program` directory of that released app on a
    hosted Mac, as if downloaded, and tried there: change to it, back, stop, and

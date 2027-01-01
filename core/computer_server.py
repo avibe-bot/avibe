@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import threading
 from typing import Any, Awaitable, Callable, Mapping, Protocol
@@ -80,6 +81,7 @@ _UPSTREAM_DETAIL_LIMIT = 2048
 _UPSTREAM_DIAGNOSTIC_SCAN_LIMIT = 8192
 _UPSTREAM_DIAGNOSTIC_LOG_LIMIT = 20
 _ADMISSION_RETRY_LIMIT = 1
+_NAME_RELEASE_SECONDS = 1.0
 # Cua retires a named session after five idle minutes and then refuses every
 # ordinary call for that label before dispatching it; only ``start_session``
 # revives the name. The daemon gate reports it as ``tool_invocation_failed``
@@ -546,6 +548,9 @@ class JsonRpcUpstream:
 class _SessionState:
     active_proxy_serial: int | None = None
     active_daemon_key: tuple[str, int] | None = None
+    # What the driver calls this Session: its id, unless an earlier proxy took
+    # that name with it. Locks, Stop and results stay on the Avibe id.
+    driver_name: str | None = None
     observed_windows: set[tuple[int | None, int]] = field(default_factory=set)
     element_token_windows: dict[str, tuple[int, int]] = field(default_factory=dict)
 
@@ -1259,6 +1264,7 @@ class ComputerUseServer:
         self._upstream: Upstream | None = None
         self._upstream_key: _SurfaceKey | None = None
         self._upstream_lock = asyncio.Lock()
+        self._closing_upstreams = 0
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._in_flight_desktop_inputs: dict[str, int] = {}
@@ -1364,7 +1370,7 @@ class ComputerUseServer:
             self._upstream = None
             self._upstream_key = None
             if previous is not None:
-                await previous.close()
+                await self._close_upstream(previous)
             upstream = await self._upstream_factory(state)
             self._upstream = upstream
             self._upstream_key = key
@@ -1391,7 +1397,14 @@ class ComputerUseServer:
         # Close even when another transport has already replaced the shared
         # slot. The failed process still belongs to this request and must not
         # remain alive merely because it lost the race to replacement.
-        await upstream.close()
+        await self._close_upstream(upstream)
+
+    async def _close_upstream(self, upstream: Upstream) -> None:
+        self._closing_upstreams += 1
+        try:
+            await upstream.close()
+        finally:
+            self._closing_upstreams -= 1
 
     async def _upstream_call(
         self,
@@ -1429,27 +1442,60 @@ class ComputerUseServer:
         session_state: _SessionState,
         *,
         explicit_start: bool,
-    ) -> None:
+        may_rename: bool,
+    ) -> bool:
+        """Begin this Session at the driver; True if that took a fresh name."""
+
         active = (
             session_state.active_proxy_serial == upstream.serial
             and session_state.active_daemon_key == state.daemon_key
         )
-        if not active and not explicit_start:
-            result = await self._upstream_call(
-                upstream,
-                "start_session",
-                {"session": session},
+        if active or explicit_start:
+            return False
+        name = session_state.driver_name or session
+        result = await self._upstream_call(upstream, "start_session", {"session": name})
+        renamed = bool(result.get("isError")) and may_rename and await self._name_has_ended(upstream, name)
+        if renamed:
+            # The id stays in front, for the driver's audit log names it.
+            name = f"{session}-{secrets.token_hex(4)}"
+            result = await self._upstream_call(upstream, "start_session", {"session": name})
+        if result.get("isError"):
+            logger.warning(
+                "computer-use driver refused to begin session %s: %s",
+                session,
+                _bounded_diagnostic(json.dumps(result.get("structuredContent"), default=str)),
             )
-            if result.get("isError"):
-                raise ComputerServerError(
-                    "session_unavailable",
-                    "The driver could not create the named computer-use session.",
-                )
-            self._commit_session_started(
-                session_state,
-                upstream,
-                state,
+            raise ComputerServerError(
+                "session_unavailable",
+                "The driver could not create the named computer-use session.",
             )
+        session_state.driver_name = name
+        self._commit_session_started(
+            session_state,
+            upstream,
+            state,
+        )
+        return renamed
+
+    async def _name_has_ended(self, upstream: Upstream, name: str) -> bool:
+        """Whether the driver itself says that this name is over.
+
+        A name belongs to the proxy that began it and ends with it; no later
+        proxy may begin it again. ``start_session`` refuses alike whether its
+        owner still lives or is gone, so ask with a read that touches nothing:
+        only an ended name is refused there as ended. The driver learns of a
+        proxy's end a moment after it, hence the short wait.
+        """
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _NAME_RELEASE_SECONDS
+        while True:
+            answer = await self._upstream_call(upstream, "get_screen_size", {"session": name})
+            if _driver_session_ended(answer) and not self._closing_upstreams:
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
 
     def _require_observation(
         self,
@@ -1626,6 +1672,7 @@ class ComputerUseServer:
             # Revive a driver-retired session at most once per call. A second
             # refusal right after a successful start is returned as-is.
             revival_available = dialog_generation is None and name not in _SESSION_LIFECYCLE_TOOLS
+            renamed = False
             while True:
                 upstream: Upstream | None = None
                 session_state: _SessionState | None = None
@@ -1692,13 +1739,15 @@ class ComputerUseServer:
                         session,
                         _SessionState(),
                     )
-                    await self._prepare_session(
+                    renamed |= await self._prepare_session(
                         upstream,
                         session,
                         state,
                         session_state,
                         explicit_start=name == "start_session",
+                        may_rename=not renamed,
                     )
+                    driver_name = session_state.driver_name or session
                     if handle_descriptor is not _NO_SCRIPT_HANDLE:
                         async def discover(
                             discovery_tool: str,
@@ -1706,7 +1755,7 @@ class ComputerUseServer:
                         ) -> dict[str, Any]:
                             forwarded_discovery = {
                                 **discovery_arguments,
-                                "session": session,
+                                "session": driver_name,
                             }
                             if discovery_tool not in surface.accepts_session:
                                 forwarded_discovery.pop("session", None)
@@ -1757,7 +1806,7 @@ class ComputerUseServer:
                         )
                     if launch_path is not None:
                         forwarded["path"] = launch_path
-                    forwarded["session"] = session
+                    forwarded["session"] = driver_name
                     if name not in surface.accepts_session:
                         forwarded.pop("session", None)
 

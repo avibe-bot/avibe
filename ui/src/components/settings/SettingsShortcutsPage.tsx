@@ -26,7 +26,7 @@ import {
   desktopPetOwnsBotShortcut,
 } from '@/lib/desktopPetShortcuts';
 import type { DesktopPetSettings } from '@/lib/desktopShell';
-import { isDesktopShell } from '@/lib/desktopShell';
+import { isDesktopShell, isDesktopShellReconnectingError } from '@/lib/desktopShell';
 import { botIndexFromShortcut, botShortcutLabel } from '@/lib/botShortcuts';
 import { archiveSessionShortcutLabel } from '../workbench/chatShortcuts';
 import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
@@ -290,8 +290,8 @@ export const SettingsShortcutsPage: React.FC = () => {
       }
     >
       {pet.supported && pet.error && (
-        <p role="alert" className="text-xs text-destructive-ink">
-          {t('settings.shortcuts.desktopSaveFailed')}
+        <p role="alert" className={isDesktopShellReconnectingError(pet.error) ? 'text-xs text-muted' : 'text-xs text-destructive-ink'}>
+          {t(isDesktopShellReconnectingError(pet.error) ? 'common.desktopShellReconnecting' : 'settings.shortcuts.desktopSaveFailed')}
         </p>
       )}
       {persistError && (

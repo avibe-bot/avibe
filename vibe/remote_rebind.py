@@ -67,7 +67,7 @@ TEXT = {
     "way_login_title": "1. Sign in again",
     "way_login_body": (
         "For the Avibe this computer is bound to now. The address, who can open it, the\n"
-        "workspace and the chats stay. Phones and browsers have to sign in once more:\n"
+        "workspace and the chats stay. Phones and browsers may have to sign in once more:\n"
         "  vibe remote login"
     ),
     "way_login_refused_body": (
@@ -76,15 +76,14 @@ TEXT = {
         "  vibe remote login"
     ),
     "way_browser_effects": (
-        "After binding again, devices that are signed in reconnect by themselves.\n"
-        "Pages open on this computer are not affected.\n"
-        "It does not change the tunnel credential."
+        "After binding again, phones and browsers may have to sign in once more.\n"
+        "Pages open on this computer are not affected."
     ),
     # Product's sentences. Keep the wording: this one where binding again is
     # explained, ``copied_warning_reset`` where the reset is confirmed.
     "copied_warning": (
-        "If someone may have copied this computer's Avibe data as a whole, delete this\n"
-        "Avibe at avibe.bot, bind it again, then take your name back."
+        "If someone may have copied this computer's Avibe data as a whole, binding again\n"
+        "stops that copy's remote access."
     ),
     "copied_warning_reset": (
         "If someone may have copied this computer's Avibe data as a whole, also delete\n"
@@ -1274,7 +1273,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         nonlocal accepted
         print()
         # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
-        leaves = "held_replaces" if held else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        leaves = "held_replaces" if own else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
         more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))

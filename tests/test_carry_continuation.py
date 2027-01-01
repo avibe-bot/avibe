@@ -94,10 +94,11 @@ def test_context_carries_park_after_three_and_never_replay_the_fact(callers):
         store.release_parked_inputs(conn, 'sesB', turn_id='external')
         replay = claim(h, conn)
         body = store.get_turn(conn, replay)['dispatch_text']
-    [letter] = accept(h, replay)
+        assert body == FACT  # Parked or not: they have been read and worked on.
+    letter = accept(h, replay)[0]
     asyncio.run(transcript.consume_input('sesB', letter['message_id'], _user(body)))
     view = asyncio.run(transcript.load_for_run('sesB'))
-    assert len([r for r in view.entries if r.kind == 'input']) == 2
+    assert [r.message.content[-1].text for r in view.entries if r.kind == 'input'] == [*(r.prompt for r in requests), FACT]
 
 
 def test_a_failed_fact_cannot_restore_a_canceled_members_original_text(callers):

@@ -238,3 +238,94 @@ def test_standalone_check_failure_is_not_reported_as_success(monkeypatch):
     response = post(app.test_client())
     assert response.status_code == 502
     assert response.get_json()["error"] == "update_check_failed"
+
+
+@pytest.mark.parametrize("action,payload", [
+    ("check", {}), ("prereleases", {"enabled": True}), ("auto-update", {"enabled": False}),
+])
+def test_controls_report_desktop_shell_reconnecting_while_live_shell_reconnects(desktop, action, payload):
+    import os
+
+    root, _, _ = desktop
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    (root / "shell-connection.json").write_text(json.dumps({
+        "schema_version": 1,
+        "state": "reconnecting",
+        "shell_pid": os.getpid(),
+        "started_at": now,
+    }))
+    response = post(app.test_client(), action, payload)
+    assert response.status_code == 503
+    assert response.get_json() == {"ok": False, "error": "desktop_shell_reconnecting"}
+    assert not (root / "desktop-update-control.json").exists()
+
+
+def test_desktop_update_request_reports_desktop_shell_reconnecting_while_live_shell_reconnects(monkeypatch, desktop):
+    import os
+    from vibe.upgrade_interruptions import UpgradeInterruptions
+
+    root, _, _ = desktop
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    (root / "shell-connection.json").write_text(json.dumps({
+        "schema_version": 1,
+        "state": "reconnecting",
+        "shell_pid": os.getpid(),
+        "started_at": now,
+    }))
+    monkeypatch.setattr(
+        api,
+        "get_version_info",
+        lambda: {"managed_by": "desktop", "has_update": True, "latest": "3.2.7"},
+    )
+
+    async def no_interruptions():
+        return UpgradeInterruptions(0, 0, 0)
+
+    monkeypatch.setattr("vibe.upgrade_interruptions.count_upgrade_interruptions", no_interruptions)
+    client = app.test_client()
+    response = client.post(
+        "/api/desktop/update/request",
+        json={"target_version": "3.2.7"},
+        headers=csrf_headers(client, "http://127.0.0.1"),
+        base_url="http://127.0.0.1",
+    )
+    assert response.status_code == 503
+    assert response.get_json() == {"ok": False, "error": "desktop_shell_reconnecting"}
+    assert not (root / "desktop-update-request.json").exists()
+
+
+def test_is_desktop_shell_reconnecting_fails_closed_on_dead_reused_or_invalid_records(tmp_path):
+    import os
+    from vibe.desktop_update_status import is_desktop_shell_reconnecting
+
+    path = tmp_path / "shell-connection.json"
+    assert is_desktop_shell_reconnecting(path) is False
+
+    now = datetime.now(timezone.utc)
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "state": "reconnecting",
+        "shell_pid": os.getpid(),
+        "started_at": now.isoformat().replace("+00:00", "Z"),
+    }))
+    assert is_desktop_shell_reconnecting(path) is True
+
+    # A PID created AFTER started_at indicates PID reuse; fail closed.
+    old = (now - timedelta(days=365)).isoformat().replace("+00:00", "Z")
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "state": "reconnecting",
+        "shell_pid": os.getpid(),
+        "started_at": old,
+    }))
+    assert is_desktop_shell_reconnecting(path) is False
+
+    # Dead / invalid / wrong state / wrong schema all fail closed.
+    for payload in [
+        {"schema_version": 2, "state": "reconnecting", "shell_pid": os.getpid(), "started_at": now.isoformat().replace("+00:00", "Z")},
+        {"schema_version": 1, "state": "attached", "shell_pid": os.getpid(), "started_at": now.isoformat().replace("+00:00", "Z")},
+        {"schema_version": 1, "state": "reconnecting", "shell_pid": 999_999_999, "started_at": now.isoformat().replace("+00:00", "Z")},
+        {"schema_version": 1, "state": "reconnecting", "shell_pid": True, "started_at": now.isoformat().replace("+00:00", "Z")},
+    ]:
+        path.write_text(json.dumps(payload))
+        assert is_desktop_shell_reconnecting(path) is False

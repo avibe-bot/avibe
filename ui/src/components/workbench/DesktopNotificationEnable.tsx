@@ -4,7 +4,7 @@ import { Bell } from 'lucide-react';
 
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
-import { desktopNotificationsActions, listenDesktopNotifications } from '../../lib/desktopShell';
+import { desktopNotificationsActions, isDesktopShellReconnectingError, listenDesktopNotifications } from '../../lib/desktopShell';
 import { DesktopNotificationActionsContext } from '../../context/DesktopNotificationActionsContext';
 
 /** Reuses the existing local Workbench contract; a rejected probe grants nothing.
@@ -16,8 +16,9 @@ export function DesktopNotificationEnable() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [denied, setDenied] = useState(false);
   const [unavailable, setUnavailable] = useState(!actions);
+  const [reconnecting, setReconnecting] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<'failed' | 'reconnecting' | null>(null);
   const revision = useRef(0);
 
   useEffect(() => {
@@ -34,11 +35,13 @@ export function DesktopNotificationEnable() {
           setEnabled(value);
           setDenied(authorization === 'denied');
           setUnavailable(false);
+          setReconnecting(false);
         }
-      } catch {
+      } catch (error: unknown) {
         if (active && read === revision.current) {
           setEnabled(null);
           setUnavailable(true);
+          setReconnecting(isDesktopShellReconnectingError(error));
         }
       }
     };
@@ -59,15 +62,15 @@ export function DesktopNotificationEnable() {
   const enable = async () => {
     if (!actions || saving) return;
     setSaving(true);
-    setFailed(false);
+    setFailed(null);
     ++revision.current;
     try {
       // The shell persists the preference and updates its native menu first.
       // Read it back; never infer success from the click or navigate elsewhere.
       await actions.set(true);
       setEnabled(await actions.get());
-    } catch {
-      setFailed(true);
+    } catch (error: unknown) {
+      setFailed(isDesktopShellReconnectingError(error) ? 'reconnecting' : 'failed');
     } finally {
       setSaving(false);
     }
@@ -77,7 +80,9 @@ export function DesktopNotificationEnable() {
     <div className="flex flex-col items-start gap-1.5">
       <span className="text-[11px] text-muted">{t('workbench.notifications.device')}</span>
       {unavailable ? (
-        <span className="text-xs text-muted">{t('settings.notifications.desktopHintMenuBar')}</span>
+        <span className="text-xs text-muted">
+          {t(reconnecting ? 'common.desktopShellReconnecting' : 'settings.notifications.desktopHintMenuBar')}
+        </span>
       ) : denied ? (
         <span role="status" className="text-xs text-muted">{t('settings.notifications.desktopDenied')}</span>
       ) : enabled === null ? (
@@ -91,7 +96,11 @@ export function DesktopNotificationEnable() {
           <Bell className="size-3.5" />{t('workbench.inbox.notifications.enable')}
         </Button>
       )}
-      {failed && <span role="alert" className="text-xs text-muted">{t('settings.notifications.desktopSaveFailed')}</span>}
+      {failed && (
+        <span role="alert" className="text-xs text-muted">
+          {t(failed === 'reconnecting' ? 'common.desktopShellReconnecting' : 'settings.notifications.desktopSaveFailed')}
+        </span>
+      )}
     </div>
   );
 }

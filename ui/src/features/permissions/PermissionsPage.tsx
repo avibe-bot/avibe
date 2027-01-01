@@ -282,7 +282,7 @@ function Notice({
   tone: 'neutral' | 'warning' | 'danger' | 'info';
   icon: typeof ShieldCheck;
   title: string;
-  body: string;
+  body?: string;
   action?: React.ReactNode;
 }) {
   return (
@@ -305,7 +305,7 @@ function Notice({
       )} />
       <div className="min-w-0 flex-1">
         <div className="text-[13px] font-semibold">{title}</div>
-        <div className="mt-0.5 text-[12px] leading-5 text-muted">{body}</div>
+        {body ? <div className="mt-0.5 text-[12px] leading-5 text-muted">{body}</div> : null}
       </div>
       {action ? <div className="shrink-0">{action}</div> : null}
     </div>
@@ -315,13 +315,13 @@ function Notice({
 function EmptyState({ icon: Icon, title, body }: {
   icon: typeof ShieldCheck;
   title: string;
-  body: string;
+  body?: string;
 }) {
   return (
     <div className="flex min-h-56 flex-col items-center justify-center rounded-lg border border-dashed border-border px-6 text-center">
       <Icon className="mb-3 size-7 text-muted" />
       <h2 className="text-[15px] font-semibold">{title}</h2>
-      <p className="mt-1 max-w-md text-[13px] leading-5 text-muted">{body}</p>
+      {body ? <p className="mt-1 max-w-md text-[13px] leading-5 text-muted">{body}</p> : null}
     </div>
   );
 }
@@ -1304,13 +1304,15 @@ export function PermissionsPage() {
               tone="info"
               icon={Globe2}
               title={t('permissions.access.publicTitle')}
-              body={t(projection.access.entries.length === 0
-                ? 'permissions.access.publicBody'
-                : 'permissions.access.publicAssignmentsBody')}
+              body={projection.access.entries_redacted
+                ? undefined
+                : t(projection.access.entries.length === 0
+                  ? 'permissions.access.publicBody'
+                  : 'permissions.access.publicAssignmentsBody')}
             />
           ) : null}
           {projection.access.entries.length === 0 ? (
-            projection.instance.access_mode === 'public' ? null : (
+            projection.instance.access_mode === 'public' || projection.access.entries_redacted ? null : (
               <EmptyState
                 icon={Users}
                 title={t('permissions.access.emptyTitle')}
@@ -1350,7 +1352,11 @@ export function PermissionsPage() {
             <SearchBox className="sm:w-64" value={search} onValueChange={setSearch} placeholder={t('permissions.projects.searchPlaceholder')} />
           </div>
           {filteredProjects.length === 0 ? (
-            <EmptyState icon={FolderKey} title={t('permissions.projects.emptyTitle')} body={t('permissions.projects.emptyBody')} />
+            <EmptyState
+              icon={FolderKey}
+              title={t('permissions.projects.emptyTitle')}
+              body={projection.access.entries_redacted ? undefined : t('permissions.projects.emptyBody')}
+            />
           ) : (
             <div className="overflow-hidden rounded-lg border border-edge bg-card shadow-elevation-0">
               {filteredProjects.map((project) => {
@@ -1359,7 +1365,7 @@ export function PermissionsPage() {
                   <div key={project.project_id} className="grid gap-3 border-b border-border px-4 py-3 last:border-0 md:grid-cols-[minmax(220px,1fr)_150px_minmax(160px,1fr)_130px_90px] md:items-center">
                     <div className="flex min-w-0 items-center gap-3"><span className="grid size-9 shrink-0 place-items-center rounded-lg bg-cyan/10 text-cyan-ink"><FolderKey className="size-4" /></span><div className="min-w-0"><div className="truncate text-[12px] font-semibold">{project.display_name}</div><div className="truncate font-mono text-[10px] text-muted">{project.project_id}</div></div></div>
                     <Badge variant={mode === 'owner_only' ? 'warning' : mode === 'restricted' ? 'info' : 'secondary'}>{mode === 'owner_only' ? <LockKeyhole className="size-3" /> : mode === 'restricted' ? <ShieldCheck className="size-3" /> : <Users className="size-3" />}{t(`permissions.projects.modes.${mode}`)}</Badge>
-                    <span className="truncate text-[12px] text-muted">{mode === 'restricted' ? t('permissions.projects.bindingCount', { count: project.access.bindings.length }) : t(`permissions.projects.audience.${mode}`)}</span>
+                    <span className="truncate text-[12px] text-muted">{mode === 'restricted' ? (project.access.bindings_redacted ? '' : t('permissions.projects.bindingCount', { count: project.access.bindings.length })) : t(`permissions.projects.audience.${mode}`)}</span>
                     <SyncBadge status={project.sync.status} />
                     {projectAccessEditable ? <Button type="button" size="sm" variant="outline" onClick={() => setEditingProject(project)}>{t('permissions.actions.manage')}</Button> : <span />}
                   </div>
