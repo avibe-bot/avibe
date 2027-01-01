@@ -1304,6 +1304,7 @@ async def test_sleep_expires_ordinary_and_public_grants_without_event_loop_time_
     (429, 'rate_limited', False), (502, 'backend_http_error', False)])
 async def test_heartbeat_refusal_withdraws_but_outage_does_not_renew(reports, monkeypatch, status, code, denied):
     config = _config()
+    config.save()  # A credential refusal is checked against the published binding.
     monkeypatch.setattr(remote_access, 'runtime_status_payload', lambda *args, **kw: {'direct_paths_enabled': True})
     def refuse(*args, **kw):
         raise remote_access.BackendRequestError(status, {'error': code, 'detail': 'fixture'})
