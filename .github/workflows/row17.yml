@@ -273,6 +273,34 @@ jobs:
           path: shots-disk
           if-no-files-found: ignore
           retention-days: 3
+  words:
+    if: contains(github.event.head_commit.message, '[words]')
+    name: Words written before there is a model, ${{ matrix.must }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        must: [before, after]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          set -a; source row17/words.env; set +a; mkdir -p new
+          gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci; W=$(find ci -name '*.whl' | head -1); cp "$W" new/; W="new/$(basename "$W")"
+          sha256sum "$W"
+          if [ "${{ matrix.must }}" = after ] && [ -d row17/over_words ]; then python3 row17/lay_over.py "$W" row17/over_words; fi
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          PYTHONDONTWRITEBYTECODE=1 python3 row17/words_first.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
     name: An import and a disk that is away, ${{ matrix.must }}
