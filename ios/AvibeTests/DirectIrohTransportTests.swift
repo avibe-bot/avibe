@@ -1024,6 +1024,104 @@ final class DirectIrohTransportTests: XCTestCase {
         )
     }
 
+    /// A probe over the relay has a bound of its own: its stream and CONNECT
+    /// cross two legs. A link that is direct from the start keeps the short
+    /// one, and so does every link under an answer that names no relay.
+    func testAProbeThroughTheRelayHasItsOwnBound() async throws {
+        var timing = Harness.patientTiming
+        timing.probeSeconds = 0.05
+        timing.relayProbeSeconds = 5
+
+        // Through the relay: the CONNECT is answered after the short bound
+        // has long passed, and the link is kept.
+        let relayed = Harness(timing: timing)
+        let kept = relayed.makeConnection(answers: [DirectIrohFakeConnection.established])
+        kept.selectedPath = .relay
+        let slow = kept.holdNextOpen()
+        relayed.engine.prepare().connection.resolve(kept)
+        relayed.rendezvous.answer(
+            DirectIrohFixtures.ready(
+                generation: "boot:1", client: relayed.engine.key.endpointID, addresses: [], relay: Self.relayA
+            )
+        )
+        relayed.select()
+        try await eventually("the probe's stream is asked for") { relayed.log.count(of: "open") == 1 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(relayed.log.count(of: "connection.close"), 0)
+        XCTAssertEqual(relayed.reports, [])
+        slow.resolve(())
+        try await eventually("the relayed path is reported") {
+            relayed.reports == [.usable(generation: "boot:1")]
+        }
+        relayed.transport.deselect()
+
+        // Under an answer with a relay, on a connection that is direct
+        // already: the short bound.
+        let direct = Harness(timing: timing)
+        let lost = direct.makeConnection(answers: [DirectIrohFakeConnection.established])
+        lost.selectedPath = .ipv4
+        _ = lost.holdNextOpen()
+        direct.engine.prepare().connection.resolve(lost)
+        direct.rendezvous.answer(
+            DirectIrohFixtures.ready(generation: "boot:1", client: direct.engine.key.endpointID, relay: Self.relayA)
+        )
+        direct.select()
+        try await eventually("the link is closed at the short bound") {
+            direct.log.count(of: "connection.close") == 1
+        }
+        XCTAssertEqual(direct.reports.filter { $0 == .usable(generation: "boot:1") }, [])
+        direct.transport.deselect()
+
+        // No relay in the answer: the short bound, whatever the connection
+        // says of its path.
+        let plain = Harness(timing: timing)
+        let unanswered = plain.makeConnection(answers: [DirectIrohFakeConnection.established])
+        _ = unanswered.holdNextOpen()
+        plain.engine.prepare().connection.resolve(unanswered)
+        plain.rendezvous.answer(DirectIrohFixtures.ready(generation: "boot:1", client: plain.engine.key.endpointID))
+        plain.select()
+        try await eventually("the link is closed at the short bound") {
+            plain.log.count(of: "connection.close") == 1
+        }
+        plain.transport.deselect()
+    }
+
+    /// A relayed link that never answers ends at the relay's bound, not
+    /// before it, and three of them in a row still start the wait.
+    func testARelayedLinkThatNeverAnswersEndsAtItsBoundAndThreeStartTheWait() async throws {
+        var timing = Harness.patientTiming
+        timing.probeSeconds = 0.05
+        timing.relayProbeSeconds = 0.6
+        let harness = Harness(timing: timing)
+        func dial() {
+            let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+            connection.selectedPath = .relay
+            _ = connection.holdNextOpen()
+            harness.engine.prepare().connection.resolve(connection)
+            harness.rendezvous.answer(
+                DirectIrohFixtures.ready(
+                    generation: "boot:1", client: harness.engine.key.endpointID, addresses: [], relay: Self.relayA
+                )
+            )
+        }
+        dial()
+        harness.select()
+        try await eventually("the probe's stream is asked for") { harness.log.count(of: "open") == 1 }
+        // Past the short bound and still open.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
+        try await eventually("the first is closed at the relay's bound") { harness.scheduler.pending == [0.25] }
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
+        dial()
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("the second is closed") { harness.scheduler.pending == [1] }
+        dial()
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.scheduler.pending == [60]
+        }
+    }
+
     func testEachAttemptIsRecordedByFamilyAndTheLivePathIsRead() async throws {
         let harness = Harness()
         // A failed attempt: the endpoint is bound, its own candidates read

@@ -1954,7 +1954,9 @@ final class DirectIrohTransport {
                 try await DirectIrohProbe.run(
                     on: connection,
                     host: host,
-                    within: timing.probeSeconds,
+                    within: timing.probeBound(
+                        relayOffered: offer.relay != nil, selected: connection.selectedPath
+                    ),
                     lease: lease
                 )
             } catch {
@@ -2211,7 +2213,11 @@ final class DirectIrohTransport {
         probeStamp = token
         let connection = session.link.connection
         let host = selection.host
-        let seconds = timing.probeSeconds
+        // Longer while the path is the relay: every probe of a path in use
+        // crosses the same two legs as the dial's.
+        let seconds = timing.probeBound(
+            relayOffered: session.offer.relay != nil, selected: connection.selectedPath
+        )
         // Fixed at the deadline of the lease in force now. It is asked
         // where each of the probe's actions starts, which is after this
         // task was scheduled and after its own awaits. A newer answer does
