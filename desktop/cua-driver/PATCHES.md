@@ -441,3 +441,32 @@ Expected Windows tool-metadata differences from 0001 are `hotkey.description`,
 `idempotent=false`. Packaging must derive its snapshot from actual patched MCP
 `tools/list`; `dump-docs` alone is insufficient. Refresh packaging provenance and
 perform native/signed acceptance in the separate integration before activation.
+
+## macOS managed file picker
+
+`0011-macos-select-file.patch` adds the private `select_file` tool to the
+macOS `mac-file-picker-v1` profile. The macOS desktop v2 policy and snapshot
+stay frozen so old shells and Runtimes can still negotiate that pair. The
+Controller alone publishes the short-lived selection lease next to the
+full-desktop policy. The full-desktop toggle does not grant file selection.
+
+The supported automated path is an AppKit remote Open panel whose client AX
+sheet leads to an Apple-signed service and whose selected AX file reference
+matches the admitted regular file identity. Missing ancestry, unusable AX
+rows, and unsupported picker views keep the manual continuation. The driver's
+successful result verifies the handoff and clearance. App-specific readback
+confirms receipt separately. An ambiguous `AXPress` is never repeated.
+
+The patch also fixes the shared #5844 clearance check to read the dictionary
+value of `kCGSessionOnConsoleKey` from `CGSession.h`. The macro expands to
+`kCGSSessionOnConsoleKey`, and the dictionary must explicitly identify the
+active console and a completed login. The native gate includes tests for
+missing, malformed, and locked session flags.
+
+For an already authorized isolated macOS GUI session, run
+`node desktop/cua-driver/fixtures/select-file.mjs --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT`.
+The parents are test-owned workspace locations. `FILE_PARENT` must be beneath
+a local, non-hidden directory with trusted ancestors. The fixture creates and
+removes its own files, daemon state, and Chrome for Testing profile, enables
+both mock keychain flags, checks two refusals before input, and reads back the
+original HTML input after the genuine native picker closes.

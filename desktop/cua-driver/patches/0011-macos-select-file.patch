@@ -1,0 +1,1632 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
+index d49f226..b311788 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
+@@ -938,7 +938,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
+         // Avibe's reviewable opt-in tools are registered only for its managed
+         // macOS host. They still pass through canonical risk admission.
+         #[cfg(target_os = "macos")]
+-        "get_avibe_desktop_state" | "avibe_desktop_input" => RiskClass::R3,
++        "get_avibe_desktop_state" | "avibe_desktop_input" | "select_file" => RiskClass::R3,
+
+         // External/file side effects or generic compound action surfaces.
+         "get_desktop_state"
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+index 7c678be..c1d7d78 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+@@ -76,6 +76,13 @@ fn desktop_action_coordinator() -> &'static tokio::sync::Mutex<()> {
+     COORDINATOR.get_or_init(|| tokio::sync::Mutex::new(()))
+ }
+
++/// Share the desktop reservation with the macOS file picker worker, which
++/// must retain it even if the transport drops its waiter during cleanup.
++#[cfg(target_os = "macos")]
++pub async fn reserve_desktop_action() -> tokio::sync::MutexGuard<'static, ()> {
++    desktop_action_coordinator().lock().await
++}
++
+ fn active_text_input_pids() -> &'static Mutex<HashSet<i64>> {
+     static ACTIVE: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+     ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+@@ -297,6 +304,8 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
+         #[cfg(target_os = "macos")]
+         "get_avibe_desktop_state" => &["screen.capture", "window.list"],
+         #[cfg(target_os = "macos")]
++        "select_file" => &["accessibility.window_state", "input.keyboard.hotkey"],
++        #[cfg(target_os = "macos")]
+         "avibe_desktop_input" => &[
+             "input.pointer.click",
+             "input.pointer.move",
+@@ -1618,13 +1627,14 @@ impl ToolRegistry {
+         };
+         let start_ms = now_ms();
+         let cursor_event = crate::cursor_events::begin_tool(resolved_name, &args);
+-        // This opt-in has a local, content-free audit. Do not send desktop
+-        // images or literal keystrokes to the generic history/recorder.
+-        let avibe_desktop = matches!(
++        // These managed operations have a content-free host audit. Their
++        // literal keystrokes, file paths and images must stay out of the
++        // generic history, session recorder and picture-in-picture capture.
++        let private_managed_action = matches!(
+             resolved_name,
+-            "get_avibe_desktop_state" | "avibe_desktop_input"
++            "get_avibe_desktop_state" | "avibe_desktop_input" | "select_file"
+         );
+-        let pending_history = (!avibe_desktop)
++        let pending_history = (!private_managed_action)
+             .then(|| self.history.as_ref())
+             .flatten()
+             .and_then(|history| {
+@@ -1634,7 +1644,7 @@ impl ToolRegistry {
+         // Reserve and capture the turn before dispatch so recorded evidence
+         // shows the application immediately before the action changed it.
+         // Exclude session lifecycle calls, including one-shot CLI teardown.
+-        let should_record = !avibe_desktop
++        let should_record = !private_managed_action
+             && !tool.def().read_only
+             && !matches!(
+                 resolved_name,
+@@ -1725,7 +1735,7 @@ impl ToolRegistry {
+         // pid may now start even while result projection and evidence capture
+         // finish for the completed call.
+         drop(_text_input_admission);
+-        if result.action_record.is_none() {
++        if result.action_record.is_none() && resolved_name != "select_file" {
+             if let Some(structured) = result.structured_content.as_ref() {
+                 result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
+                     resolved_name,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+index 2898d55..02e18fd 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+@@ -334,7 +334,7 @@ enum Clearance {
+     Clear,
+ }
+
+-fn active_window_space(window_id: u32) -> Option<u64> {
++pub(super) fn active_window_space(window_id: u32) -> Option<u64> {
+     let query = crate::input::skylight::SpaceQuery::new()?;
+     let current = query.current_space_for_window(window_id)?;
+     query
+@@ -343,14 +343,8 @@ fn active_window_space(window_id: u32) -> Option<u64> {
+         .then_some(current)
+ }
+
+-fn on_unlocked_console() -> bool {
+-    use core_foundation::{
+-        base::{CFGetTypeID, TCFType},
+-        boolean::CFBoolean,
+-        dictionary::{CFDictionary, CFDictionaryRef},
+-        string::CFString,
+-    };
+-    use std::ffi::c_void;
++pub(super) fn on_unlocked_console() -> bool {
++    use core_foundation::{base::TCFType, dictionary::{CFDictionary, CFDictionaryRef}};
+
+     #[link(name = "CoreGraphics", kind = "framework")]
+     extern "C" {
+@@ -361,24 +355,25 @@ fn on_unlocked_console() -> bool {
+     if session.is_null() {
+         return false;
+     }
+-    let dictionary: CFDictionary<*const c_void, *const c_void> =
+-        unsafe { CFDictionary::wrap_under_create_rule(session) };
++    let dictionary = unsafe { CFDictionary::wrap_under_create_rule(session) };
++    unlocked_console_dictionary(&dictionary)
++}
++
++fn unlocked_console_dictionary(dictionary: &core_foundation::dictionary::CFDictionary) -> bool {
++    use core_foundation::{base::{CFGetTypeID, TCFType}, boolean::CFBoolean, string::CFString};
++    use std::ffi::c_void;
++
+     let value = |key: &str| {
+         let key = CFString::new(key);
+-        dictionary
+-            .find(key.as_concrete_TypeRef() as *const c_void)
+-            .map(|value| unsafe {
+-                if value.is_null() {
+-                    return None;
+-                }
+-                if CFGetTypeID(*value) == CFBoolean::type_id() {
+-                    Some(bool::from(CFBoolean::wrap_under_get_rule(*value as _)))
+-                } else {
+-                    None
+-                }
+-            })
++        dictionary.find(key.as_concrete_TypeRef() as *const c_void).map(|value| unsafe {
++            if value.is_null() || CFGetTypeID(*value) != CFBoolean::type_id() {
++                return None;
++            }
++            Some(bool::from(CFBoolean::wrap_under_get_rule(*value as _)))
++        })
+     };
+-    value("kCGSessionOnConsoleKey") == Some(Some(true))
++    // Use the dictionary value of the CGSession.h macro, including the CGS prefix.
++    value("kCGSSessionOnConsoleKey") == Some(Some(true))
+         && value("kCGSessionLoginDoneKey") == Some(Some(true))
+         && matches!(value("CGSSessionScreenIsLocked"), None | Some(Some(false)))
+ }
+@@ -703,3 +698,31 @@ mod tests {
+         .is_none());
+     }
+ }
++
++#[cfg(test)]
++mod console_guard_tests {
++    use super::unlocked_console_dictionary;
++    use core_foundation::{base::{CFType, TCFType}, boolean::CFBoolean, dictionary::CFDictionary,
++        number::CFNumber, string::CFString};
++
++    #[test]
++    fn live_console_requires_explicit_on_console_and_login_without_a_lock() {
++        let on_console = "kCGSSessionOnConsoleKey";
++        let logged_in = "kCGSessionLoginDoneKey";
++        let locked = "CGSSessionScreenIsLocked";
++        let yes = || CFBoolean::true_value().as_CFType();
++        let no = || CFBoolean::false_value().as_CFType();
++        let check = |fields: &[(&str, CFType)]| {
++            let values = fields.iter().map(|(key, value)| (CFString::new(key), value.clone())).collect::<Vec<_>>();
++            unlocked_console_dictionary(&CFDictionary::from_CFType_pairs(&values).into_untyped())
++        };
++        assert!(check(&[(on_console, yes()), (logged_in, yes())]));
++        assert!(check(&[(on_console, yes()), (logged_in, yes()), (locked, no())]));
++        assert!(!check(&[("kCGSessionOnConsoleKey", yes()), (logged_in, yes())]));
++        assert!(!check(&[(on_console, yes())]));
++        assert!(!check(&[(on_console, no()), (logged_in, yes())]));
++        assert!(!check(&[(on_console, CFNumber::from(1).as_CFType()), (logged_in, yes())]));
++        assert!(!check(&[(on_console, yes()), (logged_in, yes()), (locked, yes())]));
++        assert!(!check(&[(on_console, yes()), (logged_in, yes()), (locked, CFNumber::from(0).as_CFType())]));
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
+new file mode 100644
+index 0000000..68416f2
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
+@@ -0,0 +1,522 @@
++//! Private managed operation for one positively attributed macOS file picker.
++
++use super::file_picker_ax::{self as ax, Picker};
++use super::file_picker_policy::{FileIdentity, Lease};
++use crate::ax::bindings::kAXErrorSuccess;
++use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
++use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
++use cua_driver_core::protocol::ToolResult;
++use cua_driver_core::tool::{Tool, ToolDef};
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::path::{Path, PathBuf};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++pub(super) const TOOL: &str = "select_file";
++const OBSERVE_BUDGET: Duration = Duration::from_millis(650);
++const ACTION_BUDGET: Duration = Duration::from_secs(10);
++const CLEANUP_BUDGET: Duration = Duration::from_secs(2);
++const LOCK_BUDGET: Duration = Duration::from_secs(2);
++const PAUSE: Duration = Duration::from_millis(20);
++
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct PickerIdentity {
++    pub(super) sheet_id: u32,
++    pub(super) host_pid: i32,
++    pub(super) host_window_id: u32,
++    pub(super) space_id: u64,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Request {
++    session: String,
++    pid: i32,
++    window_id: u32,
++    path: String,
++    picker: PickerIdentity,
++    file_identity: FileIdentity,
++    policy_revision: String,
++}
++
++impl Request {
++    fn parse(mut args: Value) -> Option<Self> {
++        let object = args.as_object_mut()?;
++        // The dispatcher namespaces `session` for its own state. Only its
++        // transport-retained public label identifies the Controller's lease.
++        let label = object.remove("_public_session_label")?;
++        object.insert("session".into(), label);
++        for internal in [
++            "_session_id",
++            "_transport_session_id",
++            "_session_idle_ttl_ms",
++        ] {
++            object.remove(internal);
++        }
++        let request: Self = serde_json::from_value(args).ok()?;
++        let picker = request.picker;
++        (request.pid > 0
++            && request.window_id > 0
++            && picker.sheet_id > 0
++            && picker.host_pid > 0
++            && picker.host_window_id > 0
++            && picker.space_id > 0
++            && picker.host_pid != request.pid
++            && picker.sheet_id != request.window_id
++            && picker.host_window_id != request.window_id
++            && picker.host_window_id != picker.sheet_id)
++            .then_some(request)
++    }
++
++    fn matched(&self, deadline: Instant) -> Option<Picker> {
++        Picker::read(self.pid, self.window_id, deadline)
++            .filter(|panel| panel.identity == self.picker)
++    }
++
++    fn lease(&self, location: &Path) -> Option<Lease> {
++        Lease::read(location, &self.session, &self.policy_revision)
++    }
++
++    fn picker_windows(&self, goto: Option<[u32; 2]>) -> Vec<u32> {
++        let mut ids = vec![self.picker.sheet_id, self.picker.host_window_id];
++        ids.extend(goto.into_iter().flatten());
++        ids
++    }
++
++    fn cleared(&self, goto: Option<[u32; 2]>, deadline: Instant) -> bool {
++        let ids = self.picker_windows(goto);
++        ax::original_restored(
++            self.pid,
++            self.window_id,
++            self.picker.space_id,
++            &ids,
++            deadline,
++        )
++    }
++}
++
++pub(super) fn managed_policy_path(state: &super::ToolState) -> Option<PathBuf> {
++    let desktop = super::desktop_control::managed_policy_path(state)?;
++    cua_driver_core::policy::configured_managed_policy()
++        .ok()??
++        .is_potentially_listable(TOOL)
++        .then(|| desktop.with_file_name("select-file-policy.json"))
++}
++
++pub(super) fn observe(pid: i32, target: u32, deadline: Instant) -> Option<Value> {
++    let deadline = deadline.min(Instant::now() + OBSERVE_BUDGET);
++    let picker = Picker::read(pid, target, deadline)?;
++    (picker.open_focus(deadline) && picker.visible_regular_item(deadline))
++        .then(|| picker.blocker(pid))
++}
++
++pub(super) struct SelectFileTool {
++    lease_path: PathBuf,
++    // Only one revision can be current. Reject duplicate dispatch within that
++    // lease even if a failed attempt leaves the same panel and IDs in place.
++    last_attempt: std::sync::Arc<Mutex<Option<String>>>,
++}
++
++impl SelectFileTool {
++    pub(super) fn new(lease_path: PathBuf) -> Self {
++        Self {
++            lease_path,
++            last_attempt: Default::default(),
++        }
++    }
++}
++
++#[async_trait::async_trait]
++impl Tool for SelectFileTool {
++    fn def(&self) -> &ToolDef {
++        static DEF: OnceLock<ToolDef> = OnceLock::new();
++        DEF.get_or_init(|| ToolDef {
++            name: TOOL.into(),
++            description: "Select one authorized local file in a verified macOS Open picker. A private Controller lease is required.".into(),
++            input_schema: json!({"type":"object", "additionalProperties":false,
++                "required":["session","pid","window_id","path","picker","file_identity","policy_revision"],
++                "properties":{
++                    "session":{"type":"string","minLength":1,"maxLength":256},
++                    "pid":{"type":"integer","minimum":1},
++                    "window_id":{"type":"integer","minimum":1},
++                    "path":{"type":"string","minLength":2},
++                    "picker":{"type":"object","additionalProperties":false,
++                        "required":["sheet_id","host_pid","host_window_id","space_id"],"properties":{
++                        "sheet_id":{"type":"integer","minimum":1},"host_pid":{"type":"integer","minimum":1},
++                        "host_window_id":{"type":"integer","minimum":1},"space_id":{"type":"integer","minimum":1}}},
++                    "file_identity":{"type":"object","additionalProperties":false,"required":["device","inode"],
++                        "properties":{"device":{"type":"string","pattern":"^[0-9]+$"},"inode":{"type":"string","pattern":"^[0-9]+$"}}},
++                    "policy_revision":{"type":"string","minLength":1,"maxLength":128}
++                }}),
++            read_only: false, destructive: true, idempotent: false, open_world: true,
++        })
++    }
++
++    async fn invoke(&self, args: Value) -> ToolResult {
++        let Some(request) = Request::parse(args) else {
++            return refusal("invalid_arguments", "admission", false, Some(false), None);
++        };
++        let Ok(reservation) =
++            tokio::time::timeout(LOCK_BUDGET, cua_driver_core::tool::reserve_desktop_action())
++                .await
++        else {
++            return refusal("select_file_busy", "admission", false, Some(false), None);
++        };
++        let path = self.lease_path.clone();
++        let last_attempt = self.last_attempt.clone();
++        // The reservation belongs to the worker through cleanup. Dropping a
++        // transport's JoinHandle cannot expose a running or settling action.
++        tokio::task::spawn_blocking(move || {
++            let _reservation = reservation;
++            transaction(&request, &path, &last_attempt)
++        })
++        .await
++        .unwrap_or_else(|_| refusal("select_file_worker_failed", "unknown", true, None, None))
++    }
++}
++
++fn refusal(
++    code: &str,
++    stage: &str,
++    dispatched: bool,
++    committed: Option<bool>,
++    closed: Option<bool>,
++) -> ToolResult {
++    ToolResult::error("The managed file picker transaction could not be verified.").with_structured(json!({
++        "code":code,"stage":stage,"dispatched":dispatched,"committed":committed,"panel_closed":closed,
++    }))
++}
++
++fn wait<T>(deadline: Instant, mut read: impl FnMut() -> Option<T>) -> Option<T> {
++    while Instant::now() < deadline {
++        if let Some(result) = read() {
++            return Some(result);
++        }
++        std::thread::sleep(PAUSE.min(deadline.saturating_duration_since(Instant::now())));
++    }
++    None
++}
++
++fn transaction(request: &Request, path: &Path, last_attempt: &Mutex<Option<String>>) -> ToolResult {
++    let deadline = Instant::now() + ACTION_BUDGET;
++    let rejected = |code| refusal(code, "admission", false, Some(false), None);
++    let Some(lease) = request.lease(path) else {
++        return rejected("select_file_lease_invalid");
++    };
++    let Some(_pinned_file) = lease.open_file(&request.path, &request.file_identity) else {
++        return rejected("select_file_path_refused");
++    };
++    if !crate::permissions::current_status().all_granted() || !can_post() {
++        return rejected("select_file_permissions_required");
++    }
++    let Some(panel) = request.matched(deadline) else {
++        return rejected("select_file_picker_unverified");
++    };
++    if !panel.open_focus(deadline) || !panel.visible_regular_item(deadline) {
++        return rejected("select_file_picker_unverified");
++    }
++    {
++        let Ok(mut last) = last_attempt.lock() else {
++            return rejected("select_file_worker_failed");
++        };
++        if last.as_deref() == Some(&request.policy_revision) {
++            return rejected("select_file_lease_used");
++        }
++        *last = Some(request.policy_revision.clone());
++    }
++
++    let mut dispatched = false;
++    let mut goto_ids = None;
++    let current_lease = || request.lease(path).is_some_and(|active| active == lease);
++    if !send_keys(
++        &[
++            (55, CGEventFlags::CGEventFlagCommand),
++            (56, CGEventFlags::CGEventFlagShift),
++            (5, CGEventFlags::empty()),
++        ],
++        &mut dispatched,
++        || {
++            request
++                .matched(deadline)
++                .is_some_and(|panel| panel.open_focus(deadline))
++                && current_lease()
++        },
++    ) {
++        return precommit_failure(request, goto_ids, dispatched, "shortcut");
++    }
++    let goto = |deadline| {
++        request
++            .matched(deadline)
++            .and_then(|panel| panel.go_to(request.pid, deadline))
++    };
++    let phase = || (Instant::now() + Duration::from_secs(2)).min(deadline);
++    let Some(nested) = wait(phase(), || goto(deadline)) else {
++        return precommit_failure(request, goto_ids, dispatched, "goto_focus");
++    };
++    goto_ids = Some(nested.ids);
++    if !current_lease() || !nested.set_path(&request.path, deadline) {
++        return precommit_failure(request, goto_ids, dispatched, "set_path");
++    }
++    if !send_keys(&[(36, CGEventFlags::empty())], &mut dispatched, || {
++        goto(deadline).is_some_and(|current| {
++            current.ids == nested.ids && current.has_path(&request.path, deadline)
++        }) && current_lease()
++    }) {
++        return precommit_failure(request, goto_ids, dispatched, "navigate");
++    }
++    let Some((panel, selected)) = wait(phase(), || {
++        if !ax::windows_gone(&nested.ids) {
++            return None;
++        }
++        let panel = request.matched(deadline)?;
++        if !panel.open_focus(deadline) {
++            return None;
++        }
++        let selected = panel.selected_file(deadline)?;
++        Some((panel, selected))
++    }) else {
++        return precommit_failure(request, goto_ids, dispatched, "selection_readback");
++    };
++    // Open commits the OS selection by pathname. Verify both the AX file
++    // reference and the original path against the pinned identity immediately
++    // before committing. The final check cannot lock out same-UID replacement.
++    let admitted = selected
++        .to_str()
++        .is_some_and(|selected| lease.open_file(selected, &request.file_identity).is_some())
++        && lease
++            .open_file(&request.path, &request.file_identity)
++            .is_some()
++        && panel.selected_file(deadline).as_ref() == Some(&selected)
++        && panel.open_focus(deadline)
++        && current_lease()
++        && Instant::now() < deadline;
++    if !admitted {
++        return precommit_failure(request, goto_ids, dispatched, "before_open");
++    }
++    // Once AXPress is attempted (including an AX error/timeout), do not cancel
++    // or resend. The app may have received its file before the reply was lost.
++    let Some(acknowledgment) = panel.press_open(deadline) else {
++        return precommit_failure(request, goto_ids, dispatched, "before_open");
++    };
++    let clearance = Instant::now() + CLEANUP_BUDGET;
++    let restored = wait(clearance, || {
++        request.cleared(goto_ids, clearance).then_some(())
++    })
++    .is_some();
++    if acknowledgment != kAXErrorSuccess || !restored {
++        let closed = restored || ax::windows_gone(&request.picker_windows(goto_ids));
++        let mut result = refusal(
++            "select_file_commit_unknown",
++            if acknowledgment == kAXErrorSuccess {
++                "clearance"
++            } else {
++                "open"
++            },
++            true,
++            None,
++            closed.then_some(true),
++        );
++        if let Some(wire) = result.structured_content.as_mut() {
++            wire["detail"] = json!({"ax_error": acknowledgment});
++        }
++        return result;
++    }
++    ToolResult::text("The Open panel handed the file to the app. Application readback is still required.")
++        .with_structured(json!({"status":"handoff_unverified","effect":"unverifiable","committed":true,"panel_closed":true}))
++}
++
++fn precommit_failure(
++    request: &Request,
++    mut goto_ids: Option<[u32; 2]>,
++    dispatched: bool,
++    stage: &str,
++) -> ToolResult {
++    let cleaned = if dispatched {
++        let deadline = Instant::now() + CLEANUP_BUDGET;
++        let mut panel = request.matched(deadline);
++        if let Some(nested) = panel
++            .as_ref()
++            .and_then(|panel| panel.go_to(request.pid, deadline))
++        {
++            if goto_ids.is_some_and(|known| known != nested.ids) {
++                return refusal("select_file_picker_changed", stage, true, Some(false), None);
++            }
++            goto_ids = Some(nested.ids);
++            let mut cleanup_input = false;
++            if !send_keys(&[(53, CGEventFlags::empty())], &mut cleanup_input, || {
++                request
++                    .matched(deadline)
++                    .and_then(|panel| panel.go_to(request.pid, deadline))
++                    .is_some_and(|current| current.ids == nested.ids)
++            }) {
++                return refusal(
++                    "select_file_cleanup_unverified",
++                    stage,
++                    true,
++                    Some(false),
++                    None,
++                );
++            }
++            panel = wait(deadline, || {
++                ax::windows_gone(&nested.ids)
++                    .then(|| request.matched(deadline))
++                    .flatten()
++                    .filter(|same| same.open_focus(deadline))
++            });
++        }
++        let safe = panel.is_some_and(|panel| {
++            goto_ids.is_none_or(|ids| ax::windows_gone(&ids))
++                && panel.open_focus(deadline)
++                && panel.cancel(deadline)
++        });
++        safe && wait(deadline, || {
++            request.cleared(goto_ids, deadline).then_some(())
++        })
++        .is_some()
++    } else {
++        false
++    };
++    let code = if dispatched && !cleaned {
++        "select_file_cleanup_unverified"
++    } else {
++        "select_file_not_committed"
++    };
++    refusal(
++        code,
++        stage,
++        dispatched,
++        Some(false),
++        cleaned.then_some(true),
++    )
++}
++
++#[link(name = "CoreGraphics", kind = "framework")]
++extern "C" {
++    fn CGPreflightPostEventAccess() -> bool;
++    fn CGEventSourceFlagsState(state: i32) -> u64;
++    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
++}
++
++fn can_post() -> bool {
++    unsafe { CGPreflightPostEventAccess() }
++}
++
++// Allocate every down/up before posting. Once a down is emitted its paired
++// release must run even after revocation or a focus transition.
++struct Keys {
++    events: Vec<(CGEvent, CGEvent)>,
++    held: usize,
++}
++
++impl Drop for Keys {
++    fn drop(&mut self) {
++        for (_, release) in self.events[..self.held].iter().rev() {
++            release.post(CGEventTapLocation::HID);
++        }
++    }
++}
++
++fn send_keys(
++    keys: &[(u16, CGEventFlags)],
++    dispatched: &mut bool,
++    mut admissible: impl FnMut() -> bool,
++) -> bool {
++    let hid = CGEventSourceStateID::HIDSystemState;
++    let mods = CGEventFlags::CGEventFlagCommand
++        | CGEventFlags::CGEventFlagShift
++        | CGEventFlags::CGEventFlagControl
++        | CGEventFlags::CGEventFlagAlternate
++        | CGEventFlags::CGEventFlagSecondaryFn;
++    if !can_post()
++        || unsafe { CGEventSourceFlagsState(hid as i32) } & mods.bits() != 0
++        || keys
++            .iter()
++            .any(|(code, _)| unsafe { CGEventSourceKeyState(hid as i32, *code) })
++    {
++        return false;
++    }
++    let Ok(source) = CGEventSource::new(hid) else {
++        return false;
++    };
++    let mut seq = Keys {
++        events: Vec::with_capacity(keys.len()),
++        held: 0,
++    };
++    let mut flags = CGEventFlags::empty();
++    for &(code, modifier) in keys {
++        let Ok(down) = CGEvent::new_keyboard_event(source.clone(), code, true) else {
++            return false;
++        };
++        let Ok(up) = CGEvent::new_keyboard_event(source.clone(), code, false) else {
++            return false;
++        };
++        up.set_flags(flags);
++        flags.insert(modifier);
++        down.set_flags(flags);
++        seq.events.push((down, up));
++    }
++    for i in 0..seq.events.len() {
++        if !admissible() {
++            return false;
++        }
++        *dispatched = true;
++        seq.events[i].0.post(CGEventTapLocation::HID);
++        seq.held += 1;
++        std::thread::sleep(Duration::from_millis(8));
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn native_arguments() -> Value {
++        json!({"session":"private-scope:fixture", "_session_id":"private-scope:fixture", "_public_session_label":"fixture",
++            "pid":123,"window_id":456,"path":"/fixture/陶陶.txt", "policy_revision":"fixture-revision",
++            "picker":{"sheet_id":457,"host_pid":789,"host_window_id":458,"space_id":1},
++            "file_identity":{"device":"1234","inode":"5678"}})
++    }
++
++    #[test]
++    fn request_uses_the_public_bound_session_and_rejects_unproven_wire_shapes() {
++        assert_eq!(
++            Request::parse(native_arguments()).unwrap().session,
++            "fixture"
++        );
++        let cases = [
++            ("/picker/host_pid", json!(123)),
++            ("/picker/host_window_id", json!(457)),
++            ("/picker/space_id", json!(0)),
++            ("/file_identity/inode", json!(5678)),
++        ];
++        for (pointer, value) in cases {
++            let mut args = native_arguments();
++            *args.pointer_mut(pointer).unwrap() = value;
++            assert!(Request::parse(args).is_none(), "{pointer}");
++        }
++        let mut args = native_arguments();
++        args["picker"]["unexpected"] = json!(true);
++        assert!(Request::parse(args).is_none());
++    }
++
++    #[test]
++    fn valid_looking_tool_request_with_no_controller_lease_stops_before_input() {
++        let state = tempfile::tempdir().unwrap();
++        let request = Request::parse(native_arguments()).unwrap();
++        let result = transaction(
++            &request,
++            &state.path().join("missing.json"),
++            &Mutex::default(),
++        );
++        assert_eq!(
++            result.structured_content.unwrap(),
++            json!({
++                "code":"select_file_lease_invalid", "stage":"admission", "dispatched":false,
++                "committed":false, "panel_closed":null,
++            })
++        );
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs
+new file mode 100644
+index 0000000..4c4f826
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs
+@@ -0,0 +1,521 @@
++//! Correlate the two halves of AppKit's remote Open panel without using titles
++//! or window geometry as identity. The foreign service's AXWindows may be empty.
++
++use super::dialog_evidence::{active_window_space, on_unlocked_console};
++use super::file_picker::PickerIdentity;
++use crate::ax::bindings::*;
++use crate::windows::{self, WindowInfo};
++use core_foundation::base::{CFEqual, CFRelease, CFType, CFTypeRef, TCFType};
++use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
++use core_foundation::number::CFNumber;
++use core_foundation::string::{CFString, CFStringRef};
++use core_foundation::url::{CFURLCreateFilePathURL, CFURLHasDirectoryPath, CFURL};
++use std::path::PathBuf;
++use std::ptr;
++use std::time::{Duration, Instant};
++
++const AX_TIMEOUT: Duration = Duration::from_millis(75);
++const PANEL_SERVICE_REQUIREMENT: &str =
++    "anchor apple and identifier \"com.apple.appkit.xpc.openAndSavePanelService\"";
++
++#[link(name = "Security", kind = "framework")]
++extern "C" {
++    static kSecGuestAttributePid: CFStringRef;
++    fn SecCodeCopyGuestWithAttributes(
++        host: CFTypeRef,
++        attributes: CFDictionaryRef,
++        flags: u32,
++        guest: *mut CFTypeRef,
++    ) -> i32;
++    fn SecRequirementCreateWithString(
++        requirement: CFStringRef,
++        flags: u32,
++        result: *mut CFTypeRef,
++    ) -> i32;
++    fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> i32;
++}
++
++fn apple_panel_service(pid: i32) -> bool {
++    // Check the running process code object; a matching name or an Apple
++    // executable at some path on disk does not authenticate this CG owner.
++    unsafe {
++        let key: CFString = TCFType::wrap_under_get_rule(kSecGuestAttributePid);
++        let attrs = CFDictionary::from_CFType_pairs(&[(key, CFNumber::from(pid))]);
++        let mut code = ptr::null();
++        if SecCodeCopyGuestWithAttributes(ptr::null(), attrs.as_concrete_TypeRef(), 0, &mut code)
++            != 0
++            || code.is_null()
++        {
++            return false;
++        }
++        let code: CFType = TCFType::wrap_under_create_rule(code);
++        let mut requirement = ptr::null();
++        let expression = CFString::new(PANEL_SERVICE_REQUIREMENT);
++        if SecRequirementCreateWithString(expression.as_concrete_TypeRef(), 0, &mut requirement)
++            != 0
++            || requirement.is_null()
++        {
++            return false;
++        }
++        let requirement: CFType = TCFType::wrap_under_create_rule(requirement);
++        SecCodeCheckValidity(code.as_CFTypeRef(), 0, requirement.as_CFTypeRef()) == 0
++    }
++}
++
++struct Ax(AXUIElementRef);
++
++impl Drop for Ax {
++    fn drop(&mut self) {
++        unsafe { CFRelease(self.0.cast()) };
++    }
++}
++
++impl Ax {
++    fn new(raw: AXUIElementRef) -> Option<Self> {
++        (!raw.is_null()).then(|| Self(raw))
++    }
++
++    fn application(pid: i32) -> Option<Self> {
++        Self::new(unsafe { AXUIElementCreateApplication(pid) })
++    }
++
++    fn bounded(&self, deadline: Instant) -> bool {
++        self.set_timeout(deadline, AX_TIMEOUT)
++    }
++
++    fn set_timeout(&self, deadline: Instant, cap: Duration) -> bool {
++        let remaining = deadline.saturating_duration_since(Instant::now()).min(cap);
++        !remaining.is_zero()
++            && unsafe {
++                AXUIElementSetMessagingTimeout(self.0, remaining.as_secs_f32()) == kAXErrorSuccess
++            }
++    }
++
++    fn node(&self, attr: &str, deadline: Instant) -> Option<Self> {
++        if !self.bounded(deadline) {
++            return None;
++        }
++        Self::new(unsafe { copy_element_attr(self.0, attr)? })
++    }
++
++    fn list(&self, attr: &str, cap: usize, deadline: Instant) -> Option<Vec<Self>> {
++        if !self.bounded(deadline) {
++            return None;
++        }
++        let (refs, facts) = unsafe { copy_element_list_diagnosed(self.0, attr, cap) };
++        let children = refs.into_iter().filter_map(Self::new).collect::<Vec<_>>();
++        matches!(facts.status.as_str(), "ok" | "empty").then_some(children)
++    }
++
++    fn text(&self, attr: &str, deadline: Instant) -> Option<String> {
++        self.bounded(deadline)
++            .then(|| unsafe { copy_string_attr(self.0, attr) })
++            .flatten()
++    }
++
++    fn flag(&self, attr: &str, deadline: Instant) -> bool {
++        self.bounded(deadline) && unsafe { copy_bool_attr(self.0, attr) == Some(true) }
++    }
++
++    fn is(&self, role: &str, id: &str, deadline: Instant) -> bool {
++        self.text("AXRole", deadline).as_deref() == Some(role)
++            && self.text("AXIdentifier", deadline).as_deref() == Some(id)
++    }
++
++    fn has_parent(&self, parent: &Self, deadline: Instant) -> bool {
++        self.node("AXParent", deadline)
++            .is_some_and(|node| node.same(parent))
++    }
++
++    fn window(&self, deadline: Instant) -> Option<u32> {
++        self.bounded(deadline)
++            .then(|| unsafe { ax_get_window_id(self.0) })
++            .flatten()
++    }
++
++    fn pid(&self) -> Option<i32> {
++        let mut pid = 0;
++        (unsafe { AXUIElementGetPid(self.0, &mut pid) } == kAXErrorSuccess && pid > 0)
++            .then_some(pid)
++    }
++
++    fn same(&self, other: &Self) -> bool {
++        unsafe { CFEqual(self.0.cast(), other.0.cast()) != 0 }
++    }
++
++    fn url(&self, deadline: Instant) -> Option<CFURL> {
++        if !self.bounded(deadline) {
++            return None;
++        }
++        let mut raw: CFTypeRef = ptr::null();
++        let name = CFString::new("AXURL");
++        let status =
++            unsafe { AXUIElementCopyAttributeValue(self.0, name.as_concrete_TypeRef(), &mut raw) };
++        if status != kAXErrorSuccess || raw.is_null() {
++            return None;
++        }
++        let wrapped: CFType = unsafe { TCFType::wrap_under_create_rule(raw) };
++        wrapped.downcast::<CFURL>()
++    }
++
++    fn action(&self, action: &str, deadline: Instant) -> bool {
++        self.bounded(deadline) && unsafe { perform_action(self.0, action) == kAXErrorSuccess }
++    }
++}
++
++fn unique<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
++    let mut items = items.into_iter();
++    let value = items.next()?;
++    items.next().is_none().then_some(value)
++}
++
++fn record(scene: &[WindowInfo], id: u32) -> Option<&WindowInfo> {
++    (id > 0)
++        .then(|| unique(scene.iter().filter(|row| row.window_id == id)))
++        .flatten()
++}
++
++fn trusted_console(pid: i32, target: u32, space: u64) -> bool {
++    on_unlocked_console()
++        && crate::apps::frontmost_pid() == Some(pid)
++        && active_window_space(target) == Some(space)
++}
++
++fn original(app: &Ax, pid: i32, window: u32, deadline: Instant) -> Option<Ax> {
++    unique(
++        app.list("AXWindows", 48, deadline)?
++            .into_iter()
++            .filter(|ax| {
++                ax.pid() == Some(pid)
++                    && ax.window(deadline) == Some(window)
++                    && ax.text("AXRole", deadline).as_deref() == Some("AXWindow")
++            }),
++    )
++}
++
++pub(super) struct Picker {
++    pub(super) identity: PickerIdentity,
++    owner: String,
++    app: Ax,
++    sheet: Ax,
++    host_app: Ax,
++    host_panel: Ax,
++    list: Ax,
++    ok: Ax,
++    cancel: Ax,
++}
++
++impl Picker {
++    pub(super) fn read(pid: i32, target: u32, deadline: Instant) -> Option<Self> {
++        if pid <= 0 || target == 0 || Instant::now() >= deadline {
++            return None;
++        }
++        let space_id = active_window_space(target).filter(|id| *id > 0)?;
++        if !trusted_console(pid, target, space_id) {
++            return None;
++        }
++        let scene = windows::all_windows_any_layer();
++        let client = record(&scene, target)?;
++        if client.pid != pid || !client.is_on_screen {
++            return None;
++        }
++        let app = Ax::application(pid)?;
++        let original = original(&app, pid, target, deadline)?;
++        let sheet = unique(
++            original
++                .list("AXChildren", 64, deadline)?
++                .into_iter()
++                .filter(|ax| ax.text("AXRole", deadline).as_deref() == Some("AXSheet")),
++        )?;
++        let sheet_id = sheet.window(deadline)?;
++        let sheet_record = record(&scene, sheet_id)?;
++        if sheet_id == target
++            || sheet_record.pid != pid
++            || !sheet_record.is_on_screen
++            || sheet.pid() != Some(pid)
++            || !sheet.is("AXSheet", "open-panel", deadline)
++            || !sheet.has_parent(&original, deadline)
++            || !sheet.node("AXWindow", deadline)?.same(&original)
++        {
++            return None;
++        }
++        let group = unique(
++            sheet
++                .list("AXChildren", 12, deadline)?
++                .into_iter()
++                .filter(|ax| ax.text("AXRole", deadline).as_deref() == Some("AXSplitGroup")),
++        )?;
++        let host_window_id = group.window(deadline)?;
++        let backing = record(&scene, host_window_id)?;
++        let host_pid = backing.pid;
++        if host_pid <= 0
++            || host_pid == pid
++            || host_window_id == target
++            || host_window_id == sheet_id
++            || group.pid() != Some(pid)
++            || !group.has_parent(&sheet, deadline)
++            || !apple_panel_service(host_pid)
++        {
++            return None;
++        }
++        let children = group.list("AXChildren", 32, deadline)?;
++        let bridge = unique(children.iter().filter(|ax| {
++            ax.pid() == Some(host_pid)
++                && ax.window(deadline) == Some(host_window_id)
++                && ax.has_parent(&group, deadline)
++        }))?;
++        let host_panel = bridge.node("AXWindow", deadline)?;
++        if host_panel.window(deadline) != Some(host_window_id)
++            || !bridge
++                .node("AXTopLevelUIElement", deadline)?
++                .same(&host_panel)
++            || !host_panel.is("AXWindow", "OpenPanel", deadline)
++            || host_panel.text("AXSubrole", deadline).as_deref() != Some("AXSystemDialog")
++        {
++            return None;
++        }
++        let host_app = Ax::application(host_pid)?;
++        let mut buttons = children
++            .into_iter()
++            .filter(|ax| {
++                ax.text("AXRole", deadline).as_deref() == Some("AXButton")
++                    && ax.window(deadline) == Some(host_window_id)
++                    && ax.has_parent(&group, deadline)
++            })
++            .collect::<Vec<_>>();
++        let ok = take_button(&mut buttons, "OKButton", deadline)?;
++        let cancel = take_button(&mut buttons, "CancelButton", deadline)?;
++        let content = unique(
++            group
++                .list("AXChildren", 32, deadline)?
++                .into_iter()
++                .filter(|ax| {
++                    ax.text("AXRole", deadline).as_deref() == Some("AXSplitGroup")
++                        && ax.has_parent(&group, deadline)
++                }),
++        )?;
++        let list = unique(
++            content
++                .list("AXChildren", 16, deadline)?
++                .into_iter()
++                .filter(|ax| {
++                    ax.text("AXRole", deadline).as_deref() == Some("AXScrollArea")
++                        && ax.has_parent(&content, deadline)
++                })
++                .filter_map(|scroll| {
++                    unique(
++                        scroll
++                            .list("AXChildren", 16, deadline)?
++                            .into_iter()
++                            .filter(|ax| {
++                                ax.is("AXOutline", "ListView", deadline)
++                                    && ax.has_parent(&scroll, deadline)
++                                    && ax.window(deadline) == Some(host_window_id)
++                            }),
++                    )
++                }),
++        )?;
++        if Instant::now() >= deadline {
++            return None;
++        }
++        Some(Self {
++            identity: PickerIdentity {
++                sheet_id,
++                host_pid,
++                host_window_id,
++                space_id,
++            },
++            owner: client.app_name.clone(),
++            app,
++            sheet,
++            host_app,
++            host_panel,
++            list,
++            ok,
++            cancel,
++        })
++    }
++
++    pub(super) fn blocker(&self, pid: i32) -> serde_json::Value {
++        serde_json::json!({"kind":"app_dialog", "owner": self.owner, "title":null,
++            "buttons":null, "screenshot":null, "next_action":"human_action_required",
++            "identity":{"pid":pid, "window_id":self.identity.sheet_id,"space_id":self.identity.space_id},
++            "file_picker":self.identity})
++    }
++
++    pub(super) fn open_focus(&self, deadline: Instant) -> bool {
++        self.app
++            .node("AXFocusedWindow", deadline)
++            .is_some_and(|ax| ax.same(&self.sheet))
++            && self
++                .host_app
++                .node("AXFocusedWindow", deadline)
++                .is_some_and(|ax| ax.same(&self.host_panel))
++    }
++
++    pub(super) fn visible_regular_item(&self, deadline: Instant) -> bool {
++        self.list
++            .list("AXVisibleRows", 64, deadline)
++            .or_else(|| self.list.list("AXRows", 64, deadline))
++            .is_some_and(|rows| rows.iter().any(|row| self.row_url(row, deadline).is_some()))
++    }
++
++    fn row_url(&self, row: &Ax, deadline: Instant) -> Option<CFURL> {
++        if !row.has_parent(&self.list, deadline)
++            || row.window(deadline) != Some(self.identity.host_window_id)
++        {
++            return None;
++        }
++        let urls = row
++            .list("AXChildren", 12, deadline)?
++            .into_iter()
++            .filter(|cell| cell.has_parent(row, deadline))
++            .filter_map(|cell| {
++                unique(
++                    cell.list("AXChildren", 12, deadline)?
++                        .into_iter()
++                        .filter(|label| {
++                            label.text("AXRole", deadline).as_deref() == Some("AXTextField")
++                                && label.flag("AXEnabled", deadline)
++                                && label.has_parent(&cell, deadline)
++                        })
++                        .filter_map(|label| label.url(deadline)),
++                )
++            });
++        let url = unique(urls)?;
++        let is_local_file = url.get_string().to_string().starts_with("file:///")
++            && unsafe { CFURLHasDirectoryPath(url.as_concrete_TypeRef()) == 0 };
++        is_local_file.then_some(url)
++    }
++
++    pub(super) fn selected_file(&self, deadline: Instant) -> Option<PathBuf> {
++        if !self.ok.flag("AXEnabled", deadline) {
++            return None;
++        }
++        let row = unique(self.list.list("AXSelectedRows", 2, deadline)?)?;
++        if !row.flag("AXSelected", deadline) {
++            return None;
++        }
++        let url = self.row_url(&row, deadline)?;
++        let path = unsafe {
++            CFURLCreateFilePathURL(ptr::null(), url.as_concrete_TypeRef(), ptr::null_mut())
++        };
++        if path.is_null() {
++            return None;
++        }
++        let path: CFURL = unsafe { TCFType::wrap_under_create_rule(path) };
++        path.to_path()
++    }
++
++    pub(super) fn press_open(&self, deadline: Instant) -> Option<AXError> {
++        // AppKit may run the remote modal completion handler before returning
++        // from AXPress. Give this one commit call its own bounded reply budget.
++        self.ok
++            .set_timeout(deadline, Duration::from_millis(850))
++            .then(|| unsafe { perform_action(self.ok.0, "AXPress") })
++    }
++
++    pub(super) fn cancel(&self, deadline: Instant) -> bool {
++        self.cancel.flag("AXEnabled", deadline) && self.cancel.action("AXPress", deadline)
++    }
++
++    pub(super) fn go_to(&self, pid: i32, deadline: Instant) -> Option<GoTo> {
++        let client = self.app.node("AXFocusedWindow", deadline)?;
++        let host = self.host_app.node("AXFocusedWindow", deadline)?;
++        let client_id = client.window(deadline)?;
++        let host_id = host.window(deadline)?;
++        if client_id == host_id
++            || [self.identity.sheet_id, self.identity.host_window_id].contains(&client_id)
++            || [self.identity.sheet_id, self.identity.host_window_id].contains(&host_id)
++            || !client.is("AXSheet", "GoToWindow", deadline)
++            || !client.has_parent(&self.sheet, deadline)
++            || host.text("AXIdentifier", deadline).as_deref() != Some("GoToWindow")
++            || !host.has_parent(&self.host_panel, deadline)
++        {
++            return None;
++        }
++        let scene = windows::all_windows_any_layer();
++        if !record(&scene, client_id).is_some_and(|item| item.pid == pid && item.is_on_screen)
++            || record(&scene, host_id)?.pid != self.identity.host_pid
++        {
++            return None;
++        }
++        let field = self.app.node("AXFocusedUIElement", deadline)?;
++        let host_field = self.host_app.node("AXFocusedUIElement", deadline)?;
++        if !field.is("AXTextField", "PathTextField", deadline)
++            || !field.has_parent(&client, deadline)
++            || !host_field.is("AXTextField", "PathTextField", deadline)
++            || !(host_field.same(&field) || host_field.has_parent(&host, deadline))
++        {
++            return None;
++        }
++        Some(GoTo {
++            ids: [client_id, host_id],
++            field,
++        })
++    }
++}
++
++fn take_button(buttons: &mut Vec<Ax>, name: &str, deadline: Instant) -> Option<Ax> {
++    let pos = unique(buttons.iter().enumerate().filter_map(|(index, ax)| {
++        (ax.text("AXIdentifier", deadline).as_deref() == Some(name)).then_some(index)
++    }))?;
++    let button = buttons.swap_remove(pos);
++    (button.bounded(deadline)
++        && unsafe {
++            copy_action_names(button.0)
++                .iter()
++                .any(|action| action == "AXPress")
++        })
++    .then_some(button)
++}
++
++pub(super) struct GoTo {
++    pub(super) ids: [u32; 2],
++    field: Ax,
++}
++
++impl GoTo {
++    pub(super) fn set_path(&self, path: &str, deadline: Instant) -> bool {
++        self.field.bounded(deadline)
++            && unsafe { set_string_attr(self.field.0, "AXValue", path) == kAXErrorSuccess }
++    }
++
++    pub(super) fn has_path(&self, path: &str, deadline: Instant) -> bool {
++        self.field.text("AXValue", deadline).as_deref() == Some(path)
++    }
++}
++
++pub(super) fn original_restored(
++    pid: i32,
++    window: u32,
++    space: u64,
++    ids: &[u32],
++    deadline: Instant,
++) -> bool {
++    let scene = windows::all_windows_any_layer();
++    record(&scene, window).is_some_and(|item| item.pid == pid && item.is_on_screen)
++        && ids
++            .iter()
++            .all(|id| scene.iter().all(|item| item.window_id != *id))
++        && trusted_console(pid, window, space)
++        && Ax::application(pid).is_some_and(|app| {
++            original(&app, pid, window, deadline).is_some_and(|original| {
++                app.node("AXFocusedWindow", deadline)
++                    .is_some_and(|focused| focused.same(&original))
++                    && original
++                        .list("AXChildren", 64, deadline)
++                        .is_some_and(|children| {
++                            children.iter().all(|ax| {
++                                ax.text("AXRole", deadline)
++                                    .is_some_and(|role| role != "AXSheet")
++                            })
++                        })
++            })
++        })
++}
++
++pub(super) fn windows_gone(ids: &[u32]) -> bool {
++    let scene = windows::all_windows_any_layer();
++    !scene.is_empty() && scene.iter().all(|row| !ids.contains(&row.window_id))
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs
+new file mode 100644
+index 0000000..ce9faaa
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs
+@@ -0,0 +1,317 @@
++//! The Controller's private one-operation authorization and the file it pins.
++
++use serde::Deserialize;
++use std::ffi::CString;
++use std::fs::{self, File, Metadata, OpenOptions};
++use std::io::{self, Read};
++use std::os::fd::{AsRawFd, FromRawFd};
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
++use std::path::Path;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++const POLICY_LIMIT: u64 = 64 * 1024;
++const LEASE_LIMIT_MS: u128 = 120_000;
++const NO_FOLLOW: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
++
++#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct FileIdentity {
++    device: String,
++    inode: String,
++}
++
++impl FileIdentity {
++    fn matches(&self, stat: &Metadata) -> bool {
++        self.device == stat.dev().to_string() && self.inode == stat.ino().to_string()
++    }
++}
++
++#[derive(Deserialize, Eq, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Lease {
++    version: u32,
++    configuration_path: String,
++    configuration_stamp: [i128; 7],
++    revision: String,
++    session: String,
++    expires_at_unix_ms: u64,
++    allowed_roots: Vec<String>,
++    denied_roots: Vec<String>,
++}
++
++impl Lease {
++    pub(super) fn read(location: &Path, session: &str, revision: &str) -> Option<Self> {
++        let file = OpenOptions::new()
++            .read(true)
++            .custom_flags(NO_FOLLOW)
++            .open(location)
++            .ok()?;
++        let stat = file.metadata().ok()?;
++        if !stat.is_file()
++            || stat.nlink() != 1
++            || stat.uid() != unsafe { libc::geteuid() }
++            || stat.mode() & 0o077 != 0
++            || stat.len() > POLICY_LIMIT
++        {
++            return None;
++        }
++        let mut data = Vec::new();
++        file.take(POLICY_LIMIT + 1).read_to_end(&mut data).ok()?;
++        if data.len() as u64 > POLICY_LIMIT {
++            return None;
++        }
++        let lease: Self = serde_json::from_slice(&data).ok()?;
++        let now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .ok()?
++            .as_millis();
++        let expires = u128::from(lease.expires_at_unix_ms);
++        if lease.version != 1
++            || lease.session != session
++            || session.is_empty()
++            || session.len() > 256
++            || lease.revision != revision
++            || revision.is_empty()
++            || revision.len() > 128
++            || expires <= now
++            || expires - now > LEASE_LIMIT_MS
++            || lease.allowed_roots.is_empty()
++            || !absolute_path(&lease.configuration_path)
++            || !lease
++                .allowed_roots
++                .iter()
++                .chain(&lease.denied_roots)
++                .all(|root| absolute_path(root))
++        {
++            return None;
++        }
++        let config = fs::symlink_metadata(&lease.configuration_path).ok()?;
++        (config.is_file() && configuration_stamp(&config) == lease.configuration_stamp)
++            .then_some(lease)
++    }
++
++    /// Pin each ancestor and the regular file without following any symlink.
++    pub(super) fn open_file(&self, path: &str, expected: &FileIdentity) -> Option<File> {
++        if !absolute_path(path)
++            || path == "/"
++            || !self
++                .allowed_roots
++                .iter()
++                .any(|root| Path::new(path) != Path::new(root) && Path::new(path).starts_with(root))
++        {
++            return None;
++        }
++        let denied = self
++            .denied_roots
++            .iter()
++            .map(|root| root.to_lowercase())
++            .collect::<Vec<_>>();
++        let folded = path.to_lowercase();
++        if denied
++            .iter()
++            .any(|root| Path::new(&folded).starts_with(root))
++        {
++            return None;
++        }
++        // Also compare directory identities across case/Unicode aliases and APFS
++        // mount spellings. The policy path prefix by itself is not an identity.
++        let denied_ids = self
++            .denied_roots
++            .iter()
++            .filter_map(|root| fs::metadata(root).ok().map(|stat| (stat.dev(), stat.ino())))
++            .collect::<Vec<_>>();
++        let mut parent = OpenOptions::new()
++            .read(true)
++            .custom_flags(NO_FOLLOW | libc::O_DIRECTORY)
++            .open("/")
++            .ok()?;
++        let mut components = path[1..].split('/').peekable();
++        while let Some(component) = components.next() {
++            let parent_stat = parent.metadata().ok()?;
++            if !trusted_directory(&parent_stat)
++                || !local(&parent)
++                || denied_ids.contains(&(parent_stat.dev(), parent_stat.ino()))
++                || !visible_component(component)
++            {
++                return None;
++            }
++            let component = CString::new(component).ok()?;
++            let is_leaf = components.peek().is_none();
++            let flags = if is_leaf {
++                // Refuse unexpected file types before opening a device or pipe.
++                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
++                if unsafe {
++                    libc::fstatat(
++                        parent.as_raw_fd(),
++                        component.as_ptr(),
++                        stat.as_mut_ptr(),
++                        libc::AT_SYMLINK_NOFOLLOW,
++                    )
++                } != 0
++                    || unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG
++                {
++                    return None;
++                }
++                NO_FOLLOW
++            } else {
++                NO_FOLLOW | libc::O_DIRECTORY
++            };
++            let fd = unsafe {
++                libc::openat(
++                    parent.as_raw_fd(),
++                    component.as_ptr(),
++                    libc::O_RDONLY | flags,
++                )
++            };
++            if fd < 0 {
++                return None;
++            }
++            let opened = unsafe { File::from_raw_fd(fd) };
++            if is_leaf {
++                let stat = opened.metadata().ok()?;
++                return (stat.is_file()
++                    && stat.nlink() == 1
++                    && expected.matches(&stat)
++                    && !denied_ids.contains(&(stat.dev(), stat.ino()))
++                    && local(&opened)
++                    && not_alias(&opened))
++                .then_some(opened);
++            }
++            parent = opened;
++        }
++        None
++    }
++}
++
++fn configuration_stamp(stat: &Metadata) -> [i128; 7] {
++    [
++        stat.dev().into(),
++        stat.ino().into(),
++        stat.len().into(),
++        stat.mtime().into(),
++        stat.mtime_nsec().into(),
++        stat.ctime().into(),
++        stat.ctime_nsec().into(),
++    ]
++}
++
++fn absolute_path(path: &str) -> bool {
++    path == "/"
++        || (path.len() < libc::PATH_MAX as usize
++            && path.starts_with('/')
++            && !path.contains('\0')
++            && path[1..]
++                .split('/')
++                .all(|part| !matches!(part, "" | "." | "..")))
++}
++
++fn visible_component(name: &str) -> bool {
++    !name.starts_with('.') && !name.chars().any(char::is_control)
++}
++
++fn trusted_directory(stat: &Metadata) -> bool {
++    stat.is_dir()
++        && (stat.uid() == 0 || stat.uid() == unsafe { libc::geteuid() })
++        && stat.mode() & 0o022 == 0
++}
++
++fn local(file: &File) -> bool {
++    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
++    unsafe {
++        libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
++            && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
++    }
++}
++
++fn not_alias(file: &File) -> bool {
++    let mut info = [0u8; 32];
++    let bytes = unsafe {
++        libc::fgetxattr(
++            file.as_raw_fd(),
++            c"com.apple.FinderInfo".as_ptr(),
++            info.as_mut_ptr().cast(),
++            info.len(),
++            0,
++            0,
++        )
++    };
++    if bytes < 0 {
++        return io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR);
++    }
++    bytes == 32 && u16::from_be_bytes([info[8], info[9]]) & 0x8000 == 0 && &info[..4] != b"alis"
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use std::os::unix::fs::{symlink, PermissionsExt};
++
++    #[test]
++    fn lease_is_bound_to_private_revision_session_time_and_live_config() {
++        let root = tempfile::tempdir().unwrap();
++        let config = root.path().join("config.json");
++        let policy = root.path().join("lease.json");
++        fs::write(&config, "{}").unwrap();
++        let stamp = configuration_stamp(&fs::symlink_metadata(&config).unwrap());
++        let now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_millis() as u64;
++        let mut lease = json!({"version":1, "configuration_path": config, "configuration_stamp":stamp,
++            "session":"isolated-session", "revision":"one-operation", "expires_at_unix_ms":now + 60_000,
++            "allowed_roots":[root.path()], "denied_roots":[]});
++        let write = |value: &serde_json::Value| {
++            let mut file = OpenOptions::new()
++                .create(true)
++                .truncate(true)
++                .mode(0o600)
++                .write(true)
++                .open(&policy)
++                .unwrap();
++            serde_json::to_writer(&mut file, value).unwrap();
++        };
++        let current = || Lease::read(&policy, "isolated-session", "one-operation");
++        assert!(current().is_none());
++        write(&lease);
++        assert!(current().is_some());
++        assert!(Lease::read(&policy, "different-session", "one-operation").is_none());
++        assert!(Lease::read(&policy, "isolated-session", "different-revision").is_none());
++        let link = root.path().join("link");
++        symlink(&policy, &link).unwrap();
++        assert!(Lease::read(&link, "isolated-session", "one-operation").is_none());
++        fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap();
++        assert!(current().is_none());
++        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
++        for expires in [now, now + 180_000] {
++            lease["expires_at_unix_ms"] = json!(expires);
++            write(&lease);
++            assert!(current().is_none());
++        }
++        lease["expires_at_unix_ms"] = json!(now + 60_000);
++        write(&lease);
++        assert!(current().is_some());
++        fs::write(&config, "{\"changed\":true}").unwrap();
++        assert!(current().is_none());
++        fs::remove_file(&policy).unwrap();
++        assert!(current().is_none());
++    }
++
++    #[test]
++    fn path_components_cannot_hide_traversal_or_an_unadmitted_leaf() {
++        for path in [
++            "relative.txt",
++            "/allowed/../outside.txt",
++            "/allowed//file.txt",
++            "/allowed/./file.txt",
++            "/allowed/\0file",
++        ] {
++            assert!(!absolute_path(path));
++        }
++        for name in [".ssh", ".hidden-file", "vi\ndeo.mp4"] {
++            assert!(!visible_component(name));
++        }
++        assert!(absolute_path("/file-root/陶陶-é.txt"));
++        assert!(visible_component("陶陶-é.txt"));
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+index 45303f8..2419b64 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+@@ -292,6 +292,19 @@ impl Tool for GetWindowStateTool {
+                  screenshot_out_file to force a capture.",
+             );
+         }
++        if super::file_picker::managed_policy_path(&self.state).is_some() {
++            // A positive Open picker remains a passive blocker even when the
++            // original window still has a readable tree. Do this before any
++            // capture or snapshot publication, including screenshot_out_file.
++            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
++            let proof = tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(move || {
++                super::file_picker::observe(pid, window_id, deadline)
++            })).await;
++            if let Ok(Ok(Some(blocker))) = proof {
++                self.state.snapshots.remove(pid, u64::from(window_id));
++                return blocked_observation(pid, window_id, blocker);
++            }
++        }
+         // Optional per-call cap on the returned screenshot's long edge, folded
+         // with the session/global ceiling below (the tighter wins).
+         let max_dimension = args
+@@ -388,7 +401,7 @@ impl Tool for GetWindowStateTool {
+                 if !observation_only {
+                     self.state.snapshots.remove(pid, u64::from(window_id));
+                 }
+-                let mut result = blocked_observation(pid, window_id, blocker);
++                let mut result = blocked_observation(pid, window_id, blocker.wire());
+                 if let (Some(value), Some(diagnostics)) = (
+                     result.structured_content.as_mut(),
+                     observation_diagnostics.as_ref(),
+@@ -623,13 +636,13 @@ impl Tool for GetWindowStateTool {
+ fn blocked_observation(
+     pid: i32,
+     window_id: u32,
+-    blocker: super::dialog_evidence::Blocker,
++    blocker: Value,
+ ) -> ToolResult {
+     ToolResult::text("A blocking dialog requires the user's attention. Handle it manually, then observe the original window again.")
+         .with_structured(serde_json::json!({
+             "pid": pid, "window_id": window_id, "elements": [], "observation_only": true,
+             "degraded": true, "degraded_reason": "blocked_by_dialog",
+-            "blocked_by_dialog": blocker.wire()
++            "blocked_by_dialog": blocker
+         }))
+ }
+
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
+index cf7782a..b646cbe 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
+@@ -10,6 +10,9 @@ mod desktop_frame;
+ mod dialog_evidence;
+ mod double_click;
+ mod drag;
++mod file_picker;
++mod file_picker_ax;
++mod file_picker_policy;
+ mod get_window_state;
+ mod hotkey;
+ mod invoke_menu;
+@@ -994,6 +997,9 @@ pub fn register_all(
+     // register the MCP server under the `cua-computer-use` name, which is what
+     // triggers Claude Code's computer-use beta-tool injection (see cli.rs).
+     let _ = compat;
++    if let Some(lease_path) = file_picker::managed_policy_path(&state) {
++        registry.register(Box::new(file_picker::SelectFileTool::new(lease_path)));
++    }
+     if let Some(policy_path) = desktop_control::managed_policy_path(&state) {
+         registry.register(Box::new(desktop_control::DesktopTool::new(
+             desktop.clone(), false, policy_path.clone(),

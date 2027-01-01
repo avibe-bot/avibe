@@ -64,7 +64,10 @@ def test_windows_driver_requires_an_amd64_pe_executable(tmp_path: Path, case: st
 
 @pytest.mark.parametrize(
     "asset",
-    ["windows_snapshot", "desktop_policy", "desktop_snapshot", "windows_desktop_policy", "windows_desktop_snapshot"],
+    [
+        "windows_snapshot", "desktop_policy", "desktop_snapshot", "windows_desktop_policy", "windows_desktop_snapshot",
+        "file_picker_policy", "file_picker_snapshot",
+    ],
 )
 def test_pinned_asset_hash_survives_git_autocrlf_checkout(tmp_path: Path, asset: str) -> None:
     """Git's Windows checkout filter must preserve the bytes pinned by the manifest."""
@@ -72,12 +75,15 @@ def test_pinned_asset_hash_survives_git_autocrlf_checkout(tmp_path: Path, asset:
     manifest = _SCRIPT["load_manifest"]()
     profile = manifest["driver"]["macos"]["desktop_control_profile"]
     win_profile = manifest["driver"]["windows"]["desktop_control_profile"]
+    picker = manifest["driver"]["macos"]["file_picker_profile"]
     filename, expected_digest = {
         "windows_snapshot": ("tools-windows-v0.31.0.json", manifest["driver"]["windows"]["tool_snapshot_sha256"]),
         "desktop_policy": (profile["policy"], profile["policy_sha256"]),
         "desktop_snapshot": (profile["tool_snapshot"], profile["tool_snapshot_sha256"]),
         "windows_desktop_policy": (win_profile["policy"], win_profile["policy_sha256"]),
         "windows_desktop_snapshot": (win_profile["tool_snapshot"], win_profile["tool_snapshot_sha256"]),
+        "file_picker_policy": (picker["policy"], picker["policy_sha256"]),
+        "file_picker_snapshot": (picker["tool_snapshot"], picker["tool_snapshot_sha256"]),
     }[asset]
     relative = Path("desktop/cua-driver") / filename
     snapshot = tmp_path / relative
@@ -91,6 +97,23 @@ def test_pinned_asset_hash_survives_git_autocrlf_checkout(tmp_path: Path, asset:
     subprocess.run([*command, "checkout-index", "--all", "--force"], check=True)
     assert _SCRIPT["digest"](snapshot) == expected_digest
     assert snapshot.read_bytes() == (root / relative).read_bytes()
+
+
+
+def test_file_picker_snapshot_preserves_the_standalone_agent_surface() -> None:
+    from types import SimpleNamespace
+
+    from core.computer_server import _load_snapshot
+    from core.computer_use import COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256, COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256
+
+    def surface(path, digest):
+        state = SimpleNamespace(daemon_key=("fixture", 1), tool_snapshot=SimpleNamespace(path=path, sha256=digest))
+        return _load_snapshot(state)
+
+    old = surface(_SCRIPT["DESKTOP_CONTROL_SNAPSHOT"], COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256)
+    new = surface(_SCRIPT["FILE_PICKER_SNAPSHOT"], COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256)
+    assert new.tools == old.tools
+    assert "select_file" not in new.names
 
 
 def test_windows_documentation_is_utf8_even_under_a_legacy_locale(
@@ -380,11 +403,12 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     continuation_patch = "patches/0006-macos-dialog-continuation.patch"
     hit_test_patch = "patches/0008-macos-desktop-hit-test.patch"
     typing_patch = "patches/0009-macos-desktop-typing.patch"
+    picker_patch = "patches/0011-macos-select-file.patch"
     assert [entry["file"] for entry in macos_chain] == [
         driver["patch"]["file"], desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch,
-        typing_patch,
+        typing_patch, picker_patch,
     ]
-    assert {desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch, typing_patch}.isdisjoint(
+    assert {desktop_patch, dialog_patch, consent_patch, continuation_patch, hit_test_patch, typing_patch, picker_patch}.isdisjoint(
         entry["file"] for entry in windows_chain
     )
     base = Path("desktop/cua-driver")
@@ -397,6 +421,10 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     assert {entry["name"] for entry in desktop["tools"][-2:]} == {
         "get_avibe_desktop_state", "avibe_desktop_input",
     }
+
+    picker = json.loads((base / driver["macos"]["file_picker_profile"]["tool_snapshot"]).read_text())
+    assert picker["tools"][:-1] == desktop["tools"]
+    assert picker["tools"][-1]["name"] == "select_file"
 
     win_desktop_patch = "patches/0007-windows-desktop-control.patch"
     win_capture_patch = "patches/0010-windows-window-capture.patch"
@@ -450,18 +478,24 @@ def test_windows_desktop_control_contract_checks_hosted_metadata_without_running
         _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")
  
 def test_desktop_control_contract_checks_hosted_metadata_without_running_a_tool(monkeypatch, tmp_path):
-    snapshot = json.loads(_SCRIPT["DESKTOP_CONTROL_SNAPSHOT"].read_text())
+    snapshots = {
+        str(_SCRIPT[policy]): json.loads(_SCRIPT[snapshot].read_text(encoding="utf-8"))
+        for policy, snapshot in (
+            ("DESKTOP_CONTROL_POLICY", "DESKTOP_CONTROL_SNAPSHOT"),
+            ("FILE_PICKER_POLICY", "FILE_PICKER_SNAPSHOT"),
+        )
+    }
 
     def output(command, *, env, **_):
         assert command[1:] == ["dump-docs", "--type", "mcp-wire"]
         assert env["CUA_DRIVER_EMBEDDED"] == "1"
         assert Path(env["HOME"]).is_dir()
         assert not Path(env["AVIBE_MAC_DESKTOP_CONTROL_POLICY"]).exists()
-        return json.dumps(snapshot)
+        return json.dumps(snapshots[env["CUA_DRIVER_MANAGED_POLICY_FILE"]])
 
     monkeypatch.setattr(_SCRIPT["subprocess"], "check_output", output)
     _SCRIPT["verify_desktop_control_contract"](tmp_path / "cua-driver")
-    snapshot["tools"][-1]["annotations"]["openWorldHint"] = False
+    snapshots[str(_SCRIPT["FILE_PICKER_POLICY"])]["tools"][-1]["annotations"]["openWorldHint"] = False
     with pytest.raises(ValueError, match="hosted metadata"):
         _SCRIPT["verify_desktop_control_contract"](tmp_path / "cua-driver")
 
@@ -930,6 +964,7 @@ def test_released_profile_pairs_are_frozen_and_internally_consistent() -> None:
     pins = {snapshot.relative_to(_SCRIPT["ROOT"]).as_posix(): digest
             for _policy, _policy_digest, snapshot, digest in _SCRIPT["RELEASED_PROFILE_ASSETS"]}
     assert pins == {
+        "cua-driver/desktop-control/tools-v0.31.0.json": "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8",
         "cua-driver/legacy/tools-v0.31.0.json": "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
         "cua-driver/legacy/tools-windows-v0.31.0.json": "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
         "cua-driver/menu/tools-v0.31.0.json": "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",

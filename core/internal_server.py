@@ -1208,7 +1208,7 @@ def create_app(
     @app.get("/internal/desktop/capabilities")
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
-            COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
+            COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_FILE_PICKER_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
             COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
@@ -1221,6 +1221,7 @@ def create_app(
         # gates discovery and every request independently of the daemon cycle.
         if sys.platform == "darwin":
             result["computer_use_desktop_profile"] = COMPUTER_USE_DESKTOP_PROFILE
+            result["computer_use_file_picker_profile"] = COMPUTER_USE_FILE_PICKER_PROFILE
         if os.name == "nt":
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.

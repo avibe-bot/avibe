@@ -41,7 +41,11 @@ COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v2"
 COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
 COMPUTER_USE_DESKTOP_V1_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
 COMPUTER_USE_SESSION_DISPLAY_SHA256 = "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"
+COMPUTER_USE_FILE_PICKER_PROFILE = "mac-file-picker-v1"
+COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256 = "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd"
+DESKTOP_CONTROL_PROFILES = frozenset({COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_FILE_PICKER_PROFILE})
 APPROVED_MACOS_SNAPSHOT_PROFILES: dict[str, str] = {
+    COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256: COMPUTER_USE_FILE_PICKER_PROFILE,
     COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: COMPUTER_USE_DESKTOP_PROFILE,
     COMPUTER_USE_DESKTOP_V1_SNAPSHOT_SHA256: "mac-desktop-control-v1",
     COMPUTER_USE_SESSION_DISPLAY_SHA256: "session-display-v1",
@@ -363,7 +367,7 @@ def assert_preseeded_computer_use_handshake(
     if not summary["state_shell_pid_matches"]:
         raise base.AttachAssertionError("cu_state_shell_pid_mismatch", summary)
     if require_desktop_control_snapshot:
-        if snapshot_sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256:
+        if negotiated_profile not in DESKTOP_CONTROL_PROFILES:
             raise base.AttachAssertionError("cu_snapshot_not_mac_desktop_control_v2", summary)
     elif negotiated_profile is None:
         raise base.AttachAssertionError("cu_snapshot_unapproved", summary)
@@ -1174,7 +1178,7 @@ def _run_attach_and_cu_case(
         if (
             case_id in {"C1", "C2"}
             and cold_cu.get("capabilities_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
-            and preseeded_cu.get("negotiated_profile") == COMPUTER_USE_DESKTOP_PROFILE
+            and preseeded_cu.get("negotiated_profile") in DESKTOP_CONTROL_PROFILES
             and fd_summary.get("reason") != "desktop_profile_unavailable"
         ):
             skew_profile_note = NO_PROFILE_SKEW_NOTE

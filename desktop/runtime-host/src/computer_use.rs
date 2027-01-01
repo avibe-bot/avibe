@@ -26,6 +26,7 @@ pub const COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: &str =
 pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
     COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+    COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256,
     COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
     "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6",
     "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
@@ -42,6 +43,8 @@ pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
 pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v2";
 pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str =
     "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8";
+pub const COMPUTER_USE_FILE_PICKER_PROFILE_MARKER: &str = "mac-file-picker-v1";
+pub const COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256: &str = "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd";
 pub const COMPUTER_USE_WINDOWS_DESKTOP_PROFILE_MARKER: &str = "win-desktop-control-v1";
 pub const COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256: &str =
     "692c31dc71f6763b88085f4f7ffbc94d10f729ce21874536732f455d8bbb53de";
@@ -59,6 +62,7 @@ pub enum ToolProfile {
     MenuV1,
     SessionDisplayV1,
     MacDesktopControlV2,
+    MacFilePickerV1,
     WindowsDesktopControlV1,
 }
 
@@ -75,6 +79,7 @@ impl ToolProfile {
             Self::MenuV1 => nested("menu"),
             Self::SessionDisplayV1 => current.to_owned(),
             Self::MacDesktopControlV2 | Self::WindowsDesktopControlV1 => nested("desktop-control"),
+            Self::MacFilePickerV1 => nested("file-picker"),
         }
     }
 
@@ -92,7 +97,11 @@ impl ToolProfile {
             (Self::MacDesktopControlV2, false) => {
                 Some("025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9")
             }
-            (Self::MacDesktopControlV2, true) | (Self::WindowsDesktopControlV1, false) => None,
+            (Self::MacFilePickerV1, false) => {
+                Some("a81c68908404339517e0158c296cd37b5c51585b4af5a93054f0987baa62aea2")
+            }
+            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true)
+            | (Self::WindowsDesktopControlV1, false) => None,
         }
     }
 
@@ -109,7 +118,9 @@ impl ToolProfile {
             (Self::SessionDisplayV1, true) => Some("06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7"),
             (Self::WindowsDesktopControlV1, true) => Some(COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256),
             (Self::MacDesktopControlV2, false) => Some(COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256),
-            (Self::MacDesktopControlV2, true) | (Self::WindowsDesktopControlV1, false) => None,
+            (Self::MacFilePickerV1, false) => Some(COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256),
+            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true)
+            | (Self::WindowsDesktopControlV1, false) => None,
         }
     }
 
@@ -439,6 +450,7 @@ pub enum CapabilityVerdict {
     SupportedMenuV1,
     SupportedSessionDisplayV1,
     SupportedMacDesktopControlV2,
+    SupportedMacFilePickerV1,
     SupportedWindowsDesktopControlV1,
     Unsupported,
     Transient,
@@ -494,6 +506,7 @@ impl CapabilityCache {
             Some(CapabilityVerdict::SupportedMenuV1) => Some(ToolProfile::MenuV1),
             Some(CapabilityVerdict::SupportedSessionDisplayV1) => Some(ToolProfile::SessionDisplayV1),
             Some(CapabilityVerdict::SupportedMacDesktopControlV2) => Some(ToolProfile::MacDesktopControlV2),
+            Some(CapabilityVerdict::SupportedMacFilePickerV1) => Some(ToolProfile::MacFilePickerV1),
             Some(CapabilityVerdict::SupportedWindowsDesktopControlV1) => Some(ToolProfile::WindowsDesktopControlV1),
             _ => None,
         }
@@ -1180,7 +1193,7 @@ mod tests {
         use crate::hashing::lower_hex;
         use sha2::{Digest, Sha256};
         let digest = |bytes: &[u8]| Some(lower_hex(&Sha256::digest(bytes)));
-        let pairs: [(ToolProfile, bool, &[u8], &[u8]); 7] = [
+        let pairs: [(ToolProfile, bool, &[u8], &[u8]); 8] = [
             (
                 ToolProfile::Legacy,
                 false,
@@ -1216,6 +1229,12 @@ mod tests {
                 false,
                 include_bytes!("../../cua-driver/desktop-control/policy.yaml"),
                 include_bytes!("../../cua-driver/desktop-control/tools-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::MacFilePickerV1,
+                false,
+                include_bytes!("../../cua-driver/file-picker/policy.yaml"),
+                include_bytes!("../../cua-driver/file-picker/tools-v0.31.0.json"),
             ),
             (
                 ToolProfile::WindowsDesktopControlV1,
