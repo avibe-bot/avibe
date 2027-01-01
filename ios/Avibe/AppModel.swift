@@ -4823,8 +4823,15 @@ final class AppModel: ObservableObject {
         pageCleanings += 1
         let pages = runtimePageCacheAccess(for: runtime)
         pages?.remove()
-        let stillOpen = await WebsiteDataStoreReleaseBarrier.waitForRelease(of: pendingRuntimeReleaseBarriers)
+        // The runtime's own store, taken before anything is waited for: an
+        // account change meanwhile may put another store in its place.
         let store = websiteDataStore.dataStore
+        let stillOpen = await WebsiteDataStoreReleaseBarrier.waitForRelease(of: pendingRuntimeReleaseBarriers)
+        guard runtimeIdentity == identity, runtime.websiteDataStoreID == websiteDataStore.identifier else {
+            // No longer this open, or no longer this store: nothing is
+            // removed for it, and the instance stays not clean.
+            return
+        }
         pageRemovals += 1
         let removal = pageRemovals
         Task { @MainActor [weak self] in
