@@ -681,7 +681,18 @@ impl Coordinator {
         result
     }
 
-    async fn request_owned(&self, mut request: ClientRequest, restoring: bool) -> ClientReply {
+    async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
+        self.request_noted(request, restoring, None).await
+    }
+
+    /// `became` gets the action owner this request was admitted as, if it was:
+    /// only that tells its own step from somebody else's in the same moment.
+    async fn request_noted(
+        &self,
+        mut request: ClientRequest,
+        restoring: bool,
+        became: Option<&AtomicU64>,
+    ) -> ClientReply {
         if request.version != 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
             return self.reply(request.request_id, Err(ClientError::new("invalid_request")));
         }
@@ -811,7 +822,12 @@ impl Coordinator {
                 | ClientAction::SelectInstance { .. }
         ) {
             match self.advance(Some(request.expected_generation), restoring) {
-                Ok(epoch) => epoch,
+                Ok(epoch) => {
+                    if let Some(became) = became {
+                        became.store(epoch.value, Ordering::SeqCst);
+                    }
+                    epoch
+                }
                 Err(error) => return self.reply(request.request_id, Err(error)),
             }
         } else {

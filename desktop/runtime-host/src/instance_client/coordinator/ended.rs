@@ -106,13 +106,15 @@ impl Coordinator {
                     instance_id: instance_id.clone(),
                 },
             };
-            let error = self.request(request).await.error;
+            let became = AtomicU64::new(0);
+            let operation = self.show_operation(false, None);
+            let error = self.request_noted(request, false, Some(&became)).await.error;
+            operation.settle(self.view.settle_retired().await.err());
             if let Some("busy" | "stale_generation") = error.as_ref().map(|error| error.code.as_str()) {
-                // Not admitted: another step is just ending. Or admitted, which
-                // moves the generation by one, and then only this computer's
-                // Runtime moved. Anything else is somebody's own choice.
-                let admitted = epoch.value + 1;
-                if let Some(still) = [owner, admitted]
+                // Not admitted, and nobody chose anything since: another step is
+                // just ending. Or admitted, and only this computer's Runtime
+                // moved since. Anything else is somebody's own choice.
+                if let Some(still) = [owner, became.into_inner()]
                     .into_iter()
                     .find(|owner| self.presentation_epoch(*owner).is_ok())
                 {

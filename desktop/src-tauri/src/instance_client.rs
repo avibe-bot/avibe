@@ -3278,6 +3278,10 @@ async fn follow_ended_sign_in(
             place,
         });
     }
+    // A sign-out clears this after it has changed the state (`signed_out`).
+    if client.coordinator.state().account.status != AccountStatus::SignedIn {
+        client.view.resume.lock().expect("resumed instance").take();
+    }
     client.view.list_missing.store(false, Ordering::SeqCst);
     let result = client.coordinator.open_again(view).await;
     let failed = result.as_ref().err().map(|error| error.code.as_str());
@@ -3301,6 +3305,8 @@ async fn follow_ended_sign_in(
 /// The page's own names for text not saved yet and for a message whose sending
 /// was not answered.
 const UNSENT: [&str; 2] = ["avibe.session-draft", "avibe.unacknowledged-send.v"];
+/// No page keeps more than this in its store; a longer answer is not read.
+const UNSENT_ANSWER: usize = 8 * 1024 * 1024;
 
 /// What the person typed and the instance has not stored yet, as the page keeps
 /// it: a browser still has it after the next sign-in, and the page saves it then
@@ -3326,6 +3332,9 @@ async fn unsent_text(view: &Webview) -> Option<String> {
         .await
         .ok()?
         .ok()?;
+    if raw.len() > 2 * UNSENT_ANSWER {
+        return None;
+    }
     unsent_entries(&serde_json::from_str::<String>(&raw).ok()?)
 }
 
@@ -3334,7 +3343,7 @@ async fn unsent_text(view: &Webview) -> Option<String> {
 /// limit stays behind, the others go on.
 fn unsent_entries(kept: &str) -> Option<String> {
     const LIMIT: usize = 1024 * 1024;
-    if kept.len() > 8 * LIMIT {
+    if kept.len() > UNSENT_ANSWER {
         return None;
     }
     let mut kept: std::collections::BTreeMap<String, String> = serde_json::from_str(kept).ok()?;

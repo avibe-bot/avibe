@@ -5621,6 +5621,46 @@ async fn only_somebodys_choice_ends_the_opening_again() {
     }
 }
 
+/// The same, in the moment before the opening is admitted: the person's own
+/// step then stands where the opening's would.
+#[tokio::test]
+async fn a_choice_made_just_before_the_opening_again_is_kept() {
+    let (f, _) = open_and_ended().await;
+    f.client.local_origin(Some(
+        avibe_runtime_host::LoopbackOrigin::parse("http://127.0.0.1:1984").unwrap(),
+    ));
+    // A poll of this computer's descriptor holds the admission.
+    let (release, held) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    let poll = ("/api/desktop/local-instance", Reply::Held(held, entered.clone()));
+    f.http.replies.lock().unwrap().push_back(poll);
+    let client = f.client.clone();
+    let polling = tokio::spawn(async move { client.refresh_local().await });
+    entered.notified().await;
+    let (client, view) = (f.client.clone(), f.client.committed_view_generation().unwrap());
+    let settled = f.view.settlement_calls.load(Ordering::SeqCst);
+    let opening = tokio::spawn(async move { client.open_again(view).await });
+    // Leaving ends with this; what comes next is the admission, which waits.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.view.settlement_calls.load(Ordering::SeqCst) == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!opening.is_finished());
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    let chosen = f.client.presentation_owner();
+    drop(release);
+    polling.await.unwrap();
+    assert_eq!(opening.await.unwrap().unwrap_err().code, "stale_generation");
+    assert_eq!(f.client.presentation_owner(), chosen);
+    assert!(f.client.state().connection.committed.is_local());
+}
+
 /// The view just opened can be refused before its own opening is finished. It
 /// is then told as such, and not opened once more; and an end that was noticed
 /// in an earlier view never leaves the one opened since.
