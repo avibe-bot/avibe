@@ -886,6 +886,9 @@ final class DirectPathController {
         /// Looked at once, when the path first became usable in the visit.
         var lackLooked = false
         var lack: DirectReturnRecord.Lack = .none
+        /// Connections that waited for the remembered path, and the longest wait.
+        var waited = 0
+        var waitMs = -1
     }
     private var activeReturnVisit: ActiveReturnVisit?
     /// Relay closes decided on the main actor that the listener has not
@@ -1495,7 +1498,9 @@ final class DirectPathController {
             firstMs: visit.firstMs,
             endMs: endMs,
             result: result,
-            lack: visit.lack
+            lack: visit.lack,
+            waited: visit.waited,
+            waitMs: visit.waitMs
         )
         pathUse.recordReturn(record, scope: visit.scope)
     }
@@ -1566,6 +1571,16 @@ final class DirectPathController {
             return
         }
         visit.prefMs = DirectReturnRecord.clampObservedMs(probationClock.now() - visit.startedAtMs)
+        activeReturnVisit = visit
+    }
+
+    /// A connection waited for the remembered path of this return.
+    private func noteReturnWait(milliseconds: Int64) {
+        guard var visit = activeReturnVisit else {
+            return
+        }
+        visit.waited = min(visit.waited + 1, DirectReturnRecord.maxWaited)
+        visit.waitMs = max(visit.waitMs, DirectReturnRecord.clampObservedMs(milliseconds))
         activeReturnVisit = visit
     }
 
@@ -2784,6 +2799,28 @@ final class DirectPathController {
 
     // MARK: Plans
 
+    /// Decides one accepted CONNECT as `plan` does, after the transport's
+    /// wait for the remembered path of this return, where one runs and the
+    /// CONNECT is for the selected instance's own host: at a return a
+    /// connection reaches the port a few milliseconds after it opens, some
+    /// fifty before the path stands; planned then, it goes by the public
+    /// name and WebKit keeps the page's requests on it. Every other host,
+    /// and every moment without that wait, is planned at once. Nothing is
+    /// planned twice: all that waited are planned when the wait has ended,
+    /// by the state of that moment. Not at all when the App is in the
+    /// background by then, or when the connection was given up meanwhile.
+    func planAfterRememberedPath(for authority: DirectAuthority, connectID: UUID = UUID()) async -> DirectConnectPlan? {
+        if selectedTarget?.authority == authority, transport.waitsForRememberedPath {
+            let began = probationClock.now()
+            let goesOn = await transport.rememberedPathDecided()
+            noteReturnWait(milliseconds: probationClock.now() - began)
+            guard goesOn, !Task.isCancelled else {
+                return nil
+            }
+        }
+        return plan(for: authority, connectID: connectID)
+    }
+
     /// Decides one accepted CONNECT (section 6). `nil` refuses it.
     /// `connectID` identifies the listener CONNECT across fenced/rewrite
     /// replans so the first accepted CONNECT's timestamp and backend stay
@@ -3374,7 +3411,7 @@ final class DirectPathController {
         let listener = DirectConnectListener(
             limits: limits,
             identifiedPlanner: { [weak self] authority, connectID in
-                await self?.plan(for: authority, connectID: connectID)
+                await self?.planAfterRememberedPath(for: authority, connectID: connectID)
             },
             onListenerFailure: { [weak self, listenerBox] in
                 Task { @MainActor in

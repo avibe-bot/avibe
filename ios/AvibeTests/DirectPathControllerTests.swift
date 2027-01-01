@@ -3773,6 +3773,40 @@ final class StandInDirectTransport: DirectTransporting, @unchecked Sendable {
         readsAheadNow = false
     }
 
+    /// Whether the stand-in says a connection waits for the remembered
+    /// path, how many connections asked, and the ones that wait.
+    @MainActor var waitsForRememberedPathNow = false
+    @MainActor private(set) var rememberedPathAsked = 0
+    @MainActor private var rememberedPathWaiters: [CheckedContinuation<Bool, Never>] = []
+
+    @MainActor
+    var waitsForRememberedPath: Bool {
+        waitsForRememberedPathNow
+    }
+
+    @MainActor
+    func rememberedPathDecided() async -> Bool {
+        rememberedPathAsked += 1
+        guard waitsForRememberedPathNow else {
+            return true
+        }
+        return await withCheckedContinuation { (waiter: CheckedContinuation<Bool, Never>) in
+            rememberedPathWaiters.append(waiter)
+        }
+    }
+
+    /// The wait ends, as in the transport at one place: every waiting
+    /// connection is let go once.
+    @MainActor
+    func endRememberedPathWait(inForeground: Bool = true) {
+        waitsForRememberedPathNow = false
+        let waiting = rememberedPathWaiters
+        rememberedPathWaiters = []
+        for waiter in waiting {
+            waiter.resume(returning: inForeground)
+        }
+    }
+
     /// How often the controller asked for a probe of a waiting path.
     @MainActor private(set) var waitingProbes = 0
 
@@ -6057,6 +6091,96 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .open)
         XCTAssertEqual(harness.transport.readAheadEnded, 0)
         XCTAssertEqual(held.values.count, 1)
+    }
+
+    // MARK: A connection waits for the remembered path
+
+    /// A connection for the selected instance's own host is not planned
+    /// while the transport waits for the remembered path of the return;
+    /// when the wait has ended each is planned once, over the path that
+    /// then carries. Another host never waits. The return's row counts them.
+    @MainActor
+    func testAConnectionForTheInstanceWaitsForTheRememberedPathAndIsPlannedOnceOverIt() async throws {
+        let (harness, _, target) = try await returnWithAHeldRead(holding: true)
+        let transport = harness.transport
+        let controller = harness.controller
+        let authority = target.authority
+        harness.clearPendingReturns(for: authority.host)
+        transport.waitsForRememberedPathNow = true
+
+        // Another host is planned at once: it never asks for the wait.
+        let other = try XCTUnwrap(DirectAuthority(host: "elsewhere.example"))
+        let otherPlan = await controller.planAfterRememberedPath(for: other)
+        XCTAssertNil(otherPlan)
+        XCTAssertEqual(transport.rememberedPathAsked, 0)
+
+        let waiting = [0, 1].map { _ in
+            Task { @MainActor () -> Bool in
+                await controller.planAfterRememberedPath(for: authority)?.openDirect != nil
+            }
+        }
+        try await eventually { transport.rememberedPathAsked == 2 }
+
+        // The path stands, the window opens, and the wait ends.
+        transport.report(.standing, for: target)
+        XCTAssertEqual(transport.readAheadBegun, 1)
+        transport.endRememberedPathWait()
+        for connection in waiting {
+            let overThePath = await connection.value
+            XCTAssertTrue(overThePath)
+        }
+        // One that comes now is planned at once.
+        let later = await controller.planAfterRememberedPath(for: authority)
+        XCTAssertNotNil(later?.openDirect)
+        XCTAssertEqual(transport.rememberedPathAsked, 2)
+
+        // The return's row says how many waited.
+        harness.enterBackground()
+        let row = try XCTUnwrap(try harness.pendingReturnObjects(for: authority.host).last)
+        XCTAssertEqual(row["waited"] as? Int, 2)
+        XCTAssertNotNil(row["wait_ms"] as? Int)
+    }
+
+    /// In the background nothing is planned for a connection that waited:
+    /// it is refused, not sent by the public name.
+    @MainActor
+    func testAConnectionThatWaitedIsRefusedWhenTheWaitEndsInTheBackground() async throws {
+        let (harness, _, target) = try await returnWithAHeldRead(holding: true)
+        let transport = harness.transport
+        let controller = harness.controller
+        let authority = target.authority
+        transport.waitsForRememberedPathNow = true
+        let waiting = Task { @MainActor () -> Bool in
+            await controller.planAfterRememberedPath(for: authority) == nil
+        }
+        try await eventually { transport.rememberedPathAsked == 1 }
+        transport.endRememberedPathWait(inForeground: false)
+        let refused = await waiting.value
+        XCTAssertTrue(refused)
+    }
+
+    /// Where no window opens, the connection that waited is planned by the
+    /// rules as they are: for a host set to direct and relay only, never by
+    /// the public name.
+    @MainActor
+    func testAConnectionThatWaitedIsPlannedByTheRulesOfThatMomentAlsoUnderTheStrictChoice() async throws {
+        let (harness, _, target) = try await returnWithAHeldRead(holding: false)
+        let transport = harness.transport
+        let controller = harness.controller
+        let authority = target.authority
+        controller.setDirectOnly(true, forInstanceURL: harness.origin("instance-1").url)
+        transport.waitsForRememberedPathNow = true
+        let waiting = Task { @MainActor () -> Bool in
+            let plan = await controller.planAfterRememberedPath(for: authority)
+            return plan?.openPublic == nil
+        }
+        try await eventually { transport.rememberedPathAsked == 1 }
+        // The path stands, the page gave no word: no window.
+        transport.report(.standing, for: target)
+        XCTAssertEqual(transport.readAheadBegun, 0)
+        transport.endRememberedPathWait()
+        let neverByThePublicName = await waiting.value
+        XCTAssertTrue(neverByThePublicName)
     }
 
     /// Without the page's word, or with too little of the return's hold
