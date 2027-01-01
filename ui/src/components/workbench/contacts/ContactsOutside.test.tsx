@@ -150,6 +150,8 @@ describe('ordinary mail in 通讯录', () => {
   });
 
   it('draws a letter with its files by name only, and leaves it once the writer is added', async () => {
+    // A day of another year is drawn with its year, so the page stands in the year the letter came.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(AT) });
     letter('wang@harbor.example', 'outside', { proof: 'domain', known: false }, {
       cut: true, files: [{ name: '验收清单.pdf', size: 188416 }], missing: [{ name: '大图.png', size: 5242880 }], more_missing: 2,
     });
