@@ -9,12 +9,14 @@ import math
 import os
 import struct
 import wave
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
 from aiohttp import web
 
 from config.v2_config import V2Config
+from core import audio_asr
 from core.audio_asr import AudioAsrService
 from core.handlers import device_voice
 from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
@@ -51,7 +53,7 @@ def wav(pcm):
 
 
 @pytest.fixture
-async def cloud():
+async def cloud(monkeypatch):
     requests = []
     handlers = []
 
@@ -72,6 +74,13 @@ async def cloud():
         pairing.backend_url = f"http://{host}:{port}"
         pairing.instance_id = "fixture-instance"
         pairing.instance_secret = "fixture-secret"
+        # The resolver now reads the current network snapshot. Keep that
+        # lookup isolated to this fixture without replacing credential checks.
+        def read_network(*, recover):
+            assert recover is False
+            return config
+
+        monkeypatch.setattr(audio_asr, "V2Config", SimpleNamespace(read_network=read_network))
         yield config, requests, handlers
     finally:
         await runner.cleanup()
@@ -588,11 +597,17 @@ async def test_stream_crosses_recent_cutoff_only_after_first_frame(device_runtim
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
-@pytest.mark.parametrize("proof", ["overage", "untrusted_count"])
+@pytest.mark.parametrize("proof", ["overage", "overage_contended", "overage_exhausted", "overage_reconnect_busy",
+                                   "untrusted_count"])
 async def test_only_measured_stream_overage_retires_its_rendering(device_runtime, cloud, monkeypatch, proof):
     import time
+    from contextlib import ExitStack
     from dataclasses import replace
 
+    from sqlalchemy import event as sqlalchemy_event
+
+    from core.handlers.device_session import WRITE_RETRY_SECONDS, DeviceSessions
+    from storage.db import get_cached_sqlite_engine
     from tests.test_device_idle_link_e2e import clocked, expect_badge, idle_hello, playback, wake
     from tests.test_device_idle_scan_concurrency import seed_window
 
@@ -601,9 +616,12 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
     requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
     observed = _host_observer(monkeypatch)
     finish = asyncio.Event()
+    actual_overage = proof != "untrusted_count"
     pcm = signal(1440)
     short = "A different result."
     admission = None
+    blocker = None
+    lock_scope = ExitStack()
     handle = device_voice.handle_device_voice
 
     async def short_admission(controller, request, **options):
@@ -625,7 +643,7 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
         for seq in range(52):
             await response.write(audio(seq, pcm))
         await finish.wait()
-        if proof == "overage":
+        if actual_overage:
             # 500 full frames + one sample. The done count is unnecessary:
             # the sum of decoded, ordered PCM already proves the overage.
             for seq in range(52, 500):
@@ -649,9 +667,36 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                 await ws.send_json({**tts, "type": "playback", "state": "started"})
                 assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
                 await asyncio.sleep(max(0, admission - time.time()) + .05)
-                finish.set()
-                await _until(lambda: any(args["action"] == "speech_stream" and not payload["ok"]
-                                         for _, args, _, payload in observed["calls"]), "stream failure checked", timeout=5)
+                if proof in {"overage_contended", "overage_exhausted", "overage_reconnect_busy"}:
+                    writer = get_cached_sqlite_engine(synchronous_full=True)
+                    writer_busy = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+
+                    def saw_busy(context):
+                        if (context.statement == "BEGIN IMMEDIATE"
+                                and getattr(context.original_exception, "sqlite_errorname", None) == "SQLITE_BUSY"):
+                            loop.call_soon_threadsafe(writer_busy.set)
+
+                    blocker = lock_scope.enter_context(runtime.engine.connect())
+                    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                    sqlalchemy_event.listen(writer, "handle_error", saw_busy)
+                    try:
+                        finish.set()
+                        await asyncio.wait_for(writer_busy.wait(), 5)
+                        if proof != "overage_reconnect_busy":
+                            # Keep the lock across the next wire admission.
+                            await asyncio.sleep(WRITE_RETRY_SECONDS + .20 if proof == "overage_exhausted" else .25)
+                            if proof == "overage_exhausted":
+                                assert not _pending_window(runtime)["requests"][long_id].get("audio_too_long")
+                    finally:
+                        sqlalchemy_event.remove(writer, "handle_error", saw_busy)
+                        if proof != "overage_reconnect_busy":
+                            blocker.rollback()
+                else:
+                    finish.set()
+                    if not actual_overage:
+                        await _until(lambda: any(args["action"] == "speech_stream" and not payload["ok"]
+                                                 for _, args, _, payload in observed["calls"]), "stream failure checked")
                 while True:
                     message = await ws.receive(timeout=4)
                     if message.type == aiohttp.WSMsgType.BINARY:
@@ -662,18 +707,111 @@ async def test_only_measured_stream_overage_retires_its_rendering(device_runtime
                     break
             entries = _pending_window(runtime)["requests"]
             assert not entries[long_id]["settled"] and not entries[short_id]["settled"]
-            assert bool(entries[long_id].get("audio_too_long")) == (proof == "overage")
             assert not entries[short_id].get("audio_too_long")
-            if proof == "overage":
-                await _until(lambda: not runtime.controller.device_sessions.conversations, "failed owner closed")
+            if actual_overage:
+                owner = runtime.controller.device_sessions
+                await _until(lambda: not owner.conversations, "failed owner closed")
+                if proof == "overage":
+                    await _until(lambda: bool(_pending_window(runtime)["requests"][long_id].get("audio_too_long")),
+                                 "overage persisted before replacing the in-memory owner")
+                    # Discard the process-local speech ledger. Durable news
+                    # must still suppress synthesis of the original result.
+                    runtime.controller.device_sessions = DeviceSessions(runtime.controller, owner.listeners, owner.wakes)
                 async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
                     sid = await idle_hello(ws, 2)
                     await wake(ws, sid)
                     await _capture(ws, silent=True)
-                    await playback(ws)
+                    def release_on_first():
+                        if proof == "overage_reconnect_busy":
+                            assert blocker.in_transaction()
+                            assert not _pending_window(runtime)["requests"][long_id].get("audio_too_long")
+                            assert [body["text"] for body, _ in requests] == [ANSWER, short]
+                            blocker.rollback()
+
+                    await playback(ws, on_first=release_on_first)
                     await expect_badge(ws, sid, 1)
-                entries = _pending_window(runtime)["requests"]
-                assert not entries[long_id]["settled"] and set(entries[short_id]["settled"]) == {ids[1]}
-            assert [body["text"] for body, _ in requests] == ([ANSWER, short] if proof == "overage" else [ANSWER])
+                assert [body["text"] for body, _ in requests] == [ANSWER, short], (
+                    ("reconnecting requested the measured-overage result again; "
+                     f"marker after close: {bool(entries[long_id].get('audio_too_long'))}"))
+                await _until(lambda: bool(_pending_window(runtime)["requests"][long_id].get("audio_too_long")),
+                             "bound overage marker lands after the socket stops")
+                entries_after_wake = _pending_window(runtime)["requests"]
+                assert not entries_after_wake[long_id]["settled"]
+                assert set(entries_after_wake[short_id]["settled"]) == {ids[1]}
+            else:
+                assert [body["text"] for body, _ in requests] == [ANSWER]
+                assert not entries[long_id].get("audio_too_long")
     finally:
         finish.set()
+        lock_scope.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
+@pytest.mark.parametrize("callback_late", [False, True])
+async def test_live_result_refused_on_wake_is_not_synthesized_again_from_idle(device_runtime, cloud, monkeypatch,
+                                                                              callback_late):
+    from tests.test_device_idle_link_e2e import await_commit, clocked, expect_badge, idle_hello, playback, ready, use_result, wake
+
+    runtime = device_runtime
+    answer = "Ready."
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=1)
+    use_result(runtime, answer)
+    sessions = runtime.controller.device_sessions
+    after_terminal, delayed = sessions.after_terminal, []
+    if callback_late:
+        monkeypatch.setattr(sessions, "after_terminal", lambda *args: delayed.append(args))
+    fixture_audio = device_voice.cloud_audio
+    requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
+
+    async def route(config, action, value, **options):
+        if action == "speech" and value == answer:
+            return await cloud_audio(config, action, value, **options)
+        return await fixture_audio(config, action, value, **options)
+
+    monkeypatch.setattr(device_voice, "cloud_audio", route)
+    pcm = signal(1440)
+
+    async def respond(request):
+        if request.headers.get("X-Avibe-Speech-Stream") != "1":
+            return web.Response(body=wav(pcm), content_type="audio/wav")
+        if len(requests) == 1:
+            return web.Response(body=event("abort", code="revoked"), headers={"Content-Type": PROFILE})
+        return web.Response(body=audio(0, pcm) + event("done", total_samples=1440), headers={"Content-Type": PROFILE})
+
+    handlers.append(respond)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            await wake(ws, sid)
+            original = await _capture(ws)
+            live_capture = await _drain(ws)
+            await _until(runtime.entered.is_set, "original request reached the agent")
+            await await_commit(runtime, clock, completed)
+            await _capture(ws, silent=True, start=live_capture)
+            end = {"type": "conversation", "state": "end", "session_id": sid}
+            assert await ws.receive_json(timeout=5) == end
+            assert [headers.get("X-Avibe-Speech-Stream") for _, headers in requests] == ["1"]
+            if callback_late:
+                await _until(lambda: len(delayed) == 1, "terminal callback captured")
+                after_terminal(*delayed[0])
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            assert not _pending_window(runtime)["requests"][original]["settled"]
+            try:
+                automatic = await ws.receive_json(timeout=1)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                assert automatic["type"] == "notify" and automatic["state"] == "start"
+                await ready(ws, automatic)
+                await _until(lambda: len(requests) == 2, "unwanted passive synthesis")
+                assert [headers.get("X-Avibe-Speech-Stream") for _, headers in requests] == ["1"], (
+                    "returning to idle requested the refused result again without a wake")
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            await playback(ws)
+            await expect_badge(ws, sid, 0)
+            assert _pending_window(runtime)["requests"][original]["settled"]
+            assert [headers.get("X-Avibe-Speech-Stream") for _, headers in requests] == ["1", "1"]

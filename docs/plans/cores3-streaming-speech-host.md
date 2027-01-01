@@ -73,13 +73,19 @@ source failure and authorize the current owner, epoch and rendering under the
 listener's wire lock before each PCM frame and before `tts/stop`. The recent
 window gates first-frame admission; crossing it mid-play does not interrupt a
 still-current result. Before `tts/start`, a speech refusal clears the selected
-envelope and lets a negotiated idle link end the conversation normally. After
-`tts/start`, use the existing connection-close failure path: a partial sentence
-cannot produce a successful `tts/stop`, matching drain, delivery settlement or
-cache write. An overage measured from validated PCM marks only the exact current
-rendering as too long without recording it as heard. A bad `done` count alone
-cannot mark it. A future wake can then reach a later playable result. The host
-does not replay the same HTTP request. Only valid completion plus matching
+envelope and lets a negotiated idle link end the conversation normally. This
+consumes the refused result's live notification chance on that link, even if
+its completion callback is late. The result stays pending for a later wake.
+After `tts/start`, use the existing connection-close failure path: a partial
+sentence cannot produce a successful `tts/stop`, matching drain, delivery
+settlement or cache write. An overage measured from validated PCM marks only the exact current
+rendering as too long without recording it as heard. The host remembers that
+fact before attempting a binding-scoped write. It can stop playback and move
+on while the writer is busy. Later scans retry failed writes. The in-process
+record is removed when the write lands, the result expires, or the oldest
+record is displaced at the capacity limit. A restart before persistence can
+allow another request. A bad `done` count alone cannot mark an overage. The
+host does not replay the same HTTP request. Only valid completion plus matching
 drain can settle the exact revision. A future in-place abort requires a
 negotiated protocol and matching acknowledgement.
 

@@ -60,6 +60,10 @@ class Result:
     requested_at: datetime | None
     expires_at: datetime
 
+    @property
+    def rendered_revision(self) -> str:
+        return _rendered_revision(self.turn_id, self.outputs, self.skipped, self.parts)
+
     def recent_at(self, now: datetime) -> bool:
         return self.requested_at is not None and timedelta(0) <= now - self.requested_at <= RECENT
 
@@ -316,7 +320,7 @@ def mark_audio_too_long(conn, store, binding, prepared, playable):
     current = _safe_read(_result, conn, binding, scope, prepared.request_id, entry, playable)
     if current != prepared or current.parts != prepared.parts:
         return False
-    entry['audio_too_long'] = _rendered_revision(prepared.turn_id, prepared.outputs, prepared.skipped, prepared.parts)
+    entry['audio_too_long'] = prepared.rendered_revision
     _save(conn, scope, entries)
     return True
 
