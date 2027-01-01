@@ -104,7 +104,7 @@ and Vault approvals to the person at the Mac in every mode.
 
 On a compatible macOS driver, activate the original window with `await
 win.activate()` before opening the picker. Selection requires the verified
-picker to be in the foreground. A fresh observation can report
+picker to be in the foreground and in list view. A fresh observation can report
 `selectable_file_picker: true` at the top level, or under `blocked_by_dialog`
 when the original observation is blocked. Use the original window handle
 with `win.selectFile(absolutePath, {readBack})` to select one readable

@@ -264,6 +264,7 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "file_policy_unavailable": "computer.cli.error.filePolicyUnavailable",
     "file_path_denied": "computer.cli.error.filePathDenied",
     "file_path_permission_denied": "computer.cli.error.filePathPermissionDenied",
+    "file_selection_admission_busy": "computer.cli.error.fileSelectionAdmissionBusy",
     "file_selection_admission_timeout": "computer.cli.error.fileSelectionAdmissionTimeout",
     "file_selection_interrupted": "computer.cli.error.fileSelectionInterrupted",
     "file_selection_audit_unavailable": "computer.cli.error.fileSelectionAuditUnavailable",

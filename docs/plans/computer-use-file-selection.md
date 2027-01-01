@@ -15,13 +15,17 @@ Controller retires the old input authority before selection.
 The Controller holds the original window and global selection leases until the
 driver settles. The short-lived private lease binds the nonce to the driver
 session, exact window, picker and file identity. It contains no file path.
-Policy, audit and file admission I/O run off the event loop. A delayed file
-open cannot keep the Controller leases after Stop or an admission deadline,
-and a late descriptor is closed. Turn end, Stop, cancellation and script
+File admission, lease and audit I/O share one worker separate from ordinary
+Computer Use. A delayed file open releases the session and target leases after
+Stop or an admission deadline. The Controller refuses new file selections
+until that worker finishes and disposes of any late descriptor. Ordinary
+observations remain available. A failed audit write blocks further selection until the audit can
+be written again. Turn end, Stop, cancellation and script
 connection invalidation revoke the nonce. After an uncertain dispatch the
 Controller verifies revocation, then waits for proof that the native action
-coordinator is idle or the old daemon generation is retired. It never
-resends the uncertain operation.
+coordinator is idle or the old daemon generation is retired. At release, the
+Controller verifies that the current proxy and driver generation are still
+the ones supplying the proof. It never resends the uncertain operation.
 
 The CLI reports a handoff. The SDK can confirm a handoff only after an
 application-specific callback accepts a fresh observation of the original window.

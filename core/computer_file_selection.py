@@ -16,11 +16,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Executor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from config.atomic_io import write_atomic
 from vibe.logging_config import APPLICATION_LOG_BACKUP_COUNT, APPLICATION_LOG_MAX_BYTES
@@ -32,6 +33,7 @@ POLICY_LIFETIME_MS = 120_000
 _policy_writer = threading.Lock()
 _audit_writer = threading.Lock()
 logger = logging.getLogger(__name__)
+_IOResult = TypeVar("_IOResult")
 
 
 def file_selection_supported() -> bool:
@@ -176,12 +178,31 @@ class FileSelection:
     _revoked: threading.Event = field(default_factory=threading.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
-    _cleanup: asyncio.Task[bool] | None = field(default=None, init=False)
+    _executor: Executor | None = field(default=None, init=False)
+    _workers: set[asyncio.Future[Any]] = field(default_factory=set, init=False)
+    _publishing: bool = field(default=False, init=False)
+    _cleanup: asyncio.Future[bool] | None = field(default=None, init=False)
     _target: Path | None = field(default=None, init=False)
     _revision: str | None = field(default=None, init=False)
 
-    def bind_loop(self) -> None:
+    def bind_loop(self, executor: Executor | None = None) -> None:
         self._loop = asyncio.get_running_loop()
+        self._executor = executor
+
+    def track_io(self, worker: asyncio.Future[_IOResult]) -> asyncio.Future[_IOResult]:
+        self._workers.add(worker)
+        worker.add_done_callback(self._workers.discard)
+        return worker
+
+    def run_io(self, run: Callable[[], _IOResult]) -> asyncio.Future[_IOResult]:
+        return self.track_io(asyncio.get_running_loop().run_in_executor(self._executor, run))
+
+    def io_pending(self) -> bool:
+        return any(not worker.done() for worker in self._workers)
+
+    async def drain_io(self) -> None:
+        while workers := tuple(worker for worker in self._workers if not worker.done()):
+            await asyncio.wait(workers)
 
     def live(self) -> bool:
         return not self._revoked.is_set() and self.ensure_live()
@@ -193,6 +214,9 @@ class FileSelection:
 
     async def wait_stopped(self) -> None:
         await self._stopped.wait()
+
+    def begin_publication(self) -> None:
+        self._publishing = True
 
     def publish(
         self, state_path: Path, target: Mapping[str, Any], picker: dict[str, int], identity: dict[str, str],
@@ -226,16 +250,21 @@ class FileSelection:
 
     def _on_stop(self) -> None:
         self._stopped.set()
-        self._schedule_cleanup()
+        if self._publishing and self._cleanup is None:
+            self._schedule_cleanup()
 
-    def _schedule_cleanup(self) -> asyncio.Task[bool]:
+    def _schedule_cleanup(self) -> asyncio.Future[bool]:
         if self._cleanup is None or (self._cleanup.done() and not self._cleanup.result()):
-            self._cleanup = asyncio.create_task(asyncio.to_thread(self._remove_policy))
+            self._cleanup = self.run_io(self._remove_policy)
         return self._cleanup
 
-    async def settle_policy(self) -> bool:
+    def retire_policy(self) -> asyncio.Future[bool]:
+        """Queue removal before any subsequent file-close or audit work."""
         self._revoked.set()
-        return await asyncio.shield(self._schedule_cleanup())
+        return self._schedule_cleanup()
+
+    async def settle_policy(self) -> bool:
+        return await asyncio.shield(self.retire_policy())
 
     def _remove_policy(self) -> bool:
         with _policy_writer:

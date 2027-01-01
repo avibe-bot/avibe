@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 import errno
@@ -46,14 +47,23 @@ class _PickerDriver(_WindowHandleUpstream):
         self.readable = False
         self.settlement = "idle"
         self.after_settlement_probe = None
+        self.ended_sessions = set()
 
     async def request(self, method, params):
         name, args = params["name"], params["arguments"]
+        settlement = (
+            name == "get_window_state"
+            and args.get("query") == computer_server.FILE_SELECTION_SETTLEMENT_QUERY
+            and args.get("include_accessibility_tree") is False and args.get("include_screenshot") is False
+            and set(args) == {"session", "pid", "window_id", "include_accessibility_tree", "include_screenshot", "query"}
+        )
+        if args.get("session") in self.ended_sessions and not settlement:
+            return driver_session_ended_refusal(name, args["session"])
         if name not in {"select_file", "get_window_state"}:
             return await super().request(method, params)
         self.calls.append((method, params))
         if name == "get_window_state":
-            if args.get("query") == computer_server.FILE_SELECTION_SETTLEMENT_QUERY:
+            if settlement:
                 assert not self.policy_path.exists()
                 assert args["include_accessibility_tree"] is False and args["include_screenshot"] is False
                 if self.after_settlement_probe:
@@ -253,14 +263,14 @@ async def test_revocation_holds_window_and_global_leases_through_native_settleme
         server.interrupt_file_selection_for_script("bound")
     await _wait_until(lambda: not policy.exists())
     concurrent = await server.select_file({**_arguments(selection_root, "other"), "window_id": 10}, _attempt("other"))
-    assert concurrent["structuredContent"]["code"] == "target_busy"
+    assert concurrent["structuredContent"]["code"] == "file_selection_admission_busy"
     new_action = await server.call_tool("bring_to_front", {**_TARGET, "session": "another"})
     assert new_action["structuredContent"]["code"] == "target_busy"
     driver.release.set()
     await asyncio.gather(*server._selection_tasks)
     if interrupt != "caller":
         assert (await request)["structuredContent"]["params"]["committed"] is False
-    assert [row["outcome"] for row in _audit(policy)] == ["target_busy", "file_selection_interrupted"]
+    assert [row["outcome"] for row in _audit(policy)] == ["file_selection_interrupted"]
     await server.close()
 
 
@@ -423,6 +433,7 @@ async def test_stop_during_slow_policy_publication_never_sends_native_input(monk
         outcome = await asyncio.wait_for(pending, 1)
     finally:
         release.set()
+    await _wait_until(lambda: server._file_io_owner is None)
     assert outcome["structuredContent"]["code"] == "file_selection_interrupted"
     assert not holder["driver"].entered.is_set() and not policy.exists()
     assert _audit(policy)[0]["committed"] is False
@@ -485,11 +496,14 @@ async def test_stop_during_picker_observation_precedes_all_file_admission(monkey
 @pytest.mark.asyncio
 async def test_late_file_open_releases_session_and_target_before_worker_returns(monkeypatch, selection_root, interrupt):
     server, holder, policy = _server(monkeypatch, selection_root)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
     entered, finish, closed = threading.Event(), threading.Event(), threading.Event()
     real_open = computer_server.open_selection
+    started = []
 
     @contextmanager
     def delayed_once(parts):
+        started.append(parts)
         if entered.is_set():
             with real_open(parts) as identity:
                 yield identity
@@ -515,12 +529,27 @@ async def test_late_file_open_releases_session_and_target_before_worker_returns(
         assert first["structuredContent"]["code"] == expected
         assert first["structuredContent"]["dispatched"] is False and not policy.exists()
         assert not closed.is_set()
-        second = await server.select_file(_arguments(selection_root), _attempt())
-        assert second["structuredContent"] == _HANDOFF
+        retries = await asyncio.gather(*(
+            server.select_file(_arguments(selection_root, f"retry-{i}"), _attempt(f"retry-{i}"))
+            for i in range(8)
+        ))
+        assert {retry["structuredContent"]["code"] for retry in retries} == {"file_selection_admission_busy"}
+        assert all(retry["structuredContent"]["dispatched"] is False for retry in retries)
+        assert len(started) == 1
+        ordinary = await asyncio.wait_for(
+            server.call_tool("list_windows", {"session": SESSION, "pid": 41}), 1,
+        )
+        assert ordinary["structuredContent"]["windows"]
+        action = await server.call_tool("bring_to_front", {**_TARGET, "session": "another"})
+        assert not action.get("isError")
     finally:
         finish.set()
     assert await asyncio.to_thread(closed.wait, 3)
+    await _wait_until(lambda: server._file_io_owner is None)
+    assert not holder["driver"].entered.is_set()
+    assert (await server.select_file(_arguments(selection_root), _attempt()))["structuredContent"] == _HANDOFF
     assert [p["name"] for _, p in holder["driver"].calls].count("select_file") == 1
+    assert [row["outcome"] for row in _audit(policy)] == [expected, "handoff_unverified"]
     await server.close()
 
 
@@ -570,6 +599,7 @@ async def test_unknown_dispatch_recovers_only_after_verified_revocation_and_idle
     assert str(selection_root[0]) not in json.dumps(result) and policy.exists()
     if kind == "transport":
         holder["driver"] = _PickerDriver(policy)
+        holder["driver"].ended_sessions.add(driver.last_policy["session"])
     probe_driver = holder["driver"]
     probe_driver.selection_outcome = None
     probe_driver.settlement = "busy"
@@ -586,6 +616,11 @@ async def test_unknown_dispatch_recovers_only_after_verified_revocation_and_idle
     first_probe, = probes()
     assert first_probe["session"] == driver.last_policy["session"]
     assert {key: first_probe[key] for key in _TARGET} == _TARGET
+    if kind == "transport":
+        assert not any(
+            call["arguments"].get("session") == first_probe["session"] and call["name"] in {"start_session", "get_screen_size"}
+            for _, call in probe_driver.calls
+        )
     probe_driver.settlement = "idle"
     assert (await server.select_file(next_args, _attempt("other")))["structuredContent"] == _HANDOFF
     assert [p["name"] for _, p in driver.calls].count("select_file") == (1 if kind == "transport" else 2)
@@ -610,6 +645,160 @@ async def test_idle_probe_racing_daemon_replacement_cannot_authorize_on_the_reti
     raced = await server.select_file(_arguments(selection_root), _attempt())
     assert raced["structuredContent"]["code"] == "file_selection_settlement_pending"
     assert sum(p["name"] == "select_file" for _, p in previous.calls) == 1
+    assert (await server.select_file(_arguments(selection_root), _attempt()))["structuredContent"] == _HANDOFF
+    await server.close()
+
+
+@pytest.mark.asyncio
+async def test_admission_from_retired_daemon_cannot_release_new_daemons_busy_reservation(monkeypatch, selection_root):
+    server, holder, policy = _server(monkeypatch, selection_root)
+    retired = holder["driver"]
+    paused, resume = asyncio.Event(), asyncio.Event()
+    check_settlement = server._retire_unsettled_file_selection
+
+    async def pause_after_old_key_check(upstream, surface):
+        if upstream is retired and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return await check_settlement(upstream, surface)
+
+    monkeypatch.setattr(server, "_retire_unsettled_file_selection", pause_after_old_key_check)
+    old_call = asyncio.create_task(server.call_tool("list_windows", {"session": "old", "pid": 41}))
+    try:
+        await asyncio.wait_for(paused.wait(), 2)
+        holder["state"] = replace(holder["state"], generation=2)
+        holder["driver"] = current = _PickerDriver(policy)
+        current.settlement = "busy"
+        current.selection_outcome = {"error": {"code": -32603}}
+        result = await server.select_file(_arguments(selection_root), _attempt())
+        assert result["structuredContent"]["code"] == "file_selection_outcome_unknown"
+    finally:
+        resume.set()
+    await asyncio.wait_for(old_call, 2)
+    blocked = await server.call_tool("bring_to_front", {**_TARGET, "session": "third"})
+    assert blocked["structuredContent"]["code"] == "target_busy"
+    assert not any(p["name"] == "bring_to_front" for _, p in current.calls)
+    current.settlement = "idle"
+    action = await server.call_tool("bring_to_front", {**_TARGET, "session": "third"})
+    assert not action.get("isError")
+    await server.close()
+
+
+@pytest.mark.asyncio
+async def test_settlement_state_read_keeps_one_owner_after_caller_deadline(monkeypatch, selection_root):
+    server, holder, _ = _server(monkeypatch, selection_root)
+    driver = holder["driver"]
+    driver.settlement = "busy"
+    driver.selection_outcome = {"error": {"code": -32603}}
+    initial = await server.select_file(_arguments(selection_root), _attempt())
+    assert initial["structuredContent"]["code"] == "file_selection_outcome_unknown"
+    surface = server._surface
+    entered, finish = threading.Event(), threading.Event()
+    verify = server._revalidate_daemon_key
+
+    def paused_state_read(expected):
+        if not entered.is_set():
+            entered.set()
+            assert finish.wait(5)
+        return verify(expected)
+
+    monkeypatch.setattr(server, "_revalidate_daemon_key", paused_state_read)
+    monkeypatch.setattr(computer_server, "_FILE_SETTLEMENT_PROBE_SECONDS", 0.25)
+    try:
+        assert not await server._retire_unsettled_file_selection(driver, surface)
+        assert entered.is_set() and server._file_settlement_lock.locked()
+        owner = server._file_settlement_task
+        for _ in range(5):
+            assert not await server._retire_unsettled_file_selection(driver, surface)
+            assert server._file_settlement_task is owner
+        assert not any(call["arguments"].get("query") for _, call in driver.calls)
+    finally:
+        finish.set()
+    assert not await asyncio.wait_for(owner, 2)
+    assert server._unsettled_selection is not None
+    driver.settlement = "idle"
+    assert await server._retire_unsettled_file_selection(driver, surface)
+    await server.close()
+
+
+@pytest.mark.parametrize("phase", ["check_available", "state_recheck", "record"])
+@pytest.mark.asyncio
+async def test_blocked_file_io_refuses_new_file_attempts_without_blocking_ordinary_use(monkeypatch, selection_root, phase):
+    server, holder, policy = _server(monkeypatch, selection_root)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    monkeypatch.setattr(computer_server, "_FILE_ADMISSION_IO_SECONDS", 0.25)
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def block_first():
+        calls.append(phase)
+        if len(calls) == 1:
+            entered.set()
+            assert finish.wait(5)
+
+    if phase == "state_recheck":
+        verify = server._revalidate_daemon_key
+
+        def slow_file_recheck(expected):
+            if threading.current_thread().name.startswith("computer-use-file"):
+                block_first()
+            return verify(expected)
+
+        monkeypatch.setattr(server, "_revalidate_daemon_key", slow_file_recheck)
+    else:
+        original = getattr(selection.FileSelectionAudit, phase)
+
+        def slow_audit(self, *args):
+            block_first()
+            return original(self, *args)
+
+        monkeypatch.setattr(selection.FileSelectionAudit, phase, slow_audit)
+
+    first_task = asyncio.create_task(server.select_file(_arguments(selection_root), _attempt()))
+    try:
+        await _wait_until(entered.is_set)
+        first = await asyncio.wait_for(first_task, 2)
+        if phase == "record":
+            assert first["structuredContent"] == _HANDOFF
+        else:
+            assert first["structuredContent"]["code"] == "file_selection_admission_timeout"
+        for index in range(4):
+            sid = f"audit-{index}"
+            refused = await server.select_file(_arguments(selection_root, sid), _attempt(sid))
+            assert refused["structuredContent"]["code"] == "file_selection_admission_busy"
+        assert len(calls) == 1
+        ordinary = await asyncio.wait_for(server.call_tool("list_windows", {"session": "normal", "pid": 41}), 1)
+        assert ordinary["structuredContent"]["windows"]
+    finally:
+        finish.set()
+    await _wait_until(lambda: server._file_io_owner is None)
+    assert len(_audit(policy)) == 1
+    holder["driver"].open = True
+    assert (await server.select_file(_arguments(selection_root), _attempt()))["structuredContent"] == _HANDOFF
+    await server.close()
+
+
+@pytest.mark.asyncio
+async def test_known_audit_write_failure_stops_new_native_actions_until_a_write_succeeds(monkeypatch, selection_root):
+    server, holder, policy = _server(monkeypatch, selection_root)
+    original = selection.FileSelectionAudit.record
+    fail = True
+
+    def maybe_fail(self, *args):
+        if fail:
+            raise OSError(errno.ENOSPC, "test audit filesystem full")
+        return original(self, *args)
+
+    monkeypatch.setattr(selection.FileSelectionAudit, "record", maybe_fail)
+    assert (await server.select_file(_arguments(selection_root), _attempt()))["structuredContent"] == _HANDOFF
+    holder["driver"].open = True
+    refused = await server.select_file(_arguments(selection_root), _attempt())
+    assert refused["structuredContent"]["code"] == "file_selection_audit_unavailable"
+    assert [p["name"] for _, p in holder["driver"].calls].count("select_file") == 1
+    fail = False
+    refused = await server.select_file(_arguments(selection_root), _attempt())
+    assert refused["structuredContent"]["code"] == "file_selection_audit_unavailable"
+    assert [row["outcome"] for row in _audit(policy)] == ["file_selection_audit_unavailable"]
     assert (await server.select_file(_arguments(selection_root), _attempt()))["structuredContent"] == _HANDOFF
     await server.close()
 

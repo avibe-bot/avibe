@@ -302,7 +302,7 @@ vibe computer select-file --arg pid=123 --arg window_id=456 --arg path=/Users/yo
 Use the original app window's IDs. In a Computer Use script, use
 `await win.activate()` before opening the picker. The CLI returns
 `handoff_unverified` once the picker has closed after handing the file to the app.
-The picker must be in the foreground when selection starts. In a script,
+The picker must be in the foreground and in list view when selection starts. In a script,
 `win.selectFile(path, {readBack})` can return `confirmed` if `readBack` sees the
 expected result in a fresh observation of the original window and returns
 `"ready"`. If application readback is unavailable, check the app before trying

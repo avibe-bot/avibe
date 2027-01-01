@@ -8,6 +8,7 @@ desktop state on every call and replaces only its short-lived upstream proxy.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ctypes
 from copy import deepcopy
@@ -1191,7 +1192,7 @@ async def _file_admission_io(
         operation.require_not_revoked()
         return run()
 
-    worker = asyncio.create_task(asyncio.to_thread(checked))
+    worker = operation.run_io(checked)
     stop = asyncio.create_task(operation.wait_stopped())
     accepted = False
     try:
@@ -1200,9 +1201,8 @@ async def _file_admission_io(
             raise FileSelectionRefused("file_selection_interrupted")
         if not worker.done():
             raise FileSelectionRefused("file_selection_admission_timeout")
-        value = worker.result()
         accepted = True
-        return value
+        return worker.result()
     finally:
         stop.cancel()
         if not accepted:
@@ -1210,12 +1210,12 @@ async def _file_admission_io(
                 try:
                     await worker
                     if discard is not None:
-                        await asyncio.to_thread(discard)
+                        await operation.run_io(discard)
                 except Exception:
                     # The worker's result is no longer usable even if it succeeded.
                     pass
 
-            asyncio.create_task(dispose_late_result())
+            operation.track_io(asyncio.create_task(dispose_late_result()))
 
 
 class _TargetLockManager:
@@ -1476,6 +1476,11 @@ class ComputerUseServer:
         self._active_selection: FileSelection | None = None
         self._unsettled_selection: _UnsettledFileSelection | None = None
         self._file_settlement_lock = asyncio.Lock()
+        self._file_settlement_task: asyncio.Task[bool] | None = None
+        self._file_io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computer-use-file")
+        self._file_io_owner: FileSelection | None = None
+        self._file_io_closing = False
+        self._file_audit_failed = threading.Event()
 
     def interrupt_desktop_input(self, session_id: str) -> bool:
         """Request native interruption without waiting for policy I/O on Stop."""
@@ -1509,10 +1514,37 @@ class ComputerUseServer:
         self, arguments: dict[str, Any], operation: FileSelection, *, handle_descriptor: Any = _NO_SCRIPT_HANDLE,
     ) -> dict[str, Any]:
         """Keep the leases and file descriptor in a task that can settle after cancellation."""
-        operation.bind_loop()
+        if self._file_io_closing:
+            return _file_selection_error("file_selection_unavailable", dispatched=False)
+        if self._file_io_owner is not None:
+            # Refuse before submitting any worker or audit append. Filesystem
+            # calls cannot be cancelled in Python, even after the request ends.
+            return _file_selection_error("file_selection_admission_busy", dispatched=False)
+        self._file_io_owner = operation
+        operation.bind_loop(self._file_io_executor)
         task = asyncio.create_task(self._select_file_attempt(arguments, operation, handle_descriptor))
         self._selection_tasks.add(task)
-        task.add_done_callback(self._selection_tasks.discard)
+
+        def release_owner() -> None:
+            if self._file_io_owner is operation:
+                self._file_io_owner = None
+            if self._file_io_closing:
+                self._file_io_executor.shutdown(wait=False)
+
+        async def drain_then_release() -> None:
+            await operation.drain_io()
+            release_owner()
+
+        def attempt_finished(completed: asyncio.Task[Any]) -> None:
+            self._selection_tasks.discard(completed)
+            if operation.io_pending():
+                drain = asyncio.create_task(drain_then_release())
+                self._selection_tasks.add(drain)
+                drain.add_done_callback(self._selection_tasks.discard)
+            else:
+                release_owner()
+
+        task.add_done_callback(attempt_finished)
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -1533,12 +1565,18 @@ class ComputerUseServer:
             try:
                 audit.record(operation, arguments, result)
             except OSError:
+                self._file_audit_failed.set()
                 logger.warning("Computer Use could not write a file selection audit record")
+            else:
+                self._file_audit_failed.clear()
 
-        try:
-            await asyncio.wait_for(asyncio.shield(asyncio.create_task(asyncio.to_thread(record))), _FILE_ADMISSION_IO_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning("Computer Use file selection audit write is delayed")
+        already_busy = operation.io_pending()
+        writing = operation.run_io(record)
+        if not already_busy:
+            try:
+                await asyncio.wait_for(asyncio.shield(writing), _FILE_ADMISSION_IO_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("Computer Use file selection audit write is delayed")
         return result
 
     async def _dispatch_file_selection(
@@ -1579,6 +1617,8 @@ class ComputerUseServer:
                 self._retire_window_observation(target, current)
             stage = "path_admission"
             parts = selection_path_parts(arguments["path"])
+            if self._file_audit_failed.is_set():
+                raise FileSelectionRefused("file_selection_audit_unavailable")
             try:
                 await _file_admission_io(operation, FileSelectionAudit(self._state_path).check_available)
             except OSError as exc:
@@ -1593,6 +1633,7 @@ class ComputerUseServer:
                 if self._upstream is not upstream or self.dialog_generation(operation.session) != upstream.serial:
                     raise _DaemonGenerationChanged()
                 publishing = True
+                operation.begin_publication()
                 revision = await _file_admission_io(
                     operation, lambda: operation.publish(self._state_path, target, proof, identity),
                 )
@@ -1620,9 +1661,15 @@ class ComputerUseServer:
                     for current in self._sessions.values():
                         self._retire_window_observation(target, current)
             finally:
+                already_busy = operation.io_pending() and not published
                 if publishing:
-                    operation.revoke()
-                await asyncio.to_thread(opened.__exit__, None, None, None)
+                    operation.retire_policy()
+                closing = operation.run_io(lambda: opened.__exit__(None, None, None))
+                if not already_busy:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(closing), _FILE_ADMISSION_IO_SECONDS)
+                    except asyncio.TimeoutError:
+                        logger.warning("Computer Use file descriptor cleanup is delayed")
         except FileSelectionRefused as exc:
             return _file_selection_error(
                 str(exc), dispatched=False, stage=stage,
@@ -1647,7 +1694,7 @@ class ComputerUseServer:
         """Release only after generation retirement or same-daemon native proof."""
         if self._unsettled_selection is None:
             return True
-        if self._file_settlement_lock.locked():
+        if self._file_io_closing or (self._file_settlement_task is not None and not self._file_settlement_task.done()):
             return False
 
         async def prove_idle(pending: _UnsettledFileSelection) -> bool:
@@ -1658,32 +1705,56 @@ class ComputerUseServer:
                 "query": FILE_SELECTION_SETTLEMENT_QUERY,
             }})
             result = response.get("result") if isinstance(response, Mapping) and "error" not in response else None
-            if (
-                not isinstance(result, Mapping)
-                or (result.get("isError") is not None and result.get("isError") is not False)
-                or result.get("structuredContent") != {"file_selection_check": "idle"}
-            ):
-                return False
-            await asyncio.to_thread(self._revalidate_daemon_key, surface.key)
-            return self._upstream is upstream and upstream.alive
+            return (
+                isinstance(result, Mapping)
+                and (result.get("isError") is None or result.get("isError") is False)
+                and result.get("structuredContent") == {"file_selection_check": "idle"}
+            )
 
-        async with self._file_settlement_lock:
-            pending = self._unsettled_selection
-            if pending is None:
-                return True
-            if self._active_selection is pending.operation:
-                return False
-            if pending.daemon == surface.key[0]:
-                if SELECT_FILE not in surface.names:
+        async def is_current(pending: _UnsettledFileSelection) -> bool:
+            await asyncio.to_thread(self._revalidate_daemon_key, surface.key)
+            return (
+                not self._file_io_closing
+                and self._unsettled_selection is pending
+                and self._active_selection is not pending.operation
+                and self._upstream is upstream
+                and self._upstream_key == surface.key
+                and upstream.alive
+            )
+
+        async def settle() -> bool:
+            async with self._file_settlement_lock:
+                pending = self._unsettled_selection
+                if pending is None:
+                    return True
+                if self._active_selection is pending.operation:
                     return False
                 try:
-                    if not await asyncio.wait_for(prove_idle(pending), _FILE_SETTLEMENT_PROBE_SECONDS):
+                    # A call admitted by a formerly live daemon cannot retire a
+                    # newer call's reservation, even if their keys differ.
+                    if not await is_current(pending):
                         return False
-                except (asyncio.TimeoutError, _DaemonGenerationChanged, UpstreamUnavailable):
+                    if pending.daemon == surface.key[0]:
+                        if SELECT_FILE not in surface.names:
+                            return False
+                        if not await asyncio.wait_for(prove_idle(pending), _FILE_SETTLEMENT_PROBE_SECONDS):
+                            return False
+                        if not await is_current(pending):
+                            return False
+                except (asyncio.TimeoutError, _DaemonGenerationChanged, UpstreamUnavailable, OSError):
                     return False
-            await asyncio.shield(pending.lease.release())
-            self._unsettled_selection = None
-            return True
+                await asyncio.shield(pending.lease.release())
+                if self._unsettled_selection is pending:
+                    self._unsettled_selection = None
+                return True
+
+        # Keep the lock owner alive until the state read is actually finished.
+        # A caller leaving cannot build a queue of abandoned rechecks.
+        self._file_settlement_task = task = asyncio.create_task(settle())
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), _FILE_SETTLEMENT_PROBE_SECONDS)
+        except asyncio.TimeoutError:
+            return False
 
     def _write_desktop_interrupt(self) -> None:
         try:
@@ -2549,8 +2620,11 @@ class ComputerUseServer:
         }
 
     async def close(self) -> None:
+        self._file_io_closing = True
         if self._active_selection is not None:
             self._active_selection.revoke()
+        if self._file_settlement_task is not None:
+            self._file_settlement_task.cancel()
         await self._drain_desktop_interrupts()
         async with self._upstream_lock:
             upstream = self._upstream
@@ -2561,6 +2635,8 @@ class ComputerUseServer:
         if self._unsettled_selection is not None:
             await self._unsettled_selection.lease.release()
             self._unsettled_selection = None
+        if self._file_io_owner is None:
+            self._file_io_executor.shutdown(wait=False)
 
 
 async def _serve_stdio() -> None:
