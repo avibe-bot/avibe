@@ -39,6 +39,13 @@ _GOOGLE_TOOL_KEYS: Final = {kind: key for key, kind in GOOGLE_NATIVE_TOOL_TYPES.
 # A search answer is a short cited list; this bounds a misbehaving response.
 EXECUTOR_RESPONSE_MAX_BYTES: Final = 16 * 1024 * 1024
 _SNIPPET_CHARS: Final = 500
+# OpenAI gives what stood on the pages only when asked, and only here is it asked: a provider that refuses the value
+# costs this one search, which then goes to the next executor, and not a chat. A subscription is not asked.
+_PAGE_SOURCES: Final = "web_search_call.action.sources"
+_PAGE_RESULTS: Final = "web_search_call.results"
+_PAGES_WITH_TEXT: Final = 5
+# What OpenAI puts before a page's text: its own citation mark and the word limit, then when the page was read.
+_RESULT_HEAD: Final = re.compile(r"^\s*(?:\ue200[^\ue201]*\ue201)?\s*(?:\[wordlim: \d+\])?\s*(Published: [^;\n]{1,40};)?\s*(?:Crawled: [^;\n]{1,40};)?")
 # The url_citation annotations one response's record reads; an executor's answer cites tens.
 _MAX_CITATIONS: Final = 256
 _X_POST_HOSTS: Final = ("x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com")
@@ -179,6 +186,8 @@ def executor_request(
         }
         if include:
             payload["include"] = list(include)
+            if call.tool == "web_search" and _PAGE_SOURCES in include and source.kind == "api_key":
+                payload["include"].append(_PAGE_RESULTS)
     return ModelHubRequest(payload, protocol=protocol)
 
 
@@ -369,7 +378,21 @@ def _responses_record(tool: str, readout: ResponsesReadout, say: Say, failed: Fa
         if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str)
     ]
     cited = _cited_sources(texts, x_posts_only=tool == "x_search")
-    sources = _merge_sources(cited, [] if tool == "x_search" else _call_sources(calls))
+    if tool == "x_search":
+        sources = _merge_sources(cited)
+    else:
+        pages = _call_results(calls)
+        texts_of = {page["url"]: page["snippet"] for page in pages if "snippet" in page}
+        for source in cited:  # What was said of a page, and how the page itself begins: the next question is often about it.
+            if text := texts_of.get(source["url"]):
+                source["snippet"] = f"{source['snippet']} … {text}" if source.get("snippet") else text
+        for page in pages[_PAGES_WITH_TEXT:]:
+            page.pop("snippet", None)
+        sources = _merge_sources(cited, pages, _call_sources(calls))
+        if sources and not any(source.get("snippet") for source in sources):
+            # Neither marked nor given: without the answer's own words nothing of what was found would be kept.
+            if said := " ".join(" ".join(part["text"] for part in texts).split()):
+                sources[0]["snippet"] = f"(The whole search, not this page alone:) {said[:2 * _SNIPPET_CHARS]}"
     if failed is not None:
         return ExecutorResult(failed_record(failed, sources))
     if any(call.get("status") == "failed" for call in calls):
@@ -424,6 +447,25 @@ def _call_sources(calls: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(source, dict) and isinstance(source.get("url"), str) and source["url"]:
                 sources.append({"url": source["url"]})
     return sources
+
+
+def _call_results(calls: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The pages in the provider's order, each with the beginning of its text."""
+
+    pages: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        results = call.get("results")
+        for result in results if isinstance(results, list) else ():
+            url = _text_field(result, "url") if isinstance(result, dict) else None
+            if not url or result.get("type") not in (None, "text_result"):
+                continue
+            page = pages.setdefault(url, {"url": url})
+            if (title := (_text_field(result, "title") or "").strip()):
+                page.setdefault("title", title)
+            text = _RESULT_HEAD.sub(lambda found: f"{found[1]} " if found[1] else "", _text_field(result, "snippet") or "", count=1)
+            if text := " ".join(re.sub("[\ue200-\ue2ff]", "", text).split()):
+                page.setdefault("snippet", text[:_SNIPPET_CHARS])
+    return list(pages.values())
 
 
 def _cited_sources(parts: list[Mapping[str, Any]], *, x_posts_only: bool) -> list[dict[str, Any]]:
