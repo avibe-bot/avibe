@@ -530,11 +530,13 @@ def review_mode_for_context(signing_context: Any) -> str:
     if body is None:
         return "understood"
     text = _readable_text(body)
-    if len(body) == 32 or (text is not None and _HASH_TEXT_RE.fullmatch(text.strip())):
+    if (len(body) == 32 and text is None) or (text is not None and _HASH_TEXT_RE.fullmatch(text.strip())):
         return "digest_only"
     if len(body) == 66 and body.startswith(b"\x19\x01"):
         return "digest_only"
-    return "arbitrary_content" if kind == ARBITRARY_CONTENT_CONTEXT_KIND or text is None else "understood"
+    # A text of 32 bytes was there to read, under the warning a hash gets.
+    unsure = kind == ARBITRARY_CONTENT_CONTEXT_KIND or text is None or len(body) == 32
+    return "arbitrary_content" if unsure else "understood"
 
 
 def audit_fields_for_context(signing_context: Any, *, protected: bool) -> dict[str, Any]:
