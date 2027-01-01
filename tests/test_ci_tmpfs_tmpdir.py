@@ -331,7 +331,10 @@ def test_disk_tmp_required_test_files_matches_xattr_and_atime_tests() -> None:
         rel = path.relative_to(ROOT).as_posix()
         if rel.startswith("tests/e2e/"):
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        source = path.read_text(encoding="utf-8")
+        if "setxattr" not in source and "st_atime" not in source:
+            continue
+        tree = ast.parse(source, filename=rel)
         requires_disk_tmp = False
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module == "os":

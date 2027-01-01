@@ -19,6 +19,7 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from alembic.config import Config
@@ -635,6 +636,23 @@ def _run_alembic_stamp(cfg: Config, revision: str) -> None:
         script.run_env()
 
 
+_SCRIPT_BRIDGE_ANCESTRY_LOCK = threading.Lock()
+_SCRIPT_BRIDGE_ANCESTRY: WeakKeyDictionary[ScriptDirectory, dict[frozenset[str], tuple]] = WeakKeyDictionary()
+
+
+def _bridge_ancestry(script: ScriptDirectory, revisions: set[str]) -> tuple:
+    key = frozenset(revisions)
+    with _SCRIPT_BRIDGE_ANCESTRY_LOCK:
+        per_script = _SCRIPT_BRIDGE_ANCESTRY.get(script)
+        if per_script is not None and key in per_script:
+            return per_script[key]
+    items = tuple(script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True))
+    with _SCRIPT_BRIDGE_ANCESTRY_LOCK:
+        per_script = _SCRIPT_BRIDGE_ANCESTRY.setdefault(script, {})
+        per_script[key] = items
+    return items
+
+
 @lru_cache(maxsize=512)
 def _cached_file_migration_epoch(
     path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
@@ -642,10 +660,18 @@ def _cached_file_migration_epoch(
     return sys.modules[__name__].declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
-def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
+def declared_compatibility_epoch(
+    script: ScriptDirectory,
+    revisions: set[str],
+    *,
+    _file_epoch_cache: dict[str, int] | None = None,
+) -> int:
     """Epoch at an exact bridge-or-later revision set, using the Alembic graph."""
     epochs = []
-    for item in script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True):
+    for item in _bridge_ancestry(script, revisions):
+        if _file_epoch_cache is not None and item.revision in _file_epoch_cache:
+            epochs.append(_file_epoch_cache[item.revision])
+            continue
         path = Path(item.path)
         st = path.stat()
         try:
@@ -657,8 +683,14 @@ def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -
         # Module-level annotations/defaults and opaque breaking helpers can
         # mutate module attributes. The literal source is the contract that
         # commit validation must enforce, regardless of those Python effects.
-        epochs.append(epoch or 1)
+        resolved = epoch or 1
+        if _file_epoch_cache is not None:
+            _file_epoch_cache[item.revision] = resolved
+        epochs.append(resolved)
     return max(epochs)
+
+
+_DEFAULT_DECLARED_COMPATIBILITY_EPOCH = declared_compatibility_epoch
 
 
 def is_proven_additive_successor(
