@@ -1,10 +1,11 @@
 name: Browser extension
 
 # The extension's own tests: its units, its window in Chromium, and the encrypted way from a page to an Agent's Turn against a
-# disposable instance. The production folder is kept as an artifact, built from the same commit.
+# disposable instance. The production folder is kept as an artifact once all of that is green. What goes to the Chrome Web Store is
+# the one of a commit in master: only that one is called "production".
 on:
   pull_request:
-    paths:
+    paths: &paths
       - 'browser-extension/**'
       - 'core/browser_*'
       - 'core/handlers/browser_*'
@@ -25,13 +26,16 @@ on:
       - 'vibe/browser_*'
       - 'vibe/ui_browser_*'
       - '.github/workflows/browser-extension.yml'
+  push:
+    branches: [master]
+    paths: *paths
 
 permissions:
   contents: read
 
 concurrency:
-  group: browser-extension-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: browser-extension-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   extension:
@@ -40,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -70,14 +74,6 @@ jobs:
           cp -R .output/chrome-mv3 "$RUNNER_TEMP/extension"
           (cd "$RUNNER_TEMP/extension" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
           cat "$RUNNER_TEMP/SHA256SUMS"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: browser-extension-production
-          path: |
-            ${{ runner.temp }}/extension
-            ${{ runner.temp }}/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 14
       - name: Unit tests
         run: npm test --prefix browser-extension
       - name: The window in Chromium
@@ -93,3 +89,12 @@ jobs:
         env:
           AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: '1'
         run: uv run --no-sync python -m pytest -q -s browser-extension/tests/instance-link-fixture.py
+      - name: Keep the production folder, now that every test is green
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-extension-${{ github.event_name == 'push' && 'production' || format('pull-request-{0}', github.event.pull_request.number) }}
+          path: |
+            ${{ runner.temp }}/extension
+            ${{ runner.temp }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
