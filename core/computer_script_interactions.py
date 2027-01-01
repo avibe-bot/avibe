@@ -6,11 +6,13 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import logging
+import secrets
 from typing import Any, Callable
 from weakref import ReferenceType, ref
 
 from core import async_timeouts
 from core.computer_cli import dialog_identity
+from core.computer_file_selection import FileSelection
 from core.computer_script_handles import AppHandleDescriptor, WindowHandleDescriptor, parse_handle_descriptor
 from core.computer_script_sessions import (
     ComputerScriptSessionError,
@@ -36,6 +38,7 @@ NOTIFY_EVENT = "computer_script_notify"
 _DIALOG_WAIT_SECONDS = 90
 _DIALOG_PROBE_SECONDS = 1
 _DIALOG_READBACK_SECONDS = 10
+_FILE_READBACK_OBSERVE_SECONDS = 6
 _DIALOG_KINDS = frozenset({"app_dialog", "system_privacy", "credential", "unknown"})
 _sleep_before_probe = asyncio.sleep
 
@@ -73,6 +76,7 @@ class _Dialog:
     generation: int | None
     identity: tuple[int, int, int | None] | None
     notice_key: tuple[Any, ...]
+    notice_deferred: bool = False
     waiting: bool = False
 
 
@@ -83,6 +87,14 @@ class _DialogReadback:
     observation: dict[str, Any]
     notice_key: tuple[Any, ...]
     expires_at: float
+
+
+@dataclass
+class _FileSelectionReadback:
+    target: WindowHandleDescriptor
+    generation: int
+    expires_at: float
+    observation_id: str | None = None
 
 
 class ComputerScriptInteractionError(RuntimeError):
@@ -115,6 +127,7 @@ class ComputerScriptInteractionManager:
         self._noticed: OrderedDict[tuple[Any, ...], asyncio.Future[bool]] = OrderedDict()
         self._waiting: dict[str, asyncio.Task[Any]] = {}
         self._readbacks: dict[str, _DialogReadback] = {}
+        self._file_readbacks: dict[str, _FileSelectionReadback] = {}
 
     async def notify(self, token: str, message: str) -> dict[str, Any]:
         binding = self._admit_message(token, message)
@@ -138,6 +151,11 @@ class ComputerScriptInteractionManager:
 
     def on_token_invalidated(self, token: str, code: str) -> None:
         self._readbacks.pop(token, None)
+        self._file_readbacks.pop(token, None)
+        server = getattr(self._controller, "computer_use_server", None)
+        interrupt = getattr(server, "interrupt_file_selection_for_script", None)
+        if callable(interrupt):
+            interrupt(token)
         if (task := self._waiting.get(token)) is not None:
             task.cancel(code)
 
@@ -150,7 +168,12 @@ class ComputerScriptInteractionManager:
     ) -> None:
         evidence = _dialog_evidence(result)
         if evidence is None:
-            return
+            payload = result.get("structuredContent") or {}
+            if payload.get("selectable_file_picker") is not True:
+                return
+            # The readable observation has no public sheet identity. Resolve it
+            # privately if and when the script asks to wait for a person.
+            evidence = {"kind": "app_dialog", "selectable_file_picker": True}
         binding = self._script_sessions.admit(token)
         target = parse_handle_descriptor(descriptor)
         if target is None:
@@ -163,13 +186,14 @@ class ComputerScriptInteractionManager:
             binding.session_id, binding.turn, server, evidence,
             pid=target.pid or 0, window_id=window_id, app_name=app.name or app.bundle_id,
             ensure_live=lambda: self._script_sessions.admit(token), can_wait=window_id > 0,
+            defer_notice=evidence.get("selectable_file_picker") is True,
         )
 
     async def notice_cli_dialog(
         self, admission: ComputerUseAdmission, server: Any, result: dict[str, Any], arguments: dict[str, Any]
     ) -> None:
         evidence = _dialog_evidence(result)
-        if evidence is None:
+        if evidence is None or evidence.get("selectable_file_picker") is True:
             return
 
         def ensure_live() -> None:
@@ -202,14 +226,19 @@ class ComputerScriptInteractionManager:
         app_name: str | None,
         ensure_live: Callable[[], Any],
         can_wait: bool,
+        defer_notice: bool = False,
     ) -> None:
         identity = dialog_identity(evidence)
-        generation = server.dialog_generation(session) if identity and can_wait else None
+        generation = server.dialog_generation(session) if can_wait and (identity or defer_notice) else None
         key = (session, pid, window_id)
         kind = evidence["kind"]
         notice_key = (session, *identity[:2]) if identity else (*key, kind)
         current = self._dialogs.get(key)
         if current is not None and current.waiting:
+            return
+        if defer_notice:
+            if can_wait and notice_key not in self._noticed:
+                self._remember(self._dialogs, key, _Dialog(ref(turn), generation, identity, notice_key, notice_deferred=True))
             return
         receipt = self._noticed.get(notice_key)
         if receipt is None:
@@ -239,7 +268,98 @@ class ComputerScriptInteractionManager:
                 receipt.set_result(delivered)
         if can_wait and await asyncio.shield(receipt):
             ensure_live()
-            self._remember(self._dialogs, key, _Dialog(ref(turn), generation, identity, notice_key))
+            current = self._dialogs.get(key)
+            if current is None or not current.waiting:
+                self._remember(self._dialogs, key, _Dialog(ref(turn), generation, identity, notice_key))
+
+    async def select_file(
+        self, token: str, server: Any, arguments: dict[str, Any], descriptor: Any,
+    ) -> dict[str, Any]:
+        binding = self._script_sessions.admit(token)
+        self._file_readbacks.pop(token, None)
+        pid, window_id = arguments.get("pid"), arguments.get("window_id")
+        if type(pid) is int and type(window_id) is int:
+            key = (binding.session_id, pid, window_id)
+            prior = self._dialogs.get(key)
+            if prior is not None and prior.notice_deferred:
+                self._dialogs.pop(key)
+
+        def connection_is_live() -> bool:
+            try:
+                return self._script_sessions.admit(token) is binding
+            except ComputerScriptSessionError:
+                return False
+
+        operation = FileSelection(binding.session_id, binding.logical_turn_id, connection_is_live, token)
+        result = await server.select_file(arguments, operation, handle_descriptor=descriptor)
+        if (
+            not result.get("isError")
+            and result.get("structuredContent", {}).get("status") == "handoff_unverified"
+            and operation.generation is not None
+            and connection_is_live()
+        ):
+            target = parse_handle_descriptor(descriptor)
+            if isinstance(target, WindowHandleDescriptor):
+                self._file_readbacks[token] = _FileSelectionReadback(
+                    target, operation.generation,
+                    asyncio.get_running_loop().time() + _DIALOG_READBACK_SECONDS,
+                )
+        return result
+
+    async def file_selection_readback(
+        self, token: str, server: Any, arguments: dict[str, Any], descriptor: Any,
+    ) -> dict[str, Any]:
+        binding = self._script_sessions.admit(token)
+        target = parse_handle_descriptor(descriptor)
+        fields = {"session", "pid", "window_id"}
+        target_arguments = {key: value for key, value in arguments.items() if key in fields}
+        if not isinstance(target, WindowHandleDescriptor) or target_arguments != {
+            "session": binding.session_id, "pid": target.pid, "window_id": target.window_id,
+        }:
+            raise ComputerScriptInteractionError("dialog_target_required", status_code=400)
+        readback = self._file_readbacks.get(token)
+        loop = asyncio.get_running_loop()
+        if readback is None or readback.target != target or loop.time() >= readback.expires_at:
+            raise ComputerScriptInteractionError("dialog_readback_unavailable")
+        if set(arguments) == fields | {"observation_id"}:
+            if not readback.observation_id or arguments["observation_id"] != readback.observation_id:
+                raise ComputerScriptInteractionError("dialog_readback_unavailable")
+            del self._file_readbacks[token]
+            if not await server.dialog_generation_is_current(binding.session_id, readback.generation):
+                raise ComputerScriptInteractionError("dialog_runtime_changed")
+            self._script_sessions.admit(token)
+            if loop.time() >= readback.expires_at:
+                raise ComputerScriptInteractionError("dialog_readback_unavailable")
+            return {"structuredContent": {"status": "confirmed", "effect": "confirmed"}}
+        if set(arguments) != fields or readback.observation_id is not None:
+            raise ComputerScriptInteractionError("invalid_arguments", status_code=400)
+        if token in self._waiting:
+            raise ComputerScriptInteractionError("dialog_wait_active")
+        self._waiting[token] = asyncio.current_task()
+        try:
+            async with async_timeouts.timeout(_FILE_READBACK_OBSERVE_SECONDS):
+                observation = await self._read_original_window(
+                    token, server, target_arguments, descriptor, readback.generation,
+                )
+                self._script_sessions.admit(token)
+                if (
+                    self._file_readbacks.get(token) is not readback
+                    or server.dialog_generation(binding.session_id) != readback.generation
+                ):
+                    raise ComputerScriptInteractionError("dialog_runtime_changed")
+                readback.observation_id = secrets.token_urlsafe(18)
+                readback.expires_at = loop.time() + _DIALOG_READBACK_SECONDS
+                return {"structuredContent": {
+                    "observation_id": readback.observation_id,
+                    "observation": _without_element_tokens(observation["structuredContent"]),
+                }}
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise ComputerScriptInteractionError("dialog_readback_unavailable") from exc
+        except asyncio.CancelledError:
+            self._script_sessions.admit(token)
+            raise
+        finally:
+            self._waiting.pop(token, None)
 
     async def wait_for_dialog(
         self, token: str, server: Any, arguments: dict[str, Any], descriptor: Any
@@ -267,10 +387,30 @@ class ComputerScriptInteractionManager:
         if (
             dialog is None
             or dialog.turn() is not binding.turn
-            or dialog.identity is None
-            or dialog.identity[2] is None
             or dialog.generation is None
         ):
+            raise ComputerScriptInteractionError("dialog_probe_unavailable")
+        if dialog.notice_deferred:
+            observation = await server.call_tool(
+                "get_window_state", {**target_arguments, "include_screenshot": False}, handle_descriptor=descriptor,
+                dialog_generation=dialog.generation, picker_dialog_only=True,
+            )
+            evidence = _dialog_evidence(observation)
+            if observation.get("isError") or evidence is None:
+                code = observation.get("structuredContent", {}).get("code", "dialog_probe_unavailable")
+                raise ComputerScriptInteractionError(code)
+            current = self._dialogs.get(key)
+            if current is None or current.turn() is not binding.turn or current.generation != dialog.generation:
+                raise ComputerScriptInteractionError("dialog_probe_unavailable")
+            await self._notice_dialog(
+                binding.session_id, binding.turn, server, evidence,
+                pid=target.pid, window_id=target.window_id, app_name=target.app.name or target.app.bundle_id,
+                ensure_live=lambda: self._script_sessions.admit(token), can_wait=True,
+            )
+            dialog = self._dialogs.get(key)
+            if dialog is None or dialog.notice_deferred:
+                raise ComputerScriptInteractionError("computer_script_notify_failed")
+        if dialog.identity is None or dialog.identity[2] is None or dialog.generation is None:
             raise ComputerScriptInteractionError("dialog_probe_unavailable")
         if dialog.waiting or token in self._waiting:
             raise ComputerScriptInteractionError("dialog_wait_active")
@@ -364,10 +504,15 @@ class ComputerScriptInteractionManager:
                 raise ComputerScriptInteractionError("dialog_probe_unavailable")
             consistent = consistent + 1 if check == "clear" else 0
 
+        return await self._read_original_window(token, server, arguments, descriptor, dialog.generation)
+
+    async def _read_original_window(
+        self, token: str, server: Any, arguments: dict[str, Any], descriptor: Any, generation: int,
+    ) -> dict[str, Any]:
         self._script_sessions.admit(token)
         observation = await server.call_tool(
             "get_window_state", {**arguments, "include_screenshot": False},
-            handle_descriptor=descriptor, dialog_generation=dialog.generation,
+            handle_descriptor=descriptor, dialog_generation=generation,
         )
         content = observation.get("structuredContent") or {}
         if (

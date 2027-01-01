@@ -736,6 +736,12 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
     event.listen(engine, "before_cursor_execute", note)
     try:
         with engine.begin() as conn:
+            # The list needs the live Turn's start, never the dispatched message or receipts.
+            assert seen_messages.went_out(conn, ANA, shown_id(row["id"]), now)
+            before = len(statements)
+            assert ANA in seen_messages.standing(conn)
+            live = [sql for sql, _ in statements[before:] if "FROM session_turns" in sql]
+            assert live and all("dispatch_text" not in sql for sql in live), live
             seen_messages.said(conn, ["msg_a", "msg_b~carry", "msg_c", "msg_d"])
             # A message that is gone by now gets no sign, and leaves none behind.
             seen_messages._hold(conn, ANA, ANA, {"message_id": "msg_c", "at": now, "over": True}, now)

@@ -250,8 +250,9 @@ def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, t
             job.communicate(b"\n")
 
         monkeypatch.setattr(restart_supervisor.time, "sleep", sleep)
-        restart_supervisor.wait_for_a_change_of_program()
-        assert looks == ([None] if waits else [])
+        told = []
+        assert restart_supervisor.wait_for_a_change_of_program(lambda: told.append("waiting")) is waits
+        assert looks == ([None] if waits else []) and told == (["waiting"] if waits else [])
     finally:
         job.kill()
         job.wait()
@@ -262,24 +263,48 @@ def test_a_job_that_hangs_does_not_keep_avibe_from_being_started(monkeypatch):
     monkeypatch.setattr(restart_supervisor, "_change_of_program_under_way", lambda: True)
     monkeypatch.setattr(restart_supervisor.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(restart_supervisor.time, "sleep", lambda _seconds: now.__setitem__(0, now[0] + 60))
-    restart_supervisor.wait_for_a_change_of_program()
+    # Not over: a start that began again would only wait once more.
+    assert restart_supervisor.wait_for_a_change_of_program() is False
     assert now[0] == restart_supervisor._CHANGE_LIMIT_SECONDS
 
 
-def test_a_start_asks_for_a_change_of_program_before_it_touches_anything(monkeypatch):
+@pytest.mark.parametrize(
+    ("command", "again"),
+    [
+        (["-I", "-B", "-m", "vibe", "start", "--no-open-browser", "--desktop-receipt"], True),
+        (["-I", "-B", "-m", "vibe"], True),
+        (["-I", "-B", "-m", "vibe", "remote", "login"], False),  # It starts Avibe on its way, and would do all of it twice.
+        (["/elsewhere/bin/vibe", "start"], False),
+    ],
+)
+def test_a_start_that_has_waited_begins_again_as_the_program_that_came_out(monkeypatch, command, again):
+    from vibe import cli
+
+    begun = []
+    monkeypatch.setattr(cli.sys, "orig_argv", ["python", *command])
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: begun.append((path, argv)))
+    cli._start_as_the_program_that_came_out()
+    assert begun == ([(sys.executable, [sys.executable, *command])] if again else [])
+
+
+@pytest.mark.parametrize("by_the_app", [True, False])
+def test_a_start_asks_for_a_change_of_program_before_it_touches_anything(monkeypatch, capsys, by_the_app):
     from vibe import cli, runtime
 
     class Waits(Exception):
         pass
 
-    def wait():
+    def wait(tell):
+        tell()
         raise Waits
 
     monkeypatch.setattr(restart_supervisor, "wait_for_a_change_of_program", wait)
     for name in ("start_service", "start_ui", "write_status", "claim_desktop_runtime_start"):
         monkeypatch.setattr(runtime, name, lambda *_a, **_k: pytest.fail("touched before the change had ended"))
     with pytest.raises(Waits):
-        cli.cmd_start(open_browser=False)
+        cli.cmd_start(open_browser=False, desktop_receipt=by_the_app)
+    # In a terminal somebody would look at nothing; what the app starts answers with its receipt alone.
+    assert ("Avibe is being updated" in capsys.readouterr().out) is not by_the_app
 
 
 @pytest.mark.parametrize(

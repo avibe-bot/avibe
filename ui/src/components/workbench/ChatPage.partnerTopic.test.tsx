@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import type { InboxSession, SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -876,6 +876,85 @@ describe('a topic with a partner', () => {
     expect(mocks.composer).not.toBeNull();
     openMenu();
     expect(screen.getByText('chat.archived.restore')).toBeTruthy();
+  });
+
+  /** A new topic `id`, opened as `entries` say, left untouched by a tap on the partner; then Back `times` times. */
+  const leaveAndGoBack = async (id: string, { deleted = true, entries = 1, first = '/list', times = 1 } = {}) => {
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      session: { ...topic, id, title: '', status: 'active', metadata: { opened_empty_by: 'local', opened_empty_token: 'tok' } },
+      capabilities: { can_chat: true }, agents: [], default_agent_name: null, config: { ui: {} }, messages: [],
+      next_after_id: null, next_before_id: null, turn_state: state('idle'), queued: [], draft: { text: '', updated_at: null },
+    });
+    mocks.api.discardEmptySession.mockImplementation(async () => {
+      if (deleted) mocks.api.getSessionBootstrap.mockRejectedValue(Object.assign(new Error('not_found'), { status: 404 }));
+      return { ok: true, deleted };
+    });
+    window.history.replaceState({ idx: 0, key: 'start' }, '', first);
+    render(
+      <BrowserRouter>
+        <Link to={`/chat/${id}`} state={{}}>new</Link>
+        <Link to="/partner">partner</Link>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+          <Route path="*" element={<Address />} />
+        </Routes>
+      </BrowserRouter>,
+    );
+    for (let n = 0; n < entries; n += 1) {
+      const before = window.history.state.idx;
+      // A link to the page he is on replaces its entry; + does not.
+      if (n > 0) act(() => { window.history.pushState({ idx: before + 1, key: `again${n}` }, '', `/chat/${id}`); });
+      else fireEvent.click(screen.getByText('new'));
+    }
+    await waitFor(() => expect(mocks.composer).not.toBeNull());
+    fireEvent.click(screen.getByText('partner'));
+    await waitFor(() => expect(mocks.api.discardEmptySession).toHaveBeenCalledWith(id, { keepalive: true, token: 'tok' }));
+    for (let n = 0; n < times; n += 1) {
+      act(() => window.history.back());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    }
+  };
+
+  it('goes on to the page before it when Back comes to an untouched topic that is deleted', async () => {
+    await leaveAndGoBack('top_gone');
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+  });
+
+  it('leaves the way forward open past a deleted topic', async () => {
+    await leaveAndGoBack('top_forward');
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+    act(() => window.history.forward());
+    expect(await screen.findByText('chat.notFound')).toBeTruthy();
+    expect(window.location.pathname).toBe('/chat/top_forward');
+    act(() => window.history.forward());
+    await waitFor(() => expect(window.location.pathname).toBe('/partner'));
+  });
+
+  it('goes past the same deleted topic standing twice in the history', async () => {
+    await leaveAndGoBack('top_twice', { entries: 2 });
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+  });
+
+  it('lets the Inbox take the place of a deleted topic with nothing before it', async () => {
+    await leaveAndGoBack('top_first', { entries: 0, first: '/chat/top_first' });
+    await waitFor(() => expect(window.location.pathname).toBe('/inbox'));
+    expect(window.history.state.idx).toBe(0);
+  });
+
+  it('stays in an untouched topic the server kept', async () => {
+    await leaveAndGoBack('top_kept', { deleted: false });
+    expect(window.location.pathname).toBe('/chat/top_kept');
+  });
+
+  it('says in words that a chat is gone, never the code of the answer', async () => {
+    mocks.api.getSessionBootstrap.mockRejectedValue(Object.assign(new Error('not_found'), { status: 404, code: 'not_found' }));
+    render(
+      <MemoryRouter initialEntries={['/chat/top_never']}>
+        <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('chat.notFound')).toBeTruthy();
+    expect(screen.queryByText('not_found')).toBeNull();
   });
 
   it('re-reads the topic row when bots.changed arrives while initial bootstrap is still in flight', async () => {

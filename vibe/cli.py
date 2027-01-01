@@ -1643,7 +1643,6 @@ def _task_add_examples_text() -> str:
         By default, a recurring command reports the second matching failure once; a one-shot
           reports its first failure. Reports go to --session-id or the creating Session.
           Only if that Session is absent or cannot accept the report does the user get a notice.
-          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -3052,10 +3051,12 @@ def _task_kind(task) -> str:
     return "command" if (shell_command or command) else "message"
 
 
-def _task_on_failure(task) -> str:
-    _shell_command, _command, metadata = _task_command_fields(task)
-    value = str(metadata.get("on_failure") or "none").strip().lower()
-    return value or "none"
+def _task_on_failure(task) -> Optional[str]:
+    """A message task has no such policy."""
+    from storage.background import command_failure_policy
+
+    shell_command, command, metadata = _task_command_fields(task)
+    return command_failure_policy(metadata) if shell_command or command else None
 
 
 def _task_command_preview(task) -> str:
@@ -12486,10 +12487,15 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
-    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+    if sys.platform in ("darwin", "win32") and private_desktop_runtime_root() is not None:
         # Both the service and the terminal trampoline prepend the private bin.
         # Only the remaining entries describe what a terminal can resolve.
-        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        in_terminal = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if in_terminal and is_desktop_trampoline(in_terminal[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=in_terminal[0]))
+            return items
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        vibe_paths = in_terminal
         if not vibe_paths and is_desktop_trampoline(preferred_vibe):
             _add_doctor_item(
                 items,
@@ -12498,9 +12504,6 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
                 i18n_t("doctor.action.desktopTerminalPath", language),
                 copy_action=True,
             )
-            return items
-        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
-            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
             return items
 
     active_vibe_path: Path | None = None
@@ -13673,7 +13676,8 @@ def cmd_start(
     from vibe import runtime
     from vibe.restart_supervisor import wait_for_a_change_of_program
 
-    wait_for_a_change_of_program()
+    if wait_for_a_change_of_program(lambda: desktop_receipt or print("Avibe is being updated. Waiting until that is done.", flush=True)):
+        _start_as_the_program_that_came_out()
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
@@ -14211,6 +14215,20 @@ def cmd_desktop_notifications(limit: int) -> int:
 
     print(json.dumps(notification_diagnostics(limit), separators=(",", ":"), ensure_ascii=False))
     return 0
+
+
+def _start_as_the_program_that_came_out() -> None:
+    """Begin this `vibe start` again after a change of program.
+
+    The loader chose this process's program before the change had ended. Should
+    the new service be gone again by now, the old one would be started for the
+    new pages. A command that only starts Avibe on its way goes on as it is.
+    """
+
+    command = list(sys.orig_argv)
+    for index in range(1, len(command) - 1):
+        if command[index : index + 2] == ["-m", "vibe"] and command[index + 2 : index + 3] in ([], ["start"]):
+            os.execv(sys.executable, [sys.executable, *command[1:]])
 
 
 def _start_from_cli(**kwargs) -> int:
@@ -15907,6 +15925,28 @@ def _wait_for_upgrade_restart(job_id: str, timeout: float = 8.0) -> dict | None:
         time.sleep(min(0.2, remaining))
 
 
+@contextlib.contextmanager
+def _say_that_it_goes_on(doing: str, every: float = 30.0):
+    """Minutes without a word look like a hang: say from time to time that it still goes on, and for how long."""
+    over = threading.Event()
+    begun = time.monotonic()
+
+    def tell() -> None:
+        while not over.wait(every):
+            try:
+                print(f"{doing} {round(time.monotonic() - begun)} seconds so far.", flush=True)
+            except (OSError, ValueError):
+                return  # Nobody reads it any more.
+
+    teller = threading.Thread(target=tell, name="upgrade-progress", daemon=True)
+    teller.start()
+    try:
+        yield
+    finally:
+        over.set()
+        teller.join(timeout=1)
+
+
 def cmd_upgrade():
     """Upgrade avibe-os to the latest version."""
     from core.install_integrity import verify_python_environment
@@ -15975,7 +16015,6 @@ def cmd_upgrade():
         return 1
     if info["error"]:
         print("Attempting update anyway...")
-    print("\nUpdating...")
     if plan.preflight_error:
         print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
@@ -16009,14 +16048,16 @@ def cmd_upgrade():
                 print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
             plan = record_install_locked(info.get("latest"), plan, safe_cwd)
-            result = execute_upgrade_plan(
-                plan,
-                run=subprocess.run,
-                capture_output=True,
-                text=True,
-                cwd=safe_cwd,
-                timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
-            )
+            print("\nUpdating. This can take a few minutes.", flush=True)
+            with _say_that_it_goes_on("Still updating."):
+                result = execute_upgrade_plan(
+                    plan,
+                    run=subprocess.run,
+                    capture_output=True,
+                    text=True,
+                    cwd=safe_cwd,
+                    timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
+                )
             if result.returncode == 0 and plan.activation is not None:
                 verified_for_deferred_launch = False
                 try:
@@ -16082,9 +16123,10 @@ def cmd_upgrade():
                     logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
+                # What matters first. What follows is about single tools, and none of it undoes the update, nor does an error in it.
+                activation_committed = True
+                print("\033[32mUpdate successful!\033[0m", flush=True)
                 _prepare_show_runtime_after_install(current_vibe_path)
-            if restart is None and restart_error is None and not deferred_activation:
-                print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
                     f"Update activated the new version, but post-activation cleanup reported: "
@@ -16466,37 +16508,43 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
     )
 
     if should_skip_show_runtime_prepare():
-        print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
+        print("\033[33mSkipping the tools that come with Avibe, because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
         return
     executable = vibe_path or shutil.which("vibe")
     if not executable:
-        print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
+        print("\033[33mThe tools that come with Avibe were not prepared, because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
     env = os.environ.copy()
     env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
+    print("Preparing the tools that come with Avibe.", flush=True)
     try:
-        result = subprocess.run(
-            [executable, "runtime", "prepare", "--strict"],
-            capture_output=True,
-            text=True,
-            cwd=safe_cwd,
-            env=env,
-            # 600s (not 300s): prepare now refreshes both the Show Runtime AND
-            # askill, so budget for two installers nested in this one call.
-            timeout=600,
-            check=False,
-        )
+        with _say_that_it_goes_on("Still preparing the tools."):
+            result = subprocess.run(
+                [executable, "runtime", "prepare", "--strict"],
+                capture_output=True,
+                text=True,
+                cwd=safe_cwd,
+                env=env,
+                # 600s (not 300s): prepare now refreshes both the Show Runtime AND
+                # askill, so budget for two installers nested in this one call.
+                timeout=600,
+                check=False,
+            )
     except Exception as exc:
-        print(f"\033[33mShow Runtime preparation skipped: {exc}\033[0m")
-        return
-    if result.returncode == 0:
-        print("Show Runtime prepared.")
-        return
-    detail = (result.stderr or result.stdout).strip()
-    print("\033[33mShow Runtime preparation failed; Avibe upgrade is still installed.\033[0m")
+        said = "preparing its tools did not finish"
+        detail = "It took longer than 10 minutes." if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+    else:
+        said = "not all of its tools are ready"
+        # Only the Show Runtime and Git decide the exit code. The others say on a line of their own that they are missing.
+        detail = ((result.stderr or result.stdout).strip() if result.returncode else
+                  "\n".join(line for line in (result.stderr or "").splitlines() if " not ready: " in line))
+        if not result.returncode and not detail:
+            return
+    print(f"\033[33mAvibe is updated, but {said}:\033[0m")
     if detail:
         print(detail)
+    print("To try again: vibe runtime prepare")
 
 
 def _ensure_askill_during_prepare(offline: bool = False, force: bool = False) -> dict:
@@ -17240,6 +17288,7 @@ def build_parser(*, account_browser: bool = False):
         ("drag", "Drag an observed target"),
         ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
+        ("select-file", "Select one local file in an open macOS file picker"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
     ):
@@ -19263,9 +19312,10 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
-        help="Override the default: only record the failure (none), or report every failure (agent)",
+        help="Report every failure, not only a repeated one",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -19312,7 +19362,8 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -19894,6 +19945,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Desktop mode also requires the instance switch at Controller dispatch.
     ("computer", "observe", "desktop"): "member",
     ("computer", "desktop-input"): "member",
+    ("computer", "select-file"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",

@@ -688,6 +688,9 @@ class ScheduledTaskService:
     #: run from being held ``running`` for the life of the install.
     _MAX_COMMAND_WORKER_REAP_ATTEMPTS = 3
 
+    #: Commands of Tasks that run now. They have no Turn, and are work all the same.
+    commands_running = 0
+
     def __init__(
         self,
         controller,
@@ -7087,12 +7090,16 @@ class ScheduledTaskService:
             # ``on_failure == "agent"`` definition queues its escalation turn from in
             # there, in the same transaction as its result stamp -- it does not dispatch
             # one from here.
-            return await self._execute_command_task(
-                task,
-                execution_id=execution_id,
-                disable_one_shot=disable_one_shot,
-                schedule_generation=schedule_generation,
-            )
+            self.commands_running += 1
+            try:
+                return await self._execute_command_task(
+                    task,
+                    execution_id=execution_id,
+                    disable_one_shot=disable_one_shot,
+                    schedule_generation=schedule_generation,
+                )
+            finally:
+                self.commands_running -= 1
         try:
             if task.session_policy == "create_per_run":
                 session_id = await self._store_step(

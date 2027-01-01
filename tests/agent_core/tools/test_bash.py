@@ -7,6 +7,7 @@ import errno
 import functools
 import os
 import signal
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -127,6 +128,64 @@ async def test_a_non_zero_exit_is_an_error_result(tmp_path, make_ctx):
 
     assert result.is_error
     assert result_text(result) == "oops\n\n\nCommand exited with code 3"
+
+
+@pytest.mark.skipif(sys.platform not in ('linux', 'darwin'), reason='POSIX session report')
+@pytest.mark.parametrize('code', [0, 7])
+async def test_exit_names_live_children_without_stopping_or_rewriting_output(tmp_path, make_ctx, code):
+    # Job status alone cannot show what a foreground or recovered Agent actually receives.
+    host = _host(tmp_path)
+    command = f'printf done; sleep 15 >/dev/null 2>&1 & echo $! > child; exit {code}'
+    result = await BashTool(TrackingJobHost(host)).execute({'command': command}, make_ctx())
+    pid = int((tmp_path / 'child').read_text())
+    try:
+        suffix = f'\n\nCommand exited with code {code}' if code else ''
+        expected = f'done{suffix}\n\nStill running after this command: sleep (pid {pid}).'
+        assert result_text(result) == expected
+        assert result.is_error == bool(code)
+        assert result.details['remaining_programs'] == ['sleep']
+        assert result.details['exit_code'] == code
+        assert psutil.Process(pid).is_running()
+        recovered = await settle_bash_call(host, instance())
+        assert result_text(recovered) == expected
+        assert (tmp_path / 'jobs' / result.details['job_id'] / 'output.log').read_bytes() == b'done'
+    finally:
+        await host.kill(result.details['job_id'])
+
+
+@pytest.mark.skipif(sys.platform not in ('linux', 'darwin'), reason='POSIX session report')
+async def test_no_line_for_short_lived_or_absent_children(tmp_path, make_ctx):
+    # A first glance at exit alone would turn a short shutdown into a false alarm.
+    result = await BashTool(_host(tmp_path)).execute({'command': 'sleep 0.25 & printf done'}, make_ctx())
+    assert result_text(result) == 'done'
+    assert result.details['remaining_programs'] == []
+
+
+@pytest.mark.skipif(sys.platform not in ('linux', 'darwin'), reason='POSIX session report')
+async def test_exit_line_bounds_programs_and_rejects_untrusted_job_evidence(tmp_path):
+    # Real jobs don't deterministically cover hostile names, replacement with a
+    # FIFO, or truncation across many programs. Exercise the same result reader.
+    import json
+    from core.agent_core.tools.job_survivors import exit_observation
+
+    report = tmp_path / 'remaining'
+    rows = [[n, 'chrome'] for n in range(411, 415)] + [[420, 'node']]
+    report.write_text(json.dumps(rows))
+    assert await exit_observation(str(tmp_path)) == (
+        'Still running after this command: chrome ×4 (pid 411, 412, 413, 414), node (pid 420).',
+        {'remaining_programs': ['chrome', 'node']},
+    )
+    rows += [[421, '/not/a/path\nwith\x1bcontrol'], [422, 'a'], [423, 'b'], [424, 'c'], [425, 'd'], [426, 'e']]
+    report.write_text(json.dumps(rows))
+    line, counts = await exit_observation(str(tmp_path))
+    assert line.endswith('path_with_control (pid 421), a (pid 422), b (pid 423), and 3 more.')
+    assert len(line.splitlines()) == 1 and '/not' not in line
+    assert len(counts['remaining_programs']) == 8
+    report.write_text('[[false, "name"]]')
+    assert not (await exit_observation(str(tmp_path)))[0]
+    report.unlink()
+    os.mkfifo(report)
+    assert not (await exit_observation(str(tmp_path)))[0]
 
 
 async def test_an_out_of_range_timeout_is_an_error_result(tmp_path, make_ctx):

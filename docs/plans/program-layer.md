@@ -246,8 +246,9 @@ service starts, so every `vibe` command runs the program the service runs.
 The desktop app starts Avibe by itself once nothing has answered for six
 seconds, and a change can take longer. Until the pointer moves, that start is
 the program being left. So every `vibe start` that meets a change of program
-waits until its job has ended, and takes over or replaces pages by what the
-running service is, never by what the start itself is.
+waits until its job has ended, ten minutes at most, and then begins again, so
+that the loader chooses its program anew. It takes over or replaces pages by what
+the running service is, never by what the start itself is.
 
 ## Going back
 

@@ -6,14 +6,17 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: F401 - kept for tests accessing server.datetime
 from enum import Enum
+import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
+import sys
 import time
 import urllib.error  # noqa: F401 - kept for tests patching server.urllib
 import urllib.request  # noqa: F401 - kept for tests patching server.urllib
@@ -389,6 +392,7 @@ class OpenCodeGeneration:
         self.caller_context_path = caller_context_path
         self.model_hub_overlay_hash = model_hub_overlay_hash
         self.active_run_sessions: set[str] = set(active_run_sessions)
+        self._running_shell: dict[str, Any] | None = None
         self.leases: dict[str, float] = dict(leases or {})
         self.started_at = time.time() if started_at is None else started_at
         self.desktop_runtime_id = desktop_runtime_id
@@ -487,6 +491,7 @@ class OpenCodeGeneration:
             "model_hub_overlay_hash": self.model_hub_overlay_hash,
             "model_hub_overlay_provider_ids": list(self.model_hub_provider_ids),
             "active_run_sessions": sorted(self.active_run_sessions),
+            **({"running_shell": self._running_shell} if self._running_shell else {}),
             "leases": dict(self.leases),
             **(
                 {}
@@ -556,11 +561,43 @@ class OpenCodeGeneration:
             self.active_run_sessions.discard(session_id)
         if self.active_run_sessions == previous:
             return
+        self._running_shell = None
         try:
             await self._write_record_locked()
         except BaseException:
             self.active_run_sessions = previous
             raise
+
+    async def observe_running_shell(self, session: str, attempt: str, message: dict) -> None:
+        """Bind the native Bash call while its shell is still observable."""
+        if (sys.platform != "darwin" or not writes_stable_v1_message_id(self)
+                or self.active_run_sessions != {session}):
+            return
+        info = message.get("info") or {}
+        tools = [part for part in message.get("parts", ()) if part.get("type") == "tool"]
+        if (len(tools) != 1 or tools[0].get("tool") != "bash" or info.get("role") != "assistant"
+                or info.get("sessionID") != session or info.get("parentID") != native_message_id_for_attempt(attempt)):
+            return
+        call = tools[0].get("callID")
+        state = tools[0].get("state") or {}
+        command = (state.get("input") or {}).get("command")
+        start = (state.get("time") or {}).get("start")
+        if (state.get("status") != "running" or not isinstance(call, str) or not call
+                or not isinstance(command, str) or not command or type(start) is not int or start <= 0):
+            return
+        if not info.get("id") or len(command) > 131072:
+            return
+        key = _shell_call_key(info, tools[0])
+        previous = self._running_shell
+        if previous and previous["attempt"] == attempt and previous["key"] == key:
+            return
+        witness = await asyncio.to_thread(_apple_shell, self.pid, command, start)
+        if not witness:
+            return
+        async with self._get_lock():
+            if self.active_run_sessions == {session} and not self._record_removed and self._running_shell is previous:
+                self._running_shell = dict(witness, session=session, attempt=attempt, key=key)
+                await self._write_record_or_defer_locked("the observed shell")
 
     async def mark_run_active(self, session_id: str) -> None:
         async with self._get_lock():
@@ -906,19 +943,90 @@ def _disown_ended_start(generation: OpenCodeGeneration) -> None:
     _remove_quietly(generation.record_path)
 
 
-def _record_stopped(path: Path, active_runs: Iterable[str]) -> None:
+def _shell_call_key(info: dict, tool: dict) -> str:
+    # A call ID can recur on a later step. Check the exact native message and
+    # invocation again on recovery without copying its arguments to the record.
+    state = tool["state"]
+    identity = [info["sessionID"], info["id"], info["parentID"], tool["callID"],
+                state["time"]["start"], state["input"]["command"]]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _apple_shell(pid: int, command: str, start_ms: int) -> dict[str, Any] | None:
+    # A language server or an older job can be a child of the same server.
+    # Match the actual shell invocation, not a substring or just a process name.
+    matches = []
+    for child in psutil.Process(pid).children():
+        if (child.ppid() != pid or child.pid != os.getpgid(child.pid)
+                or child.exe() not in ("/bin/zsh", "/bin/bash", "/bin/sh")):
+            continue
+        birth = runtime.process_start_token(child.pid)
+        if not birth or not start_ms <= float(birth) * 1000 <= start_ms + 10000:
+            continue
+        argv = child.cmdline()
+        if (len(argv) == 3 and argv[1:] == ["-c", command]
+                and child.is_running() and child.ppid() == pid):
+            matches.append(dict(pid=child.pid, birth=birth))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _stop_run_tree(pid: int, generation_id: str, active_runs: Iterable[str],
+                   shell: Any = None) -> tuple[bool, dict[str, str | None]]:
+    """An exited server alone says nothing about detached shell commands.
+
+    Observe only the server's descendants, before reparenting. The existing
+    stop owns all signals. Retain only attempt and call identities, never shell input
+    or environment. Unknowns forfeit continuation, not ordinary cleanup.
+    """
+    attempts: dict[str, str | None] = {}
+    tree = []
+    if active_runs:
+        try:
+            tree = psutil.Process(pid).children(recursive=True)
+            for child in tree:
+                env = child.environ()
+                attempt = env.get("AVIBE_OPENCODE_ATTEMPT", "")
+                if (env.get("AVIBE_OPENCODE_GENERATION_ID") == generation_id
+                        and re.fullmatch(r"atm_[0-9a-f]{32}", attempt) and child.is_running()):
+                    attempts[attempt] = None
+                elif (sys.platform == "darwin" and not env and isinstance(shell, dict)
+                      and list(active_runs) == [shell.get("session")] and child.pid == shell.get("pid")
+                      and child.ppid() == pid and child.pid == os.getpgid(child.pid) and child.is_running()
+                      and shell.get("birth") and runtime.process_start_token(child.pid) == shell["birth"]
+                      and re.fullmatch(r"[0-9a-f]{64}", str(shell.get("key")))
+                      and re.fullmatch(r"atm_[0-9a-f]{32}", str(shell.get("attempt")))):
+                    attempts.setdefault(shell["attempt"], shell["key"])
+        except (OSError, psutil.Error, TypeError, ValueError, NotImplementedError):
+            attempts.clear()
+    stopped = terminate_pid_tree_sync(pid)
+    if stopped and attempts:
+        try:
+            if all(not child.is_running() or child.status() == psutil.STATUS_ZOMBIE for child in tree):
+                return True, attempts
+        except (OSError, psutil.Error, ValueError, NotImplementedError):
+            pass
+    return stopped, {}
+
+
+def _record_stopped(path: Path, active_runs: Iterable[str], stopped_attempts: Mapping[str, str | None] | None = None) -> None:
     # Only a generation with outstanding work needs a receipt. Keep it outside
     # the .json process inventory so a later startup cannot adopt it as a live server.
     if path.parent != generation_records_dir() or not active_runs:
         return
     try:
-        write_atomic(path.with_suffix(".stopped"), json.dumps({"generation_id": path.stem, "stopped": True}))
+        attempts = stopped_attempts or {}
+        # Older readers cannot check the native call. Keep only marked attempts
+        # in their list so that a rollback cannot skip that check.
+        receipt = {"generation_id": path.stem, "stopped": True,
+                   "stopped_attempts": sorted(attempt for attempt, key in attempts.items() if key is None),
+                   "shell_calls": {attempt: key for attempt, key in attempts.items() if key}}
+        write_atomic(path.with_suffix(".stopped"), json.dumps(receipt))
     except OSError:
         logger.warning("Could not persist OpenCode stop evidence for %s", path.stem, exc_info=True)
 
 
-def _remove_stopped_generation_files(generation: OpenCodeGeneration) -> None:
-    _record_stopped(generation.record_path, generation.active_run_sessions)
+def _remove_stopped_generation_files(generation: OpenCodeGeneration, attempts: dict[str, str | None]) -> None:
+    _record_stopped(generation.record_path, generation.active_run_sessions, attempts)
     _remove_quietly(generation.record_path)
     _cleanup_generation_artifacts(generation.generation_id)
     if generation._supersedes is not None:
@@ -935,9 +1043,13 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
     await generation.close_http_session()
     process = generation._process
     confirmed = False
+    attempts: dict[str, str | None] = {}
     if generation.process_alive():
         logger.info("Stopping OpenCode generation %s pid=%s", generation.generation_id, generation.pid)
-        stopped = await asyncio.to_thread(terminate_pid_tree_sync, generation.pid)
+        stopped, attempts = await asyncio.to_thread(
+            _stop_run_tree, generation.pid, generation.generation_id, tuple(generation.active_run_sessions),
+            getattr(generation, "_running_shell", None),
+        )
         if process is not None:
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
@@ -958,11 +1070,11 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
         async with get_lock():
             generation._record_removed = True
             _disown(generation.generation_id)
-            await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
+            await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation, attempts))
     else:
         generation._record_removed = True
         _disown(generation.generation_id)
-        await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
+        await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation, attempts))
 
 
 def _read_json_object(path: Path) -> Optional[Dict[str, Any]]:
@@ -1158,6 +1270,29 @@ def recorded_generation_process_state(generation_id: str) -> str:
     if alive is False:
         return "gone"
     return "unknown"
+
+
+def recorded_attempt_stopped(generation_id: str, attempt: str, *, response: dict | None = None) -> bool:
+    if not re.fullmatch(r"ocg_[0-9a-f]{16}", generation_id) or not re.fullmatch(r"atm_[0-9a-f]{32}", attempt):
+        return False
+    if recorded_generation_process_state(generation_id) != "gone":
+        return False
+    receipt = _read_json_object(generation_records_dir() / f"{generation_id}.stopped") or {}
+    attempts = receipt.get("stopped_attempts")
+    if receipt.get("generation_id") != generation_id or receipt.get("stopped") is not True or not isinstance(attempts, list):
+        return False
+    if attempt in attempts:
+        return True
+    calls = receipt.get("shell_calls")
+    if not isinstance(calls, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(calls.get(attempt))):
+        return False
+    if response is None:
+        return True  # Preliminary check before opening the directory, not permission to write.
+    try:
+        tool, = [part for part in response["parts"] if part.get("type") == "tool"]
+        return calls[attempt] == _shell_call_key(response["info"], tool)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _string_tuple(value: object) -> tuple[str, ...]:
@@ -1534,10 +1669,12 @@ def _try_stop_recorded_server(path: Path, info: Mapping[str, Any]) -> StopOutcom
     if state != "live":
         _forget_if_obsolete(path, info, state)
         return None
-    if not terminate_pid_tree_sync(int(info["pid"])):
+    runs = info.get("active_run_sessions") or ()
+    stopped, attempts = _stop_run_tree(int(info["pid"]), path.stem, runs, info.get("running_shell"))
+    if not stopped:
         logger.warning("Recorded OpenCode server pid=%s survived its stop", info["pid"])
         return StopOutcome.FAILED
-    _record_stopped(path, info.get("active_run_sessions") or ())
+    _record_stopped(path, runs, attempts)
     forget_record(path)
     return StopOutcome.STOPPED
 
@@ -1583,13 +1720,16 @@ def stop_owned_generations_sync() -> None:
         running = _child_running(generation_id)
         if running is None:
             stop_recorded_server_sync(path, info)
-        elif not running or terminate_pid_tree_sync(_CHILDREN_HERE[generation_id].pid):
-            # This controller's own child, stopped or already exited.
-            _record_stopped(path, info.get("active_run_sessions") or ())
-            forget_record(path)
-            _disown(generation_id)
         else:
-            logger.warning("OpenCode generation %s survived its stop", generation_id)
+            runs = info.get("active_run_sessions") or ()
+            stopped, attempts = (_stop_run_tree(_CHILDREN_HERE[generation_id].pid, generation_id, runs, info.get("running_shell"))
+                                 if running else (True, {}))
+            if stopped:
+                _record_stopped(path, runs, attempts)
+                forget_record(path)
+                _disown(generation_id)
+            else:
+                logger.warning("OpenCode generation %s survived its stop", generation_id)
         if isinstance(generation_id, str):
             recorded.add(generation_id)
     for generation_id, identity in list(_OWNED_HERE.items()):

@@ -1656,6 +1656,8 @@ describe('ProvidersScreen — the engine', () => {
     });
 
     await waitFor(() => expect(modelsApi.startRuntime).toHaveBeenCalledTimes(2));
+    // The first was the screen's own doing. Only his press tries an engine again that took Avibe down.
+    expect(vi.mocked(modelsApi.startRuntime).mock.calls).toEqual([[{ automatic: true }], [{ automatic: false }]]);
     await waitFor(() => expect(gatewayCard().dataset.state).not.toBe('failed'));
     // Three reads, not two: the press asked for one, and the engine moving asked for
     // another. That last one is the only thing that turns the card and the footer

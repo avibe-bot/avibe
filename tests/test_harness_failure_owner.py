@@ -228,7 +228,7 @@ def test_handoff_uses_owner_and_authority_of_executed_definition(tmp_path, sourc
     assert not _persisted_messages()
 
 
-def test_raw_manual_command_uses_executed_record_only_policy(tmp_path):
+def test_raw_manual_command_uses_executed_policy_and_a_stored_none_owes_a_notice(tmp_path):
     sqlite, requests = _store(tmp_path)
     controller, _, _ = _live_turn_dispatcher()
     _task(sqlite, 'quiet', shell_command='false', metadata={'on_failure': 'none'})
@@ -239,8 +239,8 @@ def test_raw_manual_command_uses_executed_record_only_policy(tmp_path):
     run = sqlite.get_run(queued.id)
     assert run['error'] == 'before spawn'
     assert run['metadata'][COMMAND_SNAPSHOT_METADATA_KEY]['shell'] == 'false'
-    assert run['metadata']['on_failure'] == 'none'
-    assert sqlite.owed_failure_notice(queued.id) is None
+    assert run['metadata']['on_failure'] == 'auto'
+    assert sqlite.owed_failure_notice(queued.id)
 
 
 def test_watch_handoff_keeps_the_immutable_request_authority(tmp_path):

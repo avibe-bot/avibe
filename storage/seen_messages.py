@@ -18,7 +18,7 @@ from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.engine import Connection
 
 from config.json_time import parse_iso_datetime
-from storage.message_deliveries import active_turn
+from storage.message_deliveries import active_turn, active_turn_created_at
 from storage.models import message_deliveries, messages, runtime_records
 from storage.rooms import person_of, room_of, shown_id
 
@@ -262,7 +262,7 @@ def standing(conn: Connection) -> dict[str, dict]:
 
     def stands(chat: str, pointer: dict) -> bool:
         if pointer.get("waits"):
-            return pointer["at"] > lately or active_turn(conn, person_of(conn, chat) or chat) is not None
+            return pointer["at"] > lately or active_turn_created_at(conn, person_of(conn, chat) or chat) is not None
         return _runs(conn, chat, pointer["at"]) and not _answered(conn, chat, pointer["at"])
 
     return {chat: pointer for chat, pointer in _open(conn)
@@ -271,8 +271,8 @@ def standing(conn: Connection) -> dict[str, dict]:
 
 def _runs(conn: Connection, chat: str, at: str) -> bool:
     """Whether the Turn that took the message in may still be at it. One that began later did not."""
-    turn = active_turn(conn, person_of(conn, chat) or chat)
-    return turn is not None and turn["created_at"] <= at
+    created_at = active_turn_created_at(conn, person_of(conn, chat) or chat)
+    return created_at is not None and created_at <= at
 
 
 def _answered(conn: Connection, chat: str, at: str) -> bool:

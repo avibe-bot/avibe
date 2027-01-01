@@ -143,6 +143,17 @@ describe('a standalone instance', () => {
     }), NOW);
     expect(explicitFail.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
 
+    // Why, where the instance named a cause this app has words for; an unknown or missing one reads as before.
+    for (const [cause, reason] of [
+      ['process_limit', 'process-limit'], ['enospc', 'disk-space'], ['insufficient_free_space', 'disk-space'],
+      ['permission_denied', 'requires-host'], ['network_unreachable', 'network'],
+      ['a_cause_of_2028', 'install'], [null, 'install'], [undefined, 'install'],
+    ] as const) {
+      const failed = instanceSection(state({ request: install('failed', false, { error_code: 'install_failed', install_failure: cause }) }), NOW);
+      expect(failed.model?.status, String(cause)).toEqual({ kind: 'update-failed', reason, retry: true });
+      expect(failed.canUpdate, String(cause)).toBe(true);
+    }
+
     // A followed install that ended on the old version (receipt kept accepted, following=false)
     // says "didn't finish", then clears to "updated" if another way installs the new version later.
     const endedOld = instanceSection(state({

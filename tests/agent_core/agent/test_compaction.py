@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from collections import deque
 from copy import deepcopy
@@ -1229,6 +1230,9 @@ async def test_a_provider_overflow_below_T_takes_a_normal_checkpoint_and_retries
     assert events[-1].reason == "completed"
 
 
+OMITTED = "Older messages were omitted"
+
+
 def _long_context(count: int):
     return [call("read", f"r{index}", path="f") for index in range(count)]
 
@@ -1249,27 +1253,68 @@ async def test_the_ladder_rolls_when_no_fork_can_take_the_whole_context():
     store = InMemoryTranscriptStore()
     await _history_on_a_large_window(store, [5_000] * 9)
     before = await store.load("session")
-    model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
+    model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]] * 2)
     agent = make_agent(model, store=store)
     events = await run(agent)
-    (fork,) = model.checkpoint_requests
     request = model.conversation_requests[-1]
     rows = await store.load("session")
-    (compaction,) = [row for row in rows if row.kind == "compaction"]
-    assert (compaction.payload["mode"], compaction.payload["reason"]) == ("rolling", "overflow")
-    assert compaction.payload["first_kept_seq"] > before[0].context_seq
-    assert _calls(fork) == ["read-6", "read-7", "read-8"]
-    assert "Older messages were omitted" in fork.messages[-1].content[0].text
-    assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 8_000 <= 32_000
+    compactions = [row for row in rows if row.kind == "compaction"]
+    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")] * 2
+    assert compactions[0].payload["first_kept_seq"] > before[0].context_seq
+    # From the front, and nothing is passed over: what no fork read is still there word for word.
+    parts = [_calls(fork) for fork in (*model.checkpoint_requests, request)]
+    assert len(parts) == 3 and all(parts) and sum(parts, []) == [f"read-{index}" for index in range(9)]
+    assert not any("Older messages were omitted" in fork.messages[-1].content[0].text for fork in model.checkpoint_requests)
+    assert "did not fit" not in checkpoint_message(request)
+    for fork in model.checkpoint_requests:
+        assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 960 <= 32_000
     assert CHECKPOINT_BODY in checkpoint_message(request)
     assert rows[-1].kind == "response" and request.messages == project(rows[:-1]).messages
     assert request_tokens(request.system, request.tools, request.messages) + 4_096 + 8_000 <= 32_000
     assert events[-1].reason == "completed"
 
 
-async def test_recent_checkpoint_budgets_the_opening_message_before_taking_another_batch():
+@pytest.mark.parametrize("cause", ["our count", "the provider's"])
+async def test_what_does_not_fit_is_condensed_from_the_front_and_nothing_read_is_forgotten(cause):
+    """Every result stands in a condensing request that was answered, or is still there word for word. Seen on
+    2026-12-18 and 2027-01-01: the provider counted 1.4 times what we did, and the older half was gone without a word."""
     store = InMemoryTranscriptStore()
-    await _history_on_a_large_window(store, [5_000] * 9)
+    answered = []
+
+    def provider(reply):
+        def respond(request):
+            if cause != "our count" and 1.4 * request_tokens(request.system, request.tools, request.messages) > 200_000:
+                return [OVERFLOW]
+            answered.append(request)
+            return [Done(reply)]
+        return respond
+
+    route = SELECTION if cause == "our count" else LARGE
+    sizes = [5_000] * 9 if cause == "our count" else [12_200] * 12
+    await _history_on_a_large_window(store, sizes)
+    model = Model([provider(assistant("done"))] * 9, [provider(assistant(CHECKPOINT))] * 9)
+    events = await run(make_agent(model, store=store, selection=route), "go on")
+    assert events[-1].reason == "completed" and model.checkpoint_requests
+    assert sum(map(_calls, answered), []) == [f"read-{index}" for index in range(len(sizes))]
+    assert "did not fit" not in checkpoint_message(answered[-1])
+
+
+async def test_after_two_rolls_what_can_be_sent_is_sent_whole():
+    # Still above T, but it can go out: nothing has to be left out for room nobody asked for.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 12)
+    model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]] * 2)
+    await run(make_agent(model, store=store), "go on")
+    sent = model.conversation_requests[-1]
+    assert sum(map(_calls, (*model.checkpoint_requests, sent)), []) == [f"read-{index}" for index in range(12)]
+    assert THRESHOLD < request_tokens(sent.system, sent.tools, sent.messages) < 32_000 - 4_096
+
+
+async def test_recent_checkpoint_budgets_the_opening_message_before_taking_another_batch():
+    # No prefix fits a fork, for what the user pasted first is alone too large: here the older part has to be left out.
+    store = InMemoryTranscriptStore()
+    await run(make_agent(Model(reads(9, final="noted")), store=store, tools=[reader(tokens(5_000))], selection=LARGE),
+              tokens(30_000), row="before")
 
     async def retry(limit):
         route = replace(SELECTION, capabilities=replace(SELECTION.capabilities, input_limit=limit))
@@ -1291,13 +1336,13 @@ async def test_a_run_whose_route_moves_to_a_smaller_window_between_requests_roll
     store = InMemoryTranscriptStore()
     model = Model(
         reads(9),
-        [[Done(assistant(CHECKPOINT))]],
+        [[Done(assistant(CHECKPOINT))]] * 2,
     )
     agent = make_agent(model, store=store, tools=[sized_reader(*[5_000] * 9)], selection=(LARGE,) * 9 + (SELECTION,))
     events = await run(agent)
     rows = await store.load("session")
     compactions = [row for row in rows if row.kind == "compaction"]
-    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")]
+    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")] * 2
     # Nothing moved out while the large window had room: the roll follows the ninth result.
     assert compactions[0].context_seq > max(row.context_seq for row in rows if row.kind == "tool_result")
     moved = model.conversation_requests[-1]
@@ -1566,44 +1611,55 @@ async def test_length_retry_uses_one_lower_effort_through_tools_then_restores_th
 
 
 @pytest.mark.parametrize("protocol", ["google", "anthropic", "openai_chat", "openai_responses"])
-async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches(protocol):
+@pytest.mark.parametrize("roll_refused", [False, True])
+async def test_the_overflow_ladder_on_a_1m_route_rolls_and_only_then_retries_with_recent_batches(protocol, roll_refused):
     # Even below T, the provider can count more than the estimate on both the conversation and its fork.
     model = Model(
-        [*_long_context(8), [OVERFLOW], [Done(assistant("done"))]], [[OVERFLOW], [Done(assistant(CHECKPOINT))]]
+        [*_long_context(16), [OVERFLOW], [Done(assistant("done"))]],
+        [[OVERFLOW], *[[OVERFLOW]] * roll_refused, [Done(assistant(CHECKPOINT))]],
     )
     route = replace(MILLION, endpoint=replace(ENDPOINT, protocol=protocol))
-    agent = make_agent(model, tools=[reader(tokens(100_000))], selection=route, max_tokens=128_000)
+    agent = make_agent(model, tools=[reader(tokens(50_000))], selection=route, max_tokens=128_000)
     events = await run(agent)
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
-    normal, rolling = model.checkpoint_requests
-    _, items = await _wire(rolling)
+    normal, rolling, *recent = model.checkpoint_requests
+    _, items = await _wire([rolling, *recent][-1])
     roles = [json.loads(item).get("role") for item in items[:2]]
     assert roles[1 if protocol == "openai_chat" else 0] == "user"  # Chat carries system inline
     refused, sent = model.conversation_requests[-2:]
-    assert normal.messages[:-1] == refused.messages and _calls(rolling) == ["r4", "r5", "r6", "r7"]
-    assert "Older messages were omitted" in rolling.messages[-1].content[0].text
+    assert normal.messages[:-1] == refused.messages and _calls(rolling) == [f"r{i}" for i in range(8)]
+    assert [_calls(fork) for fork in recent] == [["r13", "r14", "r15"]] * roll_refused  # within a quarter of the whole
+    assert [OMITTED in fork.messages[-1].content[0].text for fork in (normal, rolling, *recent)] == [False, False, True][:2 + roll_refused]
     assert 64_000 < normal.max_tokens < 128_000 and rolling.max_tokens == 128_000
-    for fork in (normal, rolling):
+    for fork in (normal, rolling, *recent):
         assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 64_000 + 30_000 <= 1_000_000
-    assert _calls(sent) == ["r7"] and CHECKPOINT_BODY in checkpoint_message(sent)
+    assert _calls(sent) == (["r15"] if roll_refused else [f"r{i}" for i in range(8, 16)]) and CHECKPOINT_BODY in checkpoint_message(sent)
+    assert ("[Messages #1 to #27 did not fit" in checkpoint_message(sent)) == roll_refused
     assert {request.max_tokens for request in model.conversation_requests} == {128_000}
     assert events[-1].reason == "completed"
 
 
-@pytest.mark.parametrize("first", [4, 5])  # halfway at the next input, or still in the first Turn
+@pytest.mark.parametrize("first", [12, 14])  # what fits begins at the next input, or still in the first Turn
 async def test_recent_checkpoint_keeps_the_fitting_half_even_before_the_next_input(first):
     store = InMemoryTranscriptStore()
-    await _history_on_a_large_window(store, [2_700] * first)
-    model = Model(reads(8 - first), [[OVERFLOW], [Done(assistant(CHECKPOINT))]])
-    await run(make_agent(model, store=store, tools=[reader(tokens(2_700))]), "second turn")
-    normal, recent = model.checkpoint_requests
+    await _history_on_a_large_window(store, [8_000] * first)
+    model = Model([*_long_context(16 - first), [OVERFLOW], [Done(assistant("done"))]], [[OVERFLOW], [OVERFLOW], [Done(assistant(CHECKPOINT))]])
+    await run(make_agent(model, store=store, tools=[reader(tokens(8_000))], selection=LARGE), "second turn")
+    normal, _, recent = model.checkpoint_requests
     start = normal.messages.index(UserMessage((text("second turn"),)))
-    if first == 4:
+    if first == 12:
         assert recent.messages[:-1] == normal.messages[start:-1]
     else:
-        # The fifth read and its result, then the reply, fit before the new input. Don't skip them.
+        # The last read and its result, then the reply, fit before the new input. Don't skip them.
         assert recent.messages[0] == UserMessage((text("Older messages were omitted to fit this request."),))
         assert recent.messages[1:-1] == normal.messages[start - 3:-1]
+    # The memory names exactly what this last fork did not read, by the numbers the earlier record has.
+    rows = await store.load("session")
+    read = {call.id for message in recent.messages if isinstance(message, AssistantMessage) for call in message.tool_calls}
+    unread = [row.context_seq for row in rows if row.kind == "tool_result" and row.message.tool_call_id not in read]
+    (row,) = [row for row in rows if row.kind == "compaction"]
+    last = int(re.search(r"\[Messages #1 to #(\d+) did not fit", row.payload["summary"])[1])
+    assert max(unread) <= last < min(row.context_seq for row in rows if row.kind == "tool_result" and row.message.tool_call_id in read) - 1
 
 
 async def test_google_accepts_a_recent_checkpoint_inside_a_200_step_turn():
@@ -1622,9 +1678,9 @@ async def test_google_accepts_a_recent_checkpoint_inside_a_200_step_turn():
         sent.append(contents)
         if contents[0]["role"] == "model":
             return httpx.Response(400, json={"error": {"message": "Function call must follow a user turn"}})
-        if len(sent) == 1:
+        if len(sent) < 3:  # the whole, then the older half
             return httpx.Response(400, json={"error": {"message": "prompt is too long: 40000 tokens > 32000 maximum"}})
-        reply = CHECKPOINT if len(sent) == 2 else "ok"
+        reply = CHECKPOINT if len(sent) == 3 else "ok"
         candidate = {"content": {"parts": [{"text": reply}]}, "finishReason": "STOP"}
         return httpx.Response(200, text="data: " + json.dumps({"candidates": [candidate]}) + "\n\n")
 
@@ -1632,16 +1688,16 @@ async def test_google_accepts_a_recent_checkpoint_inside_a_200_step_turn():
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         events = await run(make_agent(GoogleAdapter(client), store=store, selection=route, tools=[reader("")]))
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
-    normal, recent, resumed = sent
+    normal, _, recent, resumed = sent
     assert normal[0]["parts"] == [{"text": "begin"}]
     assert recent[0]["parts"] == [{"text": "Older messages were omitted to fit this request."}]
-    assert sum(item["role"] == "model" for item in recent) == 101  # last 100 calls and final reply
+    assert sum(item["role"] == "model" for item in recent) == 50  # the last 49 calls and the final reply
     assert CHECKPOINT_BODY in resumed[0]["parts"][0]["text"]
     assert events[-1].reason == "completed"
 
 
 @pytest.mark.parametrize("effort", [None, "max"])
-async def test_a_batch_that_jumps_into_the_checkpoint_margin_trims_before_sending(effort):
+async def test_a_batch_that_jumps_into_the_checkpoint_margin_rolls_before_sending(effort):
     # 910k plus the prompt and 64k output would fit, but not with 30k safety. No full attempt goes out.
     model = Model(reads(4), [[Done(assistant(CHECKPOINT))]])
     agent = make_agent(
@@ -1651,8 +1707,8 @@ async def test_a_batch_that_jumps_into_the_checkpoint_margin_trims_before_sendin
     events = await run(agent)
     assert events[-1].reason == "completed"
     (fork,) = model.checkpoint_requests
-    assert _calls(fork) == ["read-2", "read-3"]
-    assert "Older messages were omitted" in fork.messages[-1].content[0].text
+    assert _calls(fork) == ["read-0", "read-1"] and _calls(model.conversation_requests[-1]) == ["read-2", "read-3"]
+    assert OMITTED not in fork.messages[-1].content[0].text
     assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 30_000 <= 1_000_000
 
 
@@ -1671,9 +1727,11 @@ async def test_threshold_overflow_recovers_once_and_accepts_the_next_turn(retry_
     assert events[-1].reason == "completed"
     first, retry = model.checkpoint_requests
     assert _calls(first) == ["read-0", "read-1", "read-2", "read-3"]
-    assert _calls(retry) == ["read-2", "read-3"]
+    assert _calls(retry) == ["read-0", "read-1"]
     assert [e.mode for e in events if isinstance(e, CompactionFinished)] == ["dropped" if retry_fails else "rolling"]
-    assert _calls(model.conversation_requests[-1]) == (["read-2", "read-3"] if retry_fails else ["read-3"])
+    sent = model.conversation_requests[-1]
+    assert _calls(sent) == ["read-2", "read-3"]
+    assert ("[Messages #1 to #5 did not fit" in checkpoint_message(sent)) == retry_fails  # No memory, and it says so.
     again = await run(agent, "next question", row="next")
     assert again[-1].reason == "completed" and len(model.checkpoint_requests) == 2
     assert model.conversation_requests[-1].messages[-1].content[0].text == "next question"
@@ -2269,11 +2327,11 @@ async def test_a_provider_with_a_smaller_window_can_answer_after_more_than_four_
         # The reported maximum in OVERFLOW is deliberately unrelated to this provider's cutoff.
         return [OVERFLOW] if len(_calls(request)) > 1 else [Done(assistant("accepted"))]
 
-    model = Model([provider] * 10, [[OVERFLOW]] * 2)
+    model = Model([provider] * 10, [[OVERFLOW]] * 3)
     events = await run(make_agent(model, store=store, selection=LARGE), "keep this", row="live")
     assert events[-1].reason == "completed"
     attempts = model.conversation_requests
-    assert len(attempts) >= 5 and len(model.checkpoint_requests) == 2
+    assert len(attempts) >= 5 and len(model.checkpoint_requests) == 3
     assert all(request.messages[-1].content == (text("keep this"),) for request in attempts)
     assert all(len(_calls(a)) > len(_calls(b)) for a, b in zip(attempts, attempts[1:]))
     assert (await store.load("session"))[:len(before)] == before
@@ -2301,7 +2359,7 @@ async def test_a_large_kept_input_does_not_turn_halving_into_one_send_per_step()
     def respond(request):
         return [OVERFLOW] if len(_calls(request)) > 10 else [Done(assistant("ok"))]
 
-    model = Model([*_long_context(60), *[respond] * 64], [[OVERFLOW]] * 2)
+    model = Model([*_long_context(60), *[respond] * 64], [[OVERFLOW]] * 3)
     agent = make_agent(model, tools=[reader(tokens(300))], selection=LARGE)
     events = await run(agent, tokens(60_000))
     assert events[-1].reason == "completed"
@@ -2353,7 +2411,7 @@ async def test_only_the_accepted_overflow_view_is_published_before_its_output(en
         if isinstance(event, AssistantTextDelta):
             at_delta.append([r.kind for r in (await store.load("session"))[len(before):]])
     assert all(kinds == ["input"] for kinds in during)
-    assert len(model.checkpoint_requests) == 2 and len(model.conversation_requests) >= 5
+    assert len(model.checkpoint_requests) == 3 and len(model.conversation_requests) >= 5
     rows = await store.load("session")
     if end == "accept":
         assert events[-1].reason == "completed" and at_delta == [["input", "compaction"]]

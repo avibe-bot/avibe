@@ -554,6 +554,7 @@ class Controller:
         stores_started = time.monotonic()
         self.agent_auth_service = AgentAuthService(self)
         from core.backend_restart import BackendRestartCoordinator
+        from core.model_hub_progress import only_waits_for_the_engine, waits_for_the_engine
 
         self.backend_restart_coordinator = BackendRestartCoordinator(
             self,
@@ -564,6 +565,7 @@ class Controller:
             self.model_hub_service.migration_guard = self.backend_restart_coordinator.migration_guard
             self.model_hub_service.migration_reconcile_auth = self.backend_restart_coordinator.reconcile_migration_auth
             self.model_hub_service.on_verified_route_inference = self.session_turns.record_verified_outage_recovery
+            self.model_hub_service.only_waits_for_the_engine = lambda: only_waits_for_the_engine(self)
         self.backend_restart_coordinator.restore_migration_blocks()
 
         self.vibe_agent_store = VibeAgentStore()
@@ -579,6 +581,9 @@ class Controller:
         self._log_init_phase("controller_stores", stores_started)
         scheduler_started = time.monotonic()
         self.scheduled_task_service = ScheduledTaskService(self)
+        self.scheduled_task_service.request_store.resting_sessions = lambda: [
+            session_id for session_id, waits in waits_for_the_engine(self).items() if waits
+        ]
         self._runtime_work_tokens.extend(
             self.scheduled_task_service.register_controller_runtime_work_lanes()
         )
@@ -4430,12 +4435,15 @@ class Controller:
         """Own the CPA dependency and the default-on Model Hub aggregate."""
 
         from config.v2_config import V2Config, is_model_hub_enabled
+        from core import restart_resume
         from vibe.model_hub_runtime import get_model_hub_engine_adapter
 
         self.model_hub_service = None
         self.model_hub_turn_gateway = None
         self.model_hub_runtime = None
         self.model_hub_engine_adapter = get_model_hub_engine_adapter()
+        cut_off = getattr(self.model_hub_engine_adapter, "engine_start_was_cut_off", None)
+        restart_resume.engine_took_avibe_down = callable(cut_off) and cut_off() is True
         self._model_hub_snapshot_refresh_pending = threading.Event()
         self._model_hub_snapshot_reconcile_task = None
         self._model_hub_snapshot_reconcile_loop_task = None

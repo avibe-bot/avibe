@@ -3449,6 +3449,12 @@ class SessionTurnManager:
             if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
                 deliveries[:] = continuation
                 dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
+            elif not outage_trial and len(deliveries) > 1:
+                for index, group in delivery_store.answered_steer_boundaries(conn, deliveries):
+                    if all(self._has_resolvable_delivery_input(conn, row) for row in group):
+                        del deliveries[index:]
+                        dispatch_text = _segment_dispatch_text(deliveries)
+                        break
         stale_retries = [
             (delivery, reason)
             for delivery in deliveries
@@ -9239,6 +9245,7 @@ class SessionTurnManager:
             retained=settled.get("outage_retained_run_ids", ()), admitted=settled.get("outage_runs"),
         )
         self._settle_outage_action_runs(conn, turn_id, action_run_ids)
+        from core.scheduled_tasks_models import AGENT_RUN_NO_REPLY_METADATA_KEY
         from storage.background import definition_owner_session_id
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -9264,6 +9271,7 @@ class SessionTurnManager:
         # authority, or names more inputs, than each Run it answers (#4010 review).
         owed: dict[tuple[str, str, str], dict[str, Any]] = {}
         exhausted_details = settled.get("exhausted_inputs") or {}
+        skipped_callbacks = []
         for kind, runs in runs_by_kind.items():
             for run_id, carried in runs.items():
                 input_id = carried["input"]
@@ -9276,6 +9284,13 @@ class SessionTurnManager:
                     run_metadata = {}
                 if not isinstance(run_metadata, dict):
                     run_metadata = {}
+                # A continued steer was already worked on. Even FYIs have a failure callback.
+                if kind == 'exhausted' and exhausted_details.get(input_id, {}).get('callback_only'):
+                    if not str(run['callback_session_id'] or '').strip():
+                        continue
+                    if run_metadata.get(AGENT_RUN_NO_REPLY_METADATA_KEY) is True:
+                        skipped_callbacks.append(run_id)
+                        continue
                 # Who waits on it: the failure-callback target, else the Session that
                 # sent it: an Agent Run's actor, a callback's source Session, or the
                 # Session that created the Task or Watch.
@@ -9296,6 +9311,14 @@ class SessionTurnManager:
                 entry = owed.setdefault(key, {"run_ids": [], "inputs": [], "authority": authority})
                 entry["run_ids"].append(run_id)
                 entry["inputs"].append(input_id)
+
+        if skipped_callbacks:
+            # Otherwise the generic callback drain would still wake every sender after settlement.
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(update(agent_runs).where(
+                agent_runs.c.id.in_(skipped_callbacks),
+                or_(agent_runs.c.callback_status.is_(None), agent_runs.c.callback_status.notin_(("sent", "skipped"))),
+            ).values(callback_status="skipped", callback_error=None, callback_completed_at=now, updated_at=now))
 
         routed_exhausted_inputs: set[str] = set()
         if owed:
@@ -9400,6 +9423,7 @@ class SessionTurnManager:
         exhausted = [
             input_id for input_id in dict.fromkeys(settled.get("exhausted_input_ids") or [])
             if input_id not in notice_inputs
+            and not exhausted_details.get(input_id, {}).get('callback_only')
             and input_id not in routed_exhausted_inputs
             and input_id not in harness_session_inputs
         ]
@@ -14140,6 +14164,7 @@ class SessionTurnManager:
         attempt_id: str,
         *,
         defer_status_projection: bool = False,
+        lost_poll: dict[str, Any] | None = None,
     ) -> str:
         """Continue the original Turn, leaving shell settlement to the Vibey adapter."""
         restart_epoch = self._managed_restart_epoch
@@ -14161,6 +14186,10 @@ class SessionTurnManager:
                     native_id = previous.get("interrupted_turn")
                 if not native_id or turn_id in self._early_stops:
                     return "unavailable"  # Never retry a possibly written continuation.
+                if turn["backend"] == "opencode" and not (
+                    lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll, native_id)
+                ):
+                    return "unavailable"
                 if turn["backend"] == "antigravity":
                     thread = delivery_store.recorded_execution(turn).get("thread_id")
                     owner = (delivery_store.interrupted_acp_owner(turn, thread) if turn["native_turn_id"]
@@ -14214,7 +14243,7 @@ class SessionTurnManager:
                 steps = await asyncio.to_thread(interrupted_steps, thread, native_id)
                 if steps is None:
                     return "unavailable"
-            if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
+            if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"]), lost_poll):
                 return "wait"
             started = await self._rerun_turn(
                 turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps, running=running,
@@ -14231,7 +14260,9 @@ class SessionTurnManager:
             return "wait"
         return "rerun" if started else "unavailable"
 
-    def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
+    def _rotate_for_rerun(
+        self, turn_id: str, attempt_id: str, decided_version: int, lost_poll: dict[str, Any] | None = None,
+    ) -> bool:
         """The rerun's writer transaction, off the controller loop: the restart streak, and
         the dead runtime generation released, while the Turn is still as the decision read
         it. A concurrent recovery pass that rotated it first (and whose rerun may have bound
@@ -14252,7 +14283,13 @@ class SessionTurnManager:
                 or restart_resume_plan(conn, turn) != "rerun"
             ):
                 return False
-            if (dispatch := resume_dispatch(conn, turn)) is not None and resume_dispatch_ready(turn, dispatch):
+            dispatch = resume_dispatch(conn, turn)
+            ready = dispatch is not None and resume_dispatch_ready(turn, dispatch)
+            if turn["backend"] == "opencode":
+                interrupted = turn["native_turn_id"] or (dispatch.get("interrupted_turn") if ready else None)
+                if not lost_poll or not opencode_owner.owns_cut(conn, turn, lost_poll, interrupted):
+                    return False
+            if ready:
                 return True  # This vacant generation has not yet been claimed.
             streak, response_seq = restart_streak(conn, turn)
             rotated = delivery_store.rotate_restart_generation(

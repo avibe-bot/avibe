@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from threading import Lock, local
+from threading import RLock, local
 from time import monotonic
 from typing import Callable, Iterator
 
@@ -59,6 +59,12 @@ _OPS = _WORKERS | frozenset({
 _OUTSIDE_FAMILIES = frozenset({
     "message_get", "message_list", "unread", "event_list", "turn_get", "delivery_get",
     "queue_list", "session_get", "run_get", "skill_scan",
+})
+# Lower priority than specific lookups. These describe pool checkout windows,
+# not the file, query or thread that caused a process-wide read.
+_DB_OWNERS = frozenset({
+    "db_turns", "db_background", "db_sessions", "db_transcript", "db_vibey",
+    "db_notifications", "db_agents", "db_ui", "db_core", "db_storage", "db_other",
 })
 _LANE_FIELDS = ("scans", "occupied_placeholders", "skipped_backoff", "release_race_rewinds", "immediate_wakes",
                 "timer_wakes", "zero_delay_wakes", "workers_started", "backoffs", "cursor_only")
@@ -137,13 +143,26 @@ class _Partition:
     startup: _Bytes = (0, 0)
     outside: _Bucket = field(default_factory=_Bucket)
     families: Counter[str] = field(default_factory=Counter)
+    db_owners: Counter[str] = field(default_factory=Counter)
     outside_by_family: dict[str, _Bucket] = field(default_factory=dict)
     single: dict[str, _Bucket] = field(default_factory=dict)
     overlap_same: dict[str, _Bucket] = field(default_factory=dict)
     overlap_multi: _Bucket = field(default_factory=_Bucket)
     active: Counter[str] = field(default_factory=Counter)
+    sampling: bool = False
 
     def advance(self) -> _Bytes | None:
+        # A pool finalizer can run during allocation, including while we're
+        # assigning this delta. Close its window but don't sample recursively.
+        if self.sampling:
+            return None
+        self.sampling = True
+        try:
+            return self._advance()
+        finally:
+            self.sampling = False
+
+    def _advance(self) -> _Bytes | None:
         current = _sample_io()
         if current is None:
             return None
@@ -154,7 +173,10 @@ class _Partition:
         current = max(before[0], current[0]), max(before[1], current[1])
         if not self.active:
             bucket = self.outside
-            family = next(iter(self.families), "other") if len(self.families) < 2 else "mixed"
+            if self.families:
+                family = next(iter(self.families)) if len(self.families) == 1 else "mixed"
+            else:
+                family = next(iter(self.db_owners), "other") if len(self.db_owners) < 2 else "db_mixed"
             detail = self.outside_by_family.setdefault(family, _Bucket())
             detail.read_bytes += current[0] - before[0]
             detail.write_bytes += current[1] - before[1]
@@ -180,7 +202,9 @@ class _Partition:
 
 
 _started = monotonic()
-_lock = Lock()
+# SQLAlchemy can return a leaked connection from a GC callback while the
+# collecting thread itself holds the diagnostics lock.
+_lock = RLock()
 _stats: dict[str, _Stats] = {}
 _partition = _Partition()
 _partition.advance()
@@ -188,6 +212,30 @@ _sequence = 0
 _lanes: dict[str, dict[str, int]] = {}
 _watch = dict.fromkeys(_WATCH_FIELDS, 0)
 _logical = {key: dict.fromkeys(fields, 0) for key, fields in _LOGICAL_FIELDS.items()}
+
+
+def db_checkout(owner: str) -> Callable[[], None]:
+    """Return a closer for this particular checkout, independent of thread."""
+    if type(owner) is not str or owner not in _DB_OWNERS:
+        owner = "db_other"
+    with _lock:
+        part = _partition
+        if not part.active and not part.families and not part.db_owners[owner]:
+            part.advance()
+        part.db_owners[owner] += 1
+
+    def close() -> None:
+        with _lock:
+            if part.db_owners[owner] == 1:
+                try:
+                    if not part.active and not part.families:
+                        part.advance()
+                finally:
+                    del part.db_owners[owner]
+            else:
+                part.db_owners[owner] -= 1
+
+    return close
 
 
 @contextmanager
@@ -341,7 +389,13 @@ def read_stats_snapshot() -> dict:
     """Return detached counters. Uptime is since instrumentation loaded, bytes since process start."""
     with _lock:
         sample = _partition.advance()
-        reads, writes = _partition.watermark or (0, 0)
+        # Keep a reentrant pool return from advancing only half of the copy.
+        _partition.sampling = True
+        try:
+            partition = _partition.snapshot()
+            reads, writes = _partition.watermark or (0, 0)
+        finally:
+            _partition.sampling = False
         exclusive = sum(op.exclusive_read_bytes for op in _stats.values())
         return {
             "uptime_s": monotonic() - _started,
@@ -352,7 +406,7 @@ def read_stats_snapshot() -> dict:
             "operations": {name: vars(op).copy() for name, op in _stats.items()},
             "total_process_write_bytes": writes,
             "startup_read_bytes": _partition.startup[0], "startup_write_bytes": _partition.startup[1],
-            "partition": _partition.snapshot(),
+            "partition": partition,
             "runtime_work": {lane: values.copy() for lane, values in _lanes.items()},
             "watch_store": _watch.copy(),
             "logical": {op: values.copy() for op, values in _logical.items()},

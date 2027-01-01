@@ -99,6 +99,15 @@ def _job(conn, row, now, proof_generation):
     return 'pending', 'queued', row.digest
 
 
+def end_with(conn, sid, now, proof_generation):
+    """The avibe.bot sign-in this session was made with ends as well, by the rule of the device list (`_job`): running work is
+    joined, an unconfirmed end is tried anew, and nothing is asked where it has ended already or was never known."""
+    row = conn.execute(select(refs.c.status.label('prior_status'), refs.c.reason.label('prior_reason'), refs.c.reference,
+                              refs.c.digest, refs.c.epoch).where(refs.c.sid == sid)).first()
+    if row is not None:
+        _job(conn, row, now, proof_generation)
+
+
 def receipt_group(viewer_subject, subject, login_role):
     """Whose device a receipt was, for this viewer: ``mine``, ``others`` or unknown (``None``).
 

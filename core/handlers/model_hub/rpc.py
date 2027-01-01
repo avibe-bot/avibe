@@ -306,7 +306,7 @@ async def dispatch_model_hub_rpc(
             offline=payload.get("offline") is True,
         )
     if operation == "runtime_start":
-        return await service.runtime_start()
+        return await service.runtime_start(automatic=payload.get("automatic") is True)
     if operation == "runtime_stop":
         return await service.runtime_stop()
     raise ModelHubError("source_not_found", status=404)

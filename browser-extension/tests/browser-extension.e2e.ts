@@ -35,7 +35,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
   const site = await pages();
   let browser: BrowserContext | undefined;
   try {
-    execFileSync('npm', ['run', 'build'], { cwd: rootDir, stdio: 'inherit', env: {
+    execFileSync('npm', ['run', 'build'], { cwd: rootDir, stdio: 'inherit', shell: process.platform === 'win32', env: {
       ...process.env, AVIBE_POPUP_FIXTURE_ORIGIN: site.origin,
     } });
     browser = await chromium.launchPersistentContext(join(temporary, 'profile'), {

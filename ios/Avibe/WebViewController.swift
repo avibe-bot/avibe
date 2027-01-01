@@ -2490,7 +2490,9 @@ final class WebViewController: UIViewController {
         didFinishLoading()
     }
 
-    private func reportLoadFailure(_ error: Error, in webView: WKWebView, navigation: WKNavigation?) {
+    private func reportLoadFailure(
+        _ error: Error, in webView: WKWebView, navigation: WKNavigation?, beforeCommit: Bool
+    ) {
         let error = error as NSError
         guard error.domain != NSURLErrorDomain || error.code != NSURLErrorCancelled else {
             return
@@ -2501,7 +2503,8 @@ final class WebViewController: UIViewController {
         finishPrimaryLoadFailure(
             in: webView,
             destination: runtimeDestination(in: webView),
-            isStaleReplacement: navigation != nil && navigation === staleReplacementNavigation
+            isStaleReplacement: navigation != nil && navigation === staleReplacementNavigation,
+            beforeCommit: beforeCommit
         )
     }
 
@@ -2509,6 +2512,7 @@ final class WebViewController: UIViewController {
         in webView: WKWebView,
         destination: NavigationDestination?,
         isStaleReplacement: Bool,
+        beforeCommit: Bool,
         receivedHTTPResponse: Bool = false
     ) {
         if isPrimaryWebView(webView) {
@@ -2528,6 +2532,19 @@ final class WebViewController: UIViewController {
             // The cached page stays: its account fallback comes back as
             // after any load of it.
             scheduleAccountFallbackIfNeeded()
+            return
+        }
+        // The page for a new device's passkey did not come. The one that sent
+        // there was not replaced: it stands with the person's other ways in,
+        // and says itself that this one did not open. `webView.url` names it
+        // again, so where the load was going is read from the policy's note.
+        if beforeCommit, primaryNavigationDestination == .deviceConfirmation {
+            primaryNavigationDestination = nil
+            scheduleAccountFallbackIfNeeded()
+            runtimeNavigationChanged(
+                RuntimeNavigationEvent(stage: .cancelled, destination: .deviceConfirmation)
+            )
+            didFinishLoading()
             return
         }
         // A live navigation from an uncovered cached page that failed before
@@ -3262,6 +3279,7 @@ extension WebViewController: WKNavigationDelegate {
                         in: webView,
                         destination: destination,
                         isStaleReplacement: isStale,
+                        beforeCommit: true,
                         receivedHTTPResponse: true
                     )
                 } else if let record = popupRecords[ObjectIdentifier(webView)] {
@@ -3575,7 +3593,7 @@ extension WebViewController: WKNavigationDelegate {
                 popupRecords[ObjectIdentifier(webView)]?.controller.handleRetryFailureIfNeeded()
             }
         }
-        reportLoadFailure(error, in: webView, navigation: navigation)
+        reportLoadFailure(error, in: webView, navigation: navigation, beforeCommit: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
@@ -3591,7 +3609,7 @@ extension WebViewController: WKNavigationDelegate {
             }
             primaryNavigationInProgress = false
         }
-        reportLoadFailure(error, in: webView, navigation: navigation)
+        reportLoadFailure(error, in: webView, navigation: navigation, beforeCommit: false)
     }
 
     func webView(

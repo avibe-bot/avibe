@@ -107,6 +107,7 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 from .caller_context import (
+    tells_who_calls,
     add_allowed_message_id as add_caller_context_allowed_message_id,
     bind_session as bind_caller_context_session,
     refresh_session as refresh_caller_context_session,
@@ -122,9 +123,13 @@ from .poll_loop import (
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
 )
+from storage import turn_speech
+from storage.db import get_cached_sqlite_engine
+from storage.message_deliveries import new_attempt_id
 from storage.opencode_owner import native_id, poll_owner
-from .restart_resume import persist as persist_resume_checkpoint
+from .restart_resume import interrupted_prompt, logical_turn_id as poll_turn_id, persist as persist_resume_checkpoint
 from .server import (
+    DIRECTORY_BOOTSTRAP_TIMEOUT,
     OpenCodeDirectoryBootstrapTimeoutError,
     OpenCodeGeneration,
     OpenCodeLaunchSpec,
@@ -135,6 +140,7 @@ from .server import (
     native_message_id_for_attempt,
     native_part_id_for_attempt,
     other_runtimes_live_records,
+    recorded_attempt_stopped,
     recorded_generation_process_state,
     recorded_observation_target,
     offline_v2_inbox_clear,
@@ -1068,6 +1074,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         )
         self._runtime.durable_poll_generations = self._durable_poll_generations
         self._runtime.on_generation_ready = self._attach_generation_activation
+        self._runtime.on_version = self._note_version
         self._runtime.on_generation_stopping = self._on_generation_stopping
         self._runtime.holds_activities = self._generation_holds_activities
         self._session_manager = OpenCodeSessionManager(self.settings_manager, self.name)
@@ -1098,6 +1105,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         self._restore_lock = asyncio.Lock()
         # Durable polls a restore left for a later one; the sweep restores again.
         self._polls_awaiting_restore: set[str] = set()
+        self._restoring_directories: dict[str, tuple[tuple, bool | None]] = {}
         self._pending_poll_deletes: dict[str, tuple] = {}
 
     def _durable_poll_generations(self) -> Dict[str, Optional[str]]:
@@ -1358,6 +1366,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         registry = getattr(getattr(self, "controller", None), "runtime_activation", None)
         if registry is not None:
             generation.identity = registry.attach(self.name, f"opencode:{generation.generation_id}")
+
+    async def _note_version(self, version: Optional[str]) -> None:
+        """Where a command cannot say which chat calls it, ``vibe send`` has no voice: from the next Turn on those chats are
+        answered by the final message, as before, and by ``vibe send`` again once OpenCode is a newer one."""
+        try:
+            await asyncio.to_thread(turn_speech.note_program, get_cached_sqlite_engine(), self.name, tells_who_calls(version))
+        except Exception:
+            logger.warning("Could not note how OpenCode %s speaks", version, exc_info=True)
 
     def _retire_generation_activation(self, generation: OpenCodeGeneration) -> None:
         registry = getattr(getattr(self, "controller", None), "runtime_activation", None)
@@ -1799,6 +1815,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         async with lock:
             existing_task = self._active_requests.get(request.base_session_id)
             if existing_task and not existing_task.done():
+                if (request.context.platform_specific or {}).get("native_restart"):
+                    raise RuntimeError("OpenCode restart found another writer")
                 logger.info(
                     "OpenCode session %s already running; cancelling before new request",
                     request.base_session_id,
@@ -1898,6 +1916,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         logical_turn_id = ""
         start_attempt_id = ""
         native_start_phase = "before_write"
+        resume = (request.context.platform_specific or {}).get("native_restart")
         activation_identity: RuntimeActivationIdentity | None = None
         caller_context_binding_session_id: str | None = None
         caller_context_binding_token: str | None = None
@@ -1910,6 +1929,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         def remove_active_poll() -> None:
             nonlocal active_poll_persisted, active_poll_removal_pending
+            if (active_poll_persisted and stopped_poll is None and native_start_phase == "accepted"
+                    and self._keep_shutdown_poll(logical_turn_id)):
+                return
             if session_id:
                 active_poll_persisted = False
                 active_poll_removal_pending = True
@@ -1927,7 +1949,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             self._session_generations[request.base_session_id] = server
             caller_context_binding_path = _caller_context_path_for_server(server)
             activation_identity = getattr(server, "identity", None)
-            await self._session_manager.ensure_working_dir(request.working_path)
+            if resume:
+                if (not writes_stable_v1_message_id(server) or request.working_path != resume["cwd"]
+                        or request.vibe_agent_id != resume["agent_id"] or not _target_agent_session_id(request)
+                        or request.subagent_name or request.files or request.input_metadata):
+                    raise RuntimeError("OpenCode restart binding changed")
+            else:
+                await self._session_manager.ensure_working_dir(request.working_path)
             # A healthy server may still be bootstrapping this directory (a few
             # seconds on a fresh host, longer on a slow line). Waiting here,
             # before the ack is deleted, keeps the turn visibly in progress and
@@ -1962,7 +1990,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             raise
 
         try:
-            session_id = await self._session_manager.get_or_create_session_id(request, server)
+            # No lookup by channel, creation, rebinding or fork on a continuation.
+            session_id = resume["thread_id"] if resume else await self._session_manager.get_or_create_session_id(request, server)
         except asyncio.CancelledError:
             await self._finish_prestart_cancellation(request)
             raise
@@ -2168,6 +2197,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     tail_only=is_v2_server,
                 )
             except Exception as err:
+                if resume:
+                    raise
                 if is_v2_server:
                     raise RuntimeError(
                         f"Could not establish OpenCode V2 message baseline before submitting prompt: {err}"
@@ -2176,6 +2207,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             if baseline_messages is not None:
                 if requires_message_order_repair(baseline_messages):
+                    if resume:
+                        raise RuntimeError("OpenCode restart would need a fork")
                     session_id = await self._session_manager.repair_message_order(
                         request,
                         server,
@@ -2228,6 +2261,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             start_attempt_id = str(
                 binding_payload.get("delivery_start_attempt_id") or ""
             ).strip()
+            wire_attempt = new_attempt_id() if resume else start_attempt_id
+            if wire_attempt and writes_stable_v1_message_id(server):
+                binding_extra_env["AVIBE_OPENCODE_ATTEMPT"] = wire_attempt
+            route = dict(
+                thread_id=session_id, agent_id=getattr(request, "vibe_agent_id", None), cwd=request.working_path,
+                channel=model_hub_launch.channel if model_hub_launch else "direct",
+                source_id=model_hub_launch.source_id if model_hub_launch else None,
+                opencode_model=model_dict, opencode_agent=agent_to_use, opencode_protocol=getattr(server, "protocol", PROTOCOL_V1),
+                model=requested_model_str, reasoning_effort=reasoning_effort,
+            )
+            if resume and any(resume.get(key) != value for key, value in route.items()):
+                raise RuntimeError("OpenCode restart selection changed")
             hub_turn_binding: dict[str, Any] | None = None
             if (
                 model_hub_launch is not None
@@ -2249,9 +2294,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     }
                     if not is_v2_server:
                         allowed_mid: str | None = None
-                        if start_attempt_id and writes_stable_v1_message_id(server):
+                        if wire_attempt and writes_stable_v1_message_id(server):
                             try:
-                                allowed_mid = native_message_id_for_attempt(start_attempt_id)
+                                allowed_mid = native_message_id_for_attempt(wire_attempt)
                             except ValueError:
                                 allowed_mid = None
                         if allowed_mid:
@@ -2347,6 +2392,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 }
             if start_attempt_id:
                 processing_indicator["delivery_start_attempt_id"] = start_attempt_id
+            if resume:
+                processing_indicator["opencode_attempt"] = wire_attempt
             launch_identity = persisted_launch_identity(model_hub_launch)
             if launch_identity is not None:
                 processing_indicator["model_hub_launch"] = launch_identity
@@ -2410,6 +2457,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
                 if dispatch_fence is not None and dispatch_fence.stopped:
                     raise asyncio.CancelledError()
+                if resume:
+                    if not await interrupted_prompt(
+                        server, session_id, request.working_path, resume["opencode_generation"], resume["opencode_attempt"],
+                    ):
+                        raise RuntimeError("OpenCode restart evidence changed")
+                    await self.controller.session_turns.fence_native_restart(request.context)
+                    if prewrite_user_stop_requested(request.context):
+                        raise asyncio.CancelledError()
                 if dispatch_fence is not None:
                     dispatch_fence.dispatched = True
                 mark_backend_dispatch_attempted(request.context)
@@ -2418,7 +2473,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     "session_id": session_id,
                     "directory": request.working_path,
                     "text": prompt_text,
-                    "attempt_id": start_attempt_id or None,
+                    "attempt_id": wire_attempt or None,
                     "agent": agent_to_use,
                     "model": model_dict,
                     "reasoning_effort": reasoning_effort,
@@ -2506,6 +2561,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 ):
                     fences.pop(request.base_session_id, None)
             self.record_run_route(request.context, requested_model_str, reasoning_effort)
+            accepted_route = (request.context.platform_specific or {}).get("run_route")
+            if (wire_attempt and route["agent_id"] and target_session_id and not request.subagent_name
+                    and writes_stable_v1_message_id(server) and accepted_route):
+                accepted_route.update(
+                    route, opencode_attempt=wire_attempt, opencode_generation=server.generation_id,
+                )
             self.mark_runtime_turn_started(
                 request.context,
                 activation_identity=activation_identity,
@@ -2584,8 +2645,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error("OpenCode prompt was definitively rejected: %s", e)
 
-            poll_can_be_removed = not (logical_turn_id and start_attempt_id)
-            if logical_turn_id and start_attempt_id:
+            poll_can_be_removed = bool(resume) or not (logical_turn_id and start_attempt_id)
+            if not poll_can_be_removed:
                 session_turns = getattr(self.controller, "session_turns", None)
                 try:
                     poll_can_be_removed = await session_turns.reconcile_start_attempt_not_written(
@@ -2698,6 +2759,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         caller_context_binding_session_id,
                         exc_info=True,
                     )
+
+    def _keep_shutdown_poll(self, turn_id: str) -> bool:
+        # Suppressed shutdown errors and cancellation have the same owner.
+        # The next process needs both the durable poll and the run marker.
+        return bool(turn_id and getattr(self.controller, "shutdown_requested", False) is True
+                    and self.controller.session_turns.preserve_native_cut(turn_id))
 
     async def retire_confirmed_owner(self, owner: dict) -> bool:
         """Clear only the original adopted marker; the Turn transaction owns the poll CAS."""
@@ -3702,7 +3769,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     verification_unknown = True
 
                 found = _attempt_messages(messages, baseline_message_ids)
-                start_attempt_found = start_attempt_id in found
+                start_attempt_found = (processing_snapshot.get("opencode_attempt") or start_attempt_id) in found
                 if start_attempt_id and not start_attempt_found and not verification_unknown:
                     find_pending = getattr(server, "find_pending_attempt", None)
                     if callable(find_pending):
@@ -3845,6 +3912,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         str(restored_context.user_id),
                     )
                     restored_caller_env.setdefault(AVIBE_CALLER_REMOTE_ENV, "1")
+                if writes_stable_v1_message_id(server) and start_attempt_id:
+                    restored_caller_env["AVIBE_OPENCODE_ATTEMPT"] = processing_snapshot.get("opencode_attempt") or start_attempt_id
                 restored_project_base = processing_snapshot.get(
                     _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY
                 )
@@ -4251,6 +4320,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         steer_state.closing = True
                     if self._steering_states.get(poll_info.base_session_id) is steer_state:
                         self._steering_states.pop(poll_info.base_session_id, None)
+                if (terminal_poll_cleanup and not interrupted and self._keep_shutdown_poll(poll_turn_id(poll_info))):
+                    terminal_poll_cleanup = False
                 if (terminal_poll_cleanup or interrupted) and server is not None:
                     await self._retire_active_poll(
                         server,
@@ -4379,6 +4450,29 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             for attempt_id in attempt_ids
         )
 
+    async def _prepare_restore_directory(self, poll_info, binding: RuntimeBinding, key: tuple) -> None:
+        # A listening replacement can still take minutes to open the folder.
+        # Never spend that time holding startup, restore or Session admission.
+        sid = poll_info.opencode_session_id
+        ready = False
+        try:
+            await asyncio.wait_for(binding.generation.runtime.ensure_directory_ready(poll_info.working_path),
+                                   timeout=DIRECTORY_BOOTSTRAP_TIMEOUT)
+            ready = True
+        except Exception:
+            logger.warning("Could not prepare OpenCode folder for poll %s", sid, exc_info=True)
+        finally:
+            if self._restoring_directories.get(sid) == (key, None):
+                self._restoring_directories[sid] = (key, ready)
+            await self._release_binding(binding)
+        if (getattr(self.controller, "shutdown_requested", False) is not True
+                and self.controller.agent_service.agents.get(self.name) is self):
+            # Re-enter through transport readiness, current poll, Stop and live
+            # generation checks. A warm folder is not permission to dispatch.
+            await self._restore_left_polls()
+        if sid not in self._polls_awaiting_restore and self._restoring_directories.get(sid) == (key, ready):
+            self._restoring_directories.pop(sid)
+
     async def _settle_dead_restored_poll(
         self,
         poll_info,
@@ -4440,6 +4534,39 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                     await self._release_binding(binding)
                     self._polls_awaiting_restore.add(session_id)
+                    return
+
+            if (logical_turn_id and start_attempt_id and reason == "original_generation_lost"
+                    and writes_stable_v1_message_id(server)):
+                owner = poll_owner(poll_info.to_dict())
+                outcome = "unavailable"
+                wire = owner.get("wire_attempt", start_attempt_id)
+                key = (self._poll_owner(poll_info), wire, server.generation_id, poll_info.working_path)
+                prepared = self._restoring_directories.get(session_id)
+                if prepared == (key, None):
+                    self._polls_awaiting_restore.add(session_id)
+                    await self._release_binding(binding)
+                    return
+                self._restoring_directories.pop(session_id, None)
+                try:
+                    if (not prepared or prepared[0] != key) and await asyncio.to_thread(
+                        recorded_attempt_stopped, owner["generation"], wire,
+                    ):
+                        self._restoring_directories[session_id] = (key, None)
+                        self._polls_awaiting_restore.add(session_id)
+                        self._track_lifecycle(self._prepare_restore_directory(poll_info, binding, key))
+                        return
+                    if prepared == (key, True) and await asyncio.wait_for(interrupted_prompt(
+                        server, session_id, poll_info.working_path, owner["generation"], wire,
+                    ), timeout=10):
+                        outcome = await turns._recover_restart_cut_turn(logical_turn_id, start_attempt_id, lost_poll=owner)
+                except Exception:
+                    logger.warning("Could not verify interrupted OpenCode Turn=%s", logical_turn_id, exc_info=True)
+                if outcome != "unavailable":
+                    # Leave the old poll durable until the new write replaces it.
+                    if outcome != "rerun":
+                        self._polls_awaiting_restore.add(session_id)
+                    await self._release_binding(binding)
                     return
 
             if logical_turn_id:

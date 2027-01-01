@@ -33,9 +33,9 @@ def normalize_category(value: object) -> str | None:
 def current_bot_session_ids(conn: Connection) -> frozenset[str]:
     """Return permanent Session ids of current (not removed) Bots."""
 
-    from core.bots import list_bots_in
+    from core.bots import enabled_bot_session_ids
 
-    return frozenset(bot.session_id for bot in list_bots_in(conn) if bot.agent.enabled)
+    return enabled_bot_session_ids(conn)
 
 
 def current_bot_session_predicate(session_id_column, *, topics=True):
