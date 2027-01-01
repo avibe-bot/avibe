@@ -114,6 +114,8 @@ def world(managers):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restarted", [False, True])
 async def test_they_go_once_in_order_and_what_waits_behind_them_follows(world, restarted):
+    """MESSAGE-DELIVERY-361."""
+
     await world.refused("first")
     for text, by in (("second", "user"), ("task", "harness")):
         assert (await world.write(text, by=by)).state == "queued"
@@ -131,6 +133,8 @@ async def test_they_go_once_in_order_and_what_waits_behind_them_follows(world, r
 
 @pytest.mark.asyncio
 async def test_words_of_an_older_avibe_wait_for_send_now(world):
+    """MESSAGE-DELIVERY-361."""
+
     old = await world.refused("three weeks old", until_a_model=False)
     world.model(True)
     await world.look(3)
@@ -142,6 +146,8 @@ async def test_words_of_an_older_avibe_wait_for_send_now(world):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["before", "as it arrives", "after a restart"])
 async def test_what_he_takes_back_never_runs(world, when):
+    """MESSAGE-DELIVERY-361."""
+
     gone = await world.refused("no, leave it")
 
     def takes_back():
@@ -301,7 +307,7 @@ async def test_a_model_that_is_switched_off_for_the_whole_instance_is_not_waited
 @pytest.mark.asyncio
 @pytest.mark.parametrize("priority", ["p1", "p3"])
 async def test_later_words_do_not_overtake_while_another_chat_goes_first(world, priority):
-    """Seen on an installed service: the first chat was being answered, and here the second message ran before the first."""
+    """MESSAGE-DELIVERY-361. Seen on an installed service: the first chat was being answered, and here the second message ran before the first."""
     for sid in ("chat-0", "chat-1"):
         _seed_session(world.engine, sid)
         await world.refused(f"first of {sid}", sid, priority)
@@ -406,7 +412,7 @@ async def test_what_is_held_for_another_reason_afterwards_says_so(world):
 
 
 @pytest.mark.asyncio
-async def test_a_hub_that_is_switched_off_serves_nobody_although_its_sources_stand_there(tmp_path):
+async def test_an_engine_at_rest_serves_the_next_message_and_the_operators_switch_lets_none_through(tmp_path, monkeypatch):
     from tests.test_model_hub_l3 import _source
     from tests.test_model_hub_vibey_consumer import _vibey_service
 
@@ -415,5 +421,7 @@ async def test_a_hub_that_is_switched_off_serves_nobody_although_its_sources_sta
     service = _vibey_service(tmp_path, [source])
     assert await service.route_that_serves("vibey", "menu-alias") == ("vibey", "menu-alias")
     service.store.config.enabled = False
+    assert await service.route_that_serves("vibey", "menu-alias") == ("vibey", "menu-alias")
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0")
     assert await service.route_that_serves("vibey", "menu-alias") is None
     assert not await service.supplies_itself("vibey")

@@ -1482,11 +1482,12 @@ class _ModelHubUsageAndProbeMixin:
 
     async def route_that_serves(self, backend: str, model_id: str) -> tuple[str, str] | None:
         """The route a chat with this model would take now, by the name the Hub knows it under, if it can serve."""
-        from config.v2_config import hub_supply_block
+        from config.v2_config import is_model_hub_enabled
 
+        # An engine that is switched off in Models starts again for the next message. The operator's switch lets nothing through.
+        if not is_model_hub_enabled():
+            return None
         try:
-            if hub_supply_block(backend, await asyncio.to_thread(self.store.load)) is not None:
-                return None  # Switched off, for one. Its sources still stand on the route.
             route = await self._managed_recovery_route(backend, model_id)
         except Exception:
             return None
