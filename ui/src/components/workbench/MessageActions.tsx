@@ -16,7 +16,7 @@ import { whenIdle } from '../../lib/chatPrefetch';
 import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
-import { canReadAloud, loadReadAloud, readAloud, stopAloud, useAloud } from '../../lib/readAloud';
+import { aloudInSight, canReadAloud, loadReadAloud, readAloud, stopAloud, useAloud } from '../../lib/readAloud';
 import { keyOf, myReaction } from '../../lib/reactions';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { cn, copyTextToClipboard } from '../../lib/utils';
@@ -141,6 +141,10 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   }, []);
   const message = open ? messageById.get(open.id) : undefined;
   const beside = near ? messageById.get(near.id) : undefined;
+  const inSight = canRead ? [message, beside].find(canReadAloud)?.id : undefined;
+  useEffect(() => {
+    if (inSight) aloudInSight(room!, inSight);
+  }, [inSight, room]);
   const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
   return (
     <>
