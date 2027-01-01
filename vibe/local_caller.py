@@ -26,6 +26,10 @@ class Caller(NamedTuple):
     session: str | None = None
 
 
+#: Our own user's program, and it does not let us look. Not the same as seen to be an Agent's.
+HIDES = "hides from us"
+
+
 class CallerGone(Exception):
     """Nobody is at the other end any more. A page waits for its answer."""
 
@@ -38,7 +42,7 @@ def local_caller(client: tuple, server: tuple, *, require_identity: bool = False
             if require_identity:
                 raise CallerGone
             if _hides(client, server):
-                return Caller("a program that hides", "hides from us")
+                return Caller("a program that hides", HIDES)
             return Caller("another user's program")  # Our Agents run as we do.
     except psutil.Error as exc:
         raise CallerGone from exc

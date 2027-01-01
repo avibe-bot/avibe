@@ -72,6 +72,7 @@ from core.computer_use import (
     desktop_computer_use_shell_is_live,
     effective_computer_use_status,
 )
+from core.daemon_pool import DaemonPool
 from core.show_pages import (
     SHOW_CLI_EVENT_TOKEN_HEADER,
     SHOW_EVENT_WRITE_TOKEN_COOKIE,
@@ -10337,7 +10338,44 @@ def _direct_rebind_denial():
     return None
 
 
-def _claim_route(operation, *, constrained=False):
+#: How long a request waits for the look at who sent it. Longer, and it counts as his own.
+_CALLER_LOOK_SECONDS = 2.0
+_CALLER_LOOKS = DaemonPool(2, thread_name_prefix="binding-caller")
+
+
+def _an_agent_asks(step: str) -> bool:
+    """Whether a program that Avibe started asks for what the person at this computer decides: to bind it, or to take a binding away.
+
+    True for one that was seen to be such a program, and for one that left before the look: nobody is there to read the answer, and a
+    person who closed the page presses again. Whoever else cannot be looked at counts as the person, as somebody at another computer
+    does: a wrong refusal shuts a new user out. What a request says of its way here (headers, address) is its own word and spares
+    nobody the look; only who has signed in is not looked at. Reads processes, so never on the event loop.
+    """
+    from vibe.local_caller import HIDES, local_caller
+
+    if getattr(_request_authorization_context(), "is_remote", False):
+        return False
+    scope = request._request.scope
+    try:
+        ends = tuple(scope["client"]), tuple(scope["server"])
+        caller = _CALLER_LOOKS.submit(lambda: local_caller(*ends)).result(_CALLER_LOOK_SECONDS)
+    except Exception as exc:
+        if left := local_origin.hung_up(scope):
+            logger.warning("Remote access: %s refused, whoever asked has left", step)
+        else:
+            logger.warning("Remote access: %s, who asks could not be seen: %s", step, type(exc).__name__)
+        return left
+    if not caller.agent or caller.agent == HIDES:
+        if caller.agent:
+            logger.warning("Remote access: %s, who asks could not be seen: %s", step, caller.agent)
+        return False
+    logger.warning("Remote access: %s refused, only the user does this: %s, %s, Session %s",
+                   step, caller.name, caller.agent, caller.session or "unknown")
+    return True
+
+
+def _claim_route(operation, *, constrained=False, step=None):
+    """``step``: what only the person decides, as the log names it; an Agent is refused there."""
     from vibe.desktop_local_instance import LocalInstanceError
     from vibe.personal_claim_client import ClaimError
     from vibe.personal_claims import rebind_claims, redirect_claims
@@ -10357,6 +10395,8 @@ def _claim_route(operation, *, constrained=False):
     denied = _access_administration_forbidden()
     if denied is not None:
         return denied
+    if step and _an_agent_asks(step):
+        return jsonify({"state": "error", "code": "agent_opened_this"}), 403
     try:
         return operation(rebind_claims if constrained else redirect_claims)
     except LocalInstanceError as exc:
@@ -10396,7 +10436,7 @@ def sign_in_again_start():
             raise ClaimError("invalid_request")
         return jsonify(sign_in_claims.start(request.json.get("locale", "en"), on_bound=_on_claim_bound)), 201
 
-    return _claim_route(start, constrained=True)
+    return _claim_route(start, constrained=True, step="sign in again")
 
 
 @app.route("/api/remote-access/rebind/sign-in/<claim_id>", methods=["GET"])
@@ -10443,7 +10483,7 @@ def _start_redirect_claim(*, constrained):
                                 expires=datetime.fromisoformat(body['expires_at'].replace('Z', '+00:00')))
         return response, 201
 
-    return _claim_route(start, constrained=constrained)
+    return _claim_route(start, constrained=constrained, step="bind again" if constrained else "bind")
 
 
 @app.route("/api/remote-access/claims/<claim_id>", methods=["GET"])
@@ -10502,7 +10542,7 @@ def _rebind_reset_route(claim_id, *, preview, action='legacy'):
                                        confirmation=body.get('confirmation_id'))
         return jsonify(result), 202 if result.get('state') in ('unbinding', 'resetting') else 200
 
-    return _claim_route(reset, constrained=True)
+    return _claim_route(reset, constrained=True, step='take the binding away')
 
 
 @app.route("/api/remote-access/rebind/claims/<claim_id>/cancel", methods=["POST"])
@@ -10592,6 +10632,8 @@ def remote_access_vibe_cloud_pair():
             return jsonify({"ok": False, "error": "pairing_recovery_unavailable"}), 503
         # Check again under the writer lock, before any one-time redeem or keyless replay.
         desktop["unbound_only"] = True
+    if _an_agent_asks("bind with a key"):
+        return jsonify({"ok": False, "error": "agent_opened_this"}), 403
     result = remote_access.pair(
         payload.get("pairing_key", ""),
         payload.get("backend_url", "https://avibe.bot"),
@@ -12206,6 +12248,8 @@ def _unbind_request(*, preview, damaged=False):
     body = request.json
     if not isinstance(body, dict) or set(body) != (set() if preview else {'confirmation_id'}):
         return answer({'error': 'invalid_request'}, 400)
+    if _an_agent_asks('take the binding away'):
+        return answer({'error': 'agent_opened_this'}, 403)
     actor = (damaged, *viewer, origin, hashlib.sha256(csrf.encode()).digest())
     try:
         if preview:

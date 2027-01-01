@@ -671,6 +671,17 @@ async def check(scope, *, challenge=False) -> bool:
     return (await _inspect(scope)).local
 
 
+def hung_up(scope) -> bool:
+    """Whether the other end of this connection has left, as our own side of it shows. What cannot be read is no."""
+    connection = scope.get('state', {}).get(_KEY)
+    if connection is None:
+        return False
+    try:
+        return not _connected(connection.sock)
+    except Exception as exc:
+        return connection.sock.fileno() < 0 or getattr(exc, 'errno', None) in _SOCKET_CLOSED
+
+
 def allowed(scope) -> bool:
     state = scope.get('state', {})
     connection = state.get(_KEY)
