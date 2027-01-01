@@ -133,6 +133,7 @@ class AudioAsrRuntimeConfig:
     base_url: str
     instance_id: str
     device_secret: str = field(repr=False)
+    prompt_binding: tuple[str | None, str] | None = field(default=None, repr=False)
 
 
 class AudioAsrTimeoutError(TimeoutError):
@@ -171,35 +172,23 @@ class AudioAsrService:
         cloud = getattr(getattr(self.config, "remote_access", None), "vibe_cloud", None)
         if cloud is None or not cloud.is_runtime_paired():
             return None
-        # Device calls need not dispatch a chat, so the controller can still hold
-        # the previous envelope. Read the proof here, without replacing its config
-        # or redirecting an admitted utterance to a different pairing.
+        # A device can speak before a chat refreshes the controller after
+        # re-pairing. Read the current credentials without retargeting the audio.
         try:
             live = V2Config.read_network(recover=False).remote_access.vibe_cloud
-        except FileNotFoundError:
-            if cloud.has_sealed_credentials():
-                return None
-            live = cloud  # Standalone, in-memory plaintext configuration.
         except (OSError, ValueError):
             return None
-        if cloud.has_sealed_credentials() or live.has_sealed_credentials():
-            if not live.is_runtime_paired() or (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id):
-                return None
-            # A matching immutable session survives collection of the old proof.
-            same_session = (live.session_secret_ref and live.session_secret_ref == cloud.session_secret_ref
-                            and live.session_secret_generation
-                            and live.session_secret_generation == cloud.session_secret_generation)
-            if not same_session:
-                previous = cloud.runtime_credentials()
-                if not previous or previous != live.runtime_credentials():
-                    return None
-            cloud = live
-        from vibe.system_secrets import request_credentials
-        credentials = request_credentials(cloud)
-        if credentials is None:
+        if (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id) or not live.is_runtime_paired():
             return None
-        base_url, instance_id, device_secret = credentials
-        return AudioAsrRuntimeConfig(base_url=base_url, instance_id=instance_id, device_secret=device_secret)
+        from vibe.account_session_revoke import pairing_epoch
+        from vibe.system_secrets import request_credentials, resolve_remote_access
+
+        # Keep fixed prompts and their playback checks on the very same binding
+        # as the request, not the controller's possibly collected generation.
+        resolved, status = resolve_remote_access(live)
+        if status.error or not (credentials := request_credentials(resolved)):
+            return None
+        return AudioAsrRuntimeConfig(*credentials, prompt_binding=(live.instance_secret_generation, pairing_epoch(resolved)))
 
     async def runtime_config(self, *, require_asr: bool = True) -> AudioAsrRuntimeConfig | None:
         """Resolve cold pairing credentials off-loop, including for non-ASR voice clients."""

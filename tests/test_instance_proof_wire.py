@@ -295,11 +295,12 @@ def test_a_failed_proof_recheck_cannot_lose_a_committed_submission(paired, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('published', ['before', 'during', 'collected', 'from_plaintext'])
+@pytest.mark.parametrize('published', ['before', 'during', 'collected', 'from_plaintext', 'repaired', 'plain_repaired'])
 async def test_audio_requests(paired, tmp_path, published):
     import aiohttp
     from aiohttp import web
     from core.audio_asr import AudioAsrService
+    from core.handlers import device_prompt_cache
     from core.handlers.device_session import DeviceSessions
     from core.handlers.device_voice import handle_device_voice, VoiceUpstreamFailure
     from core.handlers.device_realtime import RealtimeSession
@@ -321,7 +322,7 @@ async def test_audio_requests(paired, tmp_path, published):
     paired.remote_access.vibe_cloud.backend_url = f'http://127.0.0.1:{port}'
     paired.audio_asr.enabled = True
     paired.save()
-    config = paired if published == 'from_plaintext' else seal(paired)
+    config = paired if published in ('from_plaintext', 'plain_repaired') else seal(paired)
     if published == 'before':
         config = publish()
     controller = SimpleNamespace(config=config)
@@ -334,9 +335,20 @@ async def test_audio_requests(paired, tmp_path, published):
             assert (await asr.runtime_config()).device_secret == NAME
             if published == 'from_plaintext':
                 seal(paired)
-            publish()
-            if published == 'collected':
-                system.SystemSecretStore().gc_unreferenced_envelopes(grace_seconds=0)
+            if published in ('repaired', 'plain_repaired'):
+                # A new binding to this same instance has a new name and session.
+                replacement = V2Config.load() if published == 'plain_repaired' else paired
+                replacement.remote_access.vibe_cloud.instance_secret = PROOF
+                replacement.remote_access.vibe_cloud.session_secret = 'fixture-new-session'
+                if published == 'plain_repaired':
+                    replacement.save()
+                else:
+                    seal(replacement)
+            else:
+                publish()
+            if published in ('collected', 'repaired'):
+                removed = system.SystemSecretStore(allow_remote_access_sealing=True).gc_unreferenced_envelopes(grace_seconds=0)
+                assert removed >= (2 if published == 'repaired' else 1)
                 system.invalidate_remote_access_cache()
         result = await handle_device_voice(controller, speech, peer=object())
         assert result['payload']['ok'] and controller.config is config
@@ -359,16 +371,21 @@ async def test_audio_requests(paired, tmp_path, published):
     live = V2Config.load()
     for raw in captured:
         check_wire(live, raw)
+    runtime = await asr.runtime_config()
+    assert device_prompt_cache.scope(controller.config, runtime)[-1] == pairing_epoch(live)
 
 
-@pytest.mark.parametrize('change', ['damaged', 'disabled', 'rebound', 'redirected'])
+@pytest.mark.parametrize('change', ['damaged', 'disabled', 'rebound', 'redirected', 'removed'])
 def test_voice_never_falls_back_or_changes_the_target(paired, change):
+    from config import paths
     from core.audio_asr import AudioAsrService
 
-    original = seal(paired)
+    original = paired if change == 'removed' else seal(paired)
     service = AudioAsrService(original)
     assert service._runtime_config().device_secret == NAME
-    if change == 'damaged':
+    if change == 'removed':
+        paths.get_config_path().unlink()
+    elif change == 'damaged':
         publish('{')
     else:
         live = publish()
