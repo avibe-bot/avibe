@@ -13,6 +13,9 @@ import stat
 import sys
 import time
 
+from core.agent_core.tools.output import _OUTPUT_IO
+from core.agent_core.tools.paths import run_joined
+
 _MAX_BYTES = 1024 * 1024
 
 
@@ -67,7 +70,8 @@ async def exit_observation(directory: str) -> tuple[str, dict]:
     if sys.platform not in ('linux', 'darwin'):
         return '', {}
     until = time.monotonic() + 1.3  # bound a failed wrapper or an unreadable final snapshot
-    while (groups := await asyncio.to_thread(_read, directory)) is None:
+    # Like the output log, this read must never queue behind busy file tools.
+    while (groups := await run_joined(_OUTPUT_IO, _read, directory)) is None:
         if time.monotonic() >= until:
             return '', {}
         await asyncio.sleep(0.05)

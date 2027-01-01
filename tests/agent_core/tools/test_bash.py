@@ -175,7 +175,7 @@ async def test_exit_line_bounds_programs_and_rejects_untrusted_job_evidence(tmp_
         'Still running after this command: chrome ×4 (pid 411, 412, 413, 414), node (pid 420).',
         {'remaining_programs': ['chrome', 'node']},
     )
-    rows += [[421, '/not/a/path\\nwith\\x1bcontrol'], [422, 'a'], [423, 'b'], [424, 'c'], [425, 'd'], [426, 'e']]
+    rows += [[421, '/not/a/path\nwith\x1bcontrol'], [422, 'a'], [423, 'b'], [424, 'c'], [425, 'd'], [426, 'e']]
     report.write_text(json.dumps(rows))
     line, counts = await exit_observation(str(tmp_path))
     assert line.endswith('path_with_control (pid 421), a (pid 422), b (pid 423), and 3 more.')
