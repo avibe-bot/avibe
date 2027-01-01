@@ -1005,6 +1005,7 @@ export function DevicesPageView({
   const owner = viewer === 'owner';
   const account = viewerAccount;
   const on = reach.state === 'on';
+  const reachDamaged = (reach.state === 'on' || reach.state === 'paused') && reach.damaged === true;
   const signedIn = othersSignedIn(devices);
   const remote = remoteDevices(devices);
   const latest = newestFirst(activity);
@@ -1222,80 +1223,84 @@ export function DevicesPageView({
         </Notice>
       )}
 
+      {/* While the binding is damaged, the device list cannot be read until sign-in finishes;
+          hide the card rather than showing a dead-end "cannot be read / Retry" error. */}
       {/* ui/design: settings/devices/device-channel-wait-zh */}
-      <SettingsPanel
-        title={t('devices.list.mine')}
-        descriptionFullWidth={Boolean(deviceChannelWait)}
-        description={deviceChannelWait
-          ? (
-            <span className="[overflow-wrap:anywhere]">
-              {t('devices.deviceChannelWait', {
-                label: sanitizeDeviceChannelWaitLabel(deviceChannelWait.label),
-                pid: deviceChannelWait.pid,
-              })}
-            </span>
-          )
-          : undefined}
-        actions={on && !onlyHost
-          ? <Button variant="text" size="compact" onClick={actions.onAddDevice}><Plus />{t('devices.list.add')}</Button>
-          : undefined}
-      >
-        {mine.map((each) => (
-          <Fragment key={each.id}>
-            <DeviceRow device={each} onOpen={actions.onOpenDevice} />
-            {/* Not bound, and the instance says other devices on its network get in without signing
-                in: one line under the computer's own row, with the way back to this computer only. */}
-            {owner && each.kind === 'host' && each.networkOpen === true && problem !== 'restrictedFromAfar' && (
-              <div className="flex flex-col gap-2.5 border-b border-border px-5 py-3 last:border-b-0 md:flex-row md:items-center md:justify-between md:gap-4">
-                <p className="text-[12px] leading-relaxed text-foreground"><KeptTail text={t('devices.networkOpen.body')} /></p>
-                <Button variant="secondary" size="xs" className="shrink-0 self-start md:self-auto" disabled={busy} onClick={actions.onThisComputerOnly}>
-                  {t('devices.networkOpen.action')}
-                </Button>
-              </div>
-            )}
-            {/* The other position, said on the computer itself: the fact, and nothing to press. The
-                one way to let other devices in that this page offers is remote access; whoever
-                opened the Avibe to its network changes that where they did, in Settings · Service. */}
-            {owner && each.kind === 'host' && each.self && each.networkOpen === false && (
-              <p className="border-b border-border px-5 py-3 text-[12px] leading-relaxed text-muted last:border-b-0">
-                <KeptTail text={t('devices.networkOpen.closedBody')} />
-              </p>
-            )}
-          </Fragment>
-        ))}
-        {mine.length === 0 && (list === 'unknown' ? (
-          <div role="alert" className="flex flex-col gap-3 px-5 py-3 md:flex-row md:items-center md:justify-between">
-            <p className="text-[12px] leading-relaxed text-foreground">{t('devices.list.unknown')}</p>
-            <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>
-          </div>
-        ) : (
-          <p className="px-5 py-3 text-[12px] text-muted">{t(list === 'loading' ? 'common.loading' : 'devices.list.empty')}</p>
-        ))}
-        {owner && (reach.state === 'off' || reach.state === 'paused') && mine.length === 1 && onlyHost && (
-          <p className="px-5 py-3 text-[12px] text-muted">{t('devices.list.emptyOff')}</p>
-        )}
-        {on && onlyHost && (
-          <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
-            <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
-          </div>
-        )}
-        {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
-            operator set this up on purpose. Only the range sentence is a warning. */}
-        {owner && proxyAccess && (
-          <div className="border-b border-border px-5 py-3 text-[12px] leading-relaxed text-foreground last:border-b-0">
-            <p><KeptTail text={t('devices.proxyAccess.body', { hosts: proxyAccess.origins.join(t('devices.listSeparator')) })} /></p>
-            {proxyAccess.peerScope === 'range' && <p className="mt-1 text-gold-ink"><KeptTail text={t('devices.proxyAccess.range')} /></p>}
-            <p className="mt-1 text-[11px] text-muted"><KeptTail text={t('devices.proxyAccess.where')} /></p>
-          </div>
-        )}
-        {bulkRow && (
-          <div className="flex items-center justify-between gap-3 px-5 py-2.5">
-            <span className="text-[11px] text-muted">{t('devices.list.unrecognised')}</span>
-            {bulkRow}
-          </div>
-        )}
-      </SettingsPanel>
+      {!reachDamaged && (
+        <SettingsPanel
+          title={t('devices.list.mine')}
+          descriptionFullWidth={Boolean(deviceChannelWait)}
+          description={deviceChannelWait
+            ? (
+              <span className="[overflow-wrap:anywhere]">
+                {t('devices.deviceChannelWait', {
+                  label: sanitizeDeviceChannelWaitLabel(deviceChannelWait.label),
+                  pid: deviceChannelWait.pid,
+                })}
+              </span>
+            )
+            : undefined}
+          actions={on && !onlyHost
+            ? <Button variant="text" size="compact" onClick={actions.onAddDevice}><Plus />{t('devices.list.add')}</Button>
+            : undefined}
+        >
+          {mine.map((each) => (
+            <Fragment key={each.id}>
+              <DeviceRow device={each} onOpen={actions.onOpenDevice} />
+              {/* Not bound, and the instance says other devices on its network get in without signing
+                  in: one line under the computer's own row, with the way back to this computer only. */}
+              {owner && each.kind === 'host' && each.networkOpen === true && problem !== 'restrictedFromAfar' && (
+                <div className="flex flex-col gap-2.5 border-b border-border px-5 py-3 last:border-b-0 md:flex-row md:items-center md:justify-between md:gap-4">
+                  <p className="text-[12px] leading-relaxed text-foreground"><KeptTail text={t('devices.networkOpen.body')} /></p>
+                  <Button variant="secondary" size="xs" className="shrink-0 self-start md:self-auto" disabled={busy} onClick={actions.onThisComputerOnly}>
+                    {t('devices.networkOpen.action')}
+                  </Button>
+                </div>
+              )}
+              {/* The other position, said on the computer itself: the fact, and nothing to press. The
+                  one way to let other devices in that this page offers is remote access; whoever
+                  opened the Avibe to its network changes that where they did, in Settings · Service. */}
+              {owner && each.kind === 'host' && each.self && each.networkOpen === false && (
+                <p className="border-b border-border px-5 py-3 text-[12px] leading-relaxed text-muted last:border-b-0">
+                  <KeptTail text={t('devices.networkOpen.closedBody')} />
+                </p>
+              )}
+            </Fragment>
+          ))}
+          {mine.length === 0 && (list === 'unknown' ? (
+            <div role="alert" className="flex flex-col gap-3 px-5 py-3 md:flex-row md:items-center md:justify-between">
+              <p className="text-[12px] leading-relaxed text-foreground">{t('devices.list.unknown')}</p>
+              <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>
+            </div>
+          ) : (
+            <p className="px-5 py-3 text-[12px] text-muted">{t(list === 'loading' ? 'common.loading' : 'devices.list.empty')}</p>
+          ))}
+          {owner && (reach.state === 'off' || reach.state === 'paused') && mine.length === 1 && onlyHost && (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('devices.list.emptyOff')}</p>
+          )}
+          {on && onlyHost && (
+            <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
+              <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
+              <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
+            </div>
+          )}
+          {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
+              operator set this up on purpose. Only the range sentence is a warning. */}
+          {owner && proxyAccess && (
+            <div className="border-b border-border px-5 py-3 text-[12px] leading-relaxed text-foreground last:border-b-0">
+              <p><KeptTail text={t('devices.proxyAccess.body', { hosts: proxyAccess.origins.join(t('devices.listSeparator')) })} /></p>
+              {proxyAccess.peerScope === 'range' && <p className="mt-1 text-gold-ink"><KeptTail text={t('devices.proxyAccess.range')} /></p>}
+              <p className="mt-1 text-[11px] text-muted"><KeptTail text={t('devices.proxyAccess.where')} /></p>
+            </div>
+          )}
+          {bulkRow && (
+            <div className="flex items-center justify-between gap-3 px-5 py-2.5">
+              <span className="text-[11px] text-muted">{t('devices.list.unrecognised')}</span>
+              {bulkRow}
+            </div>
+          )}
+        </SettingsPanel>
+      )}
 
       {owner && others.length > 0 && (
         <SettingsPanel title={t('devices.list.others')} description={t('devices.list.othersHint')}>
