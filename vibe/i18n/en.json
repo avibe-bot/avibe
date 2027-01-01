@@ -279,6 +279,7 @@
     "modelHubDisabled": "Model Hub is disabled on this instance, so {backend} has no model to run on.",
     "modelGatewayOff": "Model Hub is off, so {backend} has no model to run on. Open Models and click Retry, then choose a model.",
     "modelSourceRequired": "{backend} has no model provider yet. Add an API key or a subscription in Models.",
+    "sentOnceThereIsAModel": "{refusal} This message is sent by itself once that is done.",
     "modelsNextStepImUrl": "Someone who manages this Avibe can fix it in Models: {url}",
     "modelsNextStepIm": "Someone who manages this Avibe can fix it in Models, in the Avibe Workbench.",
     "opencodeModelProviderRequired": "Select an OpenCode model with a provider in Avibe, or configure its Model Hub route.",

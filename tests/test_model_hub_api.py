@@ -12565,7 +12565,8 @@ def test_base_url_change_preserves_missing_inventory_exact_hops(
     assert old_credential_ref in adapter.revoked
     assert committed_retarget[4] not in adapter.revoked
     assert committed["removed_hops"] == refusal["would_remove_hops"]
-    assert all(hop["menu_model"] != "claude-opus-4-6" for hop in committed["removed_hops"])
+    # The exact route of Claude Code stays. Vibey had started on that model of the old address by itself.
+    assert all(hop["backend"] == "vibey" for hop in committed["removed_hops"] if hop["menu_model"] == "claude-opus-4-6")
     assert committed["interrupted"] == refusal["would_interrupt"]
     assert store.config.sources[0].base_url == replacement_url
     assert store.config.agents["claude"].to_payload()["routes"] == before_routes

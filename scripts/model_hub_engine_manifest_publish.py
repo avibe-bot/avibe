@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,6 +19,10 @@ from scripts.release_asset_download import download_to_path  # noqa: E402
 producer, q = rehearsal.producer, rehearsal.q
 channel = q.channel
 MANIFEST = 'patches/model-hub-engine-channel.json'
+ROOTS = 'vibe/model_hub_runtime/engine_channel_roots.json'
+# What a publication rests on. While its signature is waited for, anything else may be merged.
+RESTS_ON = (MANIFEST, ROOTS, '.github/workflows/model-hub-engine-manifest.yml',
+            'scripts/model_hub_engine_manifest_publish.py', 'scripts/model_hub_engine_channel.py')
 # The first Avibe that can read an engine built from our fork. It never leaves: whoever took an engine from a list has to
 # read of its withdrawal in every later one.
 OLDEST_READER = '3.2.12'
@@ -44,6 +49,17 @@ def manifest(repo, rev):
         if payload.release(w.asset_release_tag) and w.asset_release_tag not in fallback_tags:
             raise Error('withdrawn release metadata may remain only for a historical fallback')
     return payload, doc['rehearsals']
+
+
+def assert_current(repo, head):
+    """Master still says what this publication was prepared from."""
+    here = f'/repos/{producer.REPOSITORY}'
+    master = rehearsal.api(f'{here}/git/ref/heads/master')['object']['sha']
+    if master == head:
+        return
+    for path in RESTS_ON:
+        if rehearsal.api(f'{here}/contents/{path}?ref={master}')['sha'] != git(repo, 'rev-parse', f'{head}:{path}').decode().strip():
+            raise Error(f'master has another {path}; retry current master')
 
 
 def successor(previous, desired, *, origin=False):
@@ -180,8 +196,13 @@ def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_cu
         bucket.replace(envelope, etag=stored[1] if stored else None)
     else:
         envelope = stored[0]
-    if (bucket.read() or (None,))[0] != envelope or public() != envelope:
-        raise Error('origin/public readback pending; retry the current manifest')
+    # Right after the write the public address can still give out what stood there before.
+    for wait in (5, 10, 20, 30, 30, None):
+        if (bucket.read() or (None,))[0] == envelope and public() == envelope:
+            return
+        if wait:
+            time.sleep(wait)
+    raise Error('origin/public readback pending; retry the current manifest')
 
 
 @contextlib.contextmanager
@@ -240,16 +261,13 @@ def main():
         return
     if os.environ.get('GITHUB_REF') != 'refs/heads/master' or os.environ.get('GITHUB_REPOSITORY') != producer.REPOSITORY:
         raise Error('publication requires the master workflow')
-    def assert_current():
-        if rehearsal.api(f'/repos/{producer.REPOSITORY}/git/ref/heads/master')['object']['sha'] != head:
-            raise Error('master advanced; retry current master')
-    roots = channel.parse_trust_roots((args.repo / 'vibe/model_hub_runtime/engine_channel_roots.json').read_bytes())
+    roots = channel.parse_trust_roots((args.repo / ROOTS).read_bytes())
     desired, _ = manifest(args.repo, head)
     if not roots.commissioned or not desired:
         if args.role == 'prepare':
             return
         raise Error('no commissioned manifest')
-    assert_current()
+    assert_current(args.repo, head)
     if len(roots.roots) != 1 or desired.sequence < roots.sequence_floor:
         raise Error('manifest outside commissioned root policy')
     if args.role == 'prepare':
@@ -267,7 +285,7 @@ def main():
         raise Error('invalid mirror endpoint')
     bucket = producer.IndexBucket('avibe', f'https://{account}.r2.cloudflarestorage.com', producer._run_command)
     write_index(desired, args.envelope.read_bytes(), bucket=bucket, roots=roots, verifier=verifier,
-                public=producer.fetch_public_index, assert_current=assert_current)
+                public=producer.fetch_public_index, assert_current=lambda: assert_current(args.repo, head))
 
 
 if __name__ == '__main__':

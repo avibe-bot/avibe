@@ -99,7 +99,7 @@ def want(conn, uid: str, ns: list[int], now: datetime, road: Road = ORDINARY) ->
     have = _wanted(conn, uid, road)
     # Whoever asks does not wait for what went wrong before with these. The others keep their times: `vibe inbox fetch` asks every few seconds.
     kept = {key: {n: value for n, value in (have or {}).get(key, {}).items() if int(n) not in ns} for key in ("tries", "rests")}
-    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), **kept, **({} if road is ORDINARY else dict(asked=now.isoformat()))))
+    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), **kept, **(dict(owed=have["owed"]) if (have or {}).get("owed") else {}), **({} if road is ORDINARY else dict(asked=now.isoformat()))))
     if have is None:
         conn.execute(work.insert().values(**road.work, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
     else:
@@ -144,14 +144,23 @@ def _here(uid: str, n: int) -> int:
 def _rest(wanted: dict, n: int, now: datetime) -> float:
     """For how many seconds nobody asks for this one. A time beyond the longest wait comes from a clock that was set back."""
     until = wanted.get("rests", {}).get(str(n))
-    left = (datetime.fromisoformat(until) - now).total_seconds() if until else 0
-    return left if 0 < left <= _LONGEST else 0
+    return _later(until, now) if until else 0
 
 
 def _next(facts: dict, wanted: dict) -> float:
     """In how many seconds the letter has its next turn. Each file has a time of its own, so none of them holds up another."""
     now = mail._now()
-    return min((_rest(wanted, n, now) for n in wanted["want"] if n in _open(facts, now)), default=0)
+    return min((*(_rest(wanted, n, now) for n in wanted["want"] if n in _open(facts, now)), *(_later(one["at"], now) for one in _owed(wanted, now))), default=0)
+
+
+def _later(until: str, now: datetime) -> float:
+    left = (datetime.fromisoformat(until) - now).total_seconds()
+    return left if 0 < left <= _LONGEST else 0
+
+
+def _owed(wanted: dict, now: datetime) -> list[dict]:
+    """The files that are here, and of which avibe.bot has not heard it yet."""
+    return [one for one in wanted.get("owed", ()) if one["until"] > now.isoformat()]
 
 
 def _pause(facts: dict, wanted: dict, n: int, seconds: float) -> float:
@@ -265,7 +274,7 @@ class LargeFiles(Beside):
                     del facts["later"]
                 conn.execute(letters.update().where(letters.c.id == uid).values({self.road.facts: json.dumps(facts, ensure_ascii=False)}))
             wanted["want"] = [n for n in wanted["want"] if n in _open(facts, now)]
-            if wanted["want"]:
+            if wanted["want"] or _owed(wanted, now):
                 conn.execute(row.values(due_at=(now + timedelta(seconds=wait)).isoformat(), payload_json=json.dumps(wanted)))
             else:
                 conn.execute(work.delete().filter_by(**self.road.work, slot=uid))
@@ -279,6 +288,8 @@ class LargeFiles(Beside):
             uid, raw = row.slot, conn.scalar(select(self.road.facts).where(letters.c.id == row.slot))
         facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)
         now = mail._now()
+        if one := next((one for one in _owed(wanted, now) if not _later(one["at"], now)), None):
+            return self._say_done(uid, one)
         there = [item for n, item in _open(facts, now).items() if n in wanted["want"]]
         # The one that went wrong least often: a file that never works does not hold up the others.
         item = min((item for item in there if not _rest(wanted, item["n"], now)), key=lambda item: (_tries(wanted, item["n"]), item["n"]), default=None)
@@ -362,10 +373,10 @@ class LargeFiles(Beside):
         if urlsafe_b64encode(digest).decode().rstrip("=") != item["sha256"]:
             path.unlink()
             raise _Bad  # Each piece was the right one, so this disk is to blame. Again from the beginning.
-        self._keep(uid, item, path)
-        self._drop(later, item)
+        self._keep(uid, later, item, path)
+        self._drop(uid, later, item)
 
-    def _keep(self, uid: str, item: dict, path) -> None:
+    def _keep(self, uid: str, later: dict, item: dict, path) -> None:
         places = []
 
         def keep(facts, wanted):
@@ -377,6 +388,7 @@ class LargeFiles(Beside):
             facts["later"]["files"] = left
             # Not counted against the box: somebody wanted it, and it goes with its letter. Else it would push other letters out.
             facts["files"].append(dict(name=item["name"], type=item["type"], size=item["size"], path=str(places[0])))
+            self._owe(later, item, wanted)
 
         try:
             self._write(uid, keep)
@@ -403,7 +415,10 @@ class LargeFiles(Beside):
         except (ValueError, TypeError, RecursionError):
             raise _Bad from None  # Sealed for a key that is gone, or not the piece that was asked for.
 
-    def _drop(self, later: dict, item: dict) -> None:
+    def _owe(self, later: dict, item: dict, wanted: dict) -> None:
+        """What avibe.bot still has to hear of a file that is here now, noted with the file itself. Of an ordinary mail nobody asks for it."""
+
+    def _drop(self, _uid: str, later: dict, item: dict) -> None:
         """A courtesy to avibe.bot. What nobody ends there goes by itself."""
         try:
             relay, turn = self._relay()

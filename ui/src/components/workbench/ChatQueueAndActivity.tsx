@@ -526,7 +526,9 @@ function useLeftoverHoldReady(leftoverSince: string | null | undefined): boolean
   return Boolean(leftoverSince && readySince === leftoverSince);
 }
 
-const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
+const isWaitingForModel = (item: WorkbenchMessage) => item.waits_for_model === true;
+// Words whose model has just come wait for another chat that goes first, with no retry of their own.
+const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true || isWaitingForModel(item);
 
 export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue, leftoverSince = null, hasWaitingUser = false }: {
   queue: WorkbenchMessage[];
@@ -575,10 +577,12 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   // share the reason.
   const agentUnavailable = retryRequired && held.every((item) => item.retry_reason === 'agent_unavailable');
   // An input held because there is no model to run it on (``model_supply_refusal``, or the
-  // operator switched the Model Hub off) did not crash: it waits for a model. Where Models is
-  // the fix, the strip offers it beside Send now to a reader who can open it.
-  const noModel = retryRequired && held.every((item) => NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
-  const offerModels = noModel && held.every((item) => item.retry_reason === 'model_supply_refusal');
+  // operator switched the Model Hub off) did not crash: it waits for a model. Rows carrying
+  // ``waits_for_model`` go by themselves once their chat has a model, so when every hold
+  // explaining the strip carries it there is no Send now—only Models for a reader who can open it.
+  const waitsForModel = retryRequired && held.every(isWaitingForModel);
+  const noModel = retryRequired && held.every((item) => isWaitingForModel(item) || NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
+  const offerModels = noModel && held.every((item) => isWaitingForModel(item) || item.retry_reason === 'model_supply_refusal');
   const headFenced = head !== undefined && isQueueDeliveryFenced(head);
   const busy = sendingNow || headFenced;
   // Rows still being sent are not the server's yet: with nothing else there,
@@ -586,7 +590,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const nothingQueued = queue.every((item) => pendingIds.has(item.id));
   const buttonBusy = sendingNow || headFenced;
   const waiting = rows.some((item) => !isQueueDeliveryFenced(item));
-  const hideSendNow = Boolean(leftoverSince) && !retryRequired;
+  const hideSendNow = waitsForModel || (Boolean(leftoverSince) && !retryRequired);
   const title = retryRequired
     ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
     : botName
@@ -628,9 +632,13 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
         </div>
         {retryRequired && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">
-            {t(agentUnavailable
-              ? 'chat.queue.retryHintAgentUnavailable'
-              : noModel ? 'chat.queue.retryHintNoModel' : 'chat.queue.retryHint')}
+            {t(waitsForModel
+              ? 'chat.queue.waitsForModelHint'
+              : agentUnavailable
+                ? 'chat.queue.retryHintAgentUnavailable'
+                : noModel
+                  ? 'chat.queue.retryHintNoModel'
+                  : 'chat.queue.retryHint')}
           </p>
         )}
         {showLeftoverHint && (

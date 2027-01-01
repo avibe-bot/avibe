@@ -6,6 +6,7 @@ unpacks, decodes or runs a file; whose it is and what it says is told where the 
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ from config import paths
 from core.mail import MailError
 from core.mail_html import clean
 from core.private_fs import ensure_private_directory
-from storage.models import mail_letters as letters, mail_outbox as outbox
+from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox
 
 SHOWN = 16 * 1024  # Bytes of a letter's text that a partner is shown at once. The rest is one of its files.
 PIXELS = 50_000_000  # The largest a phone takes itself. A page can die of a larger one, so that is a file like any other.
@@ -228,8 +229,32 @@ def _turned(notes: bytes) -> bool | None:
     return False
 
 
+def _halves(engine) -> None:
+    """What lies half here of a file that nobody waits for any more: this Avibe was unbound, its days ended within a piece, a hard end came between two steps.
+    Whoever waits for one has a row, so no way out of waiting has to remember it."""
+    from core.mail_comes_down import AVIBES
+    from core.mail_fetch import ORDINARY
+
+    try:
+        found = [path for path in root().glob("*/.coming-*") if path.lstat().st_mtime < time.time() - _GRACE]
+    except OSError:
+        return
+    if not found:
+        return
+    with engine.connect() as conn:
+        waits = {f"{row.slot}/.coming-{n}" for row in conn.execute(select(work.c.slot, work.c.payload_json).where(
+            work.c.backend_origin == "", work.c.local_instance_id == "", work.c.kind.in_((ORDINARY.kind, AVIBES.kind)))) for n in json.loads(row.payload_json)["want"]}
+    for path in found:
+        if f"{path.parent.name}/{path.name}" not in waits:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("What lies half here of a file could not be removed yet")
+
+
 def sweep(engine) -> None:
     """Hourly, outside every lock of the exchange."""
+    _halves(engine)
     try:
         old = time.time() - _GRACE
         with os.scandir(root()) as entries:
