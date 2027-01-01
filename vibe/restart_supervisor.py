@@ -1147,6 +1147,7 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
 #: How long a restart status whose job cannot be verified counts as under way:
 #: a just-seeded one without a pid, or a live pid whose identity cannot be read.
 _SEED_GRACE_SECONDS = 60.0
+_CHANGE_POLL_SECONDS = 0.2
 
 
 def restart_under_way() -> dict | None:
@@ -1162,6 +1163,36 @@ def restart_under_way() -> dict | None:
     # reclaimed by an unrelated process (notably across a reboot) would
     # otherwise keep blocking restarts until that process exits.
     return record if restart_record_is_pending(record, path, grace_seconds=_SEED_GRACE_SECONDS) else None
+
+
+def _change_of_program_under_way() -> bool:
+    """Whether the job of a change of program still lives: on the way there, on the way back, and between the two,
+    where its record says for a moment that it is over."""
+
+    record = runtime.read_json(runtime.get_restart_status_path()) or {}
+    if not record.get("program"):
+        return False
+    pid, token = record.get("supervisor_pid"), record.get("supervisor_start_token")
+    if isinstance(pid, int) and token is not None:
+        if pid == os.getppid():
+            return False  # `_start_afresh`: that job waits for this very start.
+        if runtime.process_start_token(pid) == token:
+            return True
+    return restart_under_way() is not None
+
+
+def wait_for_a_change_of_program() -> None:
+    """Called by every `vibe start`: one that meets a change of program waits until its job has ended.
+
+    The desktop app starts Avibe by itself once nothing has answered for six
+    seconds, which a change can take. That start is still the program being
+    left: it would put up the old service or the old pages between the stop and
+    the new start, or take the new pages for a leftover, and the service and
+    the pages would be two programs until the next restart.
+    """
+
+    while _change_of_program_under_way():
+        time.sleep(_CHANGE_POLL_SECONDS)
 
 
 def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:

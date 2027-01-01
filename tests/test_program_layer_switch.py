@@ -192,17 +192,96 @@ def test_a_change_whose_last_step_fails_goes_back(switch, monkeypatch):
     assert change.go_back() is True
 
 
+@pytest.mark.parametrize(("pages", "kept"), [(NEW, True), (None, True), (OLD, False), ("", False)])
+def test_pages_that_somebody_else_put_up_are_not_accepted_beside_the_new_service(switch, monkeypatch, pages, kept):
+    from vibe import runtime
+
+    change, layers = switch()
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, NEW)
+    monkeypatch.setattr(runtime, "recorded_ui_started_for", lambda: pages)  # None: it cannot be read and says nothing.
+    refusal = change.ready()
+    assert (refusal is None) is kept and [record[0] for record in layers.records] == (["commit"] if kept else [])
+    if not kept:
+        assert "the pages run" in refusal and change.go_back() is True
+
+
 @pytest.mark.parametrize(
-    ("started_for", "starting", "active", "foreign"),
+    ("record", "who", "waits"),
     [
-        (NEW, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
-        (NEW, None, None, True),
-        (NEW, None, NEW, False),
-        (NEW, NEW, OLD, False),  # The job itself, starting NEW.
-        (None, None, OLD, False),
+        ({"program": NEW, "state": "running"}, "job", True),
+        ({"program": NEW, "state": "failed"}, "job", True),  # Said for a moment, before the same job goes back.
+        ({"program": NEW, "state": "running"}, "gone", False),
+        ({"program": NEW, "state": "running"}, "a later process with that number", False),
+        ({"program": NEW, "state": "failed"}, "parent", False),  # The job's own last way back is a `vibe start`.
+        ({"state": "running"}, "job", False),  # An ordinary restart: both are the same program.
+        ({}, "job", False),
     ],
 )
-def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypatch, started_for, starting, active, foreign):
+def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, tmp_path, record, who, waits):
+    """The desktop app starts Avibe by itself after six seconds without an answer; the change may take longer."""
+
+    import subprocess
+
+    from vibe import runtime
+
+    path = tmp_path / "restart_status.json"
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(restart_supervisor, "_CHANGE_POLL_SECONDS", 0.01)
+    job = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        token = "another" if who.startswith("a later") else runtime.process_start_token(job.pid)
+        path.write_text(json.dumps({**record, "supervisor_pid": job.pid, "supervisor_start_token": token}))
+        if who == "parent":
+            monkeypatch.setattr(restart_supervisor.os, "getppid", lambda: job.pid)
+        if who == "gone":
+            job.communicate(b"\n")
+        looks = []
+
+        def sleep(_seconds):  # The job ends while the start waits.
+            looks.append(job.poll())
+            job.communicate(b"\n")
+
+        monkeypatch.setattr(restart_supervisor.time, "sleep", sleep)
+        restart_supervisor.wait_for_a_change_of_program()
+        assert looks == ([None] if waits else [])
+    finally:
+        job.kill()
+        job.wait()
+
+
+def test_a_start_asks_for_a_change_of_program_before_it_touches_anything(monkeypatch):
+    from vibe import cli, runtime
+
+    class Waits(Exception):
+        pass
+
+    def wait():
+        raise Waits
+
+    monkeypatch.setattr(restart_supervisor, "wait_for_a_change_of_program", wait)
+    for name in ("start_service", "start_ui", "write_status", "claim_desktop_runtime_start"):
+        monkeypatch.setattr(runtime, name, lambda *_a, **_k: pytest.fail("touched before the change had ended"))
+    with pytest.raises(Waits):
+        cli.cmd_start(open_browser=False)
+
+
+@pytest.mark.parametrize(
+    ("started_for", "service", "starting", "active", "foreign"),
+    [
+        (NEW, OLD, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
+        (NEW, SEALED, None, None, True),
+        (NEW, NEW, None, OLD, False),  # A start of OLD that finds a whole NEW leaves it alone.
+        (NEW, NEW, None, None, False),
+        (OLD, NEW, None, NEW, True),
+        (NEW, None, None, OLD, True),  # No service to compare with: the program that asks.
+        (NEW, None, None, NEW, False),
+        (NEW, None, NEW, OLD, False),  # The job itself, starting NEW.
+        (None, NEW, None, OLD, False),
+    ],
+)
+def test_pages_are_taken_over_only_when_they_are_the_program_of_the_service(monkeypatch, started_for, service, starting, active, foreign):
     from core import program_layer
     from vibe import runtime
 
@@ -210,6 +289,7 @@ def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypa
     monkeypatch.setattr(program_layer, "sealed_loader", lambda: SimpleNamespace(TRY_ENV=name, active=active))
     environ = {name: started_for} if started_for else {}
     monkeypatch.setattr(runtime.psutil, "Process", lambda pid: SimpleNamespace(environ=lambda: environ))
+    monkeypatch.setattr(runtime, "_program_of_the_service", lambda: service)
     monkeypatch.delenv(name, raising=False)
     if starting:
         monkeypatch.setenv(name, starting)

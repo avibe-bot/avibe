@@ -151,6 +151,10 @@ class ProgramSwitch:
         runs = identity.get("program")
         if runs != self.program:
             return self._fail(f"the service runs {runs or 'an unknown program'}, not {self.program}")
+        # Pages that somebody else put up meanwhile would stay beside this service until the next restart.
+        pages = runtime.recorded_ui_started_for()
+        if pages not in (None, self.program):
+            return self._fail(f"the pages run {pages or 'another program'}, not {self.program}")
         # Somebody who pressed this on his phone, far from the computer, could not press "back"
         # if the new program shut him out. Any layer can do that, whatever its list says it touches.
         if ("sign-in" in self.touches or self._reachable) and (missing := self._look_from_outside()):
