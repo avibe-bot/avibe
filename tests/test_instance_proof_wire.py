@@ -295,7 +295,7 @@ def test_a_failed_proof_recheck_cannot_lose_a_committed_submission(paired, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('published', ['before', 'during', 'collected', 'from_plaintext', 'repaired', 'plain_repaired'])
+@pytest.mark.parametrize('published', ['first', 'before', 'during', 'collected', 'from_plaintext', 'repaired', 'plain_repaired'])
 async def test_audio_requests(paired, tmp_path, published):
     import aiohttp
     from aiohttp import web
@@ -321,17 +321,27 @@ async def test_audio_requests(paired, tmp_path, published):
     runner, port = await site(app)
     paired.remote_access.vibe_cloud.backend_url = f'http://127.0.0.1:{port}'
     paired.audio_asr.enabled = True
-    paired.save()
-    config = paired if published in ('from_plaintext', 'plain_repaired') else seal(paired)
-    if published == 'before':
-        config = publish()
+    if published == 'first':
+        config = V2Config.default()
+        config.save()
+    else:
+        paired.save()
+        config = paired if published in ('from_plaintext', 'plain_repaired') else seal(paired)
+        if published == 'before':
+            config = publish()
     controller = SimpleNamespace(config=config)
     controller.device_sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=lambda peer: object()), None)
     asr = AudioAsrService(controller.config)
     realtime = RealtimeSession(controller.config, 'fixture')
     speech = SimpleNamespace(expired=False, caller_env={}, arguments={'action': 'speech', 'text': 'Fixed.'})
     try:
-        if published != 'before':
+        if published == 'first':
+            assert await asr.runtime_config() is None
+            # The first binding installs a single credential, not a renewed pair.
+            paired.remote_access.vibe_cloud.instance_secret = PROOF
+            paired.save()
+            seal(paired)
+        elif published != 'before':
             assert (await asr.runtime_config()).device_secret == NAME
             if published == 'from_plaintext':
                 seal(paired)
