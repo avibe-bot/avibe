@@ -3,13 +3,15 @@
 The backend functions are the real ones; avibe.bot is the contract peer from ``test_personal_claims``.
 """
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_pairing_recovery import address_answers, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_remote_rebind_cli import _Terminal, bound_terminal as bound_terminal, terminal as terminal
 from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, runtime
@@ -198,6 +200,71 @@ def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal
     captured = capsys.readouterr()
     assert _binding()[0] == "inst_A" and "Ready." not in captured.out and remote_rebind.TEXT["tunnel_wait"] in captured.out
     assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
+
+
+@pytest.mark.parametrize("then", [True, False, "Ctrl+C", "Ctrl+C at once"])
+def test_ready_is_said_once_the_address_answers_and_its_delay_is_no_failure(terminal, service, monkeypatch, capsys, then):
+    """Cloudflare shows its own error page for some seconds after it has registered the connection."""
+    asked = []
+
+    def opens(*, within=45.0):
+        asked.append(within)
+        if then == ("Ctrl+C" if within else "Ctrl+C at once"):
+            raise KeyboardInterrupt
+        return bool(within) and then
+
+    monkeypatch.setattr(remote_access, "address_opens", opens)
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    captured = capsys.readouterr()
+    waits = then != "Ctrl+C at once"
+    assert _binding()[0] == "inst_A" and not captured.err and asked == [0, 45.0][:1 + waits]
+    assert (remote_rebind.TEXT["address_wait"] in captured.out) is waits and ("Ready." in captured.out) is (then is True)
+    assert captured.out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.")
+    assert (remote_rebind.TEXT["address_soon"] in captured.out) is (then is not True)
+
+
+def test_an_address_that_answers_at_once_costs_no_word(terminal, service, monkeypatch, capsys):
+    monkeypatch.setattr(remote_access, "address_opens", lambda **how: how == {"within": 0} or pytest.fail("waited"))
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+    said = capsys.readouterr().out
+    assert "Ready." in said and remote_rebind.TEXT["address_wait"] not in said
+
+
+@pytest.mark.parametrize("answers,within,opens,asked", [
+    ([200], 0, True, 1), ([530], 0, False, 1), ([530, OSError("no way there"), 302, 200], 20, True, 4)])
+def test_the_address_is_asked_from_outside_until_it_answers(bound_terminal, monkeypatch, answers, within, opens, asked):
+    calls = address_answers(monkeypatch, *answers)
+    assert remote_access.address_opens(within=within) is opens
+    assert calls == ["https://fixture.avibe.bot/health"] * asked
+
+
+@pytest.mark.parametrize("within", [0, 0.3])
+def test_a_question_that_gets_stuck_holds_nobody_up(bound_terminal, monkeypatch, within):
+    """The system looks a name up without regard to the time limit of the request."""
+    stuck = threading.Event()
+    calls = address_answers(monkeypatch, lambda: stuck.wait(30) and 200)
+    monkeypatch.setattr(remote_access, "_ADDRESS_QUESTION_SECONDS", 0.2)
+    began = time.monotonic()
+    try:
+        assert remote_access.address_opens(within=within) is False and time.monotonic() - began < 10
+    finally:
+        stuck.set()
+    assert len(calls) == 1
+
+
+def test_nobody_goes_on_asking_when_the_wait_is_over(bound_terminal, monkeypatch):
+    calls = address_answers(monkeypatch, 530)
+    monkeypatch.setattr(remote_access, "_ADDRESS_QUESTION_SECONDS", 0.2)
+    assert remote_access.address_opens(within=0.2) is False
+    time.sleep(0.1)
+    asked = len(calls)
+    time.sleep(0.2)
+    assert len(calls) == asked > 1
 
 
 @pytest.mark.parametrize("avibe,connected,said", [
