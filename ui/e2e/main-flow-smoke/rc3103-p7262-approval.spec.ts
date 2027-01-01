@@ -83,14 +83,11 @@ async function fillProvisionCard(page: Page, reqId: string, secretValue: string)
   await card.getByRole('button', { name: /^(填写|Provide)$/i }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg).toBeVisible({ timeout: 10_000 });
-  // Target the required secret value input (aria-label="值"/"Value" or required non-readonly field), NOT optional description/tags!
-  const valInput = dlg
-    .getByLabel(/^(值|Value)$/i)
-    .or(dlg.locator('input[required]:not([readonly]):not([disabled]), textarea[required]:not([readonly]):not([disabled])'))
-    .first();
-  await expect(valInput, 'VaultSecretDialog must show required secret value input').toBeVisible({ timeout: 10_000 });
+  // Exact accessible role+name from VaultSecretForm: textbox "值" / "Value"
+  const valInput = dlg.getByRole('textbox', { name: /^(值|Value)$/i }).first();
+  await expect(valInput, 'VaultSecretDialog must show textbox 值/Value').toBeVisible({ timeout: 10_000 });
   await valInput.fill(secretValue);
-  const saveBtn = dlg.getByRole('button', { name: /保存并让 AI 继续|Save and resume|保存|Save/i }).first();
+  const saveBtn = dlg.locator('button[type="submit"]').first();
   await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
   await saveBtn.click();
   await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 20_000 });
@@ -103,16 +100,13 @@ async function createStandardSecretInVaultsPage(page: Page, baseUrl: string, nam
   await addBtn.click();
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg).toBeVisible({ timeout: 10_000 });
-  const nameInput = dlg.getByLabel(/^(名称|Name)$/i).or(dlg.locator('input[required]').first()).first();
+  const nameInput = dlg.getByRole('textbox', { name: /名称|Name/i }).first();
   await expect(nameInput).toBeVisible({ timeout: 10_000 });
   await nameInput.fill(name);
-  const valInput = dlg
-    .getByLabel(/^(值|Value)$/i)
-    .or(dlg.locator('input[type="password"], textarea[required], input[required]').nth(1))
-    .first();
+  const valInput = dlg.getByRole('textbox', { name: /^(值|Value)$/i }).first();
   await expect(valInput).toBeVisible({ timeout: 10_000 });
   await valInput.fill(value);
-  const saveBtn = dlg.getByRole('button', { name: /^(保存|Save|创建|Create)$/i }).first();
+  const saveBtn = dlg.locator('button[type="submit"]').first();
   await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
   await saveBtn.click();
   await expect(dlg).toHaveCount(0, { timeout: 20_000 });
