@@ -28,6 +28,7 @@ def poll_owner(poll: dict[str, Any]) -> dict[str, Any]:
         "generation": snapshot.get("opencode_generation_id") or "",
         "turn": steering.get("logical_turn_id") or "",
         "attempt": snapshot.get("delivery_start_attempt_id") or "",
+        **({"wire_attempt": snapshot["opencode_attempt"]} if "opencode_attempt" in snapshot else {}),
         "base": poll["base_session_id"],
         "started": poll.get("started_at", 0),
         "protocol": snapshot.get("opencode_protocol") or "v1",
@@ -105,6 +106,24 @@ def gate(conn: Connection, owner: dict[str, Any], *, write: bool = True) -> tupl
         values=values,
     )
     return True, saved is not None
+
+
+def owns_cut(conn: Connection, turn: dict[str, Any], owner: dict[str, Any]) -> bool:
+    """Poll, accepted execution and checkpoint must name one generation."""
+    route = deliveries.recorded_execution(turn)
+    checkpoint = get_in_connection(conn, turn["id"]) or {}
+    native = native_id(owner["native"], owner["generation"])
+    return bool(
+        native and turn["backend"] == "opencode" and turn["id"] == owner["turn"]
+        and turn["start_attempt_id"] == owner["attempt"] and not waiting(turn)
+        and turn["native_turn_id"] == checkpoint.get("native_turn_id") == native
+        and checkpoint.get("native_session_id") == route.get("thread_id") == owner["native"]
+        and route.get("opencode_generation") == owner["generation"]
+        and route.get("opencode_attempt") == owner.get("wire_attempt", owner["attempt"])
+        and not deliveries.acp_result_recorded(conn, turn)
+        and route.get("opencode_protocol") == owner["protocol"] and route.get("cwd") == owner["directory"]
+        and not abandoned(conn, owner["native"]) and matches_poll(conn, owner)
+    )
 
 
 def mark_notified(conn: Connection, turn_id: str) -> None:

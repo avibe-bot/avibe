@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -46,6 +47,47 @@ def native_turn_id(poll_info: Any) -> str:
     native_session = str(getattr(poll_info, "opencode_session_id", "") or "").strip()
     generation = str(_snapshot(poll_info).get("opencode_generation_id") or "").strip()
     return native_id(native_session, generation)
+
+
+async def interrupted_prompt(server: Any, session: str, directory: str, generation: str, attempt: str) -> bool:
+    """A stopped generation, not failure to bind it. V1 has no durable prompt inbox."""
+    from .client import native_message_id_for_attempt, writes_stable_v1_message_id
+    from .server import recorded_generation_process_state
+
+    if (not writes_stable_v1_message_id(server) or generation == server.generation_id
+            or not re.fullmatch(r"ocg_[0-9a-f]{16}", generation)
+            or await asyncio.to_thread(recorded_generation_process_state, generation) != "gone"):
+        return False
+    user = native_message_id_for_attempt(attempt)
+    conversation = await server.get_session(session, directory, raise_on_error=True)
+    if (not conversation or conversation.get("id") != session or conversation.get("directory") != directory
+            or conversation.get("parentID") or (conversation.get("time") or {}).get("archived")):
+        return False
+    history = await server.list_messages(session, directory)
+    ids = [item["info"]["id"] for item in history]
+    if not all(ids) or len(ids) != len(set(ids)) or user not in ids:
+        return False
+    prompt, *responses = history[ids.index(user):]
+    if (not responses or prompt["info"].get("role") != "user" or prompt["info"].get("sessionID") != session
+            or not any(p.get("type") == "text" and p.get("id") == "prt_" + attempt[4:] for p in prompt["parts"])):
+        return False
+    for response in responses:
+        info = response["info"]
+        if (info.get("role") != "assistant" or info.get("parentID") != user or info.get("sessionID") != session
+                or info.get("error") or info.get("finish") not in (None, "tool-calls")):
+            return False
+        tools = [p for p in response["parts"] if p.get("type") == "tool"]
+        if not tools or any(not p.get("callID") or p.get("tool") in (None, "task", "question") for p in tools):
+            return False
+        if response is not responses[-1]:
+            if any(p["state"]["status"] not in ("completed", "error") for p in tools):
+                return False
+        elif (len(tools) != 1 or tools[0]["state"]["status"] != "running"
+              or tools[0]["tool"] != "bash" or not tools[0]["state"].get("input", {}).get("command")
+              or any(p.get("type") == "text" and p.get("text") for p in response["parts"])):
+            return False
+    status = await server.get_session_status(session, directory)
+    return status is None or status.get("type") == "idle"
 
 
 def _risk(tool: str, state: dict[str, Any]) -> str:

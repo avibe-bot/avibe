@@ -66,6 +66,26 @@ Keep the normal script-readable result and the existing Stop boundary.
 Do not infer an Antigravity final from ACP session metadata or an OpenCode
 final from an idle server. OpenCode's existing live poll owner remains responsible.
 
+### OpenCode: from a lost poll to the same Turn
+
+A saved conversation alone doesn't establish that its writer stopped. Keep
+[owner mismatch handling](opencode-restart-owner-wait.md) and live poll recovery
+first. Only the exact accepted poll can hand off a stopped generation to the
+shared restart receipt. Check the stored attempt against native history in the
+same directory, reject another writer, queued input or ambiguous answer, and
+check again before writing. Carry the accepted selection and original Turn,
+Delivery and Run. Give the cut fact its own native attempt. Never resubmit the
+original request, create or fork a conversation, or run an old command. Stop,
+a newer immediate input and the restart streak keep their usual priority.
+When the evidence doesn't suffice use today's interruption path, not a new UI.
+
+Verify with a real poll and SQLite: a dead writer with a uniquely attributable
+unfinished command must no longer fail immediately; the existing live and
+mismatch tests never exercise this handoff. Change each proof independently,
+including a second loss during dispatch. Compare installed managed restart
+with controller-only loss mid-command; count effects and answers on the original
+Run independently of native message count.
+
 ## Codex: continue the interrupted Turn
 
 A stored final wins. Otherwise require the exact bound thread, latest native

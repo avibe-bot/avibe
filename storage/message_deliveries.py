@@ -2054,7 +2054,7 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
-        elif (turn["backend"] == "claude" and receipt.get("restart_streak")
+        elif (turn["backend"] in ("claude", "opencode") and receipt.get("restart_streak")
               and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
             # The first bind after rotation owns a new wire input and writer.
             # A duplicate bind within that generation may not change either.
@@ -2085,7 +2085,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude", "opencode"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 

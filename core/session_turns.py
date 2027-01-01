@@ -14164,6 +14164,7 @@ class SessionTurnManager:
         attempt_id: str,
         *,
         defer_status_projection: bool = False,
+        lost_poll: dict[str, Any] | None = None,
     ) -> str:
         """Continue the original Turn, leaving shell settlement to the Vibey adapter."""
         restart_epoch = self._managed_restart_epoch
@@ -14175,6 +14176,8 @@ class SessionTurnManager:
                 return "unavailable"
             if self._start_is_live(str(turn["session_id"]), turn_id, attempt_id):
                 return "rerun"
+            if turn["backend"] == "opencode" and not (lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll)):
+                return "unavailable"
             decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
             if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 from core.restart_resume import resume_dispatch, resume_dispatch_ready
@@ -14238,7 +14241,7 @@ class SessionTurnManager:
                 steps = await asyncio.to_thread(interrupted_steps, thread, native_id)
                 if steps is None:
                     return "unavailable"
-            if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
+            if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"]), lost_poll):
                 return "wait"
             started = await self._rerun_turn(
                 turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps, running=running,
@@ -14255,7 +14258,9 @@ class SessionTurnManager:
             return "wait"
         return "rerun" if started else "unavailable"
 
-    def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
+    def _rotate_for_rerun(
+        self, turn_id: str, attempt_id: str, decided_version: int, lost_poll: dict[str, Any] | None = None,
+    ) -> bool:
         """The rerun's writer transaction, off the controller loop: the restart streak, and
         the dead runtime generation released, while the Turn is still as the decision read
         it. A concurrent recovery pass that rotated it first (and whose rerun may have bound
@@ -14272,6 +14277,7 @@ class SessionTurnManager:
             if (
                 turn is None
                 or int(turn["version"]) != decided_version
+                or (turn["backend"] == "opencode" and not (lost_poll and opencode_owner.owns_cut(conn, turn, lost_poll)))
                 or str(turn.get("start_attempt_id") or "") != attempt_id
                 or restart_resume_plan(conn, turn) != "rerun"
             ):
