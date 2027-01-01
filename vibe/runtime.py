@@ -3258,6 +3258,8 @@ SYSTEMD_SCOPE_PREFIX = (
     "-q",  # suppress the "Running scope as unit ..." banner from the log sink
     "-p",
     "Delegate=yes",
+    "-p",
+    "TasksMax=infinity",
     "--",
 )
 
@@ -3325,7 +3327,7 @@ def _systemd_run_self_test_ok(timeout: float = 5.0) -> bool:
     opaque 'service did not acquire lock' timeout 30s later."""
     try:
         result = subprocess.run(
-            ["systemd-run", "--user", "--scope", "-q", "-p", "Delegate=yes", "--", "true"],
+            [*SYSTEMD_SCOPE_PREFIX, "true"],
             capture_output=True,
             text=True,
             timeout=timeout,

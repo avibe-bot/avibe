@@ -32,7 +32,8 @@ class MaybeSystemdScopePrefixTests(unittest.TestCase):
 
     def test_prefix_ends_with_double_dash_separator(self):
         with _passing_patches():
-            self.assertEqual(runtime.maybe_systemd_scope_prefix()[-1], "--")
+            prefix = runtime.maybe_systemd_scope_prefix()
+            self.assertEqual(prefix[-3:], ["-p", "TasksMax=infinity", "--"])
 
     def test_non_linux_fails_open(self):
         with _passing_patches():
