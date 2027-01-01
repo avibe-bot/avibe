@@ -88,6 +88,34 @@ def test_storage_refusal_never_resolves_credentials(monkeypatch):
     read.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows venv redirector')
+def test_owned_venv_child_is_itself_the_parent_of_its_worker(tmp_path):
+    """One launch misses the redirector inserted on the second, service-to-worker hop."""
+    import site
+    import venv
+
+    from vibe import runtime
+
+    selected = tmp_path / 'selected'
+    venv.create(selected, with_pip=False)
+    python = selected / 'Scripts' / 'python.exe'
+    service = '''
+import json, os, subprocess, sys
+sys.path[:0] = sys.argv[1:]
+from vibe import runtime
+
+worker = 'import json, os, sys; print(json.dumps([os.getppid(), sys.executable, sys.prefix]))'
+argv = [sys.executable, '-IB', '-c', worker]
+out = subprocess.check_output(argv, timeout=30, **runtime._owned_python_options(argv, None))
+print(json.dumps([os.getppid(), os.getpid(), sys.executable, sys.prefix, json.loads(out)]))
+'''
+    argv = [str(python), '-IB', '-c', service, str(Path(__file__).resolve().parents[1]), *site.getsitepackages()]
+    out = subprocess.check_output(argv, cwd=tmp_path, timeout=60, **runtime._owned_python_options(argv, None))
+    parent, pid, executable, prefix, worker = json.loads(out)
+    assert parent == os.getpid() and python.samefile(executable) and selected.samefile(prefix)
+    assert worker == [pid, executable, prefix]
+
+
 def _child(tmp_path, script, *args):
     root = Path(__file__).resolve().parents[1]
     code = "import sys; sys.path.insert(0, sys.argv[1])\n" + textwrap.dedent(script)
@@ -1095,7 +1123,13 @@ def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlit
     """, str(db))
 
 
-def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
+@pytest.mark.parametrize(('enabled', 'expected'), [
+    ((), []),
+    (('wechat',), ['cryptography.hazmat.primitives.ciphers']),
+    (('slack', 'discord'), ['slack_sdk.web.async_client', 'discord']),
+])
+def test_service_preloads_only_frameworks_while_device_staging(monkeypatch, enabled, expected):
+    import importlib
     from vibe import device_cutover_handoff as handoff
 
     staging = threading.Event()
@@ -1114,15 +1148,30 @@ def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
         if threading.current_thread() is threading.main_thread() and name == 'uvicorn':
             assert staging.wait(5)
             events.append('framework')
-            preloaded.set()
+            if not enabled:
+                preloaded.set()
         return original(name, *args, **kwargs)
 
+    imported = importlib.import_module
+    requested = []
+
+    def sdk(name, *args, **kwargs):
+        if name in ('slack_sdk.web.async_client', 'discord', 'cryptography.hazmat.primitives.ciphers'):
+            requested.append((name, threading.current_thread(), staging.is_set()))
+            if name == 'slack_sdk.web.async_client':
+                raise ImportError('optional package unavailable')
+            preloaded.set()
+            return None
+        return imported(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, 'import_module', sdk)
     monkeypatch.setattr(main, 'acquire_service_instance_lock', lambda: None)
     monkeypatch.setattr(main, 'prepare_sqlite_state', lambda config: events.append('sqlite'))
     monkeypatch.setattr(handoff, 'prepare_device_storage', stage)
     monkeypatch.setattr(builtins, '__import__', load)
     with main._shipping_preparation() as prepare:
-        prepare(object())
+        prepare(SimpleNamespace(enabled_platforms=lambda: enabled))
         assert prepare.device_storage.state == 'ready'
         assert events[:3] == ['sqlite', 'device', 'framework']
         assert 'staged' in events
+        assert requested == [(name, threading.main_thread(), True) for name in expected]

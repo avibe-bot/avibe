@@ -179,6 +179,53 @@ describe('VoiceCard recording without Web Audio', () => {
   });
 });
 
+describe('VoiceCard weak-connection notice', () => {
+  it('shows exact zh and en weak-connection copy right in the preview area when empty, without duplicating liveUnavailable', async () => {
+    const renderCard = (extra?: { text?: string; liveUnavailable?: boolean; phase?: 'listening' | 'armed' | 'settling'; captureState?: 'live' | 'no_sound' }) => (
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase={extra?.phase ?? 'listening'}
+          text={extra?.text ?? ''}
+          seconds={4}
+          weakConnection
+          liveUnavailable={extra?.liveUnavailable ?? true}
+          captureState={extra?.captureState ?? 'live'}
+        />
+      </I18nextProvider>
+    );
+
+    const { rerender } = render(renderCard());
+    expect(screen.getByText('Weak connection: your words will be recognized when you finish')).toBeTruthy();
+    expect(screen.queryByText(en.pet.voice.listening)).toBeNull();
+    expect(screen.queryByText(en.voice.liveUnavailable)).toBeNull();
+
+    await i18n.changeLanguage('zh');
+    try {
+      rerender(renderCard());
+      expect(screen.getByText('网络不稳，说完再一起识别')).toBeTruthy();
+      expect(screen.queryByText(zh.voice.liveUnavailable)).toBeNull();
+    } finally {
+      await i18n.changeLanguage('en');
+    }
+
+    // Mid-stream stall: keeps already-recognized words visible AND shows the weak-connection status once.
+    rerender(renderCard({ text: '前面已经说的话' }));
+    expect(screen.getByText('前面已经说的话')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('Weak connection: your words will be recognized when you finish');
+    expect(screen.queryByText(en.voice.liveUnavailable)).toBeNull();
+
+    // Hidden while armed to cancel, when no_sound takes priority, or while settling.
+    rerender(renderCard({ phase: 'armed' }));
+    expect(screen.queryByText('Weak connection: your words will be recognized when you finish')).toBeNull();
+    rerender(renderCard({ captureState: 'no_sound' }));
+    expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+    expect(screen.queryByText('Weak connection: your words will be recognized when you finish')).toBeNull();
+    rerender(renderCard({ phase: 'settling' }));
+    expect(screen.queryByText('Weak connection: your words will be recognized when you finish')).toBeNull();
+  });
+});
+
 describe('VoiceCard header with a 60-character title at 390 px', () => {
   const LONG_TITLE = 'Issue #4696: config.json schema migration and fallback tests';
 

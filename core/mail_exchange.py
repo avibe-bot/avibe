@@ -21,12 +21,13 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config
-from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, request_credentials, resolve_remote_access
 from core import mail, mail_asks, mail_files, mail_goes_up, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
 from core.mail_key_exchange import KeyListExchange
+from core.mail_faces import FaceExchange
 from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker, registered
@@ -252,7 +253,7 @@ class _Round:
         self.config = V2Config.load(recover=False)
         cloud, status = resolve_remote_access(self.config)
         _check_custody(status.error)
-        credentials = cloud.runtime_credentials()
+        credentials = request_credentials(cloud)
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
         if not credentials or reset_in_progress():
@@ -282,6 +283,7 @@ class _Round:
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
         self.own = OwnExchange(self)
+        self.faces = FaceExchange(self)
         self.key_list = KeyListExchange(self)
         self.state = State.READY
         self.attested = False
@@ -311,7 +313,7 @@ class _Round:
                 raise _Pause(State.UNPAIRED)
             live, current = resolve_remote_access(V2Config.read_network(recover=False))
             _check_custody(current.error)
-            if (live.runtime_credentials() != self._credentials
+            if (request_credentials(live) != self._credentials
                     or live.session_secret != self._session_secret
                     or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)
@@ -964,6 +966,8 @@ class _Round:
             self.work("own", self.own.run)
         self.work("outbox", self.outbox)
         if not self.network_failed and not service.submitting.is_set():
+            self.work("faces", self.faces.run)
+        if not self.network_failed and not service.submitting.is_set():
             self.work("strangers", self.strangers.run)
         if not self.network_failed and not service.submitting.is_set():
             self.work("key list", self.key_list.run)
@@ -999,7 +1003,7 @@ class MailExchange:
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.faces_at = self.owner_at = 0.0
         self.list_at = 0.0
         self.list_pages = 0
         self.list_lied: str | None = None  # The list whose last page was a lie.
@@ -1056,7 +1060,7 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = self.list_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.faces_at = self.owner_at = self.list_at = 0
             self.list_key = None
             self.strangers = None
             self.failures = 0
@@ -1100,7 +1104,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why or exc.code.value)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:

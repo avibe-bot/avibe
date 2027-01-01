@@ -287,7 +287,8 @@ class SystemSecretStore:
                     # (possibly years-earlier) publication of the old envelope.
                     if previous is not None:
                         try:
-                            os.utime(previous, follow_symlinks=False)
+                            # Windows refuses the call outright when asked not to follow links.
+                            os.utime(previous, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                         except FileNotFoundError:
                             pass
                     path = self.path(key, update.generation)
@@ -691,6 +692,26 @@ def pin_pairing_publication(config, prepared, pairing):
         _incidents.pop(key, None)
 
 
+def instance_proof(cloud: VibeCloudRemoteAccessConfig) -> str:
+    """What a resolved snapshot sends to the issuer, never the source of a local name."""
+    if _remote_key(cloud) is not None or not cloud.instance_secret:
+        raise RemoteCredentialUnavailable('remote_access_outside_gui_session')
+    return cloud.instance_secret
+
+
+def request_credentials(cloud: VibeCloudRemoteAccessConfig) -> tuple[str, str, str] | None:
+    """The runtime tuple for transport only. Keep the same admission and normalization."""
+    if _remote_key(cloud) is not None:
+        if not cloud.enabled:
+            return None
+        cloud, status = resolve_remote_access(cloud)
+        if status.error:
+            return None
+    if not (identity := cloud.runtime_credentials()):
+        return None
+    return identity[0], identity[1], instance_proof(cloud).strip()
+
+
 def require_remote_access(config):
     cloud, status = resolve_remote_access(config)
     if status.error:
@@ -763,11 +784,10 @@ def controller_health(health) -> dict:
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
     except (OSError, ValueError):
         return health.summary()
-    key = _remote_key(cloud)
+    # What failed at the start, or since, is kept with the credentials it failed for. Binding again puts others in their
+    # place, in the page's process: about those this one knows nothing bad.
     with _metadata:
-        status = _incidents.get(key)
-        if key and not status and key not in _cache:
-            return health.summary()
+        status = _incidents.get(_remote_key(cloud))
     return replace(health, remote_access=status.state if status else 'ok',
                    remote_access_since=status.since if status else None).summary()
 

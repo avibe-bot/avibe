@@ -82,6 +82,9 @@ def test_inbox_counts_only_skips_feed_listing_and_preserves_unread_parity(
 
     client = app.test_client()
     base_url = "http://127.0.0.1:5123"
+    from core.read_attribution import read_stats_snapshot
+
+    previous = read_stats_snapshot()["logical"]["ui_inbox_list"]
     full_resp = client.get("/api/inbox?platform=avibe&limit=1", base_url=base_url)
     assert full_resp.status_code == 200
     full_body = full_resp.get_json()
@@ -126,3 +129,5 @@ def test_inbox_counts_only_skips_feed_listing_and_preserves_unread_parity(
     targeted_body = targeted_resp.get_json()
     assert feed_calls == 1
     assert [row["session_id"] for row in targeted_body["sessions"]] == ["ses_co"]
+    current = read_stats_snapshot()["logical"]["ui_inbox_list"]
+    assert {k: current[k] - previous[k] for k in current} == {"counts_only": 1, "targeted": 1, "feed": 1}

@@ -398,6 +398,7 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
     owner.recover()
     assert owner.ensure_running() and supervisor.running["asset_release_tag"] == OLD_ENGINE
+    assert owner.older_engine_serves
     owner.restart_running()  # A changed setting restarts it as itself.
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.package_transition_required()
     with pytest.raises(JournalError):
@@ -407,12 +408,30 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     _the_net_is_back(away)
     owner.activate(owner.stage_package_baseline(), reason="package")
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
-    assert owner.predecessor is None and not owner.package_transition_required()
+    assert owner.predecessor is None and not owner.package_transition_required() and not owner.older_engine_serves
     supervisor.running = None
     owner.recover()
     assert owner.predecessor is None
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
+
+
+def test_the_way_back_after_a_withdrawal_is_an_older_engine_too(tmp_path, monkeypatch):
+    """It is not the engine of the Avibe before, and lacks the same things."""
+    from tests.engine_channel_support import release_entry, signed, tombstone
+
+    owner, supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    owner.ensure_running()
+    back, signer, manifest, _envelope = signed_candidate(owner, tmp_path)
+    withdrawn = signed(signer, sequence=2, releases=[release_entry(manifest)], revoked=[tombstone(OLD_ENGINE, back.asset_release_tag)])
+    owner.channel._fetch = lambda: withdrawn
+    assert owner.channel.refresh().state == "accepted"
+    packaged = fixture_manifest(tmp_path / "packaged", version="v8.0.70")
+    monkeypatch.setattr(owner.manager, "bundled_manifest_bytes", lambda: packaged)
+    assert not owner.is_older("model-hub-engine-v8.0.70-2") and not owner.is_older("model-hub-engine-v8.0.71-1")
+    owner.activate(back, reason="withdrawal")
+    assert supervisor.running["asset_release_tag"] == back.asset_release_tag
+    assert owner.predecessor is None and owner.older_engine_serves
 
 
 def test_a_second_start_without_a_net_and_the_way_back_find_the_same_engine(tmp_path, monkeypatch):
@@ -602,7 +621,7 @@ def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_w
     monkeypatch.setattr(
         owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.ADOPT, "newer", target=listed, offered=listed),
     )
-    decision = owner.check(refresh=False)
+    decision = owner.check()
     assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
 
 
@@ -627,7 +646,7 @@ def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, pa
     owner.recover()
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and not owner.packaged_engine_is_due()
-    assert owner.check(refresh=False).target is fix
+    assert owner.check().target is fix
 
 
 @pytest.mark.parametrize("inspection_failure", ["provenance_unavailable", "binary_changed"])
@@ -937,7 +956,7 @@ def signed_candidate(owner, tmp_path, *, build=2, version="v8.0.63"):
         owner.manager, roots=signer.roots(), verifier=LocalVerifier(), fetch=lambda: envelope,
         avibe_version="3.2.6",
     )
-    decision = owner.check()
+    decision = owner.check(listed=owner.read_list())
     assert decision.action.value == "adopt"
     generation = owner.stage_decision(decision)
     return generation, signer, manifest, envelope
@@ -1059,7 +1078,7 @@ def test_failed_real_config_candidate_is_quarantined_before_healthy_rollback(tmp
     assert value["launch"]["generation"] == baseline["generation"]
     assert owner.running_release == baseline["generation"]["asset_release_tag"]
     assert owner.status()["state"] == "rolled_back"
-    assert owner.check(refresh=False).target is None
+    assert owner.check().target is None
 
 
 def test_explicit_disable_clears_pending_withdrawal_run_intent(tmp_path, monkeypatch):
@@ -1331,7 +1350,7 @@ def test_explicit_required_retry_cannot_clear_current_withdrawal_authority(tmp_p
     with pytest.raises(journal.JournalError, match="withdrawn"):
         owner.retry_required()
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
-    owner.check(refresh=False, retry=True)
+    owner.check(retry=True)
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
 
 
@@ -1436,7 +1455,7 @@ def test_settled_and_superseded_stage_roles_retire_and_content_addressed_archive
     # not a user authorization to ever execute this unqualified fixture.
     assert owner.manager.clean(keep_previous=0)["ok"]
     assert Path(obsolete["path"]).exists()
-    owner.check(refresh=False)
+    owner.check()
     assert owner.journal.load()["staged"] == []
     # First pass removes the unused install, but a young archive retains its
     # provenance so the later pass can reclaim its content-addressed filename.
@@ -1765,3 +1784,39 @@ async def test_a_key_is_taken_while_the_first_engine_is_still_being_fetched(tmp_
         let_go.set()
         await asyncio.gather(demand, return_exceptions=True)
         await runner.cleanup()
+
+
+def test_a_newer_engine_is_fetched_first_and_taken_without_a_net(tmp_path, monkeypatch):
+    """Taking it happens under the lock every request needs, so nothing there may ask the net."""
+    import shutil
+
+    from core import managed_runtime
+
+    owner, _supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, *_ = signed_candidate(owner, tmp_path)
+    shutil.rmtree(candidate.install_dir)
+    [cached] = (owner.manager.runtime_dir / "downloads").glob(f"{candidate.archive_sha256}-*")
+    archive = cached.read_bytes()
+    cached.unlink()
+    asked = []
+
+    def arrives(url, path, **_kwargs):
+        asked.append(url)
+        path.write_bytes(archive)
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", arrives)
+    decision = owner.check()
+    owner.fetch(decision)
+    assert len(asked) == 1 and cached.is_file()
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", lambda *_args, **_kwargs: pytest.fail("the net was asked"))
+    assert owner.stage_decision(decision).asset_release_tag == candidate.asset_release_tag
+    cached.unlink()
+    owner.fetch(decision)  # It is installed already.
+
+    def no_net(*_args, **_kwargs):
+        raise OSError("no net")
+
+    shutil.rmtree(candidate.install_dir)
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", no_net)
+    with pytest.raises(JournalError, match="archive_download_failed"):
+        owner.fetch(decision)

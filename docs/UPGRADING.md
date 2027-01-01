@@ -36,7 +36,39 @@ run the older build on purpose. Bare `vibe`, which systemd and launchd use, and
 the desktop app only warn, so a supervised service still comes up. While the
 running service is older than the last activation, `vibe status` includes a
 `generation_downgrade` object and `vibe doctor` warns; restart through the named
-launcher to run the new version.
+launcher to run the new version. Rerunning `install.sh` (without `--restart`,
+which is POSIX-only) or `install.ps1` while a script-managed Avibe service is
+already running updates the launcher without restarting the service and prompts
+you to run `vibe restart`. Use the command printed by the installer: it names
+the launcher when `vibe` would select another version and includes the home
+when you supplied `AVIBE_HOME`. Restarting briefly interrupts running tasks.
+
+## Upgrading a pip install to a higher Python version
+
+When an official release requires a newer Python version than the interpreter
+running an existing POSIX `pip` installation, `vibe upgrade` and the Web UI
+stop before modifying the install and report the required Python version. Your
+current version keeps working.
+
+To update on macOS or Linux, run the official stable installer from a terminal
+as the **same OS user**:
+
+```bash
+bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'
+```
+
+- Leave any active virtual environment (`deactivate`) before running the
+  command.
+- If this Avibe uses a custom `AVIBE_HOME`, set the same `AVIBE_HOME` in that
+  shell.
+- Running the command with `--restart` restarts Avibe once after activation and
+  interrupts any work in progress.
+- The installer creates a separate managed environment and repoints the stable
+  `vibe` launcher to it; the older `pip` environment stays separate and is not
+  upgraded in place.
+- If you wrote a systemd unit whose `ExecStart` points directly at the old
+  virtual environment, it will still run the old version when the computer
+  restarts; update its `ExecStart` to the new stable `vibe` launcher separately.
 
 ## Windows 3.2.5 launcher recovery
 

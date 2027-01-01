@@ -83,6 +83,7 @@ jobs:
       unit_total: ${{ steps.scope.outputs.unit_total }}
       unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
       unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
+      ui_vitest_guard: ${{ steps.scope.outputs.ui_vitest_guard }}
       ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
       ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
       ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
@@ -326,7 +327,7 @@ jobs:
         if: steps.engine.outputs.changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 275e150316765a3b5f1e467b249ccdca08327832
+          ref: 2675ab9f7ea742d1307f7b118bef998c82be7545
           path: frozen-producer
           persist-credentials: false
       - name: Validate designated rehearsal and installable assets before merge
@@ -453,6 +454,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Verify UI-wide Python contracts when Python shards are skipped
         if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        env:
+          UI_VITEST_GUARD: ${{ needs.changes.outputs.ui_vitest_guard }}
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           mkdir -p ui/dist
@@ -462,7 +465,8 @@ jobs:
             tests/test_backend_registration_contract.py \
             tests/test_show_page_legacy_ui_removed.py \
             tests/test_api_save_config_merge.py \
-            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes
+            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes \
+            ${UI_VITEST_GUARD:+"$UI_VITEST_GUARD"}
 
   ui-tests:
     needs: changes
@@ -742,7 +746,7 @@ jobs:
           repository: avibe-bot/vibe-show-runtime
           # Producer of the checked-in generated router. Release builds export
           # it again from the same Runtime source as their platform archives.
-          ref: f9589924fdc046e6011bfb7ceb5d90ae8564125d
+          ref: 8bffff211bef62d7fd0f0afa5bf383b8da95c1b8
           path: .show-runtime-test
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
@@ -877,10 +881,8 @@ jobs:
       fail-fast: false
       matrix:
         # Each Python version runs the full suite over four prefork dynamic-queue
-        # lanes per 4-vCPU runner: 8 shards per Python on master (3.12 + 3.15 = 16
-        # runners, 32 lanes/Python) and 8 shards on PRs (release-default 3.12 = 8
-        # runners, 32 lanes), under the same 20-minute job deadline.
-        # Forward compatibility runs on master, not PRs.
+        # lanes per 4-vCPU runner, in the shards scripts/ci_scope.py plans.
+        # Forward compatibility (3.15) runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
         shard-total: ${{ fromJSON(needs.changes.outputs.unit_total) }}
@@ -991,7 +993,7 @@ jobs:
 
   publish-python-tia-map:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [unit-test-shards]
+    needs: [changes, unit-test-shards]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1009,7 +1011,7 @@ jobs:
         run: >-
           python3 scripts/build_python_tia_runtime_map.py
           ci-python-tia-metrics
-          --expected-input-files 8
+          --expected-input-files ${{ fromJSON(needs.changes.outputs.unit_total)[0] }}
           --out python-tia-runtime-map.json
       - name: Upload Python TIA runtime map artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -2444,10 +2446,20 @@ jobs:
       - name: Verify the powershell tool
         run: python -m pytest -q -ra tests/agent_core/tools/test_powershell.py
 
+      # The Arm smoke job runs this file without project dependencies. Only the
+      # restart cases need vibe.runtime. Keep the full file on agent-only PRs.
       - name: Verify locked Windows installer failures and upgrade recovery guidance
+        if: matrix.os != 'windows-11-arm' || fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] != 'run'
         run: >-
           python -m pytest -q -ra
           tests/test_windows_install_release.py tests/test_install_network_guidance.py tests/test_install_status.py
+
+      - name: Verify Windows restart prompts and upgrade recovery guidance on Arm
+        if: matrix.os == 'windows-11-arm' && fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
+        run: >-
+          python -m pytest -q -ra
+          tests/test_windows_install_release.py::test_powershell_running_service_restart_prompt
+          tests/test_install_network_guidance.py tests/test_install_status.py
 
       # Its job object is the one the watch worker uses; no other job runs
       # this file on Windows.

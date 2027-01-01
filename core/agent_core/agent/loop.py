@@ -265,6 +265,9 @@ async def _silent(*_: Any, **__: Any) -> None:
     """A side turn's emit: it shows nothing (C-10 section 7)."""
 
 
+#: Below this much read for one request a model's own ``condense`` changes nothing: the system prompt, a checkpoint and the
+#: kept tail come to about as much.
+CONDENSE_FLOOR = 60_000
 #: The fresh hops a run resolves to answer refusals before any output (``vibey-hosted-tools.md`` §3.5).
 MAX_REFUSAL_RESOLVES = 2
 
@@ -531,6 +534,7 @@ class Agent:
         #: The last row of the last request the model began to answer. Later inputs it has not read.
         self.read_through: int | None = None
         self._check_for_work = False
+        self._condense = False
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -613,6 +617,17 @@ class Agent:
             self._steers.clear()
             self._follow_ups.clear()
             return pending
+
+    def condense(self) -> bool:
+        """The model itself asks for a checkpoint: before its next request in this run, as at the threshold.
+        False while there is too little behind it for a checkpoint to make anything smaller."""
+        used = next((a.message.usage for a in reversed(self._attempts) if a.purpose == "conversation" and a.message and a.message.usage), None)
+        if not self._running or used is None:
+            return False
+        if used.input_tokens + used.cache_read_tokens + used.cache_write_tokens < CONDENSE_FLOOR:
+            return False
+        self._condense = True
+        return True
 
     def abort(self, reason: str = "aborted") -> None:
         if self._running:
@@ -970,6 +985,7 @@ class Agent:
                 self._carry_projection = runtime.carry_projection
                 self._checkpoint_lengths = runtime.checkpoint_lengths
                 self._check_for_work = bool(self.context and self.context.checkpoint_store)
+                self._condense = False
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)
                 if self.context is not None:
@@ -2479,7 +2495,7 @@ class Agent:
             return "clear_tool_results"
         if self._cooling:
             return None if plan.can_fit else "context_relief"
-        if (plan.est >= plan.threshold or plan.over_image_guardrail) and not ladder.compacted and not self._stopped:
+        if (plan.est >= plan.threshold or plan.over_image_guardrail or self._condense) and not ladder.compacted and not self._stopped:
             if self._normal_cut(view, plan, image_sizes=image_sizes) is not None:
                 return "checkpoint"
         if plan.fits or ((ladder.summary_failed or self._stopped) and plan.can_fit):
@@ -2548,12 +2564,25 @@ class Agent:
             self._check_for_work = False
             pending = await self._pending_checkpoint(system, request, selected, view, plan)
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
+        wished = self._condense and transition == "checkpoint" and plan.est < plan.threshold and not plan.over_image_guardrail
+        if transition != "clear_tool_results":
+            self._condense = False  # Asked for once.
         if transition is None and pending is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
         # the live effect path. Dry preparation stops at the decision above.
         if transition != "clear_tool_results":
             await self._prefetch_typed(view)
+        if wished:
+            # Nothing is full, so if it fails the request goes out as it is: no smaller try, no drop. And nothing of it
+            # counts against the checkpoint that comes when something is: not this run's bound, not the length of a
+            # reply, no work saved for a later run to take up.
+            ladder.compacted = True
+            turn = self._checkpoint_turn(request, selected, view, plan, self._normal_cut(view, plan), mode="normal", reason="threshold")
+            turn, before = replace(turn, length_key=None, freeze=None), self._unproductive
+            done = self.side_turn_fits(turn, selected, system=system) and (await self._checkpoint(system, selected, turn, emit)).ok
+            self._unproductive = before
+            return done
         if not plan.can_fit:
             _, minimal = await self._minimal(system, selected, request, view, plan, carry=False)
             if not minimal.can_fit:
@@ -3581,6 +3610,10 @@ class Agent:
                             reply = SideReply(message, rounds, total_usage(), left, closed)
                             await save_step(checked=left, complete=True)
                             break
+                        # The stored audit leaves ``messages`` out. Without the beginning of what was refused nobody could say why
+                        # GPT had given 7 tokens in place of its memory (2026-12-31), nor see it where the follow-up healed it.
+                        refused = checkpoint_text(message)
+                        finished.setdefault("refused", []).append({"text": refused[:300], "characters": len(refused)})
                         if repaired is not None or turn.repair is None:
                             # Its text stays in the audit only; the caller's context is untouched.
                             error = f"The {turn.purpose} turn's reply is not a {turn.purpose}: {problem}."

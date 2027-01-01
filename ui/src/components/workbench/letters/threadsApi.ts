@@ -17,6 +17,7 @@ import {
   isRecord,
   nonEmptyStr,
   nullableStr,
+  parseFace,
   parseItems,
   parseLetterAttachments,
   parseUnavailableReason,
@@ -81,7 +82,7 @@ function parseParty(raw: unknown): MailParty | null {
   if (!isRecord(raw) || !KINDS.has(raw.kind)) return null;
   const address = nonEmptyStr(raw.address);
   return !address ? null : {
-    kind: raw.kind as MailParty['kind'], id: nonEmptyStr(raw.id), name: nullableStr(raw.name), address,
+    kind: raw.kind as MailParty['kind'], id: nonEmptyStr(raw.id), name: nullableStr(raw.name), address, ...parseFace(raw.avatar),
     proven: raw.proven === true, known: nullableStr(raw.known), ...(raw.own === true ? { own: true } : {}), ...(raw.nobody === true ? { nobody: true as const } : {}),
   };
 }

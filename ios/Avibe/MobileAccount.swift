@@ -2628,8 +2628,10 @@ final class MobileSessionCoordinator {
     /// reset, a sign-out, or an account change does not keep it, and neither
     /// does a changed generation, store, or stored selection. The open path
     /// asks this (the open, route preparation, the release of a held open,
-    /// and the runtime WebView's registration); direct authorization still
-    /// asks `isCurrentRuntime`.
+    /// and the runtime WebView's registration), and so does the direct path
+    /// (its preference, a plan at its commit, the page for its rendezvous
+    /// request): a request of the App's own to the control plane does not
+    /// hold back the way to the instance.
     func keepsSelectedRuntime(_ runtime: MobileRuntimeContext) -> Bool {
         keepsSelection && isSelectedRuntime(runtime)
     }

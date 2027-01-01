@@ -2238,7 +2238,7 @@ def select_unit_tests(
                             "full",
                             f"runtime map marks {prod} as unbounded "
                             f"(> {runtime_ctx.max_tests_per_module} tests or prefork baseline); "
-                            f"using full 8 shards [runtime-map:{runtime_ctx.source_commit[:12]}]",
+                            f"using all shards [runtime-map:{runtime_ctx.source_commit[:12]}]",
                         )
 
                     static_closure_prod = _reverse_closure(reverse, [prod])
@@ -2284,7 +2284,7 @@ def select_unit_tests(
                             return TiaPlan(
                                 "full",
                                 f"dependent {dep} of {prod} is unbounded; "
-                                f"using full 8 shards [runtime-map:{runtime_ctx.source_commit[:12]}]",
+                                f"using all shards [runtime-map:{runtime_ctx.source_commit[:12]}]",
                             )
                         dep_indices = runtime_ctx.module_to_tests.get(dep)
                         if dep_indices is None:
@@ -2338,14 +2338,14 @@ def select_unit_tests(
     if len(selected_list) > MAX_SELECTED_FILES:
         return TiaPlan(
             "full",
-            _annotate(f"TIA selected {len(selected_list)} files (> {MAX_SELECTED_FILES}); using full 8 shards"),
+            _annotate(f"TIA selected {len(selected_list)} files (> {MAX_SELECTED_FILES}); using all shards"),
         )
     weight = _estimate_selected_weight(repo_root, selected_list)
     if weight > MAX_SELECTED_WEIGHT_SECONDS:
         return TiaPlan(
             "full",
             _annotate(
-                f"TIA estimated weight {weight:.1f}s (> {MAX_SELECTED_WEIGHT_SECONDS:.0f}s); using full 8 shards"
+                f"TIA estimated weight {weight:.1f}s (> {MAX_SELECTED_WEIGHT_SECONDS:.0f}s); using all shards"
             ),
         )
 

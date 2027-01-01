@@ -320,6 +320,15 @@ struct DirectRendezvousOffer: Equatable, Sendable {
     /// How long the answer and the client's admission last, counted from
     /// the moment its request was sent: at most 300 seconds.
     let lifetimeSeconds: Int
+    /// The instance keeps this client's key admitted by itself for as long
+    /// as the session that named it counts (rendezvous contract, section
+    /// 4a). Only then may the App remember the endpoint and dial it again
+    /// without asking first.
+    var isLasting = false
+    /// The instance's opaque name for the sign-in that made the request: 32
+    /// lowercase hex characters, or nil. What the App remembers belongs to
+    /// one sign-in.
+    var signIn: String?
 }
 
 enum DirectRendezvousAnswer: Equatable, Sendable {
@@ -424,8 +433,15 @@ enum DirectRendezvous {
     /// and `held`. A sibling of `path_use`, never inside it: an instance
     /// that does not accept it ignores it alone, and one that does not know
     /// it still takes `path_use`.
+    /// `lasting` asks that the key's admission be kept (section 4a): sent
+    /// only with the App's kept key. `dialFaults` are rows of
+    /// `DirectDialFaults`, `memoryReturns` of `DirectMemoryReturns`, at most
+    /// eight each.
     static func requestBody(
         clientEndpointID: DirectEndpointID,
+        lasting: Bool = false,
+        dialFaults: [String] = [],
+        memoryReturns: [String] = [],
         listenerFaults: [DirectListenerFailure],
         slowStoreRemovalsMs: [Int] = [],
         pathUse: [DirectPathUse.Report] = [],
@@ -446,6 +462,17 @@ enum DirectRendezvous {
             return "{\"step\":\"\(fault.step.rawValue)\",\"code\":\(code),\"background_seconds\":\(seconds)}"
         }
         var body = head
+        if lasting {
+            body += ",\"lasting\":true"
+        }
+        let dials = dialFaults.prefix(DirectDialFaults.limit)
+        if !dials.isEmpty {
+            body += ",\"dial_faults\":[" + dials.joined(separator: ",") + "]"
+        }
+        let memory = memoryReturns.suffix(DirectMemoryReturns.limit)
+        if !memory.isEmpty {
+            body += ",\"memory_returns\":[" + memory.joined(separator: ",") + "]"
+        }
         if !faults.isEmpty {
             body += ",\"listener_faults\":[" + faults.joined(separator: ",") + "]"
         }
@@ -607,12 +634,21 @@ enum DirectRendezvous {
         guard !addresses.isEmpty || relay != nil else {
             throw DirectRendezvousRejection.noAdmittedAddress
         }
+        // The tag names the sign-in; without a well-formed one nothing may
+        // be remembered, so the answer is not read as lasting either.
+        let signIn = client.signIn.flatMap { tag -> String? in
+            tag.utf8.count == 32 && tag.utf8.allSatisfy {
+                (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains($0)
+            } ? tag : nil
+        }
         return DirectRendezvousOffer(
             generation: generation,
             endpointID: endpointID,
             addresses: addresses,
             relay: relay,
-            lifetimeSeconds: lifetime
+            lifetimeSeconds: lifetime,
+            isLasting: client.lasting && signIn != nil,
+            signIn: signIn
         )
     }
 
@@ -681,10 +717,24 @@ enum DirectRendezvous {
         struct Client: Decodable {
             let endpointID: String
             let admittedUntil: Int
+            /// Only the JSON `true` counts; anything else, or an instance
+            /// from before the field, is false.
+            let lasting: Bool
+            let signIn: String?
 
             enum CodingKeys: String, CodingKey {
                 case endpointID = "endpoint_id"
                 case admittedUntil = "admitted_until"
+                case lasting
+                case signIn = "sign_in"
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                endpointID = try container.decode(String.self, forKey: .endpointID)
+                admittedUntil = try container.decode(Int.self, forKey: .admittedUntil)
+                lasting = (try? container.decode(Bool.self, forKey: .lasting)) ?? false
+                signIn = try? container.decode(String.self, forKey: .signIn)
             }
         }
 

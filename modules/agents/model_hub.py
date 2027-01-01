@@ -95,7 +95,7 @@ def _replayed_reasoning(source: ModelHubSourceConfig, *, to_relays: bool) -> Lit
     A relay passes on what the model behind it said. DeepSeek and GLM return their thoughts
     as ``reasoning_text`` and can refuse the next step of a tool loop without them. Nothing is
     sent to a relay that returned none, and never another Source's or model's thoughts.
-    The engine of an Avibe before this one refuses the list: ``to_relays`` is false while it still serves.
+    An engine older than this Avibe's own refuses the list: ``to_relays`` is false while one serves.
     """
     declared = responses_reasoning_shape(source.vendor, source.base_url)
     if declared:
@@ -681,7 +681,8 @@ def hold_refused_input(context: Any, *, fixed_in_models: bool = True) -> None:
 
     if context is not None:
         mark_prewrite_recovery_required(
-            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON
+            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON,
+            until_a_model=fixed_in_models,
         )
 
 
@@ -696,7 +697,7 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
 
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
-        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
+        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}", until_a_model=True)
     elif error.supply_state == "interrupted" and said_in_a_topic(context):
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
@@ -1537,7 +1538,7 @@ class ModelHubRuntimeRouter:
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             responses_reasoning=(
-                _replayed_reasoning(source, to_relays=not getattr(self.service.adapter, "predecessor_serves", False))
+                _replayed_reasoning(source, to_relays=not getattr(self.service.adapter, "older_engine_serves", False))
                 if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
             ),
             supports_images=(

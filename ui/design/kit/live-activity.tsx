@@ -2,9 +2,10 @@
 // Island and the Live Activity are drawn by iOS from the `AvibeLiveActivity` extension; this kit mocks
 // them with product tokens so the states and words can be reviewed. Only the in-App chip is Web UI.
 //
-// What a card shows (owner decision 2026-11-20): the Avibe mark, the session title, the Agent's display
-// name, one of five states, and times. Never message text, tool names, file paths, or the instance name.
-// The title and name are written on the phone when tracking starts; pushes carry only the state.
+// What a card shows: the Avibe mark (or a partner's own face), the Agent's display name, one of
+// five states, and times (omitted for partners). Never chat titles, message text, tool names, file
+// paths, or the instance name. The name is written on the phone when tracking starts; pushes carry
+// only the state.
 //
 // A partner's card (proposed 2026-12-25) says one thing: the partner is at work. That is a fact about the
 // partner, not about one answer, so its card has no clock and no total, names the partner alone, and is
@@ -113,16 +114,15 @@ const statusTone = (a: TurnActivity) =>
           ? 'text-muted'
           : 'text-mint-ink';
 
-/** Title, Agent and state, as the card and the expanded island share them. A Bot's session has no
- *  title, so its Agent name takes the first line. */
+/** Agent name and state, as the card and the expanded island share them. New cards never carry
+ *  a chat title on the Lock Screen. */
 function Heading({ activity, onBlack = false }: { activity: TurnActivity; onBlack?: boolean }) {
   const copy = useTurnCopy()(activity);
   const muted = onBlack ? 'text-island-foreground/60' : 'text-muted';
   const tone = onBlack && (activity.staleSince || activity.phase === 'stopped') ? 'text-island-foreground/60' : statusTone(activity);
   return (
     <div className="min-w-0 flex-1">
-      <div className="truncate text-base font-semibold leading-5">{activity.title ?? activity.agent}</div>
-      {activity.title && <div className={clsx('truncate text-sm leading-5', muted)}>{activity.agent}</div>}
+      <div className="truncate text-base font-semibold leading-5">{activity.agent}</div>
       <div className="mt-1 flex items-start gap-1.5 text-sm leading-5">
         <Glyph phase={activity.phase} stale={Boolean(activity.staleSince)} className={clsx('mt-0.5 size-3.5 shrink-0', onBlack && activity.staleSince && 'text-island-foreground/60')} />
         <span className="min-w-0 truncate">
@@ -134,7 +134,7 @@ function Heading({ activity, onBlack = false }: { activity: TurnActivity; onBlac
   );
 }
 
-/** The Lock Screen card: mark, title, Agent, state, time. */
+/** The Lock Screen card: mark or partner face, Agent name, state, and (for temporary Agents) time. */
 export function LiveActivityCard({ activity }: { activity: TurnActivity }) {
   const running = activity.phase === 'working' || activity.phase === 'needsYou';
   return (

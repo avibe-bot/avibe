@@ -245,13 +245,20 @@ def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monk
 @pytest.mark.parametrize('source,enabled,suppressed', [
     ('new', True, False), ('plain', True, False), ('sealed', True, False),
     ('sealed', True, True), ('sealed', False, False),
+    ('new', True, 'refused'), ('plain', True, 'refused'), ('sealed', True, 'refused'),
 ])
-def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, source, enabled, suppressed):
+def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, caplog, source, enabled, suppressed):
+    caplog.set_level('INFO', logger='vibe.remote_access')
     if source == 'sealed':
         seal(paired)
     elif source == 'new':
         V2Config.default().save()
-    if suppressed:
+    sealing = api.avault_system_seal
+    if suppressed == 'refused':  # For example a folder on Windows whose access rights avault may not set.
+        def refused(*_, **__):
+            raise api.AvaultError('new-instance-secret')
+        monkeypatch.setattr(api, 'avault_system_seal', refused)
+    elif suppressed:
         monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: {})
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
@@ -263,6 +270,21 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, so
     monkeypatch.setattr(remote, 'status', lambda *a, **kw: {'ok': True, 'running': True, 'paired': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     result = remote.pair('vrp_test', 'https://backend.test')
+    if suppressed == 'refused' and source != 'sealed':
+        assert result['ok'] and not remote._pending_pairing_path().exists()
+        cloud = V2Config.load().remote_access.vibe_cloud
+        assert cloud.instance_secret == 'new-instance-secret' and not cloud.has_sealed_credentials()
+        said = [r for r in caplog.records if 'could not be sealed' in r.getMessage()]
+        assert [r.levelname for r in said] == ['INFO'] and 'new-instance-secret' not in caplog.text
+        # Once sealing works, the service does the rest by itself.
+        from vibe import runtime
+        monkeypatch.setattr(api, 'avault_system_seal', sealing)
+        monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
+        assert system.maintain_config_credentials()
+        assert V2Config.load().remote_access.vibe_cloud.has_sealed_credentials()
+        assert system.require_remote_access(V2Config.load()).instance_secret == 'new-instance-secret'
+        assert 'new-instance-secret' not in paths.get_config_path().read_text()
+        return
     if enabled and suppressed:
         assert not result['ok'] and result['pairing']['recoverable']
         assert remote._pending_pairing_path().exists()
@@ -284,7 +306,12 @@ async def test_confirm_damaged_reset_is_loopback_browser_only_and_clears_envelop
     from vibe import ui_server, direct_certificates, upgrade
     from storage.importer import ensure_sqlite_state
     ensure_sqlite_state()
+    from vibe import tunnel_renewal
+    monkeypatch.setattr(tunnel_renewal, 'ENABLED', True)
     cloud = seal(paired).remote_access.vibe_cloud
+    # A reset cannot depend on opening this journal with the damaged key.
+    journal = system.remote_key_home() / 'renewal.json'
+    journal.write_bytes(b'{')
     files = [custody[0].path(f.key, getattr(cloud, f.field + '_generation')) for f in system.REMOTE_FIELDS]
     files[0].unlink()
     monkeypatch.setattr(remote, 'stop', lambda *a: {'ok': True})
@@ -306,7 +333,7 @@ async def test_confirm_damaged_reset_is_loopback_browser_only_and_clears_envelop
         response = await client.post(route, json=data)
         assert response.status_code == 202, response.text
         assert not V2Config.load().remote_access.vibe_cloud.has_any_credential(), response.text
-        assert all(not f.exists() for f in files)
+        assert all(not f.exists() for f in files) and not journal.exists()
         assert (await client.post(route, json=data)).status_code != 202
 
 
@@ -344,6 +371,23 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
     assert health['state'] == health['remote_access'] == 'needs_mac_approval'
     assert health['affected_platforms'] == []
     assert health['platform_state'] == 'outside_gui_session' and health['platform_affected'] == ['discord']
+
+
+def test_health_forgets_the_damage_once_the_binding_was_made_again(paired):
+    """The service keeps running while the page's process signs in again and puts new credentials in place."""
+    config = seal(paired)
+    tunnel = system.SystemSecretStore().path(system.REMOTE_FIELDS[0].key, getattr(
+        config.remote_access.vibe_cloud, system.REMOTE_FIELDS[0].field + '_generation'))
+    tunnel.unlink()
+    system.invalidate_remote_access_cache()
+    started = system.controller_config(V2Config.load()).system_credentials
+    assert started.remote_access == 'needs_reentry'
+    assert system.controller_health(started)['remote_access'] == 'needs_reentry'
+    seal(paired)  # The new credentials; this process has not opened them.
+    assert system._remote_key(V2Config.load().remote_access.vibe_cloud) not in system._cache
+    said = system.controller_health(started)
+    assert said.get('remote_access', 'ok') == 'ok' and not said.get('remote_access_since')
+    assert system.remote_health(said)['remote_access'] == 'ok'
 
 
 def test_auto_migration_release_gate_atomic_and_fenced(paired, monkeypatch):
@@ -461,6 +505,25 @@ def sign_in(config, secret):
     return remote._encode_session_cookie(secret, {
         'email': 'owner@example.com', 'sub': 'owner', 'instance_id': config.remote_access.vibe_cloud.instance_id,
         'iat': now, 'exp': now + 3600, 'auth_time': now, 'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
+
+
+def test_cut_follows_sealed_pairing_through_unrelated_rotation(paired, monkeypatch):
+    from vibe import binding_cut, binding_health
+
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    config = seal(paired)
+    for ending in (True, False):
+        before = binding_health.before_question()
+        # A different session generation is published while the question is in flight.
+        system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+            {system._SESSION_KEY: 'fixture-session-' + str(ending)})
+        system.invalidate_remote_access_cache()
+        binding_health.observe_answer(config, before, ending=ending)
+        config = V2Config.load()
+        assert binding_health.member_push_held(config) is ending
+        with monkeypatch.context() as guard:
+            guard.setattr(system, 'resolve_remote_access', lambda *_: pytest.fail('reopened credentials'))
+            assert binding_cut.held() is ending
 
 
 def test_a_signing_key_of_its_own_renames_nothing(paired, monkeypatch):

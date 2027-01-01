@@ -529,6 +529,84 @@ final class DirectRendezvousTests: XCTestCase {
         data(readyObject())
     }
 
+    // MARK: A lasting admission
+
+    private func offer(client fields: [String: Any]) throws -> DirectRendezvousOffer {
+        var object = readyObject()
+        var clientObject = try XCTUnwrap(object["client"] as? [String: Any])
+        clientObject.merge(fields) { _, new in new }
+        object["client"] = clientObject
+        guard case .ready(let offer) = try DirectRendezvous.answer(from: data(object), expecting: expectation) else {
+            throw DirectRendezvousRejection.malformed
+        }
+        return offer
+    }
+
+    /// Lasting only on the instance's own JSON `true`, and only with a
+    /// well-formed tag of the sign-in: without one nothing may be remembered.
+    func testAnAnswerIsLastingOnlyOnTheInstancesTrueWithASignInTag() throws {
+        let tag = String(repeating: "1f", count: 16)
+        let lasting = try offer(client: ["lasting": true, "sign_in": tag])
+        XCTAssertTrue(lasting.isLasting)
+        XCTAssertEqual(lasting.signIn, tag)
+        // An instance from before the field, and every other value, is not lasting, and is still an answer.
+        for fields: [String: Any] in [
+            [:], ["sign_in": tag], ["lasting": false, "sign_in": tag], ["lasting": "true", "sign_in": tag],
+            ["lasting": 1, "sign_in": tag], ["lasting": true], ["lasting": true, "sign_in": 7],
+            ["lasting": true, "sign_in": "1F" + String(repeating: "1f", count: 15)],
+            ["lasting": true, "sign_in": String(repeating: "1f", count: 15)],
+            ["lasting": true, "sign_in": String(repeating: "1f", count: 17)],
+        ] {
+            let plain = try offer(client: fields)
+            XCTAssertFalse(plain.isLasting, "\(fields)")
+            XCTAssertEqual(plain.lifetimeSeconds, 300)
+        }
+        XCTAssertEqual(try offer(client: ["sign_in": tag]).signIn, tag)
+        XCTAssertNil(try offer(client: ["lasting": true, "sign_in": "not a tag"]).signIn)
+    }
+
+    func testTheRequestAsksForALastingAdmissionAndCarriesTheWordsOfFailedDials() {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, lasting: true, listenerFaults: []),
+            head + ",\"lasting\":true}"
+        )
+        let rows = (0..<10).map { "{\"word\":\"no_answer\",\"from\":\"answer\",\"count\":\($0 + 1)}" }
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, dialFaults: rows, listenerFaults: []),
+            head + ",\"dial_faults\":[" + rows.prefix(8).joined(separator: ",") + "]}"
+        )
+    }
+
+    func testTheRequestCarriesWhatTheReturnsFromMemoryConsistedOf() {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let row = DirectMemoryReturn(askedMs: 3, answeredMs: 1180, dialledMs: 95, carriedMs: 1184, word: .yes)
+        XCTAssertEqual(
+            row.json,
+            "{\"asked_ms\":3,\"answered_ms\":1180,\"dialled_ms\":95,\"carried_ms\":1184,\"word\":\"yes\"}"
+        )
+        // What did not happen is -1, and no number leaves the instance's bounds.
+        let odd = DirectMemoryReturn(askedMs: 2, answeredMs: -1, dialledMs: -7, carriedMs: 9_000_000, word: .answer)
+        XCTAssertEqual(
+            odd.json,
+            "{\"asked_ms\":2,\"answered_ms\":-1,\"dialled_ms\":-1,\"carried_ms\":600000,\"word\":\"answer\"}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, memoryReturns: [row.json, odd.json], listenerFaults: []),
+            head + ",\"memory_returns\":[" + row.json + "," + odd.json + "]}"
+        )
+        // The newest eight are kept, and a row recorded while a request was on its way stays.
+        let returns = DirectMemoryReturns()
+        for index in 0..<10 {
+            returns.record(DirectMemoryReturn(askedMs: index, answeredMs: 1, dialledMs: 1, carriedMs: 1, word: .yes))
+        }
+        let carried = returns.pending
+        XCTAssertEqual(carried.map(\.askedMs), Array(2..<10))
+        returns.record(odd)
+        returns.answered(carried)
+        XCTAssertEqual(returns.pending, [odd])
+    }
+
     // MARK: The listener's failures
 
     private func failure(

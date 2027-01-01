@@ -250,6 +250,7 @@ def create_app(
 
     # Loaded with the service, not at the first hand-over: one that follows an
     # in-place upgrade would otherwise import the new release's module here.
+    from core.program_layer import SEALED, sealed_loader
     from vibe import restart_supervisor
 
     mark_controller_process()
@@ -1134,6 +1135,8 @@ def create_app(
         if runtime_id is not None:
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
+        if (loader := sealed_loader()) is not None:
+            payload["program"] = loader.active or SEALED  # A restart that changes the program asks which one answers.
         return payload
 
     @app.post("/internal/restart/drain")
@@ -2655,13 +2658,6 @@ def create_app(
 
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
-
-    @app.post("/internal/session-digest")
-    async def _session_digest(request: Request) -> Any:
-        from core.handlers.session_digest import handle
-
-        data = await request.json()
-        return await handle(controller, data) if isinstance(data, dict) else {"ok": False, "code": "invalid_payload"}
 
     @app.post("/internal/context-rewrite")
     async def _context_rewrite(request: Request) -> Any:

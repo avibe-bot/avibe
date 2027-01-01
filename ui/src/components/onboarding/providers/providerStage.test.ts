@@ -30,6 +30,8 @@ import {
   providerSlots,
   providerSummary,
   reconcileSelection,
+  scanHasSilentFolder,
+  scanSilentProjects,
   slotSelected,
   sourceCheckKey,
   toggleSlotSelection,
@@ -622,6 +624,56 @@ describe('reconcileSelection', () => {
 
   it('empties the selection when the scan itself is gone', () => {
     expect(reconcileSelection({ scan: null, selectedBackends: ['codex'] }, null)).toEqual([]);
+  });
+
+  it('keeps an earlier tick when a non-blocking silent project marker appears or recovers', () => {
+    const silentCodex = row({
+      id: 'mig_codex_silent',
+      backend: 'codex',
+      proposed_action: 'reauth',
+      selected: false,
+      config_blocker: false,
+      notes_key: 'settings.models.migration.blocked.silent',
+    });
+    const silentClaude = row({
+      id: 'mig_claude_silent',
+      backend: 'claude',
+      vendor: 'anthropic',
+      proposed_action: 'reauth',
+      selected: false,
+      config_blocker: false,
+      notes_key: 'settings.models.migration.blocked.silent',
+    });
+    const whileSilent = {
+      items: [row({ id: 'mig_1', backend: 'codex' }), silentCodex, silentClaude],
+      silent_projects: ['Archive'],
+    };
+    const recovered = {
+      items: [
+        row({ id: 'mig_1', backend: 'codex' }),
+        row({ id: 'mig_recovered_claude', backend: 'claude', vendor: 'anthropic' }),
+      ],
+      silent_projects: [],
+    };
+    expect(scanSilentProjects(whileSilent)).toEqual(['Archive']);
+    expect(scanHasSilentFolder(whileSilent)).toBe(true);
+    expect(scanHasSilentFolder(recovered)).toBe(false);
+    // Earlier tick on codex stays intact; the recovered project's claude key is never auto-ticked.
+    expect(reconcileSelection({ scan: recovered, selectedBackends: ['codex'] }, whileSilent))
+      .toEqual(['codex']);
+    // Going from whole -> silent keeps the tick too.
+    expect(reconcileSelection({ scan: whileSilent, selectedBackends: ['codex'] }, scanOf(row({ id: 'mig_1', backend: 'codex' }))))
+      .toEqual(['codex']);
+    // If the recovered project brings a NEW key under the already-ticked backend, it goes back for review.
+    const recoveredSameBackend = {
+      items: [
+        row({ id: 'mig_1', backend: 'codex' }),
+        row({ id: 'mig_2', backend: 'codex' }),
+      ],
+      silent_projects: [],
+    };
+    expect(reconcileSelection({ scan: recoveredSameBackend, selectedBackends: ['codex'] }, whileSilent))
+      .toEqual([]);
   });
 });
 

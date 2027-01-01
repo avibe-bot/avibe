@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from core.message_context import resolve_context_platform
-from core.prompt_registry import FAMILY_SECTIONS, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
+from core.prompt_registry import FAMILY_SECTIONS, GPT_CHECKPOINT, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
 from modules.im import MessageContext
 
 logger = logging.getLogger(__name__)
@@ -380,15 +380,6 @@ def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) 
     return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, target))
 
 
-_OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
-
-
-def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    if _OWN_STATUS not in block.text:
-        raise ValueError("harness-agents missing the words about the own status")
-    return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
-
-
 #: The blocks of our own that show a command with words on its standard input.
 _WITH_COMMANDS = ("base-capabilities-body", "harness-agents-prompt")
 
@@ -430,7 +421,7 @@ def build_system_prompt_blocks(
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
     ``names_topics``: what a topic is called is among the mentions, for every Session alike.
-    ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
+    ``slip``: its final message is a slip for the system.
     """
 
     if isinstance(bot, dict):
@@ -471,7 +462,11 @@ def build_system_prompt_blocks(
         from vibe.models_dev_catalog import model_vendor
 
         if section := FAMILY_SECTIONS.get(model_vendor(model) or ""):
-            blocks.append(render_prompt_block(section))
+            block = render_prompt_block(section)
+            if slip and backend == "vibey" and section == FAMILY_SECTIONS["openai"]:  # Another program condenses by itself.
+                text = block.text.rstrip("\n")
+                block = RenderedPromptBlock(block.module_id, f"{text} {GPT_CHECKPOINT}{block.text[len(text):]}")
+            blocks.append(block)
     if bot is not None:
         blocks.extend(_bot_blocks(bot))
     if context is not None and backend != "vibey":
@@ -500,8 +495,6 @@ def build_system_prompt_blocks(
                 enabled_agents_rows=agent_rows,
                 own_work="" if bot is not None else _OWN_WORK,
             )
-            if slip:
-                block = _without_own_status(block)
             blocks.append(
                 _with_mentions(
                     block,

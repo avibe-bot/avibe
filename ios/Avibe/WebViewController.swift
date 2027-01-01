@@ -342,6 +342,7 @@ final class WebViewFactory {
     private let deviceDescription: () -> [String: Any]?
     private let healthBindingTicket: @MainActor () async -> String?
     private let directStatus: DirectStatusProvider?
+    private let networkStatus: NetworkStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
     private let directPageDiagnostics: DirectPageDiagnosticsProvider?
@@ -391,6 +392,7 @@ final class WebViewFactory {
         deviceDescription: deviceDescription,
         healthBindingTicket: healthBindingTicket,
         directStatus: directStatus,
+        networkStatus: networkStatus,
         directHandover: directHandover,
         directPreference: directPreference,
         directPageDiagnostics: directPageDiagnostics,
@@ -471,6 +473,7 @@ final class WebViewFactory {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -514,6 +517,7 @@ final class WebViewFactory {
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -896,6 +900,7 @@ final class WebViewController: UIViewController {
     private let deviceDescription: () -> [String: Any]?
     private let healthBindingTicket: @MainActor () async -> String?
     private let directStatus: DirectStatusProvider?
+    private let networkStatus: NetworkStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
     private let directPageDiagnostics: DirectPageDiagnosticsProvider?
@@ -1028,6 +1033,14 @@ final class WebViewController: UIViewController {
                 return await self.healthBindingTicket()
             },
             directStatus: directStatus,
+            networkStatus: networkStatus.map { provider in
+                { [weak self] origin in
+                    guard let self, !self.isInvalidatedForAccountTransition else { return nil }
+                    let status = await provider(origin)
+                    guard !self.isInvalidatedForAccountTransition else { return nil }
+                    return status
+                }
+            },
             directHandover: directHandover,
             directPreference: directPreference,
             directPageDiagnostics: directPageDiagnostics,
@@ -1223,6 +1236,7 @@ final class WebViewController: UIViewController {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -1274,6 +1288,7 @@ final class WebViewController: UIViewController {
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -1506,7 +1521,7 @@ final class WebViewController: UIViewController {
     /// Only while the view shows the instance's own document: a sign-in page
     /// (or anything else the primary view may show) is never replaced; the
     /// return to the instance is a fresh load anyway.
-    func reloadInstancePage() {
+    func reloadInstancePage(reason: DirectPathUse.PageLoadReason = .cutWhileLoading) {
         guard
             !isInvalidatedForAccountTransition,
             let webView = retainedWebView,
@@ -1516,7 +1531,7 @@ final class WebViewController: UIViewController {
             return
         }
         directInstanceLoad?()
-        startTaggedLoad(.cutWhileLoading) {
+        startTaggedLoad(reason) {
             webView.load(URLRequest(url: url))
         }
     }
@@ -1733,11 +1748,15 @@ final class WebViewController: UIViewController {
             return
         }
         liveDocumentHeaders = nil
+        let epoch = pageCache.epoch()
         Task { @MainActor [weak self, weak webView] in
             guard let webView, let self else { return }
             let result = try? await self.fetchOwnResponse(in: webView)
             guard
                 !self.isInvalidatedForAccountTransition,
+                // The stored pages were removed while this capture was
+                // under way: what it fetched is of before, and is not kept.
+                pageCache.epoch() == epoch,
                 let result,
                 let page = RuntimePageCapture.capture(
                     url: self.instanceOrigin.url,
@@ -1915,6 +1934,26 @@ final class WebViewController: UIViewController {
             }));
             """
         )
+    }
+
+    /// `network.changed` to this instance's documents: `expensive` or
+    /// `constrained` changed while the App is in front or on returning to the
+    /// front.
+    func deliverNetworkChanged(_ status: NetworkStatus) {
+        guard
+            !isInvalidatedForAccountTransition,
+            let script = status.eventScript(for: instanceOrigin)
+        else {
+            return
+        }
+        let webViews = [retainedWebView].compactMap { $0 }
+            + popupRecords.values.map(\.webView)
+        for webView in webViews
+        where webView.url.flatMap({
+            WebOrigin(url: $0, requiresHTTPS: false)
+        }) == instanceOrigin {
+            webView.evaluateJavaScript(script)
+        }
     }
 
     /// `direct.preferenceChanged` to this instance's documents: the App

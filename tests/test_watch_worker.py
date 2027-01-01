@@ -268,6 +268,33 @@ def test_posix_watch_worker_survives_term_until_waiter_exits(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process group contract")
+def test_group_drain_needs_only_pids_and_rechecks_after_a_failed_listing(monkeypatch) -> None:
+    leader = os.getpid()
+    group = os.getpgrp()
+    anchor, vanished, unrelated, child = range(leader + 1, leader + 5)
+    snapshots = iter([None, [leader, anchor, vanished, unrelated, child], [leader, anchor, unrelated]])
+
+    def pids():
+        snapshot = next(snapshots)
+        if snapshot is None:
+            raise OSError("listing unavailable")
+        return snapshot
+
+    def pgid(pid):
+        assert pid not in (leader, anchor)
+        if pid == vanished:
+            raise ProcessLookupError
+        return group if pid == child else group + 1
+
+    monkeypatch.setattr(psutil, "pids", pids)
+    monkeypatch.setattr(psutil, "process_iter", lambda *_: pytest.fail("hydrated unrelated processes"))
+    monkeypatch.setattr(os, "getpgid", pgid)
+    assert watch_worker._posix_process_group_has_other_members(anchor)  # cannot prove exit
+    assert watch_worker._posix_process_group_has_other_members(anchor)  # child still in group
+    assert not watch_worker._posix_process_group_has_other_members(anchor)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group contract")
 def test_posix_watch_worker_waits_for_descendant_after_command_root_exits() -> None:
     child_script = (
         "import subprocess,sys; "

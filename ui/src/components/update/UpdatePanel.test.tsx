@@ -2,15 +2,15 @@
 // ui/design: update/instance-and-app. The owner updated this computer's desktop app while meaning to update
 // the instance it showed: one panel, one "Update", nothing saying whose. With two subjects in the panel,
 // each version, state and button must say whose it is.
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdateSubjectSection } from './UpdatePanel';
-import { modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
-import type { UpdateSnapshot } from './types';
+import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime, withProgramLayer } from './updatePanelModel';
+import type { ProgramLayerStatus, UpdateSnapshot } from './types';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
@@ -637,6 +637,451 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offl
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={newer} actions={{ update: { run: () => {} } }} /></I18nextProvider>);
     expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
     expect(screen.getByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});
+
+it('renders Python version requirement guidance with static copyable commands for posix/powershell and reason-only for RC/unverified', async () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+  const execCommand = vi.fn<(commandId: string) => boolean>().mockReturnValue(true);
+  // Isolate both native and fallback clipboard paths so tests never touch host clipboard.
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  Object.defineProperty(document, 'execCommand', { configurable: true, writable: true, value: execCommand });
+
+  const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
+  const update = vi.fn();
+  const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
+  const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'";
+  const powershellCommand = 'irm https://avibe.bot/install.ps1 | iex';
+  const zhPosixRestartWarning = '运行后 Avibe 会重启一次，正在做的事会断一下。';
+  const enPosixRestartWarning = 'This restarts Avibe once and briefly interrupts your tasks.';
+
+  try {
+    // Chinese POSIX: exact approved copy, copyable POSIX --restart command, POSIX-only restart warning, small venv hint, no Retry/Update or data promise.
+    await i18n.changeLanguage('zh');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhPosix = screen.getByRole('alert');
+    expect(zhPosix.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.12 或以上，这里的 Avibe 用的是 3.10，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：',
+    );
+    expect(zhPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(zhPosix).getByText(zhPosixRestartWarning)).toBeTruthy();
+    expect(within(zhPosix).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
+    expect(screen.queryByText(zh.update.failure.install.title)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    expect(zhPosix.textContent).not.toMatch(/设置|数据|保留/);
+
+    fireEvent.click(within(zhPosix).getByRole('button', { name: zh.common.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(posixCommand));
+    expect(await within(zhPosix).findByRole('button', { name: zh.common.copied })).toBeTruthy();
+    cleanup();
+
+    // Chinese PowerShell: explicitly names PowerShell, dynamic versions, official PowerShell command, no restart warning.
+    writeText.mockClear();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.9', minimum: '3.13', installer: 'powershell' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhPs = screen.getByRole('alert');
+    expect(zhPs.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.13 或以上，这里的 Avibe 用的是 3.9，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：',
+    );
+    expect(zhPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(zhPs).queryByText(zhPosixRestartWarning)).toBeNull();
+    expect(zhPs.textContent).not.toContain('重启');
+    expect(within(zhPs).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
+    fireEvent.click(within(zhPs).getByRole('button', { name: zh.common.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(powershellCommand));
+    cleanup();
+
+    // Chinese RC/custom/unverified (installer: null): reason and still-usable sentence only; no command, restart warning, Copy, or venv hint.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: null },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhRc = screen.getByRole('alert');
+    expect(zhRc.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.12 或以上，这里的 Avibe 用的是 3.10，所以没有更新。现在这一版照常能用。',
+    );
+    expect(zhRc.querySelector('code')).toBeNull();
+    expect(within(zhRc).queryByRole('button', { name: zh.common.copy })).toBeNull();
+    expect(within(zhRc).queryByText(zhPosixRestartWarning)).toBeNull();
+    expect(within(zhRc).queryByText('如果你在虚拟环境里，先退出它。')).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
+    cleanup();
+
+    // English POSIX, PowerShell (explicitly named, no restart claim), RC (reason only), and inline copy-failed fallback.
+    await i18n.changeLanguage('en');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enPosix = screen.getByRole('alert');
+    expect(enPosix.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
+    );
+    expect(enPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(enPosix).getByText(enPosixRestartWarning)).toBeTruthy();
+    expect(within(enPosix).getByText("If you're in a virtual environment, deactivate it first.")).toBeTruthy();
+    expect(enPosix.textContent).not.toMatch(/settings|data|kept|preserved/i);
+
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    execCommand.mockReturnValueOnce(false);
+    fireEvent.click(within(enPosix).getByRole('button', { name: en.common.copy }));
+    expect(await within(enPosix).findByText(en.common.copyFailed)).toBeTruthy();
+    cleanup();
+
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'powershell' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enPs = screen.getByRole('alert');
+    expect(enPs.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
+    );
+    expect(enPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(enPs).queryByText(enPosixRestartWarning)).toBeNull();
+    expect(enPs.textContent).not.toMatch(/restart/i);
+    cleanup();
+
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: null },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enRc = screen.getByRole('alert');
+    expect(enRc.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works.",
+    );
+    expect(enRc.querySelector('code')).toBeNull();
+    expect(within(enRc).queryByRole('button', { name: en.common.copy })).toBeNull();
+    expect(within(enRc).queryByText(enPosixRestartWarning)).toBeNull();
+    expect(within(enRc).queryByText("If you're in a virtual environment, deactivate it first.")).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+    if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+    else delete (document as { execCommand?: unknown }).execCommand;
+  }
+});
+
+it('renders all program layer states in en and zh, and changes nothing when program_layer is absent', async () => {
+  const quiet = { requesting: false, error: null, timedOut: false, disconnected: false };
+  const relay = (info: Partial<UpdateSnapshot> = {}) => modelFromDesktopRelay({
+    current: '3.3.0rc11',
+    latest: null,
+    has_update: false,
+    error: null,
+    managed_by: 'desktop',
+    phase: 'current',
+    desktop_version: '3.3.0rc11',
+    prereleases: true,
+    auto_update: false,
+    checked_at: CHECKED,
+    host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+    ...info,
+  }, quiet, 'this-desktop');
+
+  const layer = (patch: Partial<ProgramLayerStatus> = {}): ProgramLayerStatus => ({
+    active: null,
+    sealed_version: '3.3.0rc11',
+    ready: null,
+    left: null,
+    change: null,
+    ...patch,
+  });
+
+  const view = (patch: Partial<{
+    layerOffered: boolean;
+    requesting: boolean;
+    error: string | null;
+    waiting: boolean;
+    fromVersion: string | null;
+    timedOut: boolean;
+    followTimedOut: boolean;
+  }> = {}) => ({
+    layerOffered: false,
+    requesting: false,
+    error: null,
+    waiting: false,
+    fromVersion: null,
+    timedOut: false,
+    followTimedOut: false,
+    ...patch,
+  });
+
+  try {
+    // Absent program_layer: identical to existing panel, and Row keeps items-center without flex-wrap (finding 9).
+    const withoutLayer = withProgramLayer(
+      relay({ phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      undefined,
+      '3.3.0rc11',
+      view(),
+    );
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={withoutLayer} actions={{ update: { run: () => {} } }} />
+    </I18nextProvider>);
+    expect(screen.getByText('3.3.0rc11')).toBeTruthy();
+    expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
+    const nonLayerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
+    expect(nonLayerOfferedRow.className).toContain('items-center');
+    expect(nonLayerOfferedRow.className).not.toContain('items-start');
+    expect(nonLayerOfferedRow.lastElementChild?.className).not.toContain('flex-wrap');
+    cleanup();
+
+    // Points 1 & 2: running a layer with a newer ready layer (singular 1 change + 1 touch).
+    const update = vi.fn();
+    const readyOne = withProgramLayer(
+      relay({ current: '3.3.0rc11.post7301' }),
+      layer({
+        active: '7301-aaaa11112222',
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault'], changes: 1 },
+      }),
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
+    );
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={readyOne} actions={{ update: { run: update } }} />
+    </I18nextProvider>);
+    expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
+    const layerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
+    expect(layerOfferedRow.className).toContain('items-start');
+    expect(layerOfferedRow.lastElementChild?.className).toContain('flex-wrap');
+    const compareLink = screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ });
+    expect(compareLink.getAttribute('href')).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
+    expect(screen.getByText(en.update.status.available)).toBeTruthy();
+    expect(screen.getByText(
+      '1 change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the Vault. The database is backed up first.',
+    )).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
+    expect(update).toHaveBeenCalledOnce();
+    cleanup();
+
+    // Non-manager (no actions.update): no Update button appears.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={readyOne} actions={{}} />
+    </I18nextProvider>);
+    expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+    cleanup();
+
+    // Point 2 plural (4 changes, 2 touches) in en and zh.
+    const readyFour = withProgramLayer(
+      relay(),
+      layer({
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault', 'sign-in'], changes: 4 },
+      }),
+      '3.3.0rc11',
+      view({ layerOffered: true }),
+    );
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} /></I18nextProvider>);
+    expect(screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ }).getAttribute('href'))
+      .toBe('https://github.com/avibe-bot/avibe/compare/gh-v3.3.0rc11...ecea7b1e0362');
+    expect(screen.getByText(
+      '4 changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the Vault and sign-in. The database is backed up first.',
+    )).toBeTruthy();
+    cleanup();
+
+    await i18n.changeLanguage('zh');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} />
+    </I18nextProvider>);
+    expect(screen.getByText(
+      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了保险库和登录，更新前会先备份数据库。',
+    )).toBeTruthy();
+    cleanup();
+
+    // 1 touch in zh.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={readyOne} actions={{ update: { run: () => {} } }} />
+    </I18nextProvider>);
+    expect(screen.getByText(
+      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了保险库，更新前会先备份数据库。',
+    )).toBeTruthy();
+    cleanup();
+
+    // Running a layer with nothing newer shows up to date and no footer buttons.
+    const runningCurrent = withProgramLayer(
+      relay({ current: '3.3.0rc11.post7301' }),
+      layer({ active: '7301-aaaa11112222' }),
+      '3.3.0rc11.post7301',
+      view(),
+    );
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={runningCurrent} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
+    expect(screen.getByText(zh.update.status.current)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    cleanup();
+
+    // Point 4: restarting hides Update; updated copy renders formatted version.
+    const restarting = withProgramLayer(
+      relay({ current: '3.3.0rc11.post7301' }),
+      layer({
+        active: '7301-aaaa11112222',
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 4 },
+        change: 'changing',
+      }),
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
+    );
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={restarting} actions={{ update: { run: () => {} } }} />
+    </I18nextProvider>);
+    expect(screen.getByText(zh.update.status.restarting)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    cleanup();
+
+    await i18n.changeLanguage('en');
+    const updatedLayer = withProgramLayer(
+      relay({ current: '3.3.0rc11.post7305' }),
+      layer({ active: '7305-ecea7b1e0362' }),
+      '3.3.0rc11.post7305',
+      view({ fromVersion: '3.3.0rc11' }),
+    );
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={updatedLayer} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText('Updated to 3.3.0rc11 · 7305')).toBeTruthy();
+    cleanup();
+
+    // Point 5: refusal errors map to existing failures, and disk_full keeps the Update button.
+    const gone = withProgramLayer(
+      relay(),
+      layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
+      '3.3.0rc11',
+      view({ layerOffered: true, error: 'no_update_available', fromVersion: '3.3.0rc11' }),
+    );
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={gone} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(en.update.failure.gone.title)).toBeTruthy();
+    cleanup();
+
+    const diskFull = withProgramLayer(
+      relay(),
+      layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
+      '3.3.0rc11',
+      view({ layerOffered: true, error: 'disk_full', fromVersion: '3.3.0rc11' }),
+    );
+    const retryAfterFreeSpace = vi.fn();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={diskFull} actions={{ update: { run: retryAfterFreeSpace } }} />
+    </I18nextProvider>);
+    expect(screen.getByText('Not enough free space to update')).toBeTruthy();
+    expect(screen.getByText("Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update.")).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
+    expect(retryAfterFreeSpace).toHaveBeenCalledOnce();
+    cleanup();
+
+    await i18n.changeLanguage('zh');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={diskFull} actions={{ update: { run: retryAfterFreeSpace } }} />
+    </I18nextProvider>);
+    expect(screen.getByText('电脑空间不够，先不更新')).toBeTruthy();
+    expect(screen.getByText('可用空间不到 10 GB，更新前没法备份数据库。腾出一些空间后再点「更新」。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: zh.update.action.update })).toBeTruthy();
+    cleanup();
+    await i18n.changeLanguage('en');
+
+    // Point 6 & finding 8a: left layer-failed and withdrawn with version and with version null in en and zh.
+    const leftCases: Array<[ProgramLayerStatus['left'], 'en' | 'zh', string]> = [
+      [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'en', "Avibe couldn't change to 3.3.0rc11 · 7303, so it went back to this version. No data was deleted."],
+      [{ version: null, why: 'failed' }, 'en', "Avibe couldn't change to the new version, so it went back to this version. No data was deleted."],
+      [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'en', 'Avibe 3.3.0rc11 · 7303 was withdrawn, so Avibe went back to this version. No data was deleted.'],
+      [{ version: null, why: 'withdrawn' }, 'en', 'The new version was withdrawn, so Avibe went back to this version. No data was deleted.'],
+      [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'zh', '没能换到 Avibe 3.3.0rc11 · 7303，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: null, why: 'failed' }, 'zh', '没能换到新版本，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'zh', 'Avibe 3.3.0rc11 · 7303 被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: null, why: 'withdrawn' }, 'zh', '新版本被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
+    ];
+    for (const [left, lng, expected] of leftCases) {
+      await i18n.changeLanguage(lng);
+      const m = withProgramLayer(relay(), layer({ left }), '3.3.0rc11', view());
+      render(<I18nextProvider i18n={i18n}><UpdatePanel model={m} actions={{}} /></I18nextProvider>);
+      expect(screen.getByRole('status').textContent).toBe(expected);
+      expect(screen.getByRole('status').className).toContain('border-gold');
+      cleanup();
+    }
+
+    // Point 7: newer desktop app beats ready layer and keeps release-notes link + app detail + Skip.
+    await i18n.changeLanguage('en');
+    const appNewer = withProgramLayer(
+      relay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      layer({
+        active: '7301-aaaa11112222',
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault'], changes: 4 },
+      }),
+      '3.3.0rc11.post7301',
+      view({ layerOffered: false }),
+    );
+    const skip = vi.fn();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={appNewer} actions={{ update: { run: () => {} }, skip: { run: skip } }} />
+    </I18nextProvider>);
+    expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
+    expect(screen.getByRole('link', { name: /3\.3\.0rc12/ }).getAttribute('href'))
+      .toBe('https://github.com/avibe-bot/avibe/releases/tag/gh-v3.3.0rc12');
+    fireEvent.click(screen.getByRole('button', { name: en.dashboard.skipUpdate }));
+    expect(skip).toHaveBeenCalledOnce();
   } finally {
     await i18n.changeLanguage('en');
     cleanup();

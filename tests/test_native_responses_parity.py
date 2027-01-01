@@ -57,7 +57,7 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
                 200, headers={"content-type": "application/x-ndjson"}, content=json.dumps(control).encode() + b"\n"
             )
         assert "x-avibe-responses-grant" not in packet.headers
-        assert packet.headers["x-avibe-responses-handback"] == "a" * 32
+        assert packet.headers.get("x-avibe-responses-handback") == ("a" * 32 if handoff else None)
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -67,7 +67,7 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         adapter = OpenAIResponsesAdapter(client=client, gateway=True)
         result = [event async for event in adapter.stream(req, CancelToken())][-1]
-    if handoff:
+    if handoff or disposition == "not_sent":  # Without an offer: the grant was stale.
         assert paths == ["/vibey/v1/responses/native", "/vibey/v1/responses"]
         assert bodies[1] == bodies[0]["request"] and "previous_response_id" not in bodies[1]
         assert isinstance(result, Done), result
@@ -76,10 +76,9 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
     else:
         assert paths == ["/vibey/v1/responses/native"]
         assert isinstance(result, ProviderError)
-        # Without a handback a request that was not sent belongs to somebody else. A lost answer is asked for again.
-        assert (result.retryable, result.continuable) == ((disposition != "not_sent",) * 2)
-        assert result.kind == ("invalid_request" if disposition == "not_sent" else "network")
-        assert (responses_native._parents.pop("session_handback", None) is responses_native._HTTP_NEXT) == result.retryable
+        # This call sends nothing more: an answer may have begun. The Turn asks again, over HTTP.
+        assert result.retryable and result.continuable and result.kind == "network"
+        assert responses_native._parents.pop("session_handback", None) is responses_native._HTTP_NEXT
 
 
 @pytest.mark.asyncio
@@ -198,7 +197,7 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
                 return current
 
             monkeypatch.setattr(native, "_witness", both_admitted)
-            assert sorted(await asyncio.gather(post(), post())) == [200, 400]
+            assert sorted(await asyncio.gather(post(), post())) == [200, 409]
             assert calls == [body["input"]]
         elif after_refusal == "settled":
             await settle(engine, hub.controller.model_hub_runtime, turn)
@@ -212,5 +211,5 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
             with engine.begin() as conn:
                 msg = deliveries.get_delivery(conn, "dlv_" + turn)["message_id"]
                 conn.execute(update(messages).where(messages.c.id == msg).values(author_id="different"))
-        assert await post() == 400
+        assert await post() == 409
         assert len(calls) == (after_refusal == "compete") and len(hub.frames) == 1

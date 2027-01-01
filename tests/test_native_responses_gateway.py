@@ -24,6 +24,7 @@ from storage.settings_service import upsert_scope
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_vibey_agent import NOW, _context, _insert_session, engine  # noqa: F401
+from vibe.model_hub_runtime import supervisor as supervisor_module
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -96,6 +97,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
                       relay=False):
     frames = []
     connections = []
+    monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", True)
     store = EngineStateStore(tmp / "engine-state")
     source = _source("src_native001", "Fixture")
     source.credential_ref = store.store_api_key("synthetic-only", vendor="openai", protocol="openai_responses")
@@ -603,16 +605,15 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 
 
 @pytest.mark.asyncio
-async def test_the_engine_of_the_version_before_is_never_offered_native(engine, tmp_path, monkeypatch):
+async def test_an_older_engine_is_never_offered_native(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch) as hub:
-        serving = {"runtime_version": "v0", "manifest_sha256": MANIFEST}
-        hub.supervisor._generation.document = lambda: serving
-        hub.supervisor.lifecycle = SimpleNamespace(predecessor=dict(serving))
+        hub.supervisor._generation.asset_release_tag, older = "the one in use", {"the one in use"}
+        hub.supervisor.lifecycle = SimpleNamespace(is_older=older.__contains__)
         result = await resolved_launch(hub, claim(engine, "session_old", "turn_old"))
         assert result.native_responses_refusal is NativeRefusal.NO_GENERATION
         assert result.pending_first_bind is result.native_responses_grant is None
         assert not hub.sockets and not hub.frames
-        hub.supervisor.lifecycle.predecessor = None  # The packaged engine has taken over.
+        older.clear()  # The packaged engine has taken over.
         assert (await launch(hub, claim(engine, "session_new", "turn_new"))).get("native_responses_grant")
         hub.supervisor.lifecycle = None
 

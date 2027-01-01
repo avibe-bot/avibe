@@ -29,13 +29,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-import shlex
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Collection, Mapping
 
 from core.citations import CitationSource
+from modules.agents.native_sessions.base import restart_step_name
 from modules.agents.native_sessions.codex import CodexNativeSessionProvider
 
 logger = logging.getLogger(__name__)
@@ -162,30 +162,8 @@ def completed_answer(thread_id: str, turn_id: str) -> str | None:
 def _step_name(item) -> str:
     """No shell fragments, URLs, option values or paths in the Harness line."""
     name = item["name"]
-    if not isinstance(name, str) or not name:
-        raise ValueError("missing tool name")
-    if name != "exec_command":
-        return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
-    raw = json.loads(item["arguments"])["cmd"]
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("invalid command")
-    if len(raw) > 4096:
-        return name
-    try:
-        lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|")
-        lexer.whitespace_split = True
-        command = list(lexer)
-    except ValueError:
-        return name
-    if command[:1] == ["cd"] and command[2:3] in (["&&"], [";"]):
-        command = command[3:]
-    for word in command:
-        if re.match(r"[a-zA-Z_]\w*=", word):
-            continue
-        # Even short, plain-looking positional arguments can be secrets.
-        executable = word.rsplit("/", 1)[-1]
-        return executable if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,23}", executable) else name
-    return name
+    raw = json.loads(item["arguments"])["cmd"] if name == "exec_command" else None
+    return restart_step_name(name, raw, shell=name == "exec_command")
 
 
 def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:

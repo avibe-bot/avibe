@@ -126,7 +126,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         from vibe.authorization import (
             AuthorizationContext,
             current_invocation_authority,
-            require_room_owner,
+            require_manager,
         )
 
         capture = cli._PARSER_CAPTURE.get() if env is None else None
@@ -145,7 +145,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         if not session:
             return False
         if authority is not None:
-            require_room_owner(authority)
+            require_manager(authority)
         config = V2Config.load(recover=False, persist_migrations=False)
         cloud = config.remote_access.vibe_cloud
         ctx = authority or AuthorizationContext()
@@ -969,9 +969,6 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     )
     if _JSON_OUTPUT.get():
         return 0
-    when_card = payload.get("when")
-    if isinstance(when_card, str) and when_card.strip():
-        print(f"{address.name}'s when: {_safe(when_card.strip())}")
     if line := _waiting_line(address.name, payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
     print_put_away(payload)

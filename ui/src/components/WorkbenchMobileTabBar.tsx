@@ -16,8 +16,7 @@ import { voiceConsentForPress } from '../lib/voiceConsent';
 import { loadVoiceContext, type VoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
-import { ApiError } from '../lib/apiClient/transport';
-import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../lib/voiceSendIdentity';
+import { sendVoiceTakeMessage } from '../lib/voiceSendIdentity';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
@@ -129,21 +128,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
   const open = () => navigate(botSessionPath({ session_id: mainSessionId }));
   const hold = useHoldToTalk({
-    send: async (text, metadata) => {
-      try {
-        await api.sendSessionMessage(mainSessionId, { text, metadata });
-        return true;
-      } catch (err) {
-        const clientId = typeof metadata.client_message_id === 'string' ? metadata.client_message_id : undefined;
-        if (clientId && err instanceof ApiError) {
-          if (isRetiredDuplicateReplay(err.status, err.body)) return true;
-          if (isCertainSendRefusal(err.status, err.body)) {
-            noteCertainSendRefusal(clientId);
-          }
-        }
-        return false;
-      }
-    },
+    send: (text, metadata) => sendVoiceTakeMessage(() => api.sendSessionMessage(mainSessionId, { text, metadata }), metadata),
     onTap: open,
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;

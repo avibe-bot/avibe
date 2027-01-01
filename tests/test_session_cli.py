@@ -452,6 +452,30 @@ def test_single_session_commands_need_a_caller_or_session_id(monkeypatch, tmp_pa
 
 
 
+@pytest.mark.parametrize("backend, answer, code", [
+    ("vibey", True, None), ("vibey", False, None), ("vibey", None, "not_running"), ("claude", True, "not_available"),
+])
+def test_condense_is_for_the_callers_own_running_vibey_turn(monkeypatch, tmp_path, capsys, backend, answer, code):
+    engine = _setup(monkeypatch, tmp_path)
+    _seed(engine, "sesaaa", backend=backend)
+    asked: list[str] = []
+    agents = {"vibey": SimpleNamespace(condense=lambda sid: (asked.append(sid), answer)[1])}
+    monkeypatch.setattr(lent, "session_turns", SimpleNamespace(controller=SimpleNamespace(agent_service=SimpleNamespace(agents=agents))))
+
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    status, payload = _run(cli.cmd_session_condense, ["session", "condense"], capsys)
+    assert (status, payload["code"], asked) == (1, "missing_caller_session", [])
+
+    monkeypatch.setenv("AVIBE_SESSION_ID", "sesaaa")
+    status, payload = _run(cli.cmd_session_condense, ["session", "condense"], capsys)
+    assert asked == (["sesaaa"] if backend == "vibey" else [])
+    if code:
+        assert (status, payload["code"]) == (1, code)
+    else:
+        assert status == 0
+        assert payload["message"] == ("Asked for. It happens before your next step; if it fails, you go on as before." if answer else "Nothing to do: this conversation is still short.")
+
+
 def test_get_archived_is_not_found(monkeypatch, tmp_path, capsys):
     engine = _setup(monkeypatch, tmp_path)
     _seed(engine, "sesarch", status="archived")

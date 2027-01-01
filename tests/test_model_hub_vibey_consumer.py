@@ -1443,11 +1443,11 @@ async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(
         endpoint = selection_from_hop(hop).endpoint
         # The official endpoint takes the form it declares; a relay gets its own thoughts back as a list.
         assert endpoint.responses_reasoning == ("parts" if relay else "part")
-        # Not while the engine of the Avibe before still serves: it refuses the list.
-        monkeypatch.setattr(service.adapter, "predecessor_serves", True, raising=False)
+        # Not while an older engine serves: it refuses the list.
+        monkeypatch.setattr(service.adapter, "older_engine_serves", True, raising=False)
         before = selection_from_hop(await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-before")).endpoint
         assert before.responses_reasoning == (None if relay else "part")
-        monkeypatch.setattr(service.adapter, "predecessor_serves", False)
+        monkeypatch.setattr(service.adapter, "older_engine_serves", False)
         request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAIResponsesAdapter(client, gateway=True)
@@ -2233,3 +2233,38 @@ async def test_offline_key_set_up_later_seeds_vibey_on_background_discovery_and_
     assert after_reconcile.agents["vibey"].sources.order == ["src_recseed001"]
     assert [m.id for m in after_reconcile.agents["vibey"].models] == ["chat-1"]
     assert announced2 == ["vibey"]
+
+
+def _unreadable_catalog():
+    raise RuntimeError("models.dev catalog is unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("catalog", "starts"), [
+    (dict, True),
+    (_unreadable_catalog, True),
+    # A copy that is here and knows none of them still starts Vibey on nothing.
+    (lambda: TOOL_CATALOG, False),
+])
+async def test_without_the_public_catalog_a_model_of_the_builtin_menus_starts_vibey(tmp_path, catalog, starts):
+    """A network that lets the provider through but not models.dev: the key was taken, and the partner had no model."""
+    service, store, announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    known = service._current_builtin_models("codex")[0]["id"]
+    service.models_dev_catalog = catalog
+    await service._commit_new_source_locked(_seed_source("src_nocatalog1", 1, vendor="custom", protocol="openai_responses"))
+    config = store.load()
+    service._source(config, "src_nocatalog1").models = [
+        ModelHubModelConfig(id=model_id, provenance="discovered") for model_id in ("nobody-knows-1", known)
+    ]
+    store.save(config)
+
+    assert await service.start_vibey_without_models() == ([known] if starts else [])
+    if not starts:
+        return
+    assert announced == ["vibey"]
+    assert store.load().agents["vibey"].models[0].context_window is None
+    service.models_dev_catalog = lambda: {"openai": {"name": "OpenAI", "models": {
+        known: {"name": known, "tool_call": True, "limit": {"context": 400_000, "output": 128_000}},
+    }}}
+    await service.backfill_models_dev_limits()
+    assert store.load().agents["vibey"].models[0].context_window == 400_000

@@ -1,4 +1,4 @@
-import type { UpdateSnapshot } from '../../../components/update/types';
+import type { PythonRequirement, UpdateSnapshot } from '../../../components/update/types';
 import type { DockDoc } from '../../../context/dockDoc';
 import type {
   ScopeKind,
@@ -260,6 +260,8 @@ export type RemoteAccessStatus = {
   running: boolean;
   public_url?: string;
   pid_state?: string;
+  /** Any tracked connector slot (`active`/`candidate`/`draining`); only `'stopped'` confirms gone. */
+  connector_presence?: 'running' | 'unknown' | 'stopped';
   transport_protocol?: 'auto' | 'quic' | 'http2';
   settings?: RemoteAccessSettings;
   tunnel_quality?: TunnelQualitySnapshot;
@@ -335,6 +337,10 @@ export type UpdateControlResult =
   | { ok: true; request_id?: string; snapshot?: VersionInfo }
   | { ok: false; error: string };
 
+export type ProgramUpdateResult =
+  | { ok: true; restart?: unknown }
+  | { ok: false; error: string };
+
 
 export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
@@ -374,6 +380,8 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   activation_notice?: string | null;
   restarting: boolean;
   upgrade_result?: UpdateSnapshot['upgrade_result'];
+  install_failure?: string | null;
+  python_requirement?: PythonRequirement | null;
   code?: string;
   error?: never;
 };

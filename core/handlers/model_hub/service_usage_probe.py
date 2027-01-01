@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Collection, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
 
 from sqlalchemy import func, literal_column, select
 
@@ -59,6 +61,7 @@ from .migration import (
     MigrationPausedError,
     MigrationCredentialsInvalidError,
     MigrationReauthorizationRequiredError,
+    silent_projects,
 )
 from .migration_journal import TakeoverStateError
 from .provenance import PROVENANCE_SETTLEMENT_WAIT_SECONDS
@@ -295,6 +298,7 @@ _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
 # How often an import that stopped at a silent folder looks again, and how often it tries a login it cannot confirm.
 _TAKEOVER_RETRY_S = 30
 _TAKEOVER_LOGIN_TRIES = 3
+_ABSENT_LOOK_S = 60
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
@@ -327,6 +331,26 @@ def _is_disk_full_error(error: Exception) -> bool:
     return isinstance(code, int) and code in DISK_FULL_ERRNOS
 
 
+def _engine_down(exc: Exception, reason: Any) -> ModelHubError:
+    """``engine_down`` with the given reason and the closed-list download failure cause; never the exception's text."""
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
+
+    failure_cause = getattr(exc, "download_failure_cause", None)
+    if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+        failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+    data: dict[str, Any] = {}
+    if isinstance(reason, str) and reason:
+        data["reason"] = reason
+    if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+        data["download_failure_cause"] = failure_cause
+    return ModelHubError(
+        "engine_down",
+        status=503,
+        data=data or None,
+        local_error_detail=local_error_detail(exc),
+    )
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -334,8 +358,6 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
-
-    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -345,44 +367,13 @@ async def ensure_runtime_dependency(
     except RuntimePlatformUnsupportedError:
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
-        reason = getattr(exc, "reason", None)
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data: dict[str, Any] = {}
-        if isinstance(reason, str) and reason:
-            data["reason"] = reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, getattr(exc, "reason", None)) from None
     except ModelHubError:
         raise
     except Exception as exc:
+        # Any other error names only an engine reason of ours.
         reason = getattr(exc, "reason", None)
-        safe_reason = (
-            reason
-            if isinstance(reason, str) and reason.startswith("model_hub_engine_")
-            else None
-        )
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data = {}
-        if safe_reason:
-            data["reason"] = safe_reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, reason if isinstance(reason, str) and reason.startswith("model_hub_engine_") else None) from None
 
 
 def runtime_dependency_payload(
@@ -446,7 +437,47 @@ class _ModelHubUsageAndProbeMixin:
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
         if not self._runtime_resume_stopped:
+            self._settle_absent_later()
             self._resume_runtime_later()
+
+    def _settle_absent_later(self) -> None:
+        self._absent_wake.set()  # One that sleeps looks at once.
+        if not self._takeover_stopped.is_set() and (self._absent_task is None or self._absent_task.done()):
+            self._absent_task = asyncio.create_task(self._settle_absent(), name="model-hub-takeover-absent")
+
+    async def look_after_the_absent(self) -> None:
+        """He wants to see what there is to import. What comes back with a project is listed together with it."""
+        if self._absent_task is not None and not self._absent_task.done():
+            try:
+                await self._look_after_the_absent()
+            except Exception:
+                logger.debug("Model Hub could not look after an absent project before a scan", exc_info=True)
+
+    async def _look_after_the_absent(self) -> bool:
+        return await _service().settle_absent(
+            self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
+        )
+
+    async def _settle_absent(self) -> None:
+        """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
+
+        since, said = time.monotonic(), None
+        while not self._takeover_stopped.is_set():
+            self._absent_wake.clear()
+            try:
+                if not await self._look_after_the_absent():
+                    return
+            except Exception as exc:
+                # He saves a file in this very moment, or the drive goes away again: the next look settles it.
+                if repr(exc) != said:
+                    said = repr(exc)
+                    logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
+            try:
+                # A network drive that sleeps should not be woken every minute for ever.
+                often = time.monotonic() - since < 3600
+                await asyncio.wait_for(self._absent_wake.wait(), timeout=_ABSENT_LOOK_S if often else 15 * _ABSENT_LOOK_S)
+            except asyncio.TimeoutError:
+                pass
 
     def _resume_runtime_later(self) -> None:
         self._runtime_resume_authorized = True
@@ -500,6 +531,7 @@ class _ModelHubUsageAndProbeMixin:
                     logger.warning("Model Hub import is not finished yet and is tried again", exc_info=True)
                 said = error
         logger.info("Model Hub import that waited for a folder is settled")
+        self._settle_absent_later()
         self._resume_runtime_later()
 
     def _open_takeover(self) -> dict | None:
@@ -631,6 +663,7 @@ class _ModelHubUsageAndProbeMixin:
             if stopping.is_set():
                 return
             await self._restore_readable_credentials_logged()
+            await self._show_ended_sign_ins()
             await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
 
@@ -1413,7 +1446,9 @@ class _ModelHubUsageAndProbeMixin:
             for record in sorted(refused, key=lambda item: (item.observed_at, item.feature.name))
         ]
 
-    async def _managed_recovery_route(self, backend: str, model_id: str | None) -> ModelHubTurnResolution | None:
+    async def _managed_recovery_route(
+        self, backend: str, model_id: str | None, *, effort: str | None = None,
+    ) -> ModelHubTurnResolution | None:
         if backend not in MODEL_HUB_BACKENDS or not model_id:
             return None
         config = await asyncio.to_thread(self.store.load)
@@ -1425,7 +1460,7 @@ class _ModelHubUsageAndProbeMixin:
         unavailable_source_ids = await self._read_unavailable_native_sources(config, resolved_backend)
         return resolve_model_hub_turn(
             config, resolved_backend, requested_model, now=self.now(), unavailable_source_ids=unavailable_source_ids,
-            live_recovery=self.recovery_annotations(config),
+            live_recovery=self.recovery_annotations(config), reasoning_effort=effort,
         )
 
     async def held_notice_route(self, backend: str, model_id: str | None) -> tuple[str, str] | None:
@@ -1448,12 +1483,30 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
+    async def route_that_serves(self, backend: str, model_id: str, *, effort: str | None = None) -> tuple[str, str] | None:
+        """The route a chat with this model would take now, by the name the Hub knows it under, if it can serve."""
+        from config.v2_config import is_model_hub_enabled
+
+        # An engine that is switched off in Models starts again for the next message. The operator's switch lets nothing through.
+        if not is_model_hub_enabled():
+            return None
+        try:
+            route = await self._managed_recovery_route(backend, model_id, effort=effort)
+        except Exception:
+            return None
+        return (route.backend, route.requested_model) if route and any(hop.runnable for hop in route.inspected_hops) else None
+
+    async def supplies_itself(self, backend: str) -> bool:
+        """Whether the backend runs on its own sign-in, past the Model Hub."""
+        config = await asyncio.to_thread(self.store.load)
+        return backend in MODEL_HUB_BACKENDS and self._agent(config, cast(BackendName, backend)).mode == "direct"
+
     async def route_eligible_for_held_trial(
-        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None, effort: str | None = None,
     ) -> bool | Callable[[dict | None], bool]:
         """True for an open route; on a terminal route only due quota cuts share its FIFO."""
         try:
-            route = await self._managed_recovery_route(backend, model_id)
+            route = await self._managed_recovery_route(backend, model_id, effort=effort)
             if not route or not route.inspected_hops:
                 return False
             if any(hop.runnable for hop in route.inspected_hops):
@@ -2380,23 +2433,23 @@ class _ModelHubUsageAndProbeMixin:
                 for row in pending["items"]
             ]}
         config = self.store.load()
+        roots = self.migration_project_roots()
+        items = _service().scan_native_configs(
+            config,
+            mask_credential=_service()._mask_credential,
+            home=self.migration_home,
+            validate_base_url=_service()._validated_base_url,
+            project_roots=roots,
+            clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
+            retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
+            legacy_auth=(
+                self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
+                if isinstance(self.store, V2ModelHubConfigStore) else None
+            ),
+        )
         return {
-            "items": [
-                item.to_payload()
-                for item in _service().scan_native_configs(
-                    config,
-                    mask_credential=_service()._mask_credential,
-                    home=self.migration_home,
-                    validate_base_url=_service()._validated_base_url,
-                    project_roots=self.migration_project_roots(),
-                    clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
-                    retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
-                    legacy_auth=(
-                        self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
-                        if isinstance(self.store, V2ModelHubConfigStore) else None
-                    ),
-                )
-            ]
+            "items": [item.to_payload() for item in items],
+            "silent_projects": self._project_names(silent_projects(items, roots)),
         }
 
     async def migration_apply(self, item_ids: object, clean_api_keys: object = False) -> dict:
@@ -2423,7 +2476,8 @@ class _ModelHubUsageAndProbeMixin:
                 ), name="model-hub-native-takeover")
                 self._migration_task = task
                 self._migration_item_ids = selection
-            applied, added_to = await await_owned_task(task)
+            applied, added_to, left_out = await await_owned_task(task)
+            self._settle_absent_later()
         except MigrationCredentialsInvalidError:
             raise ModelHubError("migration_credentials_invalid", status=409) from None
         except MigrationReauthorizationRequiredError:
@@ -2460,7 +2514,17 @@ class _ModelHubUsageAndProbeMixin:
             "applied": applied,
             "sources": self.list_sources(),
             "added_to": added_to,
+            "silent_projects": await asyncio.to_thread(self._project_names, left_out.projects),
+            "shell_kept": left_out.shell_kept,
         }
+
+    def _project_names(self, roots: Collection[Path]) -> list[str]:
+        """An import that is done is not reported as failed because a name cannot be looked up."""
+        try:
+            return self.migration_project_names(roots)
+        except Exception:
+            logger.warning("Model Hub could not look up the names of projects", exc_info=True)
+            return [root.name or str(root) for root in roots]
 
 
 __all__ = [

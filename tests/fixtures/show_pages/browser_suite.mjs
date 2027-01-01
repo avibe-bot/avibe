@@ -2,6 +2,7 @@
 // Drive real Chromium and WebKit against the real UI Server and Show Runtime.
 import assert from "node:assert/strict"
 import { readFile, writeFile } from "node:fs/promises"
+import { request as httpRequest } from "node:http"
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -516,6 +517,144 @@ async function checkStayOpen(browser, engine, url) {
   })
 }
 
+async function checkApiDataSaveNoReload(browser, engine, pageEntry) {
+  const url = `${origin}${pageEntry.showPath}`
+  const label = `${engine}:14-api-data-save:show`
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  const pageA = await ctxA.newPage()
+  const pageB = await ctxB.newPage()
+  const errsA = { console: [], page: [], failed: [], bad: [] }
+  const errsB = { console: [], page: [], failed: [], bad: [] }
+  const socketsA = []
+  const socketsB = []
+  let navsA = 0
+  let navsB = 0
+
+  const attach = (page, errs, sockets, onNav) => {
+    page.on("console", (msg) => { if (msg.type() === "error") errs.console.push(msg.text()) })
+    page.on("pageerror", (err) => { errs.page.push(String(err)) })
+    page.on("requestfailed", (req) => { errs.failed.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`) })
+    page.on("response", (res) => { if (res.status() >= 400) errs.bad.push(`${res.status()} ${res.request().method()} ${res.url()}`) })
+    page.on("websocket", (ws) => { if (ws.url().includes("__vite_hmr")) sockets.push(ws) })
+    page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) onNav() })
+  }
+  attach(pageA, errsA, socketsA, () => { navsA += 1 })
+  attach(pageB, errsB, socketsB, () => { navsB += 1 })
+
+  try {
+    const [respA, respB] = await Promise.all([
+      pageA.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 }),
+      pageB.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    ])
+    assert(respA && respA.status() === 200, `${label}: tab A load failed (${respA?.status()})`)
+    assert(respB && respB.status() === 200, `${label}: tab B load failed (${respB?.status()})`)
+    await Promise.all([
+      waitForText(pageA, "#data-heading", "Data Save v1"),
+      waitForText(pageB, "#data-heading", "Data Save v1")
+    ])
+
+    const deadline = Date.now() + 10_000
+    while ((socketsA.length === 0 || socketsB.length === 0) && Date.now() < deadline) {
+      await pageA.waitForTimeout(100)
+    }
+    assert(socketsA.length > 0 && socketsB.length > 0, `${label}: expected HMR WebSockets on both tabs`)
+    await pageA.waitForTimeout(300)
+
+    navsA = 0
+    navsB = 0
+    await Promise.all([
+      pageA.evaluate(() => { window.__dataSaveMarker = "same-document" }),
+      pageB.evaluate(() => { window.__dataSaveMarker = "same-document" })
+    ])
+
+    await pageA.fill("#draft-input", "half-typed-by-person-a")
+    await pageB.fill("#draft-input", "half-typed-by-person-b")
+
+    // Tab A writes into workspace-root data/ via its own api/ handler.
+    await pageA.click("#save-btn")
+    await waitForText(pageA, "#saved-items", "saved-from-page", 15_000)
+
+    // Wait past the 1s consumer-fallback scan window to ensure neither tab reloads.
+    await pageA.waitForTimeout(1_500)
+
+    assert.equal(await pageA.evaluate(() => window.__dataSaveMarker), "same-document", `${label}: tab A reloaded after api/ write`)
+    assert.equal(await pageB.evaluate(() => window.__dataSaveMarker), "same-document", `${label}: tab B reloaded after api/ write`)
+    assert.equal(navsA, 0, `${label}: unexpected navigation on tab A (${navsA})`)
+    assert.equal(navsB, 0, `${label}: unexpected navigation on tab B (${navsB})`)
+    assert.equal(await pageA.inputValue("#draft-input"), "half-typed-by-person-a", `${label}: tab A lost typed input`)
+    assert.equal(await pageB.inputValue("#draft-input"), "half-typed-by-person-b", `${label}: tab B lost typed input`)
+
+    // Tab B fetches the newly saved data without losing its own typed draft.
+    await pageB.click("#refresh-btn")
+    await waitForText(pageB, "#saved-items", "saved-from-page", 15_000)
+    assert.equal(await pageB.inputValue("#draft-input"), "half-typed-by-person-b", `${label}: tab B lost typed input after fetch`)
+
+    // Editing src/ must still update both open tabs live.
+    const indexPath = join(pageEntry.workspace, "src/pages/index.tsx")
+    const beforeSource = await readFile(indexPath, "utf8")
+    await writeFile(indexPath, beforeSource.replace("Data Save v1", "Data Save v2"), "utf8")
+    await Promise.all([
+      waitForText(pageA, "#data-heading", "Data Save v2", 20_000),
+      waitForText(pageB, "#data-heading", "Data Save v2", 20_000)
+    ])
+
+    // Direct HTTP requests to workspace-root data/ must return 404 on both private
+    // /show/ and shared /p/, while api/, public/data/, and src/data/ remain readable.
+    const originUrl = new URL(origin)
+    const rawGet = (rawPath) => new Promise((resolveReq, rejectReq) => {
+      const req = httpRequest(
+        { hostname: originUrl.hostname, port: originUrl.port, method: "GET", path: rawPath },
+        (res) => {
+          const chunks = []
+          res.on("data", (chunk) => chunks.push(chunk))
+          res.on("end", () => resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }))
+        }
+      )
+      req.on("error", rejectReq)
+      req.end()
+    })
+    const secretAbs = join(pageEntry.workspace, "data/notes.json").replaceAll("\\", "/").replace(/^\/+/, "")
+    const deniedSuffixes = [
+      "data/notes.json",
+      "data/notes.json?raw",
+      "data/notes.json?import",
+      "data/notes.json?url",
+      "Data/notes.json",
+      "%64ata/notes.json",
+      "data%2Fnotes.json",
+      "src/../data/notes.json",
+      "src/..%2Fdata/notes.json",
+      `@fs/${secretAbs}`,
+      ...(process.platform !== "win32" ? ["leak-data.json"] : [])
+    ]
+    for (const [surface, basePath] of [["show", pageEntry.showPath], ["public", pageEntry.publicPath]]) {
+      for (const suffix of deniedSuffixes) {
+        const res = await rawGet(`${basePath}${suffix}`)
+        assert.equal(res.status, 404, `${label}:${surface}: expected 404 for ${suffix}, got ${res.status}`)
+        assert(!res.body.includes("saved-from-page"), `${label}:${surface}: body leaked data for ${suffix}`)
+      }
+      const apiRes = await rawGet(`${basePath}api/notes`)
+      assert.equal(apiRes.status, 200, `${label}:${surface}: expected 200 for api/notes`)
+      assert(apiRes.body.includes("saved-from-page"), `${label}:${surface}: api/notes missing saved data`)
+
+      const pubRes = await rawGet(`${basePath}data/pub.json`)
+      assert.equal(pubRes.status, 200, `${label}:${surface}: expected 200 for public/data/pub.json`)
+      assert(pubRes.body.includes("pub-data-ok"), `${label}:${surface}: public/data/pub.json mismatch`)
+
+      const srcRes = await rawGet(`${basePath}src/data/label.ts`)
+      assert.equal(srcRes.status, 200, `${label}:${surface}: expected 200 for src/data/label.ts`)
+      assert(srcRes.body.includes("Data Save v1"), `${label}:${surface}: src/data/label.ts mismatch`)
+    }
+
+    assert.deepEqual(errsA, { console: [], page: [], failed: [], bad: [] }, `${label}: errors on tab A`)
+    assert.deepEqual(errsB, { console: [], page: [], failed: [], bad: [] }, `${label}: errors on tab B`)
+    console.log(`PASS ${label} (${url})`)
+  } finally {
+    await Promise.allSettled([ctxA.close(), ctxB.close()])
+  }
+}
+
 const chromiumBrowser = await chromium.launch()
 const webkitBrowser = await webkit.launch()
 
@@ -531,6 +670,7 @@ try {
     await checkApiHandler(chromiumBrowser, "chromium", surface, `${origin}${pages.api_handler[pathKey]}`)
   }
   await checkHmrInShow(chromiumBrowser, "chromium", pages.hmr_live)
+  await checkApiDataSaveNoReload(chromiumBrowser, "chromium", pages.api_data_save)
   await checkRuntimeRestartOpenTabs(chromiumBrowser, "chromium", pages.restart_open)
 
   // WebKit: cases 1 and 6 on both /show/ and /p/.
@@ -601,7 +741,7 @@ try {
     checkStayOpen(chromiumBrowser, "chromium", stayUrl),
     checkStayOpen(webkitBrowser, "webkit", stayUrl)
   ])
-  console.log("All Show Page browser checks passed (Chromium 1-13, WebKit 1, 6, 9, 11-13).")
+  console.log("All Show Page browser checks passed (Chromium 1-14, WebKit 1, 6, 9, 11-13).")
 } finally {
   await Promise.allSettled([chromiumBrowser.close(), webkitBrowser.close()])
 }

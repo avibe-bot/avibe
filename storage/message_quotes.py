@@ -600,14 +600,10 @@ def _letters_shown(conn, quotes, context):
                             state='withdrawn')
     with _optional(conn):
         from core.mail_list import quoted
-        from vibe.authorization import InstanceAuthorizationError, require_room_owner
+        from vibe import mailboxes
 
         there = quoted(conn, [ref['letter'] for _, ref in quotes], context)
-        try:
-            require_room_owner(context)
-            may = True
-        except InstanceAuthorizationError:
-            may = False
+        may = mailboxes.can_read_letters(context)
         for row, ref in quotes:
             if letter := there.get(ref['letter']['id']):
                 row['quote'].update(state='ok', **({'letter': letter} if may else {}))

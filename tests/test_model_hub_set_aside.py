@@ -421,6 +421,7 @@ def test_set_aside_turn_outcome_copy_hold_and_event(
     assert prewrite_failure_evidence(ctx) == {
         "reason": "model_hub_route_set_aside",
         "requires_explicit_retry": True,
+        "until_a_model": True,
     }
     events = service.events.list(limit=5)
     assert events and events[0]["kind"] == "supply_interrupted" and events[0]["reason"] == "set_aside"

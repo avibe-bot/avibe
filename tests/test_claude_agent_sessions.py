@@ -2312,8 +2312,15 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         async def _query_at_native_boundary(*_args, **_kwargs):
             self.assertIs(backend_dispatch_attempted(request_context), True)
 
+        import os
+        from core.process_isolation import ProcessIdentity, fingerprint_process_marker
+
+        fingerprint = fingerprint_process_marker("first-client")
         client = SimpleNamespace(
             query=AsyncMock(side_effect=_query_at_native_boundary),
+            _transport=SimpleNamespace(_process=SimpleNamespace(pid=12345)),
+            _vibe_native_session_id="original-thread",
+            _vibe_writer_fingerprint=fingerprint,
             _vibe_current_model="selected-model",
             _vibe_reasoning_effort="high",
             _vibe_runtime_base_session_id="wechat_o9:reviewer",
@@ -2358,9 +2365,18 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
                 return client
 
             controller.session_handler.get_or_create_claude_session.side_effect = prepare_session
-            await agent.handle_message(request)
+            with patch("vibe.runtime.process_start_token", return_value="boot:17"), patch(
+                "core.process_isolation._open_process_identity",
+                return_value=(SimpleNamespace(status=lambda: "running", ppid=os.getpid), ProcessIdentity(12345, 2.0, fingerprint)),
+            ):
+                await agent.handle_message(request)
         await asyncio.sleep(0)
         route = request_context.platform_specific["run_route"]
+        self.assertEqual(route["thread_id"], "original-thread")
+        self.assertEqual((route["channel"], route["source_id"]), ("direct", None))
+        self.assertEqual(route["claude_writer"], dict(pid=12345, create_time=2.0, birth="boot:17",
+                                                     parent_pid=os.getpid(), parent_birth="boot:17",
+                                                     worker_fingerprint=fingerprint))
         self.assertEqual((route["model"], route["reasoning_effort"], route["cwd"]), ("selected-model", "high", "/tmp/work"))
 
         controller.session_handler.get_or_create_claude_session.assert_awaited_once()
@@ -3104,6 +3120,22 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         controller.receiver_tasks[composite_key] = asyncio.current_task()
         return controller, agent, pending_request
+
+    async def test_shutdown_stream_loss_does_not_beat_durable_recovery(self):
+        # A normal EOF/exception reports failure before the runner releases
+        # the Turn. During shutdown this would preempt startup's primary read.
+        key = "session-eof-restart:/tmp/work"
+        for stream_error in (False, True):
+            controller, agent, request = self._eof_agent(key, contained=True)
+            controller.shutdown_requested = True
+            controller.session_turns = SimpleNamespace(preserve_native_cut=lambda tid: tid == "eof-turn")
+            if stream_error:
+                await agent._handle_receiver_exception(key, request.context, RuntimeError("stream closed"))
+            else:
+                await agent._handle_receiver_eof(key, request.context)
+            controller.emit_agent_message.assert_not_awaited()
+            agent.session_handler.handle_session_error.assert_not_awaited()
+            assert agent._pending_requests[key] == [request]
 
     async def test_receiver_eof_contained_teardown_settles_as_backend_refresh(self):
         key = "session-eof-settle:/tmp/work"

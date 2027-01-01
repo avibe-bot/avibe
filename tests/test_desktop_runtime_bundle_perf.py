@@ -180,13 +180,14 @@ def test_main_overlaps_node_and_voice_codec_with_python_build_and_stages_before_
     monkeypatch.setattr(builder, "verify_python_runtime_excludes_agent_backends", lambda *a, **k: None)
     monkeypatch.setattr(builder, "write_inventory", lambda py, payload: (payload / "runtime-packages.json").write_text("{}"))
     monkeypatch.setattr(builder, "python_library", lambda py, payload: payload / "python" / "lib" / "python3.12")
+    monkeypatch.setattr(builder, "install_program_layer_loader", lambda library: events.append("install_program_layer_loader"))
     monkeypatch.setattr(builder, "compile_payload", lambda *a, **k: events.append("compile_payload"))
     monkeypatch.setattr(builder, "sign_payload", fake_sign_payload)
     monkeypatch.setattr(builder, "verify_fetch_dependencies", lambda *a, **k: events.append("verify_fetch"))
     monkeypatch.setattr(builder, "verify_payload", lambda *a, **k: events.append("verify_payload"))
 
     assert builder.main() == 0
-    assert events == ["compile_payload", "stage_voice_codec", "sign_payload", "verify_fetch", "verify_payload"]
+    assert events == ["install_program_layer_loader", "compile_payload", "stage_voice_codec", "sign_payload", "verify_fetch", "verify_payload"]
     archive = output_dir / "runtime.zip"
     with zipfile.ZipFile(archive) as zf:
         names = set(zf.namelist())
@@ -284,6 +285,7 @@ def test_main_windows_overlaps_node_and_skips_voice_codec(monkeypatch, tmp_path,
     monkeypatch.setattr(builder, "verify_python_runtime_excludes_agent_backends", lambda *a, **k: None)
     monkeypatch.setattr(builder, "write_inventory", lambda py, payload: (payload / "runtime-packages.json").write_text("{}"))
     monkeypatch.setattr(builder, "python_library", lambda py, payload: payload / "python" / "Lib")
+    monkeypatch.setattr(builder, "install_program_layer_loader", lambda *a, **k: None)
     monkeypatch.setattr(builder, "compile_payload", lambda *a, **k: None)
     monkeypatch.setattr(builder, "verify_fetch_dependencies", lambda *a, **k: None)
     monkeypatch.setattr(builder, "verify_payload", lambda *a, **k: None)

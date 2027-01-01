@@ -373,7 +373,7 @@ async def test_codex_turn_on_an_unlisted_model_fails_once_with_the_shared_copy(t
     # The list is kept in Models: the Workbench draws the way there from the notice's data.
     assert notify.kwargs["output"].metadata["failure_next_step"] == "models"
     assert prewrite_failure_evidence(context) == {
-        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
+        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True, "until_a_model": True,
     }
 
 

@@ -669,6 +669,7 @@ class AgentAuthServiceTests(_IsolatedClaudeConfigDirMixin, unittest.IsolatedAsyn
             force_reset=True,
             login_with_claude_ai=False,
             owner_flow=ANY,
+            reads=ANY,
         )
         self.assertEqual(len(controller.im_client.sent_messages), 2)
         self.assertIn("https://platform.claude.com/oauth/code", controller.im_client.sent_messages[1][1])
@@ -2042,7 +2043,7 @@ class AgentAuthServiceTests(_IsolatedClaudeConfigDirMixin, unittest.IsolatedAsyn
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def _create_client(_context):
+        async def _create_client(_context, **_kwargs):
             started.set()
             await release.wait()
             return SimpleNamespace()

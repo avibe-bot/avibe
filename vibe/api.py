@@ -122,6 +122,7 @@ from vibe.upgrade import (
     build_upgrade_plan,
     defer_upgrade_activation,
     discard_atomic_uv_install_generation,
+    UpgradePythonError,
     UpgradeSpaceError,
     installer_no_space,
     package_space_detail,
@@ -139,6 +140,7 @@ from vibe.upgrade import (
     is_desktop_managed_runtime,
     launcher_is_current_process,
     restart_is_pending,
+    RUNTIME_PREPARE_AUTOMATIC_ENV,
     should_skip_show_runtime_prepare,
     upgrade_download_help,
     UPGRADE_INSTALL_TIMEOUT_SECONDS,
@@ -9531,6 +9533,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
+        if (layers := program_layer_status()) is not None:
+            result["program_layer"] = layers
     else:
         from core.update_checker import UpdateState
 
@@ -9553,6 +9557,80 @@ def get_version_info(*, explicit: bool = False) -> dict:
             else:
                 result["host_actions"].append("install")
     return result
+
+
+_PROGRAM_LAYER_STATUS_SECONDS = 5.0
+_program_layer_status: tuple[float, dict | None] | None = None
+
+
+def program_layer_status() -> dict | None:
+    """The program layers of a desktop-managed Runtime (`core/program_layer.py`); None where there are none.
+
+    Every open page asks for the version again and again, and each answer proves
+    two signatures and reads a layer's list, so one answer serves for a moment.
+    """
+
+    from core.program_layer import ProgramLayers
+
+    global _program_layer_status
+    try:
+        if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
+            _program_layer_status = time.monotonic(), ProgramLayers().status()
+        status = _program_layer_status[1]
+        return status and {**status, "change": _program_change()}
+    except Exception:  # noqa: BLE001 - every page asks for the version, and the rest of the answer is still true
+        logger.warning("The program layers could not be read", exc_info=True)
+        _program_layer_status = time.monotonic(), None
+        return None
+
+
+def _program_change() -> str | None:
+    """Whether the last restart is a change of program that is under way or `failed`.
+
+    Fetching what the new program needs can take minutes while this one answers,
+    and a refused change stops nothing: a page could not tell either by itself.
+    """
+
+    from vibe import runtime
+    from vibe.upgrade import RestartState, restart_record_is_pending
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    if not record.get("program"):
+        return None
+    if restart_record_is_pending(record, path):
+        return "changing"
+    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
+
+
+def change_program(program: str) -> dict:
+    """Change to the layer that is ready, by its name, or `back` to the program that ran before.
+
+    The name is the one the person was shown: a newer layer that arrived since
+    is another decision.
+    """
+
+    from core.program_layer import LayerError, ProgramLayers
+    from storage import daily_backup
+    from vibe.program_layer_switch import request_change
+
+    layers = ProgramLayers()
+    if not layers.available:
+        return {"ok": False, "error": "not_available"}
+    if program == "back":
+        target = layers.way_back()
+        if target == (layers.active or "sealed"):
+            return {"ok": False, "error": "nothing_before"}
+        return request_change(target, why="back")
+    try:
+        ready = layers.ready()
+    except LayerError as exc:
+        return {"ok": False, "error": exc.reason}
+    if ready is None or ready["name"] != program:
+        return {"ok": False, "error": "no_update_available"}
+    if not daily_backup.has_room():
+        return {"ok": False, "error": "disk_full"}  # No copy of the database can be made.
+    return request_change(program, why="update")
 
 
 def self_update_refusal() -> dict | None:
@@ -9891,6 +9969,18 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "activation_notice": None,
                 "restarting": False,
             }
+    except UpgradePythonError as exc:
+        # The installer tracks stable, not an RC or a custom package. Return
+        # only structured facts, never a shell command from the downloaded file.
+        installer = "powershell" if os.name == "nt" else "posix"
+        return {
+            "ok": False, "upgrade_result": failed_result, "install_failure": "python_version",
+            "python_requirement": {
+                "current": exc.current, "minimum": exc.minimum,
+                "installer": installer if exc.stable else None,
+            },
+            "message": str(exc), "output": None, "activation_notice": None, "restarting": False,
+        }
     except UpgradeSpaceError as exc:
         # The pre-download guard returned before any candidate or wheel existed.
         return {
@@ -9968,6 +10058,8 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
     if not vibe_path:
         return "Show Runtime was not prepared because the vibe executable path was not available."
     try:
+        env = os.environ.copy()
+        env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
         result = subprocess.run(
             [vibe_path, "runtime", "prepare", "--strict"],
             capture_output=True,
@@ -9976,6 +10068,7 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
             # askill, so budget for two installers nested in this one call.
             timeout=600,
             cwd=cwd,
+            env=env,
             check=False,
         )
     except Exception as exc:
@@ -11525,6 +11618,46 @@ def _cli_repair_refusal(name: str, *, conflict: bool = False) -> dict:
     }
 
 
+def _install_native_codex(truncate_output, *, mode: str, version: str | None) -> dict:
+    """Run OpenAI's standalone installer, binding both install and readback to its visible launcher."""
+    target = native_vendor_install_target("codex")
+    if target is None or not target.is_absolute():
+        return _cli_repair_refusal("codex")
+    if mode == "install" and os.path.lexists(target):
+        return _cli_repair_refusal("codex", conflict=True)
+    env = native_bootstrap_env(_command_env_for(None))
+    env.update(CODEX_NON_INTERACTIVE="1", CODEX_RELEASE=version or "latest", CODEX_INSTALL_DIR=str(target.parent))
+    # Interactive installs must not inherit the daemon updater's selection
+    # guards: they can turn the installer into a successful no-op.
+    for key in ("CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
+                "CODEX_INSTALL_IF_CURRENT", "CODEX_UPDATE_FROM_RELEASE"):
+        env.pop(key, None)
+    if os.name == "nt":
+        powershell = resolve_cli_path("powershell")
+        if not powershell:
+            return _cli_repair_refusal("codex")
+        cmd = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+               "irm https://chatgpt.com/codex/install.ps1 -ErrorAction Stop | iex"]
+    else:
+        bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
+        if not bash or not curl:
+            return _cli_repair_refusal("codex")
+        download = shlex.join([curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                               *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://chatgpt.com/codex/install.sh"])
+        cmd = [bash, "--noprofile", "--norc", "-c", f"set -euo pipefail; {download} | /bin/sh"]
+
+    def standalone(path: str) -> bool:
+        source = identify_repair_source("codex", path)
+        return bool(source and source.kind == "native")
+
+    return _run_install_command(
+        "codex", cmd, truncate_output, mode=mode, env=env, expected_path=str(target),
+        # A fresh install owns an initially empty destination. Only existing
+        # installations need to prove standalone provenance across updates.
+        expected_version=version, readback_validator=None if mode == "install" else standalone,
+    )
+
+
 def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: str | None = None) -> dict:
     source = identify_repair_source(name, selected)
     if source is None:
@@ -11547,6 +11680,8 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             return _cli_repair_refusal(name)
         cmd = [str(brew), "reinstall", *(["--cask"] if source.cask else []), source.package]
         command_env = _command_env_for(str(brew))
+    elif name == "codex":
+        return _install_native_codex(truncate_output, mode="repair", version=version)
     elif name == "opencode":
         if os.name == "nt":
             return _cli_repair_refusal(name)
@@ -11629,6 +11764,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
       - ``opencode upgrade`` — auto-detects curl/npm/pnpm/bun/brew/choco/scoop
       - Codex npm installs use ``npm install -g @openai/codex`` with a
         user-owned npm prefix.
+      - Standalone Codex installs use OpenAI's installer with the selected release.
       - Codex Homebrew installs use ``brew upgrade --cask codex``.
       - Unknown Codex installs fall back to ``codex update``.
 
@@ -11765,6 +11901,11 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
         expected_opencode_version: str | None = None
         require_newer_than: str | None = None
         if name == "codex":
+            # A later npm install may claim the same ~/.local/bin prefix. The
+            # standalone link chain is stronger evidence than a prefix match.
+            source = identify_repair_source(name, existing_path)
+            if source and source.kind == "native":
+                return _install_native_codex(_truncate_output, mode="upgrade", version=version)
             brew_path = resolve_cli_path("brew")
             homebrew_target = _homebrew_codex_target(brew_path, existing_path) if brew_path else None
             if homebrew_target is not None:
@@ -11884,8 +12025,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
             cmd = _curl_installer_command("https://claude.ai/install.sh", "bash")
             expected_path = _native_vendor_install_target(name)
     elif name == "codex":
-        # Fresh installs use npm because it is the documented cross-platform
-        # package source that does not require OS package-manager privileges.
+        # Preserve the npm path where it exists; otherwise use OpenAI's launcher.
         npm_path = resolve_cli_path("npm")
         if npm_path:
             cmd = [npm_path, "install", "-g", f"@openai/codex@{version}" if version else "@openai/codex"]
@@ -11899,11 +12039,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
                 }
             expected_path = _declared_codex_npm_target(command_env)
         else:
-            return {
-                "ok": False,
-                "message": "npm not found. Please install Node.js first.",
-                "output": None,
-            }
+            return _install_native_codex(_truncate_output, mode="install", version=version)
     elif name == "antigravity":
         if version is not None:
             return _antigravity_pinned_version_unsupported()
@@ -12174,7 +12310,7 @@ def _run_install_command(
                     "ok": False,
                     "code": "version_mismatch",
                     "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
-                                         expected=expected_label, actual=observed),
+                                         backend=display_name_for_backend(name), expected=expected_label, actual=observed),
                     "path": installed_path,
                     "output": output,
                     "detection": health,
@@ -15324,7 +15460,14 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
     srt_installed = True if install_state == "installed" else False if install_state == "absent" else None
     installed_matches_manifest = install.get("matches_manifest")
     recovery_action = install.get("recovery_action")
-    srt_status = "ready" if srt_installed is True else "missing" if srt_installed is False else "error"
+    platform_unsupported = srt.get("reason") == "runtime_platform_unsupported"
+    srt_status = (
+        "ready"
+        if srt_installed is True
+        else ("unsupported" if platform_unsupported else "missing")
+        if srt_installed is False
+        else "error"
+    )
     action_class = (
         "repairable"
         if srt_status in {"ready", "missing"} or recovery_action == "repair"
@@ -15356,13 +15499,25 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
         if node_inspection_failed
         else bool(srt.get("node_available")) and srt.get("node_supported") is not False
     )
+    node_managed_available = bool(srt.get("node_managed_available"))
+    if node_ok is None:
+        node_status = "error"
+    elif node_ok:
+        node_status = "ready"
+    elif node_managed_available:
+        node_status = "not_required"
+    elif platform_unsupported:
+        node_status = "unsupported"
+    else:
+        node_status = "missing"
     node = {
         "id": "node",
         "kind": "node",
-        "required": True,
+        "required": node_ok is None or not node_managed_available,
         "installed": node_ok,
         "version": srt.get("node_version"),
-        "status": "error" if node_ok is None else "ready" if node_ok else "missing",
+        "status": node_status,
+        **({"reason": "runtime_platform_unsupported"} if node_status == "unsupported" else {}),
     }
     return runtime, node
 
@@ -15644,18 +15799,29 @@ def reconcile_startup_dependencies() -> dict:
         result["model_hub_engine"] = model_hub_engine
 
         try:
-            from core.show_runtime import ShowRuntimeAvailability, get_show_runtime_manager
+            from core.show_runtime import (
+                ShowRuntimeAvailability,
+                deferred_show_preparation,
+                get_show_runtime_manager,
+            )
 
             manager = get_show_runtime_manager()
             status = manager.status(offline=True)
             node_available = bool(status.get("node_available"))
             node_supported = status.get("node_supported") is not False
             node_ok = node_available and node_supported
-            node_status = "ready" if node_ok else "missing"
-            if node_available and not node_supported:
+            deferred = None if node_ok else deferred_show_preparation(status)
+            platform_unsupported = status.get("reason") == "runtime_platform_unsupported"
+            if node_ok:
+                node_status = "ready"
+            elif deferred is not None:
+                node_status = "not_required"
+            elif platform_unsupported or (node_available and not node_supported):
                 node_status = "unsupported"
+            else:
+                node_status = "missing"
             result["node"] = {
-                "ok": node_ok,
+                "ok": node_ok or deferred is not None,
                 "status": node_status,
                 "version": status.get("node_version"),
             }
@@ -15666,8 +15832,14 @@ def reconcile_startup_dependencies() -> dict:
                 finally:
                     _set_startup_dependency_reconciling("show-runtime", False)
                 status = prepared.get("status") if isinstance(prepared.get("status"), dict) else status
+            elif deferred is not None:
+                prepared = deferred
             else:
-                reason = "runtime_node_unsupported" if node_available else "runtime_node_missing"
+                reason = (
+                    "runtime_platform_unsupported"
+                    if platform_unsupported
+                    else ("runtime_node_unsupported" if node_available else "runtime_node_missing")
+                )
                 prepared = ShowRuntimeAvailability.from_install(install_reason=reason).as_payload()
                 prepared["status"] = status
 

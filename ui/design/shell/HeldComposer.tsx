@@ -17,7 +17,7 @@ import {
 import { measureVoiceArc, viewportArcRoot, type VoiceArcGeo } from '@/components/voice/voiceArc';
 import { PendingVoiceItem, type PendingVoiceItemProps } from '@/components/voice/PendingVoiceTakes';
 import type { VoiceTarget } from '@/components/voice/VoiceCard';
-import { Composer } from '@/components/workbench/Composer';
+import { Composer, VoiceWeakConnectionBanner } from '@/components/workbench/Composer';
 import { useBots } from '@/context/BotsContext';
 import { meterFor } from './meter';
 
@@ -145,6 +145,19 @@ export function TextPressLayer() {
     <div className="pointer-events-none absolute inset-0 z-50 flex flex-col justify-end">
       <ComposerSlot>
         <TextCursor className="absolute left-1/4 top-6.5 size-5 -translate-y-1/2 text-foreground" aria-hidden="true" />
+      </ComposerSlot>
+    </div>
+  );
+}
+
+/** Desktop tap-to-dictate / ⌥Z: weak-connection status row above the composer box, never in the draft. */
+export function TapWeakConnectionLayer() {
+  return (
+    <div className="pointer-events-none absolute inset-0 z-50 flex flex-col justify-end">
+      <ComposerSlot>
+        <div className="absolute inset-x-0 bottom-full mb-2">
+          <VoiceWeakConnectionBanner />
+        </div>
       </ComposerSlot>
     </div>
   );

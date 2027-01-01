@@ -45,6 +45,7 @@ function Wait-Process {
 
 function Invoke-AvibeDrainReceipt($handoff, $operation, [int]$TimeoutMs = 5000) {
     $script:events.Add($operation)
+    $script:dispatchOpen = $operation -eq 'abort'
     if ($operation -eq 'abort') { return 0 }
     Assert-Worker (-not $script:events.Contains('abort')) 'renewed a released receipt'
     if ($script:mode -eq 'refused-before') { return 3 }
@@ -83,6 +84,10 @@ function Invoke-AvibeDrainReceipt($handoff, $operation, [int]$TimeoutMs = 5000) 
 function Start-AvibeUpdateInstaller($requestData) {
     Assert-Worker $script:shell.HasExited 'NSIS started before old shell exit'
     $script:events.Add('install')
+    if ($script:mode -in @('late-drain', 'late-drain-install-failure')) {
+        Assert-Worker $script:dispatchOpen 'dispatch blocked when NSIS started'
+        $script:events.Add('dispatch-during-nsis')
+    }
     $script:installProcess = [pscustomobject]@{ HasExited = $false; ExitCode = 0 }
     $pipeline = [pscustomobject]@{ HadErrors = $false }
     $pipeline | Add-Member ScriptMethod EndInvoke {
@@ -123,6 +128,11 @@ function Start-Process {
         Assert-Worker ($script:installWait.Pending.IsCompleted) 'successor launched while installer descendants active'
         Assert-Worker $PassThru.IsPresent 'successor handle not retained'
         $publishedTicket = [IO.File]::ReadAllText((Join-Path $script:handoffDir 'ticket.json')) | ConvertFrom-Json
+        if ($script:ticket.prepare_at_cut -eq $true) {
+            Assert-Worker ($publishedTicket.prepare_at_cut -eq $true -and $publishedTicket.lease_confirmed -eq $false) 'late cut intent lost'
+            Assert-Worker ($publishedTicket.owner_pid -eq 12345 -and
+                $publishedTicket.owner_start_token -ceq 'fixture-process-start-token') 'late cut lost original owner'
+        }
         if ($script:state.Disabled) {
             Assert-Worker ($publishedTicket.lease_confirmed -ceq $false) 'lost lease still claimed at launch'
             Assert-Worker ($publishedTicket.instance -ceq 'exact-controller' -and
@@ -183,9 +193,13 @@ function Start-Sleep {
         $script:installerTicks++
         # Parent completion is deliberately earlier than descendant completion.
         $script:installProcess.HasExited = $true
+        if ($script:mode -in @('late-drain', 'late-drain-install-failure')) {
+            Assert-Worker $script:dispatchOpen 'dispatch blocked during Runtime preparation'
+            $script:events.Add('dispatch-during-runtime-prepare')
+        }
         if ($script:installerTicks -ge 4) {
             $script:installWait.Pending.IsCompleted = $true
-            if ($script:mode -in @('installer-failure', 'lost-install-failure')) { $script:installProcess.ExitCode = 1 }
+            if ($script:mode -in @('installer-failure', 'lost-install-failure', 'late-drain-install-failure')) { $script:installProcess.ExitCode = 1 }
             $script:events.Add('installer-exit')
         }
     } elseif ($script:state.SuccessorStarted -and $script:mode -notin @('ack-missing', 'successor-exited', 'marker-and-exit')) {
@@ -198,7 +212,7 @@ function Start-Sleep {
     }
 }
 
-foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished', 'installer-failure',
+foreach ($mode in @('late-drain', 'late-drain-install-failure', 'success', 'unsupported', 'transfer-before-ack', 'finished', 'installer-failure',
                     'lost-install', 'lost-install-failure', 'deadline-install', 'ack-missing',
                     'stale-ack', 'stale-finished', 'wrong-target', 'invalid-json', 'refused-before',
                     'unsupported-2', 'unsupported-4', 'first-timeout', 'timeout-retry', 'timeout-exhausted',
@@ -234,6 +248,10 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
         lease_confirmed = ($mode -ne 'identity-only')
         selector = [IO.Path]::GetFileName($script:handoffDir)
         owner_pid = 12345; owner_start_token = 'fixture-process-start-token'
+    }
+    if ($mode -in @('late-drain', 'late-drain-install-failure')) {
+        $script:ticket.lease_confirmed = $false
+        $script:ticket | Add-Member NoteProperty prepare_at_cut $true
     }
     if ($mode -eq 'lost-install') {
         $script:ticket.runtime_root = '\\?\' + $script:ticket.runtime_root
@@ -273,6 +291,7 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     }
     if ($mode -eq 'peer-no-handoff') { $script:requestData.PSObject.Properties.Remove('handoff') }
     $script:events = [Collections.Generic.List[string]]::new()
+    $script:dispatchOpen = $true
     $script:shell = [pscustomobject]@{ HasExited = $false }
     $script:installProcess = $null
     $script:installWait = $null
@@ -291,10 +310,23 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     try { Invoke-AvibeReplacement $script:requestData } catch { $failed = $true } finally {
         if ($null -ne $script:ticketLock) { $script:ticketLock.Dispose() }
     }
-    $expectedFailure = $mode -in @('installer-failure', 'lost-install-failure', 'launch-failure')
+    $expectedFailure = $mode -in @('installer-failure', 'lost-install-failure', 'late-drain-install-failure', 'launch-failure')
     Assert-Worker ($failed -eq $expectedFailure) "unexpected result for $mode"
     Assert-Worker ($script:events.IndexOf('shell-exit') -lt $script:events.IndexOf('install')) 'shell ordering'
-    if ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag', 'stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector',
+    if ($mode -in @('late-drain', 'late-drain-install-failure')) {
+        Assert-Worker ($script:events.Contains('dispatch-during-nsis') -and
+            $script:events.Contains('dispatch-during-runtime-prepare')) 'did not exercise online install and preparation'
+        Assert-Worker ($script:dispatchOpen -and -not $script:events.Contains('renew') -and
+            -not $script:events.Contains('abort')) 'worker operated a lease before the verified cut'
+        if ($expectedFailure) {
+            Assert-Worker (-not $script:events.Contains('successor') -and $script:events.Contains('plain-launch')) 'failed install attempted late cut'
+            Assert-Worker (-not [IO.Directory]::Exists($script:handoffDir)) 'failed install left a cut ticket'
+            Assert-Worker ((Get-FileHash $script:requestData.executable).Hash -eq (Get-FileHash $Old).Hash) 'old bytes not restored'
+        } else {
+            Assert-Worker ($script:events.IndexOf('successor') -gt $script:events.IndexOf('installer-exit')) 'cut ticket consumed before installer finished'
+            Assert-Worker (($script:state.Clock.ElapsedMilliseconds - $script:launchedAt) -eq 0) 'late cut waited for a worker lease'
+        }
+    } elseif ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag', 'stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector',
                     'persistent-lock', 'peer-no-handoff', 'pointer-id', 'pointer-root', 'pointer-python', 'pointer-raw',
                     'pointer-schema', 'pointer-type', 'marker-missing', 'marker-directory', 'python-outside', 'runtime-junction')) {
         Assert-Worker (-not $script:events.Contains('renew') -and -not $script:events.Contains('abort')) 'unsupported claimed receipt'
@@ -336,7 +368,7 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
         }
         Assert-Worker (Test-AvibeRealDirectory (Join-Path $staging 'previous')) 'backup lost'
     }
-    if ($mode -notin @('installer-failure', 'lost-install-failure')) {
+    if ($mode -notin @('installer-failure', 'lost-install-failure', 'late-drain-install-failure')) {
         Assert-Worker ((Get-FileHash $script:requestData.executable).Hash -eq (Get-FileHash $Next).Hash) 'valid installation restored'
     }
     if ($mode -eq 'ack-missing') {

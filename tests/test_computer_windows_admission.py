@@ -204,3 +204,54 @@ def test_verify_keeps_shell_and_server_evidence_and_rechecks_desktop(admission):
     assert events == [("token", 8), "desktop", ("open-peer", 123, 1), "connect", ("acl", 55),
                       ("open-peer", 456, 1), "desktop", ("close-peer", 456), ("close-peer", 123)]
     assert admission.closed == [55]
+
+
+@pytest.mark.parametrize("answers,outcome,opened", [
+    ([231, 231, 55], None, 3),
+    ([2, 55], "daemon_unreachable", 1),
+    ([5, 55], "daemon_unreachable", 1),
+    ([231, 2, 55], "daemon_unreachable", 2),
+])
+def test_a_busy_pipe_is_waited_for_and_every_other_refusal_stands(admission, monkeypatch, answers, outcome, opened):
+    """One place at a time is free at the driver. A full one says nothing about who the driver is."""
+    calls, last = [], [0]
+
+    def create(*_args):
+        answer = answers[len(calls)]
+        calls.append(answer)
+        last[0] = answer
+        return answer if answer == 55 else ctypes.c_void_p(-1).value
+
+    verified = []
+    admission.kernel = SimpleNamespace(
+        CreateFileW=create, GetCurrentProcess=lambda: 1, CloseHandle=lambda handle: 1,
+        GetNamedPipeServerProcessId=lambda pipe, target: setattr(target._obj, "value", 77) or 1,
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last[0], raising=False)
+    monkeypatch.setattr("core.computer_windows.time.sleep", lambda _seconds: None)
+    admission.ordinary_token = lambda *_args, **_kw: None
+    admission.interactive_session = lambda: 1
+    admission.peer = lambda *_args: contextlib.nullcontext()
+    admission.private_pipe = verified.append
+    if outcome:
+        with pytest.raises(AdmissionRefused, match=outcome):
+            admission.verify(r"\\.\pipe\generation", 123)
+        assert verified == []
+    else:
+        admission.verify(r"\\.\pipe\generation", 123)
+        assert verified == [55]
+    assert len(calls) == opened
+
+
+def test_a_pipe_that_stays_busy_is_unreachable_after_a_bounded_wait(admission, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("core.computer_windows.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("core.computer_windows.time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 231, raising=False)
+    admission.kernel = SimpleNamespace(CreateFileW=lambda *_args: None, GetCurrentProcess=lambda: 1)
+    admission.ordinary_token = lambda *_args, **_kw: None
+    admission.interactive_session = lambda: 1
+    admission.peer = lambda *_args: contextlib.nullcontext()
+    with pytest.raises(AdmissionRefused, match="daemon_unreachable"):
+        admission.verify(r"\\.\pipe\generation", 123)
+    assert 0.5 <= clock[0] < 0.6

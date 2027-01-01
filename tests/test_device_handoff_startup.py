@@ -470,6 +470,7 @@ def test_deferred_prepare_on_unfamiliar_additive_revision(monkeypatch, cut_evide
             "scope VARCHAR NOT NULL DEFAULT 'turn'", 'last_busy_at INTEGER', 'last_turn_id VARCHAR',
         ):
             db.execute(f'ALTER TABLE live_activity_trackings ADD COLUMN {column}')
+        db.execute('ALTER TABLE device_activity_events ADD COLUMN detail TEXT')
         if cut_evidence:
             db.execute(f'CREATE TABLE {cut.PREFIX + cut.MAIN_TABLES[0]} (id INTEGER)')
     before = _snapshot(registry)

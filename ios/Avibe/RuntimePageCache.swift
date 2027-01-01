@@ -131,6 +131,11 @@ struct RuntimePageCacheAccess {
     let load: @MainActor () -> RuntimeCachedPage?
     let store: @MainActor (RuntimeCachedPage) -> Void
     var remove: @MainActor () -> Void = {}
+    /// Advances whenever stored pages were removed because what they hold
+    /// may not be the instance's (`AppModel.reloadPageAfterFormerEndpoint`).
+    /// A capture reads it when it begins and stores only if it has not
+    /// moved: one that was under way must not bring the page back.
+    var epoch: @MainActor () -> Int = { 0 }
 }
 
 /// Files under Application Support, protected until the first unlock after
@@ -195,5 +200,131 @@ final class RuntimePageCache {
 
     private static func digest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+
+/// The page's stores of an account's instance are clean under one sign-in:
+/// the tag the PUBLIC NAME last gave for it, from a rendezvous answer that
+/// came while no direct path stood and that no service worker and no cache
+/// could touch (`DirectIrohMemory.publicSignIn`; rendezvous contract,
+/// section 6a). Another sign-in at the public name, a sign-in asked for
+/// where a tag was held, or a no for an endpoint a path had carried to, and
+/// the instance is not clean. The instance's own change of its endpoint key
+/// leaves the tag as it was, and nothing happens.
+///
+/// Not clean is written to the App's preferences at once, and taken away
+/// only when WebKit has confirmed the removal of everything that can hold
+/// code while no view of the instance was open
+/// (`AppModel.removeWhatHoldsCodeIfNotClean`, before the first load of every
+/// open). Nothing is watched of the page: not which document is in front,
+/// nor which load began when.
+struct PageSignIns {
+    static let notClean = "!"
+
+    private let defaults: UserDefaults
+    private let key: String
+    /// The tag to keep once the instance is clean again.
+    private var toKeep: [String: String] = [:]
+    /// Instances whose page has been opened anew for their cleaning in this
+    /// life of the App: once for each time an instance becomes not clean,
+    /// whatever WebKit then says. After that the next ordinary open tries.
+    private var openedAnew: Set<String> = []
+
+    init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    static func name(account: String, instance: String) -> String {
+        "\(account)|\(instance)"
+    }
+
+    func kept(_ name: String) -> String? {
+        (defaults.dictionary(forKey: key) as? [String: String])?[name]
+    }
+
+    func isNotClean(_ name: String) -> Bool {
+        kept(name) == Self.notClean
+    }
+
+    private func keep(_ tag: String?, as name: String) {
+        var all = (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
+        all[name] = tag
+        defaults.set(all, forKey: key)
+    }
+
+    private mutating func becomesNotClean(_ name: String) {
+        keep(Self.notClean, as: name)
+        openedAnew.remove(name)
+    }
+
+    /// The public name named this sign-in, or answered without one. The
+    /// tag that is kept changes nothing; the first is taken as it comes;
+    /// another one makes the instance not clean. No tag is no other tag:
+    /// an instance of before sends none.
+    mutating func named(_ tag: String?, for name: String) {
+        guard let tag else {
+            return
+        }
+        guard let kept = kept(name) else {
+            keep(tag, as: name)
+            return
+        }
+        if kept == Self.notClean {
+            toKeep[name] = tag
+        } else if kept != tag {
+            toKeep[name] = tag
+            becomesNotClean(name)
+        }
+    }
+
+    /// The public name asked for a sign-in. Where a tag was held the
+    /// instance is not clean, and no tag is kept for after: so one lapse is
+    /// one cleaning, and asked again it changes nothing.
+    mutating func asked(for name: String) {
+        guard let kept = kept(name) else {
+            return
+        }
+        toKeep[name] = nil
+        if kept != Self.notClean {
+            becomesNotClean(name)
+        }
+    }
+
+    /// The public name said no for an endpoint a path had carried to: not
+    /// clean, whether or not a tag was held, and none is kept for after.
+    /// Every such no is a cause of its own: the page that was talking to
+    /// that endpoint is opened anew for it, also where the instance was not
+    /// clean already. (A no needs a path that carried on a yes of its stay,
+    /// so it cannot follow itself.)
+    mutating func no(for name: String) {
+        toKeep[name] = nil
+        becomesNotClean(name)
+    }
+
+    /// Whether the instance's page is to be opened anew now, so that its
+    /// stores are cleaned before its next load: it is not clean, it has not
+    /// been opened anew for that in this life of the App, its page is the
+    /// one in front, and no voice take is under way on it (`taking`: a
+    /// sentence he is speaking is not cut off; asked again when it is
+    /// written down). Answering yes counts as that one opening.
+    mutating func opensAnew(_ name: String, inFront: Bool, taking: Bool) -> Bool {
+        guard isNotClean(name), !openedAnew.contains(name), inFront, !taking else {
+            return false
+        }
+        openedAnew.insert(name)
+        return true
+    }
+
+    /// WebKit has confirmed the removal while no view of the instance was
+    /// open: clean, under the tag that was waiting, or under the next one
+    /// the public name gives.
+    mutating func cleaned(_ name: String) {
+        guard isNotClean(name) else {
+            return
+        }
+        keep(toKeep.removeValue(forKey: name), as: name)
+        openedAnew.remove(name)
     }
 }

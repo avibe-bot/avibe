@@ -684,6 +684,26 @@ impl ComputerUseLifecycle {
         self.reason = Some(RUNTIME_UNAVAILABLE_REASON.to_owned());
     }
 
+    /// Windows-only launch recovery after an update replaces a previously stale
+    /// or missing driver: once installed assets are valid again, resume the same
+    /// bounded startup recovery path instead of staying latched in `assets_invalid`.
+    pub fn recover_healed_assets_on_launch(&mut self) {
+        if !self.enabled
+            || self.phase != ComputerUsePhase::Error
+            || self.recovery_starts != 0
+            || self.reason.as_deref() != Some("assets_invalid")
+        {
+            return;
+        }
+        self.recovery = Some(ErrorRecovery {
+            reason: "assets_invalid".to_owned(),
+            not_before: Some(Duration::ZERO),
+            allow_hidden: true,
+        });
+        self.phase = ComputerUsePhase::NeedsRuntime;
+        self.reason = Some(RUNTIME_UNAVAILABLE_REASON.to_owned());
+    }
+
     pub fn recovering(&self) -> bool {
         self.recovery.is_some()
     }

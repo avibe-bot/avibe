@@ -69,6 +69,7 @@ def main(launcher: str) -> None:
     remote_access._stop_direct_lifecycle_before_pairing_discard = lambda _config: None
     remote_access._is_cloudflared_pid = lambda _pid: True
     remote_access.connector_connects = lambda **_how: True
+    remote_access.address_opens = lambda **_how: True
     remote_access.avibe_state = lambda **_how: "running" if (stage / "started").exists() else "not_running"
     runtime.verified_service_running = runtime.ui_pid_file_points_to_running_ui = lambda: (stage / "started").exists()
     cli._start_from_cli = start

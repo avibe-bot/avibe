@@ -16,6 +16,7 @@ from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS
 from tests.test_device_channel_registry import engine as engine, issue, redeem, write
 from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
+from tests.test_device_legacy_attachment import registry_of_today
 from tests.test_device_link_read_proof import channel as channel, clock as clock, enroll, store as store
 from tests.test_instance_device_registry import ORIGIN, client, install as install, sign_out
 from tests.test_device_health_cleanup import pair_health_install, phone
@@ -89,6 +90,7 @@ def test_live_health_reconciles_independently_of_channel_reader(channel,request,
 @pytest.mark.parametrize('entry', ['list','single','bulk'])
 @pytest.mark.usefixtures('historical_parent_writer')
 def test_settings_registry_failure_is_retryable_only_on_enabled_build(install,monkeypatch,ships,entry):
+    registry_of_today()
     pair_health_install(install,monkeypatch)
     owner, _, _ = phone(install,'owner-a')
     _, _, target = phone(install,'owner-b')

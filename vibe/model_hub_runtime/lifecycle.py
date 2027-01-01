@@ -16,9 +16,11 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from core.model_hub_engine_manifest import release_revision
 from core.os_errors import local_os_errno
 from vibe.model_hub_runtime.home_repair import RecordedMove, SETTLING, check_runtime_root, mapped
 from vibe.model_hub_runtime.journal import JournalError, read_document, write_document, write_durable
@@ -268,6 +270,7 @@ class EngineLifecycle:
         # The engine of the Avibe before this one. It serves on while the packaged one is still being
         # fetched, then the ordinary "package" activation takes its place.
         self.predecessor: dict[str, Any] | None = None
+        self._selected_release: str | None = None  # As the journal has it, without a read for each request.
         self._ready = False
         self._start_context = threading.local()
         self._status: dict[str, Any] = {"state": "recovering", "legacy": None}
@@ -322,6 +325,7 @@ class EngineLifecycle:
     def _save(self, value: dict[str, Any]) -> None:
         try:
             EngineJournal.save(self.journal, value)
+            self._selected_release = value["active"]["asset_release_tag"] if value["active"] else None
         except Exception:
             self.recovered = False
             self._ready = False
@@ -488,6 +492,19 @@ class EngineLifecycle:
                     continue
         self.predecessor = None
         return None
+
+    @cached_property
+    def _packaged_revision(self) -> tuple[int, int, int, int]:
+        return release_revision(self.manager.bundled_manifest().payload.get("asset_release_tag"))
+
+    def is_older(self, asset_release_tag: str | None) -> bool:
+        """Whether an engine lacks what this Avibe's own one brought. It serves when it is that of the Avibe before,
+        and as the way back once a newer one was withdrawn."""
+        return asset_release_tag is not None and release_revision(asset_release_tag) < self._packaged_revision
+
+    @property
+    def older_engine_serves(self) -> bool:
+        return self.is_older(self._selected_release)
 
     def packaged_engine_is_due(self, value=None) -> bool:
         """Whether a predecessor serves only until the packaged engine is here, and that one may take over."""
@@ -1046,14 +1063,20 @@ class EngineLifecycle:
             self._save(value)
             self._preflight_passed.discard(generation)
 
-    def check(self, *, refresh: bool = True, allow_adoption: bool = True, retry: bool = False):
-        """Metadata-only operation: no engine start or selected-generation write."""
+    def read_list(self):
+        """Ask for the list of engines. It takes as long as the net does, so nobody holds a lock meanwhile."""
+        return self.channel.refresh()
+
+    def check(self, *, listed=None, allow_adoption: bool = True, retry: bool = False):
+        """What the recorded list says now. No net, no engine start, no selected-generation write.
+
+        ``listed`` is what the last ``read_list`` came to, for the page.
+        """
         from dataclasses import asdict, replace
         from datetime import datetime, timezone
 
         from core.model_hub_engine_channel import ResolutionAction
 
-        channel_status = self.channel.refresh() if refresh else None
         value = self._load() or self.journal.empty()
         bundled = self.manager.bundled_manifest()
         current = value["active"]["asset_release_tag"] if value["active"] else (
@@ -1077,7 +1100,7 @@ class EngineLifecycle:
                    "blocked" if decision.action.value == "blocked" else "up_to_date"),
             available=offered.asset_release_tag if offered else None,
             min_avibe_version=offered.min_avibe_version if offered else decision.unmet_minimum,
-            channel=asdict(channel_status) if channel_status else None,
+            channel=asdict(listed) if listed else None,
             last_checked_at=datetime.now(timezone.utc).isoformat(),
             reason="requires_avibe_update" if decision.unmet_minimum else decision.reason,
         )
@@ -1127,6 +1150,13 @@ class EngineLifecycle:
         if not result.get("ok"):
             raise JournalError(str(result.get("reason") or "engine_stage_failed"))
         return EngineGeneration.read(result["generation"], self.manager.runtime_dir)
+
+    def fetch(self, decision) -> None:
+        """Bring a newer engine onto the disk, without a lock. Whether it is taken is decided again afterwards."""
+        fetcher = self.manager if decision.download_authorized else self.manager.offline_copy()
+        result = fetcher.fetch_listed_archive(decision.target.manifest_bytes)
+        if result not in {"ready", "installed"}:
+            raise JournalError(result)
 
     def stage_decision(self, decision) -> EngineGeneration | None:
         if decision.target is None:

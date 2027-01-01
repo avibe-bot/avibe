@@ -77,7 +77,11 @@
       "newDevice": "这个 Avibe 还不认识这台电脑。请你或它的所有者，在常用的设备上或者运行它的那台电脑上确认，然后重试。",
       "credentials": "邮箱或密码不正确，请重试或使用邮箱验证码。",
       "rateLimit": "尝试次数过多，请稍后重试。",
-      "enrollReset": "验证器设置已过期，请重新开始添加。"
+      "enrollReset": "验证器设置已过期，请重新开始添加。",
+      "credentialsNotSaved": "已经登录，但这台电脑没能记住：关掉 Avibe 以后要再登录一次。",
+      "credentialsSwitchNotSaved": "没有打开：这台电脑现在存不下登录信息，已回到本机。可以再试一次。",
+      "credentialsNotCleared": "已经退出，但这台电脑上存着的登录信息没能清掉。点重试，清掉以后才能再登录。",
+      "credentialsSignInBlocked": "这台电脑现在读写不了登录信息，登录没有完成。重新打开 Avibe 再试一次。"
     },
     "localStatus": "{{name}} · {{status}}",
     "newEmailHelp": "新邮箱将自动注册，无需设置密码。",

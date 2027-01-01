@@ -52,6 +52,8 @@ export interface ContactsPageViewProps {
   /** Avibes in his account that wait for 「是我的 / 不是我的」: the first rows of 「我的实例」. */
   ownQuestions?: ReactNode;
   onSelectOwn?: (row: OwnListRowModel) => void;
+  /** True when the reader is the instance Owner (Manager reads the owner's other Avibes section read-only). */
+  isOwner?: boolean;
   /** Whom he has added, a kind of their own under 「联系人」, when `letters` is on. */
   outsideFriends?: readonly FriendListRowModel[];
   /** Whom his partners propose: the first rows of 「联系人」. */
@@ -110,6 +112,7 @@ export function ContactsPageView({
   ownPartners: everyOwn = [],
   ownQuestions: askedOwn = null,
   onSelectOwn,
+  isOwner = true,
   outsideFriends: everyFriend = [],
   proposals: proposed = null,
   blocked: everyBlocked = [],
@@ -304,14 +307,14 @@ export function ContactsPageView({
 
             {hasOwn ? (
               <section data-contacts-kind="own" className="flex flex-col gap-1.5">
-                {twoKinds ? <PageSectionTitle title={t('contacts.own.section')} /> : null}
+                {twoKinds ? <PageSectionTitle title={t(isOwner ? 'contacts.own.section' : 'contacts.own.sectionManager')} /> : null}
                 <ContactsGroup>
                   {ownQuestions}
                   {ownPartners.map((row) => (
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                       title={row.title}
                       labels={labelsOf(row.key)}
                       aside={row.avibe}
@@ -337,7 +340,7 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                         title={row.title}
                         labels={labelsOf(key)}
                         aside={row.aside}

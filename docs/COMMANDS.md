@@ -624,7 +624,7 @@ to the calling shell. See
 | `vibe upgrade` | Upgrade to latest version |
 | `vibe agent ...` | Manage Avibe Agents and run them directly |
 | `vibe runs ...` | Inspect and cancel Agent Run records |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | What waits on you, what you dispatched, what you wait on (`--all` adds the Bots and everyone else live or active in the last 24 h; `--session-id` shows one Session in full). `vibe who set '<line>' \| --clear` writes this Session's own line. |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | What waits on you, what you dispatched, what you wait on (`--all` adds the Bots and everyone else live or active in the last 24 h; `--session-id` shows one Session in full). |
 | `vibe task ...` | Manage scheduled tasks |
 
 ### `vibe`
@@ -714,7 +714,7 @@ vibe doctor
 - checks runtime home migration state
 - checks runtime process, install, and restart metadata state
 - fails when stable `vibe` launchers select different installed versions, naming each path and version, and warns when the running service is older than the last activated install
-- checks askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js through one dependency diagnostic group
+- checks askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js through one dependency diagnostic group (for the default packaged Show manifest on supported `x64`/`arm64` macOS, Windows, and Linux `glibc >= 2.28` hosts, Avibe downloads a private Node.js 22.24.0 into `runtime/node` for Show only on first use or explicit `vibe runtime prepare`, with no `PATH` change or `npm` requirement; see [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) and [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE))
 - `vibe doctor --deep` probes missing dependency endpoints without downloading their bodies
 - managed downloads retry transient HTTP, DNS, timeout, and connection failures with bounded backoff
 
@@ -759,6 +759,12 @@ To bind a computer again, by hand in a terminal on that computer:
 
 ```bash
 vibe remote rebind
+```
+
+To let in a new device that waits to be confirmed, by hand in a terminal on that computer:
+
+```bash
+vibe remote allow
 ```
 
 ### `vibe screenshot`

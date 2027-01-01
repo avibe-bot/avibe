@@ -1274,10 +1274,6 @@ def wake_mail_exchange() -> None:
         pass  # Normal polling is independent of the hint.
 
 
-async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request("/internal/session-digest", data, socket_path, timeout=30)
-
-
 async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(

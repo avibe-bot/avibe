@@ -853,6 +853,9 @@ final class DirectPathController {
         var connectMs = -1
         var backend: DirectReturnRecord.Backend = .none
         var firstMs = -1
+        /// Looked at once, when the path first became usable in the visit.
+        var lackLooked = false
+        var lack: DirectReturnRecord.Lack = .none
     }
     private var activeReturnVisit: ActiveReturnVisit?
     /// Relay closes decided on the main actor that the listener has not
@@ -1396,7 +1399,8 @@ final class DirectPathController {
             backend: visit.backend,
             firstMs: visit.firstMs,
             endMs: endMs,
-            result: result
+            result: result,
+            lack: visit.lack
         )
         pathUse.recordReturn(record, scope: visit.scope)
     }
@@ -1468,6 +1472,55 @@ final class DirectPathController {
         }
         visit.prefMs = DirectReturnRecord.clampObservedMs(probationClock.now() - visit.startedAtMs)
         activeReturnVisit = visit
+    }
+
+    /// What kept the path from being preferred at the moment it became
+    /// usable in this return, looked at once: nothing when it was preferred
+    /// then.
+    private func noteReturnLack(for target: DirectTarget) {
+        guard
+            var visit = activeReturnVisit,
+            !visit.lackLooked,
+            visit.scope.host == target.authority.host,
+            visit.scope.store == target.storeIdentifier
+        else {
+            return
+        }
+        visit.lackLooked = true
+        if visit.prefMs == -1 {
+            visit.lack = directLack(for: target)
+        }
+        activeReturnVisit = visit
+    }
+
+    /// The first thing `directAuthorized` finds missing for `target`, in
+    /// its order.
+    private func directLack(for target: DirectTarget) -> DirectReturnRecord.Lack {
+        guard target == self.target else {
+            return .other
+        }
+        guard
+            target.storeIdentifier == websiteDataStore.identifier,
+            routeOwner.routes(target.authority.host, store: target.storeIdentifier)
+        else {
+            return .route
+        }
+        guard isUsable else {
+            return .probation
+        }
+        guard acceptedGeneration != nil else {
+            return .other
+        }
+        guard listenerState == .ready else {
+            return .listener
+        }
+        guard !isInBackground else {
+            return .other
+        }
+        guard isCurrentRuntime(target.runtime) else {
+            return .account
+        }
+        return .other
     }
 
     private func noteReturnHeldStatusRelease(_ reason: HeldStatusRelease) {
@@ -1749,6 +1802,13 @@ final class DirectPathController {
         let store = websiteDataStore.identifier
         guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
             return .normal
+        }
+        // A path dialled from memory is on its way and carries nothing
+        // before the public name's word: what the App sends by itself (a
+        // recording left over, a receipt) waits for it, three seconds and a
+        // half at most, rather than be sent where the path is not yet.
+        if transport.awaitsPublicWord, selectedTarget?.authority == authority {
+            return .unavailable
         }
         return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
     }
@@ -2282,10 +2342,21 @@ final class DirectPathController {
                 currentPath = nil
                 negativeReportSelection = target.selection
                 updatePreference()
+                noteReturnLack(for: target)
                 releaseDetachedHeldStatus(.negative, for: target)
                 return
             }
             adoptedPathIsUsable(for: target)
+            noteReturnLack(for: target)
+            return
+        case .peerBeganAgain:
+            // The link that was lost did not die of its path: the rise it
+            // made is taken back before the next link comes up.
+            probation.peerBeganAgain(
+                DirectProbationDefaultsStore.entry(accountID: target.runtime.account.id, host: target.authority.host),
+                now: probationClock.now(), wall: probationClock.wall()
+            )
+            storeProbation()
             return
         case .pathChanged(let kind):
             // The connection moved between the relay and a direct address.

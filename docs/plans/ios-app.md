@@ -138,6 +138,7 @@ interface AvibeNative {
 | `app` | `app.info()`, `app.openExternal({url})` | `app.foreground`, `app.background` |
 | `badge` | `badge.set({count})`: the App icon badge shows `count`, the Inbox total the Web UI shows; `0` clears it. Fire-and-forget. | - |
 | `haptics` | `haptics.impact({style})`, `haptics.notify({type})`, `haptics.selection()` | - |
+| `network` | `network.status()` → `{sequence: number, expensive: boolean, constrained: boolean}` from `NWPath.isExpensive` and `isConstrained` of one foreground-only `NWPathMonitor`. No parameters; no network kind, name, or address. Main frame of the instance origin only. Before the first path arrives (or after a return to the front before a fresh path arrives), waits up to 2 s then answers `expensive: true, constrained: false`. | `network.changed({sequence, expensive, constrained})` (`avibe:native:network.changed`), only when `expensive` or `constrained` changes; `sequence` only rises |
 | `notifications` | `notifications.reconcile({unreadSessions, asOf})`: the Sessions with unread messages in one whole Inbox snapshot, and when the read that produced it started. Native retires the delivered notifications of every other Session. Fire-and-forget. | - |
 | `keyboardResizesViewport` | No calls. Declares that UIKit shrinks this WebView's viewport with `keyboardLayoutGuide`. | - |
 | `voice` | `voice.permission()` (the grant itself needs no call) | `voice.trigger({action: 'start' \| 'stop'})` from App Intents and hardware |
@@ -1092,8 +1093,9 @@ Push to APNs (section 8).
   photo saving.
 - **Privacy**: a privacy manifest (`PrivacyInfo.xcprivacy`) and App Store
   privacy labels covering the account email and user ID, the push token the
-  avibe.bot relay stores, audio sent for transcription through avibe.bot, and
-  its voice usage records (`ios/README.md`, TestFlight).
+  avibe.bot relay stores, audio sent for transcription through avibe.bot,
+  connected HealthKit health and fitness records, messages/mail and other user
+  content, and voice usage records (`ios/README.md`, TestFlight).
 - **Export compliance**: standard HTTPS and CryptoKit only.
 
 ### Apple account and team access

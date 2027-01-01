@@ -39,7 +39,7 @@ test('a mouse hold on the empty composer records, and the release sends the word
   await page.waitForTimeout(1_200);
   await page.mouse.up();
   await expect.poll(() => page.evaluate(() => window.voiceShortcutTest.spoken)).toEqual([
-    { text: 'Send this transcript', metadata: { input: 'voice' } },
+    { text: 'Send this transcript', metadata: { input: 'voice', client_message_id: expect.any(String) } },
   ]);
   await expect(page.getByRole('textbox')).toHaveText('');
   // Heard in this conversation: its Agent's last reply and the user's previous message.

@@ -1,9 +1,10 @@
-"""Owner-only local mailbox settings. No custody operations, and one question to avibe.bot: whether it carries letters for this Avibe."""
+"""Local mailbox settings, for who manages the instance: a person at a page, never an Agent. No custody operations, and one question to avibe.bot: whether it carries letters for this Avibe."""
 
 from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import BoundedSemaphore
 from time import monotonic, sleep
 
@@ -17,14 +18,72 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from vibe.account_session_revoke import pairing_epoch_for_identity
 from vibe.authorization import (
-    AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
+    AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_manager,
 )
 from vibe.binding_admission import reset_in_progress
-from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import remote_config_lock as config_file_lock, request_credentials, resolve_remote_access
+
+
+_mail_read_admitted_var: ContextVar[bool | None] = ContextVar("avibe_mail_read_admitted", default=None)
+
+
+@contextmanager
+def mail_read_admission(admitted: bool | None):
+    """Carry a stream's captured human-mail admission decision across worker threads."""
+    token = _mail_read_admitted_var.set(admitted)
+    try:
+        yield
+    finally:
+        _mail_read_admitted_var.reset(token)
+
+
+def is_organization_instance(context: AuthorizationContext | None = None) -> bool:
+    """True when the caller or this Avibe's configured pairing is an Organization instance.
+
+    Fails closed on unreadable/corrupt config (only genuine ``FileNotFoundError`` is treated
+    as an unpaired local Personal Avibe).
+    """
+    if context is not None and context.instance_kind == "organization":
+        return True
+    try:
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+    except FileNotFoundError:
+        return False
+    except Exception:
+        logger.warning("Mailbox: failed to read network config for organization check; failing closed", exc_info=True)
+        return True
+    return cloud.instance_kind == "organization"
+
+
+def can_read_letters(context: AuthorizationContext | None) -> bool:
+    """True iff a human Personal manager may see letter metadata/previews on this path.
+
+    Honors a stream's captured ``mail_read_admission`` ContextVar and the active HTTP
+    request's ``g.mail_human_admitted`` decision (blocking Agent/delegated headers such as
+    ``X-Avibe-Session-Id`` or ``X-Avibe-Delegated-Caller``), as well as ambient
+    ``current_invocation_authority()``, explicit non-None authority, role/subject checks,
+    and Organization exclusion.
+    """
+    if _mail_read_admitted_var.get() is False:
+        return False
+    from vibe.ui_compat import _g_var
+
+    http_g = _g_var.get(None)
+    if http_g is not None and getattr(http_g, "mail_human_admitted", None) is False:
+        return False
+    if current_invocation_authority() is not None:
+        return False
+    if context is None:
+        return False
+    try:
+        require_manager(context)
+    except InstanceAuthorizationError:
+        return False
+    return not is_organization_instance(context)
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
-    require_room_owner(context)
+    require_manager(context)
     if (not (context.is_remote or local) or current_invocation_authority() is not None
             or any(key in headers for key in ("X-Avibe-Delegated-Caller", "X-Vibe-Delegated-Change",
                                               "X-Avibe-Session-Id", "X-Vibe-Session-Id", "X-Session-Id",
@@ -97,7 +156,7 @@ def _offered(engine, context) -> None:
 
     with owner_access(engine, context, history=True) as (_, config):
         cloud, status = resolve_remote_access(config)
-        credentials = None if status.error else cloud.runtime_credentials()
+        credentials = None if status.error else request_credentials(cloud)
     if not credentials:
         return  # The opening itself says why.
     try:
@@ -113,7 +172,7 @@ def _offered(engine, context) -> None:
 
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
-    require_room_owner(context)
+    require_manager(context)
     token = None
 
     def attempt():

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { notePageHold, setPageWhyReader, takePageReport, type PageWhy } from './pageReport';
+import { notePageFirst, notePageHold, setPageWhyReader, takePageReport, type PageWhy } from './pageReport';
 
 describe('the page report', () => {
   let stop: () => void = () => {};
@@ -45,6 +45,27 @@ describe('the page report', () => {
     expect(takePageReport()).toBe('on_path;hold=0');
     notePageHold(5_000);
     expect(takePageReport()).toBe('on_path;hold=1000');
+  });
+
+  it('says a return\'s first answer once, after the rest, whether or not the word is due', () => {
+    stop = setPageWhyReader(() => 'on_path');
+    expect(takePageReport()).toBe('on_path');
+    notePageFirst(1480.6, 'other', 1000);
+    expect(takePageReport()).toBe('on_path;first=1481;via=other;held=1000');
+    expect(takePageReport()).toBeNull();
+    // With the next return's hold in one report, within the instance's
+    // bounds, and of two first answers the later.
+    notePageFirst(400, 'other', 300);
+    notePageFirst(90_000, 'direct', 5_000);
+    notePageHold(42);
+    expect(takePageReport()).toBe('on_path;hold=42;first=60000;via=direct;held=1000');
+    expect(takePageReport()).toBeNull();
+  });
+
+  it('keeps no first answer for a page that has no word', () => {
+    notePageFirst(400, 'direct', 300);
+    stop = setPageWhyReader(() => 'idle');
+    expect(takePageReport()).toBe('idle');
   });
 
   it('keeps no hold for a page that has no word', () => {

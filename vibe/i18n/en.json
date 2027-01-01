@@ -208,6 +208,13 @@
     "device_target_model": "Choose a model for the device Bot.",
     "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
   },
+  "newDevice": {
+    "asks": "A new device is waiting for you to confirm it",
+    "signedIn": "A new device signed in",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
+    "unknown": "Unknown device"
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
@@ -272,6 +279,7 @@
     "modelHubDisabled": "Model Hub is disabled on this instance, so {backend} has no model to run on.",
     "modelGatewayOff": "Model Hub is off, so {backend} has no model to run on. Open Models and click Retry, then choose a model.",
     "modelSourceRequired": "{backend} has no model provider yet. Add an API key or a subscription in Models.",
+    "sentOnceThereIsAModel": "{refusal} This message is sent by itself once that is done.",
     "modelsNextStepImUrl": "Someone who manages this Avibe can fix it in Models: {url}",
     "modelsNextStepIm": "Someone who manages this Avibe can fix it in Models, in the Avibe Workbench.",
     "opencodeModelProviderRequired": "Select an OpenCode model with a provider in Avibe, or configure its Model Hub route.",
@@ -423,6 +431,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",
+      "jobProcessLimit": "The command was stopped: it ran too many processes at once.",
+      "jobMemoryLimit": "The command was stopped: it used too much memory.",
+      "jobLimitUnconfirmed": "Avibe tried to stop the command after it hit a resource limit, but some processes may still be running.",
       "jobStoppedByVibeStop": "The command was stopped by `vibe stop`.",
       "jobStoppedAtLifetime": "The command was stopped when the Watch reached its lifetime.",
       "jobEndedWithoutExitCode": "The command ended without an exit code.",
@@ -1251,6 +1262,7 @@
       "timedOut": "{backend} setup timed out. Start setup again to retry.",
       "success": "{backend} login is active again.",
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
+      "loginFinishing": "The last sign-in is still finishing. Its folder isn't responding. Try again in a little while.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeMixedSettings": "OpenCode has conflicting settings for this provider. Save the Base URL and API key together.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new Base URL and API key together.",
@@ -1361,6 +1373,7 @@
       "error": {
         "cannotReadArgsJson": "Cannot read the --args-json file: {error}",
         "argsJsonObject": "--args-json must contain a JSON object",
+        "argsJsonObjectWindows": "--args-json must contain a JSON object. On Windows, the shell may have stripped the quotes; use --arg name=value instead.",
         "argNameValue": "--arg values must use name=value",
         "sessionArgumentForbidden": "The Computer Use session is bound to the caller's Avibe Session and cannot be supplied through --args-json or --arg.",
         "outputArgumentConflict": "Use --output or screenshot_out_file in --args-json, not both.",
@@ -1534,10 +1547,10 @@
     "restartRefused": "Nothing was restarted. Avibe Desktop manages this Avibe, and this command belongs to an older installation. Use {path} restart."
   },
   "cliHealth": {
-    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
+    "versionMismatch": "Expected {backend} {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
-    "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."
+    "repairPathConflict": "Another {backend} command or a leftover file is in the way, so nothing was installed or repaired. Remove that file or its PATH entry and try again, or reinstall {backend} with its original installer."
   },
   "agentInstall": {
     "installFailed": "Could not install {backend}.",
@@ -1728,6 +1741,7 @@
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
       "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engine_is_replaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engine_has_no_room": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engine_missing_long": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",

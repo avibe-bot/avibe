@@ -239,9 +239,9 @@ def befriended(conn, scope, peer, now, *, name=None):
         known, *between, *(refs.c[k] == v for k, v in scope.items())).values(peer_instance_id=peer.instance_id))
 
 
-def _block_stranger(conn, book, uid, now):
+def _block_stranger(conn, book, uid, now, *, is_owner: bool = True):
     from core import mail_own, mail_people
-    from core.mail_friends import _friend, _put, contacts
+    from core.mail_friends import _friend, _put, contacts, require_may_lift_instance_block
     from core.mail_outside import NOBODY
 
     c = letters.c
@@ -271,6 +271,7 @@ def _block_stranger(conn, book, uid, now):
             _put(conn, book.scope, "blocked", who, dict(label=label, address=name, name=None), now)
         return _hush(conn, book.scope, row.peer_instance_id, who)
     else:
+        require_may_lift_instance_block(conn, book.scope, row.peer_instance_id, is_owner=is_owner)
         if friend and friend.state != "ended":
             book.remove_in(conn, friend)  # Nobody asks an Avibe he has blocked to be a friend.
         conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
@@ -323,15 +324,19 @@ def put_away(conn, ids, now):
             keep(conn, uid, now)
 
 
-def _unblock_stranger(conn, book, uid, candidates, now):
+def _unblock_stranger(conn, book, uid, candidates, now, *, is_owner: bool = True):
+    from core.mail_friends import _entry, require_may_lift_instance_block
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
+    require_may_lift_instance_block(conn, book.scope, peer, is_owner=is_owner)
     if whole := conn.scalar(select(friends.c.entry_id).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]).where(friends.c.blocked_at.is_not(None))):
-        change(conn, book, "unblock", whole)  # That covers this address too. As its card says, he lets go both.
-    rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
+        change(conn, book, "unblock", whole, is_owner=is_owner)  # That covers this address too. As its card says, he lets go both.
+    # One address, while its whole Avibe is shut as well, as after 「不是我的」: only that one word goes. What it wrote stays where the other block holds it.
+    shut = "@" in (peer or "") and _entry(conn, book.scope, "blocked", peer.rpartition("@")[2])
+    rows = [] if shut else conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
-    book.unblock_in(conn, uid)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
+    book.unblock_in(conn, uid, is_owner=is_owner)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
     keep_ours(conn, book.scope, {row.id for row in rows})
 
 
@@ -360,7 +365,7 @@ def _block_address(conn, book, one, now):
     _hush(conn, book.scope, one.row.instance_id, who)
 
 
-def change(conn, book, action, uid, *, everything=False, thread=False):
+def change(conn, book, action, uid, *, everything=False, thread=False, is_owner: bool = True):
     from core.mail_friends import contact, contacts
 
     now = mail._now()
@@ -381,7 +386,11 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
     if action == "block" and (one := contact(conn, book.scope, uid)) and len(contacts(conn, book.scope, one.row.instance_id)) > 1:
         return _block_address(conn, book, one, now)
     if not row:
-        return _unblock_stranger(conn, book, uid, candidates, now) if action == "unblock" else _block_stranger(conn, book, uid, now)
+        return (
+            _unblock_stranger(conn, book, uid, candidates, now, is_owner=is_owner)
+            if action == "unblock"
+            else _block_stranger(conn, book, uid, now, is_owner=is_owner)
+        )
     if row.state not in ("friend", "stopped") or bool(row.blocked_at) != (action == "unblock"):
         raise mail.MailError("changed")
     if action == "unblock":

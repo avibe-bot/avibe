@@ -62,7 +62,7 @@ export type Bot = {
   created_at?: string | null;
   /** When the user last wrote to it (ISO); owner rows only. */
   last_user_message_at?: string;
-  /** The partner's own status line (`vibe who set`). Absent means not known (never "none"). */
+  /** The partner's own status line (out of its closing slip). Absent means not known (never "none"). */
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent means not known. */
   line_set_at?: string | null;

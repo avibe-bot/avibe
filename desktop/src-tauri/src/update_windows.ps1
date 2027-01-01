@@ -167,8 +167,7 @@ function Test-AvibeRollbackTree(
     [string]$TreeDir,
     [string]$ExeName,
     [string]$ExpectedVersion,
-    [string]$ExpectedRuntimeId,
-    [bool]$RequireDriver
+    [string]$ExpectedRuntimeId
 ) {
     if (-not (Test-AvibeRealDirectory $TreeDir)) { throw 'Rollback tree is not a real directory' }
     if ($ExpectedRuntimeId -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid expected runtime identity' }
@@ -184,7 +183,27 @@ function Test-AvibeRollbackTree(
     if ([IO.Directory]::Exists($cuDir) -or [IO.File]::Exists($cuDir)) {
         if (-not (Test-AvibeRealDirectory $cuDir)) { throw 'Rollback computer-use directory is not real' }
     }
-    if ($RequireDriver -or [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)) {
+    # Computer Use is optional (e.g. antivirus removed it before update): absence
+    # never blocks rollback, while any entry present at cua-driver.exe must be signed.
+    $cuDriverPresent = [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)
+    if (-not $cuDriverPresent) {
+        try {
+            $null = [IO.File]::GetAttributes($cuDriver)
+            $cuDriverPresent = $true
+        } catch {
+            $ex = $_.Exception
+            $notFound = $false
+            while ($null -ne $ex) {
+                if ($ex -is [IO.FileNotFoundException] -or $ex -is [IO.DirectoryNotFoundException]) {
+                    $notFound = $true
+                    break
+                }
+                $ex = $ex.InnerException
+            }
+            if (-not $notFound) { throw }
+        }
+    }
+    if ($cuDriverPresent) {
         Test-AvibeAuthenticode $cuDriver
     }
     $rtDir = Join-Path $TreeDir 'runtime'
@@ -318,6 +337,10 @@ function Read-AvibeUpdateTicketOnce($handoff, $requestData) {
     $ticket = $ticketJson | ConvertFrom-Json
     if (-not $ticket.PSObject.Properties['lease_confirmed'] -or
         $ticket.lease_confirmed -isnot [bool]) { throw 'Invalid update handoff lease flag' }
+    if ($ticket.PSObject.Properties['prepare_at_cut'] -and
+        ($ticket.prepare_at_cut -isnot [bool] -or ($ticket.prepare_at_cut -and $ticket.lease_confirmed))) {
+        throw 'Invalid update handoff timing'
+    }
     foreach ($name in @('selector', 'token', 'instance', 'runtime_id', 'home', 'python', 'runtime_root',
                         'worker_holder', 'successor_holder', 'target_version', 'target_executable')) {
         if (-not $ticket.PSObject.Properties[$name] -or
@@ -479,7 +502,7 @@ function Update-AvibeHandoff($handoff, $requestData) {
     if ($null -eq $handoff -or $handoff.Disabled) { return }
     try {
         Read-AvibeUpdateTicket $handoff $requestData
-        if ($null -eq $handoff.Ticket) { return }
+        if ($null -eq $handoff.Ticket -or $handoff.Ticket.prepare_at_cut -eq $true) { return }
         if (-not $handoff.Ticket.lease_confirmed) {
             Disable-AvibeUpdateHandoff $handoff 'identity-only ticket'
             return
@@ -700,16 +723,21 @@ function Invoke-AvibeReplacement($requestData) {
             $handoff.Successor = Start-Process -FilePath $handoff.Ticket.target_executable -ArgumentList @('--update-handoff', $quotedSelector) -PassThru
             $successorStarted = $true
             $handoff.SuccessorStarted = $true
-            if (-not $handoff.Disabled) {
+            if (-not $handoff.Disabled -and $handoff.Ticket.prepare_at_cut -ne $true) {
                 $handoff.AckUntil = $handoff.Clock.ElapsedMilliseconds + 15000
                 Wait-AvibeUpdateSuccessor $handoff $requestData
             }
-            # Identity-only tickets remain until the successor reads its pin.
+            # Unleased tickets remain until the successor reads its pin.
             # There is no worker lease to preserve or abort by waiting here.
         }
     } catch {
         $failure = $_
         Stop-AvibeUpdateHandoff $handoff
+        if (-not $installationVerified -and $null -ne $handoff -and $null -ne $handoff.Ticket -and
+            $handoff.Ticket.prepare_at_cut -eq $true) {
+            # No lease was created. Discard the unused pin before restoring.
+            try { Remove-AvibePathNoFollow $handoff.Directory } catch { }
+        }
         # Only installation failure permits restoration. A verified app remains
         # installed even if launching it or optional handoff observation fails.
         # Receipt loss itself never interrupts the existing descendant wait.
@@ -759,10 +787,9 @@ function Invoke-AvibeRollback($requestData) {
         if ([IO.Path]::GetDirectoryName($backup).TrimEnd('\') -ine $parent.TrimEnd('\')) {
             throw 'Rollback backup must reside beside the installation directory'
         }
-        $requireDriver = [IO.File]::Exists((Join-Path $requestData.directory 'computer-use\cua-driver.exe'))
         # Check 1 (before ready): verify running binary + backup tree fail-closed.
         Test-AvibeAuthenticode $requestData.executable
-        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId
         $probe = Join-Path $parent ('.avibe-rb-' + [Guid]::NewGuid().ToString() + '.probe')
         [IO.File]::WriteAllText($probe, '')
         Remove-Item -LiteralPath $probe
@@ -773,12 +800,12 @@ function Invoke-AvibeRollback($requestData) {
         if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory changed before swap' }
         if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory changed before swap' }
         Test-AvibeAuthenticode $requestData.executable
-        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId
         $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
         Invoke-AvibeSwapDirectory $requestData.directory $backup $displacedDir
         $swapped = $true
         # Check 3 (after swap, immediately before start): verify the installed restored tree before launching it.
-        Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId
         Start-Process -FilePath $requestData.executable
     } catch {
         $failure = $_

@@ -390,6 +390,7 @@ def download_to_path(
     *,
     max_bytes: int | None = None,
     release_asset: Mapping[str, Any] | None = None,
+    opener: Callable[..., Any] | None = None,
 ) -> None:
     """Stream each attempt from byte zero, never retaining an incomplete file."""
     def download(response: Any) -> None:
@@ -408,4 +409,4 @@ def download_to_path(
                 destination.unlink(missing_ok=True)
             raise
 
-    _with_response(request, download, release_asset=release_asset)
+    _with_response(request, download, release_asset=release_asset, opener=opener)

@@ -692,7 +692,6 @@ def test_no_product_sentence_help_notice_or_skill_names_a_retired_mail_verb(monk
         ["outbox", "--help"],
         ["outbox", "withdraw", "--help"],
         ["who", "--help"],
-        ["who", "set", "--help"],
         ["who", "add", "--help"],
         ["who", "remove", "--help"],
         ["mail", "--help"],

@@ -21,7 +21,6 @@ $ErrorActionPreference = "Stop"
 # Configuration
 $REPO = "avibe-bot/avibe"
 $PACKAGE_NAME = "avibe-os"
-$NODE_MINIMUM_REQUIREMENT = "20.19+ or 22.12+"
 # uv 0.10.8 and later fetch managed Python from Astral's CDN and fall back to
 # GitHub; earlier uv fetches it from GitHub only. Get-UvPythonInstallMirror
 # gives earlier uv the CDN for the install step unless the user chose a source.
@@ -31,6 +30,10 @@ $PUBLIC_INSTALL_SCRIPT_URL = "https://avibe.bot/install.ps1"
 # uv's configured tool bin. Keep in step with INSTALLER_LAUNCHER_DIRS in
 # vibe/upgrade.py; entries without a drive do not apply on Windows.
 $INSTALLER_LAUNCHER_DIRS = @("~/.local/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin")
+$script:ActivatedLauncher = $null
+$script:ActivatedCandidate = $null
+# Capture command resolution before the installer prepends its own directory.
+$script:OriginalVibe = Get-Command vibe -ListImported -ErrorAction SilentlyContinue | Select-Object -First 1
 
 function Write-Banner {
     Write-Host @"
@@ -203,82 +206,6 @@ function Invoke-WebScriptWithRetry {
             Write-Warning "Dependency request failed (attempt $attempt/3); retrying in $delay second(s)."
             Start-Sleep -Seconds $delay
         }
-    }
-}
-
-function Test-Node {
-    if (-not (Test-Command "node")) {
-        return $false
-    }
-    try {
-        $version = (& node --version).Trim().TrimStart("v")
-        $parts = $version.Split(".")
-        $major = [int]$parts[0]
-        $minor = [int]$parts[1]
-        if ($major -eq 20) {
-            return $minor -ge 19
-        }
-        if ($major -gt 22) {
-            return $true
-        }
-        if ($major -eq 22) {
-            return $minor -ge 12
-        }
-        return $false
-    } catch {
-        return $false
-    }
-}
-
-function Install-Node {
-    if ($env:VIBE_INSTALL_SKIP_NODE -eq "1") {
-        Write-Warning "Skipping Node.js installation because VIBE_INSTALL_SKIP_NODE=1"
-        return
-    }
-
-    if (Test-Node) {
-        Write-Success "Node.js is already installed"
-        return
-    }
-
-    Write-Info "Installing Node.js $NODE_MINIMUM_REQUIREMENT for Show Pages runtime..."
-    if (Test-Command "winget") {
-        $result = Invoke-NativeCommand -FilePath "winget" -Arguments @(
-            "install",
-            "OpenJS.NodeJS.LTS",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-            "--silent"
-        )
-        if (-not $result.Success) {
-            $message = "Failed to install Node.js with winget"
-            if ($result.Output) {
-                $message += ":`n$($result.Output)"
-            }
-            throw $message
-        }
-
-        $persistedPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-        $env:Path = $env:Path + ";" + $persistedPath
-        if (Test-Node) {
-            Write-Success "Node.js installed successfully"
-            return
-        }
-    }
-
-    throw "Node.js $NODE_MINIMUM_REQUIREMENT is required for Show Pages runtime. Please install Node.js LTS from https://nodejs.org/ if needed."
-}
-
-function Install-NodeOptional {
-    try {
-        Install-Node
-    } catch {
-        $message = ($_ | Out-String).Trim()
-        if ($message) {
-            Write-Warning $message
-        }
-        Write-Warning "Node.js $NODE_MINIMUM_REQUIREMENT is not available, so managed Show Pages may install/start later when first used."
-        Write-Warning "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
     }
 }
 
@@ -535,6 +462,8 @@ function Invoke-UvToolInstallAttempt {
     param([string[]]$Arguments, [string]$PythonInstallMirror)
 
     $runtimeHome = Get-RuntimeHome
+    $script:ActivatedLauncher = $null
+    $script:ActivatedCandidate = $null
     $generationRoot = Join-Path (Join-Path $runtimeHome "runtime\install-generations") ([Guid]::NewGuid().ToString("N"))
     # 3.0.13 identifies uv-managed installs from the executable's /uv/tools/
     # path. Keep that released contract in every generation so the old binary
@@ -696,6 +625,8 @@ function Invoke-UvToolInstallAttempt {
                 }
             }
         }
+        $script:ActivatedLauncher = $stableLauncher
+        $script:ActivatedCandidate = $candidate
         if ($activation.Output) {
             # Retention may defer safely while activation succeeds. Do not hide
             # its ownership/visibility diagnostics in captured native output.
@@ -1036,22 +967,449 @@ function Install-VibeFromSources {
     }
 }
 
+function Test-PathModificationOptOut {
+    $raw = $env:UV_NO_MODIFY_PATH
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return $false
+    }
+    return $raw.Trim().ToLowerInvariant() -notin @("0", "false", "no", "off")
+}
+
+function Get-NormalizedPathDirectory {
+    param(
+        [string]$Path,
+        [bool]$ExpandEnvironment = $false
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+    $candidate = $Path.Trim()
+    if ($candidate.Length -ge 2 -and $candidate.StartsWith('"') -and $candidate.EndsWith('"')) {
+        $candidate = $candidate.Substring(1, $candidate.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        return $null
+    }
+    if ($ExpandEnvironment) {
+        $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+        if (-not [string]::IsNullOrWhiteSpace($realProfile)) {
+            $candidate = [regex]::Replace(
+                $candidate,
+                '%USERPROFILE%',
+                [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $realProfile },
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+        $candidate = [System.Environment]::ExpandEnvironmentVariables($candidate)
+    }
+    if (-not (Test-FullyQualifiedPath $candidate)) {
+        return $null
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($candidate)
+    } catch {
+        return $null
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($root -and $full.Length -gt $root.Length) {
+        $full = $full.TrimEnd("\", "/")
+    }
+    return $full
+}
+
+function Test-RawPathContainsDirectory {
+    param(
+        [string]$RawPath,
+        [string]$TargetDirectory,
+        [bool]$ExpandEnvironment = $false
+    )
+
+    $normalizedTarget = Get-NormalizedPathDirectory -Path $TargetDirectory -ExpandEnvironment:$false
+    if (-not $normalizedTarget -or [string]::IsNullOrEmpty($RawPath)) {
+        return $false
+    }
+    foreach ($segment in ($RawPath -split ";")) {
+        $entry = Get-NormalizedPathDirectory -Path $segment -ExpandEnvironment:$ExpandEnvironment
+        if ($entry -and $entry.Equals($normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Add-DirectoryToRawPath {
+    param(
+        [string]$RawPath,
+        [string]$Directory
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RawPath) -or [string]::IsNullOrWhiteSpace($RawPath.Trim(";"))) {
+        return $Directory
+    }
+    if ($RawPath.EndsWith(";")) {
+        return "$RawPath$Directory"
+    }
+    return "$RawPath;$Directory"
+}
+
+function Read-RegistryPathEntry {
+    param(
+        [ValidateSet("Machine", "User")]
+        [string]$Scope
+    )
+
+    $key = $null
+    try {
+        if ($Scope -eq "Machine") {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                "SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                $false
+            )
+        } else {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+        }
+        if ($null -eq $key) {
+            return @{
+                Exists = $false
+                ValueName = "Path"
+                RawValue = $null
+                Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                Readable = $true
+                Error = $null
+            }
+        }
+        $valueName = $key.GetValueNames() | Where-Object { $_ -ieq "Path" } | Select-Object -First 1
+        if (-not $valueName) {
+            return @{
+                Exists = $false
+                ValueName = "Path"
+                RawValue = $null
+                Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                Readable = $true
+                Error = $null
+            }
+        }
+        $kind = $key.GetValueKind($valueName)
+        if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            return @{
+                Exists = $true
+                ValueName = $valueName
+                RawValue = $null
+                Kind = $kind
+                Readable = $false
+                Error = "registry Path value has unexpected type $kind"
+            }
+        }
+        $raw = $key.GetValue($valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        return @{
+            Exists = $true
+            ValueName = $valueName
+            RawValue = if ($null -eq $raw) { "" } else { [string]$raw }
+            Kind = $kind
+            Readable = $true
+            Error = $null
+        }
+    } catch {
+        return @{
+            Exists = $false
+            ValueName = "Path"
+            RawValue = $null
+            Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            Readable = $false
+            Error = $_.Exception.Message
+        }
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+}
+
+function Send-EnvironmentSettingChange {
+    try {
+        if (-not ("AvibeInstaller.NativeMethods" -as [type])) {
+            Add-Type -Namespace AvibeInstaller -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern System.IntPtr SendMessageTimeoutW(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult
+);
+
+public static bool BroadcastEnvironmentChange() {
+    System.UIntPtr result;
+    return SendMessageTimeoutW(
+        new System.IntPtr(0xffff),
+        0x001Au,
+        System.UIntPtr.Zero,
+        "Environment",
+        0x0002u,
+        5000u,
+        out result
+    ) != System.IntPtr.Zero;
+}
+'@
+        }
+        $null = [AvibeInstaller.NativeMethods]::BroadcastEnvironmentChange()
+    } catch {
+        # Best-effort notification to Explorer/shell windows; the registry write
+        # itself is already persisted and verified.
+    }
+}
+
+function Write-UserPathRegistryValue {
+    param(
+        [string]$ValueName,
+        [string]$RawValue,
+        [Microsoft.Win32.RegistryValueKind]$Kind
+    )
+
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+        if ($null -eq $key) {
+            return @{ Success = $false; Error = "could not open HKCU\Environment for writing" }
+        }
+        $key.SetValue($ValueName, $RawValue, $Kind)
+        $readback = $key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $readbackKind = $key.GetValueKind($ValueName)
+        if ([string]$readback -cne $RawValue -or $readbackKind -ne $Kind) {
+            return @{ Success = $false; Error = "Windows did not keep the new value" }
+        }
+    } catch {
+        return @{ Success = $false; Error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+
+    Send-EnvironmentSettingChange
+    return @{ Success = $true; Error = $null }
+}
+
+function Get-UserPathPersistencePolicy {
+    param([string]$StableBin)
+
+    if (Test-PathModificationOptOut) {
+        return @{ ShouldModify = $false; Reason = "UV_NO_MODIFY_PATH is set" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:UV_TOOL_BIN_DIR)) {
+        return @{ ShouldModify = $false; Reason = "UV_TOOL_BIN_DIR is set" }
+    }
+    $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+    $normalizedRealProfile = Get-NormalizedPathDirectory -Path $realProfile -ExpandEnvironment:$false
+    $normalizedEnvProfile = Get-NormalizedPathDirectory -Path $env:USERPROFILE -ExpandEnvironment:$false
+    if (-not $normalizedRealProfile -or -not $normalizedEnvProfile -or
+        -not $normalizedEnvProfile.Equals($normalizedRealProfile, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ ShouldModify = $false; Reason = "USERPROFILE does not match the current Windows user profile" }
+    }
+    $expectedDefaultBin = Get-NormalizedPathDirectory -Path ([System.IO.Path]::Combine($normalizedRealProfile, ".local\bin")) -ExpandEnvironment:$false
+    $normalizedBin = Get-NormalizedPathDirectory -Path $StableBin -ExpandEnvironment:$false
+    if (-not $expectedDefaultBin -or -not $normalizedBin -or
+        -not $normalizedBin.Equals($expectedDefaultBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ ShouldModify = $false; Reason = "launcher directory is outside the default user bin directory" }
+    }
+    return @{ ShouldModify = $true; Reason = $null }
+}
+
+function Find-PersistedVibeCommand {
+    param(
+        [hashtable]$MachineEntry,
+        [hashtable]$UserEntry
+    )
+
+    $extensions = New-Object System.Collections.Generic.List[string]
+    $rawPathExt = if ($env:PATHEXT) { $env:PATHEXT } else { ".COM;.EXE;.BAT;.CMD" }
+    foreach ($ext in ($rawPathExt -split ";") + @(".PS1")) {
+        $trimmed = $ext.Trim()
+        if (-not $trimmed) { continue }
+        if (-not $trimmed.StartsWith(".")) { $trimmed = ".$trimmed" }
+        $lower = $trimmed.ToLowerInvariant()
+        if (-not $extensions.Contains($lower)) {
+            $extensions.Add($lower)
+        }
+    }
+
+    foreach ($entry in @($MachineEntry, $UserEntry)) {
+        if ($null -eq $entry -or -not $entry.Readable -or [string]::IsNullOrEmpty($entry.RawValue)) {
+            continue
+        }
+        $expand = ($entry.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        foreach ($segment in ($entry.RawValue -split ";")) {
+            $dir = Get-NormalizedPathDirectory -Path $segment -ExpandEnvironment:$expand
+            if (-not $dir) { continue }
+            foreach ($ext in $extensions) {
+                $candidate = [System.IO.Path]::Combine($dir, "vibe" + $ext)
+                try {
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop) {
+                        return [System.IO.Path]::GetFullPath($candidate)
+                    }
+                } catch {
+                    # Unavailable mapped drives or offline shares on PATH must not abort verification.
+                    continue
+                }
+            }
+        }
+    }
+    return $null
+}
+
+function Ensure-StableBinOnUserPath {
+    param(
+        [string]$StableBin,
+        [string]$StableLauncher
+    )
+
+    $normalizedBin = Get-NormalizedPathDirectory -Path $StableBin -ExpandEnvironment:$false
+    $normalizedLauncher = [System.IO.Path]::GetFullPath($StableLauncher)
+    $machine = Read-RegistryPathEntry -Scope "Machine"
+    $user = Read-RegistryPathEntry -Scope "User"
+
+    $inMachine = $machine.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $machine.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($machine.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+    $inUser = $user.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $user.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($user.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+
+    if ($inMachine -or $inUser) {
+        $resolved = Find-PersistedVibeCommand -MachineEntry $machine -UserEntry $user
+        $shadowedBy = if ($resolved -and -not $resolved.Equals($normalizedLauncher, [System.StringComparison]::OrdinalIgnoreCase)) { $resolved } else { $null }
+        return @{
+            Status = "already_present"
+            Reason = $null
+            Error = $null
+            ShadowedBy = $shadowedBy
+            PersistedPathPresent = $true
+        }
+    }
+
+    $policy = Get-UserPathPersistencePolicy -StableBin $StableBin
+    if (-not $policy.ShouldModify) {
+        return @{
+            Status = "skipped"
+            Reason = $policy.Reason
+            Error = $null
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    if (-not $user.Readable) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = if ($user.Error) { $user.Error } else { "could not read User Path from registry" }
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    if (-not $normalizedBin -or $normalizedBin.Contains(";") -or $normalizedBin -match '[\r\n]') {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = "launcher directory path contains characters that cannot be stored in Path"
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $valueName = if ($user.ValueName) { $user.ValueName } else { "Path" }
+    $kind = if ($user.Exists) { $user.Kind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $updatedRaw = Add-DirectoryToRawPath -RawPath $user.RawValue -Directory $normalizedBin
+    $writeResult = Write-UserPathRegistryValue -ValueName $valueName -RawValue $updatedRaw -Kind $kind
+    if (-not $writeResult.Success) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = if ($writeResult.Error) { $writeResult.Error } else { "could not update User Path in registry" }
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $userAfter = Read-RegistryPathEntry -Scope "User"
+    $verified = $userAfter.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $userAfter.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($userAfter.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+    if (-not $verified) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = "Windows did not keep the new value"
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $resolved = Find-PersistedVibeCommand -MachineEntry $machine -UserEntry $userAfter
+    $shadowedBy = if ($resolved -and -not $resolved.Equals($normalizedLauncher, [System.StringComparison]::OrdinalIgnoreCase)) { $resolved } else { $null }
+    return @{
+        Status = "added"
+        Reason = $null
+        Error = $null
+        ShadowedBy = $shadowedBy
+        PersistedPathPresent = $true
+    }
+}
+
 function Test-Installation {
     Write-Info "Verifying installation..."
 
     $stableBin = Get-StableBinDirectory
     $stableLauncher = Join-Path $stableBin "vibe.exe"
-    $persistedPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path = "$stableBin;$persistedPath"
 
-    if (Test-Path -LiteralPath $stableLauncher) {
-        Write-Success "vibe command is available"
-        Write-Host ""
-        & $stableLauncher --help
-        return $true
+    if (-not (Test-Path -LiteralPath $stableLauncher -PathType Leaf)) {
+        Write-Error "Installation verification failed. vibe command not found."
     }
 
-    Write-Error "Installation verification failed. vibe command not found."
+    Write-Host ""
+    & $stableLauncher --help
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Installation verification failed. $stableLauncher --help exited with code $LASTEXITCODE."
+    }
+
+    $pathState = Ensure-StableBinOnUserPath -StableBin $stableBin -StableLauncher $stableLauncher
+
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $persistedPath = (@($machinePath, $userPath) | Where-Object { $_ }) -join ";"
+    if ($persistedPath) {
+        $env:Path = "$stableBin;$persistedPath"
+    } else {
+        $env:Path = $stableBin
+    }
+
+    if ($pathState.Status -eq "added") {
+        $hint = if ($pathState.ShadowedBy) { "" } else { " (open a new terminal to use 'vibe')" }
+        Write-Success "Added $stableBin to your User Path$hint"
+    }
+
+    $script:InstalledVibeCommand = "vibe"
+    if ($pathState.Status -eq "failed") {
+        $script:InstalledVibeCommand = $stableLauncher
+        Write-Warning "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or if you manage Path yourself, set `$env:UV_NO_MODIFY_PATH = '1' and rerun."
+    } elseif ($pathState.Status -eq "skipped" -and -not $pathState.PersistedPathPresent) {
+        $script:InstalledVibeCommand = $stableLauncher
+        Write-Warning "Installed $stableLauncher, but did not update your User Path ($($pathState.Reason)). Add $stableBin to your Path to run 'vibe' from new terminals."
+    } elseif ($pathState.ShadowedBy) {
+        $script:InstalledVibeCommand = $stableLauncher
+        Write-Warning "Installed $stableLauncher, but new terminals will run $($pathState.ShadowedBy) because it comes first in your Path. To use this install, run $stableLauncher."
+    } else {
+        Write-Success "vibe command is available"
+    }
+
+    return $true
 }
 
 function Prepare-ShowRuntime {
@@ -1066,10 +1424,20 @@ function Prepare-ShowRuntime {
         return
     }
 
-    Write-Info "Preparing Show Runtime for this platform..."
-    $result = Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")
+    Write-Info "Preparing runtime dependencies for this platform..."
+    $previousAutomaticPrepare = $env:VIBE_RUNTIME_PREPARE_AUTOMATIC
+    $env:VIBE_RUNTIME_PREPARE_AUTOMATIC = "1"
+    try {
+        $result = Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")
+    } finally {
+        if ($null -eq $previousAutomaticPrepare) {
+            Remove-Item Env:VIBE_RUNTIME_PREPARE_AUTOMATIC -ErrorAction SilentlyContinue
+        } else {
+            $env:VIBE_RUNTIME_PREPARE_AUTOMATIC = $previousAutomaticPrepare
+        }
+    }
     if ($result.Success) {
-        Write-Success "Show Runtime is ready"
+        Write-Success "Runtime dependencies are ready"
         return
     }
 
@@ -1077,23 +1445,117 @@ function Prepare-ShowRuntime {
     if ($result.Output) {
         Write-Warning $result.Output
     }
-    Write-Warning "Run 'vibe runtime prepare' after fixing Node.js or network access"
+    Write-Warning "Run 'vibe runtime prepare'"
+}
+
+# Narrow, read-only check for whether this home already has a running service.
+# Runs only the Python interpreter inside the generation activated by this run,
+# only when this home's service.lock already exists, and fails closed so errors
+# never block installation or print internal details.
+function Test-AvibeServiceRunning {
+    try {
+        $launcher = $script:ActivatedLauncher
+        $candidate = $script:ActivatedCandidate
+        if (-not $launcher -or -not $candidate -or
+            -not (Test-Path -LiteralPath $launcher -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $false
+        }
+        $resolvedLauncher = Resolve-LinkChain $launcher
+        $resolvedCandidate = Resolve-LinkChain $candidate
+        if (-not $resolvedLauncher.Equals($resolvedCandidate, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $launcherHash = Get-ContentHash $launcher
+            $candidateHash = Get-ContentHash $candidate
+            if (-not $launcherHash -or $launcherHash -ne $candidateHash) {
+                return $false
+            }
+        }
+
+        $runtimeHome = Get-RuntimeHome
+        $lockEntry = Get-DirectoryEntry (Join-Path $runtimeHome "runtime\service.lock")
+        if (-not $lockEntry -or $lockEntry.PSIsContainer -or
+            ($lockEntry.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            return $false
+        }
+
+        $generationRoot = Split-Path -Parent (Split-Path -Parent $resolvedCandidate)
+        $python = $null
+        foreach ($name in @("python.exe", "python3.exe")) {
+            $candidatePython = Join-Path $generationRoot "uv\tools\avibe-os\Scripts\$name"
+            if (Test-Path -LiteralPath $candidatePython -PathType Leaf) {
+                $python = $candidatePython
+                break
+            }
+        }
+        if (-not $python) {
+            return $false
+        }
+
+        $previousPythonPath = $env:PYTHONPATH
+        $previousPythonHome = $env:PYTHONHOME
+        $previousVirtualEnv = $env:VIRTUAL_ENV
+        $previousAvibeHome = $env:AVIBE_HOME
+        $previousLastExitCode = $global:LASTEXITCODE
+        Push-Location -LiteralPath $runtimeHome -ErrorAction Stop
+        try {
+            Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+            Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:AVIBE_HOME = $runtimeHome
+            $probe = Invoke-NativeCommand -FilePath $python -Arguments @(
+                "-I", "-B", "-c",
+                "import sys; from vibe.runtime import verified_service_running; sys.exit(1) if not verified_service_running() else None; from vibe.restart_supervisor import desktop_restart_plan; sys.exit(0 if desktop_restart_plan(sys.argv[1])[1] is None else 1)",
+                $launcher
+            )
+            return [bool]$probe.Success
+        } finally {
+            Pop-Location
+            if ($null -eq $previousPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue } else { $env:PYTHONPATH = $previousPythonPath }
+            if ($null -eq $previousPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue } else { $env:PYTHONHOME = $previousPythonHome }
+            if ($null -eq $previousVirtualEnv) { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue } else { $env:VIRTUAL_ENV = $previousVirtualEnv }
+            if ($null -eq $previousAvibeHome) { Remove-Item Env:AVIBE_HOME -ErrorAction SilentlyContinue } else { $env:AVIBE_HOME = $previousAvibeHome }
+            $global:LASTEXITCODE = $previousLastExitCode
+        }
+    } catch {
+        return $false
+    }
 }
 
 function Write-NextSteps {
+    $vibeCommand = if ($script:InstalledVibeCommand) { $script:InstalledVibeCommand } else { "vibe" }
+    if ($vibeCommand -ne "vibe") {
+        $vibeCommand = "& '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($vibeCommand))'"
+    }
+    $firstStepCommand = if ($vibeCommand -eq "vibe") { "'vibe'" } else { $vibeCommand }
+    $serviceRunning = Test-AvibeServiceRunning
     Write-Host ""
     Write-Host "Installation complete!" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "Next steps:" -ForegroundColor Blue
-    Write-Host "  1. Run 'vibe' to start the setup wizard"
-    Write-Host "  2. Configure your Slack app tokens in the web UI"
-    Write-Host "  3. Enable channels and start chatting with AI agents"
+    if ($serviceRunning) {
+        Write-Host ""
+        $restart = "'vibe restart'"
+        if ($vibeCommand -ne "vibe" -or $env:AVIBE_HOME -or -not $script:OriginalVibe -or $script:OriginalVibe.CommandType -ne 'Application' -or
+            $script:OriginalVibe.Path -ne $script:ActivatedLauncher) {
+            $launcher = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($script:ActivatedLauncher)
+            $restart = "& '$launcher' restart"
+            if ($env:AVIBE_HOME) {
+                $selectedHome = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent((Get-RuntimeHome))
+                $restart = "`$env:AVIBE_HOME = '$selectedHome'; $restart"
+            }
+        }
+        Write-Warning "Avibe is still running. Run $restart to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
+    } else {
+        Write-Host ""
+        Write-Host "Next steps:" -ForegroundColor Blue
+        Write-Host "  1. Run $firstStepCommand to start the setup wizard"
+        Write-Host "  2. Configure your Slack app tokens in the web UI"
+        Write-Host "  3. Enable channels and start chatting with AI agents"
+    }
     Write-Host ""
     Write-Host "Quick commands:" -ForegroundColor Blue
-    Write-Host "  vibe          - Start Avibe (service + web UI)"
-    Write-Host "  vibe status   - Check service status"
-    Write-Host "  vibe stop     - Stop all services"
-    Write-Host "  vibe doctor   - Run diagnostics"
+    Write-Host "  $vibeCommand          - Start Avibe (service + web UI)"
+    Write-Host "  $vibeCommand status   - Check service status"
+    Write-Host "  $vibeCommand stop     - Stop all services"
+    Write-Host "  $vibeCommand doctor   - Run diagnostics"
     Write-Host ""
     Write-Host "Uninstall:" -ForegroundColor Blue
     Write-Host "  $(Get-UninstallCommand)"
@@ -1903,6 +2365,26 @@ function Uninstall-Avibe {
 
     Write-RemainingVibe -Launchers $launchers
 
+    $stableBin = Get-StableBinDirectory
+    $stableLauncherPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($stableBin, "vibe.exe"))
+    $removedStableLauncher = $false
+    foreach ($launcher in $launchers) {
+        if ([System.IO.Path]::GetFullPath($launcher).Equals($stableLauncherPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+            -not (Get-DirectoryEntry $launcher)) {
+            $removedStableLauncher = $true
+            break
+        }
+    }
+    if ($removedStableLauncher) {
+        $userPathEntry = Read-RegistryPathEntry -Scope "User"
+        if ($userPathEntry.Readable -and (Test-RawPathContainsDirectory `
+            -RawPath $userPathEntry.RawValue `
+            -TargetDirectory $stableBin `
+            -ExpandEnvironment:($userPathEntry.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))) {
+            Write-Info "Kept $stableBin in your User Path because other tools (such as uv) may share that directory."
+        }
+    }
+
     Write-Host ""
     if ($failed) {
         Write-Warning "Avibe was not completely removed. See the warnings above."
@@ -1927,17 +2409,15 @@ function Main {
     # Install uv (which manages Python automatically)
     Install-Uv
 
-    # Node.js only powers the optional managed Show Page runtime. Never let it
-    # block installation of the main avibe CLI/service.
-    Install-NodeOptional
     # Install avibe-os
     Install-Vibe
     
     # Verify
     Test-Installation
 
-    # Pre-download the current platform Show Runtime when possible. This is
-    # intentionally warning-only so Node/network issues never break avibe.
+    # Prepare runtime dependencies for this platform (Show Runtime defers until
+    # first use when no usable Node.js is installed). Warning-only so network
+    # issues never break avibe.
     Prepare-ShowRuntime
     
     # Done

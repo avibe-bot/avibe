@@ -36,6 +36,8 @@ const WRITE_FENCE_KEYS = [
  *  clears itself and leaves too. */
 const RETIRED_MARKER_KEY = 'avibe.address-retired.v1';
 const RECEIPT_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+/** The pass by which this device stays the same one at the new address (`_device_pass`). */
+const CARRY_SHAPE = /^[0-9a-f]{32}\.\d{10}\.[A-Za-z0-9_-]{43}$/;
 /** The only shape a new address can have. The frame comes over this page's own
  *  authenticated stream; this is a second lock on where the page may be sent. */
 const MANAGED_ORIGIN = /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-app\.avibe\.bot$/;
@@ -210,7 +212,7 @@ async function finishAtRetiredAddress(): Promise<boolean> {
 
 /** Clear, report, leave. `movedTo` is the new origin when the stream's final
  *  frame named it. Runs once per page. */
-export function leaveRetiredAddress(movedTo: string | null): Promise<void> {
+export function leaveRetiredAddress(movedTo: string | null, carry?: string): Promise<void> {
   if (leaving) return leaving;
   leaving = (async () => {
     const emptied = await within(clearThisOrigin(), CLEAR_TIMEOUT_MS, false);
@@ -219,7 +221,9 @@ export function leaveRetiredAddress(movedTo: string | null): Promise<void> {
     // address. Otherwise it goes to the old address's root, where the response
     // to that navigation does the clearing.
     const target = cleared && movedTo && MANAGED_ORIGIN.test(movedTo)
-      ? `${movedTo}${window.location.pathname}`
+      ? carry
+        ? `${movedTo}/auth/login?${new URLSearchParams({ next: window.location.pathname, carry }).toString()}`
+        : `${movedTo}${window.location.pathname}`
       : '/';
     window.location.replace(target);
   })();
@@ -286,12 +290,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 export function handleAddressRetiredFrame(data: string): void {
   let movedTo: string | null = null;
+  let carry: string | undefined;
   try {
-    const payload = JSON.parse(data) as { moved_to?: unknown; receipt?: unknown };
+    const payload = JSON.parse(data) as { moved_to?: unknown; receipt?: unknown; carry?: unknown };
+    if (typeof payload.carry === 'string' && CARRY_SHAPE.test(payload.carry)) carry = payload.carry;
     rememberAddressReceipt(payload.receipt);
     if (typeof payload.moved_to === 'string') movedTo = payload.moved_to;
   } catch {
     // An unreadable frame still means this address is retired.
   }
-  void leaveRetiredAddress(movedTo);
+  void leaveRetiredAddress(movedTo, carry);
 }

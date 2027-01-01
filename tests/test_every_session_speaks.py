@@ -783,9 +783,9 @@ def test_its_prompt_says_how_to_speak_and_names_no_session():
         said = text(speaks_by_send=True, topics=True, bot=partner, context=_context(where))
         assert ('vibe send product/' in said) is own and (own_words in said) is not own and ('vibe topic' in said) is own
         assert (changing in said) is not own
-    # With the slip its status line comes from there, so nothing asks it to keep one by command.
+    # Its status line comes from its slip: nothing asks for one by command.
     agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
-    assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)
+    assert 'vibe who --all' in text(**agents) and 'vibe who set' not in text(**agents)
     assert '"after": "sesk8m4q2p7x/rc36"' in text(**agents, slip=True) and '{' + 'handle' not in text(**agents, slip=True)
 
 

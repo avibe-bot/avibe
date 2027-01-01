@@ -176,6 +176,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(window, 'avibeNative');
   Reflect.deleteProperty(navigator, 'connection');
   Reflect.deleteProperty(navigator, 'locks');
   Reflect.deleteProperty(navigator, 'onLine');
@@ -670,5 +671,188 @@ describe('conversation prefetch', () => {
     await runIdle(prefetch.CHAT_PREFETCH_SLOW_BACKOFF_MS + 1000);
     expect(requested()).toEqual(['ses_main', 'ses_unstored_9']);
     expect(await titleOf('ses_unstored_9')).toBe('live ses_unstored_9');
+  });
+
+  describe('native network capability (network: 1)', () => {
+    const installNativeShell = (
+      capabilities: Record<string, number> = { network: 1 },
+      statusImpl?: () => Promise<unknown>,
+    ) => {
+      const statusDeferred = deferred<unknown>();
+      const call = vi.fn((method: string) => {
+        if (method === 'network.status') {
+          return statusImpl ? statusImpl() : statusDeferred.promise;
+        }
+        return Promise.resolve(null);
+      });
+      const on = vi.fn((event: string, handler: (payload: unknown) => void) => {
+        const listener = (nativeEvent: Event) => handler((nativeEvent as CustomEvent<unknown>).detail);
+        window.addEventListener(`avibe:native:${event}`, listener);
+        return () => window.removeEventListener(`avibe:native:${event}`, listener);
+      });
+      Object.defineProperty(window, 'avibeNative', {
+        configurable: true,
+        value: { contract: 1, platform: 'ios', shellVersion: '1.0 (1)', capabilities, call, on },
+      });
+      return {
+        call,
+        on,
+        statusDeferred,
+        dispatchChanged: (detail: unknown) => {
+          window.dispatchEvent(new CustomEvent('avibe:native:network.changed', { detail }));
+        },
+      };
+    };
+
+    it('behaves identically to today when window.avibeNative lacks the network capability', async () => {
+      const shell = installNativeShell({ push: 1 });
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      await runIdle();
+
+      expect(shell.call).not.toHaveBeenCalled();
+      expect(requested()).toEqual(['ses_a']);
+    });
+
+    it('waits for the first network.status answer (no parameters), then warms when both flags are false', async () => {
+      const shell = installNativeShell();
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      await runIdle();
+      await runIdle(2000);
+
+      expect(shell.call).toHaveBeenCalledTimes(1);
+      expect(shell.call.mock.calls[0]).toEqual(['network.status']);
+      expect(requested()).toEqual([]);
+
+      shell.statusDeferred.resolve({ sequence: 1, expensive: false, constrained: false });
+      await flushMicrotasks();
+      await runIdle();
+
+      expect(requested()).toEqual(['ses_a']);
+    });
+
+    it('blocks warming on expensive or constrained, and resumes once a higher-sequence event clears both', async () => {
+      const shell = installNativeShell();
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      shell.statusDeferred.resolve({ sequence: 1, expensive: true, constrained: false });
+      await flushMicrotasks();
+      await runIdle();
+      expect(requested()).toEqual([]);
+
+      // Constrained (Low Data Mode) also keeps warming stopped.
+      shell.dispatchChanged({ sequence: 2, expensive: false, constrained: true });
+      await runIdle(1000);
+      expect(requested()).toEqual([]);
+
+      // Switching readers on the same phone keeps the blocked device network state.
+      store.setLocalSnapshotPrincipal('remote:bob');
+      prefetch.prefetchChatSnapshots(['ses_b']);
+      await runIdle(1000);
+      expect(requested()).toEqual([]);
+
+      // Returning to Wi-Fi / normal data mode resumes warming.
+      shell.dispatchChanged({ sequence: 3, expensive: false, constrained: false });
+      await runIdle();
+      expect(requested()).toEqual(['ses_b']);
+    });
+
+    it('lets an in-flight read finish when expensive flips true, and starts no further read until cleared', async () => {
+      const shell = installNativeShell();
+      const firstRead = deferred<Response>();
+      apiFetch.mockImplementation((path: string) => (
+        sessionOf(path) === 'ses_a' ? firstRead.promise : Promise.resolve(bootstrapResponse(sessionOf(path)))
+      ));
+
+      prefetch.prefetchChatSnapshots(['ses_a', 'ses_b']);
+      shell.statusDeferred.resolve({ sequence: 1, expensive: false, constrained: false });
+      await flushMicrotasks();
+      await runIdle();
+      await requestOut();
+      expect(requested()).toEqual(['ses_a']);
+
+      // Switch to cellular while ses_a is in flight.
+      shell.dispatchChanged({ sequence: 2, expensive: true, constrained: false });
+      firstRead.resolve(bootstrapResponse('ses_a', 'finished ses_a'));
+      await flushMicrotasks();
+
+      // The present read completed and was stored, and ses_b is NOT started.
+      expect(await titleOf('ses_a')).toBe('finished ses_a');
+      await pumpAll(4, prefetch.CHAT_PREFETCH_PACE_MS);
+      expect(requested()).toEqual(['ses_a']);
+
+      // Switching back to unmetered resumes with ses_b.
+      shell.dispatchChanged({ sequence: 3, expensive: false, constrained: false });
+      await runIdle();
+      expect(requested()).toEqual(['ses_a', 'ses_b']);
+    });
+
+    it('keeps the highest sequence and ignores out-of-order or stale events and answers', async () => {
+      const shell = installNativeShell();
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      // Event with sequence 5 arrives before network.status answers with stale sequence 2.
+      shell.dispatchChanged({ sequence: 5, expensive: true, constrained: false });
+      shell.statusDeferred.resolve({ sequence: 2, expensive: false, constrained: false });
+      await flushMicrotasks();
+      await runIdle();
+      expect(requested()).toEqual([]);
+
+      // Another stale event (sequence 5 duplicate / sequence 4 older) is ignored.
+      shell.dispatchChanged({ sequence: 5, expensive: false, constrained: false });
+      shell.dispatchChanged({ sequence: 4, expensive: false, constrained: false });
+      await runIdle();
+      expect(requested()).toEqual([]);
+
+      // Strictly higher sequence 6 takes effect.
+      shell.dispatchChanged({ sequence: 6, expensive: false, constrained: false });
+      await runIdle();
+      expect(requested()).toEqual(['ses_a']);
+    });
+
+    it('falls back to warming after 5 s with no answer, and still honours a late expensive event', async () => {
+      const shell = installNativeShell();
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a', 'ses_b']);
+      await runIdle(prefetch.CHAT_PREFETCH_NATIVE_NETWORK_WAIT_MS - 1);
+      expect(requested()).toEqual([]);
+
+      // At 5 s, fallback lets warming begin as today.
+      await runIdle(1);
+      expect(requested()).toEqual(['ses_a']);
+
+      // A late change event reporting cellular stops further reads.
+      shell.dispatchChanged({ sequence: 1, expensive: true, constrained: false });
+      await pumpAll(4, prefetch.CHAT_PREFETCH_PACE_MS);
+      expect(requested()).toEqual(['ses_a']);
+    });
+
+    it('falls back to warming as today when network.status rejects or returns malformed data', async () => {
+      const shell = installNativeShell({ network: 1 }, () => Promise.reject(new Error('bridge failed')));
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      await flushMicrotasks();
+      await runIdle();
+      expect(shell.call).toHaveBeenCalledWith('network.status');
+      expect(requested()).toEqual(['ses_a']);
+    });
+
+    it('falls back to warming as today when network.status returns an invalid payload', async () => {
+      const shell = installNativeShell({ network: 1 }, () => Promise.resolve({ sequence: 'bad', expensive: 'no' }));
+      apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+      prefetch.prefetchChatSnapshots(['ses_a']);
+      await flushMicrotasks();
+      await runIdle();
+      expect(shell.call).toHaveBeenCalledWith('network.status');
+      expect(requested()).toEqual(['ses_a']);
+    });
   });
 });

@@ -37,6 +37,7 @@ import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/us
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
+import { useDevicesWaitingAnnounced } from '../lib/devicesWaiting';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
@@ -65,8 +66,9 @@ import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
 import { useNativeAccountActionRegistration } from '../lib/useNativeAccountActionRegistration';
+import { useNativePresentationCapability } from '../lib/useNativePresentationCapability';
 import { useNativeKeyboardOpen } from '../lib/nativeKeyboard';
-import { hasNativeCapability } from '../lib/native';
+import { hasNativeCapability, isAndroidCompatibility } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
 import { adoptPersistedLanguage, followVisitorLanguage } from '../lib/useLanguageSelection';
 import { isInstanceOwnerOnlyPath, isOwnerOnlyPath } from '../lib/adminNavigation';
@@ -262,21 +264,27 @@ function BotProfileDialogSlot() {
 
 // Isolates non-critical lazy desktop chrome widgets so a transient chunk failure
 // resets the lazy loader and degrades locally instead of tearing down AppShell.
+const LazyNewDeviceAsk = lazyPage(() => withCopy('settings', () => import('./devices/NewDeviceAsk')).then((m) => m.NewDeviceAsk));
+
 function OptionalChromeSlot({
   onReset,
   fallback = null,
   errorFallback = null,
+  resetKeys,
   children,
 }: {
   onReset: () => void;
   fallback?: React.ReactNode;
   errorFallback?: React.ReactNode;
+  /** A change tries again what could not be loaded. */
+  resetKeys?: unknown[];
   children: React.ReactNode;
 }) {
   return (
     <ErrorBoundary
       variant="inline"
       onError={onReset}
+      resetKeys={resetKeys}
       fallback={() => errorFallback}
     >
       <Suspense fallback={fallback}>{children}</Suspense>
@@ -516,6 +524,8 @@ function DesktopTakeoverSlot() {
 }
 
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
+  // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
+  const deviceWaits = useDevicesWaitingAnnounced();
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
@@ -594,9 +604,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const shellDrawsSidebar = !chromeless && !setupShell;
   // Registration and the visible account avatar share one fact. Pushed
   // surfaces keep it registered because Back returns to this tabbed shell.
-  const nativeHeaderAccountAvailable =
-    shellDrawsSidebar
-    && hasNativeCapability('accountPresentation', 2);
+  const nativeAccountPresentation = useNativePresentationCapability('accountPresentation', 2);
+  // The compatibility shell has no separate account bar; keep its avatar when
+  // the `md:hidden` Web header does not own that entry.
+  const nativeHeaderAccountAvailable = shellDrawsSidebar && nativeAccountPresentation
+    && (!isDesktop || !isAndroidCompatibility());
   useNativeAccountActionRegistration(nativeHeaderAccountAvailable);
   // Two different questions wear the same name if you let them. `settingsOpen`
   // asks whether Settings is the foreground route — that is what the toggle in
@@ -887,6 +899,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
+
   // The open tab names the page for assistive tech in the phone's brand header.
   const activeTab = workbenchTabs.find((item) => item.to
     && (item.match ? item.match(location.pathname) : location.pathname === item.to));
@@ -911,6 +924,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       </OptionalChromeSlot>
     )}
     <NativeDeviceReporter />
+    {deviceWaits > 0 && (
+      <OptionalChromeSlot onReset={LazyNewDeviceAsk.reset} resetKeys={[deviceWaits]}>
+        <LazyNewDeviceAsk />
+      </OptionalChromeSlot>
+    )}
     <SettingsOverlayNavigationBoundary desktop={isDesktop}>
     <DesktopSettingsCommand />
     <DesktopShowChatCommand />

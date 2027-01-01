@@ -64,6 +64,8 @@ struct Ticket {
     target_executable: PathBuf,
     issued_unix: u64,
     lease_confirmed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prepare_at_cut: bool,
 }
 
 pub struct UpdateDrain {
@@ -75,6 +77,7 @@ pub struct UpdateDrain {
     holder: String,
     receipt: Option<ControllerReceipt>,
     lease_confirmed: bool,
+    prepare_at_cut: bool,
     directory: Option<PathBuf>,
     committed: bool,
 }
@@ -94,6 +97,7 @@ impl UpdateDrain {
             holder: operation_id(),
             receipt: None,
             lease_confirmed: false,
+            prepare_at_cut: false,
             directory: None,
             committed: false,
         }
@@ -115,6 +119,16 @@ impl UpdateDrain {
         }
     }
 
+    /// Windows cannot keep the shell open across NSIS. Preserve the original
+    /// Controller's identity without starting the grace period yet.
+    pub fn pin_for_cut(&mut self) {
+        let (outcome, receipt) = self
+            .launcher
+            .managed_restart_drain(&["identify", &self.token, &self.runtime_id, &self.holder], &self.home);
+        self.receipt = receipt;
+        self.prepare_at_cut = outcome == DrainOutcome::Prepared && self.receipt.is_some();
+    }
+
     fn abort_holder(&self, holder: &str, instance: &str) {
         let _ = self
             .launcher
@@ -133,7 +147,7 @@ impl UpdateDrain {
         Ok(self.directory.as_deref().unwrap())
     }
 
-    pub fn publish(&mut self, version: &str, executable: &Path, transfer_to_worker: bool) -> Result<(), String> {
+    pub fn publish(&mut self, version: &str, executable: &Path) -> Result<(), String> {
         let Some(receipt) = &self.receipt else { return Ok(()) };
         let instance = &receipt.instance;
         let directory = self.directory.as_ref().ok_or("update handoff not staged")?;
@@ -141,12 +155,7 @@ impl UpdateDrain {
             .launcher
             .update_drain_runtime_paths()
             .ok_or("update launcher unavailable")?;
-        let next = if self.lease_confirmed && transfer_to_worker {
-            operation_id()
-        } else {
-            self.holder.clone()
-        };
-        let mut ticket = Ticket {
+        let ticket = Ticket {
             selector: self.selector.clone(),
             token: self.token.clone(),
             instance: instance.clone(),
@@ -156,7 +165,7 @@ impl UpdateDrain {
             home: self.home.clone(),
             python: python.into(),
             runtime_root: runtime_root.into(),
-            worker_holder: next.clone(),
+            worker_holder: self.holder.clone(),
             successor_holder: operation_id(),
             target_version: version.into(),
             target_executable: executable.into(),
@@ -165,25 +174,8 @@ impl UpdateDrain {
                 .map_err(|e| e.to_string())?
                 .as_secs(),
             lease_confirmed: self.lease_confirmed,
+            prepare_at_cut: self.prepare_at_cut,
         };
-        if self.lease_confirmed && transfer_to_worker {
-            let result = self.launcher.managed_restart_drain(
-                &["renew", &self.token, &self.runtime_id, &self.holder, instance, &next],
-                &self.home,
-            );
-            if result.0 != DrainOutcome::Prepared {
-                // A lost transfer reply can leave either holder in charge.
-                // Withdraw the original and, on ambiguity, the allocated next holder.
-                if result.0 == DrainOutcome::Unconfirmed {
-                    self.abort_holder(&next, instance);
-                }
-                self.abort_holder(&self.holder, instance);
-                self.lease_confirmed = false;
-                ticket.lease_confirmed = false;
-            } else {
-                self.holder = next;
-            }
-        }
         write_ticket(directory, &ticket).map_err(|e| e.to_string())
     }
 
@@ -377,6 +369,7 @@ impl Ticket {
             || !valid_start_token(&value.owner_start_token)
             || !uuid(&value.worker_holder)
             || !uuid(&value.successor_holder)
+            || (value.prepare_at_cut && value.lease_confirmed)
             || value.target_version != version
             || value.target_executable.canonicalize().ok()? != exe.canonicalize().ok()?
             || value.runtime_id != pointer.runtime_id
@@ -510,6 +503,7 @@ impl UpdateSuccessor {
             "home": guard.ticket.home,
             "issued_unix": guard.ticket.issued_unix,
             "lease_confirmed": attached,
+            "prepare_at_cut": cfg!(windows) && guard.ticket.prepare_at_cut,
         });
         *SUCCESSOR_CUT_CONTEXT.lock().unwrap() = Some(cut_context.to_string());
         Some(guard)
@@ -681,6 +675,22 @@ mod tests {
         }
     }
     #[test]
+    fn a_windows_pin_does_not_own_or_withdraw_a_lease() {
+        let launcher = Arc::new(Launcher {
+            result: DrainOutcome::Prepared,
+            calls: Mutex::new(vec![]),
+        });
+        let mut drain = guard(launcher.clone());
+        drain.pin_for_cut();
+        assert!(drain.prepare_at_cut && drain.receipt.is_some());
+        assert!(!drain.has_lease());
+        drop(drain);
+        let calls = launcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "identify");
+    }
+
+    #[test]
     fn an_unreached_boundary_does_nothing_and_attempt_tokens_are_distinct() {
         let launcher = Arc::new(Launcher {
             result: DrainOutcome::Prepared,
@@ -841,6 +851,7 @@ mod tests {
             target_executable: target.clone(),
             issued_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             lease_confirmed: true,
+            prepare_at_cut: false,
         };
         let directory = handoffs.join(&ticket.selector);
         make_private_directory(&directory, false).unwrap();

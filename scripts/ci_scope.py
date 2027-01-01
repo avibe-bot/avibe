@@ -309,14 +309,11 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-# Four-lane prefork Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python),
-#   staying under GitHub's 20-runner concurrency ceiling.
-# - PR runs the single release-default Python 3.12 at 12 shards (12 runners, 48 lanes)
-#   on full-suite PRs (TIA-selected PRs still run 1 shard [0]), cutting per-shard
-#   planned weight by 33% so full-suite PRs finish in ~5-6m even on slower runner SKUs.
-MASTER_UNIT_SHARD_COUNT = 8
-PR_UNIT_SHARD_COUNT = 12
+# Four-lane prefork Linux unit shards per Python version: 3.12 and 3.15 on the full
+# master run, the release-default 3.12 on full-suite PRs; TIA-selected PRs run one.
+# The suite costs the same runner minutes in 8 shards as in 12 (109 and 111 at the
+# end of 2026), and the slowest shard ends after 12 minutes instead of 17.
+UNIT_SHARD_COUNT = 12
 
 
 def unit_shards(
@@ -336,8 +333,7 @@ def unit_shards(
     if mode is not None:
         if mode not in MODES:
             raise ValueError(f"Unsupported matrix mode: {mode}")
-        return list(range(MASTER_UNIT_SHARD_COUNT if mode == "MASTER_FULL" else PR_UNIT_SHARD_COUNT))
-    return list(range(PR_UNIT_SHARD_COUNT if portfolio else MASTER_UNIT_SHARD_COUNT))
+    return list(range(UNIT_SHARD_COUNT))
 
 
 def unit_python_versions(mode: str) -> list[str]:
@@ -925,7 +921,15 @@ def main() -> int:
             if tia.mode == "selected"
             else ""
         )
-        from scripts.ci_ui_vitest_tia import select_ui_vitest_tests
+        from scripts.ci_ui_vitest_tia import is_ui_vitest_path, select_ui_vitest_tests
+        # When unit shards skip, ui-checks runs the Python contracts instead.
+        # Use the diff, not the Vitest plan: a full run has no selected file list.
+        ui_vitest_guard = ""
+        if scope and dispatch['unit-test-shards'] == 'skip' and any(
+            path.startswith(("ui/src/", "ui/scripts/")) and is_ui_vitest_path(path.removeprefix("ui/"))
+            for path in scope.verified_paths or scope.paths
+        ):
+            ui_vitest_guard = "tests/test_ci_ui_vitest_tia.py"
         ui_tia = select_ui_vitest_tests(
             mode=mode,
             portfolio=portfolio,
@@ -956,6 +960,7 @@ def main() -> int:
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"unit_tia_mode={tia.mode}\nunit_tia_files={tia_files}\n")
                 stream.write(
+                    f"ui_vitest_guard={ui_vitest_guard}\n"
                     f"ui_test_mode={ui_tia.mode}\n"
                     f"ui_test_shards={json.dumps(ui_shards)}\n"
                     f"ui_test_selected_files={ui_selected_files}\n"

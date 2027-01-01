@@ -923,6 +923,7 @@ const NON_KEY_LITERALS = [
   'turn.start',
   'vaults.updated',
   'device_requests.updated',
+  'devices.waiting',
   'mail.mailboxes.updated',
   'mail.friends.updated',
   'workbench.events.bridge.status',
@@ -934,7 +935,8 @@ const NON_KEY_LITERALS = [
   'ui.show',
   'vault.state',
 
-  // Native bridge method names. They are transport identifiers, never copy.
+  // Native bridge method and event names. They are transport identifiers, never copy.
+  'android.workbenchRouteReady',
   'app.info',
   'app.dismiss',
   'app.openExternal',
@@ -982,6 +984,7 @@ const NON_KEY_LITERALS = [
   'localNotifications.enable',
   'localNotifications.status',
   'localNotifications.test',
+  'network.status',
   'notifications.reconcile',
   'notifications.unread',
   'page.reloadReason',

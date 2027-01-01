@@ -61,6 +61,7 @@ DEFAULT_RELEASE_INDEX_URL = "https://dl.avibe.bot/index/releases.json"
 RELEASE_INDEX_REPOSITORY = "avibe-bot/avibe"
 _PRERELEASE_TAG_RE = re.compile(r"gh-v(?P<version>\d+\.\d+\.\d+rc\d+)")
 SHOW_RUNTIME_SKIP_ENV = "VIBE_INSTALL_SKIP_SHOW_RUNTIME"
+RUNTIME_PREPARE_AUTOMATIC_ENV = "VIBE_RUNTIME_PREPARE_AUTOMATIC"
 DESKTOP_MANAGED_RUNTIME_ENV = "AVIBE_DESKTOP_MANAGED_RUNTIME"
 TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
 UV_FALLBACK_BIN_DIRS = (".local/bin", ".cargo/bin")
@@ -288,6 +289,49 @@ def installer_no_space(output: str) -> bool:
     return bool(re.search(r"\b(?:ENOSPC|no space left on device|os error 28)\b", output, re.I))
 
 
+class UpgradePythonError(Exception):
+    """The selected pip wheel needs a newer interpreter, before pip has run."""
+
+    def __init__(self, current: str, minimum: str, *, stable: bool) -> None:
+        self.current = current
+        self.minimum = minimum
+        self.stable = stable
+        super().__init__(f"This update requires Python {minimum} or later. Avibe is using Python {current}.")
+
+
+def _check_pip_python(wheel: Path, requested: str, current: tuple[int, int]) -> None:
+    """Only diagnose the unambiguous minor floor used by our published wheels."""
+    import zipfile
+    from email.parser import BytesHeaderParser
+
+    from vibe.release_dependencies import MAX_METADATA_BYTES, _public_version
+
+    # prepare_release has already verified the artifact and its constraints. Do
+    # not fetch another index, inspect the installed distribution, or parse stderr.
+    with zipfile.ZipFile(wheel) as archive:
+        entries = [item for item in archive.infolist() if item.filename.endswith(".dist-info/METADATA")]
+        if len(entries) != 1 or entries[0].file_size > MAX_METADATA_BYTES:
+            raise ValueError("Invalid Avibe wheel metadata")
+        metadata = BytesHeaderParser().parsebytes(archive.read(entries[0]))
+    requirements = metadata.get_all("Requires-Python", [])
+    if len(requirements) != 1:
+        return
+    # Exclusions, upper bounds and patch constraints are not a request to
+    # change minor. Leave these (and invalid metadata) to pip's resolver.
+    match = re.fullmatch(r">=\s*([1-9][0-9]?)\.(0|[1-9][0-9]?)(?:\.0)?", requirements[0].strip())
+    if not match:
+        return
+    floor = (int(match[1]), int(match[2]))
+    if current >= floor:
+        return
+    version = metadata.get("Version", "")
+    release = _public_version(version)
+    # The CLI can request the latest stable by name. An explicit URL or
+    # local wheel is not a request to move to the public stable channel.
+    stable = bool(release and release[2] and requested in (PACKAGE_NAME, f"{PACKAGE_NAME}=={version}"))
+    raise UpgradePythonError(f"{current[0]}.{current[1]}", f"{floor[0]}.{floor[1]}", stable=stable)
+
+
 def execute_upgrade_plan(
     plan: UpgradePlan,
     *,
@@ -324,10 +368,16 @@ def execute_upgrade_plan(
     # running version's lock. Keep downloads alive until the installer exits.
     with tempfile.TemporaryDirectory(prefix="avibe-release-") as scratch:
         command = list(plan.command)
-        spec, constraints = prepare_release(command[plan.release_spec_index], Path(scratch))
+        requested = command[plan.release_spec_index]
+        spec, constraints = prepare_release(requested, Path(scratch))
         command[plan.release_spec_index] = spec
         if constraints is not None:
             if plan.method == "pip":
+                # uv can select another Python. A repair may also use a
+                # different interpreter. Only a forward pip upgrade is bound
+                # to the currently running one.
+                if command[0] == sys.executable and plan.preflight_command is None:
+                    _check_pip_python(Path(spec), requested, sys.version_info[:2])
                 # pip treats any --hash in a constraints file as enabling full
                 # hash-check mode, including the core wheel. This path promises
                 # exact versions, not a partially configured hash-only install.
@@ -1597,6 +1647,11 @@ def get_known_uv_paths(base_env: Mapping[str, str] | None = None) -> list[str]:
 def should_skip_show_runtime_prepare(base_env: Mapping[str, str] | None = None) -> bool:
     env = base_env or os.environ
     return env.get(SHOW_RUNTIME_SKIP_ENV, "").strip().lower() in TRUTHY_ENV_VALUES
+
+
+def is_automatic_runtime_prepare(base_env: Mapping[str, str] | None = None) -> bool:
+    env = base_env or os.environ
+    return env.get(RUNTIME_PREPARE_AUTOMATIC_ENV, "").strip().lower() in TRUTHY_ENV_VALUES
 
 
 def find_uv_binary(uv_path: str | None = None, base_env: Mapping[str, str] | None = None) -> str | None:

@@ -843,7 +843,7 @@ def test_vibe_argument_parser_get_formatter_accepts_python315_file_kwarg():
     [
         (["who", "add", "qa@harbor", "--say", "why"], {"who_command": "add", "address": "qa@harbor", "say": "why"}, False),
         (["who", "remove", "qa@harbor"], {"who_command": "remove", "address": "qa@harbor"}, False),
-        (["who", "set", "busy"], {"who_command": "set", "line": "busy"}, False),
+        (["who", "set", "busy"], {"who_command": "set"}, False),
         (["who", "product"], {"who_command": None, "address": "product"}, True),
     ],
 )
