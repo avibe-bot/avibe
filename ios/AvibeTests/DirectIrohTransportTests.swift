@@ -3123,8 +3123,11 @@ final class DirectIrohTransportTests: XCTestCase {
                 signInAsked: { [unowned self] _ in self.signIns.append("asked") },
                 returned: { [unowned self] in self.returns.append($0) },
                 clean: { [unowned self] _ in self.isClean },
-                requestFault: { [unowned self] fault, standing in
-                    self.requestFaults.append("\(fault.rawValue) \(standing.rawValue)")
+                // Weak, unlike its neighbours: every request that ends without
+                // an accepted answer comes here, also one of a transport that
+                // outlives its test and whose request ends at its own bound.
+                requestFault: { [weak self] fault, standing in
+                    self?.requestFaults.append("\(fault.rawValue) \(standing.rawValue)")
                 }
             )
         }
