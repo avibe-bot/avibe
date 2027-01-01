@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -1058,9 +1057,9 @@ def test_a_runs_terminal_record_never_holds_the_controller_loop() -> None:
         controller = SimpleNamespace()
         controller.agent_service = AgentService(controller)
         dispatcher = ConsolidatedMessageDispatcher(controller)
-        writing, release = threading.Event(), threading.Event()
-        threading.Timer(1.0, release.set).start()  # the other writer lets go, eventually
-        with patch("core.message_dispatcher.SQLiteBackgroundTaskStore", return_value=_blocking_store(writing, release)):
+        writing, release, landed = threading.Event(), threading.Event(), threading.Event()
+        store = _blocking_store(writing, release, record=lambda *args, **kwargs: landed.set())
+        with patch("core.message_dispatcher.SQLiteBackgroundTaskStore", return_value=store):
             record = asyncio.create_task(
                 _record_terminal(
                     dispatcher,
@@ -1069,13 +1068,14 @@ def test_a_runs_terminal_record_never_holds_the_controller_loop() -> None:
                     output_semantics=MessageOutput(completes_turn=True, completes_run=True),
                 )
             )
-            started = time.monotonic()
-            await asyncio.sleep(0.05)  # the recorder starts here, and must not hold the loop
-            loop_lag = time.monotonic() - started - 0.05
-            release.set()
-            await record
-        assert writing.is_set()
-        assert loop_lag < 0.1, f"the controller loop was held {loop_lag:.2f}s by the Run terminal write"
+            try:
+                assert await asyncio.to_thread(writing.wait, 5)
+                assert not record.done()
+            finally:
+                release.set()
+                await record
+        # The dispatcher can catch a failed write. Require the actual store callback.
+        assert landed.is_set()
 
     asyncio.run(exercise())
 

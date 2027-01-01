@@ -148,7 +148,10 @@ CONNECTOR_LIFECYCLE_WAIT_SECONDS = 20.0
 CLEANUP_LOCK_WAIT_SECONDS = 60.0
 RECOVERY_EVALUATION_SECONDS = 45.0
 RECOVERY_DRAIN_SECONDS = 35.0
+UNKNOWN_DRAIN_TIMEOUT_SECONDS = 10 * 60
+DRAIN_START_TIME_SLOP_SECONDS = 2.0
 RECOVERY_MANUAL_DEBOUNCE_SECONDS = 10
+RECOVERY_ADMISSION_RETRY_SECONDS = 60
 TAIL_RECOVERY_COOLDOWN_SECONDS = 3 * tunnel_quality.REQUEST_PATH_WINDOW_SECONDS
 RECOVERY_RETRY_POLICY_VERSION = 2
 QUALITY_COMPARISON_MAX_AGE_SECONDS = 2 * QUALITY_SAMPLE_SECONDS
@@ -166,6 +169,9 @@ _QUALITY_HISTORY_LOCK = threading.Lock()
 _QUALITY_SNAPSHOT: dict[str, Any] | None = None
 _QUALITY_SNAPSHOT_PATH: Path | None = None
 _RECOVERY_LOCK = threading.Lock()
+# A denied candidate is not an attempt. Keep admission pacing separate from
+# outage debt, which a successful public probe can clear immediately.
+_RECOVERY_ADMISSION_RETRY_AT = 0.0
 _RECOVERY_THREAD: threading.Thread | None = None
 _RECOVERY_STATE = tunnel_quality.empty_recovery()
 _RECOVERY_CANCEL_EVENT = threading.Event()
@@ -1597,6 +1603,9 @@ def _discard_exited_connector_records(pid: int) -> None:
             candidate_state = _cloudflared_pid_state(candidate.get("pid"))
             if (
                 candidate_state not in {"cloudflared", "unknown"}
+                # Keep retirement ownership until the monitor reconciles it,
+                # even if the winning connector has already exited.
+                and _state_connector("draining") is None
                 and _pending_tail_rollback() is None
             ):
                 _state_path().unlink(missing_ok=True)
@@ -3688,6 +3697,8 @@ def _recovery_refusal_locked(*, manual: bool, emergency: bool, now: float) -> st
         if last_attempt is not None and now < last_attempt + RECOVERY_MANUAL_DEBOUNCE_SECONDS:
             return "route_optimization_debounce"
         return None
+    if now < _RECOVERY_ADMISSION_RETRY_AT:
+        return 'route_optimization_auto_wait'
     next_attempt = _parse_timestamp(_RECOVERY_STATE.get("next_attempt_at"))
     # Shared floor even after success, cooldown clearing, or a trigger change.
     if last_attempt is not None and now < last_attempt + QUALITY_SAMPLE_SECONDS:
@@ -3981,6 +3992,10 @@ def _optimization_refused(
     recovery = _recovery_payload()
     if error == "route_optimization_auto_wait":
         retry_at = retry_at or recovery.get("next_attempt_at")
+        with _RECOVERY_LOCK:
+            admission_at = _RECOVERY_ADMISSION_RETRY_AT
+        if admission_at > now and admission_at > (_parse_timestamp(retry_at) or 0):
+            retry_at = tunnel_quality.utc_timestamp(admission_at)
         last = _parse_timestamp(recovery.get("last_attempt_at"))
         if last is not None and now < last + QUALITY_SAMPLE_SECONDS:
             retry_at = tunnel_quality.utc_timestamp(max(last + QUALITY_SAMPLE_SECONDS, _parse_timestamp(retry_at) or 0))
@@ -4038,7 +4053,9 @@ def optimize_route(
             if refusal is not None:
                 return _optimization_refused(current, refusal, now)
             _RECOVERY_CANCEL_EVENT.clear()
-            _set_recovery_state(state="evaluating", last_trigger=effective_trigger)
+            # A reservation is not a trial. Preserve the prior episode and debt
+            # until the candidate actually starts.
+            _set_recovery_state(state="evaluating")
             logger.info(
                 "Tunnel recovery started mode=%s trigger=%s cooldown_deadline=%s",
                 "manual" if manual else "automatic", effective_trigger,
@@ -4056,16 +4073,28 @@ def optimize_route(
     return {**status(config), "ok": True, "optimization_started": True}
 
 
-def _candidate_average_snapshot(metrics_url: str) -> dict[str, Any] | None:
+def _candidate_average_snapshot(metrics_url: str, *, handoff=None) -> dict[str, Any] | None:
     evaluator = tunnel_quality.QualityEvaluator()
     deadline = time.monotonic() + RECOVERY_EVALUATION_SECONDS
     snapshots: list[dict[str, Any]] = []
     while time.monotonic() < deadline:
         try:
-            sample = tunnel_quality.scrape_metrics(metrics_url)
+            if handoff is not None and handoff.owners:
+                try:
+                    sample = tunnel_quality.scrape_metrics(metrics_url, local=True)
+                except Exception:
+                    # Optional attribution must not disable the ordinary readiness path.
+                    handoff.owners = None
+                    sample = tunnel_quality.scrape_metrics(metrics_url)
+            else:
+                sample = tunnel_quality.scrape_metrics(metrics_url)
         except Exception:
+            if handoff is not None:
+                handoff.observe(None)
             time.sleep(1.0)
             continue
+        if handoff is not None:
+            handoff.observe(sample)
         snapshots.append(evaluator.update(sample, connector_count=2))
         time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
     return tunnel_quality.summarize_candidate_snapshots(snapshots)
@@ -4375,6 +4404,8 @@ def _run_tail_protocol_recovery(
                     binary,
                     protocol,
                 )
+            # Recovery state acquires _RECOVERY_LOCK; never hold _CONNECTOR_LOCK here.
+            _set_recovery_state(last_trigger='tail_latency')
             if not _wait_candidate_ready(candidate_pid, metrics_url):
                 raise RuntimeError("candidate_not_ready")
             _set_recovery_state(
@@ -4501,8 +4532,10 @@ def _run_route_optimization(
     *,
     manual: bool = False,
 ) -> None:
-    global _RECOVERY_THREAD
+    global _RECOVERY_THREAD, _RECOVERY_ADMISSION_RETRY_AT
     candidate_pid: int | None = None
+    metrics_url: str | None = None
+    retiring_candidate = False
     promoted = False
     recovery_trigger = trigger
     recovery_thread = threading.current_thread()
@@ -4552,7 +4585,6 @@ def _run_route_optimization(
             previous_path = fresh_path
             previous_p95 = _request_path_metric(fresh_path, "p95")
             previous_p99 = _request_path_metric(fresh_path, "p99")
-            _set_recovery_state(last_trigger=trigger)
         if trigger == "tail_latency":
             result, result_protocol, result_path = _run_tail_protocol_recovery(
                 loaded,
@@ -4603,10 +4635,13 @@ def _run_route_optimization(
                 binary,
                 requested_protocol,
             )
-
+        # Match the lifecycle -> recovery -> connector order on other paths.
+        _set_recovery_state(last_trigger=recovery_trigger)
         if not _wait_candidate_ready(candidate_pid, metrics_url):
             raise RuntimeError("candidate_not_ready")
-        candidate_snapshot = _candidate_average_snapshot(metrics_url)
+        from vibe.connection_runtime import AvailabilityHandoff
+        handoff = AvailabilityHandoff(_read_state() or {}, binary, compare=recovery_trigger == 'availability')
+        candidate_snapshot = _candidate_average_snapshot(metrics_url, handoff=handoff)
         if _RECOVERY_CANCEL_EVENT.is_set():
             raise RuntimeError("route_optimization_cancelled")
         active_now = _state_connector("active") or {}
@@ -4623,6 +4658,7 @@ def _run_route_optimization(
             candidate_snapshot,
             trigger=recovery_trigger,
         ):
+            handoff.decision(True)
             result_rtt = (candidate_snapshot or {}).get("rtt_ms")
             result_median = float(result_rtt["median"]) if isinstance(result_rtt, dict) and result_rtt.get("median") is not None else None
             _finish_recovery(
@@ -4651,21 +4687,55 @@ def _run_route_optimization(
             if not isinstance(candidate, dict) or candidate.get("pid") != candidate_pid:
                 raise RuntimeError("candidate_state_changed")
             candidate_metrics_url = candidate.get("metrics_url")
-            if not isinstance(candidate_metrics_url, str) or not _connector_ready_now(
+            if candidate_metrics_url != metrics_url or not _connector_ready_now(
                 candidate_pid,
                 candidate_metrics_url,
             ):
                 raise RuntimeError("candidate_no_longer_ready")
-            state["active"] = candidate
-            state["candidate"] = None
-            state["draining"] = active if isinstance(old_pid, int) and old_pid != candidate_pid else None
-            state["pid"] = candidate_pid
-            if tunnel_renewal.ENABLED:
-                tunnel_renewal.promoted(state)
-            runtime.write_json(_state_path(), state)
-            _pid_path().write_text(str(candidate_pid), encoding="utf-8")
-            _candidate_pid_path().unlink(missing_ok=True)
-            promoted = True
+            keep = handoff.keep_original(state)
+            if keep and _read_state() != state:
+                raise RuntimeError('connector_state_changed')
+            if _RECOVERY_CANCEL_EVENT.is_set():
+                raise RuntimeError("route_optimization_cancelled")
+            if keep:
+                if state.get('draining') is not None:
+                    raise RuntimeError('draining_connector_present')
+                # Publish who is retiring before the first graceful stop, so
+                # the monitor can finish reconciliation if that stop fails.
+                state['candidate'] = None
+                state['draining'] = candidate
+                runtime.write_json(_state_path(), state)
+                retiring_candidate = True
+                _candidate_pid_path().unlink(missing_ok=True)
+            else:
+                state["active"] = candidate
+                state["candidate"] = None
+                state["draining"] = active if isinstance(old_pid, int) and old_pid != candidate_pid else None
+                state["pid"] = candidate_pid
+                if tunnel_renewal.ENABLED:
+                    tunnel_renewal.promoted(state)
+                runtime.write_json(_state_path(), state)
+                _pid_path().write_text(str(candidate_pid), encoding="utf-8")
+                _candidate_pid_path().unlink(missing_ok=True)
+                promoted = True
+        handoff.decision(keep)
+        if keep:
+            # The original never left its slot. Do not publish the loser's
+            # protocol, and do not carry the outage into the next evaluation.
+            drained = _drain_tracked_connector(candidate)
+            with _connector_lifecycle(), _CONNECTOR_LOCK:
+                if not drained or _state_connector('draining') or _RECOVERY_CANCEL_EVENT.is_set():
+                    raise RuntimeError('candidate_not_retired')
+                if (_state_connector('active') or {}).get('pid') != old_pid or not _is_cloudflared_pid(old_pid):
+                    raise RuntimeError('recovered_connector_exited')
+                _QUALITY_EVALUATOR.reset_after_recovery()
+            _finish_recovery(
+                trigger=recovery_trigger, manual=manual, result="improved",
+                previous_median=previous_median, result_median=tunnel_quality.rtt_stats([rtt for _, rtt in handoff.original.lines])['median'],
+                previous_protocol=previous_protocol, result_protocol='quic',
+                previous_p95=previous_p95, previous_p99=previous_p99,
+            )
+            return
         if route_down:
             # The previous transport failed; restarts must use the one just verified.
             verified_protocol = (
@@ -4705,6 +4775,14 @@ def _run_route_optimization(
             previous_p99=previous_p99,
         )
     except Exception as exc:
+        if candidate_pid is None and isinstance(exc, RuntimeError) and exc.args == ('remote_access_busy',):
+            # A renewal owns the lane, no trial started. Preserve attempt debt,
+            # but pace automatic admission even if public service briefly recovers.
+            with _RECOVERY_LOCK:
+                _RECOVERY_ADMISSION_RETRY_AT = max(_RECOVERY_ADMISSION_RETRY_AT, time.time() + RECOVERY_ADMISSION_RETRY_SECONDS)
+            _set_recovery_state(state='cooldown' if _recovery_payload().get('next_attempt_at') else 'idle')
+            logger.info('Tunnel route optimization deferred: remote_access_busy')
+            return
         if isinstance(exc, RuntimeError) and exc.args in (('binding_rejected',), ('reset_in_progress',)):
             logger.info("Tunnel route optimization deferred: %s", exc)
         else:
@@ -4721,26 +4799,15 @@ def _run_route_optimization(
             previous_p99=previous_p99,
         )
     finally:
-        candidate_cleaned = promoted or candidate_pid is None
-        if candidate_pid is not None and not promoted:
-            candidate_state = _cloudflared_pid_state(candidate_pid)
-            if candidate_state == "cloudflared":
-                runtime.stop_pid(candidate_pid, timeout=8)
-                candidate_state = _cloudflared_pid_state(candidate_pid)
-            candidate_cleaned = candidate_state in {"dead", "other"}
-        if not promoted and candidate_cleaned:
-            try:
-                with _connector_lifecycle(timeout=CLEANUP_LOCK_WAIT_SECONDS), _CONNECTOR_LOCK:
-                    _candidate_pid_path().unlink(missing_ok=True)
-                    if _state_path().exists():
-                        _replace_state_connector("candidate", None)
-            except _ConnectorLifecycleBusy:
-                _log_stranded_records("candidate", candidate_pid)
-        elif not promoted:
-            logger.warning("Preserving Tunnel candidate with unverified process identity pid=%s", candidate_pid)
-        with _RECOVERY_LOCK:
-            if _RECOVERY_THREAD is recovery_thread:
-                _RECOVERY_THREAD = None
+        try:
+            # Refusal before spawn has no candidate of ours. Preserve any lane
+            # we did not start, and tracked losers whose graceful stop failed.
+            if candidate_pid is not None and not promoted and not retiring_candidate:
+                _discard_candidate_connector(candidate_pid, expected_url=metrics_url)
+        finally:
+            with _RECOVERY_LOCK:
+                if _RECOVERY_THREAD is recovery_thread:
+                    _RECOVERY_THREAD = None
 
 
 @dataclass
@@ -5008,10 +5075,30 @@ def _quality_monitor_loop(
             _QUALITY_MONITOR_STARTED = False
 
 
+def _draining_pid_is_newer(record: dict[str, Any], pid: int) -> bool:
+    value = record.get('started_at')
+    recorded = value if type(value) in (float, int) else _parse_timestamp(value)
+    if recorded is None or not 0 < recorded <= _wall_clock_now():
+        return False
+    # The record is written just after launch; allow timestamp resolution and
+    # small clock skew. Command access is not needed for either independent read.
+    after = recorded + DRAIN_START_TIME_SLOP_SECONDS
+    birth = runtime.process_create_time(pid)
+    if birth is not None and birth > after:
+        return True
+    try:
+        return psutil.boot_time() > after
+    except (OSError, RuntimeError, psutil.Error):
+        return False
+
+
 def _reconcile_draining_connector() -> None:
     if not _state_connector("draining"):
         return
     with _connector_lifecycle(timeout=0):
+        with _RECOVERY_LOCK:
+            if _RECOVERY_THREAD is not None:
+                return  # The worker owns its first, graceful drain.
         draining = _state_connector("draining")
         if not draining or not isinstance(draining.get("pid"), int):
             return
@@ -5021,10 +5108,28 @@ def _reconcile_draining_connector() -> None:
             _replace_state_connector("draining", None)
             return
         draining_state = _cloudflared_pid_state(draining_pid)
-        if draining_state == "unknown":
-            logger.warning("Preserving draining Tunnel connector with unknown identity pid=%s", draining_pid)
-            return
+        if draining_state == 'unknown' and not _draining_pid_is_newer(draining, draining_pid):
+            # Arm the escape only while there is no verified or possible active
+            # connector. Persist the first observation across UI restarts.
+            active_gone = all(_cloudflared_pid_state(pid) in {'dead', 'other'} for pid in (active.get('pid'), _read_pid()))
+            since = draining.get('unknown_since')
+            now = _wall_clock_now()
+            if not active_gone:
+                if 'unknown_since' in draining:
+                    draining.pop('unknown_since')
+                    _replace_state_connector('draining', draining)
+                return
+            if type(since) not in (int, float) or not 0 < since <= now:
+                _replace_state_connector('draining', {**draining, 'unknown_since': now})
+                logger.warning('Waiting to reconcile an unidentifiable draining Tunnel connector pid=%s', draining_pid)
+                return
+            if now - since < UNKNOWN_DRAIN_TIMEOUT_SECONDS:
+                return
+            logger.warning('Releasing unidentifiable draining Tunnel record without signalling pid=%s', draining_pid)
         if draining_state == "cloudflared" and not runtime.stop_pid(draining_pid, timeout=8):
+            if 'unknown_since' in draining:
+                draining.pop('unknown_since')
+                _replace_state_connector('draining', draining)
             logger.warning("Could not stop draining Tunnel connector pid=%s", draining_pid)
             return
         _replace_state_connector("draining", None)

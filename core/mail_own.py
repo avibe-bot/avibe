@@ -526,7 +526,9 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
     """For the page: the group, and the questions. ``dealings``: with whom here each partner there has written."""
     rest, hand = resting(conn, scope), set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=HAND)))
     names, his = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}, _his(conn, scope)
-    group, labels = [], contact_labels.of(conn, scope)
+    from core import mail_faces
+
+    group, labels, faces = [], contact_labels.of(conn, scope), mail_faces.shown(conn, scope)
     for row in conn.execute(_own(scope)).all():
         if row.instance_id in rest:
             continue
@@ -535,7 +537,8 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
             people = dealings.get((row.instance_id, each["name"]), [])
             mine = his.get((row.instance_id, each["name"]), {})
             given = labels.get(f"{each['name']}@{row.instance_id}")
-            partners.append(dict(each, called=mine.get("name"), remark=mine.get("remark"), **(dict(labels=given) if given else {}), last=people[0]["last"] if people else None, **{"with": people}))
+            face = faces.get(f"{each['name']}@{row.instance_id}")
+            partners.append(dict(each, **(dict(avatar=face) if face else {}), called=mine.get("name"), remark=mine.get("remark"), **(dict(labels=given) if given else {}), last=people[0]["last"] if people else None, **{"with": people}))
         group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=max((p["last"] or "" for p in partners), default="") or None,
                           friend=row.instance_id in hand,  # He had added it himself, and it stays that whatever he answers.
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,

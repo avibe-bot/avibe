@@ -9,7 +9,6 @@ import base64
 import json
 import sys
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -177,11 +176,17 @@ async def test_antigravity_title_backfill_and_native_discovery_do_not_block_even
     finally:
         engine.dispose()
 
+    loop = asyncio.get_running_loop()
     loop_tid, seen_threads = threading.get_ident(), []
 
     async def _slow_list(self: AntigravityNativeSessionProvider, path: str) -> list[dict[str, Any]]:
         seen_threads.append(threading.get_ident())
-        await asyncio.sleep(0.2)
+        # Each listing needs a turn of the controller loop *during* discovery,
+        # even when the provider is running its own loop in a worker thread.
+        provider_loop = asyncio.get_running_loop()
+        resumed = asyncio.Event()
+        loop.call_soon_threadsafe(provider_loop.call_soon_threadsafe, resumed.set)
+        await asyncio.wait_for(resumed.wait(), timeout=5)
         return [{"sessionId": "ag-sess-slow", "cwd": path, "title": "Offloaded Antigravity Title", "updatedAt": "2026-07-26T08:01:00Z"}]
 
     monkeypatch.setattr(AntigravityNativeSessionProvider, "_list_raw_sessions", _slow_list)
@@ -190,25 +195,22 @@ async def test_antigravity_title_backfill_and_native_discovery_do_not_block_even
         with pytest.raises(RuntimeError, match="running event loop"):
             call()
 
-    async def _timer() -> float:
-        t0 = time.monotonic()
-        await asyncio.sleep(0.01)
-        return time.monotonic() - t0
+    async_items = await provider.list_metadata_async(str(workdir))
+    assert [i.native_session_id for i in async_items] == ["ag-sess-slow"]
 
-    async_items, elapsed = await asyncio.gather(provider.list_metadata_async(str(workdir)), _timer())
-    assert elapsed < 0.1 and [i.native_session_id for i in async_items] == ["ag-sess-slow"]
-
-    thread_items, t_elapsed = await asyncio.gather(asyncio.to_thread(provider.list_metadata, str(workdir)), _timer())
-    assert t_elapsed < 0.1 and len(thread_items) == 1 and seen_threads[-1] != loop_tid
+    thread_items = await asyncio.to_thread(provider.list_metadata, str(workdir))
+    assert len(thread_items) == 1 and seen_threads[-1] != loop_tid
 
     cmd_ctrl = SimpleNamespace(
         config=SimpleNamespace(platform="slack"), im_client=SimpleNamespace(), settings_manager=SimpleNamespace(), session_manager=SimpleNamespace(),
         get_cwd=lambda _ctx: str(workdir), get_native_session_service=lambda: AgentNativeSessionService(providers=[provider]), agent_service=SimpleNamespace(agents={"antigravity": object()}),
     )
-    (listed_path, listed), cmd_elapsed = await asyncio.gather(
-        CommandHandlers(cmd_ctrl)._list_recent_native_sessions_async(MessageContext(user_id="U1", channel_id="C1", platform="slack"), limit=10), _timer()
+    seen_threads.clear()
+    listed_path, listed = await CommandHandlers(cmd_ctrl)._list_recent_native_sessions_async(
+        MessageContext(user_id="U1", channel_id="C1", platform="slack"), limit=10
     )
-    assert cmd_elapsed < 0.1 and listed_path == str(workdir) and [i.native_session_id for i in listed] == ["ag-sess-slow"] and seen_threads[-1] != loop_tid
+    assert listed_path == str(workdir) and [i.native_session_id for i in listed] == ["ag-sess-slow"]
+    assert seen_threads and seen_threads[-1] != loop_tid
 
     seen_threads.clear()
     async with make_agent_harness(tmp_path, workdir=workdir, cli_path="agy") as h:
@@ -217,7 +219,7 @@ async def test_antigravity_title_backfill_and_native_discovery_do_not_block_even
         before = set(asyncio.all_tasks())
         h.agent._maybe_backfill_session_title(req, "ag-sess-slow")
         tasks = [t for t in asyncio.all_tasks() if t not in before]
-        assert len(tasks) == 1 and await _timer() < 0.1
+        assert len(tasks) == 1
         await asyncio.gather(*tasks)
     assert seen_threads and seen_threads[-1] != loop_tid and read_session_row(session["id"])["title"] == "Offloaded Antigravity Title"
 

@@ -6551,6 +6551,7 @@
       "background": "Background",
       "hue": "Hue {{hue}}",
       "defaultHint": "Optional: by default it shows the name's first character on a color the name decides.",
+      "contactsSee": "Contacts who use Avibe and exchange letters with it see this avatar too.",
       "dropHint": "Drop an image here, or click to choose",
       "formats": "PNG, JPG, or WebP, cropped to a circle",
       "unsupported": "Choose a PNG, JPG, or WebP image.",
@@ -9735,6 +9736,7 @@
     },
     "noText": "No words yet",
     "liveUnavailable": "Live transcript unavailable; the whole take is transcribed when you release",
+    "weakConnection": "Weak connection: your words will be recognized when you finish",
     "pending": {
       "title": "Voice not transcribed yet",
       "ready": "Voice transcribed",

@@ -118,6 +118,24 @@ def test_who_is_signed_in_when_it_is_turned_on_stays_in(install, monkeypatch):  
     assert sign_in(monkeypatch, install, lapsed).headers["Location"].startswith("/new-device/wait"), "merely having been here is not enough"
 
 
+def test_turning_it_off_lets_nobody_in_whom_an_older_version_signed_in(install, monkeypatch):  # noqa: F811
+    """An older version does not know the switch. Back on this one its session does not hold, and off and on is no yes to it."""
+    his, old = new_browser(), new_browser()
+    sign_in(monkeypatch, install, his)
+    mine = {row["key"] for row in rows(remote_known_devices)}
+    old.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    takes_notices(his, "his")
+    takes_notices(old, "old")
+    turn(his)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.delete().where(remote_known_devices.c.key.not_in(mine)))  # It writes no device down.
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
+    turn(his, False)
+    assert is_in(his) and not is_in(old) and rings() == ["his"], "a notice needs no session"
+    assert turn(his)["known"] == 1
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
+
+
 def test_a_no_wins(install, monkeypatch, his):  # noqa: F811
     refused = knock(install, monkeypatch)
     key = waiting(his)[0]["id"]

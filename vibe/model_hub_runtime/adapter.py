@@ -1546,7 +1546,7 @@ def _fetch_subscription_quota(
         if last or not isinstance(status, int) or not (status in _QUOTA_FALLBACK_STATUSES or status >= 500):
             break
     if status in {401, 403}:
-        raise SubscriptionQuotaError("auth_expired")
+        raise SubscriptionQuotaError("auth_expired", status=status)
     if status == 429:
         raise SubscriptionQuotaError(
             "rate_limited",
@@ -4109,7 +4109,8 @@ class CLIProxyEngineAdapter:
             else:
                 renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
                 if expires or renewed or inferred:
-                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
+                    trouble = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,48}", code) else None
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred, trouble)
         return failures
 
     @engine_operation
