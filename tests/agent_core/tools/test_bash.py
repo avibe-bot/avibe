@@ -235,6 +235,46 @@ async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, m
     assert [block.text for block in result.content][1:] == ([told] if told else [])
 
 
+NONE_STARTS = "No command starts on this machine now; reading and writing files still works."
+
+
+async def test_from_the_third_that_does_not_start_on_it_is_told_what_still_works(tmp_path, make_ctx):
+    """Else it digs on: GPT-6.3 tried 46 to 69 commands before it took the write tool (2026-12-31)."""
+    tool, n = BashTool(LocalJobHost(str(tmp_path / "jobs"), shell=Shell(str(tmp_path / "no-such-shell")))), iter(range(9))
+
+    async def run(command="ls", *, token=None):
+        ctx = make_ctx(tool_call_id=f"toolu_{next(n)}")
+        result = await tool.execute({"command": command}, replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": token} if token else {})}))
+        assert result.details["never_ran"] is True
+        return [block.text for block in result.content][1:]
+
+    assert [await run(), await run(), await run(), await run()] == [[], [], [NONE_STARTS], [NONE_STARTS]]
+    # In front of what becomes of his words, which is the last thing it reads.
+    assert await run("vibe send main/1 <<'M'\nHi\nM", token="call") == [NONE_STARTS, SHOWN]
+
+
+@pytest.mark.parametrize("said, told", [
+    (["The command did not start."] * 3, [False, False, True]),
+    # One that ran begins the count anew, whatever became of it; a wrong argument says nothing of the machine.
+    (["The command did not start."] * 2 + ["ran"] + ["The command did not start."] * 3, [False] * 5 + [True]),
+    (["The command did not start."] * 2 + ["Invalid timeout"] + ["The command did not start."], [False] * 3 + [True]),
+    # Where the reason stands there it can hold for files too: a full disk, a folder that is gone or silent.
+    (["Could not start the command: no space left on device."] * 4, [False] * 4), (["Working directory does not exist: /a\nCannot execute bash commands."] * 4, [False] * 4),
+])
+async def test_what_is_said_of_the_machine_is_said_only_where_it_is_true(tmp_path, make_ctx, monkeypatch, said, told):
+    from core.agent_core.tools.args import error_result
+    from core.agent_core.tools.bash import NEVER_RAN
+
+    tool, rest = BashTool(_host(tmp_path)), iter(said)
+
+    async def one(_arguments, _ctx):
+        text = next(rest)
+        return error_result(text, details={"exit_code": 1} if text == "ran" else None if text.startswith("Invalid") else NEVER_RAN)
+
+    monkeypatch.setattr(tool, "_execute", one)
+    assert [NONE_STARTS in [block.text for block in (await tool.execute({"command": "ls"}, make_ctx())).content] for _ in said] == told
+
+
 async def test_the_host_an_agent_gives_its_tools_knows_all_that_they_ask(tmp_path, make_ctx):
     """It passes on only what it names. For want of one name a shell that could not start was a fault of the tool, and nobody was told."""
     from core.agent_core.tools.base import JobHost
