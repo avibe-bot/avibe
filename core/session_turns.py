@@ -3443,8 +3443,9 @@ class SessionTurnManager:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
         from core.backend_failure_retry import admission_denial
 
-        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
-            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+        if backend == 'vibey' and not (explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(
+                conn, deliveries[0], held_for=outage_trial[0] if outage_trial else None)
             if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
                 deliveries[:] = continuation
                 dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
