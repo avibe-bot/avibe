@@ -197,6 +197,121 @@ def test_stop_records_only_the_marked_command_it_saw_exit(tmp_path, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'shell', 'helper', 'old', 'multiple', 'other_input', 'empty', 'reused', 'survivor', 'new_call',
+    'pending', 'late', 'duplicate', 'denied', 'resumed', 'changed', 'moved', 'async_stop', 'other_group',
+])
+async def test_managed_stop_uses_the_observed_apple_shell_only(tmp_path, monkeypatch, case):
+    # The ordinary stop tests can read the child's environment. Apple shells
+    # hide it. A service can still own other helpers, even with one active poll.
+    from modules.agents.opencode import server as servers
+    from modules.agents.opencode.poll_loop import OpenCodePollLoop
+    from modules.agents.opencode.restart_resume import interrupted_prompt
+
+    sid, gen, attempt = 'oc_one', 'ocg_1234567890abcdef', 'atm_' + '1' * 32
+    monkeypatch.setattr(servers, 'generation_records_dir', lambda: tmp_path)
+    monkeypatch.setattr(servers, 'sys', SimpleNamespace(platform='darwin'), raising=False)
+    monkeypatch.setattr(servers, '_record_process_state', lambda *a, **kw: 'live')
+    command = 'echo synthetic >> mark; sleep 70; echo finished'
+    exited = False
+    token = '95.0' if case == 'old' else '100.5'
+    scans = 0
+
+    def argv():
+        if case == 'denied':
+            raise servers.psutil.Error()
+        return ['/bin/zsh', '-c', 'other' if case == 'helper' else command]
+
+    child = SimpleNamespace(pid=43, ppid=lambda: 42, environ=lambda: {}, is_running=lambda: not exited,
+        exe=lambda: '/bin/zsh', status=lambda: 'running', create_time=lambda: float(token), cmdline=argv)
+    tree = [] if case == 'empty' else [child]
+    if case == 'duplicate':
+        tree.append(SimpleNamespace(**(vars(child) | {'pid': 44})))
+
+    def children(recursive=False):
+        nonlocal scans
+        if not recursive:
+            scans += 1
+            if case == 'late' and scans == 1:
+                return []
+        return tree
+
+    root = SimpleNamespace(children=children)
+    monkeypatch.setattr(servers, 'psutil', SimpleNamespace(Process=lambda pid: root, Error=servers.psutil.Error,
+        STATUS_ZOMBIE=servers.psutil.STATUS_ZOMBIE))
+    monkeypatch.setattr(servers, 'os', SimpleNamespace(getpgid=lambda pid: 42 if case == 'other_group' else pid,
+                                                      name='posix', path=servers.os.path))
+    monkeypatch.setattr(servers.runtime, 'process_start_token', lambda pid: token)
+    native = servers.OpenCodeGeneration(generation_id=gen, pid=42, port=12345, spec_digest='test',
+        process_created_at=1, binary_version='1.19.6', active_run_sessions=[sid, 'other'] if case == 'multiple' else [sid])
+    native.write_record()
+    wire = 'atm_' + '2' * 32 if case == 'other_input' else attempt
+    uid = 'msg_' + wire[4:]
+    tool = dict(id='part', type='tool', tool='bash', callID='call_1', state=dict(
+        status='running', input=dict(command=command), time=dict(start=100000)))
+    messages = [
+        dict(info=dict(id=uid, role='user', sessionID=sid), parts=[dict(type='text', id='prt_' + wire[4:])]),
+        dict(info=dict(id='assistant', role='assistant', sessionID=sid, parentID=uid, time=dict(created=99000)), parts=[tool]),
+    ]
+    poll = _make_poll(opencode_session_id=sid, base_session_id='base', working_path=str(tmp_path),
+                      generation_id=gen, attempt_id=attempt, logical_turn_id='turn')
+    if case == 'resumed':
+        poll.processing_indicator.update(delivery_start_attempt_id='atm_' + '9' * 32, opencode_attempt=attempt)
+    # Pending and running can have the same checkpoint. Also exercise a shell
+    # invisible on the first running poll, without rewriting the same evidence.
+    from modules.agents.opencode import poll_loop
+    monkeypatch.setattr(poll_loop, '_POLL_INTERVAL_SECONDS', 0)
+
+    async def history(*args):
+        if native.list_messages.await_count == 4:
+            raise asyncio.CancelledError
+        tool['state']['status'] = 'pending' if case == 'pending' and native.list_messages.await_count == 1 else 'running'
+        return messages
+
+    native.list_messages = AsyncMock(side_effect=history)
+    native.refuse_pending_permissions = None
+    writer = AsyncMock()
+    controller = SimpleNamespace(session_turns=SimpleNamespace(record_turn_resume_checkpoint=writer))
+    loop = OpenCodePollLoop(SimpleNamespace(controller=controller))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(loop._poll_until_terminal(request=SimpleNamespace(context=SimpleNamespace()),
+            server=native, session_id=sid, working_path=str(tmp_path), baseline_message_ids=set(),
+            seen_tool_calls={'call_1'}, emitted_assistant_messages=set(), resume_poll_info=poll), 3)
+    writer.assert_awaited_once()
+    if case in ('shell', 'pending', 'late'):
+        assert scans == (2 if case == 'late' else 1)
+    if case == 'reused':
+        token = '110.0'
+
+    def stop(pid):
+        nonlocal exited
+        assert pid == 42
+        exited = case != 'survivor'
+        return True
+
+    monkeypatch.setattr(servers, 'terminate_pid_tree_sync', stop)
+    payload = native.record_path.read_text()
+    assert 'synthetic' not in payload
+    if case == 'async_stop':
+        native.process_alive = lambda: True
+        await servers.stop_generation(native)
+    else:
+        assert servers.stop_recorded_server_sync(native.record_path, json.loads(payload)) == servers.StopOutcome.STOPPED
+    eligible = case in ('shell', 'pending', 'late', 'resumed', 'async_stop')
+    assert servers.recorded_attempt_stopped(gen, attempt) == (eligible or case in ('new_call', 'changed', 'moved'))
+    if case == 'new_call':
+        tool['callID'] = 'call_2'
+    if case == 'changed':
+        tool['state']['input']['command'] = 'different'
+    if case == 'moved':
+        messages[-1]['info']['id'] = 'different'
+    replacement = SimpleNamespace(protocol='v1', binary_version='1.19.6', generation_id='ocg_2222222222222222',
+        get_session=AsyncMock(return_value={'id': sid, 'directory': str(tmp_path)}),
+        list_messages=AsyncMock(return_value=messages), get_session_status=AsyncMock(return_value=None))
+    assert await interrupted_prompt(replacement, sid, str(tmp_path), gen, attempt) == eligible
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['continue', 'changed', 'stop', 'unreadable', 'shutdown_error', 'shutdown_no_emit'])
 async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_path, monkeypatch, case):
     # Recovery dispatch above doesn't reach the wire: reusing a Delivery's ID

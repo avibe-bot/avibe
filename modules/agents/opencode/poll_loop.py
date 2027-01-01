@@ -735,6 +735,20 @@ class OpenCodePollLoop:
                         if projected is not None
                         else ""
                     )
+                    # Pending and running share a progress mark. The process
+                    # may first be visible on a later poll of the same call.
+                    if projected and messages and projected["observed_started_effect_count"]:
+                        try:
+                            observe = getattr(server, "observe_running_shell", None)
+                            if (callable(observe) and projected["native_session_id"] == session_id
+                                    and projected["native_generation_id"] == server.generation_id):
+                                indicator = checkpoint_owner.processing_indicator or {}
+                                wire = indicator.get("opencode_attempt") or projected["start_attempt_id"]
+                                if wire:
+                                    await observe(session_id, wire, messages[-1])
+                        except Exception:
+                            # Missing process evidence only rules out a later restart.
+                            logger.debug("No OpenCode shell witness for session %s", session_id)
                     if projected is not None and progress_mark != last_resume_progress_mark:
                         writer = getattr(
                             getattr(self._agent.controller, "session_turns", None),

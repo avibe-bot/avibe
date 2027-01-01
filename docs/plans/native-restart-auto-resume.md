@@ -85,6 +85,17 @@ original request, create or fork a conversation, or run an old command. Stop,
 a newer immediate input and the restart streak keep their usual priority.
 When the evidence doesn't suffice use today's interruption path, not a new UI.
 
+On macOS system shells can hide their environment. An active session alone
+cannot identify an unmarked command: language servers and older helpers can
+belong to the same generation. While polling a single active session, bind
+only the exact running Bash call to a unique matching direct shell with its
+own process group. Keep the wire attempt, call identity, PID and birth, not
+its arguments. A managed tree stop must see the same live shell and confirm
+exit. Check the call again against native history. Missing, stale or ambiguous
+evidence keeps the old behavior. Test a hidden environment, stale helpers,
+PID reuse, amended calls and surviving children; compare a real managed
+restart before and after with the system shell in a disposable Mac guest.
+
 Verify with a real poll and SQLite: a dead writer with a uniquely attributable
 unfinished command must no longer fail immediately; the existing live and
 mismatch tests never exercise this handoff. Change each proof independently,
