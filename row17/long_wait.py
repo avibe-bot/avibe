@@ -1,5 +1,6 @@
 """How long do Claude Code, Codex, OpenCode and Vibey wait for an engine that does not start, and what stands in the chat then?
-long_wait.py WORK VENV MINUTES. The engine only fails; the time is the real one, only the tries come sooner. The provider is ours."""
+long_wait.py WORK VENV MINUTES. The engine only fails; the time is the real one, only the tries come sooner. The provider is ours.
+With "first": a new machine that cannot fetch its first engine; it comes only after MINUTES."""
 import json
 import re
 import subprocess
@@ -72,7 +73,12 @@ class Provider(BaseHTTPRequestHandler):
 
 server = ThreadingHTTPServer(("127.0.0.1", PORT), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+FIRST = "first" in sys.argv
 cached, packed = fake_engine.wrap(VENV, STATE, True)
+if FIRST:
+    subprocess.run(["sudo", "tee", "-a", "/etc/hosts"], input=b"127.0.0.1 github.com\n127.0.0.1 dl.avibe.bot\n", stdout=subprocess.DEVNULL, check=True)
+    for host in ("github.com", "dl.avibe.bot"):
+        must(subprocess.run(["curl", "-sS", "-m", "5", f"https://{host}/", "-o", "/dev/null"], capture_output=True).returncode != 0, f"{host} does not answer here")
 if "trace" in sys.argv:  # Why a request gives up. The product hides it, for it may carry what a provider said.
     hub = next(Path(VENV).glob("lib/python*/site-packages/core/handlers/model_hub/service.py"))
     text, at = hub.read_text(), "                    projection = exc.turn_outcome\n                    if (\n"
@@ -105,7 +111,8 @@ for folder in (WORK / "home", s.home, kit.PROBE):
 s.python(kit.SEED.replace("c.save(", "c.agents.claude.enabled = c.agents.codex.enabled = c.agents.opencode.enabled = True\nc.save(", 1))
 runtime = Path(s.python("from vibe.model_hub_runtime.installer import EngineRuntimeManager as M; print(M().runtime_dir)").strip().splitlines()[-1])
 (runtime / "downloads").mkdir(parents=True, exist_ok=True)
-(runtime / "downloads" / cached).write_bytes(packed)
+if not FIRST:
+    (runtime / "downloads" / cached).write_bytes(packed)
 s.vibe("start")
 print("==", s.until(lambda: s.api("version")["current"], 120, "the service answers"), flush=True)
 s.until(lambda: {"vibey", "claude", "codex", "opencode"} <= {each["backend"] for each in s.api("agents")["agents"]}, 90, "the four programs are there")
@@ -151,18 +158,21 @@ def answers(backend, word):
     return sum(author != "user" and word in text for author, _kind, text in rows(backend))
 
 
-for backend in list(chats):
+if FIRST:
+    print("    the engine:", json.dumps(s.api("models/runtime/status")["runtime"])[:700], flush=True)
+for backend in [] if FIRST else list(chats):
     s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}1")
 time.sleep(1)
-for backend in list(chats):
+for backend in [] if FIRST else list(chats):
     try:
         s.until(lambda: answers(backend, f"{backend.upper()}1-OK"), 120, f"{backend} answers through the Model Hub")
         print(f"ok  {backend} answers through the Model Hub", flush=True)
     except SystemExit:
         print(f"    {backend} does not answer here, left out:", rows(backend), flush=True)
         chats.pop(backend), late.pop(backend)
-(STATE / "mode").write_text("fails")
-subprocess.run(["pkill", "-9", "-f", f"{STATE}/real"])
+if not FIRST:
+    (STATE / "mode").write_text("fails")
+    subprocess.run(["pkill", "-9", "-f", f"{STATE}/real"])
 time.sleep(2)
 began = time.time()
 for backend in chats:
@@ -179,7 +189,7 @@ while time.time() - began < MINUTES * 60:
         pressed = s.api(f"sessions/{chats['claude']}/messages", {"retry_for": notice["id"]}).get("id")
         print(f"    minute {ended:5.1f} he presses Retry under Claude Code's message: {pressed}", flush=True)
     for backend in chats:
-        now = [row for row in rows(backend) if row[0] != "user"][1:]
+        now = [row for row in rows(backend) if row[0] != "user"][0 if FIRST else 1:]
         state = s.api(f"sessions/{chats[backend]}/turn-state")
         line = (state.get("foreground"), [w.get("reason") for w in state.get("model_recovery") or []], now)
         if last.get(backend) != line:
@@ -188,6 +198,9 @@ while time.time() - began < MINUTES * 60:
             print(f"    minute {(time.time() - began) / 60:5.1f} {backend}: {json.dumps(line, ensure_ascii=False)[:700]}", flush=True)
     time.sleep(5)
 (STATE / "mode").write_text("runs")
+if FIRST:
+    must(not (STATE / "starts").exists(), "no engine was here all that time")
+    (runtime / "downloads" / cached).write_bytes(packed)
 there = time.time()
 while time.time() - there < 180 and not all(answers(backend, f"{backend.upper()}2-OK") and answers(late[backend], f"{backend.upper()}3-OK") for backend in chats):
     time.sleep(1)
@@ -201,10 +214,15 @@ for backend in late:
     sent = sum(word == f"{backend.upper()}3-OK" for _at, _path, word in SEEN)
     ordinary = sum(word == f"{backend.upper()}1-OK" for _at, _path, word in SEEN)  # A fresh chat too, with a healthy engine.
     must(answers(late[backend], f"{backend.upper()}3-OK") == 1, f"{backend}, sent once the engine was given up: answered once by itself (at the provider {sent} times)")
+    if FIRST:
+        for chat in (chats[backend], late[backend]):
+            others = [row for row in rows(chat) if row[0] != "user" and "-OK" not in row[2]]
+            must(not others, f"{backend}, a first message: nothing else was said in its chat: {others}")
+        continue
     must(sent <= ordinary, f"{backend}: a fresh chat with a healthy engine asks the provider {ordinary} times, this one {sent}")
     others = [row for row in rows(late[backend]) if row[0] != "user" and "-OK" not in row[2]]
     must(not others, f"{backend}, sent once the engine was given up: nothing else was said in its chat: {others}")
-if MINUTES > 9 and not inside and "claude" in chats:
+if MINUTES > 9 and not inside and not FIRST and "claude" in chats:
     must(ended is not None and 7.5 < ended < 9, f"work inside Claude Code ended in our words before it asked anew: minute {ended}")
 if bad:
     print(s.tail(120), flush=True)
