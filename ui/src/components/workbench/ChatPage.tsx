@@ -1638,6 +1638,7 @@ export const ChatPage: React.FC = () => {
     () => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)),
     [queue, resendingIds],
   );
+  const userWaitingInTranscript = queue.some((row) => !isUnconfirmedRow(row) && (isWaitingRow(row) || (STEERING_STATES.has(String(row.state ?? '')) && (row.source ?? row.author) === 'user')));
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
   // Each send-now invocation owns its completion state. A request can survive
   // navigation away and back to the same session, so the session id alone is
@@ -6916,6 +6917,7 @@ export const ChatPage: React.FC = () => {
             sendingNow={sendingQueueNow}
             botName={conversationBotName}
             leftoverSince={runtimeState.leftover_since}
+            hasWaitingUser={userWaitingInTranscript}
           />
         )}
         {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (

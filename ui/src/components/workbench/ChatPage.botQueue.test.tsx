@@ -232,13 +232,17 @@ let mine: WorkbenchMessage;
 let watchResult: WorkbenchMessage;
 let heldInput: WorkbenchMessage;
 
-const mount = (queue: WorkbenchMessage[], turnState: SessionRuntimeState = running) => {
+const mount = (
+  queue: WorkbenchMessage[],
+  turnState: SessionRuntimeState = running,
+  uiConfig: Record<string, unknown> = {},
+) => {
   mocks.api.getSessionBootstrap.mockResolvedValue({
     session: { id: SESSION, title: 'CSO', status: 'active', agent_name: 'cso', agent_backend: 'vibey', ...room.fields } as WorkbenchSession,
     capabilities: { can_chat: true },
     agents: [{ id: 'agent-cso', name: 'cso', backend: 'vibey', model: 'm' } as VibeAgentBrief],
     default_agent_name: 'vibey',
-    config: { ui: {} },
+    config: { ui: uiConfig },
     messages: [],
     next_after_id: null,
     next_before_id: null,
@@ -495,5 +499,86 @@ describe('pre-restart hold hint (leftover_since) in ChatPage', () => {
     act(() => { document.dispatchEvent(new Event('visibilitychange')); });
 
     expect(screen.getByText('chat.queue.leftoverHint')).toBeTruthy();
+  });
+
+  it.each([
+    { label: 'next_turn in steer-enabled Session', patch: { next_turn: true } },
+    { label: 'pending_steer in steer-enabled Session', patch: { state: 'pending_steer' } },
+  ])('shows the line without moving the transcript row for $label', async ({ patch }) => {
+    mocks.bot = null;
+    const waiting = { ...mine, ...patch } as WorkbenchMessage;
+    const heldTurn: SessionRuntimeState = { ...running, leftover_since: '2027-01-01T02:00:00Z' };
+    mount([waiting], heldTurn, { steer_session_messages: true });
+    await flushMicrotasks();
+
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.getByText('chat.queue.leftoverHint')).toBeTruthy();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+  });
+
+  it('does not show the leftover hint for an unconfirmed row alone', async () => {
+    mocks.bot = null;
+    const retired = { ...mine, state: 'retired', unconfirmed: true } as WorkbenchMessage;
+    mount([retired], { ...running, leftover_since: '2027-01-01T02:00:00Z' });
+    await flushMicrotasks();
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+  });
+});
+
+inBothRooms('pre-restart hold hint for transcript-placed waiting rows', () => {
+  const flushMicrotasks = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(Date.parse('2027-01-01T02:00:00Z'));
+    mocks.bot = bot(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    { label: 'next_turn: true (with native id)', patch: { next_turn: true } },
+    { label: 'state: reserved', patch: { state: 'reserved' } },
+    { label: 'state: pending_steer (without native id)', patch: { state: 'pending_steer' } },
+    { label: 'state: steering', patch: { state: 'steering' } },
+  ])('keeps the message in the transcript and shows/clears the line for $label', async ({ patch }) => {
+    const waiting = { ...mine, ...patch } as WorkbenchMessage;
+    const heldTurn: SessionRuntimeState = { ...running, leftover_since: '2027-01-01T02:00:00Z' };
+    mount([waiting], heldTurn);
+    await flushMicrotasks();
+
+    expect(screen.getByText('my next step')).toBeTruthy();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(39_999); });
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByText('chat.queue.leftoverHint')).toBeTruthy();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+
+    mocks.api.getTurnState.mockResolvedValue(running);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [waiting] });
+    act(() => mocks.events?.onQueueUpdated({ session_id: room.person }));
+    await flushMicrotasks();
+
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
   });
 });
