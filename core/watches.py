@@ -2684,6 +2684,15 @@ class ManagedWatchService:
             if not await _stop_job(target, JOB_STOP_UNREADABLE):
                 return await self._hold_unmanageable_job_async(watch, exc)
             outcome = _unreadable_job_outcome(watch, target)
+        counts = {}
+        if outcome.exit_code is not None:
+            from core.agent_core.tools.job_survivors import exit_observation
+
+            # Outside the stop-on-unreadable-state path: optional evidence is
+            # never cause to stop a command or discard the shell's result.
+            observation, counts = await exit_observation(str(target["state_dir"]))
+            if observation:
+                outcome = replace(outcome, report=f"{outcome.report}\n\n{observation}")
         return await self._commit_cycle_result_async(
             watch,
             exit_code=None,
@@ -2702,6 +2711,7 @@ class ManagedWatchService:
             metadata_updates={
                 WATCH_TARGET_METADATA_KEY: {
                     **target,
+                    **counts,
                     "exit_code": outcome.exit_code,
                     "released_at": _utc_now_iso(),
                 },

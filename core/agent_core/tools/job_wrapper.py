@@ -280,10 +280,37 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
     fd = proc.stdout.fileno()
     exit_written = False
     eof = False
+    report_at = None
+    report = os.path.join(job_dir, 'remaining')
 
-    def write_exit() -> None:
+    def write_exit(*, observe: bool = True) -> None:
+        nonlocal report_at
+        # Do not postpone exit, shift a deadline, or cause a Watch handover.
+        # Only a result with a live candidate needs to wait for a second look.
+        if guard is not None and observe:
+            with contextlib.suppress(OSError, ValueError, IndexError, AttributeError):
+                if guard.session_members(first_only=True):
+                    with open(report, 'xb') as handle:
+                        handle.write(b'pending')
+                    report_at = time.monotonic() + 1.0
         code = proc.returncode
         _write_atomic(os.path.join(job_dir, "exit"), b"%d\n" % (code if code >= 0 else 128 - code))
+
+    def finish_report() -> None:
+        nonlocal report_at
+        if report_at is None or time.monotonic() < report_at:
+            return
+        report_at = None
+        # Optional evidence, never control input. An exit stands even if this
+        # snapshot fails. Use exclusive creation: the command can write here.
+        with contextlib.suppress(OSError, ValueError, IndexError, AttributeError):
+            import json
+
+            members = guard.session_members()
+            tmp = f'{report}.{os.getpid()}.tmp'
+            with open(tmp, 'x', encoding='ascii') as handle:
+                json.dump(sorted(members.items())[:4096], handle, separators=(',', ':'))
+            os.replace(tmp, report)
 
     def enforce_deadline() -> None:
         # J3: the deadline holds even when no host is there to enforce it. The wrapper alone decides
@@ -304,10 +331,11 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
                 with contextlib.suppress(OSError):
                     log.snapshot(force=True)
                 with contextlib.suppress(OSError):
-                    write_exit()
+                    write_exit(observe=False)
                     exit_written = True
             _stop_at_limit(guard, job_dir, breach, exit_written)
-        return occupied
+        finish_report()
+        return occupied or report_at is not None
 
     def delay() -> float:
         return min(0.05, max(0.0, guard.next_check - time.monotonic())) if guard else 0.05
@@ -346,7 +374,8 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
         write_exit()
         exit_written = True
     while check_group(force=True):
-        time.sleep(max(0.0, guard.next_check - time.monotonic()))
+        wake = guard.next_check if report_at is None else min(guard.next_check, report_at)
+        time.sleep(max(0.0, wake - time.monotonic()))
 
 
 def _stay_while_the_job_runs() -> None:
