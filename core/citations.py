@@ -905,13 +905,29 @@ def has_citation_markers(text: Optional[str]) -> bool:
     return bool(text) and _START in text and bool(CITATION_MARKER_RE.search(text))
 
 
+# Claude and Grok are told to mark what they cite by their own provider's search, in instructions no request of ours holds.
+# The provider takes the marks out of an answer, and does not see them in words that stand inside a command. Claude's pair
+# stands around what was said, which stays; without an index it is HTML that somebody meant. Another family's mark goes here.
+_COMMAND_MARK_RE = re.compile(
+    rf"{CITATION_MARKER_RE.pattern}"
+    r"""|<(?P<opens>(?:antml:)?cite)\s+index=["'][\d:,\s-]*["']\s*>|</(?P<closes>(?:antml:)?cite)\s*>"""
+    r"""|<grok\b[^<>]*\btype=["']render_inline_citation["'][^<>]*/>"""
+)
+
+
 def without_citation_markers(text: str) -> str:
     """For words an Agent sends with a command. The sources stay with the response that searched, so a marker names
     nothing there, and a reader would see its raw signs. One shown in a code example is literal text and stays."""
-    if not has_citation_markers(text):
+    if not text or not _COMMAND_MARK_RE.search(text):
         return text
-    kept, at = [], 0
-    for match in CITATION_MARKER_RE.finditer(mask_markdown_code(text)):
+    kept, at, still_open = [], 0, 0
+    for match in _COMMAND_MARK_RE.finditer(mask_markdown_code(text)):
+        if match["closes"]:
+            if not still_open:
+                continue
+            still_open -= 1
+        elif match["opens"]:
+            still_open += 1
         kept.append(text[at:match.start()])
         at = match.end()
     return "".join([*kept, text[at:]])
