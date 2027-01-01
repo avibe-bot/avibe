@@ -3,7 +3,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserRouter, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { TurnActivityGroupWire } from '../../lib/agentActivity';
 import type { ModelRecoveryState, SessionRuntimeState } from '../../context/ApiContext';
@@ -162,6 +162,9 @@ import { asTopics, describeInRooms } from './rooms.testkit';
 import { WorkbenchInboxProvider } from '../../context/WorkbenchInboxProvider';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import type { InboxSession, WorkbenchEventHandlers } from '../../context/ApiContext';
+import { LazyHostedToolRow } from './LazyHostedToolRow';
+
+beforeAll(async () => { await LazyHostedToolRow.preload(); });
 
 type Deferred<T> = {
   promise: Promise<T>;

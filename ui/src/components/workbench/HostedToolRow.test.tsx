@@ -4,7 +4,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
@@ -15,6 +15,9 @@ import { ActivityChip } from './AgentActivityGroup';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import type { InstanceRole } from '../../lib/sessionInfo';
 import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { LazyHostedToolRow } from './LazyHostedToolRow';
+
+beforeAll(async () => { await LazyHostedToolRow.preload(); });
 
 const translator = (lng: 'en' | 'zh') => {
   const instance = createInstance();

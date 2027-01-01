@@ -95,6 +95,7 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/workbench/topics/TopicsPlacePage.tsx',
   ],
   sidebar: ['src/components/workbench/WorkbenchSidebar.tsx'],
+  hosted: ['src/components/workbench/HostedToolRow.tsx'],
 };
 /**
  * Shared copy chunks loaded by a fixed group of lazy surfaces (never the first
@@ -125,6 +126,7 @@ const PAGE_LOADERS = [
   'src/lib/useAddModelDialog.tsx',
   'src/components/ui/vault-secret-dialog-lazy.ts',
   'src/components/ui/vault-approval-dialog-lazy.tsx',
+  'src/components/workbench/LazyHostedToolRow.ts',
 ];
 /**
  * The catalog's top-level keys whose copy may move off the first screen: the
@@ -137,7 +139,10 @@ const SURFACE_ROOTS = [
   'permissions', 'userList', 'logs', 'bindCode', 'globalPrompts', 'projectSettings', 'agentsMd',
   'agentDetection', 'remoteAccess', 'pet', 'domainField', 'wechat', 'doctor',
   'dashboard', 'apps', 'update', 'showPages', 'backendLifecycle', 'projects', 'workbench',
+  'contacts', 'letters', 'waits', 'intelligence',
 ];
+/** Parts of a conversation's own copy that only a card loaded on demand draws. */
+const SURFACE_SUBTREES = ['chat.agentActivity.hosted'];
 
 type ModuleGraph = { getModuleInfo: (id: string) => { importedIds: readonly string[]; dynamicallyImportedIds: readonly string[] } | null };
 
@@ -301,6 +306,10 @@ export function deriveList(copy: Copy, nameOwners: Map<string, Set<string>>): Su
     }
   };
   walk(copy, '');
+  for (const path of SURFACE_SUBTREES) {
+    const owners = ownersOf(path);
+    if (owners.size === 1 && !owners.has(FIRST)) list[[...owners][0]].push(path);
+  }
   return list;
 }
 
