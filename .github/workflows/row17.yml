@@ -317,7 +317,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 45"]' || contains(github.event.head_commit.message, '[short]') && '["long 2"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 45"]' || '["kills after","fails after"]') }}
+        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 45"]' || contains(github.event.head_commit.message, '[short]') && '["long 2 trace"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 45"]' || '["kills after","fails after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -338,7 +338,7 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           if [ "$HOW" = long ]; then
             sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
-            python3 row17/long_wait.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$REST"
+            python3 row17/long_wait.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST
           else
             python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
           fi

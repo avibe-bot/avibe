@@ -73,6 +73,14 @@ class Provider(BaseHTTPRequestHandler):
 server = ThreadingHTTPServer(("127.0.0.1", PORT), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 cached, packed = fake_engine.wrap(VENV, STATE, True)
+if "trace" in sys.argv:  # Why a request gives up. The product hides it, for it may carry what a provider said.
+    hub = next(Path(VENV).glob("lib/python*/site-packages/core/handlers/model_hub/service.py"))
+    text, at = hub.read_text(), "                    projection = exc.turn_outcome\n                    if (\n"
+    assert text.count(at) == 1
+    text = text.replace(at, '                    logger.warning("GIVES UP backend=%s code=%s status=%s sent=%s again=%s data=%s", kwargs.get("backend"), exc.code, exc.status, pending.sent, started_again, exc.data, exc_info=True)\n' + at)
+    down = '            raise ModelHubError(code, status=503, local_error_detail=local_error_detail(exc)) from None\n'
+    assert text.count(down) == 1
+    hub.write_text(text.replace(down, '            logger.warning("DOWN %r reason=%s", exc, getattr(exc, "reason", None), exc_info=True)\n' + down))
 s = kit.Service(VENV, WORK)
 for folder in (WORK / "home", s.home, kit.PROBE):
     folder.mkdir(parents=True, exist_ok=True)
@@ -156,6 +164,12 @@ for backend in chats:
         print("       its chat:", json.dumps(rows(backend), ensure_ascii=False)[:1500], flush=True)
 if bad:
     print(s.tail(120), flush=True)
+if "trace" in sys.argv:
+    for path in sorted((s.home / "logs").glob("vibe_remote.log*")):
+        lines = path.read_text(errors="replace").splitlines()
+        for n, each in enumerate(lines):
+            if "GIVES UP" in each or "DOWN " in each:
+                print("TRACE " + "\nTRACE ".join(lines[n:n + 60]), flush=True)
 s.stop()
 print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)
 sys.exit(bool(bad))
