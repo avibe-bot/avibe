@@ -317,7 +317,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 2 trace","long 45 trace"]' || contains(github.event.head_commit.message, '[inside]') && '["long 5 trace only=claude inside=120","long 9 trace only=claude inside=300"]' || contains(github.event.head_commit.message, '[restarts]') && '["long 0 restarts both before","long 0 restarts both before "]' || contains(github.event.head_commit.message, '[first]') && contains(github.event.head_commit.message, '[short]') && '["long 2 trace first","long 3 trace first leaves"]' || contains(github.event.head_commit.message, '[first]') && '["long 32 trace first"]' || contains(github.event.head_commit.message, '[short]') && '["long 12 trace"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 2 trace","long 45 trace"]' || '["kills after","fails after"]') }}
+        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 2 trace","long 45 trace"]' || contains(github.event.head_commit.message, '[inside]') && '["long 5 trace only=claude inside=120","long 9 trace only=claude inside=300"]' || contains(github.event.head_commit.message, '[locked]') && '["locked after"]' || contains(github.event.head_commit.message, '[restarts]') && '["long 0 restarts both before","long 0 restarts both before "]' || contains(github.event.head_commit.message, '[first]') && contains(github.event.head_commit.message, '[short]') && '["long 2 trace first","long 3 trace first leaves"]' || contains(github.event.head_commit.message, '[first]') && '["long 32 trace first"]' || contains(github.event.head_commit.message, '[short]') && '["long 12 trace"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 2 trace","long 45 trace"]' || '["kills after","fails after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -340,6 +340,9 @@ jobs:
           if [ "$HOW" = long ]; then
             sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
             python3 row17/long_wait.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST
+          elif [ "$HOW" = locked ]; then
+            npm install -g @anthropic-ai/claude-code > /dev/null; mkdir -p row17/_bundled; B=$(find "$(npm root -g)/@anthropic-ai" -type f \( -name claude -o -name claude.exe \) -size +20000k | head -1); cp "$B" row17/_bundled/claude; row17/_bundled/claude --version
+            python3 row17/locked_linux.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v"
           else
             python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
           fi
