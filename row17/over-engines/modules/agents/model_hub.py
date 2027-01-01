@@ -780,9 +780,12 @@ async def wait_for_the_engine(
 
     waiting: asyncio.Future[None] | None = None
     try:
-        if not model or not await router.service.has_no_engine():  # Asked first: it is cheap.
+        service = router.service
+        if not model or (service.had_an_engine and not await service.has_no_engine()):  # Then it is one small file.
             return
-        if not await router.goes_through_the_engine(cast(BackendName, backend), model, effort):
+        # The way first: until an engine has worked here, asking for it waits for whoever is starting it, and a Stop with it.
+        # His own sign-in needs none.
+        if not await router.goes_through_the_engine(cast(BackendName, backend), model, effort) or not await service.has_no_engine():
             return
         if on_wait is not None:
             await on_wait()

@@ -172,14 +172,21 @@ for backend in [] if FIRST else list(chats):
         chats.pop(backend), late.pop(backend)
 if "restarts" in sys.argv:  # A healthy engine: how long does a message take that comes right after a start?
     took = {backend: [] for backend in chats}
-    for n in range(8):
+    both, site = "both" in sys.argv, next(Path(VENV).glob("lib/python*/site-packages"))
+    new = {each.relative_to("row17/over-engines"): each.read_bytes() for each in Path("row17/over-engines").rglob("*.py")}
+    old = {name: (site / name).read_bytes() for name in new}
+    starts = 14 if both else 8
+    for n in range(starts):
+        if both:  # Turn by turn on one machine: even starts without the change, odd ones with it.
+            for name, data in (new if n % 2 else old).items():
+                (site / name).write_bytes(data)
         s.vibe("restart")
         s.until(lambda: s.api("version")["current"], 120, "the service answers again")
         sent, shown = {}, {backend: set() for backend in chats}
         for number, backend in enumerate(chats):
             for _ in range(40):  # It may not take a message in its very first moment.
                 try:
-                    s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}{n + 2 if n < 7 else 9}")
+                    s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}{chr(65 + n)}9")
                     break
                 except (OSError, RuntimeError):
                     time.sleep(0.1)
@@ -192,7 +199,7 @@ if "restarts" in sys.argv:  # A healthy engine: how long does a message take tha
                     shown[backend] |= {wait.get("reason") for wait in s.api(f"sessions/{chats[backend]}/turn-state").get("model_recovery") or []}
                 except (OSError, RuntimeError, ValueError, KeyError):
                     pass
-                if answers(backend, f"{backend.upper()}{n + 2 if n < 7 else 9}-OK"):
+                if answers(backend, f"{backend.upper()}{chr(65 + n)}9-OK"):
                     took[backend].append(round(time.time() - sent[backend], 1))
             time.sleep(0.1)
         print(f"    start {n}: {[(backend, took[backend][-1] if len(took[backend]) > n else None, sorted(map(str, shown[backend]))) for backend in chats]}", flush=True)
@@ -200,7 +207,10 @@ if "restarts" in sys.argv:  # A healthy engine: how long does a message take tha
             must(len(took[backend]) > n, f"{backend}: answered after start {n}")
             if len(took[backend]) <= n:
                 took[backend].append(120.0)
-    for backend, each in took.items():
+    for backend, each in took.items() if both else ():
+        for name, half in (("without", each[2::2]), ("with", each[3::2])):  # The first two warm it up.
+            print(f"RESULT {backend} {name}: middle {sorted(half)[len(half) // 2]} s, all {half}", flush=True)
+    for backend, each in () if both else took.items():
         print(f"RESULT {backend}: middle {sorted(each)[len(each) // 2]} s, all {each}", flush=True)
     s.stop()
     print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)
