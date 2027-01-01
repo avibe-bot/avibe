@@ -59,7 +59,8 @@ async def serve(app, scope, receive, send, config):
     admitted = latest
     owner = asyncio.current_task()
     websocket = scope['type'] == 'websocket'
-    started = finished = revoked = False
+    started = None
+    finished = revoked = False
 
     def check():
         nonlocal revoked
@@ -87,7 +88,7 @@ async def serve(app, scope, receive, send, config):
         check()
         kind = message['type']
         if kind in ('http.response.start', 'websocket.accept', 'websocket.http.response.start'):
-            started = True
+            started = kind
         if kind == 'websocket.close' or kind.endswith('response.body') and not message.get('more_body'):
             finished = True
         await send(message)
@@ -110,7 +111,7 @@ async def serve(app, scope, receive, send, config):
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
     if revoked and not finished:
-        if websocket:
+        if websocket and started != 'websocket.http.response.start':
             await send({'type': 'websocket.close', 'code': 1012})
         elif not started:
             await send({'type': 'http.response.start', 'status': 503, 'headers': [(b'cache-control', b'no-store')]})

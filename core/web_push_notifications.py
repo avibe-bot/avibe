@@ -203,6 +203,16 @@ def _requires_revision_check(policy: str, context: AuthorizationContext) -> bool
     return not is_personal_owner_grant(policy, context.instance_role, context.instance_access_source)
 
 
+def delivery_held(decision: OwnerAuthorizationDecision | None) -> bool:
+    """Recheck at handoff: registry checks and prior endpoints can span a cut."""
+    if decision is None:  # local
+        return False
+    if decision.context and not _requires_revision_check(decision.policy, decision.context):
+        return False
+    from vibe.binding_health import member_push_held
+    return member_push_held()
+
+
 def _paired_instance_id(config: Any) -> str | None:
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     if cloud is None or not cloud.enabled:
@@ -2316,14 +2326,9 @@ def _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unr
                 if workspace and issuer_deadline is not None and time.monotonic() >= issuer_deadline:
                     _record_workspace_skip(attempt, "workspace_issuer_expired")
                     continue
-                # A previous endpoint may have kept this delivery waiting
-                # across the cut. Check again just before handing off text.
-                decision = decisions.get(delivery_owner)
-                if decision and decision.context and _requires_revision_check(decision.policy, decision.context):
-                    from vibe.binding_health import member_push_held
-                    if member_push_held():
-                        attempt['owners'][delivery_owner]['disposition'] = _REVISION_DISPOSITIONS['unavailable'][0]
-                        continue
+                if delivery_held(decisions.get(delivery_owner)):
+                    attempt['owners'][delivery_owner]['disposition'] = _REVISION_DISPOSITIONS['unavailable'][0]
+                    continue
                 try:
                     send_web_push(
                         subscription=subscription,

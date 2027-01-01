@@ -203,13 +203,13 @@ async def test_local_and_personal_proxy_are_not_bound_connections(tmp_path, monk
         await asyncio.gather(local, proxy, return_exceptions=True)
 
 
-@pytest.mark.parametrize('direction', ['upload', 'audio', 'show', 'paste'])
+@pytest.mark.parametrize('direction', ['upload', 'audio', 'show', 'paste', 'denial'])
 async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkeypatch, direction):
     from core.terminal_service import TerminalService
     cfg = _pair(tmp_path, monkeypatch)
     monkeypatch.setattr(binding_cut, 'latest', None)
     messages = []
-    websocket = direction in ('show', 'paste')
+    websocket = direction in ('show', 'paste', 'denial')
 
     def end():
         binding_cut.publish(binding_cut.Cut(binding_cut.identity(cfg), 'one', True))
@@ -224,6 +224,10 @@ async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkey
     async def app(scope, receive, send):
         if direction == 'upload':
             await receive()
+        elif direction == 'denial':
+            await send({'type': 'websocket.http.response.start', 'status': 503})
+            end()
+            await send({'type': 'websocket.http.response.body', 'body': b'private'})
         else:
             await send({'type': 'websocket.accept'} if websocket else {'type': 'http.response.start', 'status': 200})
             end()
@@ -238,7 +242,9 @@ async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkey
 
     scope = {'type': 'websocket' if websocket else 'http'}
     await binding_cut.serve(app, scope, receive, send, cfg)
-    if websocket:
+    if direction == 'denial':
+        assert messages == [{'type': 'websocket.http.response.start', 'status': 503}]
+    elif websocket:
         assert messages[-1] == {'type': 'websocket.close', 'code': 1012}
     else:
         assert messages[0]['status'] == (503 if direction == 'upload' else 200)

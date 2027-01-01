@@ -514,7 +514,10 @@ def _after_enqueue(ctx, request, *, observation=None):
         admission = Admission()
         from vibe.binding_health import member_push_held
         with release(handoff=admission) as (db, private, owner, now, row, req):
-            if row['subject'] != owner.subject and member_push_held(epoch=owner.pairing_epoch):
+            # An organization's recorded owner is also a remote principal.
+            if member_push_held(epoch=owner.pairing_epoch) and (
+                row['subject'] != owner.subject or V2Config.load().remote_access.vibe_cloud.instance_kind != 'personal'
+            ):
                 raise MobileError('push_delivery_unavailable', 409)
             target = exact_native_target(db, owner.binding, row['subject'], row['device_id'])
             admission.push_deadline = req['deadline']

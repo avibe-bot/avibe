@@ -2140,6 +2140,21 @@ health.observe_answer(V2Config.load(), health.before_question(), ending=True)
     binding_health.observe_answer(w.config, binding_health.before_question(), ending=False)
     assert reply() == set(keys)
 
+    # Selection can precede delivery by a slow endpoint or registry check.
+    dispatch = web_push_notifications.may_dispatch
+
+    def cut_before_handoff(engine, subscription):
+        allowed = dispatch(engine, subscription)
+        if subscription['user_key'] == 'remote:bob':
+            binding_health.observe_answer(w.config, binding_health.before_question(), ending=True)
+        return allowed
+
+    from vibe import binding_cut
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    monkeypatch.setattr(web_push_notifications, 'may_dispatch', cut_before_handoff)
+    assert reply() == {'remote:alice'}
+    assert binding_health.member_push_held(w.config)
+
 
 def _push_session_fixture(conn, *, scope_native_id: str, session_id: str, title: str, now: str):
     from storage.settings_service import upsert_scope as _upsert_scope
@@ -5039,6 +5054,30 @@ def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypa
     monkeypatch.setattr("core.web_push.send_badge_update", relay)
     web_push_notifications._reconcile_badge_for_owner("remote:alice", context)
     assert sent == ([0] if revoke or guest else [0, 1])
+
+
+@pytest.mark.parametrize('guest', [False, True])
+def test_badge_hold_preserves_personal_owner_and_recovers(workspace_push, monkeypatch, guest):
+    from storage.models import web_push_subscriptions
+    from vibe import binding_cut, binding_health
+
+    w = workspace_push
+    if guest:
+        w.claims.update(vibe_instance_role='member', vibe_instance_access_source='email')
+        w.grant()
+    context = context_from_session_payload({**w.claims, 'sub': 'alice', 'email': 'alice@example.test'})
+    with w.engine.begin() as conn:
+        conn.execute(web_push_subscriptions.update().where(web_push_subscriptions.c.id == w.sub['id']).values(
+            endpoint='https://avibe.bot/api/push/apns/' + 'E' * 43))
+    sent = []
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    monkeypatch.setattr('core.web_push.send_badge_update', lambda **kw: sent.append(kw['badge']))
+    binding_health.observe_answer(w.config, binding_health.before_question(), ending=True)
+    web_push_notifications._reconcile_badge_for_owner('remote:alice', context)
+    assert sent == ([] if guest else [0])
+    binding_health.observe_answer(w.config, binding_health.before_question(), ending=False)
+    web_push_notifications._reconcile_badge_for_owner('remote:alice', context)
+    assert sent == [0]
 
 
 def test_slow_read_clear_badge_relay_does_not_block_ordinary_push_and_preserves_newer_badge(

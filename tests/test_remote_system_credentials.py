@@ -507,6 +507,26 @@ def sign_in(config, secret):
         'iat': now, 'exp': now + 3600, 'auth_time': now, 'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
 
 
+def test_cut_follows_sealed_pairing_through_unrelated_rotation(paired, monkeypatch):
+    from vibe import binding_cut, binding_health
+
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    config = seal(paired)
+    admitted = V2Config.read_network()
+    for ending in (True, False):
+        before = binding_health.before_question()
+        # A different session generation is published while the question is in flight.
+        system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+            {system._SESSION_KEY: 'fixture-session-' + str(ending)})
+        system.invalidate_remote_access_cache()
+        binding_health.observe_answer(config, before, ending=ending)
+        config = V2Config.load()
+        assert binding_health.member_push_held(config) is ending
+        with monkeypatch.context() as guard:
+            guard.setattr(system, 'resolve_remote_access', lambda *_: pytest.fail('reopened credentials'))
+            assert binding_cut.held(admitted) is binding_cut.held(config) is ending
+
+
 def test_a_signing_key_of_its_own_renames_nothing(paired, monkeypatch):
     before = identities(paired)
     monkeypatch.setattr(remote, '_browser_session_is_revoked', lambda *a, **kw: False)

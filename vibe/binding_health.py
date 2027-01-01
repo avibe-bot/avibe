@@ -190,7 +190,9 @@ def observe_answer(config, before, *, ending: bool) -> None:
     memory, stored = before
     if not ending and not (stored or (memory and memory.active and memory.binding == binding_cut.identity(config))):
         return
-    with config_file_lock():
+    # Pin both snapshots before locking: unrelated sealed credentials can
+    # rotate during a poll without changing the device's pairing epoch.
+    with config_file_lock(expected=config):
         current = V2Config.load()
         epoch = pairing_epoch(config)
         if (not epoch or not current.remote_access.vibe_cloud.enabled or pairing_epoch(current) != epoch
