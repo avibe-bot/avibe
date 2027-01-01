@@ -11806,6 +11806,7 @@ def _request_list(conn, query, context, session, limit, destination=None):
             payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"], user_context=context)
             if '_raised_by_session_id' in row:
                 payload['raised_by_session_id'] = row['_raised_by_session_id']
+                payload['from_elsewhere'] = True
             requests.append(payload)
     return requests
 
