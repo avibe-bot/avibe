@@ -11,8 +11,8 @@ final class DirectProbationTests: XCTestCase {
         )
         let result = try DirectProbationCases.run(Data(contentsOf: url))
         // The file is the contract: fewer cases here means a stale copy.
-        XCTAssertGreaterThanOrEqual(result.cases, 29)
-        XCTAssertGreaterThanOrEqual(result.events, 485)
+        XCTAssertGreaterThanOrEqual(result.cases, 32)
+        XCTAssertGreaterThanOrEqual(result.events, 533)
         XCTAssertEqual(result.failures.map(\.description), [])
     }
 
@@ -96,6 +96,8 @@ enum DirectProbationCases {
                         continue
                     }
                     rule.linkDown(key, link: link, cause: cause, now: at, wall: wall)
+                case "peer_began_again":
+                    rule.peerBeganAgain(key, now: at, wall: wall)
                 case "check":
                     break
                 default:

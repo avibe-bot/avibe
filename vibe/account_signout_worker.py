@@ -193,7 +193,7 @@ def _fresh_signout_config():
 
 
 def run_once(load_config, hint=None):
-    from vibe.system_secrets import remote_config_lock as config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock, request_credentials
     from vibe.binding_admission import reset_in_progress
     # Retiring other epochs is destructive. Keep the config read and its DB
     # write on the same side of publication, never around the issuer request.
@@ -210,7 +210,7 @@ def run_once(load_config, hint=None):
     digest, reference, epoch, attempt = job
     # Snapshot credentials, never re-read them inside the send. The issuer revalidates current pairing.
     config = _load_proven_config(load_config)
-    credentials = config.remote_access.vibe_cloud.runtime_credentials() if pairing_epoch(config) == epoch else None
+    credentials = request_credentials(config.remote_access.vibe_cloud) if pairing_epoch(config) == epoch else None
     if not credentials or reset_in_progress():
         return False  # Nothing was sent. Let the next claimant recheck this binding.
     code = dispatch(credentials, reference)

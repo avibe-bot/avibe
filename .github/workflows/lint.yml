@@ -83,6 +83,7 @@ jobs:
       unit_total: ${{ steps.scope.outputs.unit_total }}
       unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
       unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
+      ui_vitest_guard: ${{ steps.scope.outputs.ui_vitest_guard }}
       ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
       ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
       ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
@@ -453,6 +454,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Verify UI-wide Python contracts when Python shards are skipped
         if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        env:
+          UI_VITEST_GUARD: ${{ needs.changes.outputs.ui_vitest_guard }}
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           mkdir -p ui/dist
@@ -462,7 +465,8 @@ jobs:
             tests/test_backend_registration_contract.py \
             tests/test_show_page_legacy_ui_removed.py \
             tests/test_api_save_config_merge.py \
-            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes
+            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes \
+            ${UI_VITEST_GUARD:+"$UI_VITEST_GUARD"}
 
   ui-tests:
     needs: changes

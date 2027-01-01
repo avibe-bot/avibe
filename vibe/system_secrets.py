@@ -692,6 +692,26 @@ def pin_pairing_publication(config, prepared, pairing):
         _incidents.pop(key, None)
 
 
+def instance_proof(cloud: VibeCloudRemoteAccessConfig) -> str:
+    """What a resolved snapshot sends to the issuer, never the source of a local name."""
+    if _remote_key(cloud) is not None or not cloud.instance_secret:
+        raise RemoteCredentialUnavailable('remote_access_outside_gui_session')
+    return cloud.instance_secret
+
+
+def request_credentials(cloud: VibeCloudRemoteAccessConfig) -> tuple[str, str, str] | None:
+    """The runtime tuple for transport only. Keep the same admission and normalization."""
+    if _remote_key(cloud) is not None:
+        if not cloud.enabled:
+            return None
+        cloud, status = resolve_remote_access(cloud)
+        if status.error:
+            return None
+    if not (identity := cloud.runtime_credentials()):
+        return None
+    return identity[0], identity[1], instance_proof(cloud).strip()
+
+
 def require_remote_access(config):
     cloud, status = resolve_remote_access(config)
     if status.error:

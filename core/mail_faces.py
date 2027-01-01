@@ -151,7 +151,7 @@ class Faces:
                 mark = hashlib.sha256(f"{self.key_id} {row.key_id} {body}".encode()).hexdigest()
                 # It writes to us as to somebody in its Contacts: now it takes them. Or it has shown since that it knows faces: a version before this one threw away
                 # what it was told. Once, for when that was first seen does not move.
-                if before and not (last.get("refused") and wrote > before.created_at or since_when.get(f"@{row.instance_id}", "") > before.created_at):
+                if before and not (last.get("refused") and wrote > before.created_at or before.created_at < since_when.get(f"@{row.instance_id}", "") <= now.isoformat()):
                     since = now - datetime.fromisoformat(before.created_at)
                     if timedelta(0) <= since < (TURNED_AWAY if last.get("refused") and not own else ANEW if last["mark"] == mark and not last.get("refused") else SOONEST):
                         continue

@@ -76,11 +76,12 @@ pages have no place in Git: they are the ones that run tested. The version is
 that release, whose packages and Show Runtime the layer runs with. Native code,
 a file outside Avibe's packages, or one that Git does not hold ends the run.
 
-**Which apps can carry it.** A released app is named in the signed list only if
-it knows the root key and has the same `uv.lock`, dependencies, Runtime sources
-and Show Runtime; if the database has the same form in both; and if no merge
-since then changed the native shell and the program together. When no released
-app is left, layers pause until the next release candidate.
+**Which app can carry it.** A layer lies over the newest released app alone, and
+only if that app knows the root key and has the same `uv.lock`, dependencies,
+Runtime sources and Show Runtime; if the database has the same form in both; and
+if no merge since then changed the native shell and the program together. Else
+layers pause until the next release candidate. Whoever runs an older app installs
+the newest first: what came into it without a yes must not reach him by a layer.
 
 The form of the database is `storage/alembic`, the three files that run it,
 `storage/models.py`, and every statement elsewhere in the program that creates,
@@ -143,7 +144,8 @@ layer key; what stops them is the reading of CODEOWNERS files, the steward's
 comparison of every signature with its pull request, and the root key. The key
 that writes to the mirror covers the whole bucket, the installers too, and not
 only `program/`; the same reading stands against its misuse. The consent
-comments can be written by anyone who can merge. A file on the mirror
+comments count from the owner's GitHub account alone, and everybody who
+merges uses it. A file on the mirror
 can be deleted by whoever holds the mirror's key; then nothing new comes.
 
 ## The loader

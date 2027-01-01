@@ -17,7 +17,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z as _utc_now_iso
 from config.v2_config import V2Config
-from vibe.system_secrets import remote_config_lock as config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock, request_credentials
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -523,7 +523,7 @@ def _validated_resource_result(
 
 
 def _runtime_credentials(config: V2Config) -> tuple[str, str, str]:
-    credentials = config.remote_access.vibe_cloud.runtime_credentials()
+    credentials = request_credentials(config.remote_access.vibe_cloud)
     if credentials is None:
         raise PermissionsNotPairedError("permissions_not_paired")
     return credentials

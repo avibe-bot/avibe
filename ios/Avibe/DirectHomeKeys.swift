@@ -491,8 +491,78 @@ extension DirectIrohMemory {
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
-            fault: { DirectDialFaults.shared.record($0, from: $1) }
+            fault: { DirectDialFaults.shared.record($0, from: $1) },
+            returned: { DirectMemoryReturns.shared.record($0) }
         )
+    }
+}
+
+// MARK: - What a return from memory consisted of
+
+/// One return on a path from memory, in milliseconds from its dial: the
+/// public name's question asked and answered, the dial through, the first
+/// carrying (-1 where that did not happen), and on whose word the path
+/// began to carry. Carried by the next answered rendezvous request
+/// (`memory_returns`): numbers and one fixed word, no address, key or time
+/// of day.
+struct DirectMemoryReturn: Equatable, Sendable {
+    enum Word: String, Sendable {
+        /// The public name's own yes.
+        case yes
+        /// A rendezvous answer that named the held endpoint.
+        case answer
+    }
+
+    let askedMs: Int
+    let answeredMs: Int
+    let dialledMs: Int
+    let carriedMs: Int
+    let word: Word
+
+    private static func bounded(_ value: Int) -> Int {
+        min(max(value, -1), 600_000)
+    }
+
+    var json: String {
+        "{\"asked_ms\":\(Self.bounded(askedMs)),\"answered_ms\":\(Self.bounded(answeredMs)),"
+            + "\"dialled_ms\":\(Self.bounded(dialledMs)),\"carried_ms\":\(Self.bounded(carriedMs)),"
+            + "\"word\":\"\(word.rawValue)\"}"
+    }
+}
+
+/// The returns from memory not yet carried to the instance: the newest
+/// eight of this life of the App.
+final class DirectMemoryReturns: @unchecked Sendable {
+    static let shared = DirectMemoryReturns()
+    /// The most rows a request carries (the instance's bound).
+    static let limit = 8
+
+    private let lock = NSLock()
+    private var rows: [DirectMemoryReturn] = []
+
+    func record(_ row: DirectMemoryReturn) {
+        lock.withLock {
+            rows.append(row)
+            if rows.count > Self.limit {
+                rows.removeFirst(rows.count - Self.limit)
+            }
+        }
+    }
+
+    var pending: [DirectMemoryReturn] {
+        lock.withLock { rows }
+    }
+
+    /// A request that carried `carried` was answered. Rows recorded while
+    /// it was on its way stay for the next one.
+    func answered(_ carried: [DirectMemoryReturn]) {
+        lock.withLock {
+            for row in carried {
+                if let index = rows.firstIndex(of: row) {
+                    rows.remove(at: index)
+                }
+            }
+        }
     }
 }
 

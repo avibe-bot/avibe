@@ -14962,7 +14962,8 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
     closed = remote_rebind.what_keeps_it_closed()
     connected = closed is None
     if connected:
-        print("Step 3: Remote access is ready")
+        if remote_rebind.until_it_opens():
+            print("Step 3: Remote access is ready")
     else:
         if not binding_reported:
             print("Step 3: Binding saved")

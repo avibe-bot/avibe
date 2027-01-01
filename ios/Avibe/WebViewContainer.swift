@@ -29,6 +29,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
     let deviceDescription: () -> [String: Any]?
     let healthBindingTicket: @MainActor () async -> String?
     let directStatus: DirectStatusProvider?
+    let networkStatus: NetworkStatusProvider?
     let directHandover: DirectHandoverProvider?
     let directPreference: DirectPreferenceProvider?
     let directPageDiagnostics: DirectPageDiagnosticsProvider?
@@ -80,6 +81,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -132,6 +134,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -184,6 +187,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
             deviceDescription: deviceDescription,
             healthBindingTicket: healthBindingTicket,
             directStatus: directStatus,
+            networkStatus: networkStatus,
             directHandover: directHandover,
             directPreference: directPreference,
             directPageDiagnostics: directPageDiagnostics,

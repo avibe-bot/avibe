@@ -357,6 +357,31 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertFalse(harness.scheduler.pending.contains(60))
     }
 
+    func testAfterALossAnAnswerThatNamesAnotherEndpointSaysTheInstanceBeganAgain() async throws {
+        let other = DirectEndpointID(bytes: Data(repeating: 0xBC, count: 32))!
+        for beganAgain in [true, false] {
+            let harness = Harness()
+            let connection = try await harness.bringUp(generation: "boot:1")
+            // The link is lost without a word, as when the computer at home is restarted. Its
+            // next answer names another endpoint, or the same one under another generation.
+            let next = harness.engine.prepare()
+            harness.rendezvous.answer(
+                beganAgain
+                    ? DirectIrohFixtures.ready(generation: "boot2:1", client: harness.engine.key.endpointID, endpoint: other)
+                    : DirectIrohFixtures.ready(generation: "boot:2", client: harness.engine.key.endpointID)
+            )
+            connection.drop()
+            try await eventually("the rendezvous is asked again") { harness.scheduler.pending.contains(0.25) }
+            XCTAssertTrue(harness.scheduler.fire(0.25))
+            try await eventually("the answer after the loss is dialled") { next.dials.count == 1 }
+            XCTAssertEqual(
+                harness.reports,
+                [.usable(generation: "boot:1"), .lost(.idle)] + (beganAgain ? [.peerBeganAgain] : [])
+            )
+            harness.transport.deselect()
+        }
+    }
+
     func testADialThatDoesNotAnswerEndsAtItsBoundAndALateConnectionIsClosed() async throws {
         var timing = Harness.patientTiming
         timing.dialSeconds = 0.05
@@ -3012,6 +3037,8 @@ final class DirectIrohTransportTests: XCTestCase {
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
         /// What the public name said of the sign-in, in order: a tag, "none", or "asked".
         private(set) var signIns: [String] = []
+        /// What the returns on a path from memory consisted of.
+        private(set) var returns: [DirectMemoryReturn] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3039,7 +3066,8 @@ final class DirectIrohTransportTests: XCTestCase {
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
                 notHome: { [unowned self] _ in self.events.append("reload") },
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
-                signInAsked: { [unowned self] _ in self.signIns.append("asked") }
+                signInAsked: { [unowned self] _ in self.signIns.append("asked") },
+                returned: { [unowned self] in self.returns.append($0) }
             )
         }
 
@@ -3482,6 +3510,9 @@ final class DirectIrohTransportTests: XCTestCase {
         memory.offer = Memory.remembered
         let harness = memoryHarness(memory)
         _ = try await carryOnTheYes(memory, harness)
+        // What the return consisted of is handed on once, with the word it carried on.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes])
+        XCTAssertGreaterThanOrEqual(memory.returns[0].carriedMs, 0)
         // The request was started while no path stood, and a path was installed before its
         // answer came: by which way the request went cannot be told, so it names no sign-in.
         harness.rendezvous.held[0].resolve(lastingAnswer)

@@ -1027,7 +1027,7 @@ class ModelHubTurnGateway:
         if HANDBACK_HEADER in request.headers:
             if (backend != "vibey" or request.match_info.get("endpoint") != "responses"
                     or self._native.handback_for(request, token) is None):
-                return self._error_response(status=400, code="invalid_request_error")
+                return self._handback_refused()
         elif scope is not None:
             self._native.ordinary(scope)
         if (scope or "").startswith(HOOK_SCOPE_PREFIX):
@@ -1362,7 +1362,7 @@ class ModelHubTurnGateway:
                         request, self._authorized_token(request, backend), terminalizer.turn_id, model_id, resolution_model
                     )):
                 terminalizer.hand_back()
-                return self._error_response(status=400, code="invalid_request_error")
+                return self._handback_refused()
         if resolution_model is None:
             terminalizer.fail("protocol_error")
             return self._terminal_error_response(
@@ -2359,6 +2359,14 @@ class ModelHubTurnGateway:
             thread_fields=dict(outcome.thread_error_fields) if thread_receipt else None,
             rendered=rendered,
         )
+
+    def _handback_refused(self) -> web.Response:
+        """Avibe's own doubt whether this resend is still the Turn's. No provider was asked, so it is not called a refused
+        request: the run asks again with a new right."""
+        logger.warning("Model Hub did not admit a full resend of its own; the run asks again")
+        return self._error_response(
+            status=409, code="resend_not_admitted",
+            rendered=_RenderedTurnOutcome("resend_not_admitted", "Avibe did not recognize its own resend."))
 
     def _error_response(
         self,

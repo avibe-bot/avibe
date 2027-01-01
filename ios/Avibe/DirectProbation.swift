@@ -62,6 +62,11 @@ struct DirectProbationGuard: Sendable {
     static let heldMs: Int64 = 600_000
     /// The level is cleared this long after the last early death.
     static let expiryMs: Int64 = 1_800_000
+    /// A rise is taken back when the instance turns out to have begun again
+    /// (`peerBeganAgain`) this often within `expiryMs`; the next one counts.
+    /// The plan accepts six falls an hour at the worst already: three in
+    /// half an hour is that bound.
+    static let forgivenMax = 3
 
     private struct Link: Sendable {
         let id: Int
@@ -77,6 +82,10 @@ struct DirectProbationGuard: Sendable {
     private var links: [String: Link] = [:]
     private var isForeground = false
     private var stretch = 0
+    /// One life of the App only: what the last rise of an adopted link
+    /// changed (the record before it), and when rises were taken back.
+    private var rises: [String: DirectProbationRecord] = [:]
+    private var forgiven: [String: [Int64]] = [:]
 
     /// A new process: the stored levels, no link, in the background until
     /// told otherwise.
@@ -99,6 +108,8 @@ struct DirectProbationGuard: Sendable {
     /// level's time. `now` is monotonic; `wall` is used for the expiry.
     mutating func linkUp(_ key: String, link: Int, now: Int64, wall: Int64, strict: Bool) -> Int64 {
         let record = settle(key, now: now, wall: wall)
+        // A link is up again: the rise before it stands.
+        rises[key] = nil
         let waitMs = strict ? 0 : Int64(Self.levelsSeconds[record.level]) * 1000
         links[key] = Link(
             id: link,
@@ -138,6 +149,7 @@ struct DirectProbationGuard: Sendable {
         }
         var record = settle(key, now: now, wall: wall)
         links[key] = nil
+        rises[key] = nil
         guard cause == .lost, isForeground, current.stretch == stretch else {
             return
         }
@@ -145,10 +157,31 @@ struct DirectProbationGuard: Sendable {
             // It held: `settle` has cleared the level.
             return
         }
+        if current.adoptedAt != nil {
+            rises[key] = record
+        }
         record.level = min(record.level + 1, Self.levelsSeconds.count - 1)
         record.rose = current.adoptedAt == nil ? .probation : .adopted
         record.lastEarlyWallMs = wall
         stored[key] = record
+    }
+
+    /// The instance's next answer named another endpoint than the lost
+    /// link's: the link did not die of its path, the instance began again
+    /// (an update, a restart, its daily change of key). The rise that loss
+    /// made is taken back, if it was the loss of an adopted link, no link
+    /// has come up since, and fewer than `forgivenMax` rises were taken back
+    /// within `expiryMs`.
+    mutating func peerBeganAgain(_ key: String, now: Int64, wall: Int64) {
+        let before = rises.removeValue(forKey: key)
+        let recent = (forgiven[key] ?? []).filter { wall - $0 < Self.expiryMs }
+        forgiven[key] = recent
+        guard let before, recent.count < Self.forgivenMax else {
+            return
+        }
+        _ = settle(key, now: now, wall: wall)
+        stored[key] = before == DirectProbationRecord() ? nil : before
+        forgiven[key] = recent + [wall]
     }
 
     /// The level now, in seconds: 0, 30 or 600.

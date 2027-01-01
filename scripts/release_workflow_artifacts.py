@@ -19,6 +19,11 @@ from typing import Any
 import zipfile
 
 
+#: GitHub gives up on a list of jobs after about ten seconds, and each later attempt of a run takes it longer:
+#: a page of 100 from a third attempt of `lint` (77 jobs) is a 502 every time, one of 50 takes 8 s, one of 25 takes 5.
+PAGE_SIZE = 25
+
+
 class ArtifactError(RuntimeError):
     """A producer or its bytes could not be proven."""
 
@@ -34,11 +39,11 @@ def gh_json(repository: str, path: str) -> Any:
 def listed(repository: str, path: str, key: str) -> list[dict[str, Any]]:
     items = []
     for page in range(1, 101):
-        payload = gh_json(repository, f"{path}?per_page=100&page={page}")[key]
+        payload = gh_json(repository, f"{path}?per_page={PAGE_SIZE}&page={page}")[key]
         if not isinstance(payload, list):
             raise ArtifactError(f"Invalid {key} response")
         items.extend(payload)
-        if len(payload) < 100:
+        if len(payload) < PAGE_SIZE:
             return items
     raise ArtifactError(f"Too many {key} pages")
 
