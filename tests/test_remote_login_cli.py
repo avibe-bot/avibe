@@ -3,19 +3,18 @@
 The backend functions are the real ones; avibe.bot is the contract peer from ``test_personal_claims``.
 """
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_pairing_recovery import address_answers, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_remote_rebind_cli import _Terminal, bound_terminal as bound_terminal, terminal as terminal
 from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, runtime
-
-
-_real_address_opens = remote_access.address_opens
 
 
 @pytest.fixture(autouse=True)
@@ -237,33 +236,35 @@ def test_an_address_that_answers_at_once_costs_no_word(terminal, service, monkey
 
 
 @pytest.mark.parametrize("answers,within,opens,asked", [
-    ([200], 0, True, 1), ([530], 0, False, 1), ([530, OSError("no way there"), 302, 200], 45, True, 4), ([530], 7, False, 5)])
+    ([200], 0, True, 1), ([530], 0, False, 1), ([530, OSError("no way there"), 302, 200], 20, True, 4)])
 def test_the_address_is_asked_from_outside_until_it_answers(bound_terminal, monkeypatch, answers, within, opens, asked):
-    clock, calls = [0.0], []
-
-    class Outside:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return False
-
-        def get(self, url, **how):
-            calls.append(url)
-            assert how["timeout"] <= 5 and how["allow_redirects"] is False
-            status = answers[min(len(calls), len(answers)) - 1]
-            if isinstance(status, Exception):
-                raise status
-            answer = remote_access.requests.Response()
-            answer.status_code = status
-            answer.headers["Location"] = "https://elsewhere.test"
-            answer.raw = SimpleNamespace(close=lambda: None, release_conn=lambda: None)
-            return answer
-
-    monkeypatch.setattr(remote_access, "_public_probe_session", Outside)
-    monkeypatch.setattr(remote_access, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
-    assert _real_address_opens(within=within) is opens
+    calls = address_answers(monkeypatch, *answers)
+    assert remote_access.address_opens(within=within) is opens
     assert calls == ["https://fixture.avibe.bot/health"] * asked
+
+
+@pytest.mark.parametrize("within", [0, 0.3])
+def test_a_question_that_gets_stuck_holds_nobody_up(bound_terminal, monkeypatch, within):
+    """The system looks a name up without regard to the time limit of the request."""
+    stuck = threading.Event()
+    calls = address_answers(monkeypatch, lambda: stuck.wait(30) and 200)
+    monkeypatch.setattr(remote_access, "_ADDRESS_QUESTION_SECONDS", 0.2)
+    began = time.monotonic()
+    try:
+        assert remote_access.address_opens(within=within) is False and time.monotonic() - began < 10
+    finally:
+        stuck.set()
+    assert len(calls) == 1
+
+
+def test_nobody_goes_on_asking_when_the_wait_is_over(bound_terminal, monkeypatch):
+    calls = address_answers(monkeypatch, 530)
+    monkeypatch.setattr(remote_access, "_ADDRESS_QUESTION_SECONDS", 0.2)
+    assert remote_access.address_opens(within=0.2) is False
+    time.sleep(0.1)
+    asked = len(calls)
+    time.sleep(0.2)
+    assert len(calls) == asked > 1
 
 
 @pytest.mark.parametrize("avibe,connected,said", [

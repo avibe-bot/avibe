@@ -1574,25 +1574,44 @@ def connector_connects(*, within: float = 20.0) -> bool:
         time.sleep(0.5)
 
 
+#: One question to the public address, and the pause before the next.
+_ADDRESS_QUESTION_SECONDS = 3.5
+_ADDRESS_PAUSE_SECONDS = 2.0
+
+
 def address_opens(*, within: float = 45.0) -> bool:
-    """Whether this computer's address answers whoever calls it from outside, waiting for that ``within`` seconds.
+    """Whether this computer's address answers whoever calls it from outside, waiting for that ``within`` seconds; 0 asks once.
 
     Cloudflare registers a connection some seconds before all of its entrances know the way to it. Until then whoever
     opens the address sees an error page of Cloudflare's. No is not a fault: this computer's own network may hide the answer."""
     if not (url := _public_health_url(V2Config.load())):
         return False
-    deadline = time.monotonic() + within
-    with _public_probe_session() as session:
-        while True:
-            try:
-                with session.get(url, timeout=3.5, allow_redirects=False, headers={"Cache-Control": "no-cache"}) as answer:
-                    if answer.ok and not answer.is_redirect:
-                        return True
-            except Exception:
-                logger.debug("The address does not answer yet", exc_info=True)
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(2)
+    opens, over = threading.Event(), threading.Event()
+
+    def ask() -> None:
+        try:
+            with _public_probe_session() as session:
+                while not over.is_set():
+                    try:
+                        with session.get(url, timeout=_ADDRESS_QUESTION_SECONDS, allow_redirects=False,
+                                         headers={"Cache-Control": "no-cache"}) as answer:
+                            if 200 <= answer.status_code < 300:
+                                opens.set()
+                                return
+                    except Exception:
+                        logger.debug("The address does not answer yet", exc_info=True)
+                    if not within or over.wait(_ADDRESS_PAUSE_SECONDS):
+                        return
+        finally:
+            over.set()
+
+    # Of its own, for a name that the system looks up in vain can take longer than any limit given to the request.
+    threading.Thread(target=ask, name="address-opens", daemon=True).start()
+    try:
+        over.wait(max(within, _ADDRESS_QUESTION_SECONDS))
+        return opens.is_set()
+    finally:
+        over.set()
 
 
 def avibe_state(*, within: float = 0.0) -> str:
