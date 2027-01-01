@@ -60,6 +60,49 @@ retrying the download for a requested connector. The unpinned
 `~/.avibe/bin/cloudflared` is removed once the connector runs from another
 binary.
 
+## Managed macOS launch
+
+The managed connector receives its token, transport, IP family, optional source
+address and Avibe process-home stamp, not the parent environment or `HOME`.
+Do not rely on inherited `TUNNEL_REGION` or a per-user
+`~/.cloudflared/config.yml`. An explicit executable keeps its existing launch
+contract.
+
+The network profile permits TCP to the UI port on this computer, including
+its own interface addresses. That includes a different application listening
+on that port here, not the same port on another computer. It permits a
+loopback TCP metrics listener. Source binds can use fixed or ephemeral TCP
+ports; binding is not permission to listen. UDP bind and inbound are not
+port-restricted.
+Outbound TCP/UDP 53 includes loopback. TCP 853 and TCP/UDP 7844 exclude
+loopback, except for the UI's own TCP grant. These are port grants, not peer
+checks: they include LAN services and still apply if the UI uses that number.
+
+On first use for a macOS version, three failed confined launches or failures
+to serve the public address allow one ordinary startup. Record the reason
+and retry confinement at the next launch. Only count or spend a network
+failure while a non-loopback, non-link-local address is up. This is not an
+Internet test: VPNs and virtual bridges can keep addresses while offline.
+
+Registration, including a positive `/ready` response, only describes the
+transport. To remember success, the UI's existing public health probe must
+receive a fresh response from this UI through the confined connector. Verify
+the accepted connection against that process and recheck the active slot and
+launch identity before recording the stock version and policy number. An
+unrelated 200, a cached response or a reply through a different process is
+not proof. A network that hides this computer's own public address can
+prevent confirmation. Neither a pin nor a rule change resets the history.
+An unreadable success record is not evidence of a new installation.
+
+Before the next pin or policy change, ship the immediately preceding pair
+as well. After three unsuccessful attempts with the new pair, retry **only**
+a previously confirmed adjacent pair, still confined. Verify the binary
+against the shipped digest; use policy text from the package, never from
+local state. Do not restore a revoked binary. Allow the prior policy with
+the new binary only if approved. Unknown identifiers, failed verification
+or failure of the prior pair must never authorize an unprotected start.
+Exercise these cases and the next-start retry before changing either pin.
+
 ## Upgrade
 
 The binary path is part of the connector's runtime signature, so after an

@@ -101,7 +101,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, switch_proof, ui_liveness
+from vibe import direct_path_use, connector_delivery, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
@@ -5029,6 +5029,9 @@ async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
+    challenge = request.headers.get(connector_delivery.CHALLENGE)
+    if challenge:
+        result.headers.update(await connector_delivery.answer(request._request.scope, challenge))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
