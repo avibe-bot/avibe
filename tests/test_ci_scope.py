@@ -3422,6 +3422,20 @@ def test_mail_paths_select_native_windows_custody_without_browser_proofs():
         assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
 
 
+def test_connector_origin_paths_run_the_whole_file_on_windows():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    steps = workflow()["jobs"]["windows-control-ipc"]["steps"]
+    command = "python -m pytest -q -ra tests/test_ui_connector_origin.py"
+    assert any(step.get("run") == command and not step.get("if") and not step.get("continue-on-error")
+               for step in steps)
+    for path in ("vibe/local_origin.py", "tests/test_ui_connector_origin.py"):
+        _, jobs = selected(scope(path))
+        assert jobs - LINUX == {"windows-control-ipc"}, path
+        assert {"unit-test-shards", "build-linux-artifacts"} <= jobs, path
+        assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
+
+
 def test_windows_startup_preload_paths_dispatch_windows_control_ipc_and_run_guard():
     """Startup preload guard runs in windows-control-ipc and is triggered by main/system_secrets/test edits."""
     from scripts.ci_fast_pr import LINUX, WINDOWS_STARTUP_PRELOAD_PATHS, selected

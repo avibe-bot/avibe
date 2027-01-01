@@ -53,11 +53,18 @@ def _record(pid=None, *, slot='active', offset=0):
     remote_access._state_path().write_text(json.dumps({'schema_version': 2, slot: record}))
 
 
+async def _client_pid(process: asyncio.subprocess.Process) -> int:
+    pid = int(await asyncio.wait_for(process.stdout.readline(), 5))
+    assert pid > 0
+    return pid
+
+
 @asynccontextmanager
 async def _client_process(**env):
     # A separate client process can outlive several UI listeners.
     program = '''
-import http.client, json, sys
+import http.client, json, os, sys
+print(os.getpid(), flush=True)
 held = None
 for line in sys.stdin:
     port, headers, keep = json.loads(line)
@@ -82,7 +89,7 @@ for line in sys.stdin:
         return httpx.Response(status, content=body)
 
     try:
-        yield process.pid, ask
+        yield await _client_pid(process), ask
     finally:
         process.stdin.close()
         await asyncio.wait_for(process.wait(), 12)
@@ -451,9 +458,11 @@ async def test_upload_local_origin(bound, monkeypatch, listed_pids, size, closed
         done.set()
 
     program = '''
-import socket, sys
+import os, socket, sys
 port, size, closed = map(int, sys.argv[1:])
-sys.stdin.readline()
+print(os.getpid(), flush=True)
+if sys.stdin.readline().strip() != 'start':
+    sys.exit(0)
 with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
     sock.sendall(f'POST /upload HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: {size}\\r\\n\\r\\n'.encode())
     sock.settimeout(.2)
@@ -472,8 +481,9 @@ with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         )
         try:
+            pid = await _client_pid(child)
             if recorded:
-                _record(child.pid)
+                _record(pid)
             child.stdin.write(b'start\n')
             assert await asyncio.wait_for(child.stdout.readline(), 5) in (b'ready\n', b'ready\r\n')
             sent.set()
