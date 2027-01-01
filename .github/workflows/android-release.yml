@@ -94,6 +94,7 @@ jobs:
         env:
           INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
           WORKFLOW_SHA: ${{ github.sha }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           refuse() { echo "::error::source_sha $1"; exit 1; }
           if [[ -n "$INPUT_SOURCE_SHA" ]]; then
@@ -101,6 +102,9 @@ jobs:
             git merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" || refuse 'is not on master.'
             last=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname)' 'refs/tags/android-v[0-9]*')
             [[ -z "$last" ]] || git merge-base --is-ancestor "$last" "$INPUT_SOURCE_SHA" || refuse "is older than $last."
+            # GitHub refuses GITHUB_TOKEN a release on a commit whose workflow files differ from master's.
+            [[ "$PUBLISH" != true ]] || git diff --quiet "$INPUT_SOURCE_SHA" "$WORKFLOW_SHA" -- .github/workflows ||
+              refuse "has other workflow files than master, so this run could sign but not publish it. Use publish=false, then publish the signed file as docs/plans/release-download-mirror.md says."
           fi
           source_sha=${INPUT_SOURCE_SHA:-$WORKFLOW_SHA}
           git worktree add --detach source "$source_sha"
