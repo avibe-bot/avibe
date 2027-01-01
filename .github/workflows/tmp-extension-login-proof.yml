@@ -4,30 +4,46 @@ on:
     paths: ['browser-extension/tmp-login/**', '.github/workflows/tmp-extension-login-proof.yml']
 permissions:
   contents: read
-  actions: read
 jobs:
-  proof:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  first-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-      - name: The package of the walk, from its own run
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: A clean Ubuntu 24.04 with exactly the packages of the list
         run: |
-          gh run download 53170566958 -R "$GITHUB_REPOSITORY" -n browser-extension-pull-request-7587 -D "$RUNNER_TEMP/package"
-          (cd "$RUNNER_TEMP/package/extension" && sha256sum -c ../SHA256SUMS && sha256sum ../SHA256SUMS)
-      - run: |
-          npm ci --prefix browser-extension --no-audit --no-fund
-          (cd browser-extension && npx playwright install --with-deps chromium)
-          mkdir -p "$RUNNER_TEMP/tls"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=avibe.bot -addext subjectAltName=DNS:avibe.bot -keyout "$RUNNER_TEMP/tls/key.pem" -out "$RUNNER_TEMP/tls/cert.pem"
-      - working-directory: browser-extension
-        run: |
-          xvfb-run -a node tmp-login/proof.mjs "$RUNNER_TEMP/package/extension" "$RUNNER_TEMP/tls"
+          mkdir -p "$RUNNER_TEMP/w"; cp browser-extension/tmp-login/first-run.mjs "$RUNNER_TEMP/w/"
+          cat > "$RUNNER_TEMP/w/in.sh" <<'IN'
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq; apt-get install -yqq --no-install-recommends curl ca-certificates openssl >/dev/null 2>&1
+          curl -fsSL https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-x64.tar.gz | tar -xz -C /usr/local --strip-components=1
+          node --version
+          t0=$(date +%s)
+          apt-get -yqq --no-install-recommends install xvfb xauth nftables python3-venv unzip fonts-liberation \
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
+            libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 \
+            libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 >/dev/null 2>&1 && echo "[first] packages OK $(( $(date +%s) - t0 )) s"
+          cd /w; mkdir -p chromium playwright extension
+          curl -fSs --max-time 120 -o chromium.zip https://storage.googleapis.com/chrome-for-testing-public/156.0.8078.4/linux64/chrome-linux64.zip
+          echo "[first] zip $(stat -c %s chromium.zip) $(sha256sum chromium.zip | cut -d' ' -f1)"
+          unzip -q chromium.zip -d chromium; ls -la chromium/chrome-linux64 | grep -i sandbox | sed 's/^/[first] /'
+          curl -fSs -o playwright.tgz https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.1.tgz
+          echo "[first] playwright $(openssl dgst -sha512 -binary playwright.tgz | openssl base64 -A)"
+          tar -xzf playwright.tgz --strip-components=1 -C playwright
+          chrome=/w/chromium/chrome-linux64/chrome
+          echo "[first] version >$("$chrome" --version)<"
+          v=$("$chrome" --version); if [[ $v =~ ^Google\ Chrome(\ for\ Testing)?\ 156\.0\.8078\.4$ ]]; then echo '[first] version test PASSES'; else echo '[first] version test FAILS'; fi
+          echo "[first] ldd missing: $(ldd "$chrome" | grep -c 'not found' || true)"
+          printf '%s' '{"manifest_version":3,"name":"first","version":"1","permissions":["activeTab","scripting","tabs"],"action":{"default_popup":"popup.html"},"background":{"service_worker":"worker.js"}}' > extension/manifest.json
+          printf '<!doctype html><p>Synthetic window</p>' > extension/popup.html; printf 'chrome.runtime.onInstalled.addListener(()=>{});' > extension/worker.js
+          chown root:root chromium/chrome-linux64/chrome_sandbox; chmod 4755 chromium/chrome-linux64/chrome_sandbox; chmod -R a+rX /w
+          groupadd -g 1101 b; useradd -u 1101 -g 1101 -m b
+          for more in '' '--enable-unsafe-extension-debugging'; do
+            setpriv --reuid 1101 --regid 1101 --clear-groups env HOME=/home/b CHROME_DEVEL_SANDBOX=/w/chromium/chrome-linux64/chrome_sandbox LANG=C.UTF-8 timeout 60 xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' node /w/first-run.mjs $more 2>&1 | grep -v '^$' | head -30 || true
+          done
+          IN
+          docker run --rm --privileged --shm-size=1g -v "$RUNNER_TEMP/w:/w" ubuntu:24.04 bash /w/in.sh
