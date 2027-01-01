@@ -1,19 +1,17 @@
 import { useEffect, useEffectEvent, useRef } from 'react';
 
-import {
-  hasNativeCapability,
-  setNativeAccountActionAvailable,
-} from './native';
+import { setNativeAccountActionAvailable } from './native';
+import { useNativePresentationCapability } from './useNativePresentationCapability';
 
 export function useNativeAccountActionRegistration(available: boolean): void {
-  const mountedRef = useRef(false);
+  const hasAccountPresentation = useNativePresentationCapability('accountPresentation', 2);
   const pageActiveRef = useRef(true);
   const publishAvailability = useEffectEvent((pageActive: boolean) => {
     void setNativeAccountActionAvailable(pageActive && available);
   });
 
   useEffect(() => {
-    if (!hasNativeCapability('accountPresentation', 2)) return undefined;
+    if (!hasAccountPresentation) return undefined;
 
     const handlePageHide = () => {
       pageActiveRef.current = false;
@@ -24,8 +22,6 @@ export function useNativeAccountActionRegistration(available: boolean): void {
       publishAvailability(true);
     };
 
-    pageActiveRef.current = true;
-    publishAvailability(true);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('pageshow', handlePageShow);
     return () => {
@@ -33,14 +29,9 @@ export function useNativeAccountActionRegistration(available: boolean): void {
       window.removeEventListener('pageshow', handlePageShow);
       void setNativeAccountActionAvailable(false);
     };
-  }, []);
+  }, [hasAccountPresentation]);
 
   useEffect(() => {
-    if (!mountedRef.current) {
-      mountedRef.current = true;
-      return;
-    }
-    if (!hasNativeCapability('accountPresentation', 2)) return;
-    publishAvailability(pageActiveRef.current);
-  }, [available]);
+    if (hasAccountPresentation) publishAvailability(pageActiveRef.current);
+  }, [available, hasAccountPresentation]);
 }

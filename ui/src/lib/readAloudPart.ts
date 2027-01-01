@@ -60,7 +60,7 @@ function playPiece(piece: Piece, began: () => void): Promise<void> {
 
 type Piece = { url: string; count: number };
 /** The n-th piece of a message, which the phone would not start. */
-type Kept = { id: string; n: number; piece: Piece };
+type Kept = { id: string; n: number; piece: Piece; stream: boolean };
 /** A piece asked for, and the piece itself as soon as it is here. */
 type Coming = { answer: Promise<Piece>; here: Piece | null };
 class Refused extends Error {
@@ -89,8 +89,9 @@ async function ask(room: string, id: string, piece: number, signal: AbortSignal,
 }
 const countOf = (answer: Response) => Number(answer.headers.get('X-Aloud-Pieces')) || 1;
 
-async function askFor(room: string, id: string, n: number, signal: AbortSignal): Promise<Piece> {
-  const answer = await ask(room, id, n, signal);
+/** The host cuts a message otherwise for who asks with `stream`: the pieces of one reading are all asked for in one way. */
+async function askFor(room: string, id: string, n: number, signal: AbortSignal, stream: boolean): Promise<Piece> {
+  const answer = await ask(room, id, n, signal, stream);
   return { url: URL.createObjectURL(await answer.blob()), count: countOf(answer) };
 }
 
@@ -206,6 +207,9 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
   /** The player itself cannot: it refused the start or what it was given, or the sound is not MP3. */
   let refused = false;
   const unplayable = () => refused || Boolean(sound.error);
+  /** The first piece, where it came in one. */
+  let whole: Blob | null = null;
+  let count = 1;
   flow.began.then(() => {
     if (over()) return;
     heard = true;
@@ -229,17 +233,19 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
     if (!over()) cut.abort();
   });
   try {
-    for (let count = 1; n < count; n += 1) {
+    for (; n < count; n += 1) {
       if (n > 0) await downTo(AHEAD_SECONDS);
       if (over()) return;
       if (unplayable()) throw new Error('unplayable');
       const answer = await ask(room, id, n, cut.signal, true);
       count = countOf(answer);
       const type = answer.headers.get('Content-Type') ?? '';
-      const inOne = !type.startsWith('text/event-stream');
-      refused ||= inOne && !type.startsWith('audio/mpeg');
+      const inOne = type.startsWith('text/event-stream') ? null : new Uint8Array(await answer.arrayBuffer());
+      if (over()) return;
+      if (inOne && n === 0) whole = new Blob([inOne], { type });
+      refused ||= inOne !== null && !type.startsWith('audio/mpeg');
       if (unplayable()) throw new Error('unplayable');
-      for await (const mp3 of inOne ? [new Uint8Array(await answer.arrayBuffer())] : soundsOf(answer)) {
+      for await (const mp3 of inOne ? [inOne] : soundsOf(answer)) {
         if (over()) return;
         await flow.add(mp3).catch((error) => {
           refused = true;
@@ -257,8 +263,9 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
       // The other way then, now and for as long as this page stands. The tap has opened the player for that one too.
       flows = false;
       cut.abort();
-      playNothing();
-      await read(room, message, mine, null);
+      if (!whole) playNothing();
+      // A first piece that is here is paid for and waited for: it is played, not asked for again.
+      await read(room, message, mine, whole && { id, n: 0, piece: { url: URL.createObjectURL(whole), count }, stream: true });
       return;
     }
     // What is here already is still heard.
@@ -274,7 +281,7 @@ async function read(room: string, message: WorkbenchMessage, mine: number, first
   const cut = (asked = new AbortController());
   const made = first ? [first.piece.url] : [];
   const askNext = (n: number): Coming => {
-    const coming: Coming = { here: null, answer: askFor(room, id, n, cut.signal).then((piece) => {
+    const coming: Coming = { here: null, answer: askFor(room, id, n, cut.signal, first?.stream ?? false).then((piece) => {
       if (over()) URL.revokeObjectURL(piece.url);
       else made.push(piece.url);
       return (coming.here = piece);
@@ -310,7 +317,7 @@ async function read(room: string, message: WorkbenchMessage, mine: number, first
     if (over()) return;
     if (error instanceof DOMException && error.name === 'NotAllowedError' && piece) {
       cannot(id, { why: 'failed' });
-      kept = { id, n, piece };
+      kept = { id, n, piece, stream: first?.stream ?? false };
     } else {
       await cannotGoOn(room, message, n, error);
     }

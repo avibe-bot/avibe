@@ -1,6 +1,7 @@
 package bot.avibe.android.direct
 
 import bot.avibe.android.direct.network.NetworkChange
+import bot.avibe.android.direct.proxy.AppliedProxyRoute
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.DuplexConnection
 import bot.avibe.android.direct.proxy.SystemProxyStatus
@@ -35,14 +36,22 @@ internal interface DirectRouteInstaller {
         hostname: String,
         dialer: DirectCandidateDialer,
         systemProxy: () -> SystemProxyStatus,
+        applied: (AppliedProxyRoute) -> Unit,
         load: () -> Unit,
     ): Closeable
 
     fun openDefault(
         systemProxy: () -> SystemProxyStatus,
+        applied: (AppliedProxyRoute) -> Unit,
         load: () -> Unit,
     ): Closeable
 }
+
+internal class WorkbenchRouteReady(
+    val generation: Long,
+    val direct: Boolean,
+    val isCurrent: () -> Boolean,
+)
 
 internal fun interface DirectWork {
     fun execute(task: () -> Unit)
@@ -69,9 +78,22 @@ internal class LanDirectController(
     private val main: DirectMain,
     private val delay: DirectDelay,
     private val elapsedMillis: () -> Long,
+    private val captureHandover: () -> ((WorkbenchRouteReady) -> Unit)? = { null },
 ) : Closeable {
     private enum class ProbeMode { REPLACE, REFRESH }
     private enum class RouteMode { DIRECT, DEFAULT }
+
+    private class Route(val mode: RouteMode) {
+        var lease: Closeable? = null
+        var applied: AppliedProxyRoute? = null
+    }
+
+    private class Handover(
+        val notify: (WorkbenchRouteReady) -> Unit,
+        var fallbackPending: Boolean,
+    ) {
+        var resolvedGeneration: Long? = null
+    }
 
     private data class Session(val launch: DirectLaunch, val rendezvous: DirectRendezvous)
 
@@ -255,8 +277,8 @@ internal class LanDirectController(
     private val activePath = AtomicReference<ActivePath?>()
     private val allPaths = ConcurrentHashMap.newKeySet<ActivePath>()
     private val routeDialer = DirectCandidateDialer { host, port -> activePath.get()?.open(host, port) }
-    private var route: Closeable? = null
-    private var routeMode: RouteMode? = null
+    private var route: Route? = null
+    private var handover: Handover? = null
     private var pendingLoad: (() -> Unit)? = null
     private var fallback: Closeable? = null
     private var renewal: Closeable? = null
@@ -283,7 +305,12 @@ internal class LanDirectController(
         // A departed default network cannot be trusted to deliver a FIN. Close all of its
         // direct links (including draining generations) so WebView can reconnect promptly.
         // Keep the loopback listener installed for new streams and public fallback.
-        if (change == NetworkChange.HANDOVER) closeAllPaths()
+        if (change == NetworkChange.HANDOVER) {
+            val mayHaveDirectStreams = route?.applied == AppliedProxyRoute.OVERRIDE && allPaths.isNotEmpty()
+            val fallbackPending = mayHaveDirectStreams || handover?.fallbackPending == true
+            handover = captureHandover()?.let { Handover(it, fallbackPending) }
+            closeAllPaths()
+        }
         requestProbe(ProbeMode.REPLACE)
     }
 
@@ -295,8 +322,10 @@ internal class LanDirectController(
     private fun requestProbe(mode: ProbeMode) {
         generation++
         if (!routes.eligible(systemProxy)) {
+            pendingProbe = null
             retireDirectRoute()
             loadDefault()
+            resolveHandover()
             return
         }
         if (mode == ProbeMode.REPLACE) {
@@ -314,6 +343,7 @@ internal class LanDirectController(
     fun background() {
         if (!foreground) return
         foreground = false
+        handover = null
         generation++
         pendingProbe = null
         fallback?.close()
@@ -332,6 +362,7 @@ internal class LanDirectController(
         if (closed || disabled) return
         foreground = false
         disabled = true
+        handover = null
         generation++
         pendingProbe = null
         fallback?.close()
@@ -345,6 +376,7 @@ internal class LanDirectController(
         if (closed) return
         closed = true
         foreground = false
+        handover = null
         generation++
         pendingProbe = null
         fallback?.close()
@@ -377,6 +409,7 @@ internal class LanDirectController(
         } catch (_: RuntimeException) {
             probing = false
             loadDefault()
+            resolveHandover()
         }
     }
 
@@ -451,6 +484,7 @@ internal class LanDirectController(
             }
             installDirectRoute()
             scheduleRenewal(checkNotNull(result.offer).deadlineElapsedMillis)
+            resolveHandover()
         } else {
             result.link?.close()
             if (!closed && !disabled && foreground && ticket == generation && epoch === authentication) {
@@ -459,9 +493,10 @@ internal class LanDirectController(
                     loadDefault()
                 } else {
                     if (mode == ProbeMode.REFRESH) suspendDirectPath()
-                    if (mode == ProbeMode.REPLACE) loadDefault()
+                    if (mode == ProbeMode.REPLACE || handover != null) loadDefault()
                     scheduleRefresh(RETRY_MILLIS[minOf(failures++, RETRY_MILLIS.lastIndex)])
                 }
+                resolveHandover()
             }
         }
 
@@ -473,21 +508,14 @@ internal class LanDirectController(
     }
 
     private fun installDirectRoute() {
-        if (routeMode == RouteMode.DIRECT) return
-        replaceRoute(
-            RouteMode.DIRECT,
-            routes.open(hostname, routeDialer, systemProxy, ::completeInitialLoad),
-        )
+        if (route?.mode != RouteMode.DIRECT) replaceRoute(RouteMode.DIRECT)
     }
 
     private fun loadDefault() {
         fallback?.close()
         fallback = null
-        if (pendingLoad == null || routeMode == RouteMode.DEFAULT) return
-        replaceRoute(
-            RouteMode.DEFAULT,
-            routes.openDefault(systemProxy, ::completeInitialLoad),
-        )
+        if (route?.mode == RouteMode.DEFAULT) return
+        if (pendingLoad != null || (handover != null && route == null)) replaceRoute(RouteMode.DEFAULT)
     }
 
     private fun completeInitialLoad() {
@@ -498,17 +526,63 @@ internal class LanDirectController(
         load()
     }
 
-    private fun replaceRoute(mode: RouteMode, replacement: Closeable) {
+    private fun resolveHandover() {
+        handover?.resolvedGeneration = generation
+        deliverHandover()
+    }
+
+    // A reprobe can reuse a confirmed override. If either the probe or the override is still
+    // pending, its completion runs this check again for the same live document.
+    private fun deliverHandover() {
+        val ready = handover ?: return
+        if (ready.resolvedGeneration != generation) return
+        val direct = admittedRoute() ?: return
+        if (direct) {
+            handover = null
+        } else {
+            // Public fallback settles only this leg of the handover. A later retry may still
+            // admit a direct path while the public stream is healthy.
+            if (!ready.fallbackPending) return
+            ready.fallbackPending = false
+        }
+        val epoch = authentication
+        ready.notify(WorkbenchRouteReady(generation, direct) {
+            epoch === authentication && admittedRoute() == direct
+        })
+    }
+
+    private fun admittedRoute(): Boolean? {
+        if (!foreground) return null
+        return when (route?.applied) {
+            AppliedProxyRoute.DEFAULT -> false
+            AppliedProxyRoute.OVERRIDE -> if (routes.eligible(systemProxy)) activePath.get() != null else null
+            null -> null
+        }
+    }
+
+    private fun replaceRoute(mode: RouteMode) {
         val previous = route
+        val replacement = Route(mode)
         route = replacement
-        routeMode = mode
-        previous?.close()
+        val applied: (AppliedProxyRoute) -> Unit = { acknowledged ->
+            if (route === replacement) {
+                replacement.applied = acknowledged
+                deliverHandover()
+            }
+        }
+        val load: () -> Unit = { if (route === replacement) completeInitialLoad() }
+        val lease = when (mode) {
+            RouteMode.DIRECT -> routes.open(hostname, routeDialer, systemProxy, applied, load)
+            RouteMode.DEFAULT -> routes.openDefault(systemProxy, applied, load)
+        }
+        if (route === replacement) replacement.lease = lease else lease.close()
+        previous?.lease?.close()
     }
 
     private fun closeRoute() {
-        route?.close()
+        val previous = route
         route = null
-        routeMode = null
+        previous?.lease?.close()
     }
 
     private fun retireDirectRoute() {

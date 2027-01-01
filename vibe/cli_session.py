@@ -291,6 +291,49 @@ def _session_reset(args, invocation: _ServiceInvocation):
     return reset
 
 
+def cmd_session_condense(args):
+    from vibe import cli
+
+    return cli._control_command("session.condense", args)
+
+
+def _session_condense(args, invocation: _ServiceInvocation):
+    """Only the caller's own conversation, and only from inside its running Turn."""
+    from sqlalchemy import select
+
+    from core.services import sessions as sessions_service
+    from modules.agents.catalog import display_name_for_backend
+    from storage.models import agent_sessions
+    from vibe import cli
+
+    help_command = "vibe session condense --help"
+    session_id = cli._require_caller_session_id(
+        cli.caller_context_from_env(invocation.caller_env), purpose="Condensing", help_command=help_command,
+    )
+    try:
+        with invocation.stores.session_engine.connect() as conn:
+            sessions_service.require_session_chat_access(conn, session_id)
+            backend = conn.execute(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id)).scalar_one()
+    except LookupError as exc:
+        raise _session_not_found(session_id) from exc
+    if backend != "vibey":
+        raise cli.TaskCliError(
+            f"This works in Vibey conversations only. {display_name_for_backend(backend)} looks after its own context.",
+            code="not_available", help_command=help_command,
+        )
+    turns = invocation.stores.session_turns
+
+    async def condense() -> dict:
+        agents = getattr(getattr(getattr(turns, "controller", None), "agent_service", None), "agents", {})
+        agent = agents.get("vibey")
+        if agent is None or (done := agent.condense(session_id)) is None:
+            raise cli.TaskCliError("This works only inside a running Turn of this conversation.", code="not_running", help_command=help_command)
+        return cli._cli_payload("session_condense", session_id=session_id, message=(
+            "Asked for. It happens before your next step; if it fails, you go on as before." if done else "Nothing to do: this conversation is still short."))
+
+    return condense
+
+
 def _session_not_found(session_id: Optional[str]) -> TaskCliError:
     from vibe import cli
 

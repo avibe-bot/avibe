@@ -319,11 +319,33 @@ ordinary targets. Both endpoints are audited without window titles; a bare
 destination retains its position with null window identity.
 
 Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
-security tests plus 13 Windows desktop-control native tests (26 total) under
-the disposable ordinary-user account and verifies the hosted `mcp-wire` exact
-tool contract against `desktop-control/tools-windows-v0.31.0.json`. Interactive
-multi-monitor capture, live browser UIA URL reading, and live drag delivery
-remain Phase 2 interactive GUI acceptance items.
+security tests, 13 Windows desktop-control native tests, and 7 Windows
+window-capture isolation tests (33 total) under the disposable ordinary-user
+account and verifies the hosted `mcp-wire` exact tool contract against
+`desktop-control/tools-windows-v0.31.0.json`. Interactive multi-monitor
+capture, live browser UIA URL reading, and live drag delivery remain Phase 2
+interactive GUI acceptance items.
+
+## Windows window-only capture
+
+Patch: `patches/0010-windows-window-capture.patch`, applied after `0001`,
+`0002`, and `0007` on Windows only. The Windows manifest and build provenance
+record all four patches and their digests in order (`0001` → `0002` → `0007` →
+`0010`). Neither Windows tool snapshot, neither managed policy, nor the macOS
+patch chain changes.
+
+A Windows window screenshot (`get_window_state` and `zoom`) shows that window
+only or returns no picture with an explicit unavailable reason. Window-scoped
+capture uses only window-owned backends (`Windows.Graphics.Capture` and
+`PrintWindow` with `PW_RENDERFULLCONTENT` and DWM extended-frame cropping) and
+refuses screen-region capture. When neither backend can produce a usable frame
+for the requested window, `get_window_state` omits the image and sets
+`screenshot_error` while keeping any accessibility tree elements, and `zoom`
+returns an error. The unavailable reason names whole-desktop observation and
+its display pixel coordinates only when live Full Desktop Control admission is
+enabled; when disabled or unavailable, it states that window-isolated capture
+is unavailable and screen-region capture is refused, and that any returned
+accessibility elements remain usable.
 
 ## Windows security and literal-launch supplement (not yet packaged)
 

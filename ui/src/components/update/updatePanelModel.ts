@@ -7,6 +7,7 @@ import type {
   ProgramLayerReady,
   ProgramLayerStatus,
   ProgramLayerTouch,
+  PythonRequirement,
   UpdateSnapshot as VersionInfo,
   UpgradeOutcome,
 } from './types';
@@ -55,6 +56,7 @@ export type UpdatePanelStatus =
   | { kind: 'database-migrating' }
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
+  | { kind: 'python-version-required'; requirement: PythonRequirement }
   | { kind: 'verifying' }
   | { kind: 'rolled-back'; version: string }
   | { kind: 'layer-failed'; version: string | null }
@@ -306,7 +308,12 @@ export function modelFromRuntime(info: VersionInfo, {
   migrating?: boolean;
   disconnected?: boolean;
   installStartedAt?: string | null;
-  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
+  result: {
+    ok: boolean;
+    target: string | null;
+    outcome?: UpgradeOutcome | null;
+    pythonRequirement?: PythonRequirement | null;
+  } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -318,15 +325,25 @@ export function modelFromRuntime(info: VersionInfo, {
   const reportedTarget = reported?.target ? normalizeVersion(reported.target) : latest;
   const serverOutcome = info.upgrade_result ?? null;
   const localOutcome = result?.outcome ?? null;
+  const localPythonRequirement = result && !result.ok ? result.pythonRequirement ?? null : null;
   const localBlockedSuperseded = localOutcome?.state === 'installed_restart_blocked' && (
     serverOutcome?.state === 'installed_and_running'
     || (localOutcome.installed_version !== null
       && normalizeVersion(info.current) === normalizeVersion(localOutcome.installed_version))
   );
-  const activeResult = localBlockedSuperseded ? null : result;
+  const localPythonSuperseded = Boolean(localPythonRequirement) && (
+    !info.has_update
+    || !latest
+    || (result?.target !== null && result?.target !== undefined && normalizeVersion(result.target) !== latest)
+    || (localOutcome?.running_version !== null && localOutcome?.running_version !== undefined
+      && normalizeVersion(info.current) !== normalizeVersion(localOutcome.running_version))
+  );
+  const localSuperseded = localBlockedSuperseded || localPythonSuperseded;
+  const activeResult = localSuperseded ? null : result;
+  const activePythonRequirement = localPythonSuperseded ? null : localPythonRequirement;
   const outcome = serverOutcome?.state === 'installed_and_running'
     ? serverOutcome
-    : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+    : (localSuperseded ? null : localOutcome) ?? serverOutcome;
   const activeBlock = activeSelfUpdateBlock(info);
   // The self-update block replaces the Update button when an offer is on screen; up-to-date and
   // failed-check states keep their ordinary status instead of showing the block note.
@@ -354,6 +371,7 @@ export function modelFromRuntime(info: VersionInfo, {
       : reported ? { kind: 'installing' }
       : blockStatus && !checking ? blockStatus
       : outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
+      : activePythonRequirement ? (checking ? { kind: 'checking' } : { kind: 'python-version-required', requirement: activePythonRequirement })
       : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
         : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }

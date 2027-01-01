@@ -928,3 +928,198 @@ describe('QueueRow — the files waiting to be sent with a queued message', () =
     });
   });
 });
+
+describe('QueueStrip — pre-restart leftover hold hint', () => {
+  const userRow = (over: Partial<WorkbenchMessage> = {}) =>
+    queued({ id: 'u1', source: 'user', author: 'user', state: 'queued', text: 'Continue with the deploy', content: {}, ...over });
+
+  const renderStrip = (props: Partial<React.ComponentProps<typeof QueueStrip>> = {}) =>
+    render(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[userRow()]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          {...props}
+        />
+      </I18nextProvider>,
+    );
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2027-01-01T02:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(document, 'visibilityState');
+  });
+
+  it('waits 40 s after leftover_since, hides Send now while held, and clears immediately when gone', () => {
+    const view = renderStrip({ leftoverSince: '2027-01-01T02:00:00Z' });
+
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(39_999); });
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[userRow()]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince={undefined}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+    expect(screen.getByRole('button', { name: en.chat.queue.sendNow })).toBeTruthy();
+  });
+
+  it('replaces the Bot waiting hint once 40 s pass without stacking both', () => {
+    const view = renderStrip({ botName: 'Product', leftoverSince: '2027-01-01T02:00:00Z' });
+
+    expect(screen.getByText(en.bots.conversation.notDeliveredHint.replace('{{name}}', 'Product'))).toBeTruthy();
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+    expect(screen.queryByText(en.bots.conversation.notDeliveredHint.replace('{{name}}', 'Product'))).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[userRow()]}
+          botName="Product"
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince={null}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+    expect(screen.getByText(en.bots.conversation.notDeliveredHint.replace('{{name}}', 'Product'))).toBeTruthy();
+  });
+
+  it.each(['harness', 'agent'] as const)('does not show for a %s row alone, but shows when a user row also waits', (source) => {
+    const other = queued({ id: 'h1', source, author: source, state: 'queued', text: 'Scheduled check', content: {} });
+    const view = renderStrip({ queue: [other], leftoverSince: '2027-01-01T02:00:00Z' });
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[other, userRow()]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince="2027-01-01T02:00:00Z"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+  });
+
+  it('does not show without a waiting word, and counts elapsed time while the queue was empty', () => {
+    const view = renderStrip({ queue: [], leftoverSince: '2027-01-01T02:00:00Z' });
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[userRow()]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince="2027-01-01T02:00:00Z"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+  });
+
+  it('clamps a slow device clock to 40 s after first seeing leftover_since', () => {
+    // Device clock is 10 minutes behind the server's leftover_since.
+    renderStrip({ leftoverSince: '2027-01-01T02:10:00Z' });
+
+    act(() => { vi.advanceTimersByTime(39_999); });
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+  });
+
+  it('shows immediately when a fast device clock is already past 40 s', () => {
+    // Device clock is 10 minutes ahead of the server's leftover_since.
+    renderStrip({ leftoverSince: '2027-01-01T01:50:00Z' });
+
+    act(() => { vi.advanceTimersByTime(0); });
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+  });
+
+  it('lets the explicit retry hint and Send now win over the leftover hint', () => {
+    renderStrip({
+      queue: [userRow({ requires_explicit_retry: true, retry_reason: 'no_terminal_result' })],
+      leftoverSince: '2027-01-01T02:00:00Z',
+    });
+
+    act(() => { vi.advanceTimersByTime(40_000); });
+    expect(screen.getByText(en.chat.queue.retryHint)).toBeTruthy();
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+    expect(screen.getByRole('button', { name: en.chat.queue.sendNow })).toBeTruthy();
+  });
+
+  it('shows the approved line alone when a user message waits in the transcript with no strip rows', () => {
+    const view = renderStrip({ queue: [], rows: [], hasWaitingUser: true, leftoverSince: '2027-01-01T02:00:00Z' });
+
+    act(() => { vi.advanceTimersByTime(39_999); });
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[userRow({ state: 'pending_steer' })]}
+          rows={[]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince="2027-01-01T02:00:00Z"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(en.chat.queue.leftoverHint)).toBeTruthy();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <QueueStrip
+          queue={[queued({ id: 'h2', source: 'harness', author: 'harness', state: 'pending_steer', content: {} })]}
+          rows={[]}
+          onRemove={vi.fn()}
+          onRecall={vi.fn()}
+          onSendNow={vi.fn()}
+          leftoverSince="2027-01-01T02:00:00Z"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText(en.chat.queue.leftoverHint)).toBeNull();
+  });
+});

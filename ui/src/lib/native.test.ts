@@ -21,6 +21,7 @@ import {
   nativeAppInfo,
   nativeDeviceOpenRequest,
   nativeHapticImpact,
+  nativeInstancePresentationInfo,
   nativeLocalNotificationStatus,
   nativePageDiagnosticsAvailable,
   nativePushStatusOutcome,
@@ -28,6 +29,7 @@ import {
   nativePushUnsubscribeOutcome,
   nativeSharePresent,
   nativeShowAccount,
+  nativeShowInstances,
   nativeSystemScheduleKinds,
   nativeVoiceHoldAdopt,
   nativeVoiceHoldReject,
@@ -213,6 +215,29 @@ describe('native shell bridge', () => {
 
     expect(hasAndroidLocalNotifications()).toBe(true);
     expect(hasAndroidNotificationSettings()).toBe(false);
+  });
+
+  it('uses the compatibility bridge only for its advertised presentation calls', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const call = vi.fn(async (method: string) => method === 'app.info' ? { instance: { name: 'Studio' } } : null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { accountPresentation: 2, instancePresentation: 1 }, call, on: vi.fn() },
+    });
+
+    expect(isNativeShell()).toBe(false);
+    await expect(nativeAppInfo()).resolves.toBeNull();
+    await expect(openNativeExternal('https://avibe.bot')).resolves.toBe(false);
+    await expect(nativeInstancePresentationInfo()).resolves.toEqual({ instance: { name: 'Studio' } });
+    await expect(nativeShowAccount()).resolves.toBe(true);
+    await expect(nativeShowInstances()).resolves.toBe(true);
+    await expect(setNativeAccountActionAvailable(true)).resolves.toBe(true);
+    expect(call.mock.calls).toEqual([
+      ['app.info', {}],
+      ['app.showAccount', { start: 'account' }],
+      ['app.showInstances', {}],
+      ['app.setAccountActionAvailable', { available: true }],
+    ]);
   });
 
   it('accepts only the versioned native contract', () => {

@@ -7379,6 +7379,7 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineIsReplaced": "正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。",
       "engineHasNoRoom": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
       "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
@@ -7885,6 +7886,7 @@
       "waitingForModel": "等待接上模型 · {{count}}",
       "waitsForModelHint": "接上模型后自动发送。在那之前，可以撤回或移除。",
       "retryHintNoModel": "接上模型后再发送。",
+      "leftoverHint": "Avibe 重启前的工作还在运行，结束后就处理你的消息。不想等，点上面的 ⋯，选「急停」。",
       "openModels": "去接模型",
       "title": "排队中 · {{count}}",
       "sendNow": "立即发送",
@@ -10017,6 +10019,13 @@
       "setting": {
         "title": "设置没有更改成功",
         "detail": "运行 Avibe 的电脑没有接受这次更改，可以重试。"
+      },
+      "pythonVersion": {
+        "reasonOnly": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。",
+        "posix": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：",
+        "powershell": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：",
+        "posixRestartWarning": "运行后 Avibe 会重启一次，正在做的事会断一下。",
+        "venvHint": "如果你在虚拟环境里，先退出它。"
       },
       "disk-full": {
         "title": "电脑空间不够，先不更新",

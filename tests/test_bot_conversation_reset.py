@@ -60,10 +60,8 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     bot_id = "ses_main"
     if not has_example:
         monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_, **__: None)
-    from storage import session_digest
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
-        session_digest.update_settings(conn, {'enabled': True})
     scripts = [[Done(assistant(content))] for content in ("old Bot reply", "fresh reply", "next reply")]
     bot = _Harness(engine, tmp_path, "avibe", scripts, session_id=bot_id)
     memory = tmp_path / "MEMORY.md"

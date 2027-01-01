@@ -1741,6 +1741,7 @@
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
       "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engine_is_replaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engine_has_no_room": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engine_missing_long": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",

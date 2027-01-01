@@ -6217,6 +6217,18 @@ def _session_reset(args, invocation: _ServiceInvocation):
     return _impl(args, invocation)
 
 
+def cmd_session_condense(args):
+    from vibe.cli_session import cmd_session_condense as _impl
+
+    return _impl(args)
+
+
+def _session_condense(args, invocation: _ServiceInvocation):
+    from vibe.cli_session import _session_condense as _impl
+
+    return _impl(args, invocation)
+
+
 def cmd_session_queue_list(args):
     from vibe.cli_session import cmd_session_queue_list as _impl
 
@@ -15862,6 +15874,7 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradePythonError,
         UpgradeSpaceError,
         package_space_detail,
         _candidate_python,
@@ -16073,6 +16086,17 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradePythonError as exc:
+        print(str(exc))
+        if exc.stable:
+            print("Your current version still works. To update, leave any virtual environment first.")
+            if os.name == "nt":
+                print("In PowerShell, run:")
+                print("irm https://avibe.bot/install.ps1 | iex")
+            else:
+                print("Avibe will restart once, briefly interrupting work in progress. Run:")
+                print("bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'")
+        return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
         if exc.cache_hint_eligible:
@@ -18138,7 +18162,7 @@ def build_parser(*, account_browser: bool = False):
     )
     session_subparsers = session_parser.add_subparsers(
         dest="session_command",
-        metavar="{list,get,queue,send-now,update}",
+        metavar="{list,get,queue,send-now,update,condense}",
     )
     session_subparsers.required = True
     session_list_parser = session_subparsers.add_parser(
@@ -18215,6 +18239,16 @@ def build_parser(*, account_browser: bool = False):
     session_reset_parser.add_argument("--session-id", required=True, help="Bot Session ID")
     session_reset_parser.add_argument("--yes", action="store_true", help="Confirm the context reset")
     _add_json_noop(session_reset_parser)
+    session_condense_parser = session_subparsers.add_parser(
+        "condense",
+        help="Turn your own conversation into memory once its work is finished",
+        description=(
+            "Turn this conversation into your own memory now, as happens by itself when it gets long. "
+            "Worth it when the work behind you is finished and something unrelated begins."
+        ),
+        error_help_command="vibe session condense --help",
+    )
+    _add_json_noop(session_condense_parser)
     session_queue_parser = session_subparsers.add_parser(
         "queue",
         help="Inspect or remove queued Session messages",
@@ -19939,6 +19973,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "update"): "member",
     ("session", "send-now"): "member",
     ("session", "reset"): "member",
+    ("session", "condense"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -20211,6 +20246,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "session.update": lambda args, invocation: _session_update(args, invocation),
     "session.send-now": lambda args, invocation: _session_send_now(args, invocation),
     "session.reset": lambda args, invocation: _session_reset(args, invocation),
+    "session.condense": lambda args, invocation: _session_condense(args, invocation),
     "session.queue.remove": lambda args, invocation: _session_queue_remove(args, invocation),
     "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
@@ -20631,6 +20667,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_session_send_now(args))
         if args.session_command == "reset":
             sys.exit(cmd_session_reset(args))
+        if args.session_command == "condense":
+            sys.exit(cmd_session_condense(args))
         if args.session_command == "update":
             sys.exit(cmd_session_update(args))
         if args.session_command == "models":

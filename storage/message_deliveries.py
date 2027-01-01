@@ -32,7 +32,7 @@ from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.agent_core.ai.wire_json import utf8
-from core.read_attribution import track_read_op
+from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
@@ -315,6 +315,7 @@ def _one(conn: Connection, query: Select[Any]) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+@outside_read_family("turn_get")
 def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
 
@@ -338,10 +339,12 @@ def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence:
     return saved
 
 
+@outside_read_family("delivery_get")
 def get_delivery(conn: Connection, delivery_id: str) -> dict[str, Any] | None:
     return _one(conn, select(message_deliveries).where(message_deliveries.c.id == delivery_id))
 
 
+@outside_read_family("delivery_get")
 def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] | None:
     return _one(
         conn,
@@ -632,6 +635,7 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+@outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     return _one(
         conn,
@@ -967,6 +971,7 @@ def for_the_agent_alone(row: Mapping[str, Any]) -> bool:
     return str(row["dedupe_key"] or "").startswith("closing_net:")
 
 
+@outside_read_family("queue_list")
 def count_queued(conn: Connection, session_id: str) -> int:
     """Count the operational queue without sorting or loading Delivery snapshots."""
     # delivery_payload always returns a dict, even for missing or invalid JSON.
@@ -1013,6 +1018,7 @@ def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
     return False
 
 
+@outside_read_family("queue_list")
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -2085,11 +2091,24 @@ RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_proces
 
 
 def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
-    try:
-        receipt = json.loads(str(turn.get("start_receipt_json") or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+    return _json_object(turn.get("start_receipt_json"))
+
+
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    if turn.get("backend") != "claude" or turn["state"] != "active":
+        return None
+    since = _start_receipt(turn).get("leftover_since")
+    return since if isinstance(since, str) and since else None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt["leftover_since"] = leftover_since(turn) or utc_now_iso()
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
 
 
 def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
@@ -2150,7 +2169,8 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    keys = (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since")
+    return {key: receipt[key] for key in keys if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2178,6 +2198,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,

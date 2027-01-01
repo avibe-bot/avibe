@@ -560,6 +560,8 @@ export type SessionRuntimeState = {
   backend?: string;
   recovered_agent_status?: boolean;
   model_recovery?: ModelRecoveryState[];
+  /** UTC ISO timestamp while a pre-restart writer is still holding the Session; absent once released. */
+  leftover_since?: string | null;
 };
 
 export type WorkbenchSessionBootstrap = {

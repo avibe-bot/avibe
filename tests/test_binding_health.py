@@ -8,11 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from config.v2_config import V2Config
-from vibe import binding_health as health, remote_access as remote
+from vibe import binding_cut, binding_health as health, remote_access as remote
 
 
 @pytest.fixture
 def config(tmp_path, monkeypatch):
+    monkeypatch.setattr(binding_cut, 'latest', None)
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     cfg = V2Config.default()
     cloud = cfg.remote_access.vibe_cloud
@@ -231,6 +232,61 @@ def test_only_scheduled_validated_reads_can_report_withdrawal(config, issuer, mo
     assert calls == list(range(0, 121, 15))
     assert issuer.reads == (calls if fallback else [])
     assert health.rejected_at(config) is None and issuer.pids == {71}
+
+
+ENDING = b'{"authorization_revision":3,"hostname_generation":0,"binding_ending":true}'
+PLAIN = b'{"authorization_revision":3}'
+
+
+@pytest.mark.parametrize('word', ['ending', 'withdrawn'])
+def test_one_word_cuts_outside_but_not_the_connector(config, issuer, word):
+    earlier = health.before_question()
+    issuer.poll(0, status=200, body=ENDING) if word == 'ending' else issuer.poll(0)
+    assert binding_cut.held() and health.member_push_held(config)
+    assert issuer.pids == {71} and not issuer.events
+    health.observe_answer(config, earlier, ending=False)
+    assert binding_cut.held() and health.member_push_held(config)
+    issuer.poll(15, status=200, body=PLAIN)
+    assert not binding_cut.held() and not health.member_push_held(config)
+    assert issuer.pids == {71} and not issuer.events and health.rejected_at(config) is None
+
+
+@pytest.mark.parametrize('status,word,body', [
+    ('timeout', None, b''), (502, None, ENDING), (503, None, ENDING),
+    (401, None, b'{"error":"invalid_device_secret"}'), (401, 'withdrawn', b'{"error":"invalid_device_secret"} '),
+    (200, None, b'{"binding_ending":true}'), (200, None, b'{"authorization_revision":3,"binding_ending":true}'),
+    (200, None, ENDING[:-1]), (200, None, ENDING + b' ' * 4096),
+    (200, None, ENDING.replace(b':0', b':false')), (200, None, ENDING.replace(b'true', b'true,"binding_ending":true')),
+    *((200, None, ENDING.replace(b'true', value)) for value in (b'false', b'1', b'null', b'"true"')),
+])
+def test_unclear_and_fallback_answers_neither_close_nor_reopen(config, issuer, monkeypatch, status, word, body):
+    monkeypatch.setattr(remote, '_device_json_request', lambda *_: json.loads(ENDING))
+    issuer.poll(0, word, status=status, body=body)
+    assert not binding_cut.held() and not health.member_push_held(config)
+    issuer.poll(15, status=200, body=ENDING)
+    monkeypatch.setattr(remote, '_device_json_request', lambda *_: json.loads(PLAIN))
+    issuer.poll(30, word, status=status, body=body)
+    assert binding_cut.held() and health.member_push_held(config) and issuer.pids == {71}
+
+
+@pytest.mark.parametrize('change', ['migration', 'reset', 'pending', 'unreadable', 'rebind'])
+def test_recheck_at_answer_even_if_the_question_was_admitted(config, issuer, monkeypatch, change):
+    def answer(_):
+        if change == 'migration':
+            monkeypatch.setattr(remote.runtime, 'database_migration_in_progress', lambda: True)
+        elif change == 'reset':
+            monkeypatch.setattr('vibe.binding_admission.reset_in_progress', lambda: True)
+        elif change == 'rebind':
+            config.remote_access.vibe_cloud.instance_secret = 'another'
+            config.save()
+        else:
+            record = (None, 'error') if change == 'unreadable' else ({'phase': 'prepared'}, None)
+            monkeypatch.setattr(remote, '_read_pending_pairing_record', lambda: record)
+        raise remote._DeviceWithdrawn(401, {'error': 'invalid_device_secret'})
+
+    monkeypatch.setattr(health, 'read_revision', answer)
+    issuer.poll(0)
+    assert binding_cut.latest is None and not health.member_push_held(config) and issuer.pids == {71}
 
 
 def test_withdrawal_stops_only_the_connector_and_acceptance_restores_it(config, issuer, caplog):

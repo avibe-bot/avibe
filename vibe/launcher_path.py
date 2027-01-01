@@ -48,7 +48,15 @@ def get_running_vibe_path(
     if is_usable_command_path(env_path):
         return env_path
 
-    argv_path = resolve_command_path(argv0 or sys.argv[0], search_path=search_path)
+    invoked = argv0 or sys.argv[0]
+    # Windows uv strips .exe from argv[0]. Keep the invoked stable entry rather
+    # than falling through to an unrelated vibe.exe earlier on PATH.
+    if sys.platform == "win32" and os.path.isabs(invoked) and os.path.basename(invoked).lower() == "vibe":
+        executable = invoked + ".exe"
+        if os.path.isfile(executable) and is_usable_command_path(executable):
+            return os.path.abspath(executable)
+
+    argv_path = resolve_command_path(invoked, search_path=search_path)
     if is_usable_command_path(argv_path):
         argv_path_str = cast(str, argv_path)
         if Path(argv_path_str).name.startswith("vibe"):

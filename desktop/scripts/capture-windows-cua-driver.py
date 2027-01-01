@@ -140,6 +140,7 @@ def main() -> None:
     parser.add_argument("--patch-0001-sha256", required=True)
     parser.add_argument("--patch-0002-sha256", required=True)
     parser.add_argument("--patch-0007-sha256")
+    parser.add_argument("--patch-0010-sha256")
     parser.add_argument("--desktop-control-policy", type=Path)
     parser.add_argument("--desktop-control-snapshot", type=Path)
     args = parser.parse_args()
@@ -251,6 +252,7 @@ def main() -> None:
         "patch_0001_sha256": args.patch_0001_sha256,
         "patch_0002_sha256": args.patch_0002_sha256,
         **({"patch_0007_sha256": args.patch_0007_sha256} if args.patch_0007_sha256 else {}),
+        **({"patch_0010_sha256": args.patch_0010_sha256} if args.patch_0010_sha256 else {}),
         "tools_list_sha256": digest(args.output_dir / "tools-list.raw.jsonl"),
         "dump_docs_sha256": digest(args.output_dir / "dump-docs.raw.json"),
         "tool_count": len(tools_list["result"]["tools"]),

@@ -607,12 +607,14 @@ def _is_avibes_own_job(process: psutil.Process) -> bool:
     return bool(env) and AVIBE_SESSION_ID_ENV not in env
 
 
-def _commands_under(roots: list[psutil.Process]) -> list[psutil.Process]:
+def _commands_under(roots: list[psutil.Process], *, after: float | None = None) -> list[psutil.Process]:
     """The commands under ``roots``, without Avibe's own jobs and what those run.
 
     A child is never older than its parent. Windows keeps the number of a parent
     that has gone, and the process that has the number now did not start it.
     """
+    from vibe.runtime import process_start_seconds
+
     if not roots:
         return []
     children: dict[int, list[psutil.Process]] = {}
@@ -629,6 +631,8 @@ def _commands_under(roots: list[psutil.Process]) -> list[psutil.Process]:
             try:
                 if child.pid in seen or child.create_time() < parent.create_time() or _is_avibes_own_job(child):
                     continue
+                if after is not None and not (process_start_seconds(child.pid) or 0) > after:
+                    continue  # Exclude an earlier server AND its newer children.
             except (psutil.Error, OSError):
                 continue  # Gone meanwhile; the others still count.
             seen.add(child.pid)
@@ -669,6 +673,40 @@ def surviving_steps(route: dict, steps: tuple[str, ...]) -> frozenset[str] | Non
     except (psutil.Error, OSError, KeyError, TypeError, ValueError):
         return None
     return frozenset(found)
+
+
+def leftover_commands(writer: dict, written_at: float | None) -> list[dict]:
+    """Snapshot marked commands before Stop reparents them."""
+    from core.process_isolation import capture_writer_command, writer_state
+
+    if not isinstance(written_at, (float, int)) or written_at <= 0 or writer_state(writer) != "alive":
+        return []
+    try:
+        children = _commands_under([psutil.Process(writer["pid"])], after=written_at)
+        return [target for child in children if (target := capture_writer_command(writer, child))]
+    except psutil.NoSuchProcess:
+        return []
+
+
+def stop_leftover_writer(writer: dict, commands: list[dict]) -> bool:
+    """Deliberate Stop only. A second press can still reach a reparented command."""
+    from core.process_isolation import signal_orphan, writer_state
+
+    if writer_state(writer) != "gone" and not signal_orphan(writer, signal.SIGTERM) and writer_state(writer) != "gone":
+        return False
+    targets = [writer, *reversed(commands)]
+    for first, sig in ((True, signal.SIGTERM), (False, KILL_SIGNAL)):
+        for target in targets[1:] if first else targets:
+            signal_orphan(target, sig)
+        deadline = time.monotonic() + 1.0
+        while True:
+            targets = [target for target in targets if writer_state(target) != "gone"]
+            if not targets:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    return False
 
 
 async def claude_commands(process: object | None) -> list[psutil.Process]:

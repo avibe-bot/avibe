@@ -7379,6 +7379,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineIsReplaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
@@ -7886,6 +7887,7 @@
       "waitingForModel": "Waiting for a model · {{count}}",
       "waitsForModelHint": "Sent by itself once a model is connected. Until then you can recall or remove it.",
       "retryHintNoModel": "Connect a model, then send.",
+      "leftoverHint": "Work from before the restart is still running. Your message is handled when it ends. To not wait, open ⋯ above and choose Stop now.",
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",
@@ -10017,6 +10019,13 @@
       "setting": {
         "title": "Couldn't change the setting",
         "detail": "The computer running Avibe didn't accept the change. You can try again."
+      },
+      "pythonVersion": {
+        "reasonOnly": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works.",
+        "posix": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
+        "powershell": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
+        "posixRestartWarning": "This restarts Avibe once and briefly interrupts your tasks.",
+        "venvHint": "If you're in a virtual environment, deactivate it first."
       },
       "disk-full": {
         "title": "Not enough free space to update",

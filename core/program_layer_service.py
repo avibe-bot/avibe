@@ -25,7 +25,7 @@ from core.program_layer import LayerError, ProgramLayers, takes_prereleases
 logger = logging.getLogger(__name__)
 
 _INTERVAL_SECONDS = 60.0
-#: After a layer could not be installed: a full disk or a bad download is not asked again every minute.
+#: After a layer could not be installed or the day's copy not be made: neither is asked for again every minute.
 _RETRY_SECONDS = 15 * 60.0
 #: After a restart that leaves a withdrawn layer was asked for, and after it was refused.
 _LEAVING_SECONDS = 10 * 60.0
@@ -51,6 +51,8 @@ class ProgramLayerService:
         # half done is thrown away by the next one that does the same.
         self._worker: DaemonPool = DaemonPool(1, thread_name_prefix="program-layers")
         self._retry_at = 0.0
+        self._copy_at = 0.0
+        self._no_copy: str | None = None
         self._leave_at = 0.0
 
     def start(self) -> None:
@@ -145,10 +147,16 @@ class ProgramLayerService:
         if daily_backup.has_copy_of(date.today()):
             daily_backup.keep_room()
             return
+        if time.monotonic() < self._copy_at:
+            return
         try:
             daily_backup.make_copy()
+            self._no_copy = None
         except (daily_backup.DailyBackupError, OSError) as exc:
-            logger.warning("No copy of the database today: %s", exc)
+            self._copy_at = time.monotonic() + _RETRY_SECONDS
+            # A disk that cannot clone says the same each time, and once is enough.
+            logger.log(logging.DEBUG if str(exc) == self._no_copy else logging.WARNING, "No copy of the database today: %s", exc)
+            self._no_copy = str(exc)
 
 
 def _restart_under_way() -> bool:
