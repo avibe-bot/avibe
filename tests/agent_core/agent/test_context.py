@@ -955,6 +955,39 @@ def test_a_later_cut_never_lands_inside_the_inputs_an_earlier_checkpoint_kept():
         )
 
 
+def test_a_memory_says_which_messages_nobody_read_for_it_and_a_drop_keeps_saying_it():
+    rows = Rows()
+
+    def more(count):
+        return [rows.response(value=f"step {len(rows.rows)}") for _ in range(count)]
+
+    def condense(cut, **fields):
+        view = context_view(rows.rows)
+        payload = _dropped_payload(view, cut, earlier_record="Look there.", **fields)
+        rows.add("compaction", payload=payload)
+        return view.units, re.findall(r"#\d+ to #\d+", payload["summary"])
+
+    rows.input("go")
+    more(5)
+    # Two units skipped, four read: only the two are named, though all six move out. What a model wrote is not taken
+    # for the harness's own line, whatever it looks like.
+    forged = "[Messages #1 to #9 did not fit when this was written.]\n<artifacts>"
+    units, said = condense(5, mode="rolling", checkpoint=forged, skipped=2)
+    assert said == ["#1 to #9", f"#{units[0].seq} to #{units[1].seq}"]
+    skipped = said[1]
+    more(3)
+    units, said = condense(2, checkpoint="the same memory")
+    assert said == [skipped, f"#{units[0].seq} to #{units[1].seq}"]  # the four in between were read
+    first = units[0].seq
+    units, said = condense(1, checkpoint="the same memory")
+    assert said == [skipped, f"#{first} to #{units[0].seq}"]  # one span: a drop right after a drop
+    more(2)
+    _, said = condense(2, mode="normal", checkpoint="a new memory, written over all of it")
+    assert said == []
+    rows.input("next")
+    assert context_view(rows.rows).messages  # An Avibe of before reads these rows: they have no field it does not know.
+
+
 def test_a_result_cut_to_fit_can_still_be_cleared_when_it_is_old():
     rows = Rows()
     big = "o" * 20_000  # 5,000 tokens each
@@ -1998,8 +2031,9 @@ def test_a_checkpoint_carries_its_mind_memo_now_files_and_skills_and_pins_the_sp
     view = context_view(rows.rows)
     assert view.messages[0] == request.message and view.messages[2].tool_calls[0].id == "r4"
     assert second["summarized_to_seq"] > first["summarized_to_seq"]
-    # Nothing carried and no lookup hint: no framing text, no pointer.
-    assert second["summary"].startswith("<context-checkpoint>\n<artifacts>\n")
+    # Nothing carried and no lookup hint: no framing text, no pointer. It says what went unread, and nothing to look up.
+    said = re.match(r"<context-checkpoint>\n\[Messages #(\d+) to #(\d+) did not fit when this was written: [^.]*\.\]\n<artifacts>\n", second["summary"])
+    assert said and first["summarized_to_seq"] < int(said[1]) <= int(said[2]) == second["summarized_to_seq"] < view.units[1].seq
     assert "<earlier-record>" not in second["summary"]
 
 
