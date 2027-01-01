@@ -438,6 +438,14 @@ def writer_state(payload: object) -> ProcessLivenessStatus:
     return "unknown"
 
 
+def started_here(writer: object) -> bool:
+    """A warm child of this service is not an orphan, even after losing its in-memory Turn."""
+    from vibe.runtime import process_start_token
+
+    return (isinstance(writer, dict) and writer.get("parent_pid") == os.getpid()
+            and bool(writer.get("parent_birth")) and writer["parent_birth"] == process_start_token(os.getpid()))
+
+
 def capture_writer_command(writer: dict, command: psutil.Process) -> dict | None:
     """Pin a marked descendant while its verified writer still owns it."""
     try:
@@ -481,7 +489,7 @@ def signal_orphan(target: dict, sig: int) -> bool:
             finally:
                 os.close(fd)
             return True
-        if sys.platform == "darwin" and verified():
+        if sys.platform in ("darwin", "linux") and verified():  # Also Linux Python builds without pidfd support.
             os.kill(pid, sig)
             return True
     except (psutil.Error, OSError, OverflowError, ValueError):

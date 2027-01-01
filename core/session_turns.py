@@ -36,7 +36,7 @@ from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
-from core import async_timeouts
+from core import async_timeouts, process_isolation
 from core.read_attribution import track_read_op
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
@@ -13957,8 +13957,7 @@ class SessionTurnManager:
         return self._slow_reads[tid] <= len(self.RESTART_RECOVERY_RETRY_DELAYS)
 
     async def _claude_leftover(self, turn_id: str, attempt_id: str) -> tuple[str, bool]:
-        """No signal and no transcript read until the writer has exited."""
-        from core.process_isolation import writer_state
+        """Only hold a verified writer of an earlier service. Never signal during recovery."""
         from core.restart_resume import stop_requested
 
         with self._sqlite_engine().connect() as conn:
@@ -13966,7 +13965,7 @@ class SessionTurnManager:
             if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
                 return "changed", False
             route = delivery_store.recorded_execution(turn)
-            if not route.get("claude_writer"):
+            if not (writer := route.get("claude_writer")) or process_isolation.started_here(writer):
                 return "legacy", False
             thread = self._native_thread(conn, turn["session_id"], "claude")
             if thread is None or (route.get("thread_id") and route["thread_id"] != thread):
@@ -13974,10 +13973,10 @@ class SessionTurnManager:
             stopping = stop_requested(conn, turn) or turn_id in self._early_stops
 
         def inspect():
-            state = writer_state(route["claude_writer"])
+            state = process_isolation.writer_state(writer)
             if stopping:
                 commands = delivery_store._json_object(turn["control_receipt_json"]).get("commands", [])
-                if any(writer_state(child) != "gone" for child in commands):
+                if any(process_isolation.writer_state(child) != "gone" for child in commands):
                     return "alive"  # Stop must account for every captured command, even after CLI exit.
                 if state == "gone":
                     return "stopped"
@@ -14135,7 +14134,6 @@ class SessionTurnManager:
                 if not await asyncio.wait_for(asyncio.to_thread(prior_writer_gone, owner), timeout=3):
                     return "unavailable"
             elif turn["backend"] == "claude":
-                from core.process_isolation import writer_state
                 from modules.agents.claude_process_reaper import surviving_steps
                 from modules.agents.native_sessions.claude import interrupted_steps
 
@@ -14143,7 +14141,7 @@ class SessionTurnManager:
 
                 try:
                     async with async_timeouts.timeout(3):
-                        if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
+                        if await asyncio.to_thread(process_isolation.writer_state, route.get("claude_writer")) != "gone":
                             return "unavailable"
                         steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
                         if steps is None:
@@ -17594,8 +17592,8 @@ class SessionTurnManager:
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
         memory_dead = turn is None or turn.task.done()
         leftover = (owner and memory_dead and owner["backend"] == "claude" and owner["state"] == "active"
-                    and delivery_store.recorded_execution(owner).get("claude_writer")
-                    and not self._active_identity("claude", session_id, owner["id"]))
+                    and (writer := delivery_store.recorded_execution(owner).get("claude_writer"))
+                    and not process_isolation.started_here(writer) and not self._active_identity("claude", session_id, owner["id"]))
         if leftover or opencode_owner.waiting(owner):
             def reached_owner():
                 with self._sqlite_engine().connect() as conn:

@@ -280,6 +280,53 @@ def test_only_a_new_generation_can_replace_the_primary(isolated_state, tmp_path,
             assert rotated and store.recorded_execution(rotated) == second
 
 
+@pytest.mark.parametrize("action", ["stop", "cancel", "recover", "reused_parent"])
+def test_current_service_child_is_not_a_leftover(isolated_state, tmp_path, monkeypatch, action):
+    # Losing the in-memory Turn without losing the controller used to allow
+    # stale release. A warm child of this service cannot be stopped as an orphan.
+    import os
+    import subprocess
+    import sys
+
+    from vibe.runtime import process_start_token
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
+    parent_birth = process_start_token(os.getpid())
+    if not parent_birth:
+        pytest.skip("No stable process birth on this platform")
+    with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        with cut.engine.begin() as conn:
+            turn = store.get_turn(conn, tid)
+            receipt = json.loads(turn["start_receipt_json"])
+            receipt["run_route"]["claude_writer"] = dict(
+                pid=child.pid, birth=process_start_token(child.pid), parent_pid=os.getpid(),
+                parent_birth="previous" if action == "reused_parent" else parent_birth,
+            )
+            assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
+                                  values={"start_receipt_json": json.dumps(receipt)})
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+        monkeypatch.setattr(process_isolation, "writer_state", lambda _: "alive" if child.poll() is None else "gone")
+        monkeypatch.setattr(process_isolation, "signal_orphan", lambda *_: False)
+
+        async def exercise():
+            if action in ("stop", "cancel"):
+                result = await manager.cancel(sid, person_stop=action == "stop")
+                assert result.get("status") == "stale_released", result
+            else:
+                await manager.recover_durable_delivery_state(service_restart=True)
+            if sid in manager.in_flight:
+                await asyncio.wait_for(manager.in_flight[sid].task, 2)
+
+        asyncio.run(exercise())
+        assert child.poll() is None
+        with cut.engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            assert bool(store.leftover_since(turn)) == (action == "reused_parent")
+            assert turn["terminal_outcome"] == {"recover": "completed", "reused_parent": None}.get(action, "canceled")
+        assert cut.starts == ([] if action == "reused_parent" else [(sid, "next")])
+
+
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_person_stop_must_end_the_writer_before_releasing_next(isolated_state, tmp_path, monkeypatch, confirmed):
     # A stale-runtime release used to start the next word beside a writer

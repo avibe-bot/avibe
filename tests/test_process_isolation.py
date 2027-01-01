@@ -148,7 +148,7 @@ def test_writer_requires_both_stable_birth_and_launch_marker(monkeypatch, birth,
 
 
 @pytest.mark.parametrize("case", ["ok", "reused", "unreadable", "marker", "foreign", "still_owned", "no_parent_birth"])
-@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("platform", ["linux", "linux-no-pidfd", "darwin", "win32"])
 def test_orphan_signal_checks_after_pinning_pid(monkeypatch, case, platform):
     # A liveness read before opening a pidfd can't authorize the subsequent
     # signal. A replacement can even have inherited our launch marker.
@@ -188,15 +188,19 @@ def test_orphan_signal_checks_after_pinning_pid(monkeypatch, case, platform):
     kernel = SimpleNamespace(OpenProcess=lambda flags, inherit, pid: pin(pid), TerminateProcess=send,
                              WaitForSingleObject=lambda *args: 0, CloseHandle=close)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
-    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(process_isolation, "os", SimpleNamespace(
-        pidfd_open=pin, close=close, getpid=lambda: 45678, kill=send))
-    monkeypatch.setattr(process_isolation, "signal", SimpleNamespace(pidfd_send_signal=send))
+    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform=platform.split("-")[0]))
+    ops = SimpleNamespace(close=close, getpid=lambda: 45678, kill=send)
+    signals = SimpleNamespace()
+    if platform == "linux":
+        ops.pidfd_open, signals.pidfd_send_signal = pin, send
+    monkeypatch.setattr(process_isolation, "os", ops)
+    monkeypatch.setattr(process_isolation, "signal", signals)
     assert process_isolation.signal_orphan(payload, signal.SIGTERM) is (case == "ok")
-    if platform != "darwin":
+    pinned = platform in ("linux", "win32")
+    if pinned:
         assert events.pop(0) == ("open", 12345) and events.pop() == ("close", 81)
     if case == "ok":
-        assert events == ["birth", ("signal", 12345 if platform == "darwin" else 81,
+        assert events == ["birth", ("signal", 81 if pinned else 12345,
                                     1 if platform == "win32" else signal.SIGTERM)]
     else:
         assert not any(event[0] == "signal" for event in events)
