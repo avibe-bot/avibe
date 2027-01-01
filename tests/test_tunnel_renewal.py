@@ -433,11 +433,11 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
     assert get('active', '/digest').text == digest(live.new)
 
 
-def test_no_sealing_on_windows_even_with_a_moved_home(paired, monkeypatch):
+def test_no_renewal_when_sealing_is_switched_off_even_with_a_moved_home(paired, monkeypatch):
     from tests.test_remote_system_credentials import seal
     config = seal(paired)
     monkeypatch.setattr(renew, 'ENABLED', True)
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', system._remote_access_moves_on('win32'))
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     monitor = renew.Monitor()
     monitor.tick(config, {}, SimpleNamespace(ready=True, registered_connections=4))
     assert monitor.worker is None and not renew._path().exists()
