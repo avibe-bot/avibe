@@ -664,4 +664,7 @@ pub enum RestoreDestination {
     Document,
     Home,
     Local,
+    /// This computer, behind the instance list: the instance's sign-in ended,
+    /// and its document must not be seen again.
+    SignedOut,
 }

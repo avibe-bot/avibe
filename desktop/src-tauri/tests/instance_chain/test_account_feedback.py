@@ -121,7 +121,7 @@ def account_native(tmp_path, request):
                 elif policy.get("mobile_factor"):
                     status, value = 403, {"error": "two_factor_required", "email": "user@example.test",
                                           "gate": "enroll", "methods": ["totp", "passkey"]}
-                elif "account=synthetic" in headers.get("cookie", ""):
+                elif "account=synthetic" in headers.get("cookie", "") and not policy.get("account_ended"):
                     value = identity
                 else:
                     status, value = 401, {"error": "signed_out"}
@@ -138,7 +138,11 @@ def account_native(tmp_path, request):
                          {"status": "authorized", "redirect_url": callback + "?code=fixture&state=owned"})
             elif path == "/auth/callback":
                 status = 302
-                cookie = "__Host-vibe_remote_session=fixture; Secure; HttpOnly; Path=/"
+                if policy.get("new_device_waits"):
+                    location = "/new-device/wait?next=%2F"
+                else:
+                    session = "again" if policy.get("sign_in_ended") else "fixture"
+                    cookie = f"__Host-vibe_remote_session={session}; Secure; HttpOnly; Path=/"
             elif path == "/api/session":
                 value = {"remote": True, "authenticated": True, "authorization_state": "current",
                          "sub": "synthetic-account", "instance_id": headers["host"].split(".")[0],
@@ -147,6 +151,10 @@ def account_native(tmp_path, request):
                     value.update({"remote": not headers["host"].startswith("127.0.0.1:"),
                                   "instance_kind": "personal", "instance_role": "owner"})
                     value["capabilities"]["can_use_show_pages"] = True
+                if policy.get("unreachable"):
+                    status, value = 530, {}
+                elif policy.get("sign_in_ended") and "__Host-vibe_remote_session=fixture" in headers.get("cookie", ""):
+                    value = {"remote": True, "authenticated": False}
             elif path == "/api/desktop/local-instance":
                 if policy.get("paired"):
                     value = local_descriptor()
@@ -189,7 +197,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
             elif options.get("apps") and path == "/fixture-app-state":
                 value = {"remote_session": "__Host-vibe_remote_session=fixture" in headers.get("cookie", ""),
                          "account_cookie": "account=synthetic" in headers.get("cookie", "")}
-            elif path in ("/", "/settings/general", "/settings/shortcuts", "/settings/notifications"):
+            elif path in ("/", "/sessions/kept", "/settings/general", "/settings/shortcuts", "/settings/notifications"):
                 if policy.get("hold_local_document") and path == "/" and headers["host"] == urlsplit(alternate_origin).netloc:
                     local_document_entered.set()
                     assert local_document_release.wait(timeout=15), "fixture local document not released"
@@ -2129,6 +2137,70 @@ def test_w1_remote_session_is_projected_to_disposable_app_and_direct_close_compl
     assert f["wait"]("escaped")["ok"]
     assert w1_windows(f) == []
     assert not Path(replacement["directory"]).exists()
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
+@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still"])
+def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_native, outcome):
+    """AUTH-SETUP-176: the instance ended this app's sign-in (signed out from its
+    list of devices, or run out). Its page asks for the sign-in page, as the real
+    one does; the instance's own answer decides what follows, within ten seconds."""
+    f = account_native
+    remote, marker = committed_remote(f)
+    assert w1_launch(f, "terminal", {"cwd": "/tmp/remote"})["status"] == "opened"
+    w1_body(f, w1_windows(f)[0]["label"])
+    sign_ins = lambda: len([call for call in f["calls"] if call[1].startswith("/auth/login")])
+    before = sign_ins()
+    f["policy"].update({
+        "again": {"sign_in_ended": True},
+        "account": {"sign_in_ended": True, "account_ended": True},
+        "waits": {"sign_in_ended": True, "new_device_waits": True},
+        "late": {"unreachable": True},
+        "still": {},
+    }[outcome])
+    f["send"](action="eval", label=remote,
+              script="location='/auth/login?next='+encodeURIComponent('/sessions/kept?tab=files');")
+
+    if outcome in ("late", "still"):
+        # Nobody answers, or the sign-in is good: nothing is left and nothing asked anew.
+        time.sleep(4)
+        assert active(f)["label"] == remote and len(w1_windows(f)) == 1 and sign_ins() == before
+        assert f["js"]("return [window.retainedMarker,location.href,history.length,"
+                       "document.querySelector('#retained-draft').value];", remote) == marker
+        if outcome == "still":
+            return
+        f["policy"].update({"sign_in_ended": True, "unreachable": False})
+
+    started = time.monotonic()
+    gone = lambda state: all(view["label"] != remote for view in state["views"])
+    eventually(f, gone, timeout=10)
+    left = time.monotonic() - started
+    assert w1_windows(f) == [], "a window of the ended sign-in is still there"
+
+    committed = lambda state: state["state"]["connection"]["committed"]["kind"]
+    if outcome == "account":
+        eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
+        eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
+        assert w1_dom(f, "document.querySelector('input[type=email]')")
+        assert f["state"]()["credential_count"] == 0
+    else:
+        if outcome == "waits":
+            waiting = eventually(f, lambda state: (state["state"]["instance_switch"] or {}).get("error_code"))
+            assert waiting["state"]["instance_switch"]["error_code"] == "new_device_waits"
+            assert committed(waiting) == "local" and waiting["state"]["account"]["status"] == "signed_in"
+            assert "view=instances" in active(f)["url"]
+            assert w1_dom(f, "document.querySelector('[data-instance-switch-progress] [role=alert] p + p')")
+            f["policy"]["new_device_waits"] = False
+            f["js"]("document.querySelector('[data-instance-switch-progress] button').click();return true;")
+        # The same place, and no question on the way.
+        eventually(f, lambda state: committed(state) == "remote")
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept?tab=files")
+        assert sign_ins() == before + (2 if outcome == "waits" else 1)
+    (f["root"] / "ended-sign-in.json").write_text(json.dumps({
+        "outcome": outcome, "left_after_seconds": round(left, 2),
+        "settled_after_seconds": round(time.monotonic() - started, 2), "shown": active(f)["url"],
+    }))
+    assert f["state"]()["instance_stores"] == (0 if outcome == "account" else 1)
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)

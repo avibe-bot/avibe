@@ -195,6 +195,16 @@ impl Selection {
                 }
                 let response = self.session.request(Method::GET, callback.as_str(), None).await?;
                 if !response.success() && !matches!(response.status, 302 | 303) {
+                    if response.status == 403 {
+                        // So an instance refuses an account session its owner signed
+                        // out there, which avibe.bot may hear of a moment later. Only
+                        // avibe.bot says that the account's sign-in ended (`discover`
+                        // fails then): what stands in between can answer 403 as well.
+                        for seconds in [1, 2, 4] {
+                            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                            account.discover(state).await?;
+                        }
+                    }
                     return Err(response.error());
                 }
                 if let Some(location) = response.headers.get(LOCATION) {

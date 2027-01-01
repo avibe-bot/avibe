@@ -50,7 +50,7 @@ impl CommittedUpdate {
             sending: Default::default(),
         }
     }
-    fn origin(&self) -> Url {
+    pub(super) fn origin(&self) -> Url {
         self.jar.lock().expect("instance jar").1.origin.clone()
     }
     /// The jar as it is now, for a new opening of its instance to check.

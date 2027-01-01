@@ -22,6 +22,7 @@ use super::{
 mod claim_binding;
 pub use claim_binding::{AccountRecoveryRequest, RecoveryDelivery, RecoveryWork};
 pub mod claims;
+mod ended;
 mod kept;
 mod local_upgrade;
 mod show_intent;
@@ -213,6 +214,8 @@ pub struct Coordinator {
     upgrading: AtomicBool,
     /// Instance sessions opened in this run (`kept.rs`).
     kept: Mutex<KeptSessions>,
+    /// The instance opened again after its sign-in ended, and when (`ended.rs`).
+    reopened: Mutex<Option<(String, tokio::time::Instant)>>,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     store: ConnectionStore,
@@ -296,6 +299,7 @@ impl Coordinator {
             sign_in_shown: AtomicU64::new(0),
             upgrading: AtomicBool::new(false),
             kept: Mutex::default(),
+            reopened: Mutex::default(),
             transport,
             credentials,
             store,
@@ -1450,7 +1454,12 @@ impl Coordinator {
         let ((), recovery) = tokio::join!(
             biased;
             remember_cleanup,
-            self.escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true),
+            self.escape_outcome(
+                ClientAction::ReturnLocal,
+                Some(epoch.value),
+                Some(owner),
+                Some(RestoreDestination::Local)
+            ),
         );
         let Ok((recovery_owner, recovery)) = recovery else {
             return;
@@ -1479,20 +1488,20 @@ impl Coordinator {
         expected: Option<u64>,
         native_owner: Option<u64>,
     ) -> Result<u64, ClientError> {
-        let (owner, result) = self.escape_outcome(action, expected, native_owner, false).await?;
+        let (owner, result) = self.escape_outcome(action, expected, native_owner, None).await?;
         result.map(|()| owner)
     }
 
-    /// `recovering`: the return to this computer is this coordinator's own,
-    /// after an opening that failed past the point of going back, and not
-    /// someone leaving the instance: it lands on this computer and forgets
+    /// `landing`: the return to this computer is this coordinator's own, after
+    /// an opening that failed past the point of going back or a sign-in that
+    /// ended, and not someone leaving the instance: it lands there and forgets
     /// nothing (`remembered`).
     async fn escape_outcome(
         &self,
         action: ClientAction,
         expected: Option<u64>,
         native_owner: Option<u64>,
-        recovering: bool,
+        landing: Option<RestoreDestination>,
     ) -> Result<(u64, Result<(), ClientError>), ClientError> {
         let signing_out = matches!(action, ClientAction::SignOut { .. });
         let signout_guard = SignoutGuard::acquire(&self.signing_out, signing_out)?;
@@ -1592,7 +1601,7 @@ impl Coordinator {
             // Signing out and someone's own return to this computer leave the
             // instance. A step back, the way home, and the return that follows
             // a failed opening do not.
-            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && !recovering);
+            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && landing.is_none());
             inner.record.last_committed = remembered(&inner.record, &inner.state, true, left);
             refresh_display(&mut inner);
             (epoch, target, inner.record.clone(), old_session, kept)
@@ -1654,8 +1663,12 @@ impl Coordinator {
                 }
                 Some(match action_epoch.check() {
                     Ok(()) => {
-                        view.restore(epoch.clone(), target.clone(), RestoreDestination::Local)
-                            .await
+                        view.restore(
+                            epoch.clone(),
+                            target.clone(),
+                            landing.unwrap_or(RestoreDestination::Local),
+                        )
+                        .await
                     }
                     Err(error) => Err(error),
                 })

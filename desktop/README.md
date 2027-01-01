@@ -540,6 +540,17 @@ remain real. Parented popup construction is excluded before parent attachment.
 The fixture can verify native admission, metadata, projection and retirement,
 but does not prove production default-store isolation, installed acceptance,
 popup presentation, window visibility, minimization or OS foreground behavior.
+
+When a remote instance ends the app's sign-in (signed out from its list of
+devices, or run out), its page asks for the instance's `/auth/login`. That leads
+to avibe.bot, which the Workbench view never shows, so the shell refuses it and
+asks the instance itself. Only its refusal counts; while it gives no answer it is
+asked again. Then the windows opened from that Workbench close, the instance list
+covers it and this computer's Workbench replaces it, and the instance is opened
+again as if chosen from the list, at the page it was on. An account that ended as
+well ends at the app's sign-in. An instance that refuses the new sign-in within a
+minute is not opened a second time by itself; the list offers Retry.
+
 ## Product packages
 
 The consumer DMG/NSIS build is self-contained. It embeds target-specific

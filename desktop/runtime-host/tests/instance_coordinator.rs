@@ -5256,3 +5256,217 @@ async fn startup_account_restoring_flag_is_additive_and_always_ends() {
     assert!(!destroyed_case.state().account.restoring);
     assert!(destroyed_case.state().revision > rev_before_destroy);
 }
+
+/// What the instance says of a sign-in it ended.
+fn ended() -> Reply {
+    ok(json!({"remote": true, "authenticated": false}))
+}
+
+/// `one` is open and has ended this app's sign-in; nothing was asked yet.
+async fn open_and_ended() -> (Fixture, Value) {
+    (selected_for_update().await, catalog("account-a", &["one"]))
+}
+
+/// Only the sign-in ran out: the app signs in again by itself. The document it
+/// had is left first, for this computer behind the list, and is never what a
+/// step back leads to; a launch meanwhile would still open the instance.
+#[tokio::test]
+async fn an_ended_sign_in_is_made_again_after_its_document_was_left() {
+    let (f, session) = open_and_ended().await;
+    f.http.replies.lock().unwrap().push_back(("/api/session", ended()));
+    assert!(f.client.sign_in_refused().await);
+
+    let committed = f.view.committed.lock().unwrap().len();
+    let remembered = Arc::new(Mutex::new(None));
+    let (seen, store) = (remembered.clone(), f.store.clone());
+    *f.view.on_changed.lock().unwrap() = Some(Box::new(move |state| {
+        if state.connection.status != ConnectionStatus::Switching {
+            return false;
+        }
+        *seen.lock().unwrap() = Some(store.load("小明的 Mac").unwrap().last_committed);
+        true
+    }));
+    let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+    replies.extend(
+        selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+            .into_iter()
+            .skip(1),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    f.client.open_again().await.unwrap();
+
+    assert_eq!(*f.view.destinations.lock().unwrap(), [RestoreDestination::SignedOut]);
+    assert!(f.view.restored.lock().unwrap()[0].is_local());
+    assert!(
+        matches!(remembered.lock().unwrap().as_ref(), Some(ClientTarget::Remote { instance_id, .. }) if instance_id == "one")
+    );
+    assert_eq!(f.view.committed.lock().unwrap().len(), committed + 1);
+    let state = f.client.state();
+    assert!(matches!(&state.connection.committed, ClientTarget::Remote { instance_id, .. } if instance_id == "one"));
+    assert!(state.instance_switch.is_none() && state.enrollment.error_code.is_none());
+    assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
+/// An instance that does not answer, or still takes the sign-in, has not ended
+/// it, whatever its document asked for: nothing is left and nothing opened.
+#[tokio::test(start_paused = true)]
+async fn only_the_instances_own_answer_ends_a_sign_in() {
+    let (f, _) = open_and_ended().await;
+    f.http.replies.lock().unwrap().extend([
+        ("/api/session", Reply::Failure),
+        ("/api/session", Reply::Ready(response(530, json!("tunnel"), None))),
+        ("/api/session", Reply::Ready(ready("account-a", "one"))),
+    ]);
+    assert!(!f.client.sign_in_refused().await);
+    assert!(f.http.replies.lock().unwrap().is_empty());
+
+    // Silent first, then ended: it is followed once the instance can say so.
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend([("/api/session", Reply::Failure), ("/api/session", ended())]);
+    assert!(f.client.sign_in_refused().await);
+    assert!(f.view.restored.lock().unwrap().is_empty());
+
+    // Left meanwhile by the person: the question is over.
+    let (release, wait) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Held(wait, entered.clone())));
+    let client = f.client.clone();
+    let asking = tokio::spawn(async move { client.sign_in_refused().await });
+    entered.notified().await;
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    drop(release);
+    assert!(!asking.await.unwrap());
+    assert!(!f.client.sign_in_refused().await);
+    assert!(f.client.open_again().await.is_err());
+}
+
+/// Signed out from the list of devices: the account's sign-in ends with it, at
+/// once or a moment after the instance already refuses it. The app ends signed
+/// out, and keeps nothing to come back with.
+#[tokio::test(start_paused = true)]
+async fn a_device_signed_out_from_the_list_ends_signed_out_of_the_account() {
+    for late in [false, true] {
+        let (f, session) = open_and_ended().await;
+        let account_ended = || Reply::Ready(response(401, json!({"error": "signed_out"}), None));
+        let mut replies = vec![];
+        if late {
+            replies.extend([("/api/mobile/session", ok(session.clone())), ("/api/session", ended())]);
+            let mut asked = selection(&session, "one", ended());
+            asked.truncate(3);
+            replies.extend(asked.into_iter().skip(1));
+            replies.extend([
+                ("/auth/callback", Reply::Ready(response(403, json!("<html>"), None))),
+                ("/api/mobile/session", ok(session.clone())),
+            ]);
+        }
+        replies.push(("/api/mobile/session", account_ended()));
+        f.http.replies.lock().unwrap().extend(replies);
+        assert_eq!(
+            f.client.open_again().await.unwrap_err().code,
+            "signed_out",
+            "late: {late}"
+        );
+        let state = f.client.state();
+        assert_eq!(state.account.status, AccountStatus::SignedOut);
+        assert!(state.connection.committed.is_local() && state.instance_switch.is_none());
+        assert!(f.private.0.lock().unwrap().is_empty());
+        assert!(f.store.load("小明的 Mac").unwrap().last_committed.is_local());
+        assert!(f.http.replies.lock().unwrap().is_empty());
+    }
+}
+
+/// What stands between the app and the instance can answer 403 too. While the
+/// account is good nobody is signed out of it: the opening failed, with Retry.
+#[tokio::test(start_paused = true)]
+async fn a_refused_callback_alone_signs_nobody_out() {
+    let (f, session) = open_and_ended().await;
+    let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+    let mut asked = selection(&session, "one", ended());
+    asked.truncate(3);
+    replies.extend(asked.into_iter().skip(1));
+    replies.push(("/auth/callback", Reply::Ready(response(403, json!("<html>"), None))));
+    replies.extend((0..3).map(|_| ("/api/mobile/session", ok(session.clone()))));
+    f.http.replies.lock().unwrap().extend(replies);
+    assert!(f.client.open_again().await.is_err());
+    let state = f.client.state();
+    assert_eq!(state.account.status, AccountStatus::SignedIn);
+    assert!(!f.private.0.lock().unwrap().is_empty());
+    let failed = state.instance_switch.unwrap();
+    assert!(failed.instance_id == "one" && failed.retryable && failed.error_code.is_some());
+}
+
+/// New devices are confirmed first and this app is not: the list says so with
+/// its Retry, which opens the instance once somebody confirmed.
+#[tokio::test]
+async fn an_ended_sign_in_that_has_to_be_confirmed_says_so_and_can_be_tried_again() {
+    let (f, session) = open_and_ended().await;
+    let mut waits = response(302, json!({}), None);
+    waits
+        .headers
+        .insert(LOCATION, "/new-device/wait?next=%2F".parse().unwrap());
+    let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+    let mut asked = selection(&session, "one", ended());
+    asked.truncate(3);
+    replies.extend(asked.into_iter().skip(1));
+    replies.push(("/auth/callback", Reply::Ready(waits)));
+    f.http.replies.lock().unwrap().extend(replies);
+    assert_eq!(f.client.open_again().await.unwrap_err().code, "new_device_waits");
+    let state = f.client.state();
+    assert!(state.connection.committed.is_local());
+    assert_eq!(
+        state.instance_switch.unwrap().error_code.as_deref(),
+        Some("new_device_waits")
+    );
+
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+    assert!(action(&f.client, ClientAction::RetryInstanceSwitch).await.ok);
+    assert!(!f.client.state().connection.committed.is_local());
+}
+
+/// An instance that ends the new sign-in at once is not signed in to in a
+/// circle: its document is left and the list says that it did not open. Much
+/// later the same is an ordinary end again.
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_that_ends_at_once_again_is_not_made_in_a_circle() {
+    let (f, session) = open_and_ended().await;
+    let again = || {
+        let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+        replies.extend(
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+                .into_iter()
+                .skip(1),
+        );
+        replies
+    };
+    f.http.replies.lock().unwrap().extend(again());
+    f.client.open_again().await.unwrap();
+    let from = f.http.calls.lock().unwrap().len();
+
+    f.client.open_again().await.unwrap();
+    assert!(since(&f, from).0.is_empty());
+    let state = f.client.state();
+    assert!(state.connection.committed.is_local());
+    let refused = state.instance_switch.unwrap();
+    assert_eq!(refused.instance_id, "one");
+    assert!(refused.retryable && refused.error_code.is_some());
+    assert_eq!(*f.view.destinations.lock().unwrap(), [RestoreDestination::SignedOut; 2]);
+
+    // The person's own Retry is always tried.
+    f.http.replies.lock().unwrap().extend(again());
+    assert!(action(&f.client, ClientAction::RetryInstanceSwitch).await.ok);
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    f.http.replies.lock().unwrap().extend(again());
+    f.client.open_again().await.unwrap();
+    assert!(!f.client.state().connection.committed.is_local());
+}
