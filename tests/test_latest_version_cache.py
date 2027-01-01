@@ -295,7 +295,7 @@ def test_an_unforeseen_entry_failure_still_costs_only_a_probe(monkeypatch) -> No
     assert probe.calls == 1
 
 
-def test_an_answer_is_timestamped_when_the_question_was_asked() -> None:
+def test_an_answer_is_timestamped_when_the_question_was_asked(monkeypatch) -> None:
     """What bounds the one race this file still permits, so it stays bounded.
 
     Two cold processes can probe the same name across a release publication and
@@ -310,17 +310,17 @@ def test_an_answer_is_timestamped_when_the_question_was_asked() -> None:
     the two, extending the stale answer past the TTL that justifies it.
     """
 
+    asked_at = now = 1_800_000_000.0
+    monkeypatch.setattr(latest_version_cache, "time", SimpleNamespace(time=lambda: now))
+
     def slow_probe() -> str:
-        time.sleep(0.2)
+        nonlocal now
+        now += 30
         return "0.1.15"
 
-    asked_at = time.time()
-    cached_latest("claude", slow_probe)
-    answered_at = time.time()
-
-    at = _persisted()["entries"]["claude"]["at"]
-    assert at - asked_at < 0.1
-    assert answered_at - at >= 0.2
+    assert cached_latest("claude", slow_probe) == "0.1.15"
+    assert now == asked_at + 30
+    assert _persisted()["entries"]["claude"]["at"] == asked_at
 
 
 def test_a_lookup_still_answers_when_the_state_directory_cannot_be_written(

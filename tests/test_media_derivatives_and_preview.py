@@ -1467,19 +1467,34 @@ def test_get_or_warm_video_preview_uses_remaining_wait_budget(tmp_path, monkeypa
 
     monkeypatch.setattr(media_derivatives.subprocess, "run", _slow_ffmpeg)
 
-    # First call consumes the 0.15s budget and falls back to None.
-    assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
-    assert started.wait(timeout=2)
+    from types import SimpleNamespace
 
-    # Second call while the same transcode is still running must return immediately (< 0.05s).
-    t0 = time.monotonic()
-    assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
-    second_elapsed = time.monotonic() - t0
-    assert second_elapsed < 0.05
-    assert len(calls) == 1
+    now = 10.0
+    monkeypatch.setattr(media_derivatives, "time", SimpleNamespace(monotonic=lambda: now))
+    try:
+        future = media_derivatives.schedule_video_preview_warmup(vid, require_canonical=True)
+        assert future is not None and started.wait(timeout=5)
+        waits = []
+        result = future.result
 
-    release.set()
-    media_derivatives.shutdown_warmup_executor(wait=True)
+        def observe_wait(timeout=None):
+            waits.append(timeout)
+            return result(timeout=timeout)
+
+        monkeypatch.setattr(future, "result", observe_wait)
+        # Ask partway through the budget, then again after it expires. Check the
+        # actual waits requested, not how long the test took to resume.
+        now += 0.05
+        assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
+        assert waits == pytest.approx([0.10])
+        now += 0.15
+        waits.clear()
+        assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
+        assert waits in ([], [0.0])
+        assert not future.done() and len(calls) == 1
+    finally:
+        release.set()
+        media_derivatives.shutdown_warmup_executor(wait=True)
     hit = media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True)
     assert hit is not None
     assert hit.path.read_bytes() == b"warmed-budget"
