@@ -129,10 +129,12 @@ it('takes one away from afar after asking, and makes none there', async () => {
   const row = () => within(document.querySelector<HTMLElement>('[data-passkey="old"]')!);
   // The sheet has the focus, not a 「删除」; and each of these says which key.
   expect(document.activeElement).toBe(screen.getByRole('dialog'));
-  fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
+  // A double press deletes nothing: the question was not there to be read. Nothing slow stands between the two.
+  const press = () => fireEvent.click(document.querySelector('[data-passkey="old"] [data-passkey-remove]')!);
+  expect(row().getByRole('button', { name: '删除 1Password' })).toBeTruthy();
+  press();
+  press();
   expect(row().getByText('删除后，不能再用它确认新设备。')).toBeTruthy();
-  // A double press deletes nothing: the question was not there to be read.
-  fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
   await settled();
   expect(remove).not.toHaveBeenCalled();
   fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
