@@ -85,6 +85,8 @@ async def interrupted_prompt(server: Any, session: str, directory: str, generati
               or tools[0]["tool"] != "bash" or not tools[0]["state"].get("input", {}).get("command")
               or any(p.get("type") == "text" and p.get("text") for p in response["parts"])):
             return False
+    if not await asyncio.to_thread(recorded_attempt_stopped, generation, attempt, response=responses[-1]):
+        return False
     status = await server.get_session_status(session, directory)
     return status is None or status.get("type") == "idle"
 
