@@ -613,6 +613,16 @@ def test_so_does_one_that_was_let_in_and_has_not_come_yet(install, monkeypatch, 
     assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS", "counted": True} and not is_in(phone)
 
 
+def test_a_late_no_takes_the_passkey_along_in_its_own_write(install, monkeypatch, db):  # noqa: F811
+    """The sign-out comes after it: by then the device may have signed out by itself, and that takes nothing."""
+    db.counts(Passkey())
+    phone = knock(install, monkeypatch)
+    no = dict(key=db.waits()[0], by="device", device=None, actor="device", actor_subject="owner")
+    assert db(device_guard.answer, yes=True, **no) == "yes"
+    sign_in(monkeypatch, install, phone)
+    assert is_in(phone) and db(device_guard.answer, yes=False, **no) == "end" and not db.listed()
+
+
 def test_a_device_signed_out_before_any_counted_is_named_as_well(install, monkeypatch, his, account, short_name):  # noqa: F811
     """He signs the lost phone out first and turns this way on later: the same passkey may lie on it. A member's device is no matter of his."""
     key, lost, member = account.add(Passkey()), knock(install, monkeypatch), new_browser()

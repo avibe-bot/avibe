@@ -124,7 +124,8 @@ export function usePasskey({ may, on, devices, known, touch, able, onBack }: {
       case 'none':
         return { state: 'none' };
       case 'there':
-        return { state: 'there', ...now, ...(failed ? { failed } : {}), ...(touch && able ? { ask: true } : {}),
+        // Once a device was signed out, only the row asks: it says what to do if that one is lost.
+        return { state: 'there', ...now, ...(failed ? { failed } : {}), ...(touch && able && snapshot.stopped === undefined ? { ask: true } : {}),
           ...(snapshot.stopped !== undefined ? { stopped: { device: snapshot.stopped || t('devices.kindName.other'), counted: snapshot.counted === true } } : {}) };
       case 'counts':
         return { state: 'counts', names: snapshot.names.map((each) => each || t('devices.guard.wait.passkey')), ...now, ...(fresh ? { fresh } : {}) };

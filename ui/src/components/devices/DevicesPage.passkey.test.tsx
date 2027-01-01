@@ -246,6 +246,31 @@ it('asks for the touch in the lines after the switch, once, and there again when
   expect(lines()).toBeNull();
 });
 
+it.each([['before the touch', false], ['after it', true]])('leaves the asking to the row once he signs out a device those lines led him to (%s)', async (_when, counted) => {
+  home.on = false;
+  const device: Device = { id: 'iphone', group: 'mine', kind: 'iphone', name: 'iPhone 17 Pro', account: 'max@example.test', client: { kind: 'app' }, functions: [] };
+  let devices = [device];
+  vi.spyOn(devicesApi, 'devices').mockImplementation(async () => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: home.on, canChange: true } }));
+  vi.spyOn(devicesApi, 'setGuard').mockImplementation(async (on) => { home.on = on; return { known: 2, touch: on }; });
+  vi.spyOn(devicesApi, 'touchPasskey').mockImplementation(async () => counts());
+  const router = await mount();
+  fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
+  const offer = () => document.querySelector('[data-guard-passkey-ask]');
+  await waitFor(() => expect(offer()).toBeTruthy());
+  if (counted) {
+    fireEvent.click(enable());
+    await waitFor(() => expect(went).toHaveBeenCalledWith(go));
+    await act(() => router.navigate(back));
+    expect(await screen.findByText('iPhone · Safari')).toBeTruthy();
+  }
+  devices = [];
+  home = { ...home, state: 'there', names: [], stopped: 'iPhone 17 Pro', counted };
+  act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+  await waitFor(() => expect(row()?.textContent).toContain(counted ? '退出「iPhone 17 Pro」以后停用了。那台要是丢了' : '你退出过「iPhone 17 Pro」。那台要是丢了'));
+  expect(offer()).toBeNull();
+  expect(document.querySelector('[data-guard-just-on]'), 'the first line stays until he has looked').toBeTruthy();
+});
+
 it('asks nothing after the switch where that press does not', async () => {
   home.on = false;
   vi.spyOn(devicesApi, 'setGuard').mockImplementation(async (on) => { home.on = on; return { known: 2, touch: false }; });

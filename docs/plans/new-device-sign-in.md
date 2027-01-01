@@ -119,8 +119,9 @@ he already has: nobody sets up a second one.
   lets nobody in. Nothing of the Vault's is involved.
 - **One counts from the first touch this Avibe has checked**, asked for in the settings by the owner, on a confirmed device or at the
   computer, and only while the switch is on: with it off, anybody signed in as him could prepare one of his own. The press that turns
-  the switch on asks for that touch once in the life of a pairing, where the account has a passkey, none counts and the page can ask; he
-  may skip it, and the row under the switch keeps the way. Off and on asks nothing again and counts nothing new.
+  the switch on asks for that touch once in the life of a pairing, where the account has a passkey, none counts, the page can ask and
+  no device of his was signed out from elsewhere; he may skip it, and the row under the switch keeps the way, in that case with what
+  to do about a lost device. Off and on asks nothing again and counts nothing new.
 - **The touch** is made on `confirm.avibe.bot` (`avibe-bot/confirm-page`): public, served as it lies in the repository, no server
   function, no connection, never framed. It makes no keys. avibe.bot's own sign-in accepts only its own origin and this Avibe only that
   page's, so neither answer can be used at the other door. No key is named to that page, in the settings neither: one that is not found
