@@ -4981,7 +4981,7 @@ def _quality_monitor_loop(
             # The scheduled revision read owns rejection and re-admission. Keep
             # local samples and lifecycle cleanup running throughout the pause.
             if loaded is not None:
-                paused = binding_health.rejected_at(loaded) is not None or binding_cut.held(loaded)
+                paused = binding_health.rejected_at(loaded) is not None or binding_cut.held()
                 if paused and not rejected:
                     logger.info('Tunnel recovery paused: binding_rejected')
                 rejected = paused

@@ -512,7 +512,6 @@ def test_cut_follows_sealed_pairing_through_unrelated_rotation(paired, monkeypat
 
     monkeypatch.setattr(binding_cut, 'latest', None)
     config = seal(paired)
-    admitted = V2Config.read_network()
     for ending in (True, False):
         before = binding_health.before_question()
         # A different session generation is published while the question is in flight.
@@ -524,7 +523,7 @@ def test_cut_follows_sealed_pairing_through_unrelated_rotation(paired, monkeypat
         assert binding_health.member_push_held(config) is ending
         with monkeypatch.context() as guard:
             guard.setattr(system, 'resolve_remote_access', lambda *_: pytest.fail('reopened credentials'))
-            assert binding_cut.held(admitted) is binding_cut.held(config) is ending
+            assert binding_cut.held() is ending
 
 
 def test_a_signing_key_of_its_own_renames_nothing(paired, monkeypatch):

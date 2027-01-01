@@ -14,6 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from config.v2_config import V2Config
+from tests.test_remote_system_credentials import custody, paired  # noqa: F401
 from vibe import binding_cut, binding_health, remote_access, ui_server
 
 
@@ -160,11 +161,14 @@ async def test_cut_live_pty_events_download_and_first_read_after_restart(tmp_pat
         await ask(b'cut')
         cfg.remote_access.vibe_cloud.instance_secret = 'replacement'
         cfg.save()
+        async with asyncio.timeout(2):
+            while (await client.get('/')).status_code == 503:
+                await asyncio.sleep(.05)
         assert (await client.get('/')).status_code == 200 and not binding_health.member_push_held(cfg)
 
 
 async def test_local_and_personal_proxy_are_not_bound_connections(tmp_path, monkeypatch):
-    cfg = _pair(tmp_path, monkeypatch)
+    _pair(tmp_path, monkeypatch)
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
     monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
     monkeypatch.setattr(binding_cut, 'latest', None)
@@ -193,7 +197,7 @@ async def test_local_and_personal_proxy_are_not_bound_connections(tmp_path, monk
     try:
         for _ in range(2):
             await asyncio.wait_for(ready.get(), 3)
-        binding_cut.publish(binding_cut.Cut(binding_cut.identity(cfg), 'one', True))
+        binding_cut.publish(True)
         assert (await open_socket('127.0.0.1', [(b'host', HOST.encode())]))['code'] == 1012
         resume.set()
         assert await asyncio.gather(local, proxy) == [{'type': 'websocket.send', 'text': 'still here'}] * 2
@@ -206,13 +210,13 @@ async def test_local_and_personal_proxy_are_not_bound_connections(tmp_path, monk
 @pytest.mark.parametrize('direction', ['upload', 'audio', 'show', 'paste', 'denial'])
 async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkeypatch, direction):
     from core.terminal_service import TerminalService
-    cfg = _pair(tmp_path, monkeypatch)
+    _pair(tmp_path, monkeypatch)
     monkeypatch.setattr(binding_cut, 'latest', None)
     messages = []
     websocket = direction in ('show', 'paste', 'denial')
 
     def end():
-        binding_cut.publish(binding_cut.Cut(binding_cut.identity(cfg), 'one', True))
+        binding_cut.publish(True)
 
     async def receive():
         end()
@@ -241,7 +245,7 @@ async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkey
         pytest.fail('message passed a closed gate')
 
     scope = {'type': 'websocket' if websocket else 'http'}
-    await binding_cut.serve(app, scope, receive, send, cfg)
+    await binding_cut.serve(app, scope, receive, send)
     if direction == 'denial':
         assert messages == [{'type': 'websocket.http.response.start', 'status': 503}]
     elif websocket:
@@ -251,13 +255,9 @@ async def test_message_check_is_immediate_even_before_idle_tick(tmp_path, monkey
     assert all(b'private' not in message.values() for message in messages)
 
 
-async def test_connection_opened_before_the_keys_were_sealed(tmp_path, monkeypatch):
+async def test_connection_opened_before_the_keys_were_sealed(paired, monkeypatch):
+    from tests.test_remote_system_credentials import seal
     monkeypatch.setattr(binding_cut, 'latest', None)
-    plain = _pair(tmp_path, monkeypatch)
-    sealed = V2Config.load()
-    cloud = sealed.remote_access.vibe_cloud
-    cloud.instance_secret = ''
-    cloud.instance_secret_ref, cloud.instance_secret_generation = 'ref', 'generation'
     sent = []
     ready = asyncio.Event()
     resume = asyncio.Event()
@@ -273,9 +273,10 @@ async def test_connection_opened_before_the_keys_were_sealed(tmp_path, monkeypat
     async def send(message):
         sent.append(message)
 
-    task = asyncio.create_task(binding_cut.serve(app, {'type': 'websocket'}, None, send, plain))
+    task = asyncio.create_task(binding_cut.serve(app, {'type': 'websocket'}, None, send))
     await asyncio.wait_for(ready.wait(), 3)
-    binding_cut.latest = binding_cut.Cut(binding_cut.identity(sealed), 'word', True)
+    sealed = seal(paired)
+    binding_health.observe_answer(sealed, binding_health.before_question(), ending=True)
     n = len(sent)
     resume.set()
     await task
@@ -286,7 +287,13 @@ async def test_new_pairing_after_the_word_is_left_alone(tmp_path, monkeypatch):
     old = _pair(tmp_path, monkeypatch)
     new = V2Config.load()
     new.remote_access.vibe_cloud.instance_secret = 'replacement'
-    monkeypatch.setattr(binding_cut, 'latest', binding_cut.Cut(binding_cut.identity(old), 'word', True))
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    binding_health.observe_answer(old, binding_health.before_question(), ending=True)
+    assert binding_cut.held()
+    new.save()
+    async with asyncio.timeout(2):
+        while binding_cut.held():
+            await asyncio.sleep(.01)
     sent = []
 
     async def app(scope, receive, send):
@@ -299,8 +306,122 @@ async def test_new_pairing_after_the_word_is_left_alone(tmp_path, monkeypatch):
     async def send(message):
         sent.append(message)
 
-    await binding_cut.serve(app, {'type': 'websocket'}, None, send, new)
+    await binding_cut.serve(app, {'type': 'websocket'}, None, send)
     assert [m['text'] for m in sent if m['type'] == 'websocket.send'] == [str(i) for i in range(12)]
+
+
+async def _outside_status(direct):
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = dict(type='http', method='GET', path='/', scheme='https', client=('127.0.0.1', 2000),
+                 headers=[(b'host', b'computer.avibe.bot')])
+    if direct:
+        scope[ui_server.DIRECT_INGRESS_SCOPE_KEY] = {'peer': 'fixture'}
+    wrapped = ui_server._DirectIngressLiveHostMiddleware(ui_server._SetupNetworkMiddleware(app))
+    await wrapped(scope, None, send)
+    return messages[0]['status']
+
+
+async def test_automatic_sealing_cannot_lift_a_standing_word(paired, monkeypatch):
+    from vibe import runtime, system_secrets as system
+
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
+    monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
+    binding_health.observe_answer(paired, binding_health.before_question(), ending=True)
+    resolved = binding_health.pairing_epoch
+    lookups = []
+
+    def count(config):
+        if config.remote_access.vibe_cloud.instance_secret_generation:
+            lookups.append(True)
+        return resolved(config)
+
+    monkeypatch.setattr(binding_health, 'pairing_epoch', count)
+    assert system.maintain_config_credentials()
+    sealed = V2Config.load()
+    assert sealed.remote_access.vibe_cloud.has_sealed_credentials()
+    assert [await _outside_status(d) for d in (False, True)] == [503, 503]
+    # Only the reader compares the new spelling with the original real key.
+    async with asyncio.timeout(2):
+        while not lookups:
+            await asyncio.sleep(.01)
+    system.invalidate_remote_access_cache()
+    await asyncio.sleep(1.15)
+    assert len(lookups) == 1
+    assert [await _outside_status(d) for d in (False, True)] == [503, 503]
+    binding_health.observe_answer(sealed, binding_health.before_question(), ending=False)
+    assert [await _outside_status(d) for d in (False, True)] == [200, 200]
+
+
+async def test_gate_never_asks_custody_and_an_unreadable_epoch_cannot_lift(paired, monkeypatch):
+    from tests.test_remote_system_credentials import seal
+    from vibe import system_secrets as system
+
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    sealed = seal(paired)
+    with monkeypatch.context() as guard:
+        guard.setattr(system, 'resolve_remote_access', lambda *_: pytest.fail('ordinary admission opened custody'))
+        assert [await _outside_status(d) for d in (False, True)] == [200, 200]
+    binding_health.observe_answer(sealed, binding_health.before_question(), ending=True)
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as guard:
+        guard.setattr(system, '_unseal', lambda items: [dict(key=i['key'], ok=False, code='avault_unavailable') for i in items])
+        binding_health.observe_answer(sealed, binding_health.before_question(), ending=False)
+        assert binding_cut.held()
+        guard.setattr(system, 'resolve_remote_access', lambda *_: pytest.fail('held admission opened custody'))
+        assert [await _outside_status(d) for d in (False, True)] == [503, 503]
+    system.invalidate_remote_access_cache()
+    binding_health.observe_answer(sealed, binding_health.before_question(), ending=False)
+    assert [await _outside_status(d) for d in (False, True)] == [200, 200]
+
+
+@pytest.mark.parametrize('blocked', [False, True], ids=['five-minute-backoff', 'silent-issuer'])
+async def test_new_pairing_opens_without_waiting_for_the_issuer(tmp_path, monkeypatch, blocked):
+    import threading
+
+    cfg = _pair(tmp_path, monkeypatch)
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    binding_health.observe_answer(cfg, binding_health.before_question(), ending=True)
+    monitor = binding_health.RevisionMonitor()
+    monitor.due(cfg, 0)
+    started, finish = threading.Event(), threading.Event()
+
+    def hang(_):
+        started.set()
+        finish.wait(8)
+        return {'authorization_revision': 3}
+
+    monkeypatch.setattr(binding_health, 'read_revision', hang)
+    monkeypatch.setattr(remote_access, '_device_json_request', lambda *_: pytest.fail('extra poll'))
+    monkeypatch.setattr(remote_access.instance_address, 'note_generation_hint', lambda _: None)
+    if not blocked:
+        monitor.next_probe = remote_access.time.monotonic() + 300
+    task = asyncio.create_task(asyncio.to_thread(remote_access.sync_authorization_revision_once, monitor=monitor))
+    try:
+        if blocked:
+            assert await asyncio.to_thread(started.wait, 3)
+        else:
+            assert (await task)['error'] == 'authorization_revision_deferred'
+        assert binding_cut.held()
+        cfg.remote_access.vibe_cloud.instance_secret = 'different-key-same-id'
+        cfg.save()
+        async with asyncio.timeout(2):
+            while binding_cut.held():
+                await asyncio.sleep(.01)
+        assert not binding_health.member_push_held(cfg)
+        assert started.is_set() is blocked
+    finally:
+        finish.set()
+        await task
 
 
 if __name__ == '__main__':

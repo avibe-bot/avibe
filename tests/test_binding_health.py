@@ -241,12 +241,12 @@ PLAIN = b'{"authorization_revision":3}'
 def test_one_word_cuts_outside_but_not_the_connector(config, issuer, word):
     earlier = health.before_question()
     issuer.poll(0, status=200, body=ENDING) if word == 'ending' else issuer.poll(0)
-    assert binding_cut.held(V2Config.read_network()) and health.member_push_held(config)
+    assert binding_cut.held() and health.member_push_held(config)
     assert issuer.pids == {71} and not issuer.events
     health.observe_answer(config, earlier, ending=False)
-    assert binding_cut.held(config) and health.member_push_held(config)
+    assert binding_cut.held() and health.member_push_held(config)
     issuer.poll(15, status=200, body=PLAIN)
-    assert not binding_cut.held(config) and not health.member_push_held(config)
+    assert not binding_cut.held() and not health.member_push_held(config)
     assert issuer.pids == {71} and not issuer.events and health.rejected_at(config) is None
 
 
@@ -261,11 +261,11 @@ def test_one_word_cuts_outside_but_not_the_connector(config, issuer, word):
 def test_unclear_and_fallback_answers_neither_close_nor_reopen(config, issuer, monkeypatch, status, word, body):
     monkeypatch.setattr(remote, '_device_json_request', lambda *_: json.loads(ENDING))
     issuer.poll(0, word, status=status, body=body)
-    assert not binding_cut.held(config) and not health.member_push_held(config)
+    assert not binding_cut.held() and not health.member_push_held(config)
     issuer.poll(15, status=200, body=ENDING)
     monkeypatch.setattr(remote, '_device_json_request', lambda *_: json.loads(PLAIN))
     issuer.poll(30, word, status=status, body=body)
-    assert binding_cut.held(config) and health.member_push_held(config) and issuer.pids == {71}
+    assert binding_cut.held() and health.member_push_held(config) and issuer.pids == {71}
 
 
 @pytest.mark.parametrize('change', ['migration', 'reset', 'pending', 'unreadable', 'rebind'])

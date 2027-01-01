@@ -1899,7 +1899,7 @@ def test_ra_tq_034_monitor_defers_public_probes_and_recovery_until_binding_retur
         binding_health._set(config, rejected=True)
         assert binding_health.rejected_at(config) is not None
     else:
-        monkeypatch.setattr(binding_cut, 'latest', binding_cut.Cut(binding_cut.identity(config), 'one', True))
+        monkeypatch.setattr(binding_cut, 'latest', binding_cut.Cut(1, True))
     probes, decisions = [], []
     monkeypatch.setattr(remote_access.tunnel_quality.BackgroundRequestPathProbe, 'poll',
                         lambda self, context, url, **kw: probes.append(url))

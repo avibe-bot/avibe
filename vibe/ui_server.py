@@ -4468,7 +4468,7 @@ class _SetupNetworkMiddleware:
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
             # The route checks personal authority; the binding owns the connection.
-            await binding_cut.serve(self.app, scope, receive, send, config)
+            await binding_cut.serve(self.app, scope, receive, send)
             return
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
@@ -4599,12 +4599,13 @@ class _RejectInvalidHostMiddleware:
 app.add_middleware(_RejectInvalidHostMiddleware)
 
 
-def _direct_ingress_binding(host: str) -> V2Config | None:
-    """Return the snapshot that admitted this request, not a second read."""
+def _direct_ingress_host_is_current(host: str) -> bool:
+    """``host`` is this instance's managed hostname and remote access is enabled."""
+
     config = _load_remote_access_config()
-    if config and config.remote_access.vibe_cloud.enabled and _normalized_host(host) == _remote_access_public_host(config):
-        return config
-    return None
+    if config is None or not config.remote_access.vibe_cloud.enabled:
+        return False
+    return _normalized_host(host) == _remote_access_public_host(config)
 
 
 class _DirectIngressLiveHostMiddleware:
@@ -4623,8 +4624,7 @@ class _DirectIngressLiveHostMiddleware:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] in {"http", "websocket"} and scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None:
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
-            config = await ui_liveness.offload(_direct_ingress_binding, host.decode("latin-1"))
-            if config is None:
+            if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
@@ -4637,7 +4637,7 @@ class _DirectIngressLiveHostMiddleware:
                 await response(scope, receive, send)
                 return
             # Denial also stops the transport. No traffic while it winds down.
-            await binding_cut.serve(self.app, scope, receive, send, config)
+            await binding_cut.serve(self.app, scope, receive, send)
             return
         await self.app(scope, receive, send)
 

@@ -586,7 +586,7 @@ async def test_binding_cut_fences_an_open_direct_stream_before_sidecar_shutdown(
         ) as websocket:
             await websocket.send('ping')
             assert await websocket.recv() == 'ping'
-            binding_cut.publish(binding_cut.Cut(binding_cut.identity(avibe_config), 'one', True))
+            binding_cut.publish(True)
             await asyncio.wait_for(websocket.wait_closed(), 1)
             assert websocket.close_code == 1012
         assert (await asyncio.to_thread(_through_ingress, harness, _request('/health', HOSTNAME)))[0] == 503

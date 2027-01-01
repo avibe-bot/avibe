@@ -8,69 +8,49 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-from vibe.account_session_revoke import pairing_epoch_for_identity
-
-
-def identity(config) -> str | None:
-    """Identify an already admitted snapshot without opening sealed credentials."""
-    try:
-        cloud = config.remote_access.vibe_cloud
-        generation = cloud.instance_secret_generation
-        if generation:
-            return pairing_epoch_for_identity(cloud.backend_url, cloud.instance_id,
-                                              [cloud.instance_secret_ref, generation])
-        return pairing_epoch_for_identity(cloud.backend_url, cloud.instance_id, cloud.instance_secret)
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
 @dataclass(frozen=True)
 class Cut:
-    binding: str
-    token: str
+    counter: int
     active: bool
 
 
-# Immutable snapshots: a connection that missed a brief cut must still end.
+# The reader owns pairing identity. The gate knows only whether the door is
+# closed and whether it closed, even briefly, since a connection was admitted.
 latest: Cut | None = None
 
 
-def held(config) -> bool:
+def held() -> bool:
     cut = latest
-    return bool(cut and cut.active and cut.binding and cut.binding == identity(config))
+    return cut is not None and cut.active
 
 
-def publish(cut: Cut) -> None:
-    """Called by the polling thread under the pairing lock. Never wait for teardown."""
+def publish(active: bool) -> Cut:
+    """Called by the reader under the pairing lock. Never wait for teardown."""
     global latest
-    previous, latest = latest, cut
-    if previous is None or (previous.binding, previous.active) != (cut.binding, cut.active):
+    previous = latest
+    counter = previous.counter if previous else 0
+    latest = cut = Cut(counter + int(active), active)
+    if previous is None or previous.active != active:
         from vibe.direct_lifecycle import active_lifecycle
         owner = active_lifecycle()
         if owner is not None:
             owner.binding_changed(cut)
+    return cut
 
 
-async def serve(app, scope, receive, send, config):
-    binding = identity(config)
-    if binding is None:
-        await app(scope, receive, send)
-        return
+async def serve(app, scope, receive, send):
     admitted = latest
+    counter = admitted.counter if admitted else 0
     owner = asyncio.current_task()
     websocket = scope['type'] == 'websocket'
     started = None
-    finished = revoked = False
+    finished = False
+    revoked = bool(admitted and admitted.active)
 
     def check():
         nonlocal revoked
         cut = latest
-        # Whatever came in before the word ends by it, under whatever name: moving the keys into the sealed
-        # store renames this same pairing while its connections stay open.
-        # An old word cannot close a new pairing: it is published only under the config lock
-        # while the same pairing is still current.
-        newer = cut is not admitted
-        if revoked or (cut and (cut.active and newer or cut.binding == binding and (cut.active or newer))):
+        if revoked or (cut and (cut.active or cut.counter != counter)):
             if not revoked:
                 revoked = True
                 if asyncio.current_task() is not owner:
