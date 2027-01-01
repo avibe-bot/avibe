@@ -1177,7 +1177,7 @@ def _who(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, An
     elif "doing" in facts:
         line = facts["doing"]
     elif not _writes_before(conn, session_id, turn_id):
-        line = ""  # What ``vibe who set`` said before its first slip is older than all it says now (Product, 2026-12-29).
+        line = ""  # What ``vibe who set``, gone since, said before its first slip is older than all it says now (Product, 2026-12-29).
     else:
         return
     line = "".join(c for c in line if c.isprintable()).strip()

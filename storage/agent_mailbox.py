@@ -13,7 +13,6 @@ from storage import background_turn_runs as runs, message_deliveries as deliveri
 from storage.agent_session_rows import reserve_write_lock
 from storage.delivery_states import policy_for
 from storage.message_deliveries import _utc_instant
-from storage.message_when import message_when
 
 READ_BUDGET = 16 * 1024
 _MONTH = timedelta(days=30)
@@ -62,10 +61,7 @@ def keep_message(conn: Connection, sender: str, receiver: str, body: str, *, ans
         conn.exec_driver_sql('INSERT INTO agent_message_bodies(number,body) VALUES (?,?)', (number, body))
     except SQLAlchemyError:
         raise RuntimeError('message_body_write_failed') from None  # never log SQL parameters
-    response = dict(ok=True, number=number, kept=True)
-    if line := message_when(conn, number):
-        response['when'] = line
-    return response
+    return dict(ok=True, number=number, kept=True)
 
 
 def _erase(conn, where, params, now, state='not_delivered'):

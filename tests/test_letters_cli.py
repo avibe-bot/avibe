@@ -978,7 +978,10 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
         parser.parse_args(["who", "--help"])
     assert off_exit.value.code == 0
     off_out = capsys.readouterr().out
-    assert "{set}" in off_out and "Propose a friend" not in off_out
+    assert "{" not in off_out and "Propose a friend" not in off_out
+    with pytest.raises(SystemExit) as behind_an_address:
+        parser.parse_args(["who", "sesr3l8q5w2n7", "--help"])
+    assert behind_an_address.value.code == 0 and capsys.readouterr().out == off_out
 
     with pytest.raises(SystemExit) as off_err:
         parser.parse_args(["who", "--bot"])
@@ -1122,9 +1125,6 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "       vibe who ADDRESS [--label WORD] [--unlabel WORD] [--json]\n\n"
             "ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER\n"
             "drops the number.\n\n"
-            "positional arguments:\n"
-            "  {set}\n"
-            "    set            Write this Session's own line\n\n"
             "options:\n"
             "  -h, --help       show this help message and exit\n"
             "  --all            Without an address: also list Bots and Sessions live or\n"
@@ -1469,8 +1469,8 @@ def test_shared_parser_two_threads_isolate_mailbox_help_and_errors(homes):  # no
             help_text = out.getvalue()
             assert err.getvalue() == ""
             assert ("Propose a friend" in help_text) is expect_letters
-            assert ("{set,add,remove}" in help_text) is expect_letters
-            assert ("{set}" in help_text) is (not expect_letters)
+            assert ("{add,remove}" in help_text) is expect_letters
+            assert ("{" in help_text) is expect_letters
 
             with cli._capture_parser_io(caller_env=env) as (out, err):
                 try:

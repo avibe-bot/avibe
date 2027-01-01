@@ -16,8 +16,9 @@
 //   quiet          the box: three senders, three reasons
 //   quiet-letter   one letter in it: nobody asked for it, so adding and blocking weigh the same
 //   entry          someone outside: who it is, who of his writes with it, when; address, mail key, date
-//   partner        a partner: what it is doing now and what may interrupt it, in its own words (the lines
-//                  it writes with `vibe who set` and `vibe who set --when`), and whom outside it writes with
+//   partner        a partner: what it is doing now (out of its closing slip) and what may interrupt it, in its
+//                  own words, and whom outside it writes with. Where the second would come from is open: the
+//                  command that wrote it, `vibe who set --when`, is gone since 2027-01-01
 //   partner-first  a partner that has written nothing about itself yet
 //   add            adding by hand
 //   desktop        the list, with the opened entry beside it
