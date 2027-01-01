@@ -312,7 +312,7 @@ async def test_managed_stop_uses_the_observed_apple_shell_only(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['continue', 'changed', 'stop', 'unreadable', 'shutdown_error', 'shutdown_no_emit'])
+@pytest.mark.parametrize('case', ['continue', 'descending_ids', 'changed', 'stop', 'unreadable', 'shutdown_error', 'shutdown_no_emit'])
 async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_path, monkeypatch, case):
     # Recovery dispatch above doesn't reach the wire: reusing a Delivery's ID
     # there could overwrite its user message, and a missing session could fork.
@@ -338,6 +338,18 @@ async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_p
         dict(info=dict(role='assistant', id='msg_tool', parentID=uid, sessionID=session, finish='tool-calls'),
              parts=[dict(type='tool', tool='bash', callID='call', state=dict(status='running', input={'command': 'sleep 70'}))]),
     ])
+    if case == 'descending_ids':
+        # A first prompt cannot expose the legacy clock check mistaking a
+        # smaller, later attempt ID for wrapped history and refusing to resume.
+        history = server.list_messages.return_value
+        earlier = 'msg_' + 'e' * 32
+        history[0]['info']['time'] = {'created': 1_800_000_002_000}
+        history[:0] = [
+            dict(info=dict(role='user', id=earlier, sessionID=session, time={'created': 1_800_000_000_000}),
+                 parts=[dict(type='text', id='prt_' + 'e' * 32)]),
+            dict(info=dict(role='assistant', id='msg_done', parentID=earlier, sessionID=session, finish='stop'),
+                 parts=[dict(type='text', text='done')]),
+        ]
     if case == 'unreadable':
         server.list_messages.side_effect = OSError
     server.get_session_status = AsyncMock(return_value=None)
@@ -368,7 +380,7 @@ async def test_only_new_fact_in_pinned_native_conversation(isolated_state, tmp_p
         agent._poll_loop.run_prompt_poll.side_effect = teardown
     await agent.handle_message(request)
     agent._session_manager.get_or_create_session_id.assert_not_awaited()
-    if case == 'continue' or case.startswith('shutdown_'):
+    if case in ('continue', 'descending_ids') or case.startswith('shutdown_'):
         assert bool(agent.sessions.get_active_poll(session)) == case.startswith('shutdown_')
         fence.assert_awaited_once()
         server.prompt_async.assert_awaited_once()
