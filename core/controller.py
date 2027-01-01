@@ -565,7 +565,9 @@ class Controller:
             self.model_hub_service.migration_guard = self.backend_restart_coordinator.migration_guard
             self.model_hub_service.migration_reconcile_auth = self.backend_restart_coordinator.reconcile_migration_auth
             self.model_hub_service.on_verified_route_inference = self.session_turns.record_verified_outage_recovery
-            self.model_hub_service.only_waits_for_the_engine = lambda: all(waits_for_the_engine(self).values())
+            self.model_hub_service.only_waits_for_the_engine = lambda: (
+                not self.scheduled_task_service.commands_running and all(waits_for_the_engine(self).values())
+            )
         self.backend_restart_coordinator.restore_migration_blocks()
 
         self.vibe_agent_store = VibeAgentStore()
