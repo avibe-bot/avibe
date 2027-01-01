@@ -18,21 +18,25 @@ from tests.test_delegation_safety_net import _accept, harness  # noqa: F401
 from tests.test_quota_callers import accept, callers, finish  # noqa: F401
 
 
-def _steers(h, *, last_unanswered=True, delegated=False, unanswered_first=False):
+def _steers(h, *, last_unanswered=True, delegated=False, unanswered_first=False, all_callbacks=False):
     transcript = asked(h)
     runs = []
     for n in range(5 if last_unanswered else 4):
-        if n == 2:
+        if n == 2 and not all_callbacks:
             run = TaskExecutionRequest(id='fire', request_type='scheduled', session_key='avibe::project::sesB',
                                        session_policy='existing', session_id=SID, agent_backend='vibey',
                                        source_kind='scheduler', prompt='scheduled report',
                                        metadata={'created_by': {'caller': {'session_id': SID}}})
             h.requests.enqueue(run)
         else:
+            sender = ('sesA', 'sesC', 'ses_main', 'sesD', 'sesA' if unanswered_first else 'sesC')[n]
+            callback = sender if n == 0 or all_callbacks else None
+            metadata = {'callback_mode': 'failure'} if callback else {}
+            if all_callbacks and n:
+                metadata['no_reply'] = True
             run = h.requests.enqueue_agent_run(
                 message=f'letter {n}', session_id=SID, session_policy='existing', agent_backend='vibey',
-                source_kind='agent', source_actor=('sesA', 'sesC', None, 'sesD', 'sesA' if unanswered_first else 'sesC')[n],
-                callback_session_id='sesA' if n == 0 else None, metadata={'callback_mode': 'failure'} if n == 0 else {},
+                source_kind='agent', source_actor=sender, callback_session_id=callback, metadata=metadata,
             )
         spec = {'task_trigger_kind': run.request_type, 'task_execution_id': run.id,
                 'source_kind': run.source_kind, 'source_actor': run.source_actor}
@@ -111,10 +115,12 @@ def test_a_same_sender_replay_cannot_swallow_the_continuation(callers, compact):
         assert store.get_turn(conn, claim(h, conn))['dispatch_text'] == 'letter 4\n\n---\n\nletter 0'
 
 
-@pytest.mark.parametrize('ending', [('refusal',), ('overloaded', 'safety'), ('overloaded', 'completed')])
-def test_only_a_waiter_hears_of_a_spent_continuation(callers, ending):
+@pytest.mark.parametrize('ending,all_callbacks', [
+    (('refusal',), False), (('refusal',), True), (('overloaded', 'safety'), True), (('overloaded', 'completed'), True),
+])
+def test_only_a_waiter_hears_of_a_spent_continuation(callers, ending, all_callbacks):
     h = callers
-    transcript, runs = _steers(h, last_unanswered=False)
+    transcript, runs = _steers(h, last_unanswered=False, all_callbacks=all_callbacks)
     assert _fail(h, 'asked', 'invalid_request')
     for kind in ending:
         turn = _take(h, transcript, runs, FACT)
@@ -125,6 +131,9 @@ def test_only_a_waiter_hears_of_a_spent_continuation(callers, ending):
             assert not _fail(h, turn, kind)
     for _ in range(2):
         h.gate._reconcile_terminal_agent_runs()
+    asyncio.run(h.service._drain_callbacks())
+    asyncio.run(h.gate.recover_durable_delivery_state(SID, service_restart=True))
+    asyncio.run(h.service._drain_callbacks())
     success = ending[-1] == 'completed'
     inputs = [e.message.content[-1].text for e in asyncio.run(transcript.load_for_run(SID)).entries if e.kind == 'input']
     assert inputs == ['Which project?', *(r.prompt for r in runs), FACT]
@@ -137,6 +146,8 @@ def test_only_a_waiter_hears_of_a_spent_continuation(callers, ending):
     if not success:
         assert json.loads(notices[0]['metadata_json'])['turn_carry_run_ids'] == [runs[0].id]
         assert h.requests.get_run(runs[0].id)['callback_run_id'] == notices[0]['id']
+        if all_callbacks:
+            assert [h.requests.get_run(r.id)['callback_status'] for r in runs] == ['sent', 'skipped', 'skipped', 'skipped']
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='SIGKILL')
