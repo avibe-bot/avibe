@@ -1459,6 +1459,53 @@ async def _arrival(method, *, peer=CLIENT_ENDPOINT, ua=b"AvibeiOS/56.1 private",
     assert reached == [scope]
 
 
+def test_first_write_names_the_request_by_its_routes_template_and_nothing_else(first_write):
+    rv, clock, lines = first_write
+    head = "direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=-1 word=none word_before_write_ms=-1"
+    asked = []
+
+    def named(value):
+        def route():
+            asked.append(value)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return route
+
+    # A template as the code declares it is logged as it is; the name is asked once, for the first write only.
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/vault/secrets/{name}/signing-policy"))
+    rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/second"))
+    assert lines() == [f"{head} before_yes=yes route=/api/vault/secrets/{{name}}/signing-policy"]
+    assert asked == ["/api/vault/secrets/{name}/signing-policy"]
+    # Anything that could carry an address, a value or a second line is one fixed word.
+    for ordinal, bad in enumerate(("/api/x?token=abc", "/api/a b", "/api/a\nforged=1", "", "x" * 121, 7, None,
+                                   RuntimeError("no router")), start=2):
+        rv.observe_path(CLIENT_ENDPOINT, 1, ordinal, "open", None)
+        rv.observe_path(CLIENT_ENDPOINT, 1, ordinal - 1, "close", None)
+        rv.note_write(CLIENT_ENDPOINT, "ios", named(bad))
+        assert lines()[-1].endswith(" route=other"), lines()[-1]
+    # Without a namer the line is as it was.
+    rv.observe_path(f"{9:064x}", 1, 1, "open", None)
+    rv.note_write(f"{9:064x}", "ios")
+    assert " route=" not in lines()[-1]
+
+
+def test_the_declared_route_template_never_repeats_what_was_asked_for():
+    from vibe.ui_server import _declared_route_template
+
+    def scope(method, path):
+        return {"type": "http", "method": method, "path": path, "root_path": "", "headers": []}
+
+    secret = "s3cr3t-name-0123456789"
+    assert (_declared_route_template(scope("POST", f"/api/vault/secrets/{secret}/signing-policy"))
+            == "/api/vault/secrets/{name}/signing-policy")
+    assert _declared_route_template(scope("POST", "/api/direct/rendezvous")) == "/api/direct/rendezvous"
+    assert _declared_route_template(scope("POST", f"/nothing/{secret}")) == "none"
+    for method, path in (("POST", f"/api/vault/secrets/{secret}/signing-policy"), ("PUT", f"/nothing/{secret}")):
+        assert secret not in _declared_route_template(scope(method, path))
+
+
 async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_write):
     rv, clock, lines = first_write
     await _arrival("POST")  # no open yet
@@ -1475,8 +1522,9 @@ async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_
     clock.now = 180
     await _arrival("POST")
     await _arrival("PUT")
+    # Through the ingress the line names the request by its route's template; `/private` has none.
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=180 asked_before_open_ms=-1 "
-                       "word=yes word_before_write_ms=80 before_yes=no"]
+                       "word=yes word_before_write_ms=80 before_yes=no route=none"]
 
 
 async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(first_write, instance):
@@ -1501,9 +1549,9 @@ async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(f
     await _arrival("POST")
     assert lines() == [
         "direct first_write client=desktop link=asked after_open_ms=0 asked_before_open_ms=200 "
-        "word=none word_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na route=none",
         "direct first_write client=web link=memory after_open_ms=5 asked_before_open_ms=30000 "
-        "word=none word_before_write_ms=-1 before_yes=yes",
+        "word=none word_before_write_ms=-1 before_yes=yes route=none",
     ]
 
 

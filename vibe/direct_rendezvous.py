@@ -693,6 +693,8 @@ PUBLIC_TRIAL = "public-trial-v1"
 PUBLIC_TRIAL_RELAYS = frozenset(f"https://{region}-1.relay.n0.iroh.link./" for region in ("use1", "usw1", "euc1", "aps1"))
 
 AdmissionListener = Callable[[str, int, int], None]
+# A route's template as the code declares it (``/api/sessions/{session_id}/read``), or one fixed word.
+_ROUTE_NAME = re.compile(r"[A-Za-z0-9_/{}.:\-]{1,120}")
 # V2 observers refresh unchanged paths at least every five seconds.
 _PATH_MAX_AGE = 10.0
 
@@ -1224,14 +1226,26 @@ class DirectRendezvous:
         with self._lock:
             self._first_writes.confirmed()
 
-    def note_write(self, peer: str, client: str) -> None:
+    def note_write(self, peer: str, client: str, route: Callable[[], str] | None = None) -> None:
+        """Log a link's first write. ``route`` names the request, asked only for that one.
+
+        It is called after the lock is given back: under the lock nothing but memory.
+        Its answer is logged only as a route's own fixed template, never an address or a value.
+        """
         with self._lock:
             sample = self._first_writes.take(peer)
         if sample is not None:
+            name = ""
+            if route is not None:
+                try:
+                    found = route()
+                except Exception:
+                    found = "other"
+                name = " route=" + (found if isinstance(found, str) and _ROUTE_NAME.fullmatch(found) else "other")
             logger.info(
                 "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
-                "word=%s word_before_write_ms=%d before_yes=%s",
-                client if client in ("ios", "desktop") else "web", *sample,
+                "word=%s word_before_write_ms=%d before_yes=%s%s",
+                client if client in ("ios", "desktop") else "web", *sample, name,
             )
 
     def clear_paths(self, *, publisher: object | None = None) -> None:
