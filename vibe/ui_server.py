@@ -4636,6 +4636,14 @@ class _DirectIngressLiveHostMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] in {"http", "websocket"} and scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None:
+            if scope["type"] == "http" and scope.get("method", "GET") not in {"GET", "HEAD", "OPTIONS"}:
+                # Count arrival, not authorization or the route's eventual result.
+                with suppress(Exception):
+                    from vibe.direct_rendezvous import rendezvous
+
+                    ua = next((v for k, v in scope.get("headers") or () if k == b"user-agent"), b"")
+                    client = direct_path_use.client_from_user_agent(ua.decode("latin-1")) or "web"
+                    rendezvous.note_write(scope[DIRECT_INGRESS_SCOPE_KEY]["peer"], client)
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
             if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
@@ -10255,6 +10263,9 @@ def direct_confirm():
         response.status_code = 503
     else:
         response = jsonify({"current": current})
+        if current:
+            with suppress(Exception):
+                rendezvous_state.rendezvous.note_public_yes()
     response.headers["Cache-Control"] = "no-store"
     return response
 

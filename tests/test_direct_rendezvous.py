@@ -1367,6 +1367,171 @@ def test_nobody_elses_asking_costs_an_answer_and_each_address_has_its_own_budget
     assert ask(one, wrong).get_json() == {"current": False}
 
 
+@pytest.fixture
+def first_write(instance, caplog, monkeypatch):
+    _, rv = instance
+    rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    clock = _Clock()
+    clock.now = 0
+    monkeypatch.setattr(direct_rendezvous, "monotonic_ns", lambda: clock.now * 1_000_000)
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    return rv, clock, lambda: [m for m in caplog.messages if m.startswith("direct first_write ")]
+
+
+async def _arrival(method, *, peer=CLIENT_ENDPOINT, ua=b"AvibeiOS/56.1 private", direct=True):
+    from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+    from vibe.ui_server import _DirectIngressLiveHostMiddleware
+
+    scope = {"type": "websocket" if method == "WS" else "http", "method": method, "path": "/private",
+             "headers": [(b"host", b"alex.avibe.bot"), (b"user-agent", ua)]}
+    if direct:
+        scope[DIRECT_INGRESS_SCOPE_KEY] = {"peer": peer}
+    reached = []
+
+    async def inner(request, receive, send):
+        reached.append(request)
+
+    await _DirectIngressLiveHostMiddleware(inner)(scope, None, None)
+    assert reached == [scope]
+
+
+async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_write):
+    rv, clock, lines = first_write
+    await _arrival("POST")  # no open yet
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    await _arrival("POST", direct=False)
+    for method in ("GET", "HEAD", "OPTIONS", "WS"):
+        await _arrival(method)
+    assert not lines()
+    clock.now = 100
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 150
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "change", None)
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 180
+    await _arrival("POST")
+    await _arrival("PUT")
+    assert lines() == ["direct first_write client=ios link=memory after_open_ms=180 asked_before_open_ms=-1 "
+                       "yes_before_write_ms=80 before_yes=no"]
+
+
+async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(first_write, instance):
+    config, rv = instance
+    _, clock, lines = first_write
+    assert _post(_signed_in(config), _body()).get_json()["status"] == "ready"
+    clock.now = 200
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    await _arrival("PATCH", ua=b"AvibeDesktop/3")
+    clock.now = 300
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 400
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "close", None)
+    clock.now = 30_000
+    _offer(rv, "d" * 64)
+    rv.observe_path(CLIENT_ENDPOINT, 1, 2, "open", None)
+    assert _confirm(app.test_client(), CLIENT_ENDPOINT).get_json() == {"current": False}
+    clock.now = 30_005
+    await _arrival("DELETE", ua=b"private")
+    clock.now = 30_010
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    await _arrival("POST")
+    assert lines() == [
+        "direct first_write client=desktop link=asked after_open_ms=0 asked_before_open_ms=200 "
+        "yes_before_write_ms=-1 before_yes=na",
+        "direct first_write client=web link=memory after_open_ms=5 asked_before_open_ms=30000 "
+        "yes_before_write_ms=-1 before_yes=yes",
+    ]
+
+
+def test_first_write_counts_a_yes_before_open_but_not_a_renewal_or_a_later_offer(first_write):
+    from tests.test_direct_lasting_admission import _ask, _proven, _verdict
+
+    rv, clock, lines = first_write
+    _proven(rv)
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    clock.now = 10
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "close", None)
+    clock.now = 20
+    assert rv.renew_lasting(_verdict(rv, True)) == (1, 0, 0)
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 70
+    rv.observe_path(CLIENT_ENDPOINT, 1, 2, "open", None)
+    clock.now = 80
+    _ask(rv)
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    assert lines() == ["direct first_write client=ios link=memory after_open_ms=10 asked_before_open_ms=70 "
+                       "yes_before_write_ms=60 before_yes=no"]
+
+
+def test_first_write_consumes_ambiguous_links_together_and_forgets_closed_links(first_write):
+    rv, clock, lines = first_write
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    rv.observe_path(CLIENT_ENDPOINT, 1, 2, "open", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "close", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    rv.observe_path(CLIENT_ENDPOINT, 1, 2, "close", None)
+    clock.now = 1
+    _offer(rv)
+    clock.now = 3
+    rv.observe_path(CLIENT_ENDPOINT, 1, 3, "open", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    rv.observe_path(CLIENT_ENDPOINT, 1, 4, "open", None)
+    rv.clear_paths()
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    assert lines() == [
+        "direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
+        "yes_before_write_ms=-1 before_yes=na",
+        "direct first_write client=ios link=asked after_open_ms=0 asked_before_open_ms=2 "
+        "yes_before_write_ms=-1 before_yes=na",
+    ]
+
+
+def test_first_write_without_a_close_counts_only_a_recent_offer_and_yeses_since_open(first_write):
+    rv, clock, lines = first_write
+    _offer(rv)
+    clock.now = 300_000
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now += 1
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=300001 "
+                       "yes_before_write_ms=-1 before_yes=yes"]
+
+
+async def test_a_failed_first_write_diagnostic_changes_no_answer(first_write, monkeypatch):
+    rv, _, lines = first_write
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+
+    def broken_clock():
+        raise RuntimeError("diagnostic unavailable")
+
+    monkeypatch.setattr(direct_rendezvous, "monotonic_ns", broken_clock)
+    await _arrival("POST")
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    assert _offer(rv)["status"] == "ready"
+    assert not lines()
+
+
+def test_first_write_never_treats_eviction_as_proof_of_memory(first_write):
+    rv, clock, lines = first_write
+    for i in range(65):
+        rv.observe_path(f"{i:064x}", 1, i, "open", None)
+    rv.note_write("0" * 64, "ios")
+    assert not lines()
+    rv.note_write(f"{1:064x}", "ios")
+    assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=-1 "
+                       "yes_before_write_ms=-1 before_yes=yes"]
+    rv.clear_paths()
+    for i in range(257):
+        _offer(rv, f"{i:064x}")
+    clock.now = 1
+    rv.observe_path("0" * 64, 1, 100, "open", None)
+    rv.note_write("0" * 64, "ios")
+    assert lines()[1:] == ["direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
+                           "yes_before_write_ms=-1 before_yes=na"]
+
+
 def test_a_ready_answer_names_the_sign_in_by_an_opaque_tag(instance):
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
