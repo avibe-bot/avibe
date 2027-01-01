@@ -62,10 +62,14 @@ def _failure(exc: Exception, *, socket_read=False) -> _Origin:
         code = getattr(exc, 'winerror', None)
         if exc.errno in _RESOURCE_ERRORS or code in {4, 8, 14, 1450, 1455, 10024, 10035, 10055}:
             return _Origin.RETRY
-        if socket_read and (isinstance(exc, ConnectionError) or exc.errno in _SOCKET_CLOSED
-                            or code in {6, 10009, 10038, 10052, 10053, 10054, 10057, 10058, 10060}):
+        if socket_read and _socket_closed(exc):
             return _Origin.RETRY
     return _Origin.UNAVAILABLE
+
+
+def _socket_closed(exc: Exception) -> bool:
+    return isinstance(exc, OSError) and (isinstance(exc, ConnectionError) or exc.errno in _SOCKET_CLOSED or getattr(
+        exc, 'winerror', None) in {6, 10009, 10038, 10052, 10053, 10054, 10057, 10058, 10060})
 
 
 def _endpoint(pair):
@@ -669,6 +673,17 @@ async def check(scope, *, challenge=False) -> bool:
     if not challenge and _probe(scope):
         return True
     return (await _inspect(scope)).local
+
+
+def hung_up(scope) -> bool:
+    """Whether the other end of this connection has left, as our own side of it shows. What cannot be read is no."""
+    sock = getattr(scope.get('state', {}).get(_KEY), 'sock', None)
+    if sock is None:
+        return False
+    try:
+        return not _connected(sock)
+    except Exception as exc:
+        return _socket_closed(exc)
 
 
 def allowed(scope) -> bool:

@@ -716,15 +716,16 @@ scenarios:
     supporting_tests:
       - tests/test_remote_sign_in_again.py
   - id: AUTH-SETUP-968
-    name: A page on the computer binds it into an organisation, and only the browser that began it brings the key
+    name: A page on the computer binds it into an organisation for the person at it, and only the browser that began it brings the key
     status: covered
     kind: authorization
     layer: scenario
     backend: personal-claims
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_page_on_the_computer_binds_it_into_an_organisation
-    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
+    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. A program that Avibe started gets neither a beginning nor the question of taking the binding away. Only avibe.bot is a peer; the choice itself is made there and tested there.
     supporting_tests:
       - tests/test_page_claim.py
+      - tests/test_page_binding_caller.py
   - id: AUTH-SETUP-971
     name: A bound computer signs in again at its terminal for new credentials of the same Avibe, or stays as it is
     status: covered
