@@ -289,9 +289,9 @@ def _posix_process_group_has_other_members(identity_anchor_pid: int | None = Non
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
-        processes = psutil.process_iter(["pid"])
-        for process in processes:
-            pid = process.info.get("pid")
+        # Every supervisor checks its group on exit. Avoid building a Process
+        # for every PID on the machine in every waiter during a restart.
+        for pid in psutil.pids():
             if (
                 not isinstance(pid, int)
                 or isinstance(pid, bool)

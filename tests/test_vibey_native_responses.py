@@ -76,7 +76,7 @@ async def test_adapter_uses_only_committed_parent_across_real_turn_admissions(en
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["idle", "context_edit", "compaction"])
+@pytest.mark.parametrize("boundary", ["idle", "context_edit", "compaction", "compaction over http"])
 async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine, tmp_path, monkeypatch, boundary):
     from storage.agent_transcript import SQLiteTranscriptStore
     from core.handlers.model_hub.adapter import RawOutcomeKind
@@ -113,10 +113,16 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
                 # The loop composes/stages context *after* resolving the hop. The old parent
                 # must not survive this real transcript event; the Turn still owns its full input.
                 await SQLiteTranscriptStore(engine).append_payload(
-                    "ses_idle", boundary, {"version": 1}, turn_id="turn_after_idle"
+                    "ses_idle", boundary.removesuffix(" over http"), {"version": 1}, turn_id="turn_after_idle"
                 )
+            if boundary == "compaction over http":
+                # The model writes the summary itself, in requests of the same Session on the hop that is resolved already.
+                for _round in range(2):
+                    summary = replace(req, endpoint=selection_from_hop(second).endpoint, thread_observation=None)
+                    assert isinstance((await _events(adapter, summary))[-1], Done)
+                calls.clear()
             observation = ThreadObservation("ses_idle")
-            if boundary == "compaction":
+            if boundary.startswith("compaction"):
                 # The newly composed full history need not even be an append to the old body.
                 messages = (UserMessage((TextBlock("compacted context: violet"),)),)
                 expected_text = ["compacted context: violet"]
@@ -127,7 +133,7 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
                           thread_observation=observation, messages=messages)
             terminal = (await _events(adapter, req))[-1]
             assert isinstance(terminal, Done), terminal
-            first_mode = "create" if boundary == "compaction" else "continue"
+            first_mode = "create" if boundary.startswith("compaction") else "continue"
             assert [a["mode"] for a in observation.attempts] == [first_mode, "direct_full"]
             assert [a["input_items"] for a in observation.attempts] == [1, len(messages)]
             assert len(calls) == len(hub.sockets) == len(hub.frames) == 1
@@ -137,6 +143,217 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
             assert [item["content"][0]["text"] for item in body["input"]] == expected_text
         finally:
             await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["resolved", "body read", "dialled", "ready", "before the write", "written", "answering"])
+async def test_an_ordinary_request_of_the_session_never_ends_its_turn(engine, tmp_path, monkeypatch, moment):
+    """A summary, a title, a side question: whenever it comes, the Turn has its answer, at the latest by asking again."""
+    from core.handlers.model_hub import native_gateway
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    asked = []
+    async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub, httpx.AsyncClient() as side:
+        async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+            if on_admitted:
+                on_admitted()
+            asked.append(request["input"][0]["content"][0]["text"])
+            return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), (
+                b'data: {"type":"response.completed","response":{"id":"resp_http","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"full answer"}]}],"usage":{"input_tokens":2,"output_tokens":2}}}\n\n',
+            ))
+
+        monkeypatch.setattr(hub.service.adapter, "invoke", ordinary)
+        context = claim(engine, "ses_side", "turn_side")
+        hop = await launch(hub, context)
+        accept(engine, "turn_side")
+
+        side_requests = []
+
+        async def interrupts():
+            if not side_requests:  # A task of its own: the native call that it cuts off must not take it along.
+                side_requests.append(asyncio.create_task(side_request()))
+                await asyncio.shield(side_requests[0])
+
+        async def side_request():
+            body = {"model": hop["runtime_model"], "stream": True, "store": False,
+                    "input": [{"role": "user", "content": [{"type": "input_text", "text": "side"}]}]}
+            reply = await side.post(hop["base_url"] + "/responses", json=body, headers={
+                **hop["request_headers"], "Authorization": "Bearer " + hop["token"],
+            })
+            assert reply.status_code == 200, reply.text
+
+        def around(owner, name, *, after):
+            step = getattr(owner, name)
+
+            async def call(*args, **more):
+                if not after:
+                    await interrupts()
+                done = await step(*args, **more)
+                if after:
+                    await interrupts()
+                return done
+
+            monkeypatch.setattr(owner, name, call)
+
+        if moment == "body read":
+            read = native_gateway.run_owned_in_thread
+
+            async def reading(function, *args, **more):
+                done = await read(function, *args, **more)
+                if function is native_gateway._request:
+                    await interrupts()
+                return done
+
+            monkeypatch.setattr(native_gateway, "run_owned_in_thread", reading)
+        elif moment == "dialled":
+            around(wire, "dial", after=True)
+        elif moment == "ready":
+            around(wire, "negotiate", after=True)
+        elif moment in ("before the write", "written"):
+            around(wire, "submit", after=moment == "written")
+        elif moment == "answering":
+            observe = wire.observe
+
+            async def observing(work, event_id, ready, parent, emit, check, **more):
+                async def shown(event):
+                    await emit(event)
+                    await interrupts()
+
+                return await observe(work, event_id, ready, parent, shown, check, **more)
+
+            monkeypatch.setattr(wire, "observe", observing)
+        else:
+            await interrupts()
+        adapter = OpenAIResponsesAdapter(gateway=True)
+        base = replace(_request("openai_responses"), messages=(UserMessage((TextBlock("main"),)),))
+        try:
+            for retry in (False, True):
+                if retry:  # The loop resolves again before each further attempt.
+                    hop = await launch(hub, context)
+                last = (await _events(adapter, replace(
+                    base, endpoint=selection_from_hop(hop).endpoint,
+                    thread_observation=ThreadObservation("ses_side", ordinary_retry=retry),
+                )))[-1]
+                if isinstance(last, Done):
+                    break
+                assert (last.kind, last.retryable or last.continuable) == ("network", True), last
+        finally:
+            await adapter.aclose()
+        await asyncio.gather(*side_requests)
+        assert isinstance(last, Done), last
+        assert "side" in asked and asked.count("main") <= 1 and len(hub.frames) <= 1
+        if moment in ("resolved", "body read"):
+            assert not retry  # A compaction can outlast the time for retries, so a stale grant needs none.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_the_loop_compacts_in_the_middle_of_a_turn_and_goes_on(engine, tmp_path, monkeypatch, succeeds):
+    """The real loop: a step has its hop, then compacts for longer than a retry may wait, then sends."""
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.agent_core.agent import test_compaction as compaction
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+
+    def reply(response_id, output):
+        return {"type": "response.completed", "response": {
+            "id": response_id, "status": "completed", "output": output, "usage": {"input_tokens": 3, "output_tokens": 1}}}
+
+    def said(words):
+        return [{"type": "message", "content": [{"type": "output_text", "text": words}]}]
+
+    over_http, reads = [], []
+    summary = compaction.CHECKPOINT if succeeds else "no block"
+
+    async def peer(sock, event):
+        reads.append(event)
+        if len(reads) > 3:  # The request behind the third read crosses the threshold.
+            await sock.close()
+            return True
+        output = [{"type": "function_call", "id": f"fc_{len(reads)}", "call_id": f"call_{len(reads)}", "name": "read",
+                   "arguments": json.dumps({"path": f"f{len(reads)}"})}]
+        await sock.send(json.dumps({"type": "native.event", "event_id": event, "event": {
+            "type": "response.output_item.added", "output_index": 0, "item": {**output[0], "arguments": ""}}}))
+        await sock.send(json.dumps({"type": "native.event", "event_id": event, "event": {
+            "type": "response.output_item.done", "output_index": 0, "item": output[0]}}))
+        return False  # The fixture completes and commits it.
+
+    async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+        if on_admitted:
+            on_admitted()
+        compacts = "<context-checkpoint-request>" in json.dumps(request["input"][-1])
+        over_http.append("summary" if compacts else "main")
+        if compacts:
+            later[0] += 130  # ``RetryPolicy`` counts from before the compaction and ends after 120 s.
+        words = summary if compacts else "done"
+        shown = ({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg"}},
+                 {"type": "response.output_text.delta", "output_index": 0, "delta": words},
+                 reply(f"http_{len(over_http)}", said(words)))
+        return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id),
+                                tuple(b"data: " + json.dumps(event).encode() + b"\n\n" for event in shown))
+
+    later, clock = [0.0], time.monotonic
+    async with fixture_hub(tmp_path, monkeypatch, mode=peer) as hub:
+        monkeypatch.setattr(hub.service.adapter, "invoke", ordinary)
+        monkeypatch.setattr("core.agent_core.agent.loop.time.monotonic", lambda: clock() + later[0])
+        context = claim(engine, "session", "turn_loop")
+        first = await launch(hub, context)
+        accept(engine, "turn_loop")
+        adapter = OpenAIResponsesAdapter(gateway=True)
+
+        class Router:
+            hop = first
+
+            async def resolve(self):
+                hop, self.hop = self.hop or await launch(hub, context), None
+                return replace(selection_from_hop(hop), capabilities=compaction.SELECTION.capabilities)
+
+            def provider_for(self, protocol):
+                return adapter
+
+        agent = compaction.make_agent(None, tools=[compaction.sized_reader(6_000, 6_000, 22_000)])
+        agent.models = Router()
+        try:
+            ending = (await compaction.run(agent, row="turn_loop"))[-1]
+        finally:
+            await adapter.aclose()
+    assert (ending.reason, over_http) == ("completed", ["summary"] * (1 if succeeds else 2) + ["main"]), ending
+    assert len(reads) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_turn_compacted_in_the_middle_is_finished_while_this_road_is_off(engine, tmp_path, monkeypatch):
+    """The summary is written in requests of the same Session on the hop its step had resolved before."""
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+    from vibe.model_hub_runtime import supervisor as supervisor_module
+
+    asked = []
+    async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub:
+        monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", False)
+
+        async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+            if on_admitted:
+                on_admitted()
+            asked.append([item["content"][0]["text"] for item in request["input"]])
+            return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), (
+                b'data: {"type":"response.completed","response":{"id":"resp_http","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"full answer"}]}],"usage":{"input_tokens":2,"output_tokens":2}}}\n\n',
+            ))
+
+        monkeypatch.setattr(hub.service.adapter, "invoke", ordinary)
+        adapter = OpenAIResponsesAdapter(gateway=True)
+        try:
+            hop = await launch(hub, claim(engine, "ses_compacted", "turn_compacted"))
+            accept(engine, "turn_compacted")
+            assert "native_responses_grant" not in hop
+            request = replace(_request("openai_responses"), endpoint=selection_from_hop(hop).endpoint)
+            for words, observation in (("write the summary", None), ("go on", ThreadObservation("ses_compacted"))):
+                asking = replace(request, messages=(UserMessage((TextBlock(words),)),), thread_observation=observation)
+                assert isinstance((await _events(adapter, asking))[-1], Done)
+        finally:
+            await adapter.aclose()
+        assert asked == [["write the summary"], ["go on"]] and not hub.sockets and not hub.frames
 
 
 @pytest.mark.parametrize(('mode', 'engine_creates'), [('v1-only', 0), ('invalid_ready', 0), ('reject', 1)])

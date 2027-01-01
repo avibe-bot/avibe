@@ -96,7 +96,7 @@ def _row(table, **known):
 
 
 def _run(**how):
-    flow = claims._Flow("login", "en", damaged=True, **how)
+    flow = claims._Flow("login", "en", own=claims.DamagedSource, **how)
     flow.run()
     return flow.view
 

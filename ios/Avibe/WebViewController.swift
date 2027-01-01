@@ -1506,7 +1506,7 @@ final class WebViewController: UIViewController {
     /// Only while the view shows the instance's own document: a sign-in page
     /// (or anything else the primary view may show) is never replaced; the
     /// return to the instance is a fresh load anyway.
-    func reloadInstancePage() {
+    func reloadInstancePage(reason: DirectPathUse.PageLoadReason = .cutWhileLoading) {
         guard
             !isInvalidatedForAccountTransition,
             let webView = retainedWebView,
@@ -1516,7 +1516,7 @@ final class WebViewController: UIViewController {
             return
         }
         directInstanceLoad?()
-        startTaggedLoad(.cutWhileLoading) {
+        startTaggedLoad(reason) {
             webView.load(URLRequest(url: url))
         }
     }
@@ -1733,11 +1733,15 @@ final class WebViewController: UIViewController {
             return
         }
         liveDocumentHeaders = nil
+        let epoch = pageCache.epoch()
         Task { @MainActor [weak self, weak webView] in
             guard let webView, let self else { return }
             let result = try? await self.fetchOwnResponse(in: webView)
             guard
                 !self.isInvalidatedForAccountTransition,
+                // The stored pages were removed while this capture was
+                // under way: what it fetched is of before, and is not kept.
+                pageCache.epoch() == epoch,
                 let result,
                 let page = RuntimePageCapture.capture(
                     url: self.instanceOrigin.url,

@@ -542,7 +542,7 @@ bind vr-a3x9k2
 | `vibe upgrade` | 升级到最新版 |
 | `vibe agent ...` | 管理 Avibe Agent，并直接运行 Agent |
 | `vibe runs ...` | 查看和取消 Agent Run 记录 |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。 |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who <地址> --label <词> \| --unlabel <词>` 给一位伙伴（`product`）或联系人（`qa@harbor`）加上或拿掉你的标签，对方看不到。 |
 | `vibe task ...` | 管理定时任务 |
 
 ### `vibe`
@@ -632,7 +632,7 @@ vibe doctor
 - 检查 runtime home 迁移状态
 - 检查 runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器选中了不同的已安装版本时报失败并列出每个路径和版本；正在运行的服务比最近一次激活的安装更旧时给出警告
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，仅在首次使用 Show Page 或显式 `vibe runtime prepare` 时私有下载 Node.js 22.24.0 到 `runtime/node` 仅供 Show 使用，不改 `PATH`，无需 `npm`，不含 Ubuntu 18.04、CentOS 7 和 `musl`；详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - `vibe doctor --deep` 会在不下载正文的情况下探测缺失依赖的地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试
 
@@ -677,6 +677,12 @@ vibe remote stop
 
 ```bash
 vibe remote rebind
+```
+
+确认一台在等的新设备，在运行 Avibe 的电脑的终端里手动运行：
+
+```bash
+vibe remote allow
 ```
 
 ### `vibe screenshot`

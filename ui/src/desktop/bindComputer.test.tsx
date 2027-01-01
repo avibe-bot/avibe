@@ -531,11 +531,16 @@ it('the instances account card signs out without opening an Account document or 
 });
 
 it.each(['decision_changed', 'claim_in_progress'])('treats %s after verification as final, asking no more', async (code) => {
-  const page = mount({ ...proofAnswers, review_after_proof: refuse(code) });
-  await verify();
-  await screen.findByText(code === 'claim_in_progress' ? copy.problem.busy : copy.problem.expired);
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1700)); });
-  expect(page.types().filter((type) => type === 'review_after_proof')).toHaveLength(1);
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const page = mount({ ...proofAnswers, review_after_proof: refuse(code) });
+    await verify();
+    await screen.findByText(code === 'claim_in_progress' ? copy.problem.busy : copy.problem.expired);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(page.types().filter((type) => type === 'review_after_proof')).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('asks again only while native says publishing, one request at a time', async () => {
@@ -669,25 +674,42 @@ it('a 429 keeps the step locked until its wait ends', async () => {
 });
 
 it('keeps one name check on its way at a time while the person types', async () => {
-  let inFlight = 0; let most = 0;
-  const page = mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')),
-    check: async (action: Action) => {
-      inFlight += 1; most = Math.max(most, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      inFlight -= 1;
-      return review(NEW(action.prefix as string), `rev-${action.prefix as string}`);
-    } });
-  await opened();
-  const field = await screen.findByRole('textbox');
-  fireEvent.change(field, { target: { value: 'maxa' } });
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 450)); });
-  fireEvent.change(field, { target: { value: 'maxab' } });
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 450)); });
-  fireEvent.change(field, { target: { value: 'maxabc' } });
-  await waitFor(() => expect(screen.getByText(en.domainField.free)).toBeTruthy(), { timeout: 5000 });
-  expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('maxabc');
-  expect(most).toBe(1);
-  expect(page.actions.filter((each) => each.type === 'check').at(-1)?.prefix).toBe('maxabc');
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    let inFlight = 0; let most = 0;
+    const pending: Array<() => void> = [];
+    const page = mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')),
+      check: async (action: Action) => {
+        inFlight += 1; most = Math.max(most, inFlight);
+        await new Promise<void>((resolve) => { pending.push(resolve); });
+        inFlight -= 1;
+        return review(NEW(action.prefix as string), `rev-${action.prefix as string}`);
+      } });
+    await opened();
+    const field = await screen.findByRole('textbox');
+    fireEvent.change(field, { target: { value: 'maxa' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(pending).toHaveLength(1);
+    expect(inFlight).toBe(1);
+    // While the first check is still in flight, later debounces must queue rather than overlap.
+    fireEvent.change(field, { target: { value: 'maxab' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(most).toBe(1);
+    fireEvent.change(field, { target: { value: 'maxabc' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(most).toBe(1);
+    // Release the first check; the follow-up check for the latest typed prefix runs next.
+    await act(async () => { pending.shift()?.(); });
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(most).toBe(1);
+    await act(async () => { pending.shift()?.(); });
+    await waitFor(() => expect(screen.getByText(en.domainField.free)).toBeTruthy(), { timeout: 5000 });
+    expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('maxabc');
+    expect(most).toBe(1);
+    expect(page.actions.filter((each) => each.type === 'check').at(-1)?.prefix).toBe('maxabc');
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('a publication that stopped after verification offers the account recovery, not a new code', async () => {
@@ -1023,8 +1045,9 @@ describe('choose in browser (elsewhere)', () => {
       confirm: () => new Promise((resolve) => { settleConfirm = resolve; }),
       open_elsewhere: null,
     });
-    const confirmBtn = await screen.findByRole('button', { name: copy.confirm });
-    const elsewhereBtn = screen.getByRole('button', { name: copy.elsewhere });
+    // Last to come: the confirm button stands there greyed out while the answer is still being read.
+    const elsewhereBtn = await screen.findByRole('button', { name: copy.elsewhere });
+    const confirmBtn = screen.getByRole('button', { name: copy.confirm });
     fireEvent.click(confirmBtn);
     fireEvent.click(elsewhereBtn);
     expect(page.types()).toContain('confirm');

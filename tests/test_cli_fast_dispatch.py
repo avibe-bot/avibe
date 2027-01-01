@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import socket
@@ -523,6 +524,8 @@ async def test_dispatch_endpoint_rejects_unknown_caller_env_and_oversized_body(t
         ["watch", "list", "--global"],
         ["task", "list", "--global"],
         ["runs", "list", "--global"],
+        ["who", "--json"],
+        ["who", "--all"],
     ],
 )
 def test_remote_viewer_denial_returns_forbidden_without_fallback(live_fast_daemon, monkeypatch, capsys, argv):
@@ -555,7 +558,7 @@ def test_malformed_remote_caller_fails_closed_without_fallback(live_fast_daemon,
 
 
 def test_remote_viewer_admitted_on_viewer_commands(live_fast_daemon, monkeypatch, capsys):
-    """Remote Viewer stays admitted for viewer-floor commands (who, session list) with exact parity."""
+    """Remote Viewer stays admitted for a viewer-floor command (session list) with exact parity."""
     fixed_now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
 
     class _FixedDatetime(datetime):
@@ -564,7 +567,7 @@ def test_remote_viewer_admitted_on_viewer_commands(live_fast_daemon, monkeypatch
             return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
     viewer_env = _remote_caller_env("viewer", session_id=live_fast_daemon.seeded["session_a"])
-    for argv in (["who", "--json"], ["session", "list"]):
+    for argv in (["session", "list"],):
         monkeypatch.setattr(cli, "datetime", _FixedDatetime)
         expected_code, expected_out, expected_err = _invoke_entry(monkeypatch, capsys, cli.main, argv, viewer_env)
         assert expected_code == 0
@@ -840,7 +843,7 @@ def test_vibe_argument_parser_get_formatter_accepts_python315_file_kwarg():
     [
         (["who", "add", "qa@harbor", "--say", "why"], {"who_command": "add", "address": "qa@harbor", "say": "why"}, False),
         (["who", "remove", "qa@harbor"], {"who_command": "remove", "address": "qa@harbor"}, False),
-        (["who", "set", "busy"], {"who_command": "set", "line": "busy"}, False),
+        (["who", "set", "busy"], {"who_command": "set"}, False),
         (["who", "product"], {"who_command": None, "address": "product"}, True),
     ],
 )
@@ -858,3 +861,21 @@ def test_who_subcommands_and_address_parsing_and_fast_path_selectors(
     assert _fast_cli._is_fast_path_argv(argv) is expected_fast
     assert is_allowed_fast_cli_argv(argv) is expected_fast
 
+
+@pytest.mark.parametrize("asked_by,terminal,encoding", [("an Agent", False, "utf-8"), ("an Agent", True, "cp1252"), ("a person", False, "cp1252")])
+def test_an_agents_command_answers_in_utf8_on_windows(monkeypatch, asked_by, terminal, encoding):
+    """Python writes a pipe in the ANSI code page there: the emoji stood on the message, and the command failed at saying so."""
+
+    streams = [io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") for _ in range(2)]
+    for name, stream in zip(("stdout", "stderr"), streams, strict=True):
+        stream.isatty = lambda: terminal
+        monkeypatch.setattr(sys, name, stream)
+    for name in _fast_cli._CALLER_CONTEXT_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    environ = {**os.environ, **({"AVIBE_SESSION_ID": "sesabc1234567"} if asked_by == "an Agent" else {})}
+    monkeypatch.setattr(_fast_cli, "os", SimpleNamespace(name="nt", environ=environ))
+    monkeypatch.setattr(_fast_cli, "_fast_path_disabled", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["vibe", "version"])
+    monkeypatch.setattr("vibe.cli.main", lambda: 0)
+    assert _fast_cli.main() == 0
+    assert [stream.encoding for stream in streams] == [encoding] * 2

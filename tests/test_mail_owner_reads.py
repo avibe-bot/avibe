@@ -156,10 +156,11 @@ def test_the_read_uses_one_index_per_direction_and_loads_one_body(homes):
     assert not any("SCAN mail_letters" in step or "TEMP B-TREE" in step for _, plan in plans for step in plan), plans
 
 
-def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
+def test_only_who_manages_the_instance_in_his_own_browser(management_http, monkeypatch):
     query = "?id=entry&bot=main"
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         assert management_http(role, access_source=source)("GET", READ + query).status_code == 403
+    assert management_http("member")("GET", READ + query).get_json().get("available") is not True  # Organization.
     client = ui_server.app.test_client()
     csrf_headers(client)
     config = V2Config.load()

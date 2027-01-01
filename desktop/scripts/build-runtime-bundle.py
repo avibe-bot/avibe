@@ -1130,6 +1130,26 @@ def python_library(private_python: Path, payload: Path) -> Path:
     return payload / stdlib.relative_to(payload.resolve())
 
 
+def install_program_layer_loader(library: Path) -> None:
+    """Let a later program lie over the sealed one: docs/plans/program-layer.md.
+
+    Installed before the bytecode, the signatures and the tree hash, which all
+    cover it. It does nothing until a pointer beside the installed Runtime names
+    a layer.
+    """
+    source = REPO_ROOT / "desktop" / "program-layer"
+    site_packages = library / "site-packages"
+    for name, installed in (
+        ("_avibe_program_layer.py", "_avibe_program_layer.py"),
+        ("avibe_program_layer.pth", "avibe_program_layer.pth"),
+        ("roots.json", "_avibe_program_layer_roots.json"),
+    ):
+        destination = site_packages / installed
+        if destination.exists():
+            raise SystemExit(f"A dependency already ships {installed}")
+        shutil.copyfile(source / name, destination)
+
+
 def compile_payload(private_python: Path, library: Path) -> None:
     """Ship the Runtime's bytecode inside its verified tree.
 
@@ -1326,7 +1346,9 @@ def main() -> int:
                 if voice_codec_future is not None and voice_codec_future.done():
                     # Surface an already-failed codec build before running compileall.
                     voice_codec_future.result()
-                compile_payload(private_python, python_library(private_python, payload))
+                library = python_library(private_python, payload)
+                install_program_layer_loader(library)
+                compile_payload(private_python, library)
                 if voice_codec_future is not None:
                     built_voice_codec = voice_codec_future.result()
                     if built_voice_codec is not None:

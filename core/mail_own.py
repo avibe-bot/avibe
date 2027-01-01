@@ -15,7 +15,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_friends as grants, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
+from core import contact_labels, mail, mail_friends as grants, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL, Content, build_content
 from core.mail_pins import Peer
@@ -195,6 +195,7 @@ class OwnAvibes:
             added_by=before.get("added_by"), same_owner=False, name=row.name or before.get("name"), display_name=row.display_name or before.get("display_name")))
         _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, HAND)
         _drop_each(conn, self.scope, row.instance_id, OWED)
+        contact_labels.rest(conn, self.scope, mail._now(), grants.LIFETIME, instance=row.instance_id)  # The friend's own stay with him.
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
         grants.changed(conn)
 
@@ -349,6 +350,7 @@ class OwnAvibes:
             self._forget(conn, entry)
         _drop(conn, self.scope, instance, ASK, LEFT, NONE)
         _drop_each(conn, self.scope, instance, CALLED)
+        contact_labels.forget(conn, self.scope, instance=instance)
         grants._put(conn, self.scope, NO, instance, dict(label=label, key_id=entry.key_id if entry else asked.get("key_id"), wary=True), now)
         grants._put(conn, self.scope, "blocked", instance, dict(label=label, address=names[0]["name"] if names else "main", name=None), now)
         mail_quiet._hush(conn, self.scope, instance)
@@ -365,6 +367,8 @@ class OwnAvibes:
         for row in conn.execute(_own(self.scope)).all():
             hand = grants._entry(conn, self.scope, HAND, row.instance_id) is not None
             self._friend_again(conn, row) if hand else self._forget(conn, row)
+            if not hand:
+                contact_labels.forget(conn, self.scope, instance=row.instance_id)
         conn.execute(work.delete().filter_by(**self.scope).where(work.c.kind.in_(
             (ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND, CALLED))
             | (work.c.kind == mail_key_notices.KIND) & work.c.slot.startswith("own:", autoescape=True)))
@@ -522,7 +526,9 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
     """For the page: the group, and the questions. ``dealings``: with whom here each partner there has written."""
     rest, hand = resting(conn, scope), set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=HAND)))
     names, his = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}, _his(conn, scope)
-    group = []
+    from core import mail_faces
+
+    group, labels, faces = [], contact_labels.of(conn, scope), mail_faces.shown(conn, scope)
     for row in conn.execute(_own(scope)).all():
         if row.instance_id in rest:
             continue
@@ -530,7 +536,9 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
         for each in names.get(row.instance_id, []):
             people = dealings.get((row.instance_id, each["name"]), [])
             mine = his.get((row.instance_id, each["name"]), {})
-            partners.append(dict(each, called=mine.get("name"), remark=mine.get("remark"), last=people[0]["last"] if people else None, **{"with": people}))
+            given = labels.get(f"{each['name']}@{row.instance_id}")
+            face = faces.get(f"{each['name']}@{row.instance_id}")
+            partners.append(dict(each, **(dict(avatar=face) if face else {}), called=mine.get("name"), remark=mine.get("remark"), **(dict(labels=given) if given else {}), last=people[0]["last"] if people else None, **{"with": people}))
         group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=max((p["last"] or "" for p in partners), default="") or None,
                           friend=row.instance_id in hand,  # He had added it himself, and it stays that whatever he answers.
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,

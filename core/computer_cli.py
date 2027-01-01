@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -109,8 +110,9 @@ class ComputerCliError(ValueError):
 def parse_arguments_json(raw: str | None) -> dict[str, Any]:
     if not raw:
         return {}
+    from_file = raw.startswith("@")
     source = raw
-    if raw.startswith("@"):
+    if from_file:
         try:
             source = Path(raw[1:]).read_text(encoding="utf-8")
         except OSError as exc:
@@ -121,7 +123,12 @@ def parse_arguments_json(raw: str | None) -> dict[str, Any]:
     try:
         payload = json.loads(source)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise ComputerCliError("computer.cli.error.argsJsonObject") from exc
+        key = (
+            "computer.cli.error.argsJsonObjectWindows"
+            if sys.platform == "win32" and not from_file
+            else "computer.cli.error.argsJsonObject"
+        )
+        raise ComputerCliError(key) from exc
     if not isinstance(payload, dict):
         raise ComputerCliError("computer.cli.error.argsJsonObject")
     return dict(payload)

@@ -22,60 +22,7 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-function copyTextViaContainer(text: string, container: HTMLElement): boolean {
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.tabIndex = -1
-  textarea.style.position = 'fixed'
-  textarea.style.top = '0'
-  textarea.style.left = '0'
-  textarea.style.width = '1px'
-  textarea.style.height = '1px'
-  textarea.style.padding = '0'
-  textarea.style.border = '0'
-  textarea.style.opacity = '0'
-  textarea.style.pointerEvents = 'none'
-  textarea.style.userSelect = 'text'
-  textarea.style.setProperty('-webkit-user-select', 'text')
-
-  const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  const selection = document.getSelection()
-  const rawRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null
-  const originalRange = rawRange && typeof rawRange.cloneRange === 'function' ? rawRange.cloneRange() : rawRange
-
-  container.appendChild(textarea)
-
-  try {
-    textarea.focus({ preventScroll: true })
-    textarea.select()
-    textarea.setSelectionRange(0, textarea.value.length)
-    return document.execCommand('copy')
-  } catch {
-    return false
-  } finally {
-    if (activeElement && activeElement.isConnected && activeElement !== document.body && activeElement !== document.documentElement) {
-      activeElement.focus({ preventScroll: true })
-    }
-    textarea.remove()
-
-    if (selection) {
-      selection.removeAllRanges()
-      if (originalRange) {
-        try {
-          selection.addRange(originalRange)
-        } catch {
-          // Ignore if the original range is no longer valid in the document.
-        }
-      }
-    }
-  }
-}
-
-export async function copyTextToClipboard(
-  text: string,
-  options?: { container?: HTMLElement | null },
-): Promise<boolean> {
+export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text)
@@ -87,14 +34,6 @@ export async function copyTextToClipboard(
 
   if (typeof document === 'undefined' || !document.body) {
     return false
-  }
-
-  if (options && 'container' in options && options.container !== undefined) {
-    const explicitContainer = options.container
-    if (!(explicitContainer instanceof HTMLElement) || !explicitContainer.isConnected) {
-      return false
-    }
-    return copyTextViaContainer(text, explicitContainer)
   }
 
   const textarea = document.createElement('textarea')

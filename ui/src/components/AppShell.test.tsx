@@ -122,6 +122,7 @@ const instanceAuth = vi.hoisted(() => ({
   provisional: false,
   instanceKind: null as 'personal' | 'organization' | null,
   topicList: false,
+  ownsInstance: true as boolean | undefined,
   capabilities: {
     can_manage_instance: true,
     can_manage_access_members: true,
@@ -305,6 +306,7 @@ beforeEach(() => {
   instanceAuth.provisional = false;
   instanceAuth.instanceKind = null;
   instanceAuth.topicList = false;
+  instanceAuth.ownsInstance = true;
   instanceAuth.capabilities.can_manage_instance = true;
   instanceAuth.capabilities.can_chat = true;
   instanceAuth.capabilities.can_use_show_pages = true;
@@ -1256,6 +1258,28 @@ describe('AppShell persistent Workbench chrome', () => {
     await waitFor(() => expect(api.getConfig).toHaveBeenCalled());
     await act(async () => {});
     expect(i18n.changeLanguage.mock.calls.map(([code]: [string]) => code)).toEqual(expected);
+  });
+
+  // Not theirs, or not known yet (a session kept by an earlier version): no language comes from the instance.
+  it.each([false, undefined])('leaves a visitor the language of their browser (own: %s)', async (own) => {
+    viewport.isDesktop = true;
+    instanceAuth.ownsInstance = own;
+    api.getConfig.mockResolvedValue({ language: 'zh', platforms: { enabled: [] } });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="workbench" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('workbench')).toBeTruthy();
+    await waitFor(() => expect(api.getConfig).toHaveBeenCalled());
+    await act(async () => {});
+    expect(i18n.changeLanguage).not.toHaveBeenCalled();
   });
 
   it('keeps a language the user picked while the instance config was still being read', async () => {

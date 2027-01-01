@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 import shlex
 
+#: What ``vibe send`` says to an Agent when nobody was there to take it in. By the time that is read the service is back.
+NOBODY_THERE = "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again."
 #: A text as it stands, whatever the shell: in single quotes, or in double ones without a sign that a shell replaces.
 _PLAIN = r"""'[^'\n]*'|"[^"$`\\\n]*\""""
 _STATEMENT = re.compile(rf"""\s*(?:
@@ -25,6 +27,8 @@ _STATEMENT = re.compile(rf"""\s*(?:
         | (?:(?:\$[\w:]+|\[[\w.]+\]::\w+)[ \t]*=[ \t]*)+(?:{_PLAIN}|\d+|\$\w+|\[[\w.]*Encoding\]::new\(\$?\w*\)|\[[\w.]+\]::\w+))
       [ \t]*(?:;|&&|\r?\n|$)
     )""", re.DOTALL | re.VERBOSE)
+#: Told that Avibe may be restarting, a model waits first: 5 of 9 did (2026-12-31).
+_WAIT = re.compile(r"(?:\s*sleep[ \t]+\d+(?:\.\d+)?[ \t]*(?:;|&&|\r?\n))?")
 #: However it is written, by its path or over two lines. What looks like one and was not read above vetoes the whole command.
 _SENDS = re.compile(r"vibe\S{0,12}[\s\\`^]{1,40}send\b")
 #: With these nothing new is said here and now, or it does not stand in the command.
@@ -36,9 +40,10 @@ def sends(command: str) -> bool:
     return bool(_SENDS.search(command))
 
 
-def said_in(command: str) -> list[tuple[str | None, str]] | None:
-    """Each address with the words for it, in their order. None: something in it is not read, so nothing of it is."""
-    at, said = 0, []
+def said_in(command: str, *, ran: bool = False) -> list[tuple[str | None, str]] | None:
+    """Each address with the words for it, in their order. None: something in it is not read, so nothing of it is.
+    ``ran``: it did begin, so a wait in front of it is over. Of one that never began the words can be about that: "Time is up"."""
+    at, said = _WAIT.match(command).end() if ran else 0, []
     while (found := _STATEMENT.match(command, at)) and found.end() > at:
         at = found.end()
         arguments = next((found[each] for each in ("to", "before", "named", "heard") if found[each] is not None), None)

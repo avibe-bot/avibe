@@ -1546,7 +1546,7 @@ def _fetch_subscription_quota(
         if last or not isinstance(status, int) or not (status in _QUOTA_FALLBACK_STATUSES or status >= 500):
             break
     if status in {401, 403}:
-        raise SubscriptionQuotaError("auth_expired")
+        raise SubscriptionQuotaError("auth_expired", status=status)
     if status == 429:
         raise SubscriptionQuotaError(
             "rate_limited",
@@ -1848,6 +1848,11 @@ class CLIProxyEngineAdapter:
     def predecessor_serves(self) -> bool:
         """Whether the engine of the Avibe before this one still answers, because this one's is not here yet."""
         return self.lifecycle is not None and self.lifecycle.predecessor is not None
+
+    @property
+    def older_engine_serves(self) -> bool:
+        """Ask this before sending an engine what only this Avibe's own one understands."""
+        return self.lifecycle is not None and self.lifecycle.older_engine_serves
 
     def start_lifecycle_scheduler(self) -> None:
         if self.lifecycle is not None and self._lifecycle_task is None:
@@ -4104,7 +4109,8 @@ class CLIProxyEngineAdapter:
             else:
                 renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
                 if expires or renewed or inferred:
-                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
+                    trouble = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,48}", code) else None
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred, trouble)
         return failures
 
     @engine_operation

@@ -1372,8 +1372,11 @@ class UpdateChecker:
             logger.info(f"Starting auto-update to version {target_version}")
 
             # Run upgrade in thread to avoid blocking event loop
+            from vibe import tunnel_renewal
             from vibe.api import do_upgrade
 
+            if tunnel_renewal.ENABLED:
+                await tunnel_renewal.wait_before_update()
             result = await asyncio.to_thread(do_upgrade, True, target_version=target_version)
 
             if result["ok"]:

@@ -1100,24 +1100,26 @@ def test_snapshot_returns_immediately_while_remote_refresh_runs(monkeypatch, tmp
     monkeypatch.setattr(backend_model_catalog.paths, "get_state_dir", lambda: tmp_path)
     monkeypatch.setattr(backend_model_catalog, "load_bundled_catalog", lambda: {})
 
+    refresh_completed = threading.Event()
+    monkeypatch.setattr(backend_model_catalog, "_REMOTE_REFRESH_COMPLETED", refresh_completed.set)
+    released_by_reader = threading.Event()
+
     def slow_refresh(url=None):
         refresh_started.set()
-        release_refresh.wait(timeout=2)
+        if release_refresh.wait(timeout=5):
+            released_by_reader.set()
         return {}
 
     monkeypatch.setattr(backend_model_catalog, "refresh_remote_catalog_now", slow_refresh)
 
-    started_at = time.monotonic()
-    snapshot = backend_model_catalog.backend_model_snapshot("claude")
-    elapsed = time.monotonic() - started_at
-
-    assert elapsed < 0.5
-    assert refresh_started.wait(timeout=1)
-    assert snapshot["catalog_refresh_pending"] is True
-    release_refresh.set()
-    deadline = time.monotonic() + 1
-    while backend_model_catalog._REMOTE_REFRESH_IN_FLIGHT and time.monotonic() < deadline:
-        time.sleep(0.01)
+    try:
+        snapshot = backend_model_catalog.backend_model_snapshot("claude")
+        assert refresh_started.wait(timeout=5)
+        assert snapshot["catalog_refresh_pending"] is True
+    finally:
+        release_refresh.set()
+    assert refresh_completed.wait(timeout=5)
+    assert released_by_reader.is_set()
     assert backend_model_catalog._REMOTE_REFRESH_IN_FLIGHT is False
 
 

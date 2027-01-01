@@ -44,7 +44,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
-import { rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
+import { connectorConfirmedStopped, rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
 
 /** Why a switch did not change, as the page says it. Why the relay cannot be turned on is the
  *  state's own line after the next read, so those are not said twice. */
@@ -678,9 +678,10 @@ export function ConnectionPage() {
   const flowBusy = flow.phase !== 'idle';
   const rebindState = useMemo<RebindState | undefined>(() => {
     if (!rebind) return undefined;
-    if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal };
+    if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal, ...(organization ? { organization: true } : {}) };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
     if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused, ...(organization ? { organization: true } : {}) };
+    if (rebind.state === 'remote' && organization) return { ...rebind, organization: true };
     return rebind;
   }, [flowBusy, organization, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);
@@ -824,10 +825,13 @@ export function ConnectionPage() {
   }, [addressRef, flowRef, markUnbindPressed, organization, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
   const rawTunnel = tunnelFromStatus(status, now);
-  const tunnel = useMemo<TunnelStatus>(
-    () => ({ state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active }),
-    [rawTunnel.active, rawTunnel.ms, rawTunnel.state],
-  );
+  const bindingRejected = Boolean(rebind && 'rejected' in rebind && rebind.rejected === true);
+  const connectorStopped = connectorConfirmedStopped(status);
+  const tunnel = useMemo<TunnelStatus>(() => {
+    if (bindingRejected && connectorStopped) return { state: 'down' };
+    if (bindingRejected && !connectorStopped && !status?.running) return { state: 'unknown' };
+    return { state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active };
+  }, [bindingRejected, connectorStopped, rawTunnel.active, rawTunnel.ms, rawTunnel.state, status?.running]);
   // Whose a device in a rename's list is, where the page can tell without guessing: against the
   // owner's own account when this session carries one or the list read before names it; else,
   // when the list holds more than one account, each row says its own.

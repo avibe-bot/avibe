@@ -305,6 +305,9 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
         elif [ "${{1:-}}" = "version" ]; then
             echo "avibe-os 9.9.9"
         elif [ "${{1:-}}" = "runtime" ] && [ "${{2:-}}" = "prepare" ]; then
+            if [ -n "${{VIBE_TEST_RUNTIME_PREPARE_LOG:-}}" ]; then
+                printf 'automatic=%s args=%s\\n' "${{VIBE_RUNTIME_PREPARE_AUTOMATIC:-}}" "$*" >> "$VIBE_TEST_RUNTIME_PREPARE_LOG"
+            fi
             if [ -n "${{AVIBE_PAIRING_KEY:-}}" ]; then
                 printf 'runtime prepare leaked key\\n' >> "${{VIBE_TEST_CALL_LOG:-/dev/null}}"
                 exit 8
@@ -1402,129 +1405,22 @@ def test_install_script_stops_when_remote_pair_cannot_start_tunnel(tmp_path):
     ]
 
 
-def test_install_script_installs_node_when_missing(tmp_path):
-    home_dir = tmp_path / "home"
+@pytest.mark.parametrize("node_state", ["missing", "unsupported"])
+def test_install_script_skips_system_node_install_and_marks_automatic_prepare(tmp_path, node_state):
+    home_dir, path_dir = tmp_path / "home", tmp_path / "path-bin"
     home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
     path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_missing_node(path_dir / "node")
+    prepare_log, brew_log = tmp_path / "runtime-prepare.log", tmp_path / "brew.log"
+    _write_fake_uv(path_dir / "uv", tmp_path / "uv-tool-bin-dir.txt")
+    _write_missing_node(path_dir / "node") if node_state == "missing" else _write_fake_node(path_dir / "node", version="v20.18.0")
     _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        f"""\
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "install" ] && [ "${{2:-}}" = "node" ]; then
-            cat > "{path_dir / 'node'}" <<'EOF'
-        #!/usr/bin/env bash
-        if [ "${1:-}" = "--version" ]; then
-            echo "v22.16.0"
-        else
-            echo "node"
-        fi
-        EOF
-            chmod +x "{path_dir / 'node'}"
-            exit 0
-        fi
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
+    _write_executable(path_dir / "brew", f'#!/usr/bin/env bash\necho "$*" >> "{brew_log}"\nexit 1\n')
+    env = {**os.environ, "HOME": str(home_dir), "PATH": os.pathsep.join([str(path_dir), "/usr/bin", "/bin"]), "VIBE_TEST_RUNTIME_PREPARE_LOG": str(prepare_log)}
     install_result = _install(env, cwd=tmp_path)
-
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Node.js installed successfully" in install_result.stdout
-    assert (path_dir / "node").exists()
-
-
-def test_install_script_replaces_node_below_show_runtime_floor(tmp_path):
-    home_dir = tmp_path / "home"
-    home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
-    path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_fake_node(path_dir / "node", version="v20.18.0")
-    _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        f"""\
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "install" ] && [ "${{2:-}}" = "node" ]; then
-            cat > "{path_dir / 'node'}" <<'EOF'
-        #!/usr/bin/env bash
-        if [ "${{1:-}}" = "--version" ]; then
-            echo "v22.16.0"
-        else
-            echo "node"
-        fi
-        EOF
-            chmod +x "{path_dir / 'node'}"
-            exit 0
-        fi
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
-    install_result = _install(env, cwd=tmp_path)
-
-    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert subprocess.run(
-        [str(path_dir / "node"), "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip() == "v22.16.0"
-
-
-def test_install_script_continues_when_node_install_fails(tmp_path):
-    home_dir = tmp_path / "home"
-    home_dir.mkdir()
-    path_dir = tmp_path / "path-bin"
-    path_dir.mkdir()
-    uv_log = tmp_path / "uv-tool-bin-dir.txt"
-
-    _write_fake_uv(path_dir / "uv", uv_log)
-    _write_missing_node(path_dir / "node")
-    _write_fake_uname(path_dir / "uname", machine="arm64")
-    _write_executable(
-        path_dir / "brew",
-        """\
-        #!/usr/bin/env bash
-        echo "brew install failed" >&2
-        exit 1
-        """,
-    )
-
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
-    env["VIBE_INSTALL_SKIP_NODE"] = "0"
-
-    install_result = _install(env, cwd=tmp_path)
-    version_result = _vibe_version(env)
-
-    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Continuing with Avibe installation" in install_result.stdout
-    assert "avibe-os installed successfully" in install_result.stdout
-    assert version_result.returncode == 0, version_result.stdout + version_result.stderr
-    assert "avibe-os 9.9.9" in version_result.stdout
+    assert not brew_log.exists() and "Installing Node.js" not in install_result.stdout and "install Node.js" not in install_result.stdout
+    assert prepare_log.read_text(encoding="utf-8").splitlines() == ["automatic=1 args=runtime prepare --strict"]
+    assert "avibe-os 9.9.9" in _vibe_version(env).stdout
 
 
 def test_installers_do_not_probe_or_install_external_office_converters():
@@ -1565,6 +1461,10 @@ def test_windows_installer_honors_configured_tool_bin_and_cross_volume_copy_fall
     assert '$env:Path = "$stableBin;$persistedPath"' in powershell
     assert "& $stableLauncher --help" in powershell
     assert 'Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")' in powershell
+    assert '$env:VIBE_RUNTIME_PREPARE_AUTOMATIC = "1"' in powershell
+    assert "Remove-Item Env:VIBE_RUNTIME_PREPARE_AUTOMATIC" in powershell
+    assert "Install-Node" not in powershell and "OpenJS.NodeJS.LTS" not in powershell
+    assert "after checking network access" not in powershell and "after checking network access" not in INSTALL_SCRIPT.read_text(encoding="utf-8")
     assert "Write-Host $activation.Output" in powershell
 
 

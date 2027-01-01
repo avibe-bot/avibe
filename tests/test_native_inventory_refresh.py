@@ -164,7 +164,7 @@ async def test_stalled_probe_does_not_block_menu_or_relabel_its_reply(tmp_path, 
     config.save()
     key = "A"
     monkeypatch.setattr(
-        refresh, "_source", lambda *_: refresh._Source(NativeScope(key, key, "api"), "codex", (1,), ".")
+        refresh, "_source", AsyncMock(side_effect=lambda *_: refresh._Source(NativeScope(key, key, "api"), "codex", (1,), "."))
     )
     started, finish = asyncio.Event(), asyncio.Event()
 
@@ -285,7 +285,7 @@ def listing(tmp_path, monkeypatch):
     config.model_hub.agents["claude"].mode = "direct"
     config.save()
     monkeypatch.setattr(
-        refresh, "_source", lambda *_: refresh._Source(NativeScope("A", "A", "api"), "claude", (1,), "."))
+        refresh, "_source", AsyncMock(return_value=refresh._Source(NativeScope("A", "A", "api"), "claude", (1,), ".")))
     state = SimpleNamespace(asked=0, ended=0, ends=asyncio.Event())
     state.ends.set()
 

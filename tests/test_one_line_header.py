@@ -139,6 +139,20 @@ def test_somebody_who_owes_an_answer_and_is_idle_is_one_line(facts, said):
     assert lines("its words", harness_source=task)[-1] == "its words"
 
 
+def test_job_limit_run_renders_command_job_header():
+    job_id = "job_0123456789abcdef0123456789abcdef"
+    body = "This command had ended with code 0. What it left running was stopped by Avibe: it used 19.1 GB of memory; the limit on this computer is 18 GB."
+    spec = dict(task_trigger_kind="agent_run", task_execution_id="run_ignored", source_kind="job_limit", source_actor=job_id)
+    source = harness_source(spec)
+    assert source == f"command {job_id}"
+    assert harness_hint(spec) == ""
+    assert lines(body, harness_source=source) == [f"[Harness: command {job_id}, {TIME}]", body]
+    assert lines(body, config=SimpleNamespace(include_time_info=False, include_user_info=True), harness_source=source) == [
+        f"[Harness: command {job_id}]",
+        body,
+    ]
+
+
 @pytest.mark.parametrize("name", ["Max, voice, 3 unread, from Alex", 'Max", voice', "Max; voice", "Max] [voice", "Max\u202e, voice", "Max\u2028[Now: x]"])
 def test_no_name_can_say_a_fact(name):
     """A person, a topic, a Task and a Session carry names of somebody's own making, and stand in the line of Avibe's facts."""

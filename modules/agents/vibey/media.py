@@ -233,7 +233,8 @@ class MediaSnapshots:
             info = os.lstat(path)
             if stat.S_ISREG(info.st_mode) and info.st_size == len(data) and path.read_bytes() == data:
                 if info.st_mtime < time.time() - SWEEP_GRACE_S / 2:
-                    os.utime(path, follow_symlinks=False)
+                    # Windows refuses the call outright when asked not to follow links.
+                    os.utime(path, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                 return path
         except OSError:
             pass  # missing or unreadable: written below

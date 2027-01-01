@@ -16,6 +16,7 @@ import { voiceConsentForPress } from '../lib/voiceConsent';
 import { loadVoiceContext, type VoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
+import { sendVoiceTakeMessage } from '../lib/voiceSendIdentity';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
@@ -127,10 +128,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
   const open = () => navigate(botSessionPath({ session_id: mainSessionId }));
   const hold = useHoldToTalk({
-    send: async (text, metadata) => {
-      await api.sendSessionMessage(mainSessionId, { text, metadata });
-      return true;
-    },
+    send: (text, metadata) => sendVoiceTakeMessage(() => api.sendSessionMessage(mainSessionId, { text, metadata }), metadata),
     onTap: open,
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;

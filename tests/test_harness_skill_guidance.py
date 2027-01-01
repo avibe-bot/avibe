@@ -182,7 +182,7 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "Watch waiter contract" in body
     assert "`--when next` lets that Turn finish first" in body
     assert "`vibe send sesabc1234567 <<'MSG_END'`" in body
-    assert "`vibe who set - <<'MSG_END'`" in body
+    assert "vibe who set" not in body
     assert "Use `--at` only for real clock constraints" in body
     assert "hand off on completion, or use a `Watch`" in body
     # The resident roster (core/prompts/harness-agents.md) owns the live Bot/Agent tables

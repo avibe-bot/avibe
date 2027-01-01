@@ -21,7 +21,8 @@ TEXT = {
         "the account and the address and asks once. There is no key to copy.\n"
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
-        "bound it changes nothing and starts nothing. Where avibe.bot refuses the old binding,\n"
+        "bound it offers to sign in again for the same Avibe; without a yes it changes nothing\n"
+        "and starts nothing. Where avibe.bot refuses the old binding,\n"
         "for example because its address opens another computer now, it asks before it clears\n"
         "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
         "does not answer them, but uses --account."
@@ -51,6 +52,17 @@ TEXT = {
         "be bound as a new one:\n"
         "  vibe remote rebind"
     ),
+    "held": (
+        "If you only wanted to look, press Enter.\n"
+        "Sign in again if you suspect that somebody changed this computer's remote access: the\n"
+        "old sign-in of this computer then stops working. The address, who can open it, the\n"
+        "workspace and the chats stay. Phones and browsers have to sign in once more."
+    ),
+    "held_unanswered": (
+        "The last sign-in on this computer was cut off before it finished, so its address may\n"
+        "not open. Finish it with a new link; the address, the workspace and the chats stay."
+    ),
+    "held_question": "Sign in again? [y/N] ",
     "again_by_hand": (
         "The person who owns this Avibe can sign in again and keep everything. He runs this\n"
         "by hand in a terminal on this computer; an SSH session works:\n" + COMMAND
@@ -94,11 +106,15 @@ TEXT = {
 
 
 def state() -> str:
-    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered"."""
+    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered", or
+    "held_unanswered" on a computer that has an Avibe."""
     from vibe import personal_claims
 
     now = remote_rebind.read_state()[0]
-    return "unanswered" if now == "pairing_recovery_required" and personal_claims.login_may_replace() else now
+    if now != "pairing_recovery_required":
+        return now
+    return ("unanswered" if personal_claims.login_may_replace() else
+            "held_unanswered" if personal_claims.login_may_replace(bound=True) else now)
 
 
 def standing() -> int | None:
@@ -114,29 +130,38 @@ def standing() -> int | None:
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
     remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
-    print(TEXT[{"needs_reentry": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(now, "elsewhere")])
+    print(TEXT[{"needs_reentry": "again_by_hand", "held_unanswered": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(
+        state(), "elsewhere")])
     return 1
 
 
-def run() -> int:
+def run(*, again: bool = False) -> int:
+    """``again``: he typed ``login`` itself, so a computer that is bound already offers him to sign in once more."""
     from vibe import cli, remote_login_agent
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
-    if remote_rebind.read_state()[0] == "bound":
-        # Nothing is asked and nothing changes, so whoever may run `vibe remote` may hear this.
-        return standing() or 0
+    held = remote_rebind.read_state()[0] == "bound"
+    if held:
+        standing()  # Nothing changes by it, so whoever may run `vibe remote` may hear this.
+        if not again or not remote_rebind._interactive():
+            return 0
     try:
         require_instance_role(None, "owner")  # Bare `vibe remote` is admitted below the Owner.
     except InstanceAuthorizationError as exc:
+        if held:
+            return 0
         cli._print_task_error(cli.TaskCliError(
             str(exc), code=exc.code, details={"command": "vibe remote login", "minimum_role": exc.minimum_role}))
         return 1
+    if held and not _wants_again():
+        return 0
     if not remote_rebind._interactive():
         inside = remote_login_agent._inside_avibe()
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    refused, again = (state() == each for each in ("binding_rejected", "needs_reentry"))
-    if not refused and not again and (code := standing()) is not None:
+    refused, damaged = (state() == each for each in ("binding_rejected", "needs_reentry"))
+    unfinished = state() == "held_unanswered"
+    if not any((held, unfinished, refused, damaged)) and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -146,11 +171,38 @@ def run() -> int:
         print()
     if refused and not _cleared():
         return 1
-    if state() == "unanswered":
-        print(TEXT["unanswered"])
-    if again:
+    if (now := state()) in ("unanswered", "held_unanswered"):
+        print(TEXT[now])
+    own = _own()
+    if (held or unfinished) and (own is None or own.damaged):  # Another process changed it while he was asked.
+        print()
+        remote_rebind._say("binding_changed")
+        return 1
+    if damaged:
         print(TEXT["again"])
-    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, **({"damaged": True} if again else {}))
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, own=own)
+
+
+def _wants_again() -> bool:
+    print()
+    print(TEXT["held"])
+    try:
+        return input(TEXT["held_question"]).strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def _own():
+    """What a sign-in here may give: the Avibe that this computer has, or lost the credentials of. None: any."""
+    from vibe import desktop_local_instance, personal_claims
+    from vibe.system_secrets import resolve_remote_access
+
+    config = desktop_local_instance._config()
+    if not config.remote_access.vibe_cloud.instance_id:
+        return None
+    damaged = resolve_remote_access(config)[1].state == "needs_reentry"
+    return personal_claims.DamagedSource if damaged else personal_claims.SameAvibeSource
 
 
 def _runs() -> bool:
@@ -168,6 +220,8 @@ def start_avibe(**how) -> bool:
         return True
     print()
     print(TEXT["starting"], flush=True)
+    # Without a screen the address of this computer's own page helps nobody here. The one that opens follows.
+    how.setdefault("show_local_address", cli._has_screen())
     try:
         return not cli._generation_downgrade_blocks("start") and not cli._start_from_cli(**how) and _runs()
     except (Exception, KeyboardInterrupt) as exc:

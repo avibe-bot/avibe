@@ -146,7 +146,7 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-thread-act="notjunkall"]')).not.toBeNull();
     cleanup();
     render(view(strange([letter(false, zhou)], { ...junk, reason: 'blocked' }), { onNotJunk: nothing }));
-    expect(status()).toBe('你拉黑的');
+    expect(status()).toBe('已拉黑');
     expect(document.querySelector('[data-thread-act="notjunk"]')?.textContent).toBe('交给Vibey');
     expect(document.querySelector('[data-thread-act="notjunkall"]')).toBeNull();
     cleanup();
@@ -512,6 +512,29 @@ describe('a mail thread, open', () => {
     expect(colored?.textContent).toBe('陈');
     expect(container.querySelector('[data-party-face="unproven"]')).not.toBeNull();
     expect(container.querySelector('[data-party-face="nobody"]')).not.toBeNull();
+  });
+
+  it('draws the face that a contact has sent, and never for somebody who only uses its address', () => {
+    const avatar = { kind: 'emoji', emoji: '🦊', hue: 30 } as const;
+    const { container } = render(
+      <>
+        <PartyFace who={{ ...chen, avatar }} size={32} />
+        <PartyFace who={{ ...notLi, avatar }} size={32} />
+      </>,
+    );
+    expect(container.textContent).toBe('🦊');
+    expect(container.querySelector('[data-contact-avatar]')).toBeNull();
+    expect(container.querySelector('[data-party-face="unproven"]')).not.toBeNull();
+  });
+
+  it('draws the coloured letter where a picture cannot be had, and tries another one', () => {
+    const face = (url: string) => <PartyFace who={{ ...chen, avatar: { kind: 'image', url } }} size={32} />;
+    const { container, rerender } = render(face('/api/mail/face?id=1'));
+    fireEvent.error(container.querySelector('img')!);
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('[data-contact-avatar]')?.textContent).toBe('陈');
+    rerender(face('/api/mail/face?id=2'));
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('/api/mail/face?id=2');
   });
 
   it('canonicalizes contact addresses for hue derivation: lowercase, without +tag, and short name@avibe regardless of suffix or display name', () => {

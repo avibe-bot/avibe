@@ -20,6 +20,7 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
 import { ContactAvatar } from './ContactAvatar';
+import { CardLabels } from './ContactLabels';
 import type { PartnerCardMatter, PartnerCardMattersModel, PartnerCardModel, PartnerCardNextRow, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
@@ -34,6 +35,9 @@ import {
 import type { PartnerDealingRowModel } from './friendsModel';
 
 export interface PartnerCardViewProps {
+  /** His labels for this partner, under the name; `onEditLabels` opens their sheet. */
+  labels?: readonly string[];
+  onEditLabels?: () => void;
   /** Resolved partner card model; `null` while the partner itself is still loading or not found. */
   model: PartnerCardModel | null;
   /** True while the first card read for this partner is in flight. */
@@ -225,6 +229,8 @@ function OwnBlock({ own }: { own: PartnerCardOwnLine }) {
 }
 
 export function PartnerCardView({
+  labels = [],
+  onEditLabels,
   model,
   loading = false,
   error = null,
@@ -303,6 +309,7 @@ export function PartnerCardView({
           {model.role ? (
             <span className="text-sm leading-relaxed text-muted md:text-xs">{model.role}</span>
           ) : null}
+          <CardLabels labels={labels} onEdit={onEditLabels} />
         </div>
         {model.settingsHref ? (
           // The rare act: behind ⋯ at the right end of the head, as on a friend's card. Under the head stands
@@ -475,7 +482,7 @@ export function PartnerCardView({
               <ContactsRow
                 key={item.friendId}
                 dataHandle={`partner-dealing:${item.friendId}`}
-                lead={<ContactAvatar name={item.name} address={item.address} size={40} />}
+                lead={<ContactAvatar name={item.name} address={item.address} avatar={item.avatar} size={40} inList />}
                 title={item.name}
                 mono={item.mono}
                 line={item.line}

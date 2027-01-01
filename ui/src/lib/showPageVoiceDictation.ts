@@ -42,7 +42,15 @@ import {
   type VoiceRealtimePreview,
   type VoiceRealtimeTimings,
 } from './voiceRealtime';
+import {
+  raceRealtimeFinishWithHttp,
+  VOICE_REALTIME_FINISH_HEDGE_MS,
+  type RealtimeFinishRaceOutcome,
+} from './voiceFinishHedge';
+import { isRealtimeNetworkError, VoiceLiveLiveness } from './voiceLiveLiveness';
 import type { VoiceRealtimeErrorCode } from './voiceTelemetry';
+
+export { VOICE_REALTIME_FINISH_HEDGE_MS };
 
 type PendingVoiceSegment = VoiceTranscriptionSegment & {
   task: Promise<void>;
@@ -88,6 +96,9 @@ export type ShowPageVoiceDictationInput = {
    *  preview while the microphone heard speech for `VOICE_LIVE_SILENT_SPEECH_MS`. What is said
    *  is still recorded and transcribed when the take ends. */
   onLiveChange?: (live: boolean) => void;
+  /** True once sent speech goes 3 s without any live preview echo (or live fails on the network),
+   *  while recording keeps going; cleared if a slow first preview arrives before release. */
+  onWeakConnection?: (weak: boolean) => void;
   /** Where the take started, for the capture trace: a press-and-hold, or a Show Page (default). */
   entry?: VoiceCaptureEntry;
   /** How the take is recorded (lib/voiceRecording): through Web Audio, or without it (no live
@@ -122,11 +133,6 @@ export const VOICE_LIVE_SILENT_SPEECH_MS = 6_000;
 /** Total speech time tolerated while realtime is still connecting (across initial connect and
  *  reconnect) before falling back to progressive HTTP so a hanging socket cannot stall a take. */
 export const VOICE_LIVE_CONNECT_SPEECH_MS = 8_000;
-
-/** Wait after release before launching a hedged HTTP transcription in parallel with an open
- *  realtime `finish()`. Normal realtime finishes settle in ~1–2 s (0 extra requests/tokens); a
- *  hung or dropped socket falls back in ~10 s instead of waiting the full 20 s finish timeout. */
-export const VOICE_REALTIME_FINISH_HEDGE_MS = 4_000;
 
 const KNOWN_REALTIME_ERROR_CODES = new Set<VoiceRealtimeErrorCode>([
   'realtime_timeout',
@@ -279,6 +285,7 @@ export class ShowPageVoiceDictation {
   /** Speech heard since the last live preview (or the start), in ms. */
   private speechWithoutPreviewMs = 0;
   private live = true;
+  private readonly liveness: VoiceLiveLiveness;
   private readonly keeper: VoiceTakeKeeper | null;
   /** What the take's capture did, from the microphone request on (lib/voiceCaptureTrace). */
   private readonly trace: VoiceCaptureTrace;
@@ -315,6 +322,12 @@ export class ShowPageVoiceDictation {
     if (input.holdSurface) this.trace.holdSurface(input.holdSurface);
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
+    this.liveness = new VoiceLiveLiveness({
+      onWeakConnection: (weak) => {
+        if (this.abortController.signal.aborted || this.stopped || this.shelved || this.setAsideRequested) return;
+        this.input.onWeakConnection?.(weak);
+      },
+    });
     this.context = resolveVoiceContext(input.context);
     this.abortController.signal.addEventListener('abort', () => this.uploads.abort(), { once: true });
     this.queue = this.dependencies.createQueue({
@@ -442,6 +455,7 @@ export class ShowPageVoiceDictation {
                 this.recordRealtimeError('queue_overflow');
                 this.realtimeGeneration += 1;
                 realtime.abort();
+                this.liveness.noteNetworkFailure();
                 this.realtimeFailed();
               }
             }
@@ -449,6 +463,9 @@ export class ShowPageVoiceDictation {
         },
         onLevel: (rms) => {
           if (this.abortController.signal.aborted) return;
+          if (this.captureState === 'live' && this.realtimeState !== 'failed') {
+            this.liveness.observeLevel(rms);
+          }
           this.watchLiveness(rms);
           this.input.onLevel?.(rms);
         },
@@ -457,6 +474,7 @@ export class ShowPageVoiceDictation {
           this.captureState = state;
           // Without Web Audio there is no live PCM: the take's words come over HTTP on release.
           if (state !== 'live' && this.realtimeState !== 'failed') {
+            this.liveness.stop();
             this.realtimeGeneration += 1;
             this.realtime?.abort();
             this.realtimeFailed();
@@ -466,12 +484,14 @@ export class ShowPageVoiceDictation {
         onError: (error) => {
           if (this.abortController.signal.aborted) return;
           this.captureError = error;
+          this.liveness.stop();
           this.realtimeGeneration += 1;
           this.realtime?.abort();
           this.realtimeFailed();
         },
         onStopped: (reason) => {
           this.stopped = true;
+          this.liveness.stop();
           this.endedAt ??= Date.now();
           this.clearReplayBuffer(true);
           this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
@@ -522,6 +542,7 @@ export class ShowPageVoiceDictation {
   }
 
   finish(): void {
+    this.liveness.stop();
     if (this.pipeline) this.endedAt ??= Date.now();
     this.pipeline?.finish();
   }
@@ -578,6 +599,11 @@ export class ShowPageVoiceDictation {
     this.keeper?.retarget(sessionId);
   }
 
+  /** Record or clear the `client_message_id` of an in-flight / uncertain send on this take. */
+  setSendClientId(clientMessageId: string | undefined): void {
+    this.keeper?.setClientMessageId(clientMessageId);
+  }
+
   /**
    * The surface holding this take is gone (unmounted, navigated away). Nothing is sent from it,
    * but nothing is lost either: a take still recording finishes (what was heard is kept), one
@@ -585,6 +611,7 @@ export class ShowPageVoiceDictation {
    */
   detach(): void {
     if (this.abortController.signal.aborted) return;
+    this.liveness.stop();
     if (!this.stopped) this.pipeline?.finish();
     if (!this.keeper || this.shelved) {
       this.abort();
@@ -601,6 +628,7 @@ export class ShowPageVoiceDictation {
   shelve(): void {
     if (this.abortController.signal.aborted || this.shelved) return;
     this.shelved = true;
+    this.liveness.stop();
     this.clearReplayBuffer(true);
     this.realtimeGeneration += 1;
     this.keeper?.forget();
@@ -629,6 +657,7 @@ export class ShowPageVoiceDictation {
    *  set aside is the pending voice items' already, and stays. */
   abort(): void {
     if (this.setAsideRequested) return;
+    this.liveness.stop();
     this.keeper?.forget();
     this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
@@ -672,6 +701,7 @@ export class ShowPageVoiceDictation {
   /** Nothing more is asked of the network for this take, and nothing lands from it. */
   private stopWaiting(): void {
     this.setAsideRequested = true;
+    this.liveness.stop();
     this.clearReplayBuffer(true);
     this.realtimeGeneration += 1;
     this.abortController.abort();
@@ -793,15 +823,43 @@ export class ShowPageVoiceDictation {
       after: this.input.after,
       context: this.context,
       signal: this.uploads.signal,
-      onPreview: (preview) => {
+      onWireSend: (backedUp) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+          || this.stopped
+          || this.captureState !== 'live'
+        ) return;
+        this.liveness.noteWireSend(backedUp);
+      },
+      onWireEcho: (kind) => {
         if (
           this.realtimeGeneration !== generation
           || !desktopVoiceLock.current(this.lockToken)
           || this.abortController.signal.aborted
         ) return;
+        this.liveness.noteWireEcho(kind);
+      },
+      onReady: () => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+        ) return;
+        this.liveness.noteWireEcho('ready');
+      },
+      onPreview: (preview) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+          || this.liveness.shouldSuppressPreview()
+        ) return;
+        const combined = `${preview.text}${preview.stash}`.trim();
+        if (!this.liveness.notePreview(combined)) return;
         this.connectingSpeechMs = 0;
         this.speechWithoutPreviewMs = 0;
-        const combined = `${preview.text}${preview.stash}`.trim();
         if (combined) {
           this.heardWords = true;
           this.firstPreviewAt ??= Date.now();
@@ -851,6 +909,8 @@ export class ShowPageVoiceDictation {
     );
     if (!canReconnect) {
       this.recordRealtimeError(error);
+      if (isRealtimeNetworkError(error)) this.liveness.noteNetworkFailure();
+      else this.liveness.stop();
       if (this.realtimeHedged) {
         // The finish hedge already owns HTTP transcription over cloned segments with its own
         // AbortController; do not enqueue duplicate uploads onto the legacy `uploads.signal` queue.
@@ -875,6 +935,7 @@ export class ShowPageVoiceDictation {
         this.recordRealtimeError('queue_overflow');
         this.realtimeGeneration += 1;
         nextRealtime.abort();
+        this.liveness.noteNetworkFailure();
         this.realtimeFailed();
         return;
       }
@@ -909,6 +970,7 @@ export class ShowPageVoiceDictation {
       this.recordRealtimeError('liveness_timeout');
       this.realtimeGeneration += 1;
       this.realtime?.abort();
+      this.liveness.noteNetworkFailure();
       this.realtimeFailed();
       return;
     }
@@ -918,6 +980,7 @@ export class ShowPageVoiceDictation {
     this.recordRealtimeError('liveness_timeout');
     this.realtimeGeneration += 1;
     this.realtime?.abort();
+    this.liveness.noteNetworkFailure();
     this.realtimeFailed();
   }
 
@@ -943,7 +1006,7 @@ export class ShowPageVoiceDictation {
     this.ensureFinalSegment();
     const finalizeStartedAt = this.endedAt ?? Date.now();
     if (this.realtime && this.realtimeState !== 'failed' && this.captureError === undefined) {
-      const outcome = await this.finalizeRealtimeWithHedge(this.realtime);
+      const outcome = await this.finalizeRealtimeWithHedge(this.realtime, this.liveness.isBehind());
       if (this.abortController.signal.aborted) throw cancelledError();
       if (outcome.kind === 'ok') {
         this.finalizedViaRealtime = outcome.viaRealtime;
@@ -951,6 +1014,7 @@ export class ShowPageVoiceDictation {
         return outcome.text;
       }
       if (outcome.kind === 'both-failed') {
+        this.realtimeState = 'failed';
         throw outcome.error;
       }
       this.realtimeState = 'failed';
@@ -964,185 +1028,47 @@ export class ShowPageVoiceDictation {
     return text;
   }
 
-  /** Races `realtime.finish()` against a delayed HTTP fallback launched at
-   *  `VOICE_REALTIME_FINISH_HEDGE_MS`. Normal takes settle before the hedge fires (zero extra
-   *  requests); a stalled or dropped socket lets the full-take HTTP upload finish and aborts the
-   *  loser so nothing double-sends or returns a partial segment set. */
+  /** Races `realtime.finish()` against an HTTP fallback launched at 0 ms when live preview
+   *  already fell behind (`immediateHedge`), or after `VOICE_REALTIME_FINISH_HEDGE_MS` otherwise. */
   private finalizeRealtimeWithHedge(
     realtime: VoiceRealtime,
-  ): Promise<
-    | { kind: 'ok'; text: string; viaRealtime: boolean }
-    | { kind: 'fallback' }
-    | { kind: 'both-failed'; error: unknown }
-  > {
-    return new Promise((resolve) => {
+    immediateHedge = false,
+  ): Promise<RealtimeFinishRaceOutcome> {
+    return raceRealtimeFinishWithHttp({
+      signal: this.abortController.signal,
+      realtime,
+      segments: this.segments,
+      immediateHedge,
+      hedgeDelayMs: VOICE_REALTIME_FINISH_HEDGE_MS,
       // A take that already suffered a mid-take reconnect and now also stalls past the hedge
       // delay yields to the complete full-WAV HTTP upload rather than racing a twice-troubled line.
-      const allowRealtimeAfterHedge = this.realtimeRetries === 0;
-      let settled = false;
-      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-      let hedgeStarted = false;
-      let hedgeDone = false;
-      let realtimeDone = false;
-      let realtimeFailure: unknown;
-      let hedgeFailure: unknown;
-      let hedgeAbort: AbortController | null = null;
-      let hedgeSegments: PendingVoiceSegment[] | null = null;
-
-      const syncHedgeReceipts = () => {
-        if (!hedgeSegments) return;
-        for (let i = 0; i < hedgeSegments.length && i < this.segments.length; i += 1) {
-          const cloned = hedgeSegments[i];
-          const target = this.segments[i];
-          if (!cloned.final && cloned.receipt && !cloned.error && !target.receipt) {
-            target.receipt = cloned.receipt;
-            target.transcriptionStarted = true;
-          }
-        }
-      };
-
-      const finish = (
-        outcome:
-          | { kind: 'ok'; text: string; viaRealtime: boolean }
-          | { kind: 'fallback' }
-          | { kind: 'both-failed'; error: unknown },
-      ) => {
-        if (settled) return;
-        settled = true;
-        this.realtimeGeneration += 1;
-        if (hedgeTimer !== null) {
-          clearTimeout(hedgeTimer);
-          hedgeTimer = null;
-        }
-        this.abortController.signal.removeEventListener('abort', onParentAbort);
-        resolve(outcome);
-      };
-
-      const onParentAbort = () => {
-        hedgeAbort?.abort();
-        realtime.abort();
-        finish({ kind: 'both-failed', error: cancelledError() });
-      };
-
-      if (this.abortController.signal.aborted) {
-        finish({ kind: 'both-failed', error: cancelledError() });
-        return;
-      }
-      this.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
-
-      const startHedge = () => {
-        if (settled || hedgeStarted || this.abortController.signal.aborted) return;
-        hedgeStarted = true;
+      allowRealtimeAfterHedge: this.realtimeRetries === 0,
+      finalizeHttp: (clonedSegments, hedgeSignal) => this.dependencies.finalize(clonedSegments, {
+        dictationId: this.dictationId,
+        before: this.cleanupContext.before,
+        after: this.cleanupContext.after,
+      }, {
+        signal: hedgeSignal,
+        context: this.context,
+        retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+      }),
+      onHedgeStart: () => {
         this.realtimeHedged = true;
-        hedgeAbort = new AbortController();
-        if (!allowRealtimeAfterHedge) {
-          realtimeDone = true;
-          this.captureRealtimeTimings();
-          this.realtimeState = 'failed';
-          this.recordRealtimeError('finish_hedged');
-          realtime.abort();
-        }
-        hedgeSegments = this.segments.map((segment) => ({
-          ...segment,
-          task: Promise.resolve(),
-          transcriptionStarted: false,
-          error: undefined,
-        }));
-        const retryUntil = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
-        void this.dependencies.finalize(hedgeSegments, {
-          dictationId: this.dictationId,
-          before: this.cleanupContext.before,
-          after: this.cleanupContext.after,
-        }, {
-          signal: hedgeAbort.signal,
-          context: this.context,
-          retryUntil,
-        }).then((result) => {
-          hedgeDone = true;
-          if (settled) return;
-          if (this.abortController.signal.aborted) {
-            finish({ kind: 'both-failed', error: cancelledError() });
-            return;
-          }
-          if (!result.text.trim()) {
-            hedgeFailure = new VoiceTranscriptionError('empty');
-            if (realtimeDone) {
-              this.realtimeState = 'failed';
-              finish({ kind: 'both-failed', error: hedgeFailure });
-            }
-            return;
-          }
-          this.captureRealtimeTimings();
-          this.realtimeState = 'failed';
-          this.recordRealtimeError('finish_hedged');
-          realtime.abort();
-          finish({ kind: 'ok', text: result.text, viaRealtime: false });
-        }, (error) => {
-          hedgeDone = true;
-          syncHedgeReceipts();
-          if (settled) return;
-          if (this.abortController.signal.aborted) {
-            finish({ kind: 'both-failed', error: cancelledError() });
-            return;
-          }
-          hedgeFailure = error;
-          if (realtimeDone) {
-            this.realtimeState = 'failed';
-            finish({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
-          }
-        });
-      };
-
-      hedgeTimer = setTimeout(() => {
-        hedgeTimer = null;
-        startHedge();
-      }, VOICE_REALTIME_FINISH_HEDGE_MS);
-
-      void realtime.finish().then((result) => {
-        realtimeDone = true;
+      },
+      onRealtimeSettled: () => {
         this.captureRealtimeTimings();
-        if (settled) return;
-        if (this.abortController.signal.aborted) {
-          hedgeAbort?.abort();
-          finish({ kind: 'both-failed', error: cancelledError() });
-          return;
-        }
-        if (hedgeStarted && !allowRealtimeAfterHedge) return;
-        if (!result.text.trim()) {
-          realtimeFailure = new VoiceTranscriptionError('empty');
-          this.recordRealtimeError('empty');
-          if (!hedgeStarted) {
-            finish({ kind: 'fallback' });
-            return;
-          }
-          if (hedgeDone) {
-            this.realtimeState = 'failed';
-            finish({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
-          }
-          return;
-        }
-        hedgeAbort?.abort();
-        finish({ kind: 'ok', text: result.text, viaRealtime: true });
-      }, (error) => {
-        realtimeDone = true;
-        this.captureRealtimeTimings();
-        if (settled) return;
-        if (this.abortController.signal.aborted) {
-          hedgeAbort?.abort();
-          finish({ kind: 'both-failed', error: cancelledError() });
-          return;
-        }
-        realtimeFailure = error;
+      },
+      onRealtimeError: (error) => {
         this.recordRealtimeError(error);
-        if (!hedgeStarted) {
-          finish({ kind: 'fallback' });
-          return;
-        }
-        if (hedgeDone) {
-          this.realtimeState = 'failed';
-          finish({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
-        }
-      });
+      },
+      onHedgeWon: () => {
+        this.captureRealtimeTimings();
+        this.realtimeState = 'failed';
+        this.recordRealtimeError('finish_hedged');
+      },
+      onSettled: () => {
+        this.realtimeGeneration += 1;
+      },
     });
   }
 

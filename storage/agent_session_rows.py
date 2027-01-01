@@ -1201,6 +1201,7 @@ def create_agent_session_row(
     metadata: dict[str, Any] | None = None,
     now: str | None = None,
     require_workdir: bool = True,
+    defer_workdir: bool = False,
 ) -> str:
     """Create the one public Session row used by every platform.
 
@@ -1234,9 +1235,15 @@ def create_agent_session_row(
         if agent_title is not None else (title or "").strip() or None
     )
     metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
+    if defer_workdir and SESSION_PROJECT_BASE_METADATA_KEY not in metadata_value:
+        # A first controller turn already owns the writer here. It can snapshot
+        # its exact cwd without resolving anything; never adopt a different
+        # scope as its parent. Skill/MCP discovery checks physical containment.
+        if scope_workdir:
+            metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = scope_workdir if scope_workdir == resolved_workdir else None
     # A Workbench move can explicitly snapshot *no* parent rules. A fork
     # inherits that absence, unlike a new chat with no snapshot at all.
-    if metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
+    elif metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
         project_base = normalize_session_project_base(
             resolved_workdir,
             metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),

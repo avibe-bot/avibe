@@ -438,14 +438,11 @@ class TaskExecutionStore:
         expected_reference_agent_id: Optional[str] = None,
     ) -> TaskExecutionRequest:
         if self._sqlite is not None:
-            advice = {}
             number = self._sqlite.enqueue_run(
                 self.queued_run_payload(request),
-                advice=advice,
                 expected_enabled_agent_id=expected_enabled_agent_id,
                 expected_reference_agent_id=expected_reference_agent_id,
             )
-            request.message_when = advice.get('when')
             if number is not None:
                 request.metadata = {**(request.metadata or {}), "message_number": number}
             if expected_reference_agent_id is not None:
@@ -473,11 +470,9 @@ class TaskExecutionStore:
     ) -> TaskExecutionRequest:
         """Insert a caller-owned identity without ever resetting an existing Run."""
 
-        advice = {}
         if self._sqlite is not None:
             self._sqlite.enqueue_run(
                 self.queued_run_payload(request),
-                advice=advice,
                 expected_enabled_agent_id=expected_enabled_agent_id,
                 if_absent=True,
             )
@@ -494,7 +489,6 @@ class TaskExecutionStore:
         if stored is None:
             raise RuntimeError(f"Identified Run {request.id} was not persisted")
         queued = TaskExecutionRequest.from_dict(stored)
-        queued.message_when = advice.get('when')
         return queued
 
     def enqueue_task_run(

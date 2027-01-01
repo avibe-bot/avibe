@@ -208,6 +208,13 @@
     "device_target_model": "Choose a model for the device Bot.",
     "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
   },
+  "newDevice": {
+    "asks": "A new device is waiting for you to confirm it",
+    "signedIn": "A new device signed in",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
+    "unknown": "Unknown device"
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
@@ -423,6 +430,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",
+      "jobProcessLimit": "The command was stopped: it ran too many processes at once.",
+      "jobMemoryLimit": "The command was stopped: it used too much memory.",
+      "jobLimitUnconfirmed": "Avibe tried to stop the command after it hit a resource limit, but some processes may still be running.",
       "jobStoppedByVibeStop": "The command was stopped by `vibe stop`.",
       "jobStoppedAtLifetime": "The command was stopped when the Watch reached its lifetime.",
       "jobEndedWithoutExitCode": "The command ended without an exit code.",
@@ -858,6 +868,7 @@
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
       "bot_voice_invalid": "This voice is not available.",
+      "bot_labels_invalid": "A label has at most 16 characters, and a card at most 20 labels.",
       "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },
@@ -1250,6 +1261,7 @@
       "timedOut": "{backend} setup timed out. Start setup again to retry.",
       "success": "{backend} login is active again.",
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
+      "loginFinishing": "The last sign-in is still finishing. Its folder isn't responding. Try again in a little while.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeMixedSettings": "OpenCode has conflicting settings for this provider. Save the Base URL and API key together.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new Base URL and API key together.",
@@ -1360,6 +1372,7 @@
       "error": {
         "cannotReadArgsJson": "Cannot read the --args-json file: {error}",
         "argsJsonObject": "--args-json must contain a JSON object",
+        "argsJsonObjectWindows": "--args-json must contain a JSON object. On Windows, the shell may have stripped the quotes; use --arg name=value instead.",
         "argNameValue": "--arg values must use name=value",
         "sessionArgumentForbidden": "The Computer Use session is bound to the caller's Avibe Session and cannot be supplied through --args-json or --arg.",
         "outputArgumentConflict": "Use --output or screenshot_out_file in --args-json, not both.",
@@ -1533,10 +1546,10 @@
     "restartRefused": "Nothing was restarted. Avibe Desktop manages this Avibe, and this command belongs to an older installation. Use {path} restart."
   },
   "cliHealth": {
-    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
+    "versionMismatch": "Expected {backend} {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
-    "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."
+    "repairPathConflict": "Another {backend} command or a leftover file is in the way, so nothing was installed or repaired. Remove that file or its PATH entry and try again, or reinstall {backend} with its original installer."
   },
   "agentInstall": {
     "installFailed": "Could not install {backend}.",

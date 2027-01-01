@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 
+from core.folder_health import read_folder, read_folder_sync
 from core.mcp_hub.native import claude_path
 from vibe.native_inventory_files import read_native_file
 
@@ -90,6 +91,12 @@ def claude_picker_environment(settings, *, launch_env=None):
     if launch_env is None:
         launch_env = build_claude_subprocess_env(settings, settings_env=file_env)
     return file, {**file_env, **launch_env}
+
+
+async def read_claude_picker_environment(settings, *, launch_env=None):
+    from vibe.claude_config import get_claude_home
+
+    return await read_folder(get_claude_home(), lambda: claude_picker_environment(settings, launch_env=launch_env))
 
 
 def claude_auth_overridden(file, env, *, include_masked=False) -> bool:
@@ -174,9 +181,13 @@ def inventory_scope(backend: str, config, *, cwd: str | None = None) -> NativeSc
         return None
     try:
         if backend == "codex":
-            return _codex_scope()
+            from vibe.codex_config import get_codex_home
+
+            return read_folder_sync(get_codex_home(), _codex_scope)
         if backend == "claude":
-            return _claude_scope(settings)
+            from vibe.claude_config import get_claude_home
+
+            return read_folder_sync(get_claude_home(), lambda: _claude_scope(settings))
         if backend == "antigravity":
             from modules.agents.antigravity.models import account_cache_identity
 
@@ -184,7 +195,8 @@ def inventory_scope(backend: str, config, *, cwd: str | None = None) -> NativeSc
         elif backend == "opencode":
             from modules.agents.opencode.picker_inventory import binding
 
-            bound = binding(config, cwd)
+            directory = Path(cwd or config.runtime.default_cwd).expanduser()
+            bound = read_folder_sync(directory, lambda: binding(config, cwd))
             return NativeScope(*bound, backend) if bound else None
         else:
             return None

@@ -51,6 +51,38 @@ def test_owned_venv_python_uses_real_image_and_keeps_selected_generation(monkeyp
         runtime._owned_python_options(argv, env)
 
 
+@pytest.mark.parametrize('failure', ['unreadable', 'relative-home', 'duplicate-home', 'missing-python', 'directory'])
+def test_only_the_running_venv_can_keep_its_launcher_when_base_lookup_fails(tmp_path, monkeypatch, caplog, failure):
+    """An optional second-hop lookup cannot make a working installation stop launching children."""
+    python = tmp_path / 'venv' / 'Scripts' / 'python.exe'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    config = python.parent.parent / 'pyvenv.cfg'
+    home = tmp_path / 'base'
+    home.mkdir()
+    if failure == 'unreadable':
+        config.write_bytes(b'home = \xff\n')
+    elif failure == 'relative-home':
+        config.write_text('home = relative\n', encoding='utf-8')
+    elif failure == 'duplicate-home':
+        (home / python.name).touch()
+        config.write_text(f'home = {home}\n' * 2, encoding='utf-8')
+    else:
+        config.write_text(f'home = {home}\n', encoding='utf-8')
+        if failure == 'directory':
+            (home / python.name).mkdir()
+    selected = SimpleNamespace(platform='win32', executable=str(python), _base_executable=str(python),
+                               prefix=str(config.parent), base_prefix=str(home))
+    monkeypatch.setattr(runtime, 'sys', selected)
+    argv, env = [str(python), '-IB', '-c', 'pass'], {'AVIBE_HOME': 'isolated'}
+    assert runtime._owned_python_options(argv, env) == {'env': {'AVIBE_HOME': 'isolated'}}
+    assert [r.levelname for r in caplog.records if r.name == runtime.__name__] == ['WARNING']
+
+    selected.executable = str(tmp_path / 'other' / 'python.exe')
+    with pytest.raises(OSError):
+        runtime._owned_python_options(argv, env)
+
+
 @pytest.mark.parametrize('case', [
     'redirector', 'not-parent', 'different-port', 'different-image', 'reused', 'unreadable', 'unknown-image',
 ])
@@ -105,7 +137,8 @@ def test_ui_worker_can_take_over_only_its_own_windows_redirector(tmp_path, monke
         assert path.read_text() == str(parent.pid)
 
 
-def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('launcher_as_base', [False, True])
+def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path, launcher_as_base):
     """The owning spawn boundary applies its policy to the entire child tree."""
     monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name="nt", environ={}))
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
@@ -118,7 +151,12 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         path.parent.mkdir(parents=True)
         path.touch()
     (python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
-    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(python), _base_executable=str(base)))
+    # A service launched directly with the venv's argv[0] can report the redirector
+    # as its own base. Both log sinks and the next worker still need direct handles.
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(
+        platform='win32', executable=str(python), _base_executable=str(python if launcher_as_base else base),
+        prefix=str(python.parent.parent), base_prefix=str(base.parent),
+    ))
     spawned = []
 
     def popen(args, **kwargs):

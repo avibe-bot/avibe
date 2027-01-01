@@ -12,6 +12,7 @@ import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader'
 import { WorkbenchSplitShell } from '@/components/workbench/WorkbenchSplitShell';
 
 import { ContactAvatar } from './ContactAvatar';
+import { LabelStrip } from './ContactLabels';
 import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
 import {
   ContactsGroup,
@@ -34,6 +35,15 @@ export interface ContactsPageViewProps {
   headerState?: string;
   /** Optional right-aligned header action (「添加」 when `letters` is enabled). */
   headerActions?: ReactNode;
+  /** His labels. `of`: those of each row (a partner's handle, an own partner's key,
+   *  `friend:<id>`); `all`: every one in use, in the order he made them; `selected`: the one the people are
+   *  narrowed to. */
+  labels?: {
+    of: Readonly<Record<string, readonly string[]>>;
+    all: readonly string[];
+    selected: string | null;
+    onSelect: (label: string | null) => void;
+  } | null;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
   /** 「我的实例」: the partners on his other Avibes, newest dealings first, between this Avibe's and the friends.
@@ -42,6 +52,8 @@ export interface ContactsPageViewProps {
   /** Avibes in his account that wait for 「是我的 / 不是我的」: the first rows of 「我的实例」. */
   ownQuestions?: ReactNode;
   onSelectOwn?: (row: OwnListRowModel) => void;
+  /** True when the reader is the instance Owner (Manager reads the owner's other Avibes section read-only). */
+  isOwner?: boolean;
   /** Whom he has added, a kind of their own under 「联系人」, when `letters` is on. */
   outsideFriends?: readonly FriendListRowModel[];
   /** Whom his partners propose: the first rows of 「联系人」. */
@@ -95,14 +107,16 @@ export function ContactsPageView({
   topStrip,
   headerState,
   headerActions,
-  partners,
-  ownPartners = [],
-  ownQuestions = null,
+  labels = null,
+  partners: everyPartner,
+  ownPartners: everyOwn = [],
+  ownQuestions: askedOwn = null,
   onSelectOwn,
-  outsideFriends = [],
-  proposals = null,
-  blocked = [],
-  inviteHint = null,
+  isOwner = true,
+  outsideFriends: everyFriend = [],
+  proposals: proposed = null,
+  blocked: everyBlocked = [],
+  inviteHint: hint = null,
   friendsLoadError = null,
   partnersLoading = false,
   listError = null,
@@ -124,6 +138,19 @@ export function ContactsPageView({
   detailKey = null,
 }: ContactsPageViewProps) {
   const { t } = useTranslation();
+  // Narrowed by one label, the people are those who carry it, in their kinds as before. What is
+  // not somebody with a label (a question, a proposal, the blocked) is not part of that list. On a row the
+  // label he narrowed by is not said again.
+  const by = labels?.selected ?? null;
+  const carries = (key: string) => !by || (labels?.of[key] ?? []).includes(by);
+  const labelsOf = (key: string) => (labels?.of[key] ?? []).filter((each) => each !== by);
+  const partners = everyPartner.filter((each) => carries(each.handle));
+  const ownPartners = everyOwn.filter((each) => carries(each.key));
+  const outsideFriends = everyFriend.filter((each) => carries(`friend:${each.id}`));
+  const ownQuestions = by ? null : askedOwn;
+  const proposals = by ? null : proposed;
+  const blocked = by ? [] : everyBlocked;
+  const inviteHint = by ? null : hint;
   const mouseInsideRef = useRef(false);
   const touchActiveRef = useRef(false);
   const heldRef = useRef(false);
@@ -211,6 +238,8 @@ export function ContactsPageView({
             </ContactsGroup>
           ) : null}
 
+          {labels ? <LabelStrip labels={labels.all} selected={labels.selected} onSelect={labels.onSelect} /> : null}
+
           {/* The people, in kinds: this Avibe's partners, those on his others, then his contacts. A kind with nobody in
               it is not drawn, and where only one is left it has no heading: a list of one kind needs none. */}
           <div
@@ -259,6 +288,7 @@ export function ContactsPageView({
                           />
                         }
                         title={partner.displayName}
+                        labels={labelsOf(partner.handle)}
                         line={partner.line?.text}
                         tone={partner.line?.tone}
                         selected={selectedHandle === partner.handle}
@@ -277,15 +307,16 @@ export function ContactsPageView({
 
             {hasOwn ? (
               <section data-contacts-kind="own" className="flex flex-col gap-1.5">
-                {twoKinds ? <PageSectionTitle title={t('contacts.own.section')} /> : null}
+                {twoKinds ? <PageSectionTitle title={t(isOwner ? 'contacts.own.section' : 'contacts.own.sectionManager')} /> : null}
                 <ContactsGroup>
                   {ownQuestions}
                   {ownPartners.map((row) => (
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                       title={row.title}
+                      labels={labelsOf(row.key)}
                       aside={row.avibe}
                       line={row.line}
                       tone={row.tone}
@@ -309,8 +340,9 @@ export function ContactsPageView({
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} avatar={row.avatar} size={40} inList />}
                         title={row.title}
+                        labels={labelsOf(key)}
                         aside={row.aside}
                         mono={row.mono}
                         line={row.line}

@@ -52,6 +52,51 @@ def _im_menu(handler_loader, backend: str, hub_agent=None) -> list[str]:
     return [option.value for option in menu.models]
 
 
+def test_telegram_topic_claude_effort_reads_the_native_profile_off_asgi(owner, tmp_path, monkeypatch):
+    # TELEGRAM-TOPIC-001: unlike a bare settings write this path normalizes a model-specific effort.
+    from config.v2_config import V2Config
+    from core.handlers import direct_inventory_identity as identity
+    from core.handlers.direct_model_menu import PickerModel, publish_inventory
+    from core.vibe_agents import VibeAgentStore
+
+    client, headers = owner
+    config = V2Config.load()
+    config.agents.claude.enabled = True
+    config.model_hub.agents["claude"].mode = "direct"
+    config.save()
+    store = VibeAgentStore()
+    try:
+        store.create(name="reviewer", backend="claude")
+    finally:
+        store.close()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    key = identity.inventory_identity("claude", config)
+    assert key
+    publish_inventory("claude", key, [PickerModel("custom", reasoning_efforts=("high",))])
+    # Check the caller of the synchronous wait, not only the worker doing the file read.
+    scope = identity.inventory_scope
+    on_loop = []
+
+    def observe(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return scope(*args, **kwargs)
+
+    monkeypatch.setattr(identity, "inventory_scope", observe)
+    response = client.post("/api/settings/thread", headers=headers, json={
+        "platform": "telegram", "channel_id": "-1001", "thread_id": "42",
+        "settings": {"routing": {"agent_name": "reviewer", "model": "custom", "reasoning_effort": "low"}},
+    })
+    assert response.status_code == 200, response.text
+    assert response.get_json()["settings"]["routing"].get("reasoning_effort") is None
+    assert on_loop == [False]
+
+
 def test_removed_model_leaves_every_surface_until_restored(owner, monkeypatch):
     from core.handlers.settings_handler import SettingsHandler
 

@@ -1,5 +1,6 @@
 import { ADDRESS_RETIRED_EVENT, handleAddressRetiredFrame } from '../addressRetired';
 import { announceExperimentsChanged } from '../experimentsChanged';
+import { announceDevicesWaiting } from '../devicesWaiting';
 import { setLiveSessionTitle } from '../liveSessionTitles';
 import { applyLocalStoreBotsChanged, applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../remoteAuth';
@@ -110,6 +111,11 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   source.addEventListener('experiments.changed', () => {
     if (isActiveSource()) noteStreamFrame('other');
     announceExperimentsChanged();
+  });
+
+  source.addEventListener('devices.waiting', () => {
+    if (isActiveSource()) noteStreamFrame('other');
+    announceDevicesWaiting();
   });
 
   source.addEventListener('voice.consent.updated', () => {

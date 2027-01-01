@@ -147,6 +147,14 @@ UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
     # The second response gives its call the id of the first one. That one ran.
     ([HELLO, None, AGAIN], [2, 'one id'], []), ([HELLO, None, AGAIN], ['one id'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']),
     ([LOOKS, None], [], []),
+    # They ran, and Avibe was not there to take them in, as in a restart. Said again, he has it already.
+    ([HELLO, None], ['away'], ['你好！我是 Vibey。']), ([HELLO, AGAIN, None, LOOKS], ['away'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']), ([HELLO, True], ['away'], []),
+    ([HELLO, None, True], ['away'], []), ([HELLO, None, AGAIN], [2, 'away'], []), ([DEPLOYED, None], ['away'], []), ([HELLO.replace('main/{n}', 'product'), None], ['away'], []),
+    # Its second try waits first. Where nothing starts, nobody has waited, and the words can be about that.
+    ([HELLO, 'sleep 5; ' + AGAIN, None], ['away'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']), (['sleep 1 && ' + UNIX, None], ['away'], ['It is $42.']),
+    (['sleep 60; ' + UNIX, None], [], []), ([HELLO, None, 'sleep 5; ' + AGAIN], [2], []), (['sleep 5; ' + DEPLOYED, None], ['away'], []),
+    # Two in one command: that line can be about the first, and the second was refused.
+    ([f'{HELLO}\n{AGAIN}', None], ['away'], []), ([f'{HELLO}\n{AGAIN}', None], [], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']),
     # One of them did tell him: ``True`` is a word that got there, and a script of its own can say one too.
     ([HELLO, None, './tell.sh'], [], []), ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
 ])
@@ -154,13 +162,16 @@ async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(
     """``None``: it ends on its slip, and the line comes. Behind that it ends so again."""
     from core.agent_core.tools.args import error_result, text_result
     from core.agent_core.tools.bash import NEVER_RAN
+    from core.words_of_a_command import NOBODY_THERE
 
     async def shell(arguments, _ctx):
         at = int(arguments['description'])
         if commands[at] in (True, './tell.sh'):
             _sent(engine, _turn(request.context), room=True)
             return text_result('Sent as main/2.')
-        return error_result('Not sent: there is no such address.' if at in ran else 'The command did not start.', details=None if at in ran else NEVER_RAN)
+        if at in ran:
+            return error_result('Not sent: there is no such address.')
+        return error_result(f'{NOBODY_THERE}\n\nCommand exited with code 1') if 'away' in ran else error_result('The command did not start.', details=NEVER_RAN)
 
     harness = _Harness(engine, tmp_path, 'avibe', [], tools=[FakeTool('powershell', execute=shell)], session_id=SID)
     request = harness.request('你好', **ASKED)

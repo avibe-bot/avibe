@@ -79,6 +79,30 @@ export type PythonRequirement = {
   installer: PythonRequirementInstaller | null;
 };
 
+export type ProgramLayerTouch = 'vault' | 'sign-in';
+
+export type ProgramLayerReady = {
+  name: string;
+  version: string;
+  touches: ProgramLayerTouch[];
+  changes: number;
+};
+
+export type ProgramLayerLeft = {
+  version: string | null;
+  why: 'failed' | 'withdrawn';
+};
+
+export type ProgramLayerChange = 'changing' | 'failed';
+
+export type ProgramLayerStatus = {
+  active: string | null;
+  sealed_version: string;
+  ready: ProgramLayerReady | null;
+  left: ProgramLayerLeft | null;
+  change?: ProgramLayerChange | null;
+};
+
 /** What `/api/version` reports (vibe/api.py `get_version_info`). */
 export type UpdateSnapshot = {
   current: string;
@@ -107,6 +131,8 @@ export type UpdateSnapshot = {
   auto_update_status?: AutoUpdateStatus | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;
+  /** Desktop-managed hosts with program layers (`core/program_layer.py`). Absent or null where there are no layers. */
+  program_layer?: ProgramLayerStatus | null;
   build?: {
     kind: 'package' | 'source';
     revision?: string;

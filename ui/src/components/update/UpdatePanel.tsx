@@ -12,12 +12,13 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Copy as CopyIcon, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
-import { cn, copyTextToClipboard } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { Button } from '../ui/button';
 import { badgeVariants } from '../ui/badge-variants';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
-import { isPrereleaseVersion, OFFICIAL_STABLE_INSTALL_COMMANDS, releaseNotesUrl } from './versions';
+import type { ProgramLayerTouch } from './types';
+import { formatVersion, isLayerVersion, isPrereleaseVersion, OFFICIAL_STABLE_INSTALL_COMMANDS, releaseNotesUrl } from './versions';
 import * as panelModels from './updatePanelModel';
 import type { UpdatePanelModel, UpdatePanelStatus, UpdateSubject } from './updatePanelModel';
 
@@ -85,6 +86,35 @@ function useSlowInstallNotice(enabled: boolean, startedAt?: string | null): bool
   return enabled && slow;
 }
 
+const TOUCH_KEY = {
+  vault: 'update.layerTouch.vault',
+  'sign-in': 'update.layerTouch.signIn',
+} as const;
+
+function formatTouchesList(
+  touches: readonly ProgramLayerTouch[],
+  t: (key: typeof TOUCH_KEY[ProgramLayerTouch]) => string,
+  language: string,
+): string {
+  const items: string[] = [];
+  for (const touch of touches) {
+    if (!Object.prototype.hasOwnProperty.call(TOUCH_KEY, touch)) continue;
+    const key = TOUCH_KEY[touch];
+    if (key) items.push(t(key));
+  }
+  const [first, second] = items;
+  if (first === undefined) return '';
+  if (second === undefined) return first;
+  if (language.toLowerCase().startsWith('zh')) {
+    if (items.length === 2) return `${first}和${second}`;
+    const last = items[items.length - 1] ?? '';
+    return `${items.slice(0, -1).join('、')}和${last}`;
+  }
+  if (items.length === 2) return `${first} and ${second}`;
+  const last = items[items.length - 1] ?? '';
+  return `${items.slice(0, -1).join(', ')}, and ${last}`;
+}
+
 function useStatusCopy(
   status: UpdatePanelStatus | null,
   subject: UpdateSubject,
@@ -92,7 +122,7 @@ function useStatusCopy(
   installStartedAt?: string | null,
   suppressSlowNotice?: boolean,
 ): Copy | null {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // Show the slow-network line only for a standalone Runtime while it answers
   // (never for Desktop's own post-download installer or an unreachable host).
   const slowInstall = useSlowInstallNotice(
@@ -107,8 +137,18 @@ function useStatusCopy(
     case 'current':
       // Ahead of the latest stable release on a pre-release: not "up to date", and nothing to downgrade to.
       return { tone: 'success', title: t(status.awaitingStable ? 'dashboard.awaitingStableRelease' : 'update.status.current') };
-    case 'available':
+    case 'available': {
       // Good news, not a warning: orange and red are for failures only.
+      if (status.layer) {
+        const detail = t('update.status.layerAvailableDetail', { count: status.layer.changes });
+        const what = formatTouchesList(status.layer.touches, t, i18n.resolvedLanguage ?? i18n.language ?? 'en');
+        return {
+          tone: 'info',
+          offer: true,
+          title: t('update.status.available'),
+          detail: what ? t('update.status.layerTouches', { detail, what }) : detail,
+        };
+      }
       return {
         tone: 'info',
         offer: true,
@@ -119,6 +159,7 @@ function useStatusCopy(
           : named ? t('update.status.availableAppDetail', { name: named.other })
             : subject === 'runtime' ? undefined : t('update.status.availableDetail'),
       };
+    }
     case 'auto-update-paused':
       // ui/design: update/panel/auto-update-paused
       return { tone: 'neutral', title: t('update.status.autoUpdatePaused'), plain: true };
@@ -173,18 +214,40 @@ function useStatusCopy(
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'rolled-back':
-      return { tone: 'warning', title: t('update.status.rolledBack', { version: status.version }), plain: true };
-    case 'updated':
+      return {
+        tone: 'warning',
+        title: t('update.status.rolledBack', { version: formatVersion(status.version) }),
+        plain: true,
+      };
+    case 'layer-failed':
+      return {
+        tone: 'warning',
+        title: status.version
+          ? t('update.status.layerFailed', { version: formatVersion(status.version) })
+          : t('update.status.layerFailedNoVersion'),
+        plain: true,
+      };
+    case 'withdrawn':
+      return {
+        tone: 'warning',
+        title: status.version
+          ? t('update.status.withdrawn', { version: formatVersion(status.version) })
+          : t('update.status.withdrawnNoVersion'),
+        plain: true,
+      };
+    case 'updated': {
+      const formatted = status.version ? formatVersion(status.version) : null;
       return {
         tone: 'success',
         // Beside another subject, the result names what was updated.
         title: named
-          ? status.version
-            ? t('update.status.updatedNamedTo', { name: named.name, version: status.version })
+          ? formatted
+            ? t('update.status.updatedNamedTo', { name: named.name, version: formatted })
             : t('update.status.updatedNamed', { name: named.name })
-          : status.version ? t('update.status.updatedTo', { version: status.version }) : t('update.status.updated'),
+          : formatted ? t('update.status.updatedTo', { version: formatted }) : t('update.status.updated'),
         detail: status.restarting ? t('update.status.restarting') : undefined,
       };
+    }
     case 'update-failed': {
       const reason = status.reason ?? 'failed';
       return {
@@ -215,11 +278,13 @@ function Setting({ label, hint, enabled, onChange, busy }: {
   );
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({ label, wrap = false, children }: { label: string; wrap?: boolean; children: ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 text-sm">
+    <div className={cn('flex justify-between gap-3 text-sm', wrap ? 'items-start' : 'items-center')}>
       <span className="shrink-0 text-muted">{label}</span>
-      <span className="flex min-w-0 items-center justify-end gap-1.5 text-right">{children}</span>
+      <span className={cn('flex min-w-0 items-center justify-end text-right', wrap ? 'flex-wrap gap-x-1.5 gap-y-1' : 'gap-1.5')}>
+        {children}
+      </span>
     </div>
   );
 }
@@ -228,25 +293,27 @@ function Offered({ model }: { model: UpdatePanelModel }) {
   const { t } = useTranslation();
   const offered = model.latest;
   if (!offered) return null;
+  const layerVersion = isLayerVersion(offered);
+  const displayOffered = formatVersion(offered);
   const labelKey = model.latestIsStable
     ? 'update.row.latestStable'
     : model.latestIsBlocked
       ? 'update.row.latest'
       : 'update.row.offered';
   return (
-    <Row label={t(labelKey)}>
+    <Row label={t(labelKey)} wrap={layerVersion}>
       {isPrereleaseVersion(offered) && (
         <span className={badgeVariants({ variant: 'info' })}>{t('dashboard.prereleaseBadge')}</span>
       )}
       <a
-        href={releaseNotesUrl(offered)}
+        href={model.latestUrl ?? releaseNotesUrl(offered)}
         target="_blank"
         rel="noreferrer"
         className="inline-flex min-w-0 items-center gap-1 rounded-sm font-mono font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={t('dashboard.releaseNotes')}
-        aria-label={t('dashboard.releaseNotesFor', { version: offered })}
+        aria-label={t('dashboard.releaseNotesFor', { version: displayOffered })}
       >
-        <span className="break-all">{offered}</span>
+        <span className={layerVersion ? 'whitespace-nowrap' : 'break-all'}>{displayOffered}</span>
         <ExternalLink size={12} className="shrink-0 text-muted" aria-hidden="true" />
       </a>
     </Row>
@@ -267,6 +334,69 @@ const ASCII_URL_SPLIT = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
 const TRAILING_URL_PUNCTUATION = /[.,;)]+$/;
 const COPY_CONFIRMATION_MS = 1600;
 
+async function copyTextInContainer(text: string, container: HTMLElement | null): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the container-scoped legacy copy path so Radix Popover stays open.
+    }
+  }
+
+  if (typeof document === 'undefined' || !(container instanceof HTMLElement) || !container.isConnected) {
+    return false;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.tabIndex = -1;
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '0';
+  textarea.style.width = '1px';
+  textarea.style.height = '1px';
+  textarea.style.padding = '0';
+  textarea.style.border = '0';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
+  textarea.style.userSelect = 'text';
+  textarea.style.setProperty('-webkit-user-select', 'text');
+
+  const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const selection = document.getSelection();
+  const rawRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  const originalRange = rawRange && typeof rawRange.cloneRange === 'function' ? rawRange.cloneRange() : rawRange;
+
+  container.appendChild(textarea);
+
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    if (activeElement && activeElement.isConnected && activeElement !== document.body && activeElement !== document.documentElement) {
+      activeElement.focus({ preventScroll: true });
+    }
+    textarea.remove();
+
+    if (selection) {
+      selection.removeAllRanges();
+      if (originalRange) {
+        try {
+          selection.addRange(originalRange);
+        } catch {
+          // Ignore if the original range is no longer valid in the document.
+        }
+      }
+    }
+  }
+}
+
 function InstallCommandBox({ command }: { command: string }) {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -282,7 +412,7 @@ function InstallCommandBox({ command }: { command: string }) {
   }, []);
 
   const handleCopy = () => {
-    void copyTextToClipboard(command, { container: containerRef.current }).then((ok) => {
+    void copyTextInContainer(command, containerRef.current).then((ok) => {
       if (!mountedRef.current) return;
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       if (!ok) {
@@ -483,7 +613,8 @@ export function UpdatePanel({ model, actions, extra, title }: {
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused'
+      || (status?.kind === 'update-failed' && status.reason === 'disk-full')) && actions.update
       ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
@@ -506,7 +637,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {model.current && (
           // A source build has no release, only the package version its revision was built as.
           <Row label={t(status ? 'update.row.current' : 'update.row.package')}>
-            <span className="break-all font-mono font-medium text-foreground">{model.current}</span>
+            <span className="break-all font-mono font-medium text-foreground">{formatVersion(model.current)}</span>
           </Row>
         )}
         <Offered model={model} />
@@ -515,7 +646,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {model.rolledBackFrom && status?.kind !== 'rolled-back' && (
           <StatusNote
             status={{ kind: 'rolled-back', version: model.rolledBackFrom }}
-            copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: model.rolledBackFrom }), plain: true }}
+            copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: formatVersion(model.rolledBackFrom) }), plain: true }}
           />
         )}
         <StatusNote status={status} copy={copy} />

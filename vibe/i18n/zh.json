@@ -208,6 +208,13 @@
     "device_target_model": "请为设备指定的伙伴选择模型。",
     "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
   },
+  "newDevice": {
+    "asks": "一台新设备等你确认",
+    "signedIn": "一台新设备登录了",
+    "line": "{device}，{country}，{time}",
+    "linePlain": "{device}，{time}",
+    "unknown": "未知设备"
+  },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
@@ -423,6 +430,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch 生命周期已到期，但后续 Run {run_id} 仍在执行；Watch 已停止，且没有再创建另一个 Run。",
       "jobExitedWithCode": "命令以退出码 {code} 结束。",
       "jobTimedOut": "命令到达超时时间，已被停止。",
+      "jobProcessLimit": "命令同时运行的进程太多，已被停止。",
+      "jobMemoryLimit": "命令占用的内存太多，已被停止。",
+      "jobLimitUnconfirmed": "命令达到资源上限，Avibe 已尝试停止它，但部分进程可能仍在运行。",
       "jobStoppedByVibeStop": "命令已被 `vibe stop` 停止。",
       "jobStoppedAtLifetime": "Watch 到达生命周期上限，命令已被停止。",
       "jobEndedWithoutExitCode": "命令已结束，但没有留下退出码。",
@@ -858,6 +868,7 @@
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
       "bot_voice_invalid": "没有这个声音。",
+      "bot_labels_invalid": "一个标签最多 16 个字，一张名片最多 20 个标签。",
       "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
@@ -1250,6 +1261,7 @@
       "timedOut": "{backend} 登录修复已超时，请重新发起 setup 再试一次。",
       "success": "{backend} 已重新登录，可继续使用。",
       "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
+      "loginFinishing": "上一次登录还在收尾，那个文件夹没有回应。请稍后再试。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",
@@ -1360,6 +1372,7 @@
       "error": {
         "cannotReadArgsJson": "无法读取 --args-json 文件：{error}",
         "argsJsonObject": "--args-json 必须包含 JSON 对象",
+        "argsJsonObjectWindows": "--args-json 必须包含 JSON 对象。在 Windows 上，shell 可能去掉了引号，请改用 --arg name=value。",
         "argNameValue": "--arg 的值必须使用 name=value 格式",
         "sessionArgumentForbidden": "Computer Use session 已绑定调用方 Avibe Session，不能通过 --args-json 或 --arg 提供。",
         "outputArgumentConflict": "请在 --output 和 --args-json 中的 screenshot_out_file 之间二选一，不能同时提供。",
@@ -1533,10 +1546,10 @@
     "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
-    "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
+    "versionMismatch": "预期安装 {backend} {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
     "installReadbackFailed": "安装程序已结束，但所选 CLI 仍然缺失或无法运行，尚未验证安装成功。请修复后重试。",
     "repairUnavailable": "Avibe 无法安全确定 {backend} 的原安装来源或修复方式。请使用原安装工具重新安装，或选择正确的 CLI 路径；本次未修改任何安装。",
-    "repairPathConflict": "修复环境中仍能找到另一个 OpenCode 命令，本次未开始修复。请移除冲突的 PATH 项，或使用原安装工具重新安装 OpenCode。"
+    "repairPathConflict": "另一个 {backend} 命令或残留文件挡住了这次操作，本次未做任何安装或修复。请移除该文件或对应的 PATH 项后重试，或使用原安装工具重新安装 {backend}。"
   },
   "agentInstall": {
     "installFailed": "无法安装 {backend}。",
@@ -1770,7 +1783,7 @@
   },
   "remote_access": {
     "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
-    "browser_extension_device_name": "浏览器扩展",
+    "browser_extension_device_name": "浏览器插件",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },

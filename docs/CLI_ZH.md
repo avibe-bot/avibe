@@ -119,22 +119,14 @@ vibe who ses3eqbd6mtfe        # 一个 Session 的全部字段
 vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Session 中按关键词查找（匹配任意词）
 vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
-vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
-vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
-Waiting for `vibe agent run` reviewers on PR 4539
-MSG_END
-vibe who set --clear
-vibe who set --when - <<'MSG_END'                  # 告诉别人何时应唤醒本 Session、何时消息可稍后再看（最多 200 字，空文本清除）
-now if something is broken, else later
-MSG_END
+vibe who qa@harbor --label Client --unlabel Friend   # 给联系人加一个标签、去掉另一个；伙伴（product）同样
 ```
 
-`doing:` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示 `last asked:`（单行、
+`doing:` 是 Session 最近自己写的那一行，取自它每个 Turn 结尾收尾单里的 `doing`；没写过，或者已经过时，就显示 `last asked:`（单行、
 截断并加引号的最近任务/请求；背后没有消息时不显示）。自己写的一行在之后三个 Turn 内、或者两小时的活动内算有效；超出后
 改回显示 `last asked:`，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
-的方式脱敏。若 Session 或伙伴设置了 `--when` 提示卡，按显式地址查询时（`vibe who ADDRESS`、
-`--bot`、`--session-id` 或 `ADDRESS/NUMBER`）会显示 `when:` 行；列表视图和 `--q` 搜索不显示。
+的方式脱敏。
 
 `--bot HANDLE` 和 `--session-id ID` 仍作为位置参数 `ADDRESS` 的别名保留（已存在的 Session
 id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispatched, still open`）与最近 6 小时
@@ -147,13 +139,16 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 `waiting_on` 和 `others`；`bots` 和 `sessions`（含 `yours`、`live`、`recent_6h`、`recent`）
 只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带 `backend`。
 
-`vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
-伙伴命令一样，`vibe who` 对管理这台 Avibe 的人开放。
+和其他伙伴命令一样，`vibe who` 对管理这台 Avibe 的人开放。`vibe who set` 已经取消：它什么都不改，
+只说明这一行现在从哪里来。
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
-列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼和备注；`vibe who --q WORD`
-会在所有联系人里找。`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
+列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼、备注和标签；`vibe who --q WORD`
+会在所有联系人里找。`vibe who ADDRESS --label WORD` 给伙伴或联系人加上用户的一个标签（已有的，或最多
+16 个字符的新标签），`--unlabel WORD` 把它去掉；两者都可以重复。标签在「联系人」页给列表分组，只留在这台
+Avibe 上：这里的伙伴能看到，对方看不到。能改联系人称呼和备注的人可以改它的标签，能给伙伴改名的人可以改伙伴的标签。
+`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
 100 个字符），`vibe who remove ADDRESS` 撤回自己的提议。
 
 ### 由服务执行的变更
@@ -534,7 +529,7 @@ vibe doctor repair tmux --yes
 - runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器是否选中了不同的已安装版本（失败时列出两边的路径和版本；`stable-launchers` 会把它们都指向最新版本；两个安装同为最后激活时不做任何改动）
 - 正在运行的服务是否比最近一次激活的安装更旧（警告）
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，Avibe 仅在首次使用 Show Page 或显式运行 `vibe runtime prepare` 时将官方 Node.js 22.24.0 私有下载到 `runtime/node` 仅供 Show 使用，不修改 `PATH`，无需 `npm`，不支持 Ubuntu 18.04、CentOS 7 或 `musl`；压缩包与解压目录均附带 `LICENSE`，详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - avault 一次性的 macOS 钥匙串授权（警告；Doctor 从不代为授权，见 `vibe vault key authorize`）
 - `vibe doctor --deep` 还会在不下载正文的情况下探测缺失依赖的精确地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试
@@ -625,7 +620,7 @@ Vault 页面、「设置 → 依赖」和 `vibe doctor` 都会提示。你可以
 vibe remote login
 ```
 
-在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。
+在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。在已经绑定的电脑上运行 `vibe remote login`，它会问要不要重新登录：答 `y`，这台电脑就重新登录，还是同一个 Avibe，它旧的登录凭证作废，手机和浏览器也要重新登录一次；直接按回车什么都不变。
 
 在 Organization 的保守发布版本中，远程工作台仍可用于 Organization 管理，以及按权限
 查看 Project、Session、消息和历史记录。Agent 对话与运行控制、Harness 定义修改与自主执行、
@@ -666,6 +661,14 @@ vibe remote rebind
 ```
 
 它会显示这台电脑绑定的是哪个 Avibe、绑定处于什么状态。继续绑定同一个 Avibe 要在浏览器里完成：用浏览器打开这台电脑本机地址上的 Avibe，进入「设备」页；命令会说明做法，包括没有浏览器的服务器如何用 SSH 端口转发。命令本身提供的是「作为一台新电脑重新绑定」：先列出会失去和会保留的东西，要求输入 `yes`，在 avibe.bot 上删除这台电脑的 Avibe（名字为拥有它的账号保留 30 天），然后给出一个链接，等你在 avibe.bot 上确认，再请你在终端里确认它显示的账号和地址。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 出现 `Binding:` 一行时，指的就是这条命令。命令的提示是英文。
+
+打开了「新设备需要我确认」（「设置 › 设备」），手边又没有已确认的设备时，可以在运行 Avibe 的电脑上确认：有屏幕就打开 Avibe，点「是我」；没有屏幕，就在它的终端里手动运行（SSH 登录也可以）：
+
+```bash
+vibe remote allow
+```
+
+它逐台列出在等的设备，写明账号、时间和来自哪里，由你输入 `yes` 或 `no`。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 会说有几台在等。命令的提示是英文。
 
 ### `vibe screenshot`
 
@@ -859,8 +862,7 @@ MSG_END
   这样的事，仍可使用；只有不在任何 Session 里的脚本还用它说明自己不等最后的回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
-  `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
-  下一行会打印 `product's when: ...`。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
+  `, answering 50414`）。如果当前 Session 发给该接收方的更早消息仍在等待，还会另起一行列出最新的
   5 条（非今日消息带日期，超出时附 `and N older`）并提示 `vibe send --withdraw ADDRESS/NUMBER`。
   拒绝（`Not sent: ...`）与结果不明确（`Not certain: ...`，退出码 1；在 Session 内运行时会提示
   重发前用 `vibe outbox --all` 确认）在标准错误打印一行。
@@ -1023,8 +1025,7 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe agent models <agent>` 会列出可用的值。
 
 命令输出一个 `run` 对象：它的 `id`、`number`（消息编号）、`status`、`run_type`、`agent_name`，以及解析出的
-`session_id`、`scope_id` 和 `visibility`。若接收方设置了 `--when`
-提示卡，本 Session 首次发给它以及该提示卡变更后的首次发送会在 `run` 对象中包含 `when`。如果当前 Session 发给该接收方的
+`session_id`、`scope_id` 和 `visibility`。如果当前 Session 发给该接收方的
 更早消息仍在等待，还会包含 `waiting`（每项含 `number` 与 `at`）。
 
 结果是一条消息：新 Session 的输入会告诉它，做完了、需要决定、或者有问题改变了计划时，用

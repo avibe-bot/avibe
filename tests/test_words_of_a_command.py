@@ -57,6 +57,18 @@ def test_of_a_command_that_is_not_read_as_a_whole_nothing_is(command):
     assert said_in(command) is None
 
 
+def test_a_wait_in_front_of_them_is_no_work():
+    """As Opus 5.6 and Gemini 4 Neon wrote their second try behind a restart."""
+    for wait in ('sleep 5; ', 'sleep 1 && ', 'sleep 5\n', '\n  sleep 0.5 ;', 'sleep 2\r\n'):
+        for send in (_heredoc('Hi'), HI, 'cd /a && ' + HI):
+            assert said_in(wait + send, ran=True) == [('main/1', 'Hi')]
+            assert said_in(wait + send) is None  # It never began, and nobody waited: "Time is up" was not true.
+    for other in ('sleep 5; npm run deploy && ', 'npm run deploy; sleep 5; ', 'sleep 5; sleep 5; ', 'sleep $n; ', 'sleep 5 || ', 'sleep 5 & ', 'sleep 5 | ', 'sleep 5 ', 'sleep; ', 'sleep 5 $(make); '):
+        assert said_in(other + HI, ran=True) is None
+    assert said_in(HI + '; sleep 5; ' + HI, ran=True) is None
+    assert said_in('sleep 5; npm run deploy', ran=True) == []
+
+
 def test_whom_the_words_were_for():
     assert said_in('npm run deploy') == []
     assert said_in("vibe send main/1 'Hi'") == said_in("vibe send --urgent main/1 'Hi'") == [('main/1', 'Hi')] and said_in("cd /a; vibe send main 'It''s 6.\nBye.'; ls") == [('main', "It's 6.\nBye.")]
@@ -73,4 +85,5 @@ def test_a_long_command_costs_nothing():
     began = time.monotonic()
     for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000, 'vibe' * 20000, "'x' | vibe send a" + ' >b' * 20000, 'vibe send ' + '--a ' * 20000, "vibe send a '" + 'b' * 60000):
         said_in(long)
+        said_in('sleep 1;' + long, ran=True)
     assert time.monotonic() - began < 2

@@ -279,10 +279,13 @@ def connect_instance(browser: Browser) -> None:
     state = args.get("state", [])
     if len(state) != 1 or args.get("redirect_uri") != [f"{instance}/auth/callback"]:
         raise ProbeFailure("oidc", response.status)
-    consent = redirect_target(browser.request(authorize), authorize, account, "/oauth/consent")
-    finish = redirect_target(browser.request(consent), consent, account, "/oauth/consent/finish", streamed=True)
-    response = browser.request(finish)
-    callback = redirect_target(response, finish, instance, "/auth/callback")
+    # Whom avibe.bot has nothing to ask gets the code here, or by way of its consent page.
+    page, response = authorize, browser.request(authorize)
+    if not (response.headers.get("Location") or "").startswith(f"{instance}/auth/callback?"):
+        consent = redirect_target(response, authorize, account, "/oauth/consent")
+        page = redirect_target(browser.request(consent), consent, account, "/oauth/consent/finish", streamed=True)
+        response = browser.request(page)
+    callback = redirect_target(response, page, instance, "/auth/callback")
     query = parse_qs(urlsplit(callback).query)
     if query.get("state") != state or len(query.get("code", [])) != 1 or "error" in query:
         raise ProbeFailure("oidc", response.status)

@@ -189,6 +189,54 @@ def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
     submit.assert_not_called()
 
 
+@pytest.fixture
+def on_windows(monkeypatch):
+    from vibe import cli_text
+
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="nt"))
+
+
+def _typed(words):
+    return io.TextIOWrapper(io.BytesIO(words.encode("utf-8")), encoding="ascii")
+
+
+#: What a real Windows PowerShell 5.1 made of three Chinese lines (2026-12-31), and shorter ones.
+@pytest.mark.parametrize("words", ["?????????\n????????? $HOME?100%\n?????n?c?d? ??\r\n", "??\r\n", "PR ??\r\n", "??? PR 7081?CI ?\r\n"])
+def test_words_that_powershell_turned_into_question_marks_are_not_sent(invoke, on_windows, words, monkeypatch):
+    run, submit = invoke
+    code, line = run("product", stdin=_typed(words))
+    assert code == 1 and line == (
+        "Not sent: PowerShell turned your words into question marks on the way. Send them again with "
+        "`$OutputEncoding = [Text.UTF8Encoding]::new();` in front, in the same command. If you did write question marks, give the text in a file.\n")
+    submit.assert_not_called()
+    # Whoever begins a piece of work with them hears the same.
+    monkeypatch.setattr(sys, "stdin", _typed(words))
+    with pytest.raises(OSError, match="PowerShell turned your words into question marks"):
+        cli._read_utf8_input("-")
+
+
+@pytest.mark.parametrize("words", ["Shall I merge it? Or wait?", "Why?", "`a ?? b` stands for the default", "合并了吗???", "Done."])
+def test_other_words_with_question_marks_go(invoke, on_windows, words):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", stdin=_typed(words)) == (0, "Sent as product/50415.\n")
+    assert submit.call_args.args[0]["arguments"]["message"] == words
+
+
+def test_question_marks_go_from_a_file_and_where_no_powershell_is(invoke, tmp_path, monkeypatch, on_windows):
+    from vibe import cli_text
+
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    words = "Is it done??? Then I merge it."  # Somebody did write them: refused once, and the file is the way.
+    assert run("product", stdin=_typed(words))[0] == 1
+    (path := tmp_path / "words").write_text(words, encoding="utf-8")
+    assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="posix"))
+    assert run("product", stdin=_typed(words))[0] == 0
+    assert [call.args[0]["arguments"]["message"] for call in submit.call_args_list] == [words, words]
+
+
 @pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
                                   "MSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null", "MSG_END 2>/dev/null || echo it was not sent"])
 def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
@@ -363,11 +411,20 @@ def test_refusal_text_helper_matches_without_prefix():
     assert refusal_text("unknown_custom", "product", None, "  ") is None
 
 
-def test_unreachable_is_not_a_timeout(invoke):
+def test_unreachable_is_not_a_timeout(invoke, monkeypatch):
     run, submit = invoke
+    monkeypatch.delenv("AVIBE_SESSION_ID")  # In a terminal.
     submit.side_effect = internal_client.InternalServerUnavailable
     assert run("product") == (1, "Not sent: the Avibe service is not running.\n")
     submit.assert_called_once()
+
+
+def test_an_agents_command_that_met_a_restart_is_told_to_send_again(invoke):
+    """By the time that is read the service is back; "is not running" was no longer true, and nobody said the words again."""
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerUnavailable
+    assert run("product") == (1, "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again.\n")
+    submit.assert_called_once()  # Not by itself: the token of its command died with the service.
 
 
 @pytest.mark.parametrize("address", ["sesame", "sesr3l8q5w2n7/14", "Product"])
@@ -443,27 +500,12 @@ def test_send_push_prints_waiting_snapshot_when_present(invoke):
     submit.return_value = result({
         "ok": True,
         "run": {"number": 50416},
-        "when": "now if something is broken, else later",
         "waiting": [{"number": 50415, "at": t1}],
     })
     assert run("product", "--when", "next") == (
         0,
         "Sent as product/50416.\n"
-        "product's when: now if something is broken, else later\n"
         f"Still waiting there: 50415 ({now.strftime('%H:%M')}). To take one back: vibe send --withdraw product/NUMBER\n",
-    )
-    submit.assert_called_once()
-
-
-def test_send_later_prints_when_card(invoke):
-    run, submit = invoke
-    submit.return_value = result({
-        "ok": True, "number": 50417, "kept": True, "when": "now if something is broken, else later",
-    })
-    assert run("product", "--when", "later") == (
-        0,
-        "Kept for product as 50417, until it reads its inbox.\n"
-        "product's when: now if something is broken, else later\n",
     )
     submit.assert_called_once()
 
@@ -811,7 +853,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
-    assert expected["service_away"] == "Not sent: the Avibe service is not running."
+    assert expected["service_away"] == "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again."
     assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
     assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"

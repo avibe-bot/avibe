@@ -1,6 +1,9 @@
 // Friends-of-letters API client, wire types, and strict response parsing
 // matching `pages-api.md` ("Friends", "Friends, second reading", and "BLOCK").
 // Code-only: zero copy.
+import type { BotAvatar } from '@/lib/bots';
+import { parseContactLabels, type ContactLabels, type ContactLabelsChange } from '@/lib/contactLabels';
+
 import {
   COMMON_REFUSAL_CODES,
   fetchLettersJson,
@@ -8,6 +11,7 @@ import {
   LettersApiError,
   nonEmptyStr,
   nullableStr,
+  parseFace,
   parseItems,
   parseLargeFiles,
   parseLettersRefusal,
@@ -65,8 +69,12 @@ export interface LetterFriend {
   avibe: string;
   address: string;
   name: string | null;
+  /** The face of the partner there, once its Avibe has sent it. */
+  avatar?: BotAvatar | null;
   named?: boolean;
   remark?: string | null;
+  /** His own labels for it. Absent where there is none. */
+  labels?: ContactLabels;
   since: string;
   key_since?: string | null;
   added_by: FriendActor;
@@ -95,9 +103,11 @@ export interface OwnPartner {
   name: string;
   /** What it is called there. */
   display: string | null;
+  avatar?: BotAvatar | null;
   /** His own name and remark for it. Of this Avibe alone: that other one never hears of them. */
   called?: string | null;
   remark?: string | null;
+  labels?: ContactLabels;
   last: string | null;
   with: FriendDealing[];
 }
@@ -271,7 +281,8 @@ const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
 const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
-  return { name, display: nonEmptyStr(raw.display), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  const labels = parseContactLabels(raw.labels);
+  return { name, display: nonEmptyStr(raw.display), ...parseFace(raw.avatar), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), ...(labels ? { labels } : {}), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -309,6 +320,7 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
     return null;
   }
   const kc = parseKeyChanged(raw.key_changed);
+  const labels = parseContactLabels(raw.labels);
   const sameOwner = typeof raw.same_owner === 'boolean' ? raw.same_owner : null;
   return {
     id,
@@ -316,8 +328,10 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
     avibe,
     address,
     name: nullableStr(raw.name),
+    ...parseFace(raw.avatar),
     named: raw.named === true,
     remark: nullableStr(raw.remark),
+    ...(labels ? { labels } : {}),
     since: strOrEmpty(raw.since),
     key_since: nullableStr(raw.key_since),
     added_by: addedBy,
@@ -557,13 +571,14 @@ export function createFriendsClient() {
     addFriend: ({ address, name, remark, confirmed, letter }: { address: string; name?: string; remark?: string; confirmed?: boolean; letter?: string }) =>
       postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(remark ? { remark } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
     /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
-    editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
+    editFriend: ({ id, name, remark, labels, partner }: { id: string; name?: string; remark?: string; labels?: ContactLabelsChange; partner?: string }) =>
       postParsed(
         '/api/mail/friends/edit',
         {
           id,
           ...(name !== undefined ? { name } : {}),
           ...(remark !== undefined ? { remark } : {}),
+          ...(labels !== undefined ? { labels } : {}),
           ...(partner !== undefined ? { partner } : {}),
         },
         parseFriendsEditOutcome,

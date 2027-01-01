@@ -29,6 +29,13 @@ scenarios:
     layer: scenario
     backend: claude
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_claude_manual_callback_scenario_accepts_plain_reply_and_completes
+  - id: AUTH-SETUP-216
+    name: Only an explicit retry after a silent Claude login directory can complete sign-in
+    status: covered
+    kind: negative_path
+    layer: scenario
+    backend: claude
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_claude_login_retries_after_directory_recovers
   - id: AUTH-SETUP-003
     name: OpenCode direct key happy path
     status: covered
@@ -655,7 +662,7 @@ scenarios:
     layer: scenario
     backend: personal-claims
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_terminal_login_binds_a_fresh_server_with_one_yes
-    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
+    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer asks once, and Enter changes nothing. Only avibe.bot, the connector and the service start are peers.
     supporting_tests:
       - tests/test_remote_login_cli.py
   - id: AUTH-SETUP-963
@@ -708,6 +715,16 @@ scenarios:
     reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
     supporting_tests:
       - tests/test_page_claim.py
+  - id: AUTH-SETUP-971
+    name: A bound computer signs in again at its terminal for new credentials of the same Avibe, or stays as it is
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_bound_computer_signs_in_again_for_the_same_avibe
+    reason: The command as typed, through the real parser, admission, claim, journal, publication and session check. Another Avibe is declined and the binding stands; the same one gets new credentials and ends the earlier sign-ins. Only avibe.bot, the connector and the start of the service are peers.
+    supporting_tests:
+      - tests/test_remote_login_bound.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
@@ -2108,4 +2125,31 @@ scenarios:
       real 401 refusal still marks an unverified key error. Complementary UI unit
       coverage lives in ProvidersScreen.test.tsx, AddSourceDialog.test.tsx, and
       entryGate.test.ts.
+  - id: AUTH-SETUP-969
+    name: With the switch on, a new device waits without a session until a confirmed one says yes
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_scenario.py::test_a_new_device_waits_for_the_owners_yes_and_comes_in
+    reason: >-
+      Two browsers go through the real login, callback, waiting, answer and sign-out routes over the real store. Refused,
+      confirmed, signed out by the owner, and the switch turned off again. Only avibe.bot's answer is a fixture.
+    supporting_tests:
+      - tests/test_device_guard.py
+      - tests/test_known_devices.py
+  - id: AUTH-SETUP-970
+    name: The mail about a new device signs out exactly that device, once, without a sign-in
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_mail_scenario.py::test_the_mail_about_a_new_device_signs_out_exactly_that_one
+    reason: >-
+      Three browsers go through the real login, callback, notice loop and link routes over the real store, and the link is
+      the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
+    supporting_tests:
+      - tests/test_known_devices.py
 next_priority: []

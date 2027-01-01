@@ -59,6 +59,8 @@ export type DesktopClientState = {
     status: 'signed_out' | 'verifying' | 'second_factor_required' | 'signed_in';
     identity: Account | null; email: string | null;
     gate: 'challenge' | 'enroll' | null; methods: ('passkey' | 'totp')[];
+    /** Native is checking a stored sign-in at launch; absent from older shells. */
+    restoring?: boolean;
   };
   connection: {
     status: 'local' | 'switching' | 'remote_connected' | 'remote_unreachable';
@@ -86,7 +88,7 @@ export type DesktopClientState = {
 /** Workbench receives presentation only; authentication/enrollment details stay bundled. */
 export type DesktopClientProjection = Pick<DesktopClientState,
   'version' | 'revision' | 'generation' | 'connection' | 'local' | 'desktop' | 'remote_auxiliary'> & {
-    account: Pick<DesktopClientState['account'], 'status' | 'identity'>;
+    account: Pick<DesktopClientState['account'], 'status' | 'identity' | 'restoring'>;
   };
 export type DesktopClientAction =
   | { type: 'get_state' }

@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -32,6 +33,7 @@ from core.backend_failure import refused_by_model_hub, terminal_backend_failure_
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.delivery_evidence import DeliveryEvidence, STAGE_PERSIST, STAGE_SEND
 from core.delivery_target import routed_delivery_context
+from core.folder_health import FolderTimeout, folder_step, read_folder
 from core.message_output import MessageOutput, terminal_turn_output
 from core.resource_governance import governor_from_controller
 from modules import claude_sdk_compat as claude_sdk
@@ -101,6 +103,71 @@ def __getattr__(name: str) -> Any:
 
 async def _native_auth_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return await finish_native_operation(asyncio.to_thread(function, *args, **kwargs))
+
+
+class _ClaudeLoginReads:
+    """Cancel the current read, never a credential writer or a started CLI."""
+
+    def __init__(self) -> None:
+        self.abandoned = threading.Event()
+        self.pending: asyncio.Task | None = None
+
+    async def run_owned(self, operation, *, cleanup=None):
+        # Only interrupt a folder wait. If a writer is already running, wait
+        # for it, then retire any flow the cancelled startup handed back.
+        task = asyncio.create_task(operation)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self.abandoned.set()
+            if self.pending is not None:
+                self.pending.cancel()
+            try:
+                result = await finish_native_operation(task)
+            except FolderTimeout:
+                # The deadline raced cancellation; startup already unwound.
+                pass
+            else:
+                if cleanup is not None:
+                    await finish_native_operation(cleanup(result))
+            raise
+
+    def check(self) -> None:
+        if self.abandoned.is_set():
+            raise asyncio.CancelledError
+
+    async def read(self, root, operation):
+        self.check()
+        # CLI resolution can search several folders before a path is known.
+        key = (AgentAuthService._get_cli_binary, "claude") if root is None else None
+        self.pending = asyncio.create_task(read_folder(root, operation, opaque_key=key))
+        try:
+            return await self.pending
+        finally:
+            self.pending = None
+            self.check()
+
+    async def prepare(self, cwd: str) -> None:
+        def prepare_cwd():
+            if not os.path.exists(cwd):
+                self.check()
+                folder_step(publish=True)
+                ensure_workdir(cwd)
+
+        await self.read(cwd, prepare_cwd)
+
+
+@dataclass(frozen=True)
+class _ClaudeLoginInputs:
+    cwd: str
+    binary: str
+    cli_override: str | None
+    permission_mode: str | None
+    language: str
+
+
+class _ClaudeRollbackInProgress(RuntimeError):
+    """The previous login is restoring settings on a silent disk."""
 
 
 class BackendLoginInProgressError(RuntimeError):
@@ -586,6 +653,10 @@ class AuthFlowRegistry:
 class AgentAuthService:
     """Manage backend-specific login flows triggered through IM."""
 
+    # Web and IM have distinct service instances. This signal is advisory;
+    # the native lease, not this set, excludes competing writers.
+    _claude_rollbacks: set[str] = set()
+
     def __init__(self, controller):
         self.controller = controller
         self._flow_registry = AuthFlowRegistry()
@@ -595,6 +666,8 @@ class AgentAuthService:
         self._claude_oauth_batch: ClaudeOAuthBatch | None = None
         self._claude_oauth_lock = asyncio.Lock()
         self._claude_control_flow_starts_in_flight = 0
+        self._claude_recovery: threading.Thread | None = None
+        self._claude_login_language = "en"
         self._recover_interrupted_claude_oauth_settings_backup()
         # Optional callable invoked after a successful *web* auth flow so
         # the UI-server process can ask the long-running controller to
@@ -900,9 +973,11 @@ class AgentAuthService:
 
         return materialize_claude_subprocess_env(
             build_claude_subprocess_env(
-                self._resolve_backend_config("claude"),
+                None if force_oauth else self._resolve_backend_config("claude"),
                 base_env=os.environ,
                 force_oauth=force_oauth,
+                # An OAuth-only process masks all three values unconditionally.
+                settings_env={} if force_oauth else None,
             ),
             base_env=os.environ,
         )
@@ -1139,6 +1214,12 @@ class AgentAuthService:
                 force_reset=force_reset,
                 claude_login_method=claude_login_method,
             )
+        except _ClaudeRollbackInProgress:
+            await self._send_message(context, self._t("command.setup.loginFinishing"))
+            return
+        except FolderTimeout:
+            await self._send_message(context, self._t("error.folder_silent"))
+            return
         except BackendLoginInProgressError as err:
             logger.info(
                 "Agent auth setup already in progress for %s/%s",
@@ -1551,25 +1632,25 @@ class AgentAuthService:
             return self.setup_timeout_seconds
 
     async def _start_auth_flow(self, backend: str, **kwargs: Any) -> AgentAuthFlow | WebAuthFlow:
-        # Starting may already have launched a process or begun a file write.
-        # If the caller disappears, finish startup, then clean its owned flow.
-        task = asyncio.create_task(self._start_auth_flow_owned(backend, **kwargs))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            try:
-                flow = await finish_native_operation(task)
-                if isinstance(flow, WebAuthFlow):
-                    await finish_native_operation(self._terminate_web_flow(flow, final_state="cancelled"))
-                else:
-                    await finish_native_operation(self._terminate_flow(flow))
-            finally:
-                raise
+        # Never cancel/join a previous waiter while it restores a backup.
+        if backend == "claude" and self._claude_rollbacks:
+            if str(NativeCredentialLease((backend,)).directory) in self._claude_rollbacks:
+                raise _ClaudeRollbackInProgress
+
+        async def retire(flow):
+            if isinstance(flow, WebAuthFlow):
+                await self._terminate_web_flow(flow, final_state="cancelled")
+            else:
+                await self._terminate_flow(flow)
+
+        reads = _ClaudeLoginReads()
+        return await reads.run_owned(self._start_auth_flow_owned(backend, reads=reads, **kwargs), cleanup=retire)
 
     async def _start_auth_flow_owned(
         self,
         backend: str,
         *,
+        reads: _ClaudeLoginReads,
         context: MessageContext | None = None,
         provider_id: str | None = None,
         force_reset: bool = True,
@@ -1652,6 +1733,7 @@ class AgentAuthService:
                         "force_reset": force_reset,
                         "login_with_claude_ai": claude_login_method != "console",
                         "owner_flow": flow,
+                        "reads": reads,
                     }
                     if on_irreversible_start is not None:
                         claude_kwargs["on_irreversible_start"] = on_irreversible_start
@@ -1812,6 +1894,43 @@ class AgentAuthService:
             raise
         return process
 
+    async def _claude_login_inputs(
+        self, context: MessageContext | None, *, reads: _ClaudeLoginReads, before_logout: bool = False,
+    ) -> _ClaudeLoginInputs:
+        from vibe.claude_config import (
+            get_claude_home, normalize_claude_cli_path, read_claude_oauth_settings_backup, read_claude_settings_env,
+        )
+
+        handler = getattr(self.controller, "session_handler", None)
+        get_path = getattr(handler, "get_working_path", None)
+        # Resolve the IM selection on its owning loop. Web has no IM session.
+        cwd = get_path(context) if context is not None and callable(get_path) else None
+        get_override = getattr(handler, "_get_claude_cli_path_override", None)
+
+        def inputs() -> _ClaudeLoginInputs:
+            binary = self._get_cli_binary("claude")
+            reads.check()
+            override = get_override() if callable(get_override) else None
+            return _ClaudeLoginInputs(
+                os.getcwd() if cwd is None else cwd, binary, override or normalize_claude_cli_path(binary),
+                getattr(self._resolve_backend_config("claude"), "permission_mode", None),
+                getattr(getattr(self.controller, "config", None), "language", "en"),
+            )
+
+        def check_settings():
+            # Confirm access before logging out. Do not reuse a stale snapshot
+            # across logout: the actual backup is still taken under its lock.
+            read_claude_oauth_settings_backup()
+            reads.check()
+            read_claude_settings_env()
+
+        plan = await reads.read(None, inputs)
+        self._claude_login_language = plan.language
+        if before_logout:
+            await reads.read(get_claude_home(), check_settings)
+        await reads.prepare(plan.cwd)
+        return plan
+
     async def _start_claude_control_flow(
         self,
         context: Optional[MessageContext] = None,
@@ -1822,13 +1941,16 @@ class AgentAuthService:
             [], Callable[[], None] | None
         ] | None = None,
         owner_flow: AgentAuthFlow | WebAuthFlow | None = None,
+        reads: _ClaudeLoginReads | None = None,
     ) -> tuple[ClaudeSDKClient, str, ClaudeOAuthAttempt]:
         if not claude_sdk.CLAUDE_SDK_AVAILABLE:
             raise ModuleNotFoundError("claude_agent_sdk is required for Claude setup flows")
 
+        reads = reads or _ClaudeLoginReads()
+        inputs = await self._claude_login_inputs(context, before_logout=force_reset, reads=reads)
         if force_reset:
             await self._run_utility_command(
-                self._get_cli_binary("claude"),
+                inputs.binary,
                 "auth",
                 "logout",
                 prepare_start=on_irreversible_start,
@@ -1836,15 +1958,13 @@ class AgentAuthService:
         # Claude Code re-applies ``settings.json`` env at startup, so an
         # OAuth flow must clear stale API-key settings before the control
         # client or follow-up probes launch.
-        attempt = await self._begin_claude_oauth_attempt()
+        attempt = await self._begin_claude_oauth_attempt(reads=reads)
         if owner_flow is not None:
             owner_flow.claude_oauth_attempt = attempt
         client = None
         self._claude_control_flow_starts_in_flight += 1
         try:
-            client = await self._create_claude_control_client(
-                context, **({"owner_flow": owner_flow} if owner_flow is not None else {})
-            )
+            client = await self._create_claude_control_client(context, owner_flow=owner_flow, inputs=inputs)
             if owner_flow is not None:
                 owner_flow.claude_client = client
             register_claude_owned_process(client, owner=AVIBE_CLAUDE_AUTH_OWNER)
@@ -1879,19 +1999,10 @@ class AgentAuthService:
     async def _create_claude_control_client(
         self, context: Optional[MessageContext] = None,
         *, owner_flow: AgentAuthFlow | WebAuthFlow | None = None,
+        inputs: _ClaudeLoginInputs | None = None,
     ) -> ClaudeSDKClient:
         session_handler = getattr(self.controller, "session_handler", None)
-        get_working_path = getattr(session_handler, "get_working_path", None) if session_handler else None
-        if context is not None and callable(get_working_path):
-            working_path = get_working_path(context)
-        else:
-            # Web-initiated flows do not have an IM session; fall back to the
-            # process cwd so the SDK client still has a stable cwd to attach
-            # its OAuth callback transport to.
-            working_path = os.getcwd()
-
-        if not os.path.exists(working_path):
-            ensure_workdir(working_path)
+        inputs = inputs or await self._claude_login_inputs(context, reads=_ClaudeLoginReads())
 
         # Reuse the session-handler env composition so the auth_mode /
         # api_key / base_url overrides apply uniformly. Without this, an
@@ -1902,7 +2013,6 @@ class AgentAuthService:
             CLAUDE_NATIVE_MCP_DISABLED,
             CLAUDE_SETTING_SOURCES,
             build_claude_subprocess_env,
-            normalize_claude_cli_path,
         )
 
         # ``force_oauth=True`` because this code path IS the OAuth
@@ -1912,10 +2022,9 @@ class AgentAuthService:
         # ``auth_mode_set=False``, so the default env-preserving path
         # would leak inherited ``ANTHROPIC_*`` vars into the OAuth
         # handshake and break the login).
-        claude_env = build_claude_subprocess_env(
-            self._resolve_backend_config("claude"),
-            force_oauth=True,
-        )
+        # Forced OAuth ignores the configured key and endpoint. Do not read
+        # settings again on the loop after clearing them under the lease.
+        claude_env = build_claude_subprocess_env(None, force_oauth=True, settings_env={})
         claude_env[AVIBE_CLAUDE_PROCESS_OWNER_ENV] = AVIBE_CLAUDE_AUTH_OWNER
 
         should_mark_isolated = getattr(session_handler, "_should_mark_claude_isolated_env", None)
@@ -1923,27 +2032,17 @@ class AgentAuthService:
             claude_env["IS_SANDBOX"] = "1"
 
         option_kwargs = {
-            "cwd": working_path,
+            "cwd": inputs.cwd,
             "env": claude_env,
             "settings": CLAUDE_MEMORY_DISABLED_SETTINGS,
             "setting_sources": CLAUDE_SETTING_SOURCES,
             **CLAUDE_NATIVE_MCP_DISABLED,
             "max_buffer_size": CLAUDE_SDK_MAX_BUFFER_SIZE,
         }
-        permission_mode = getattr(self._resolve_backend_config("claude"), "permission_mode", None)
-        if permission_mode:
-            option_kwargs["permission_mode"] = permission_mode
-
-        get_cli_override = getattr(session_handler, "_get_claude_cli_path_override", None)
-        cli_override = get_cli_override() if callable(get_cli_override) else None
-        if not cli_override:
-            # Web-initiated flows use the web controller stub, which has no
-            # session handler. Fall back to the configured backend binary so
-            # OAuth uses the same Claude Code version as normal Agent turns
-            # instead of silently selecting the SDK's bundled CLI.
-            cli_override = normalize_claude_cli_path(self._get_cli_binary("claude"))
-        if cli_override:
-            option_kwargs["cli_path"] = cli_override
+        if inputs.permission_mode:
+            option_kwargs["permission_mode"] = inputs.permission_mode
+        if inputs.cli_override:
+            option_kwargs["cli_path"] = inputs.cli_override
 
         client = claude_sdk.ClaudeSDKClient(options=claude_sdk.ClaudeAgentOptions(**option_kwargs))
         if owner_flow is not None:
@@ -2340,6 +2439,8 @@ class AgentAuthService:
                     button_text=self._t("button.resetOAuth"),
                     callback_data=f"auth_setup:{flow.backend}",
                 )
+        except FolderTimeout:
+            await self._claude_folder_timeout(flow)
         except asyncio.TimeoutError:
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
             await self._send_message_with_button(
@@ -2369,10 +2470,30 @@ class AgentAuthService:
                     await self._disconnect_claude_client(flow.claude_client)
             self._drop_flow(flow)
 
-    async def _verify_login(self, flow: AgentAuthFlow) -> tuple[bool, str]:
-        return await finish_native_operation(self._verify_login_owned(flow))
+    async def _claude_folder_timeout(self, flow: AgentAuthFlow | WebAuthFlow) -> None:
+        # Notify before rollback: a mandatory restore may itself need this
+        # disk. Keep the original lease and reject retries instead of joining it.
+        key = str(flow.native_lease.directory) if flow.native_lease is not None else None
+        if key is not None:
+            self._claude_rollbacks.add(key)
+        try:
+            try:
+                if isinstance(flow, WebAuthFlow):
+                    flow.state = "failed"
+                    flow.error = self._web_folder_error()
+                else:
+                    await self._send_message(flow.context, self._t("error.folder_silent"))
+            finally:
+                await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
+        finally:
+            if key is not None:
+                self._claude_rollbacks.discard(key)
 
-    async def _verify_login_owned(self, flow: AgentAuthFlow) -> tuple[bool, str]:
+    async def _verify_login(self, flow: AgentAuthFlow) -> tuple[bool, str]:
+        reads = _ClaudeLoginReads()
+        return await reads.run_owned(self._verify_login_owned(flow, reads))
+
+    async def _verify_login_owned(self, flow: AgentAuthFlow, reads: _ClaudeLoginReads) -> tuple[bool, str]:
         backend = flow.backend
         if backend == "codex":
             binary = self._get_cli_binary("codex")
@@ -2415,10 +2536,21 @@ class AgentAuthService:
             return False, str(probe.get("detail") or probe.get("error") or "not_logged_in")
 
         force_oauth = bool(getattr(flow, "force_oauth", False))
+
+        def probe_inputs():
+            return (
+                self._get_cli_binary("claude"),
+                self._resolve_backend_probe_cwd("claude"),
+                self._build_claude_full_subprocess_env(force_oauth=force_oauth),
+            )
+
+        # Complete the fallible lookups before clearing settings. A late
+        # lookup must not start a status probe or edit the user's profile.
+        binary, cwd, env = await reads.read(None, probe_inputs)
+        await reads.prepare(cwd)
         settings_backup: dict[str, str] | None = None
         if force_oauth:
-            settings_backup = await self._prepare_claude_oauth_probe(flow.claude_oauth_attempt)
-        binary = self._get_cli_binary("claude")
+            settings_backup = await self._prepare_claude_oauth_probe(flow.claude_oauth_attempt, reads)
         process = await asyncio.create_subprocess_exec(
             binary,
             "auth",
@@ -2426,8 +2558,8 @@ class AgentAuthService:
             "--json",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._build_claude_full_subprocess_env(force_oauth=force_oauth),
-            cwd=await _native_auth_thread(self._resolve_backend_probe_cwd, "claude", prepare=True),
+            env=env,
+            cwd=cwd,
         )
         stdout, _ = await self._communicate_native_auth_probe(process)
         text = stdout.decode("utf-8", errors="replace").strip()
@@ -2990,6 +3122,12 @@ class AgentAuthService:
         "github-copilot": {"deploymentType": "github.com"},
     }
 
+    def _web_folder_error(self, err: Exception | None = None) -> str:
+        # The Web controller's config property reloads the file. Do not touch
+        # a silent disk again just to translate the failure.
+        key = "command.setup.loginFinishing" if isinstance(err, _ClaudeRollbackInProgress) else "error.folder_silent"
+        return i18n_t(key, getattr(self.controller, "_get_lang", lambda: self._claude_login_language)())
+
     async def start_web_setup(
         self,
         backend: str,
@@ -3052,7 +3190,7 @@ class AgentAuthService:
                 source_id=owner_ref,
                 vendor=self._native_vendor_for_flow(backend, provider_id),
                 state="failed",
-                error=str(err),
+                error=self._web_folder_error(err) if isinstance(err, (FolderTimeout, _ClaudeRollbackInProgress)) else str(err),
             )
             self._flow_registry.put(flow)
         return flow
@@ -4410,6 +4548,8 @@ class AgentAuthService:
                 await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
                 flow.state = "failed"
                 flow.error = detail or "unknown_failure"
+        except FolderTimeout:
+            await self._claude_folder_timeout(flow)
         except asyncio.TimeoutError:
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
             flow.state = "failed"
@@ -4670,12 +4810,14 @@ class AgentAuthService:
             ) from err
 
     async def _read_pending_claude_oauth_settings_backup(
-        self,
+        self, reads: _ClaudeLoginReads,
     ) -> dict[str, str] | None:
         try:
-            from vibe.claude_config import read_claude_oauth_settings_backup
+            from vibe.claude_config import get_claude_home, read_claude_oauth_settings_backup
 
-            return await _native_auth_thread(read_claude_oauth_settings_backup)
+            return await reads.read(get_claude_home(), read_claude_oauth_settings_backup)
+        except FolderTimeout:
+            raise
         except Exception as err:  # noqa: BLE001
             logger.warning("Failed to read pending Claude OAuth settings backup: %s", err)
             return None
@@ -4687,14 +4829,40 @@ class AgentAuthService:
             lease.assert_auth_custody("claude")
             self._recover_interrupted_claude_oauth_settings_backup_owned()
             return
+        owned = NativeCredentialLease(("claude",))
         try:
-            with NativeCredentialLease(("claude",)) as owned:
-                owned.assert_auth_custody("claude")
-                self._recover_interrupted_claude_oauth_settings_backup_owned()
+            owned.acquire()
+            owned.assert_auth_custody("claude")
         except NativeMigrationBlockedError:
-            # Another process owns a live flow, or takeover recovery owns the
-            # snapshot. This constructor must not restore over that owner.
+            owned.release()
+            # Never restore over another live flow or takeover owner.
             logger.info("Deferring Claude settings recovery to the native credential owner")
+            return
+        except BaseException:
+            owned.release()
+            raise
+
+        def recover():
+            try:
+                self._recover_interrupted_claude_oauth_settings_backup_owned()
+            finally:
+                owned.release()
+
+        # Recovery can write; keep its exclusive lease to completion. A
+        # shutdown at any point before restoration leaves the durable backup.
+        worker = threading.Thread(target=recover, name="claude-login-recovery", daemon=True)
+        self._claude_recovery = worker
+        try:
+            worker.start()
+        except BaseException:
+            owned.release()
+            raise
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Preserve synchronous startup on a healthy profile, without
+            # ever joining a silent disk indefinitely or on a running loop.
+            worker.join(3)
 
     def _recover_interrupted_claude_oauth_settings_backup_owned(self) -> None:
         try:
@@ -4713,9 +4881,9 @@ class AgentAuthService:
             logger.warning("Failed to recover interrupted Claude OAuth settings backup: %s", err)
 
     async def _read_rollback_claude_oauth_settings_backup(
-        self,
+        self, reads: _ClaudeLoginReads,
     ) -> dict[str, str] | None:
-        return await self._read_pending_claude_oauth_settings_backup()
+        return await self._read_pending_claude_oauth_settings_backup(reads)
 
     async def _write_pending_claude_oauth_settings_backup(
         self,
@@ -4747,11 +4915,14 @@ class AgentAuthService:
         *,
         persist_backup: bool = False,
         existing_backup: dict[str, str] | None = None,
+        reads: _ClaudeLoginReads,
     ) -> dict[str, str] | None:
         try:
-            from vibe.claude_config import read_claude_settings_env
+            from vibe.claude_config import get_claude_home, read_claude_settings_env
 
-            settings_backup = await _native_auth_thread(read_claude_settings_env)
+            settings_backup = await reads.read(get_claude_home(), read_claude_settings_env)
+        except FolderTimeout:
+            raise
         except Exception as err:  # noqa: BLE001
             raise RuntimeError(
                 "Failed to read Claude Code settings env before OAuth flow; "
@@ -4791,16 +4962,18 @@ class AgentAuthService:
                 return
             await self._restore_claude_settings_env_after_oauth_failure(settings_backup)
 
-    async def _begin_claude_oauth_attempt(self) -> ClaudeOAuthAttempt:
+    async def _begin_claude_oauth_attempt(self, *, reads: _ClaudeLoginReads | None = None) -> ClaudeOAuthAttempt:
+        reads = reads or _ClaudeLoginReads()
         async with self._claude_oauth_lock:
             batch = self._claude_oauth_batch
             new_batch = batch is None or batch.committed or not batch.attempts
             existing_backup = None
             if new_batch:
-                existing_backup = await self._read_rollback_claude_oauth_settings_backup()
+                existing_backup = await self._read_rollback_claude_oauth_settings_backup(reads)
             settings_backup = await self._temporarily_clear_claude_settings_env_for_oauth(
                 persist_backup=new_batch,
                 existing_backup=existing_backup,
+                reads=reads,
             )
             if new_batch:
                 batch = ClaudeOAuthBatch(
@@ -4822,9 +4995,10 @@ class AgentAuthService:
     async def _prepare_claude_oauth_probe(
         self,
         attempt: ClaudeOAuthAttempt | None,
+        reads: _ClaudeLoginReads,
     ) -> dict[str, str] | None:
         async with self._claude_oauth_lock:
-            settings_backup = await self._temporarily_clear_claude_settings_env_for_oauth()
+            settings_backup = await self._temporarily_clear_claude_settings_env_for_oauth(reads=reads)
             if attempt is None:
                 return settings_backup
             if attempt.batch.backup is None and settings_backup:

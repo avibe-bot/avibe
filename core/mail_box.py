@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_comes_down, mail_enclosed, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core import contact_labels, mail, mail_comes_down, mail_enclosed, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
 from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
@@ -13,20 +13,31 @@ from storage.models import (
     mail_sending, messages, runtime_records,
 )
 from config.v2_config import V2Config
-from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
+from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_manager
 
 
-def owner():
+def manager():
     authority = current_invocation_authority() or instance_owner_context()
-    require_room_owner(authority)
+    require_manager(authority)
     if authority.instance_kind == "organization":
+        raise InstanceAuthorizationError("owner")
+    return authority
+
+
+def history_manager():
+    """Who may inspect or purge local mail history: any Personal manager, or an Organization Avibe's true Owner."""
+    authority = current_invocation_authority() or instance_owner_context()
+    require_manager(authority)
+    if authority.instance_kind == "organization" and not (
+        authority.is_instance_owner and (not authority.is_remote or authority.instance_access_source == "owner")
+    ):
         raise InstanceAuthorizationError("owner")
     return authority
 
 
 def offered(conn) -> bool:
     try:
-        authority = owner()
+        authority = manager()
         if not mail_names.letters_released(conn):
             return False
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
@@ -286,26 +297,28 @@ def _contacts(conn, config, bot, words=()) -> dict:
     origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
     scope = dict(backend_origin=origin, local_instance_id=local)
 
-    def item(address, state, called, note, goes=False, display=None):
-        said = dict(called=called, note=note, display=display, goes=goes)
+    labels = contact_labels.of(conn, scope)
+
+    def item(address, state, called, note, goes=False, display=None, labels=None):
+        said = dict(called=called, note=note, labels=contact_labels.ordered(labels or {}), display=display, goes=goes)
         return dict(address=address, state=state, **{key: value for key, value in said.items() if value})
 
     writes = conn.scalar(select(names.c.name).where(names.c.bot == bot, names.c.closed_at.is_(None), names.c.writes_from).limit(1)) is not None
     # `goes`: blocked, and a letter of ours goes there all the same; not where its key has changed too.
-    items = [item(f"{one.name}@{one.row.label}", "blocked" if one.row.blocked_at else one.row.state, one.nickname, one.remark, bool(one.row.blocked_at) and one.row.state == "friend")
-             for one in contacts(conn, scope).values() if one.name]
+    items = [item(f"{one.name}@{one.row.label}", "blocked" if one.row.blocked_at else one.row.state, one.nickname, one.remark, bool(one.row.blocked_at) and one.row.state == "friend", labels=labels.get(who))
+             for who, one in contacts(conn, scope).items() if one.name]
     items += [item(json.loads(row.payload_json)["address"], "waiting_for_user", None, None)
               for row in conn.execute(select(work.c.payload_json).filter_by(**scope, kind="proposal").where(work.c.due_at > mail._now().isoformat()))]
-    items += [item(f"{each['name']}@{entry['avibe']}", "own", each["called"], each["remark"], display=each["display"])
+    items += [item(f"{each['name']}@{entry['avibe']}", "own", each["called"], each["remark"], display=each["display"], labels=each.get("labels"))
               for entry in mail_own.listed(conn, scope, {})[0] if entry["state"] == "friend" for each in entry["names"]]
     people = []
     if mail_names.outside_released(conn):
         shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
         for row in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.created_at.desc(), work.c.id)):
             data = json.loads(row.payload_json)
-            people.append(item(data["address"], "blocked" if mail_outside.person(row.slot) in shut else "friend", data.get("nickname"), data.get("remark"), display=data.get("name")))
+            people.append(item(data["address"], "blocked" if mail_outside.person(row.slot) in shut else "friend", data.get("nickname"), data.get("remark"), display=data.get("name"), labels=labels.get(row.slot)))
     if words:
-        there = lambda one: any(word in " ".join(one.get(key, "") for key in ("address", "called", "note", "display")).casefold() for word in words)  # noqa: E731
+        there = lambda one: any(word in " ".join([*(one.get(key, "") for key in ("address", "called", "note", "display")), *one.get("labels", ())]).casefold() for word in words)  # noqa: E731
         items, people = list(filter(there, items)), list(filter(there, people))
     shown = dict(can_write=writes, items=sorted(items, key=lambda each: each["address"]))
     if words:
@@ -321,7 +334,7 @@ def _contacts(conn, config, bot, words=()) -> dict:
 
 
 def found(conn, bot, words) -> dict | None:
-    """His contacts that have one of the words in their address, his name for them, his note or their own name: for `vibe who --q`."""
+    """His contacts that have one of the words in their address, his name for them, his note, his labels or their own name: for `vibe who --q`."""
     group: dict = {}
     describe(conn, {}, bot, group=group, words=words)
     friends = group.get("friends")
@@ -335,7 +348,7 @@ def describe(conn, out, bot, *, own=False, group=None, words=()):
 
     try:
         config = V2Config.load(recover=False, persist_migrations=False)
-        if availability(owner(), config):
+        if availability(manager(), config):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return

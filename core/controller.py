@@ -1186,6 +1186,8 @@ class Controller:
                 wait_for_owner_recovery=True,
             )
 
+        in_order = self._behind_stops()  # One for the word and the command: the next message waits for either.
+
         # Command handlers dict
         # Admin protection for "set_cwd" and "settings" is now handled by
         # the centralized auth pipeline (core.auth.check_auth) in IM entry points.
@@ -1198,7 +1200,9 @@ class Controller:
             "setup": inbound(self.command_handler.handle_setup),
             "settings": inbound(self.settings_handler.handle_settings),
             "agent": inbound(self.settings_handler.handle_routing),
-            "stop": inbound(self.command_handler.handle_im_stop),
+            "stop": self._dispatch_im_message_to_controller_loop(
+                self._stop_by_command, wait_for_owner_recovery=True, in_order=in_order, is_stop=lambda *_: True
+            ),
             "bind": inbound(self.command_handler.handle_bind),
         }
 
@@ -1217,6 +1221,7 @@ class Controller:
             on_message=self._dispatch_im_message_to_controller_loop(
                 _on_im_message,
                 wait_for_owner_recovery=True,
+                in_order=in_order,
             ),
             on_command=command_handlers,
             on_callback_query=inbound(self.message_handler.handle_callback_query),
@@ -1304,16 +1309,30 @@ class Controller:
 
         return _in_order
 
+    async def _stop_by_command(self, context, args=""):
+        """The adapter may be gone from it by the time it fails, so a failure is told him from here, and on every platform by
+        nobody else: a notice that raises may have arrived all the same, and an adapter that still waits would send another."""
+        try:
+            await self.command_handler.handle_im_stop(context, args)
+        except Exception:
+            logger.exception("The stop command failed")
+            try:
+                await self.command_handler._say_stop_failed(context)
+            except Exception:
+                logger.warning("Failed to send stop error notice", exc_info=True)
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
+        in_order=None,
+        is_stop=BaseIMClient.is_stop_word,
     ):
         tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
-        in_order = self._behind_stops()
+        in_order = in_order or self._behind_stops()
 
-        async def _wrapped(context, text, *args, **kwargs):
+        async def _wrapped(context, text="", *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
                     return await self._invoke_inbound(callback, context, text, *args, **kwargs)
@@ -1324,7 +1343,7 @@ class Controller:
                 return await self._run_on_controller_loop(_invoke)
             room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
             # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
-            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
+            self._schedule_controller_callback(in_order, (platform, room), is_stop(context, text), _invoke)
             return None
 
         return _wrapped
@@ -1719,6 +1738,13 @@ class Controller:
             self.update_checker.start()
         except Exception as e:
             logger.error(f"Failed to start update checker: {e}", exc_info=True)
+        try:
+            from core.program_layer_service import ProgramLayerService
+
+            self.program_layers = ProgramLayerService()
+            self.program_layers.start()
+        except Exception:
+            logger.exception("Failed to start program layers")
 
         try:
             await self.scheduled_task_service.prepare_cron_clocks()
@@ -2986,6 +3012,8 @@ class Controller:
             pre_stops.append(names.stop())
         if refresh := getattr(self, "native_inventory_refresh", None):
             pre_stops.append(refresh.stop())
+        if program_layers := getattr(self, "program_layers", None):
+            pre_stops.append(program_layers.stop())
         pre_stops.append(self._stop_model_hub_snapshot_reconciliation())
         if len(pre_stops) == 1:
             await pre_stops[0]
@@ -3154,7 +3182,7 @@ class Controller:
             "cli_control_stores",
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
-            "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
+            "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh", "program_layers",
             "model_hub_service", "model_hub_engine_adapter", "update_checker", "_loop_watchdog",
             "mcp_runtime", "live_activity_service", "show_git_checkpoint_service", "skill_observability",
             "_shutdown_task", "_runtime_work_shutdown_task", "_pending_session_binds",

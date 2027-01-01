@@ -184,6 +184,45 @@ describe('instance identity confirmation through the background worker', () => {
     expect(channel.open).toHaveBeenCalledTimes(1);
   });
 
+  it('says after a restart as well that the instance ended the link, until a person connects again', async () => {
+    const f = fixture();
+    let worker = f.boot();
+    await worker.snapshot();
+    f.next.exchange.mockRejectedValueOnce(new ChannelError('credential_retired'));
+    f.old.close();
+    await worker.refresh();
+    await vi.waitFor(async () => expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'link-ended' }] }), { timeout: 3_000 });
+    channel.existing.mockResolvedValue([]);
+    worker = f.boot();
+    expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'link-ended' }] });
+    const [row] = (await worker.snapshot()).instances;
+    f.next.exchange.mockResolvedValueOnce({ challenge: Buffer.alloc(32, 7).toString('base64url') });
+    await worker.send({ type: 'connect', confirmed: [{ id: row!.id, origin: row!.origin, pin: row!.pin }] });
+    expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'connected' }] });
+    expect(f.storage.account).toMatchObject({ ended: [] });
+  });
+
+  it('says that it waits for a yes, keeps its link, and comes in by itself after it', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      const worker = f.boot();
+      await worker.snapshot();
+      const link = structuredClone(f.storage.account.links[id]);
+      f.next.exchange.mockRejectedValueOnce(new ChannelError('new_device_waits'));
+      f.old.close();
+      await worker.snapshot();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'waits' }] });
+      expect(f.storage.account.links[id]).toEqual(link);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(channel.open).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(channel.open).toHaveBeenCalledTimes(2);
+      expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'connected' }] });
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['authorization_unavailable', 'invalid_link'])(
     'handles %s on ordinary reconnect with a handover waiting for the user', async (code) => {
       vi.useFakeTimers();
@@ -201,6 +240,7 @@ describe('instance identity confirmation through the background worker', () => {
         expect(channel.open).toHaveBeenCalledExactlyOnceWith(original);
 
         const duringFailure = await worker.snapshot();
+        expect(duringFailure.instances[0]!.status).toBe(code === 'invalid_link' ? 'link-ended' : 'identity-failed');
         if (code === 'invalid_link') {
           expect(duringFailure.active).toBeUndefined();
           expect(f.storage.account.links).not.toHaveProperty(id);

@@ -763,6 +763,7 @@ scenarios:
       - tests/test_managed_restart.py::test_a_queued_start_held_at_startup_does_not_dispatch_after_drain
       - tests/test_restart_supervisor.py::test_restart_job_service_scope_keeps_ui
       - tests/test_restart_supervisor.py::test_restart_job_without_confirmed_handoff
+      - tests/test_desktop_update_drain.py::test_desktop_update_transfer_holds_the_same_fence_and_rejects_stale_owners
   - id: MESSAGE-DELIVERY-360
     name: A managed restart continues Vibey work and fences an old process from recommitting a delayed continuation
     status: covered

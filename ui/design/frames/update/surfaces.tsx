@@ -3,12 +3,14 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { UpgradeResult, VersionInfo } from '@/context/ApiContext';
+import type { ProgramLayerStatus } from '@/components/update/types';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
 import {
   modelFromDesktopRelay,
   modelFromDesktopState,
   modelFromRuntime,
+  withProgramLayer,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
 import { pythonRequirementFromUpgradeResult } from '@/components/update/versions';
@@ -340,6 +342,57 @@ export function PythonVersionRequiredFrame({
     update: { run: () => {} },
     setPrereleases: () => {},
     setAutoUpdate: () => {},
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
+/** Program layer state inside the existing UpdatePanel (ui/design: update/layer). */
+export function ProgramLayerFrame({
+  info,
+  programLayer,
+  layerOffered = Boolean(programLayer.ready),
+  phone = false,
+}: {
+  info: VersionInfo;
+  programLayer: ProgramLayerStatus;
+  layerOffered?: boolean;
+  phone?: boolean;
+}) {
+  const model = withProgramLayer(
+    modelFromDesktopRelay(info, quiet, 'this-desktop'),
+    programLayer,
+    info.current,
+    {
+      layerOffered,
+      requesting: false,
+      error: null,
+      waiting: false,
+    },
+  );
+  const changing = model.status?.kind === 'restarting';
+  const actions: UpdatePanelActions = {
+    check: { run: () => {}, disabled: changing },
+    ...(model.status?.kind === 'available' ? { update: { run: () => {} } } : {}),
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
+    settingsBusy: changing,
     close: () => {},
   };
   if (phone) {

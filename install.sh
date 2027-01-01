@@ -21,7 +21,6 @@ NC='\033[0m' # No Color
 # Configuration
 REPO="avibe-bot/avibe"
 PACKAGE_NAME="avibe-os"
-NODE_MINIMUM_REQUIREMENT="20.19+ or 22.12+"
 VIBE_BIN_PATH=""
 VIBE_TOOL_BIN_DIR=""
 # A root install has one supported stable launcher, whatever PATH order the
@@ -405,135 +404,6 @@ EOF
         *"python_install_mirror: Some("*|*"python_downloads_json_url: Some("*) return 0 ;;
     esac
     printf '%s\n' "$ASTRAL_PYTHON_INSTALL_MIRROR"
-}
-
-node_version_parts() {
-    local version=""
-    version="$(node --version 2>/dev/null || true)"
-    version="${version#v}"
-    IFS='.' read -r major minor patch_extra <<EOF
-$version
-EOF
-    local patch="${patch_extra%%[^0-9]*}"
-    case "$major.$minor.$patch" in
-        *[!0-9.]*|.*|*..*|*.) return 1 ;;
-        *) printf '%s %s %s\n' "$major" "$minor" "$patch" ;;
-    esac
-}
-
-node_is_acceptable() {
-    local major minor patch
-    read -r major minor patch <<EOF
-$(node_version_parts || true)
-EOF
-    [ -n "${major:-}" ] || return 1
-    if [ "$major" -eq 20 ]; then
-        [ "$minor" -ge 19 ]
-    elif [ "$major" -ge 22 ]; then
-        if [ "$major" -gt 22 ]; then
-            return 0
-        fi
-        [ "$minor" -ge 12 ]
-    else
-        return 1
-    fi
-}
-
-node_platform_arch() {
-    local os="$1"
-    local machine=""
-    machine="$(uname -m 2>/dev/null || true)"
-
-    case "$machine" in
-        arm64|aarch64) machine="arm64" ;;
-        x86_64|amd64) machine="x64" ;;
-        *) return 1 ;;
-    esac
-
-    case "$os" in
-        macos) printf 'darwin-%s\n' "$machine" ;;
-        linux) printf 'linux-%s\n' "$machine" ;;
-        *) return 1 ;;
-    esac
-}
-
-run_as_root() {
-    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
-        "$@"
-    elif command_exists sudo; then
-        sudo "$@"
-    else
-        return 127
-    fi
-}
-
-install_node() {
-    if [ "${VIBE_INSTALL_SKIP_NODE:-}" = "1" ]; then
-        warn "Skipping Node.js installation because VIBE_INSTALL_SKIP_NODE=1"
-        return 0
-    fi
-
-    if command_exists node && node_is_acceptable; then
-        success "Node.js is already installed"
-        return 0
-    fi
-
-    local os
-    os="$(detect_os)"
-
-    info "Installing Node.js ${NODE_MINIMUM_REQUIREMENT} for Show Pages runtime..."
-    case "$os" in
-        macos)
-            if command_exists brew; then
-                brew install node || return 1
-            else
-                warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Install Homebrew or Node.js from https://nodejs.org/ if needed."
-                return 1
-            fi
-            ;;
-        linux)
-            if command_exists apt-get; then
-                curl -fsSL https://deb.nodesource.com/setup_22.x | run_as_root bash - || return 1
-                run_as_root apt-get install -y nodejs || return 1
-            elif command_exists dnf; then
-                run_as_root dnf install -y nodejs npm || return 1
-            elif command_exists yum; then
-                run_as_root yum install -y nodejs npm || return 1
-            elif command_exists pacman; then
-                run_as_root pacman -S --noconfirm nodejs npm || return 1
-            else
-                warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Please install Node.js globally with your system package manager if needed."
-                return 1
-            fi
-            ;;
-        *)
-            warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is required for managed Show Pages. Please install Node.js globally if needed."
-            return 1
-            ;;
-    esac
-
-    if command_exists node && node_is_acceptable; then
-        success "Node.js installed successfully"
-        return 0
-    fi
-
-    warn "Node.js installation completed but Node.js ${NODE_MINIMUM_REQUIREMENT} is not available in PATH"
-    return 1
-}
-
-install_node_optional() {
-    set +e
-    install_node
-    local node_status=$?
-    set -e
-
-    if [ "$node_status" -eq 0 ]; then
-        return 0
-    fi
-
-    warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is not available, so managed Show Pages may install/start later when first used."
-    warn "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
-    return 0
 }
 
 AVIBE_HEARTBEAT_PID=""
@@ -1181,12 +1051,12 @@ prepare_show_runtime() {
         return 0
     fi
 
-    info "Preparing Show Runtime for this platform..."
-    if "$vibe_cmd" runtime prepare --strict; then
-        success "Show Runtime is ready"
+    info "Preparing runtime dependencies for this platform..."
+    if VIBE_RUNTIME_PREPARE_AUTOMATIC=1 "$vibe_cmd" runtime prepare --strict; then
+        success "Runtime dependencies are ready"
     else
         warn "Show Runtime preparation failed; Avibe installation is still complete"
-        warn "Run 'vibe runtime prepare' after fixing Node.js or network access"
+        warn "Run 'vibe runtime prepare'"
     fi
 }
 
@@ -2319,10 +2189,6 @@ main() {
         warn "Could not find a writable directory in PATH; falling back to ~/.local/bin where possible"
     fi
 
-    # Node.js only powers the optional managed Show Page runtime. Never let it
-    # block installation of the main avibe CLI/service.
-    install_node_optional
-
     # Install avibe-os
     install_vibe
 
@@ -2336,8 +2202,9 @@ main() {
     # Verify
     verify_installation
 
-    # Pre-download the current platform Show Runtime when possible. This is
-    # intentionally warning-only so Node/network issues never break avibe.
+    # Prepare runtime dependencies for this platform (Show Runtime defers until
+    # first use when no usable Node.js is installed). Warning-only so network
+    # issues never break avibe.
     prepare_show_runtime
 
     # Sample whether a script-managed service was already running BEFORE pairing

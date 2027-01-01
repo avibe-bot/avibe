@@ -4151,7 +4151,7 @@ def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs
 
     pub = jobs["publish-python-tia-map"]
     assert pub["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/master'"
-    assert pub["needs"] == ["unit-test-shards"]
+    assert pub["needs"] == ["changes", "unit-test-shards"]
     assert pub["runs-on"] == "ubuntu-latest"
     assert pub["permissions"] == {"contents": "read"}
 
@@ -4159,7 +4159,7 @@ def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs
     assert dl_step["with"]["pattern"] == "python-tia-metrics-shard-*"
 
     build_step, = [s for s in pub["steps"] if "scripts/build_python_tia_runtime_map.py" in s.get("run", "")]
-    assert "--expected-input-files 8" in build_step["run"]
+    assert "--expected-input-files ${{ fromJSON(needs.changes.outputs.unit_total)[0] }}" in build_step["run"]
     assert "--out python-tia-runtime-map.json" in build_step["run"]
 
     pub_upload, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]

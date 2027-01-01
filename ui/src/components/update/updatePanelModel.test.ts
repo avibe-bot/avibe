@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
-import { activeSelfUpdateBlock, selfUpdateBlockFromUpgradeResult } from './versions';
+import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime, programLayerCompareUrl, withProgramLayer } from './updatePanelModel';
+import type { ProgramLayerStatus } from './types';
+import { activeSelfUpdateBlock, relayAppOfferState, selfUpdateBlockFromUpgradeResult } from './versions';
+import type { DesktopRemoteUpdatePhase, DesktopRemoteUpdateRequest, UpdateControlRequest } from './types';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
@@ -333,6 +335,414 @@ describe('a host-started install on a desktop-managed host', () => {
     }), { ...quiet, installTimedOut: true });
     expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
     expect(model.latest).toBe('3.2.7');
+  });
+});
+
+describe('program layers (withProgramLayer)', () => {
+  const baseRelay = (info: Partial<VersionInfo> = {}) => modelFromDesktopRelay(relay({
+    current: '3.3.0rc11',
+    desktop_version: '3.3.0rc11',
+    prereleases: true,
+    ...info,
+  }), quiet);
+  const layer = (patch: Partial<ProgramLayerStatus> = {}): ProgramLayerStatus => ({
+    active: null,
+    sealed_version: '3.3.0rc11',
+    ready: null,
+    left: null,
+    change: null,
+    ...patch,
+  });
+  const ready = {
+    name: '7305-ecea7b1e0362',
+    version: '3.3.0rc11.post7305',
+    touches: ['vault', 'sign-in'] as ('vault' | 'sign-in')[],
+    changes: 4,
+  };
+
+  const view = (patch: Partial<{
+    layerOffered: boolean;
+    requesting: boolean;
+    error: string | null;
+    waiting: boolean;
+    fromVersion: string | null;
+    timedOut: boolean;
+    followTimedOut: boolean;
+  }> = {}) => ({
+    layerOffered: false,
+    requesting: false,
+    error: null,
+    waiting: false,
+    fromVersion: null,
+    timedOut: false,
+    followTimedOut: false,
+    ...patch,
+  });
+
+  it('changes nothing when program_layer is absent or null', () => {
+    const base = baseRelay({ phase: 'available', latest: '3.3.0rc12', has_update: true });
+    expect(withProgramLayer(base, undefined, '3.3.0rc11', view())).toBe(base);
+    expect(withProgramLayer(base, null, '3.3.0rc11', view())).toBe(base);
+  });
+
+  it('uses current instead of desktop_version when a layer is running (point 1)', () => {
+    const running = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301', desktop_version: '3.3.0rc11' }),
+      layer({ active: '7301-aaaa11112222' }),
+      '3.3.0rc11.post7301',
+      view(),
+    );
+    expect(running.current).toBe('3.3.0rc11.post7301');
+
+    // Sealed app running keeps model.current unchanged.
+    const sealed = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11', desktop_version: '3.3.0rc11' }),
+      layer({ active: null }),
+      '3.3.0rc11',
+      view(),
+    );
+    expect(sealed.current).toBe('3.3.0rc11');
+  });
+
+  it('settles a completed app remote_request against sealed_version while running a layer (finding 1)', () => {
+    const withCompletedApp = modelFromDesktopRelay(relay({
+      current: '3.3.0rc12.post7400',
+      desktop_version: '3.3.0rc12',
+      phase: 'current',
+      checked_at: '2026-11-13T08:00:00Z',
+      remote_request: receipt('completed', '3.3.0-rc.12', '2026-11-13T07:00:00Z'),
+      program_layer: layer({
+        active: '7400-aaaa11112222',
+        sealed_version: '3.3.0rc12',
+      }),
+    }), quiet);
+    // Settled and superseded by the later check -> `current`, NOT `verifying`.
+    expect(withCompletedApp.status).toEqual({ kind: 'current' });
+    const layered = withProgramLayer(
+      withCompletedApp,
+      layer({ active: '7400-aaaa11112222', sealed_version: '3.3.0rc12' }),
+      '3.3.0rc12.post7400',
+      view(),
+    );
+    expect(layered.current).toBe('3.3.0rc12.post7400');
+    expect(layered.status).toEqual({ kind: 'current' });
+  });
+
+  it('offers a ready layer with compare link from sealed release tag or active layer hash (point 2)', () => {
+    const fromSealed = withProgramLayer(baseRelay(), layer({ ready }), '3.3.0rc11', view({ layerOffered: true }));
+    expect(fromSealed.latest).toBe('3.3.0rc11.post7305');
+    expect(fromSealed.latestUrl).toBe('https://github.com/avibe-bot/avibe/compare/gh-v3.3.0rc11...ecea7b1e0362');
+    expect(fromSealed.status).toEqual({
+      kind: 'available',
+      version: '3.3.0rc11.post7305',
+      layer: { name: ready.name, changes: 4, touches: ['vault', 'sign-in'] },
+    });
+
+    const fromActive = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      layer({ active: '7301-aaaa11112222', ready }),
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
+    );
+    expect(fromActive.latestUrl).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
+    expect(programLayerCompareUrl({ active: null, sealed_version: '3.3.0' }, ready))
+      .toBe('https://github.com/avibe-bot/avibe/compare/v3.3.0...ecea7b1e0362');
+  });
+
+  it('handles changing, completion after update, failure, and timeout on changing (point 4 & finding 2)', () => {
+    const fullLayer = layer({
+      active: '7301-aaaa11112222',
+      ready,
+    });
+
+    // Requesting, waiting, or server-reported `change === "changing"` (while not timed out):
+    // restarting state with Update hidden.
+    for (const [patch, v] of [
+      [{}, view({ layerOffered: true, requesting: true, fromVersion: '3.3.0rc11.post7301' })],
+      [{}, view({ layerOffered: true, waiting: true, fromVersion: '3.3.0rc11.post7301' })],
+      [{ change: 'changing' as const }, view({ layerOffered: true })],
+    ] as const) {
+      const m = withProgramLayer(baseRelay({ current: '3.3.0rc11.post7301' }), { ...fullLayer, ...patch }, '3.3.0rc11.post7301', v);
+      expect(m.status).toEqual({ kind: 'restarting' });
+      expect(m.latest).toBeNull();
+    }
+
+    // Updated to a new layer.
+    const updated = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7305' }),
+      layer({ active: ready.name }),
+      '3.3.0rc11.post7305',
+      view({ fromVersion: '3.3.0rc11.post7301' }),
+    );
+    expect(updated.status).toEqual({ kind: 'updated', version: '3.3.0rc11.post7305' });
+
+    // Host reports `change === "failed"` after a press on this page -> update-failed.
+    const failedUpdate = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'failed' },
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true, fromVersion: '3.3.0rc11.post7301' }),
+    );
+    expect(failedUpdate.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
+
+    // Stale `change === "failed"` without a press on this page does not hijack the panel.
+    const unpressedFailed = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'failed' },
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
+    );
+    expect(unpressedFailed.status?.kind).toBe('available');
+
+    // Timed out after 2 minutes without answer while last snapshot still said `change: "changing"` (pressing AND observing).
+    const timedOutPressing = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'changing' },
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true, fromVersion: '3.3.0rc11.post7301', timedOut: true }),
+    );
+    expect(timedOutPressing.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
+
+    const timedOutObserving = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'changing' },
+      '3.3.0rc11.post7301',
+      view({ layerOffered: true, followTimedOut: true }),
+    );
+    expect(timedOutObserving.status).toEqual({ kind: 'update-failed', reason: 'failed' });
+  });
+
+  it('maps refusal errors to the existing failures (point 5)', () => {
+    const cases: Array<[string, string]> = [
+      ['update_in_progress', 'busy'],
+      ['no_update_available', 'gone'],
+      ['not_desktop_managed', 'not-managed'],
+      ['disk_full', 'disk-full'],
+      ['not_available', 'failed'],
+      ['unexpected_error', 'failed'],
+    ];
+    for (const [error, expected] of cases) {
+      const m = withProgramLayer(
+        baseRelay(),
+        layer({ ready }),
+        '3.3.0rc11',
+        view({ layerOffered: true, error, fromVersion: '3.3.0rc11' }),
+      );
+      expect(m.status).toMatchObject({ kind: 'update-failed', reason: expected });
+    }
+  });
+
+  it('shows gold left note for layer-failed or withdrawn only when nothing newer is happening (point 6 & finding 8a)', () => {
+    const failed = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'failed' } }),
+      '3.3.0rc11',
+      view(),
+    );
+    expect(failed.status).toEqual({ kind: 'layer-failed', version: '3.3.0rc11.post7303' });
+
+    const withdrawn = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'withdrawn' } }),
+      '3.3.0rc11',
+      view(),
+    );
+    expect(withdrawn.status).toEqual({ kind: 'withdrawn', version: '3.3.0rc11.post7303' });
+
+    const nullVersion = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: null, why: 'withdrawn' } }),
+      '3.3.0rc11',
+      view(),
+    );
+    expect(nullVersion.status).toEqual({ kind: 'withdrawn', version: null });
+
+    // A ready layer supersedes `left`.
+    const withNewerReady = withProgramLayer(
+      baseRelay(),
+      layer({ ready, left: { version: '3.3.0rc11.post7303', why: 'failed' } }),
+      '3.3.0rc11',
+      view({ layerOffered: true }),
+    );
+    expect(withNewerReady.status?.kind).toBe('available');
+
+    // A newer desktop app update supersedes `left`.
+    const withNewerApp = withProgramLayer(
+      baseRelay({ phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'withdrawn' } }),
+      '3.3.0rc11',
+      view(),
+    );
+    expect(withNewerApp.status).toEqual({ kind: 'available', version: '3.3.0rc12' });
+  });
+
+  it('obeys the container layerOffered decision so app offer or app update-failed stands before ready layer (point 7 & finding 3)', () => {
+    // Container decided layerOffered=false (newer app RC): app update offered exactly as today.
+    const appNewer = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      layer({ active: '7301-aaaa11112222', ready }),
+      '3.3.0rc11.post7301',
+      view({ layerOffered: false }),
+    );
+    expect(appNewer.status).toEqual({ kind: 'available', version: '3.3.0rc12' });
+    expect(appNewer.latest).toBe('3.3.0rc12');
+    expect(appNewer.latestUrl).toBeUndefined();
+    expect(appNewer.programOffer).toBeNull();
+
+    // Container decided layerOffered=false because app status is `update-failed`: app failure stands before ready layer.
+    const appFailed = withProgramLayer(
+      baseRelay({
+        phase: 'available',
+        latest: '3.3.0rc12',
+        has_update: true,
+        remote_request: receipt('failed', '3.3.0rc12', '2026-11-13T07:30:00Z'),
+      }),
+      layer({ ready }),
+      '3.3.0rc11',
+      view({ layerOffered: false }),
+    );
+    expect(appFailed.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
+    expect(appFailed.programOffer).toBeNull();
+
+    // Container decided layerOffered=true: layer offer wins.
+    const layerNewer = withProgramLayer(
+      baseRelay({ phase: 'available', latest: '3.3.0rc11', has_update: true }),
+      layer({ ready }),
+      '3.3.0rc11',
+      view({ layerOffered: true }),
+    );
+    expect(layerNewer.latest).toBe('3.3.0rc11.post7305');
+    expect(layerNewer.status?.kind).toBe('available');
+    expect(layerNewer.programOffer).toEqual(ready);
+  });
+});
+
+describe('relayAppOfferState parity with modelFromDesktopRelay', () => {
+  const CHECKED_AT = '2026-11-13T07:00:00Z';
+  const OLDER = '2026-11-13T06:00:00Z';
+  const MIDDLE = '2026-11-13T07:30:00Z';
+  const NEWER = '2026-11-13T08:00:00Z';
+
+  const INSTALLING_KINDS = new Set([
+    'requesting',
+    'awaiting-host',
+    'downloading',
+    'installing',
+    'restarting',
+    'verifying',
+    'database-migrating',
+  ]);
+
+  function assertParity(info: VersionInfo, view: {
+    requesting: boolean;
+    error: string | null;
+    timedOut: boolean;
+    disconnected: boolean;
+    installTimedOut?: boolean;
+    migrating?: boolean;
+  }) {
+    const model = modelFromDesktopRelay(info, view);
+    const offer = relayAppOfferState(info, view);
+    const kind = model.status?.kind;
+    const expected = kind && INSTALLING_KINDS.has(kind)
+      ? { appInstallActive: true, appUpdateFailed: false, appAvailableVersion: null }
+      : kind === 'update-failed'
+        ? { appInstallActive: false, appUpdateFailed: true, appAvailableVersion: null }
+        : kind === 'available'
+          ? { appInstallActive: false, appUpdateFailed: false, appAvailableVersion: model.latest }
+          : { appInstallActive: false, appUpdateFailed: false, appAvailableVersion: null };
+    expect(offer, JSON.stringify({ info, view, status: model.status })).toEqual(expected);
+  }
+
+  it('matches modelFromDesktopRelay across all combinations of offer, phase, install, remote_request, control_request, and view flags', () => {
+    const offers: Array<Pick<VersionInfo, 'has_update' | 'latest'>> = [
+      { has_update: false, latest: null },
+      { has_update: true, latest: '3.2.8' },
+      { has_update: true, latest: '3.2.6' },
+    ];
+    const phases: Array<VersionInfo['phase']> = [null, 'current', 'available', 'disabled', 'error', 'checking'];
+    const installs: Array<VersionInfo['install']> = [
+      null,
+      { phase: 'installing', target: '3.2.8', started_at: MIDDLE },
+      { phase: 'restarting', target: '3.2.8', started_at: MIDDLE },
+    ];
+    const allRemotePhases: DesktopRemoteUpdatePhase[] = [
+      'requested', 'acknowledged', 'checking', 'awaiting_host', 'downloading',
+      'installing', 'restarting', 'completed', 'failed', 'declined', 'expired',
+    ];
+    const remoteRequests: Array<DesktopRemoteUpdateRequest | null> = [
+      null,
+      ...allRemotePhases.flatMap((phase) => [
+        { request_id: 'r1', target: phase === 'completed' ? '3.2.6' : '3.2.8', phase, progress: phase === 'downloading' ? 50 : null, error_code: phase === 'failed' ? 'install_failed' : null, updated_at: OLDER },
+        { request_id: 'r1', target: phase === 'completed' ? '3.2.6' : '3.2.8', phase, progress: phase === 'downloading' ? 50 : null, error_code: phase === 'failed' ? 'install_failed' : null, updated_at: MIDDLE },
+      ]),
+      // Unsettled completed receipt (target does not match current).
+      { request_id: 'r1', target: '3.2.8', phase: 'completed', progress: null, error_code: null, updated_at: MIDDLE },
+    ];
+    const controlActions: Array<UpdateControlRequest['action']> = ['check', 'prereleases', 'auto_update'];
+    const controlPhases: Array<UpdateControlRequest['phase']> = ['checking', 'completed', 'failed', 'expired'];
+    const controlErrors: Array<string | null> = [null, 'update_in_progress', 'desktop_shell_unavailable', 'request_failed'];
+    const controlRequests: Array<UpdateControlRequest | null> = [
+      null,
+      ...controlActions.flatMap((action) => controlPhases.flatMap((phase) => (
+        phase === 'failed' || phase === 'expired'
+          ? controlErrors.flatMap((error_code) => [
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code, updated_at: OLDER },
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code, updated_at: NEWER },
+          ])
+          : [
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code: null, updated_at: OLDER },
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code: null, updated_at: NEWER },
+          ]
+      ))),
+    ];
+    const views = [
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: true, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: 'update_in_progress', timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: true, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: true, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: true, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: true },
+      { requesting: false, error: 'request_failed', timedOut: true, disconnected: true, installTimedOut: true, migrating: false },
+    ];
+
+    let checked = 0;
+    // Sweep 1: all offers × phases × installs × all 11 remote_request phases (older/newer/unsettled) × all view flags.
+    for (const offer of offers) {
+      for (const phase of phases) {
+        for (const install of installs) {
+          for (const remote_request of remoteRequests) {
+            for (const v of views) {
+              assertParity(relay({ ...offer, phase, install, remote_request, checked_at: CHECKED_AT }), v);
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Sweep 2: all control_request actions/phases/errors/timestamps × representative remote_requests × offers × phases × views.
+    const repRemotes: Array<DesktopRemoteUpdateRequest | null> = [
+      null,
+      { request_id: 'r1', target: '3.2.8', phase: 'downloading', progress: 40, error_code: null, updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.6', phase: 'completed', progress: null, error_code: null, updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.8', phase: 'failed', progress: null, error_code: 'install_failed', updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.8', phase: 'checking', progress: null, error_code: null, updated_at: MIDDLE },
+    ];
+    for (const control_request of controlRequests) {
+      for (const remote_request of repRemotes) {
+        for (const offer of offers) {
+          for (const phase of phases) {
+            for (const v of [views[0], views[1], views[2], views[4], views[6]]) {
+              assertParity(relay({ ...offer, phase, remote_request, control_request, checked_at: CHECKED_AT }), v);
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(20_000);
   });
 });
 

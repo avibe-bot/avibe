@@ -121,7 +121,7 @@ async def dispatch_model_hub_rpc(
     if operation == "list_agents":
         if payload.get("refresh_cli_presence") is True:
             await _refresh_agent_presence(service)
-        return await asyncio.to_thread(service.list_agents, registered=await service.picker_registrations())
+        return await service.read_agents(registered=await service.picker_registrations())
     if operation == "get_agent_sources":
         return await service.read_agent_sources(payload.get("backend"))
     if operation == "agent_model_candidates":
@@ -182,8 +182,8 @@ async def dispatch_model_hub_rpc(
             payload.get("backend"), payload.get("model_id"), payload.get("chain"),
         )
     if operation == "preview_agent_chain":
-        return service.preview_agent_chain(
-            payload.get("backend"), payload.get("model_id"), payload.get("chain"),
+        return await service.read_agent_chain(
+            payload.get("backend"), payload.get("model_id"), preview=payload.get("chain"),
         )
     if operation == "add_custom_model":
         return await service.add_custom_model(payload.get("source_id"), payload.get("model"))
@@ -243,11 +243,11 @@ async def dispatch_model_hub_rpc(
     if operation == "clear_source_evidence":
         return await service.clear_source_evidence(payload.get("source_id"), payload.get("target"))
     if operation == "get_agent_chain":
-        return service.agent_chain(payload.get("backend"), payload.get("model_id"))
+        return await service.read_agent_chain(payload.get("backend"), payload.get("model_id"))
     if operation == "get_bot_supply":
         return await service.bot_supply()
     if operation == "get_agent_chains":
-        return service.agent_chains(payload.get("backend"))
+        return await service.read_agent_chains(payload.get("backend"))
     if operation == "get_opencode_public_models":
         return service.opencode_public_models()
     if operation == "probe_agent":
@@ -275,6 +275,7 @@ async def dispatch_model_hub_rpc(
         # result is discarded and keeps its slot until the syscall returns.
         # The 10 s hold for the wait behind a takeover too.
         async def scan() -> dict:
+            await service.look_after_the_absent()
             async with service._migration_lock:
                 return await read_folder(
                     None, service.migration_scan, opaque_key=(dispatch_model_hub_rpc, operation), timeout=10,

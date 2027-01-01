@@ -967,13 +967,48 @@ def test_pinned_manifest_archives_download_from_the_mirrored_release(repository)
     manifest = json.loads(mirror.PINNED_BY_MANIFEST[repository].read_text(encoding="utf-8"))
     tag = manifest["release_tag"]
     for archive in manifest["archives"].values():
-        url = f"https://github.com/{repository}/releases/download/{tag}/{archive['name']}"
+        root = "https://nodejs.org/dist" if repository == mirror.NODE_REPOSITORY else (
+            f"https://github.com/{repository}/releases/download"
+        )
+        url = f"{root}/{tag}/{archive['name']}"
         # The mirror holds only the pinned release, so every archive must come from it.
         assert archive["url"] == url
         assert dependency_network.download_sources(url) == [
             f"https://dl.avibe.bot/{mirror.REPOSITORIES[repository]}releases/{tag}/{archive['name']}",
             url,
         ]
+
+
+@pytest.mark.parametrize("change", ["url", "name", "size", "sha256", "release_tag"])
+def test_node_mirror_rejects_non_distribution_targets_before_io(monkeypatch, tmp_path, change):
+    repo = mirror.NODE_REPOSITORY
+    data = json.loads(mirror.PINNED_BY_MANIFEST[repo].read_bytes())
+    if change == "release_tag":
+        data[change] = "v1/../other"
+    else:
+        data["archives"]["win32-x64"][change] = {"url": "https://example.org/other", "name": "../other",
+            "size": -1, "sha256": "not-a-digest"}[change]
+    path = tmp_path / "node.json"
+    path.write_text(json.dumps(data))
+    monkeypatch.setitem(mirror.PINNED_BY_MANIFEST, repo, path)
+    with pytest.raises(mirror.MirrorError, match="distribution manifest"):
+        mirror.reconcile(repo, object(), keep_prereleases=0, dry_run=False)
+
+
+def test_node_mirror_never_replaces_changed_bytes_or_removes_previous_pins(monkeypatch):
+    repo = mirror.NODE_REPOSITORY
+    release = mirror.node_distribution(mirror.PINNED_BY_MANIFEST[repo])
+    keys = {release.key(asset): asset.size for asset in release.assets}
+    assert len(keys) == 6 and all(key.startswith("node/releases/") for key in keys)
+    bucket = RecordingBucket({"node/releases/v1/legacy.zip": 123}, None)
+    monkeypatch.setattr(mirror, "download", lambda asset, path: path.write_bytes(b"test"))
+    mirror.reconcile(repo, bucket, keep_prereleases=0, dry_run=False)
+    assert set(bucket.writes) == set(keys) | {mirror.index_key(repo)}
+    bucket = RecordingBucket(keys, None)
+    monkeypatch.setattr(bucket, "sha256", lambda key: "0" * 64)
+    with pytest.raises(mirror.AssetIntegrityError):
+        mirror.reconcile(repo, bucket, keep_prereleases=0, dry_run=False)
+    assert bucket.writes == []
 
 
 def test_the_mirror_never_writes_or_deletes_the_signed_engine_channel_index(monkeypatch, tmp_path):
@@ -1389,7 +1424,10 @@ def test_parallel_mirror_achieves_major_speedup_with_bounded_concurrency(monkeyp
         for repo, items in repo_items.items():
             if repo == REPOSITORY:
                 continue
-            (rel,) = releases(*items, repository=repo)
+            if repo == mirror.NODE_REPOSITORY:
+                rel = mirror.node_distribution(mirror.PINNED_BY_MANIFEST[repo])
+            else:
+                (rel,) = releases(*items, repository=repo)
             blobs[mirror.index_key(repo)] = mirror.render_index(repo, [rel])
             for asset in rel.assets:
                 blobs[rel.key(asset)] = b"x" * asset.size

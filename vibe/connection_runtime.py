@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import secrets
 import threading
 import time
+import urllib.parse
 from contextlib import ExitStack, contextmanager
+
+import psutil
 
 from config import paths
 from config.v2_config import V2Config
@@ -67,6 +71,132 @@ def delegated_direct_change(authority, enabled):
 
 def _active_id(active):
     return active.get('pid'), active.get('started_at'), active.get('metrics_url')
+
+
+def _handoff_owner(record, binary):
+    """Pin to this process, not just a port that another process could reuse."""
+    try:
+        pid, url = record['pid'], record['metrics_url']
+        port = urllib.parse.urlsplit(url).port
+        if not port or url != f'http://127.0.0.1:{port}' or not tunnel._is_cloudflared_pid(pid):
+            return None
+        process = psutil.Process(pid)
+        if not os.path.samefile(binary, process.exe()):
+            return None
+        if not any(c.status == psutil.CONN_LISTEN and c.laddr == ('127.0.0.1', port)
+                   for c in process.net_connections(kind='tcp')):
+            return None
+        return (*_active_id(record), process.create_time())
+    except (KeyError, TypeError, ValueError, OSError, psutil.Error):
+        return None
+
+
+def _log_lines(role, event, sample):
+    lines = sample.lines if sample and sample.registered_connections == 4 else ()
+    fields = ','.join(f'{i}:{edge or "-"}/{rtt if rtt is not None else "-"}'
+                      for i, (edge, rtt) in enumerate(lines))
+    log.info('Tunnel optimizer role=%s event=%s edge_rtt_ms=%s', role, event, fields or 'unknown')
+
+
+class AvailabilityHandoff:
+    """One comparison inside the existing evaluation, never a new recovery trigger."""
+
+    def __init__(self, state, binary, *, compare):
+        self.active = state['active'] if isinstance(state.get('active'), dict) else {}
+        self.candidate = state['candidate'] if isinstance(state.get('candidate'), dict) else {}
+        self.binary = binary
+        self.compare = compare
+        self.digest = state.get('tunnel_token_sha256')
+        self.owners = None
+        self.streak = 0
+        self.first = self.last = None
+        self.original = self.replacement = None
+        self.reported = False
+        self.candidate_reported = False
+        if self.compare and self.matches(state):
+            self.owners = self._owners()
+
+    def matches(self, state):
+        return bool(isinstance(self.digest, str) and len(self.digest) == 64 and self.digest == state.get('tunnel_token_sha256')
+                    == self.candidate.get('tunnel_token_sha256')
+                    and state.get('binary_path') == self.binary
+                    and state.get('pid') == self.active.get('pid')
+                    and state.get('active') == self.active and state.get('candidate') == self.candidate
+                    and self.active.get('pid') != self.candidate.get('pid')
+                    and self.active.get('metrics_url') != self.candidate.get('metrics_url')
+                    and all(r.get('started_at') and r.get('requested_protocol') in ('auto', 'quic')
+                            for r in (self.active, self.candidate)))
+
+    def _owners(self):
+        owners = tuple(_handoff_owner(r, self.binary) for r in (self.active, self.candidate))
+        return owners if all(owners) else None
+
+    def observe(self, replacement):
+        if not self.candidate_reported and replacement and replacement.ready and replacement.ha_connections == 4:
+            _log_lines('candidate', 'ready', replacement)
+            self.candidate_reported = True
+        self.replacement = replacement
+        self.original = None
+        if replacement and self.owners and self._owners() == self.owners:
+            try:
+                self.original = tunnel.tunnel_quality.scrape_metrics(self.active['metrics_url'], local=True)
+            except Exception:
+                pass  # Optional evidence must never prevent ordinary promotion.
+        old = self.original
+        if old and old.ready and old.registered_connections == 4 and not self.reported:
+            _log_lines('original', 'ready', old)
+            self.reported = True
+        if not self._clear_advantage(old, replacement):
+            self.streak = 0
+            return
+        if not self.streak:
+            self.first = (old, replacement)
+        self.streak += 1
+        self.last = (old, replacement)
+
+    def _clear_advantage(self, old, new):
+        if not all(s and s.ready and s.registered_connections == 4 and len(s.lines) == len(s.smoothed_rtt_ms) == 4
+                   and all(edge and rtt for edge, rtt in s.lines)
+                   and len(s.quic_receive_bytes) == 4 and all(s.quic_receive_bytes) for s in (old, new)):
+            return False
+        if abs(old.sampled_at - new.sampled_at) > 2:
+            return False
+        if self.streak:
+            for before, now in zip(self.last, (old, new)):
+                if (not 0 < now.sampled_at - before.sampled_at <= 10
+                        or before.closed_connections_total != now.closed_connections_total
+                        or before.request_errors_total != now.request_errors_total
+                        or before.packet_loss_total != now.packet_loss_total
+                        or any(a > b for a, b in zip(before.quic_receive_bytes, now.quic_receive_bytes))
+                        or [e for e, _ in before.lines] != [e for e, _ in now.lines]):
+                    return False
+        # Use the indexed, validated values, not the display aggregate (which
+        # can contain gauges for inactive or unrecognized connection indices).
+        quality = tunnel.tunnel_quality
+        return quality.candidate_is_better(
+            {'ha_connections': 4, 'rtt_ms': quality.rtt_stats([rtt for _, rtt in new.lines])},
+            {'ha_connections': 4, 'rtt_ms': quality.rtt_stats([rtt for _, rtt in old.lines])},
+            trigger='latency',
+        )
+
+    def keep_original(self, state):
+        if self.streak < 3 or not self.matches(state) or self._owners() != self.owners:
+            return False
+        try:
+            new = tunnel.tunnel_quality.scrape_metrics(self.candidate['metrics_url'], local=True)
+            self.observe(new)
+        except Exception:
+            return False
+        if self.streak < 3 or self._owners() != self.owners:
+            return False
+        # A stale QUIC RTT can remain after an auto connector falls back to
+        # HTTP/2. Require traffic on every QUIC slot in this stable window.
+        return all(b > a for start, end in zip(self.first, self.last)
+                   for a, b in zip(start.quic_receive_bytes, end.quic_receive_bytes))
+
+    def decision(self, keep):
+        _log_lines('original', 'chosen' if keep else 'retired', self.original)
+        _log_lines('candidate', 'retired' if keep else 'chosen', self.replacement)
 
 
 def observe_public_path(config, active, allowed, sample, began):

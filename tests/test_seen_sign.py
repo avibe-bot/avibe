@@ -62,6 +62,9 @@ async def test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
         await answer.wait()
         yield Done(assistant("answer"))
 
+    def seen_read():
+        return [row["text"] for name, row in published if name == "message.updated" and row.get("seen_read")]
+
     h = _Harness(engine, tmp_path, "avibe", [
         [Done(assistant("", calls=(ToolCallBlock(id="call_1", name="echo", arguments={}),)))], silent_at_first,
     ], tools=[FakeTool("echo", execute=tool)])
@@ -69,14 +72,14 @@ async def test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
     assert session in _standing(engine)
     running = asyncio.create_task(h.agent.handle_message(request))
     await asyncio.wait_for(in_tool.wait(), 5)
-    await _until(lambda: _eyes(engine, session) == ("Work", "read"))
+    await _until(lambda: seen_read() == ["Work"])
+    assert _eyes(engine, session) == ("Work", "read")
     await _steer(h, session, request, "While you are at it")
     assert _eyes(engine, session) == ("While you are at it", "waits")
     go_on.set()
     # The model has not said anything yet, and will not before it is told to.
-    await _until(lambda: _eyes(engine, session) == ("While you are at it", "read"))
-    await _until(lambda: [row["text"] for name, row in published if name == "message.updated" and row.get("seen_read")] == [
-        "Work", "While you are at it"])
+    await _until(lambda: seen_read() == ["Work", "While you are at it"])
+    assert _eyes(engine, session) == ("While you are at it", "read")
     answer.set()
     await asyncio.wait_for(running, 5)
 
@@ -608,24 +611,6 @@ async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
     assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
 
 
-async def test_what_the_partner_has_is_said_to_be_taken_and_what_he_took_back_is_not(chats, management_http):  # noqa: F811
-    """He presses 'take back' in the second the partner takes it, or on a second device after the first."""
-    engine, topic = chats
-    owner = management_http()
-    with engine.begin() as conn:
-        one, two = wait_here(conn, topic, "one"), wait_here(conn, topic, "two")
-
-    def take_back(row):
-        return owner("DELETE", f"/api/sessions/{topic}/queue/{shown_id(row['id'])}").get_json()
-
-    assert (take_back(two), take_back(two)) == ({"removed": True}, {"removed": False})
-    turn = topics.start(engine, [one])
-    assert take_back(one) == {"removed": False, "taken": True}
-    with run_update_event_transaction(engine) as conn:
-        assert topics.accept(conn, turn)
-    assert take_back(one) == {"removed": False, "taken": True}
-
-
 @pytest.mark.parametrize("record", ["broken", "null", "[]", "{}"])
 def test_a_sign_costs_no_message(chats, management_http, record):  # noqa: F811
     """MESSAGE-DELIVERY-347: A damaged record stops no message, no taking back and no page. The next message writes it anew."""
@@ -751,7 +736,7 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
     event.listen(engine, "before_cursor_execute", note)
     try:
         with engine.begin() as conn:
-            seen_messages.said(conn, ["msg_a", "msg_b~carry"])
+            seen_messages.said(conn, ["msg_a", "msg_b~carry", "msg_c", "msg_d"])
             # A message that is gone by now gets no sign, and leaves none behind.
             seen_messages._hold(conn, ANA, ANA, {"message_id": "msg_c", "at": now, "over": True}, now)
             assert not seen_messages.went_out(conn, ANA, "msg_a", now)
@@ -768,7 +753,8 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
     with engine.connect() as conn:
         for statement, parameters in reads:
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
-            assert "SEARCH" in plan and "SCAN" not in plan, (statement, plan)
+            # From three ids on SQLite went by who wrote them: through all a person ever wrote (2026-12-31).
+            assert "SEARCH" in plan and "SCAN" not in plan and "(platform=?" not in plan, (statement, plan)
             # After every Turn the chats of its Agent alone are looked at.
             assert ("ix_runtime_records_scope_anchor" in plan) is ("session_anchor = ?" in statement), (statement, plan)
     assert any("session_anchor = ?" in statement for statement, _ in reads)

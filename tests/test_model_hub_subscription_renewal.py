@@ -223,6 +223,115 @@ async def _until(predicate):
     await asyncio.wait_for(wait(), 2)
 
 
+@pytest.fixture
+def ended(hub, monkeypatch):
+    """The engine could not renew it, and does not say that the provider has refused it."""
+    import core.handlers.model_hub.service as module
+    from core.handlers.model_hub.quota import SubscriptionQuotaError
+
+    awake = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: awake[0])
+    hub.row.update(requires_sign_in=False, renewal_event=None, renewal_state='ok',
+                   access_token_expires_at=(hub.now - timedelta(minutes=1)).isoformat(),
+                   refresh_error={'code': 'network_error', 'message': 'private diagnostic'})
+    hub.refused = SubscriptionQuotaError('auth_expired', status=401)
+    hub.adapter.subscription_quota = AsyncMock(side_effect=hub.refused)
+
+    async def rounds(*minutes):
+        """The background rounds, so many minutes after each other."""
+        for each in minutes:
+            awake[0] += each * 60
+            await hub.service.read_sources()
+            await hub.service._show_ended_sign_ins()
+        return hub.store.load().sources[0].state.status
+
+    def ends(**when):
+        hub.row['access_token_expires_at'] = (hub.now + timedelta(**when)).isoformat()
+
+    hub.rounds, hub.ends = rounds, ends
+    return hub
+
+
+async def test_a_sign_in_that_ended_without_a_renewal_shows_it_once_and_comes_back(ended, caplog):
+    """2027-01-01: for eight hours a spare stood as ready, and the one request it was tried for was refused."""
+    assert await ended.rounds(0, 5) == 'standby'
+    assert await ended.rounds(5) == 'needs_action'
+    source = ended.store.load().sources[0]
+    assert source.state.detail_key == 'models.source.needs_action.oauth_expired' and 'blocked_at' in source.subscription_times
+    assert 'not renewed: network_error' in caplog.text and 'private diagnostic' not in caplog.text
+    assert await ended.rounds(5, 5, 5) == 'needs_action'
+    assert ended.adapter.subscription_quota.await_count == 3
+    assert [event['kind'] for event in ended.service.events.list()] == ['needs_action']
+    with pytest.raises(ModelHubError):
+        await ended.service.resolve(**ended.route)
+    ended.adapter.invoke.assert_not_called()
+    ended.ends(hours=8)
+    assert await ended.rounds(5) == 'standby'
+    await ended.service.resolve(**ended.route)
+
+
+@pytest.mark.parametrize('between', ['offline', 'region', 'limit', 'answered', 'renewed', 'asleep'])
+async def test_the_ten_minutes_begin_anew_unless_it_is_refused_all_the_while(ended, between):
+    """After a long time offline the first 401 only says that the net is back. The engine tries again within five minutes."""
+    from core.handlers.model_hub.quota import SubscriptionQuotaError
+
+    assert await ended.rounds(0, 5) == 'standby'
+    if between == 'asleep':
+        assert await ended.rounds(8 * 60) == 'standby'
+    else:
+        ended.adapter.subscription_quota.side_effect = {
+            'offline': SubscriptionQuotaError('unavailable'), 'limit': SubscriptionQuotaError('rate_limited'),
+            'region': SubscriptionQuotaError('auth_expired', status=403),
+        }.get(between)
+        if between == 'renewed':
+            ended.ends(hours=8)
+        assert await ended.rounds(5, 5, 5, 5) == 'standby'
+        ended.ends(minutes=-1)
+        ended.adapter.subscription_quota.side_effect = ended.refused
+        assert await ended.rounds(5) == 'standby'
+    assert await ended.rounds(5) == 'standby'
+    assert await ended.rounds(5) == 'needs_action'
+
+
+async def test_a_renewal_while_the_provider_is_asked_counts(ended):
+    assert await ended.rounds(0, 5) == 'standby'
+
+    async def renewed_meanwhile(*_):
+        ended.ends(hours=8)
+        raise ended.refused
+
+    ended.adapter.subscription_quota.side_effect = renewed_meanwhile
+    assert await ended.rounds(5) == 'standby'
+    assert ended.service.events.list() == []
+
+
+async def test_a_test_that_succeeds_while_the_provider_is_asked_counts(ended):
+    assert await ended.rounds(0, 5) == 'standby'
+
+    async def tested_meanwhile(*_):
+        assert (await ended.service.probe_source(ended.source.id, {'model': ended.model}))['reachable']
+        raise ended.refused
+
+    ended.adapter.subscription_quota.side_effect = tested_meanwhile
+    assert await ended.rounds(5) == 'standby'
+
+
+async def test_listing_the_models_again_does_not_reopen_an_ended_sign_in(ended):
+    """The engine lists them without asking the provider."""
+    assert await ended.rounds(0, 5, 5) == 'needs_action'
+    await ended.service.refresh_source(ended.source.id)
+    assert await ended.rounds(5) == 'needs_action'
+    ended.ends(hours=8)
+    assert await ended.rounds(5) == 'standby'
+
+
+async def test_opening_the_page_does_not_wait_for_a_provider_that_does_not_answer(ended):
+    ended.adapter.subscription_quota = AsyncMock(side_effect=asyncio.Event().wait)
+    for _ in range(3):
+        assert (await asyncio.wait_for(ended.service.read_sources(), 2))[0]['state']['status'] == 'standby'
+    ended.adapter.subscription_quota.assert_not_called()
+
+
 @pytest.mark.parametrize('status', [401, 403, 429, 503])
 async def test_quota_fault_is_not_renewal_evidence(hub, status):
     """MH-QUOTA-007: even an auth-expired quota report requires independent evidence."""
