@@ -77,13 +77,13 @@ s = kit.Service(VENV, WORK)
 for folder in (WORK / "home", s.home, kit.PROBE):
     folder.mkdir(parents=True, exist_ok=True)
 (STATE / "mode").write_text("runs")
-s.python(kit.SEED)
+s.python(kit.SEED.replace("c.save(", "c.agents.claude.enabled = c.agents.codex.enabled = c.agents.opencode.enabled = True\nc.save(", 1))
 runtime = Path(s.python("from vibe.model_hub_runtime.installer import EngineRuntimeManager as M; print(M().runtime_dir)").strip().splitlines()[-1])
 (runtime / "downloads").mkdir(parents=True, exist_ok=True)
 (runtime / "downloads" / cached).write_bytes(packed)
 s.vibe("start")
 print("==", s.until(lambda: s.api("version")["current"], 120, "the service answers"), flush=True)
-backends = s.until(lambda: (lambda have: have if "vibey" in have else None)([each["backend"] for each in s.api("agents")["agents"]]), 60, "the backends are there")
+s.until(lambda: {"vibey", "claude", "codex", "opencode"} <= {each["backend"] for each in s.api("agents")["agents"]}, 90, "the four programs are there")
 print("    Agents:", [(each["name"], each["backend"]) for each in s.api("agents")["agents"]], flush=True)
 sources = {}
 for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):
