@@ -1273,7 +1273,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         nonlocal accepted
         print()
         # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
-        leaves = "held_replaces" if held else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        leaves = "held_replaces" if own else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
         more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))

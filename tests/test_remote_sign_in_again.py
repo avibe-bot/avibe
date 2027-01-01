@@ -393,7 +393,7 @@ async def test_the_page_at_this_computer_starts_it_and_reads_how_it_ends(damaged
             assert (await client.post(route, json={"locale": "zh"}, headers=wrong)).status_code == 403
         _grants(damaged.peer)
         started = await client.post(route, json={"locale": "zh"}, headers=headers)
-        assert started.status_code == 201 and started.json()["user_url"] == "https://avibe.bot/connect/" + damaged.peer.code
+        assert started.status_code == 201 and started.json()["user_url"] == f"https://avibe.bot/connect/{damaged.peer.code}?avibe=inst_A"
         assert damaged.installation not in started.text
         until = time.monotonic() + 10
         while (ended := (await client.get(route + "/" + started.json()["claim_id"])).json())["state"] not in ("bound", "error", "declined"):

@@ -185,6 +185,8 @@ def current_binding() -> Binding | None:
     no content and no cleaning.
     """
 
+    from vibe.system_secrets import RemoteCredentialUnavailable
+
     global _BINDING_CACHE, _binding_failure_logged
 
     path = paths.get_config_path()
@@ -204,6 +206,12 @@ def current_binding() -> Binding | None:
             from core.services import settings as settings_service
 
             binding = _binding_from_config(settings_service.load_config())
+        except RemoteCredentialUnavailable as exc:
+            # A state that every page and command names by itself. Below a warning, which would stand in the terminal of whoever mends it.
+            if _binding_failure_logged != (signature, str(exc)):
+                _binding_failure_logged = (signature, str(exc))  # Of its own: a real fault of the same file is still said.
+                logger.info("instance address: %s", exc)
+            return None
         except Exception:
             # Not cached: one transient read error must not refuse every managed
             # Host until the file next changes. Logged once per file, not per request.
