@@ -1148,6 +1148,8 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
 #: a just-seeded one without a pid, or a live pid whose identity cannot be read.
 _SEED_GRACE_SECONDS = 60.0
 _CHANGE_POLL_SECONDS = 0.2
+# No change takes this long. A job that hangs must not keep Avibe from being started for good.
+_CHANGE_LIMIT_SECONDS = 30 * 60.0
 
 
 def restart_under_way() -> dict | None:
@@ -1176,7 +1178,8 @@ def _change_of_program_under_way() -> bool:
     if isinstance(pid, int) and token is not None:
         if pid == os.getppid():
             return False  # `_start_afresh`: that job waits for this very start.
-        if runtime.process_start_token(pid) == token:
+        # A job that has ended keeps its number and its token until it is collected, and is not alive.
+        if runtime.pid_alive(pid) and runtime.process_start_token(pid) == token:
             return True
     return restart_under_way() is not None
 
@@ -1191,7 +1194,8 @@ def wait_for_a_change_of_program() -> None:
     the pages would be two programs until the next restart.
     """
 
-    while _change_of_program_under_way():
+    end = time.monotonic() + _CHANGE_LIMIT_SECONDS
+    while time.monotonic() < end and _change_of_program_under_way():
         time.sleep(_CHANGE_POLL_SECONDS)
 
 

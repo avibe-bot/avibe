@@ -213,6 +213,7 @@ def test_pages_that_somebody_else_put_up_are_not_accepted_beside_the_new_service
         ({"program": NEW, "state": "running"}, "job", True),
         ({"program": NEW, "state": "failed"}, "job", True),  # Said for a moment, before the same job goes back.
         ({"program": NEW, "state": "running"}, "gone", False),
+        ({"program": NEW, "state": "failed"}, "ended, not collected", False),
         ({"program": NEW, "state": "running"}, "a later process with that number", False),
         ({"program": NEW, "state": "failed"}, "parent", False),  # The job's own last way back is a `vibe start`.
         ({"state": "running"}, "job", False),  # An ordinary restart: both are the same program.
@@ -223,13 +224,14 @@ def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, t
     """The desktop app starts Avibe by itself after six seconds without an answer; the change may take longer."""
 
     import subprocess
+    from time import sleep as real_sleep
 
     from vibe import runtime
 
     path = tmp_path / "restart_status.json"
     monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
     monkeypatch.setattr(restart_supervisor, "_CHANGE_POLL_SECONDS", 0.01)
-    job = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    job = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
     try:
         token = "another" if who.startswith("a later") else runtime.process_start_token(job.pid)
         path.write_text(json.dumps({**record, "supervisor_pid": job.pid, "supervisor_start_token": token}))
@@ -237,6 +239,10 @@ def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, t
             monkeypatch.setattr(restart_supervisor.os, "getppid", lambda: job.pid)
         if who == "gone":
             job.communicate(b"\n")
+        if who.startswith("ended"):
+            job.stdin.close()
+            while runtime.pid_alive(job.pid):
+                real_sleep(0.01)
         looks = []
 
         def sleep(_seconds):  # The job ends while the start waits.
@@ -249,6 +255,15 @@ def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, t
     finally:
         job.kill()
         job.wait()
+
+
+def test_a_job_that_hangs_does_not_keep_avibe_from_being_started(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(restart_supervisor, "_change_of_program_under_way", lambda: True)
+    monkeypatch.setattr(restart_supervisor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(restart_supervisor.time, "sleep", lambda _seconds: now.__setitem__(0, now[0] + 60))
+    restart_supervisor.wait_for_a_change_of_program()
+    assert now[0] == restart_supervisor._CHANGE_LIMIT_SECONDS
 
 
 def test_a_start_asks_for_a_change_of_program_before_it_touches_anything(monkeypatch):
