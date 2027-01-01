@@ -20,7 +20,7 @@ import tape  # noqa: E402
 WORK, VENV, HARM, AFTER = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], sys.argv[4] == "after"
 NIGHT = 480 if AFTER else 150
 STATE, bad = WORK / "engine", []
-NAMES = ["WARM", "N1", "N2", "T1", "E1", "E2", "E3", "LATE"]
+NAMES = ["WARM", "N1", "N2", "T1", "E1", "E2", "E3", "STOP", "LATE"]
 for name in NAMES:
     tape.SCRIPT[f"M-{name}"] = [("text", f"{name}-OK")]
 
@@ -71,7 +71,7 @@ have = s.api("models/agents/vibey/models")["agent"].get("catalog_models") or []
 if kit.MODEL not in {each.get("id") for each in have}:
     s.api("models/agents/vibey/models", {"baseline": have, "models": [*have, {"id": kit.MODEL, "origin": "manual"}]}, "PUT")
 s.api(f"models/agents/vibey/chain?model={kit.MODEL}", {"hops": [{"source_id": source["id"], "model_id": kit.MODEL}]}, "PUT")
-chats = {each: s.new_chat(f"Chat {each}") for each in ("WARM", "N1", "N2", "T1", "E1", "E2", "E3")}
+chats = {each: s.new_chat(f"Chat {each}") for each in ("WARM", "N1", "N2", "T1", "E1", "E2", "E3", "STOP")}
 
 
 def said():
@@ -92,6 +92,8 @@ s.say(chats["WARM"], "CASE-M-WARM")
 s.until(lambda: said()["WARM"] == ["WARM-OK"], 120, "the wrapped engine serves")
 print(f"== {s.version}, {HARM}, {'after' if AFTER else 'before'}: the engine has run, {len(starts())} starts", flush=True)
 
+time.sleep(8)
+ordinary = asked().count("M-WARM")
 downs, keep = [], threading.Event()
 
 
@@ -115,8 +117,8 @@ night = time.time()
 s.say(chats["N1"], "CASE-M-N1")
 quiet(lambda: s.say(chats["N2"], "CASE-M-N2"))
 at = datetime.now(timezone.utc) + timedelta(seconds=45)
-later = [(60, "N2"), (150, "E1"), (240, "E2"), (330, "E3")]
-task, seen, spoken = False, [], set()
+later = [(60, "N2"), (120, "STOP"), (150, "E1"), (240, "E2"), (330, "E3")]
+task, stopped, seen, spoken = False, False, [], set()
 while time.time() - night < NIGHT:
     t = time.time() - night
     if t > 30 and not task:
@@ -125,6 +127,9 @@ while time.time() - night < NIGHT:
         if t > due and each not in spoken:
             if quiet(lambda: any("CASE-M-" + each in (r.get("text") or "") for r in s.page(chats[each])), False) or quiet(lambda: s.say(chats[each], f"CASE-M-{each}")):
                 spoken.add(each)
+    if t > 135 and "STOP" in spoken and not stopped and line("STOP"):
+        stopped = bool(quiet(lambda: s.api(f"sessions/{chats['STOP']}/cancel", {})))
+        print(f"    he stops the message in chat STOP at second {round(t)}: {stopped}", flush=True)
     now = line("N1")
     if now and (not seen or seen[-1][1] != now):
         seen.append((round(t), now))
@@ -150,7 +155,7 @@ else:
     print(f"    a provider could be added: {added}", flush=True)
 mode("runs")
 there = time.time()
-WANT = {"WARM", "N1", "N2", "T1", *(each for each in spoken)} if AFTER else set()
+WANT = {"WARM", "N1", "N2", "T1", *(each for each in spoken)} - {"STOP"} if AFTER else set()
 while time.time() - there < (330 if AFTER else 60):
     if AFTER and all(f"M-{each}" in asked() for each in WANT):
         time.sleep(6)
@@ -159,13 +164,18 @@ while time.time() - there < (330 if AFTER else 60):
 print(f"    {round(time.time() - there)} s after the engine would run again, nobody pressed anything; asked at the provider: {asked()}", flush=True)
 if AFTER:
     for each in sorted(WANT):
-        must(asked().count(f"M-{each}") == 1, f"{each} reached the provider once: {asked().count(f'M-{each}')}")
+        # The second request of a new chat asks for its title: the healthy one, WARM, shows how many are ordinary.
+        must(1 <= asked().count(f"M-{each}") <= ordinary, f"{each} reached the provider as often as in a healthy chat: {asked().count(f'M-{each}')} of {ordinary}")
         must(each == "T1" or said()[each] == [f"{each}-OK"], f"{each} is answered once: {said()[each]}")
+        if each != "T1" and said()[each] != [f"{each}-OK"]:
+            print("       its chat:", json.dumps([(r.get("type"), (r.get("text") or "")[:200]) for r in quiet(lambda each=each: s.page(chats[each]), [])]), flush=True)
+    must(stopped and "M-STOP" not in asked() and not said()["STOP"], f"what he stopped while it waited never ran: stopped {stopped}, {asked().count('M-STOP')} times at the provider")
     keep.set()
+    until_now = asked()
     s.vibe("restart")
     s.until(lambda: s.api("version")["current"], 120, "the service answers again")
     time.sleep(20)
-    must(all(asked().count(f"M-{each}") == 1 for each in WANT), "after another restart nothing is asked twice")
+    must(asked() == until_now, "after another restart nothing is asked again")
     quiet(lambda: s.say(chats["WARM"], "CASE-M-LATE"))
     s.until(lambda: "LATE-OK" in said()["WARM"], 60, "the next message is answered")
     must(True, "and a chat goes on as always")
