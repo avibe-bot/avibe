@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -589,6 +590,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                    "AVIBE_LINK_FIXTURE_TLS_CERT": str(cert), "AVIBE_LINK_FIXTURE_CONTROL": control,
                    "AVIBE_LINK_FIXTURE_TMP": str(tmp_path),
                    "AVIBE_LINK_FIXTURE_TEST_SNAPSHOT": "1" if run_snapshot else "0"}
+            npm = shutil.which("npm")  # npm.cmd on Windows, which a bare name does not find.
+            assert npm
             if evidence_path:
                 output = Path(evidence_path)
                 output.mkdir(parents=True, exist_ok=True)
@@ -610,10 +613,10 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                         Ed25519PrivateKey.generate().public_key().public_bytes_raw(),
                     ),
                 })
-                subprocess.run(["npm", "run", "build:staging"], cwd=ROOT / "browser-extension",
+                subprocess.run([npm, "run", "build:staging"], cwd=ROOT / "browser-extension",
                                env=staging_env, check=True, timeout=180)
             else:
-                subprocess.run(["npm", "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
+                subprocess.run([npm, "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
             env["AVIBE_LINK_FIXTURE_BUILD_MODE"] = build_mode
             launcher = [lan_exec, str(port), LAN_HOSTS[0]] if lan_exec else []
             subprocess.run([*launcher, "node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension",
