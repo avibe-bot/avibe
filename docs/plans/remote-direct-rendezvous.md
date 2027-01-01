@@ -190,8 +190,8 @@ A path dialled from memory carries nothing before the instance has said yes for 
 - **The time.** The public name's own last yes for that endpoint is younger than 10 minutes, on a clock that goes on while the phone sleeps and that nobody sets. A rendezvous answer that named the endpoint does not count for this.
 - **The endpoint.** The dial reached it: its own key in the handshake, as for every dial.
 - **The stores.** The page's stores are clean under a sign-in the public name gave (section 6a, `client.sign_in`). Stores that are not clean open no window, then or at the next return.
-- **The page holds its writes.** The page said so with its `direct.status` call (docs/plans/ios-app.md, `direct` version 4), the App still holds that call's answer for this return, and at least 300 ms of the page's hold are left. The App's listener carries the page's connection as it is and cannot tell a read from a write: only the page can hold them.
-- **At once.** The path stands within 300 ms of its dial. Until then the return's rendezvous request waits: it is made inside the page and would travel over that path.
+- **The page holds its writes.** The page said so with its `direct.status` call (docs/plans/ios-app.md, `direct` version 4), the App still holds that call's answer for this return, and at least 300 ms of the page's hold are left. The word counts only from the sole document of the instance in its store, and only while it stands: a word of an earlier stay, runtime or account is forgotten, and a later call without it, a full load of the page, or a window the page opens takes it back. The App's listener carries the page's connection as it is and cannot tell a read from a write: only the page can hold them.
+- **At once.** The path stands within 300 ms of its dial. Until then the return's rendezvous request waits: it is made inside the page and would travel over that path. Once that request has been made, nothing reads ahead in that stay.
 
 Then the path is reported usable with the yes owed. The page is told `preferred: "direct"` with `yes: "owed"`, lets its reads go and holds everything else. What the App sends by itself (the device channel, health values) waits as it does for a held path, no load of the page is started, and no rendezvous request is made.
 
@@ -200,7 +200,9 @@ Then the path is reported usable with the yes owed. The page is told `preferred:
 - **The yes.** The path carries everything; the page is told by a newer status without `yes`, and the rendezvous request that waited is made.
 - **A no.** As for any path that carried (section 6a): forgotten, closed, the page's stores cleaned and the page opened anew by the public name. What the page held goes nowhere.
 - **Three seconds without either.** The path is closed, as after a loss, and the rendezvous is asked by the public name. Nothing is forgotten: it was no word of the instance's. What the page held goes by the public name.
-- **The page calls again without its word**, the background, another selection, a loss of the path.
+- **The page takes its word back** (above), a change of network (the path is closed, not verified again and taken up: the page would have been told it is gone), the background, another selection, a loss of the path.
+
+The three seconds are read from the clock wherever a stream is about to start, whether or not their timer has run; a stream is not started after them.
 
 The public name is asked at the same moment as always; the window changes when the path begins to carry, not what is asked.
 

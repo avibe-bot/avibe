@@ -3769,6 +3769,57 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertFalse(harness.scheduler.pending.contains(3))
     }
 
+    func testANetworkChangeWhileThePathReadsAheadClosesItAndItIsNotTakenUpAgain() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+        let closes = harness.log.count(of: "connection.close")
+
+        // Not verified again: the page would be told the path is gone, let its writes go, and
+        // find the same path carrying once more.
+        harness.network.change()
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertFalse(harness.reports.contains(.verifying))
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.scheduler.pending.contains(3))
+        try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
+        XCTAssertNotNil(memory.offer)
+    }
+
+    func testTheThreeSecondsAreReadFromTheClockWhereTheirTimerHasNotRun() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+
+        // Three seconds have passed and the timer has not fired: no stream starts.
+        harness.clock.now += 3
+        await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+    }
+
     func testNothingReadsAheadWithoutCleanStoresAYoungYesAPathThatStandsAtOnceAndAPageThatHolds() async throws {
         // Stores that are not clean: the request is made at once and the path is only held.
         do {

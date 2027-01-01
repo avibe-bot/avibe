@@ -1882,7 +1882,10 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             }
             // `direct` version 4: the page may say that it holds its writes.
             let writesHeld = request.params.count == 1 && request.params["writes"] as? String == "held"
-            guard request.params.isEmpty || (writesHeld && directPreference?.writesHeld != nil) else {
+            guard
+                request.params.isEmpty
+                    || (writesHeld && directHandover != nil && directPreference?.writesHeld != nil)
+            else {
                 reply(
                     replyHandler,
                     error: .invalidArgument(
@@ -1901,14 +1904,23 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     replyHandler(nil, nil)
                     return
                 }
-                // The page's word is noted before its call is answered, and
-                // only for the document this WebView was made for.
+                // The page's word is noted before its call is answered. It
+                // counts only from the document this WebView was made for,
+                // and only while that is the sole document of the store
+                // with this host: another one has given no word, and its
+                // requests would go the same way. Every other call takes
+                // the word back.
+                var holds = false
                 if
-                    let url = sourceWebView?.url,
+                    writesHeld, let sourceWebView, let url = sourceWebView.url,
                     WebOrigin(url: url, requiresHTTPS: false) == instanceOrigin
                 {
-                    self.directPreference?.writesHeld?(instanceOrigin, writesHeld)
+                    holds = DirectWebViewRegistry.shared.otherDocument(
+                        than: sourceWebView,
+                        host: instanceOrigin.host
+                    ) == .sole
                 }
+                self.directPreference?.writesHeld?(instanceOrigin, holds)
                 directStatus(instanceOrigin) { [weak self] status in
                     guard let self else {
                         replyHandler(nil, nil)

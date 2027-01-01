@@ -826,6 +826,10 @@ final class DirectPathController {
     /// that it lets nothing but reads leave until told otherwise, and the
     /// runtime it said so in.
     private var writesHeldBy: (host: String, runtime: MobileRuntimeContext)?
+    /// A path of the selection reads ahead of the yes, as this controller
+    /// began it: loads wait at the gate meanwhile, and are told when it
+    /// ends, by the yes or without one.
+    private var readingAhead = false
     /// A path may begin to read ahead only while this much of the return's
     /// hold is left: the page lets its requests go by itself when the hold
     /// is over, and must have the answer before that.
@@ -1210,6 +1214,8 @@ final class DirectPathController {
     ) {
         let host = origin.host
         pathUse.pageLoad(reason, foreground: foreground, scope: useScope(host), path: pathInUse(for: host))
+        // The document that loads now has given no word.
+        pageWrites(held: false, for: origin)
     }
 
     /// Records a page-initiated reload reason reported over the native bridge.
@@ -1240,13 +1246,20 @@ final class DirectPathController {
             writesHeldBy = (origin.host, runtime)
             return
         }
-        guard writesHeldBy?.host == origin.host else {
-            return
+        if writesHeldBy?.host == origin.host {
+            writesHeldBy = nil
         }
-        writesHeldBy = nil
+        // Whatever was noted before: a document of this host that does not
+        // hold its writes ends a reading ahead to it.
         if transport.readsAhead, origin.host == target?.authority.host {
             transport.endReadingAhead()
         }
+    }
+
+    /// No document's word stands any more: the App left the foreground, the
+    /// runtime or the account changed.
+    private func forgetPageWord() {
+        writesHeldBy = nil
     }
 
     /// Whether the path that stands for `target` may carry reads ahead of
@@ -1258,9 +1271,16 @@ final class DirectPathController {
         guard
             let wait = detachedHeldStatusWait, wait.target == target,
             !wait.entries.isEmpty, wait.entries.allSatisfy({ $0.writesHeld }),
+            // The word still stands: no later call of that document, and no
+            // other document, has taken it back since the read was held.
+            writesHeldBy?.host == host, writesHeldBy?.runtime == target.runtime,
             wait.deadlineMs - probationClock.now() >= Self.readAheadMarginMs,
             !isInBackground, listenerState == .ready,
             !requestedStrict.contains(host),
+            // A host whose documents are still told `tunnel` until its first
+            // connection has reached the listener would be told so here too,
+            // and let its writes go.
+            !awaitingFirstConnect.contains(host),
             target.storeIdentifier == websiteDataStore.identifier,
             routeOwner.routes(host, store: target.storeIdentifier),
             isCurrentRuntime(target.runtime)
@@ -2258,6 +2278,7 @@ final class DirectPathController {
         let changed = self.runtime != runtime
         self.runtime = runtime
         if changed {
+            forgetPageWord()
             settleHeldReplies()
             finishActiveReturnVisit(endedByBackground: false)
         }
@@ -2274,6 +2295,7 @@ final class DirectPathController {
         cancelFirstRouteWait()
         let hadSelection = runtime != nil || target != nil
         runtime = nil
+        forgetPageWord()
         settleHeldReplies()
         finishActiveReturnVisit(endedByBackground: false)
         deselect()
@@ -2302,6 +2324,7 @@ final class DirectPathController {
         awaitingFirstConnect.removeAll()
         cancelFirstRouteWait()
         runtime = nil
+        forgetPageWord()
         settleHeldReplies()
         deselect()
         accountEpoch += 1
@@ -2363,6 +2386,7 @@ final class DirectPathController {
         acceptedGeneration = nil
         replacedGenerations.removeAll()
         negativeReportSelection = nil
+        readingAhead = false
         releaseDetachedHeldStatus(.stale, asStale: true)
         guard target != nil else {
             return
@@ -2426,12 +2450,15 @@ final class DirectPathController {
             // transport reports it usable within this call.
             if mayReadAhead(for: target) {
                 transport.beginReadingAhead()
+                readingAhead = transport.readsAhead
             }
             return
         case .confirmed:
             // The yes came for the path that read ahead: the page is told,
             // and what waited at the load gate goes on.
+            readingAhead = false
             guard isUsable else {
+                onAvailabilityChanged()
                 return
             }
             sequence += 1
@@ -2496,6 +2523,12 @@ final class DirectPathController {
         }
         updatePreference()
         releaseDetachedHeldStatus(.negative, for: target)
+        if readingAhead {
+            // The reading ahead ended without a yes: a load that waited at
+            // the gate for it goes on, by the public name.
+            readingAhead = false
+            onAvailabilityChanged()
+        }
         let host = target.authority.host
         if armed.contains(host), lossWake == nil {
             let seconds = timing.strictOpenSeconds
@@ -2942,6 +2975,8 @@ final class DirectPathController {
     func measurementLink(forInstanceURL url: URL) -> DirectMeasureLink? {
         let transport = transport
         guard
+            // Nothing of the App's own goes over a path that reads ahead.
+            !transport.readsAhead,
             let authority = DirectAuthority(instanceURL: url),
             let tag = directStreamTag(for: authority),
             let marked = transport.markedPath
@@ -3948,6 +3983,8 @@ final class DirectPathController {
             return
         }
         isInBackground = true
+        // A word given in this stay says nothing of the next.
+        forgetPageWord()
         clearForegroundFailoverHold()
         let staleDetached = takeDetachedHeldStatus()
         if !staleDetached.isEmpty {

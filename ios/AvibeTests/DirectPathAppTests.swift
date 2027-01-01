@@ -9628,6 +9628,9 @@ final class DirectPathAppTests: XCTestCase {
             frame: .zero,
             configuration: NativeBridgeConfiguration.make(
                 instanceOrigin: instance,
+                // A store of its own: the word counts only from the sole
+                // document of its store with this host.
+                websiteDataStore: .nonPersistent(),
                 setOuterScrollLocked: { _, _ in false },
                 directStatus: { _, reply in
                     var status = DirectPathStatus(preferred: .direct, sequence: 4, closure: 0)

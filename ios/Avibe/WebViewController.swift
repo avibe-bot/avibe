@@ -555,6 +555,11 @@ final class WebViewFactory {
         FormAccessoryBar.hide(in: webView)
         // A configuration is given for a window a page opens, and only then.
         DirectWebViewRegistry.shared.register(webView, as: configuration == nil ? .runtime : .child)
+        if configuration != nil {
+            // Another document of the instance: nothing reads ahead of the
+            // yes beside one that has given no word.
+            directPreference?.writesHeld?(instanceOrigin, false)
+        }
         return webView
     }
 

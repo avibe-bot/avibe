@@ -616,12 +616,13 @@ struct DirectReadAhead: Sendable {
         return true
     }
 
-    /// A no, a sign-out, another instance, stores that are not clean: there
-    /// is no window until a path has carried on a yes again.
+    /// A no, a sign-in that is asked for, stores that are not clean: there
+    /// is no window until a path has carried on a yes again. A path that
+    /// reads ahead now is not ended by this: whoever forgets closes it, or
+    /// it ends in its own time.
     mutating func forget() {
         carried = nil
         lastYes = nil
-        owed = nil
     }
 
     /// The stay ended. `carrying` is the endpoint of the path that carried

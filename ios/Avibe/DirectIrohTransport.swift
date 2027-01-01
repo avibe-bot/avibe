@@ -469,7 +469,7 @@ final class DirectIrohTransport {
     /// instance it speaks of: it outlives the selections of one instance,
     /// as every return makes a new one, and nothing else.
     private var readAhead = DirectReadAhead()
-    private var readAheadFor: (accountID: String, instanceID: String)?
+    private var readAheadFor: (accountID: String, instanceID: String, storeIdentifier: UUID)?
     /// Ends a reading ahead that got no yes in its time.
     private var aheadTimer: (any DirectIrohTimer)?
     /// The rendezvous request of this return waits, a moment, for a path
@@ -633,11 +633,15 @@ final class DirectIrohTransport {
         selectionKeyIsKept = false
         memoryTried = false
         aheadWaited = false
-        if readAheadFor?.accountID != selection.accountID || readAheadFor?.instanceID != selection.instanceID {
-            // Another instance, or another account: nothing of the one
-            // before opens a window here.
+        if
+            readAheadFor?.accountID != selection.accountID || readAheadFor?.instanceID != selection.instanceID
+                || readAheadFor?.storeIdentifier != selection.storeIdentifier
+        {
+            // Another instance, another account, or the account's store
+            // made anew by a sign-in: nothing of the one before opens a
+            // window here.
             readAhead = DirectReadAhead()
-            readAheadFor = (selection.accountID, selection.instanceID)
+            readAheadFor = (selection.accountID, selection.instanceID, selection.storeIdentifier)
         }
         // The history speaks for one selection (one instance, one account).
         attempts.removeAll()
@@ -835,6 +839,7 @@ final class DirectIrohTransport {
         stamp += 1
         let token = stamp
         fetchStamp = token
+        Self.logger.info("Direct transport: asking the rendezvous")
         let fetch = fetchRendezvous
         let seconds = timing.fetchSeconds
         let askedAt = uptime()
@@ -864,6 +869,14 @@ final class DirectIrohTransport {
                 result = .failure(error)
             }
             guard let self, self.fetchStamp == token else {
+                return
+            }
+            guard !self.readAhead.isOwed else {
+                // No request is made while a path reads ahead of the yes;
+                // should an answer come all the same, by which way cannot
+                // be told, and it is not read.
+                self.fetchStamp = nil
+                self.fetchTask = nil
                 return
             }
             // Before the answer is read, and while this request still
@@ -922,6 +935,7 @@ final class DirectIrohTransport {
             Self.logger.info("Direct transport: the instance offers no direct path")
             settleMemoryFault(answered: nil)
             memory?.forget(selection)
+            readAhead.forget()
             // The newest accepted answer speaks for the instance: whatever
             // an earlier one started, a dial under way included, ends, and
             // with it the question about an endpoint that is now forgotten.
@@ -980,6 +994,7 @@ final class DirectIrohTransport {
                 } else {
                     // Not, or no longer, a lasting admission: nothing to dial without asking.
                     memory?.forget(selection)
+                    readAhead.forget()
                 }
             }
             if let waiting = held {
@@ -1148,10 +1163,17 @@ final class DirectIrohTransport {
         }
         guard
             !aheadWaited, dialSource == .memory, dialStamp != nil, !confirmedThisStay,
-            let endpointID = lease?.offer.endpointID,
-            readAhead.mayBegin(endpointID, now: continuous(), sinceReturn: 0),
-            memory?.clean(selection) == true
+            let endpointID = lease?.offer.endpointID
         else {
+            return false
+        }
+        guard memory?.clean(selection) == true else {
+            // Stores that are not clean open no window, now or at the next
+            // return.
+            readAhead.forget()
+            return false
+        }
+        guard readAhead.mayBegin(endpointID, now: continuous(), sinceReturn: 0) else {
             return false
         }
         aheadWait = true
@@ -1183,7 +1205,10 @@ final class DirectIrohTransport {
     /// report, whether the page holds its writes; it begins the reading
     /// ahead within the report or not at all.
     private func offerReadingAhead() {
-        guard let waiting = held, let selection, let began = returnTimes?.began else {
+        // Only while this return's rendezvous request still waits: once it
+        // has been made, it may be on its way inside the page, and no path
+        // begins to carry reads beside it.
+        guard aheadWait, fetchStamp == nil, let waiting = held, let selection, let began = returnTimes?.began else {
             return
         }
         let endpointID = waiting.lease.offer.endpointID
@@ -1210,6 +1235,7 @@ final class DirectIrohTransport {
     /// at most without the instance's yes.
     func beginReadingAhead() {
         guard
+            aheadWait, fetchStamp == nil,
             let waiting = held, !confirmedThisStay, !readAhead.isOwed,
             waiting.link.connection.closeReason == nil
         else {
@@ -1263,9 +1289,10 @@ final class DirectIrohTransport {
     private func readingAheadWasConfirmed() {
         aheadTimer?.cancel()
         aheadTimer = nil
-        guard session != nil else {
+        guard let session else {
             return
         }
+        session.authority.renew(deadline: lease?.deadline ?? .infinity)
         emit(.confirmed)
         if fetchStamp == nil, fetchTimer == nil {
             startFetch()
@@ -1393,7 +1420,21 @@ final class DirectIrohTransport {
                 // change of network): the public name's no is never lost.
                 reject(selection, endpointID)
             }
-            guard let self, self.confirmStamp == token, self.selection == selection else {
+            guard let self else {
+                return
+            }
+            guard self.confirmStamp == token, self.selection == selection else {
+                // A no that comes late, for an earlier selection of the
+                // same instance on the same store (every return makes a new
+                // one): it is still that instance's word on the endpoint,
+                // and a path to it is closed as by any no.
+                if
+                    word == .another, let current = self.selection,
+                    current.accountID == selection.accountID, current.instanceID == selection.instanceID,
+                    current.storeIdentifier == selection.storeIdentifier
+                {
+                    self.publicNameDidAnswer(.another, for: endpointID, selection: current, question: token)
+                }
                 return
             }
             // Still the question under way while its answer is taken: a
@@ -1604,6 +1645,11 @@ final class DirectIrohTransport {
     /// the network actions themselves: those run in other tasks, and each
     /// asks its `DirectIrohAuthority` in the step that starts it.
     private func reconcileLease() {
+        // The three seconds of a reading ahead are read from the clock
+        // here too, whether or not their timer has run yet.
+        if readAhead.isOver(now: continuous()) {
+            endReadingAhead()
+        }
         guard let lease, uptime() >= lease.deadline else {
             return
         }
@@ -1653,12 +1699,29 @@ final class DirectIrohTransport {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
             )
+        } else {
+            // A fixed word for every other way a request ends without an
+            // answer, and whether a path or a dial stood: which wait follows
+            // depends on it.
+            let word: String
+            if let failure = error as? DirectRendezvousFetchError {
+                word = String(describing: failure)
+            } else if let failure = error as? DirectIrohError {
+                word = String(describing: failure)
+            } else {
+                word = "other"
+            }
+            let standing = session != nil ? "path" : dialStamp != nil ? "dial" : "none"
+            Self.logger.info(
+                "Direct transport: rendezvous request failed: \(word, privacy: .public) with \(standing, privacy: .public)"
+            )
         }
         if case .refused(let status)? = error as? DirectRendezvousFetchError, status == 401, let selection {
             // The instance asks for a sign-in: what was remembered belonged
             // to the one that is over, and so did a path dialled from it or
             // kept by it. An ordinary path runs out with its answer.
             memory?.forget(selection)
+            readAhead.forget()
             if byPublicName {
                 memory?.signInAsked(selection)
             }
@@ -2049,7 +2112,14 @@ final class DirectIrohTransport {
             id: stamp,
             offer: offer,
             link: link,
-            authority: DirectIrohAuthority(deadline: accepted.deadline, clock: uptime)
+            // A path that reads ahead may start streams for three seconds
+            // and no longer, until the yes renews it.
+            authority: DirectIrohAuthority(
+                deadline: readAhead.isOwed
+                    ? min(accepted.deadline, uptime() + TimeInterval(DirectReadAhead.owedMs) / 1000)
+                    : accepted.deadline,
+                clock: uptime
+            )
         )
         self.session = session
         probeFailures = nil
@@ -2386,6 +2456,14 @@ final class DirectIrohTransport {
             "Direct transport: network path changed (\(acted, privacy: .public) so far, \(ignored, privacy: .public) updates ignored as no change)"
         )
         reconcileLease()
+        if readAhead.isOwed {
+            // A path that reads ahead is not verified again and taken up
+            // where it was: the page would be told that it is gone, let its
+            // writes go, and find it carrying again. It is closed, and the
+            // rendezvous asked by the public name.
+            endReadingAhead()
+            return
+        }
         debounceTimer?.cancel()
         if let session {
             guard !session.isExpired else {
@@ -2412,6 +2490,9 @@ final class DirectIrohTransport {
         }
         // Nothing is usable yet. Whatever was under way belongs to the old
         // network: start over on the new one.
+        aheadWait = false
+        aheadWaitTimer?.cancel()
+        aheadWaitTimer = nil
         fetchTimer?.cancel()
         fetchTimer = nil
         cancelFetch()

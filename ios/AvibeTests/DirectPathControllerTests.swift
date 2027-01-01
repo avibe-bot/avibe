@@ -3145,6 +3145,9 @@ private final class Harness {
     let websiteDataStore: AccountWebsiteDataStore
     let account = StandInAccountTransport()
     let transport = StandInDirectTransport()
+    /// The page gives its word with every `direct.status` call that it
+    /// holds its writes (`direct` version 4).
+    var saysWritesHeld = false
     let publicOrigin = StandInPublicOrigin()
     private let stores = InMemoryAccountStores()
     private let notifications = NotificationCenter()
@@ -3279,6 +3282,10 @@ private final class Harness {
     /// when it is held.
     func requestStatus(_ instanceID: String) -> Recorder<DirectPathStatus?> {
         let replies = Recorder<DirectPathStatus?>()
+        if saysWritesHeld {
+            // As the bridge does: the word is noted before the call.
+            controller.pageWrites(held: true, for: origin(instanceID))
+        }
         controller.status(for: origin(instanceID)) { replies.record($0) }
         return replies
     }
@@ -6004,9 +6011,10 @@ extension DirectPathControllerTests {
         )
         try await harness.signIn()
         try await harness.select("instance-1")
-        if holding {
-            harness.controller.pageWrites(held: true, for: harness.origin("instance-1"))
-        }
+        // A word of the stay before says nothing of this return: it is
+        // given again with the return's own read, or not at all.
+        harness.controller.pageWrites(held: true, for: harness.origin("instance-1"))
+        harness.saysWritesHeld = holding
         harness.enterBackground()
         try await eventually { harness.controller.listenerState == .closedForBackground }
         let (held, target) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 200)
@@ -6068,6 +6076,15 @@ extension DirectPathControllerTests {
         late.harness.transport.report(.standing, for: late.target)
         XCTAssertEqual(late.harness.transport.readAheadBegun, 0)
         XCTAssertEqual(late.held.values, [])
+
+        // The word was given with the held read and taken back before the
+        // path stood: another call of the page without it, a full load, or
+        // a window the page opened.
+        let revoked = try await returnWithAHeldRead(holding: true)
+        revoked.harness.controller.pageWrites(held: false, for: revoked.harness.origin("instance-1"))
+        revoked.harness.transport.report(.standing, for: revoked.target)
+        XCTAssertEqual(revoked.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(revoked.harness.transport.readAheadEnded, 0)
     }
 
     /// A page that calls again without the word while the yes is owed no
@@ -6079,6 +6096,8 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.transport.readAheadBegun, 1)
         XCTAssertTrue(harness.status("instance-1").yesOwed)
 
+        let url = harness.origin("instance-1").url
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .held)
         harness.controller.pageWrites(held: false, for: harness.origin("instance-1"))
         XCTAssertEqual(harness.transport.readAheadEnded, 1)
         // The transport reports the path it closed as lost.
@@ -6087,5 +6106,10 @@ extension DirectPathControllerTests {
         let after = harness.status("instance-1")
         XCTAssertEqual(after.preferred, .tunnel)
         XCTAssertFalse(after.yesOwed)
+        // A load that waited at the gate goes on.
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .open)
+        // And a second call without the word finds nothing more to end.
+        harness.controller.pageWrites(held: false, for: harness.origin("instance-1"))
+        XCTAssertEqual(harness.transport.readAheadEnded, 1)
     }
 }
