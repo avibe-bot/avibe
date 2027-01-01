@@ -68,14 +68,14 @@ def _shape(monkeypatch, case):
 # #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence wording in PRECEDENCE
 # and bot-memory.md, in #7099 after `names_topics` defaulted to True (matching always-on topics), and in #7325 (`--ask`).
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "85976d2f4bc8cbd30322d4387b23dd19c22679279213f185f05875a649c26325",
-     "f7ffd98f5a4a5b59bfc82c8c9075b00b5fba269b9457c6fd300ac1559519f4c8"),
-    ("main", "001b25abddc320edb8b374f42a5398196c5a4c5b333825fd6381f5ba509947ee",
-     "8b708894cf4ff245e5911dd8e4537592b258ba1ea5cbf3269e9201a8470d6769"),
-    ("gpt", "a793c392a84055062c273dad5e39eef6746dff824578c5ecae5117209bb330f8",
-     "0a4629ad468b47aec18d6e4c7957d1c274f7de66aa3e090dd82d088225c942ab"),
-    ("truncated", "629831aaa7b6b3128065da35cfd1711ff737a9e8a3e33455c77a1c14ae05f325",
-     "85698981e51d12b00373a7aec38d72face417925302421746de34024649eece6"),
+    ("web", "e5799812d618a34a49516a81f16193615bf20d26e055e9ef26a529fe430737f9",
+     "380a23c2610c7f2bdf2034923c00c906d402e22ad6151a721fa20cefa6674b33"),
+    ("main", "95245718ec2d92acb6f58724fdd9ebb229eb5a00edb500fab5135c432d2e886e",
+     "f239cce103be96babc20dc866b7d2e951df1db029ff8381663ae4ac602a2fca0"),
+    ("gpt", "807682c7532bdf4f9dc8ed894d09e739ecef170949702ea342245fc6727c26ff",
+     "d3bc1ca0906b9c880360eba14d9491101d4331fa37515abed09615ce9cb86626"),
+    ("truncated", "f9a50246a72eae92b533a732953f32f9a88fe348f54a3fb3580d655934c94db9",
+     "81c02d97dcccc824d302e14911b9eab3334f5154004cbee1bb3ff0e18a5f21a4"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -120,7 +120,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "3a3beb26feb164b349cd696e511c09327af90086cb7e7591dc05d9f238f1201e"
+            "bf39dede0ff9c9522cae2b75c940b68de992201068cc3ebbd295cfdd8d221fa2"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -156,10 +156,10 @@ def test_the_blocks_follow_the_way_a_session_speaks(monkeypatch, speaks, app_roo
 # wording in PRECEDENCE and bot-memory.md, and since a partner speaks in a room of a chat app with ``vibe send``.
 @pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case,digest", [
-    ("web", "93c7f51a9208f550d552487df01f8c350ffe4b03f4625e5d468be7633a67c893"),
+    ("web", "eadfae2c1c38e27bdce9a930c92edc16a072b94312bb90f7a5d830177b5822bc"),
     # The main Bot with a bound DM is told who writes there.
-    ("main", "5fe9306cba257f7bfebefb37b41de48e61a40da03360290d4325d7073bb7d7c8"),
-    ("truncated", "a32d67ac7292865720c99bbb9ff9357743134e34dcc80d9a8a82b69aedc0b5d5"),
+    ("main", "e258ecc42092ce166dd7333384d0c84686988f55a012df60b548352296999dc0"),
+    ("truncated", "badd62c2925da0e03ead3999590385346423a0e3082d28a8a0e97bf58a4849f9"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)

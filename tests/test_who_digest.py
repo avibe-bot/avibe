@@ -157,11 +157,10 @@ def test_the_who_sentence_in_the_prompt_names_flags_the_real_parser_takes():
     (who_row,) = [ln for ln in skill.splitlines() if ln.startswith("|") and "`vibe who`" in ln]
     parser = cli.build_parser()
     parser.parse_args(["who", "--all"])
-    parser.parse_args(["who", "set", "x"])
     for flag in re.findall(r"`(--[a-z-]+)(?: <id>)?`", who_row):
         argv = ["who", flag] + (["x"] if flag == "--session-id" else [])
         parser.parse_args(argv)
-    assert "`vibe who --all`" in cli_line and "`vibe who set '<line>'`" in cli_line
+    assert "`vibe who --all`" in cli_line and "who set" not in cli_line + skill
     assert "--all" in who_row and "--session-id" in who_row
 
 

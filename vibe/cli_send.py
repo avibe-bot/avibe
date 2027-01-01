@@ -969,9 +969,6 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     )
     if _JSON_OUTPUT.get():
         return 0
-    when_card = payload.get("when")
-    if isinstance(when_card, str) and when_card.strip():
-        print(f"{address.name}'s when: {_safe(when_card.strip())}")
     if line := _waiting_line(address.name, payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
     print_put_away(payload)
