@@ -265,6 +265,9 @@ _RETURN_WORDS = {
     "backend": ("public", "direct", "none"),
     "result": ("direct", "other_only", "idle", "unknown"),
 }
+# Optional: what kept a path that had become usable from being preferred at
+# that moment. A row without it, or with another word, is logged without it.
+_RETURN_LACKS = ("probation", "account", "listener", "route", "other")
 
 
 def _return_fields(row: Any) -> dict[str, int | str] | None:
@@ -286,6 +289,8 @@ def _return_fields(row: Any) -> dict[str, int | str] | None:
         fields[key] = max(-1, min(value, 600000))
     app = row.get("app")
     fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
+    lack = row.get("lack")
+    fields["lack"] = f" lack={lack}" if isinstance(lack, str) and lack in _RETURN_LACKS else ""
     return fields
 
 
@@ -305,7 +310,7 @@ def log_returns(entries: Any) -> None:
             "direct return age_s=%(age_s)d bg=%(bg)s off_ms=%(off_ms)d bind_ms=%(bind_ms)d on_ms=%(on_ms)d"
             " select_ms=%(select_ms)d usable_ms=%(usable_ms)d pref_ms=%(pref_ms)d release_ms=%(release_ms)d"
             " reason=%(reason)s old_public=%(old_public)d connect_ms=%(connect_ms)d backend=%(backend)s"
-            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios",
+            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios%(lack)s",
             fields,
         )
     if dropped:

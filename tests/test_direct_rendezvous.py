@@ -891,6 +891,17 @@ def return_logs(monkeypatch, caplog):
     return messages
 
 
+def test_a_return_says_what_kept_a_usable_path_from_being_preferred(return_logs):
+    for lack in ("probation", "account", "listener", "route", "other"):
+        direct_rendezvous.log_returns([dict(_RETURN_ROW, lack=lack)])
+        assert return_logs.pop() == f"{_RETURN_LINE} lack={lack}"
+    # Any other value is no word: the row is logged as it always was.
+    for bad in ("none", "account\nforged", "", 1, None, ["account"]):
+        direct_rendezvous.log_returns([dict(_RETURN_ROW, lack=bad)])
+        assert return_logs.pop() == _RETURN_LINE
+    assert not return_logs
+
+
 def test_returns_leave_the_offer_and_path_use_unchanged(instance, return_logs, monkeypatch):
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
