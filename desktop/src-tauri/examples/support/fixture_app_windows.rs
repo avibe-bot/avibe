@@ -43,6 +43,10 @@ pub fn failure(phase: &str) -> bool {
         false
     }
 }
+/// A fault that stays until another one replaces it.
+pub fn failing(phase: &str) -> bool {
+    FAIL.lock().unwrap().as_deref() == Some(phase)
+}
 pub async fn pause(phase: &str) {
     let pause = {
         let mut hold = HOLD.lock().unwrap();

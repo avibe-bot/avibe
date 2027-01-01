@@ -15,13 +15,14 @@ use super::{
     enrollment::EnrollmentFlow,
     loopback::CallbackCopy,
     protocol::*,
-    selection::{Recheck, Selection},
+    selection::{Recheck, Selection, SESSION_COOKIE},
     storage::{ConnectionRecord, ConnectionStore, Credentials, InstanceRecency},
     transport::{Epoch, NativeRendezvous, NativeSession, Transport},
 };
 mod claim_binding;
 pub use claim_binding::{AccountRecoveryRequest, RecoveryDelivery, RecoveryWork};
 pub mod claims;
+mod ended;
 mod kept;
 mod local_upgrade;
 mod show_intent;
@@ -213,6 +214,8 @@ pub struct Coordinator {
     upgrading: AtomicBool,
     /// Instance sessions opened in this run (`kept.rs`).
     kept: Mutex<KeptSessions>,
+    /// The instance opened again after its sign-in ended, and when (`ended.rs`).
+    reopened: tokio::sync::Mutex<Option<(String, tokio::time::Instant)>>,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     store: ConnectionStore,
@@ -296,6 +299,7 @@ impl Coordinator {
             sign_in_shown: AtomicU64::new(0),
             upgrading: AtomicBool::new(false),
             kept: Mutex::default(),
+            reopened: Default::default(),
             transport,
             credentials,
             store,
@@ -677,7 +681,18 @@ impl Coordinator {
         result
     }
 
-    async fn request_owned(&self, mut request: ClientRequest, restoring: bool) -> ClientReply {
+    async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
+        self.request_noted(request, restoring, None).await
+    }
+
+    /// `became` gets the action owner this request was admitted as, if it was:
+    /// only that tells its own step from somebody else's in the same moment.
+    async fn request_noted(
+        &self,
+        mut request: ClientRequest,
+        restoring: bool,
+        became: Option<&AtomicU64>,
+    ) -> ClientReply {
         if request.version != 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
             return self.reply(request.request_id, Err(ClientError::new("invalid_request")));
         }
@@ -807,7 +822,12 @@ impl Coordinator {
                 | ClientAction::SelectInstance { .. }
         ) {
             match self.advance(Some(request.expected_generation), restoring) {
-                Ok(epoch) => epoch,
+                Ok(epoch) => {
+                    if let Some(became) = became {
+                        became.store(epoch.value, Ordering::SeqCst);
+                    }
+                    epoch
+                }
                 Err(error) => return self.reply(request.request_id, Err(error)),
             }
         } else {
@@ -1028,7 +1048,9 @@ impl Coordinator {
                 }
                 let (instance, origin) =
                     Selection::find(&mut working.account, &mut working.state, &instance_id).await?;
-                if let Some(selection) = self.resume(working, &instance, &origin, epoch).await? {
+                let mut ended = None;
+                let resumed = self.resume(working, &instance, &origin, epoch, &mut ended).await?;
+                if let Some(selection) = resumed {
                     working.state.connection.status = ConnectionStatus::Switching;
                     working.state.connection.pending = Some(selection.target()?);
                     working.state.consent = None;
@@ -1040,6 +1062,7 @@ impl Coordinator {
                             instance,
                             origin.clone(),
                             (self.device)(&instance_id, &origin),
+                            ended,
                             &mut working.state,
                             self.transport.clone(),
                             epoch.clone(),
@@ -1079,7 +1102,8 @@ impl Coordinator {
     /// The session this run kept for `instance` at `origin` (`kept.rs`), once
     /// the instance has said again that it is this account's there and may
     /// be read. `None` when there is none, or the instance refuses it (signed
-    /// out, expired, another account's, bound again): a new sign-in follows.
+    /// out, expired, another account's, bound again): a new sign-in follows,
+    /// and `ended` is the session cookie it refused.
     /// When the instance gives no answer that says either, the session stays
     /// kept and the opening fails, rather than signing in again.
     async fn resume(
@@ -1088,6 +1112,7 @@ impl Coordinator {
         instance: &Instance,
         origin: &url::Url,
         epoch: &Epoch,
+        ended: &mut Option<String>,
     ) -> Result<Option<Selection>, ClientError> {
         let Some(account) = working
             .state
@@ -1132,6 +1157,7 @@ impl Coordinator {
                 }
                 Recheck::Refused => {}
             }
+            *ended = kept.session().cookie_value(SESSION_COOKIE);
             let refused = self.kept.lock().expect("kept sessions").forget(&kept);
             sign_out_sessions(refused);
             return Ok(None);
@@ -1450,7 +1476,12 @@ impl Coordinator {
         let ((), recovery) = tokio::join!(
             biased;
             remember_cleanup,
-            self.escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true),
+            self.escape_outcome(
+                ClientAction::ReturnLocal,
+                Some(epoch.value),
+                Some(owner),
+                Some(RestoreDestination::Local)
+            ),
         );
         let Ok((recovery_owner, recovery)) = recovery else {
             return;
@@ -1479,20 +1510,20 @@ impl Coordinator {
         expected: Option<u64>,
         native_owner: Option<u64>,
     ) -> Result<u64, ClientError> {
-        let (owner, result) = self.escape_outcome(action, expected, native_owner, false).await?;
+        let (owner, result) = self.escape_outcome(action, expected, native_owner, None).await?;
         result.map(|()| owner)
     }
 
-    /// `recovering`: the return to this computer is this coordinator's own,
-    /// after an opening that failed past the point of going back, and not
-    /// someone leaving the instance: it lands on this computer and forgets
+    /// `landing`: the return to this computer is this coordinator's own, after
+    /// an opening that failed past the point of going back or a sign-in that
+    /// ended, and not someone leaving the instance: it lands there and forgets
     /// nothing (`remembered`).
     async fn escape_outcome(
         &self,
         action: ClientAction,
         expected: Option<u64>,
         native_owner: Option<u64>,
-        recovering: bool,
+        landing: Option<RestoreDestination>,
     ) -> Result<(u64, Result<(), ClientError>), ClientError> {
         let signing_out = matches!(action, ClientAction::SignOut { .. });
         let signout_guard = SignoutGuard::acquire(&self.signing_out, signing_out)?;
@@ -1592,7 +1623,7 @@ impl Coordinator {
             // Signing out and someone's own return to this computer leave the
             // instance. A step back, the way home, and the return that follows
             // a failed opening do not.
-            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && !recovering);
+            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && landing.is_none());
             inner.record.last_committed = remembered(&inner.record, &inner.state, true, left);
             refresh_display(&mut inner);
             (epoch, target, inner.record.clone(), old_session, kept)
@@ -1654,8 +1685,12 @@ impl Coordinator {
                 }
                 Some(match action_epoch.check() {
                     Ok(()) => {
-                        view.restore(epoch.clone(), target.clone(), RestoreDestination::Local)
-                            .await
+                        view.restore(
+                            epoch.clone(),
+                            target.clone(),
+                            landing.unwrap_or(RestoreDestination::Local),
+                        )
+                        .await
                     }
                     Err(error) => Err(error),
                 })

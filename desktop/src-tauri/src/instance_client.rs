@@ -16,7 +16,13 @@ use avibe_runtime_host::{
     },
     LoopbackOrigin,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
 use tauri::{AppHandle, Manager, Webview};
 use url::Url;
 
@@ -27,11 +33,16 @@ use crate::{
 const EVENT: &str = "avibe:desktop-client-state";
 const PRESENTATION_READY_URL: &str = "avibe://desktop/presentation-ready";
 const WORKBENCH_PRESENTATION_READY_URL: &str = "avibe://desktop/workbench-presentation-ready";
+/// An instance's own sign-in page (`ui/src/lib/remoteAuth.ts`, `vibe/ui_server.py`).
+const SIGN_IN_PATH: &str = "/auth/login";
 
 pub(crate) struct Client {
     pub coordinator: Arc<Coordinator>,
     view: Arc<NativeView>,
     presentations: Mutex<PresentationQueue>,
+    /// The documents whose ended sign-in is being followed, each with the
+    /// request it made again meanwhile (`sign_in_ended`).
+    following: Mutex<HashMap<String, Option<Url>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,6 +452,19 @@ struct NativeView {
     retire_settle: tokio::sync::Mutex<()>,
     navigation: Mutex<Option<Navigation>>,
     views: Arc<Mutex<Views>>,
+    /// What an ended sign-in left for the next opening of its instance.
+    resume: Mutex<Option<Resume>>,
+    /// The instance list could not cover an ended document (`leave_signed_out`).
+    list_missing: AtomicBool,
+}
+/// Of one instance and one account, in memory only, and gone once it is used
+/// or the account is signed out.
+#[derive(Clone)]
+struct Resume {
+    instance_id: String,
+    account: String,
+    place: Option<Url>,
+    unsent: Option<String>,
 }
 #[derive(Default)]
 struct Views {
@@ -880,6 +904,8 @@ pub fn attach(
         retire_settle: tokio::sync::Mutex::new(()),
         navigation: Mutex::new(None),
         views: Arc::new(Mutex::new(Views::default())),
+        resume: Mutex::new(None),
+        list_missing: AtomicBool::new(false),
     });
     #[cfg(any(target_os = "macos", windows))]
     app.manage(AccountPaste {
@@ -907,6 +933,7 @@ pub fn attach(
         coordinator: coordinator.clone(),
         view,
         presentations: Mutex::new(PresentationQueue::default()),
+        following: Mutex::default(),
     });
     // The selected instance's section is reread every few seconds while the
     // popup shows it, or while an action sent from this shell is unsettled.
@@ -3088,7 +3115,13 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
             }
         }
         if let Some(candidate) = views.candidate.as_ref().filter(|view| view.label == label) {
-            return Some(candidate.allows_navigation(destination, &client.view.bundle));
+            let allowed = candidate.allows_navigation(destination, &client.view.bundle);
+            if !(allowed && candidate.disposable && destination.path() == SIGN_IN_PATH) {
+                return Some(allowed);
+            }
+            drop(views);
+            opening_signed_out(app, &client, label, destination);
+            return Some(false);
         }
         if views.runtime.as_ref().is_none_or(|view| view.label != label) {
             return None;
@@ -3099,13 +3132,262 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
         return Some(true);
     }
     if let Some(origin) = &state.remote {
-        return Some(
-            destination.origin() == origin.origin()
-                && destination.username().is_empty()
-                && destination.password().is_none(),
-        );
+        let own = destination.origin() == origin.origin()
+            && destination.username().is_empty()
+            && destination.password().is_none();
+        drop(state);
+        if own && destination.path() == SIGN_IN_PATH {
+            sign_in_ended(app, label, destination);
+            return Some(false);
+        }
+        return Some(own);
     }
     None
+}
+
+/// A view still being opened asks for the sign-in page. Before its first page
+/// has loaded, the opening has failed, and says so now instead of waiting for
+/// that page. After it, the request is the page's only one and is followed.
+fn opening_signed_out(app: &AppHandle, client: &Client, label: &str, asked: &Url) {
+    let loading = {
+        let mut pending = client.view.navigation.lock().expect("navigation");
+        if pending.as_ref().is_some_and(|pending| pending.label == label) {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    match loading {
+        Some(loading) => {
+            let _ = loading
+                .completed
+                .send(Err(ClientError::new("instance_authorization_unavailable")));
+        }
+        None => sign_in_ended(app, label, asked),
+    }
+}
+
+/// The open instance's page asks for its sign-in page, which leads to avibe.bot
+/// and so nowhere in this view. If the instance says that the sign-in ended,
+/// the shell makes it again itself, and the page is not seen meanwhile.
+fn sign_in_ended(app: &AppHandle, label: &str, asked: &Url) {
+    let Some(client) = app.try_state::<Client>() else {
+        return;
+    };
+    // A page asks only once, so no request is dropped: not the next document's
+    // while this one's is finished, nor this one's while an earlier is checked.
+    {
+        let mut following = client.following.lock().expect("ended sign-ins");
+        if let Some(again) = following.get_mut(label) {
+            *again = Some(asked.clone());
+            return;
+        }
+        following.insert(label.to_owned(), None);
+    }
+    let (app, label, mut asked) = (app.clone(), label.to_owned(), asked.clone());
+    tauri::async_runtime::spawn(async move {
+        let client = app.state::<Client>();
+        loop {
+            if let Err(error) = follow_ended_sign_in(&app, &client, &label, place_after_sign_in(&asked)).await {
+                eprintln!("desktop instance sign-in ended: {}", error.code);
+            }
+            let mut following = client.following.lock().expect("ended sign-ins");
+            match following.get_mut(&label).and_then(Option::take) {
+                Some(again) => asked = again,
+                None => {
+                    following.remove(&label);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+async fn follow_ended_sign_in(
+    app: &AppHandle,
+    client: &Client,
+    label: &str,
+    place: Option<Url>,
+) -> Result<(), ClientError> {
+    let open = || {
+        let views = client.view.views.lock().expect("views");
+        views
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.label == label)
+            .map(|runtime| runtime.window)
+    };
+    // Shown already, and not yet published as the open one.
+    let opening = || {
+        let views = client.view.views.lock().expect("views");
+        views
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.label == label)
+    };
+    while opening() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if open().is_none() {
+        return Ok(());
+    }
+    let Some(view) = client.coordinator.sign_in_refused().await else {
+        return Ok(());
+    };
+    let Some(window) = open() else { return Ok(()) };
+    // Show Pages in windows of their own hold the same sign-in. What one of
+    // them still owes is kept and retried there; it holds nothing up here.
+    {
+        let _windows = client.view.windows.lock().await;
+        if let Err(error) = crate::app_windows::close_runtime_completed(app, label, window).await {
+            eprintln!("desktop windows of an ended sign-in: {error}");
+        }
+    }
+    // The App's lock covers the ended document. So does an account page, which
+    // may hold something the person has to finish there. Both are waited for.
+    while crate::app_lock::is_locked(app)
+        || !runtime_webview(app).is_some_and(|view| view.label() == label && is_current_runtime(&view))
+    {
+        if open().is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let unsent = match app.get_webview(label) {
+        Some(view) => unsent_text(&view).await,
+        None => None,
+    };
+    let state = client.coordinator.state();
+    // Read after the state: while this view is still the last one opened, the
+    // state names its instance and account, or this computer. What was read
+    // from its page is never kept under another's name.
+    if client.coordinator.committed_view_generation() != Some(view) {
+        return Ok(());
+    }
+    if let (ClientTarget::Remote { instance_id, .. }, Some(account)) =
+        (state.connection.committed, state.account.identity)
+    {
+        let mut resume = client.view.resume.lock().expect("resumed instance");
+        let earlier = resume
+            .take()
+            .filter(|earlier| earlier.instance_id == instance_id && earlier.account == account.id);
+        *resume = Some(Resume {
+            unsent: unsent.or(earlier.and_then(|earlier| earlier.unsent)),
+            instance_id,
+            account: account.id,
+            place,
+        });
+    }
+    // A sign-out clears this after it has changed the state (`signed_out`).
+    if client.coordinator.state().account.status != AccountStatus::SignedIn {
+        client.view.resume.lock().expect("resumed instance").take();
+    }
+    client.view.list_missing.store(false, Ordering::SeqCst);
+    let result = client.coordinator.open_again(view).await;
+    let failed = result.as_ref().err().map(|error| error.code.as_str());
+    let missing = client.view.list_missing.swap(false, Ordering::SeqCst);
+    // Only what this recovery itself left without its page is given one.
+    // Whoever chose something else meanwhile is where they want to be.
+    if matches!(failed, Some("signed_out" | "account_changed")) {
+        present(app, "account");
+    } else if missing
+        && failed != Some("stale_generation")
+        && client.coordinator.state().connection.committed.is_local()
+    {
+        present(app, "instances");
+    } else if let Err(error) = client.view.stand_behind_list().await {
+        // Going back builds it then (`restore`).
+        eprintln!("desktop local view behind the list: {}", error.code);
+    }
+    result
+}
+
+/// The page's own names for text not saved yet and for a message whose sending
+/// was not answered.
+const UNSENT: [&str; 2] = ["avibe.session-draft", "avibe.unacknowledged-send.v"];
+/// No page keeps more than this in its store; a longer answer is not read.
+const UNSENT_ANSWER: usize = 8 * 1024 * 1024;
+
+/// What the person typed and the instance has not stored yet, as the page keeps
+/// it: a browser still has it after the next sign-in, and the page saves it then
+/// (`ui/src/lib/sessionDraftLocalCache.ts`, `unacknowledgedSends.ts`). This
+/// view's store goes with it, so the next view is given these entries.
+async fn unsent_text(view: &Webview) -> Option<String> {
+    let read = format!(
+        "(() => {{ const kept = {{}}; \
+            for (const [key, value] of Object.entries(localStorage)) \
+                if ({}.some((prefix) => key.startsWith(prefix))) kept[key] = value; \
+            return JSON.stringify(kept); }})()",
+        serde_json::to_string(&UNSENT).ok()?
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Mutex::new(Some(tx));
+    view.eval_with_callback(read, move |raw| {
+        if let Some(tx) = tx.lock().expect("unsent text").take() {
+            let _ = tx.send(raw);
+        }
+    })
+    .ok()?;
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .ok()?
+        .ok()?;
+    if raw.len() > 2 * UNSENT_ANSWER {
+        return None;
+    }
+    unsent_entries(&serde_json::from_str::<String>(&raw).ok()?)
+}
+
+/// What was asked for and nothing else, whatever the page answers: this becomes
+/// part of a script that the next view reads at every load. An entry beyond the
+/// limit stays behind, the others go on.
+fn unsent_entries(kept: &str) -> Option<String> {
+    const LIMIT: usize = 1024 * 1024;
+    if kept.len() > UNSENT_ANSWER {
+        return None;
+    }
+    let mut kept: std::collections::BTreeMap<String, String> = serde_json::from_str(kept).ok()?;
+    let mut size = 0;
+    kept.retain(|key, value| {
+        let asked = UNSENT.iter().any(|prefix| key.starts_with(prefix));
+        let fits = asked && size + key.len() + value.len() <= LIMIT;
+        if fits {
+            size += key.len() + value.len();
+        }
+        fits
+    });
+    (!kept.is_empty()).then(|| serde_json::to_string(&kept).ok())?
+}
+
+/// Puts the entries back before the page's own code runs, once: a later reload
+/// of the same view must not bring back what was sent or deleted since.
+fn restore_unsent(entries: &str, instance: &Url) -> String {
+    let origin = serde_json::to_string(&instance.origin().ascii_serialization()).expect("instance origin");
+    format!(
+        "if (window.self === window.top && location.origin === {origin}) try {{ \
+            const restored = 'avibe.desktop.unsent-restored'; \
+            if (localStorage.getItem(restored) === null) {{ \
+                localStorage.setItem(restored, '1'); \
+                for (const [key, value] of Object.entries({entries})) \
+                    if (localStorage.getItem(key) === null) localStorage.setItem(key, value); \
+            }} \
+        }} catch {{}}"
+    )
+}
+
+/// The place its page names for after the sign-in, on the same origin.
+fn place_after_sign_in(asked: &Url) -> Option<Url> {
+    let next = asked
+        .query_pairs()
+        .find_map(|(key, value)| (key == "next").then_some(value))?;
+    let place = asked.join(&next).ok()?;
+    let own = next.starts_with('/')
+        && place.origin() == asked.origin()
+        && place.username().is_empty()
+        && place.password().is_none();
+    // As the instance reads it: a place that leads to the sign-in again opens nothing.
+    let path = percent_encoding::percent_decode_str(place.path()).decode_utf8_lossy();
+    (own && !path.trim_start_matches('/').starts_with("auth/")).then_some(place)
 }
 
 /// Returns a retired role to `views.retired` on error, drop, or panic unless disarmed.
@@ -3544,9 +3826,11 @@ impl NativeView {
     }
     async fn retire_runtime_in_place(&self, role: &mut RuntimeDocument) -> Result<(), ClientError> {
         drop(role.direct.take());
-        crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
+        // Windows opened from it go first. What one of them still owes keeps
+        // this role owed (`views.retired`), never its document alive.
+        let windows = crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
             .await
-            .map_err(failure)?;
+            .map_err(failure);
         let app = self.app.clone();
         let label = role.label.clone();
         let disposable = role.disposable;
@@ -3588,6 +3872,7 @@ impl NativeView {
             crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
         )
         .await
+        .and(windows)
     }
     async fn discard_candidate(&self) -> Result<(), ClientError> {
         let role = self.views.lock().expect("views").candidate.take();
@@ -3625,6 +3910,7 @@ impl NativeView {
         destination: &Url,
         disposable: bool,
         route: Option<(AtCreation, tokio::sync::oneshot::Sender<bool>)>,
+        unsent: Option<String>,
     ) -> Result<Webview, ClientError> {
         epoch.check()?;
         self.discard_candidate().await?;
@@ -3686,6 +3972,7 @@ impl NativeView {
                         checked.value,
                         &created_destination,
                         route,
+                        unsent,
                     )
                     .ok_or_else(|| failure("create child"))
                 });
@@ -3705,12 +3992,21 @@ impl NativeView {
         disposable: bool,
         cookies: Vec<cookie::Cookie<'static>>,
         mut prepared: Option<(PreparedRoute, tokio::time::Instant)>,
+        resume: Option<Resume>,
     ) -> Result<Webview, ClientError> {
+        let (place, unsent) = resume.map_or((None, None), |resume| (resume.place, resume.unsent));
+        let unsent = unsent.map(|unsent| restore_unsent(&unsent, &destination));
         let mut routed = None;
         if let Some((route, lan_deadline)) = prepared.as_mut() {
             let (ack, acknowledged) = tokio::sync::oneshot::channel();
             let window = self
-                .create_candidate(&epoch, &destination, disposable, Some((route.route(), ack)))
+                .create_candidate(
+                    &epoch,
+                    &destination,
+                    disposable,
+                    Some((route.route(), ack)),
+                    unsent.clone(),
+                )
                 .await;
             if let Ok(window) = window {
                 if direct::wait_for_opening_route(*lan_deadline, acknowledged, route.settled()).await
@@ -3733,7 +4029,8 @@ impl NativeView {
             drop(prepared);
             // On WebView2 proxy arguments are immutable. Start with a fresh
             // blank view if the original route could not be acknowledged.
-            self.create_candidate(&epoch, &destination, disposable, None).await?
+            self.create_candidate(&epoch, &destination, disposable, None, unsent)
+                .await?
         };
         let label = window.label().to_owned();
         let projected = window.clone();
@@ -3755,7 +4052,7 @@ impl NativeView {
             }
         }
         epoch.check()?;
-        window.navigate(destination).map_err(failure)?;
+        window.navigate(place.unwrap_or(destination)).map_err(failure)?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), navigation)
             .await
             .map_err(|_| ClientError::new("instance_navigation_timeout"))?
@@ -3806,12 +4103,29 @@ impl NativeView {
         } else {
             None
         };
+        // Nothing stood behind the page, as an ended sign-in leaves it: it leads
+        // back to what is built now.
+        let alone = if preserve_account {
+            let views = self.views.lock().expect("views");
+            views
+                .account
+                .as_ref()
+                .filter(|account| {
+                    views.runtime.is_none()
+                        && account.returning.is_none()
+                        && account.window == physical
+                        && account_view(&account.destination, &self.bundle) != Some("claim")
+                })
+                .map(|account| account.label.clone())
+        } else {
+            None
+        };
         loop {
             let epoch = self.presentation_epoch(owner)?;
             let result = async {
                 let url = self.local_url()?;
                 let candidate = self
-                    .build_candidate(epoch.clone(), url.clone(), false, vec![], None)
+                    .build_candidate(epoch.clone(), url.clone(), false, vec![], None, None)
                     .await?;
                 epoch.check()?;
                 if let Some(retired) = self.retire_current().await? {
@@ -3840,6 +4154,11 @@ impl NativeView {
                         account.returning = Some((runtime.label.clone(), runtime.document));
                     }
                 }
+                if let (Some(label), Some(runtime)) = (&alone, &runtime) {
+                    if let Some(account) = views.account.as_mut().filter(|account| account.label == *label) {
+                        account.returning = Some((runtime.label.clone(), runtime.document));
+                    }
+                }
                 views.runtime = runtime;
                 views.terminal = None;
                 drop(views);
@@ -3858,6 +4177,58 @@ impl NativeView {
             }
             return result;
         }
+    }
+    /// Called with the windows lock. The list covers the ended document, which
+    /// is then out of reach and destroyed, whatever its windows or its store
+    /// still owe (`views.retired` keeps that) and whoever chose what meanwhile.
+    /// Nothing stands behind the list until somebody goes back (`restore`) or
+    /// the opening that follows has ended (`stand_behind_list`): this computer's
+    /// Workbench may be slow or not there at all, and nothing here waits for it.
+    async fn leave_signed_out(&self, owner: u64) -> Result<(), ClientError> {
+        let locale = self.presentation.lock().expect("presentation").locale.clone();
+        let list = account_url(&self.bundle, "instances", locale.as_deref()).ok_or_else(|| failure("account route"))?;
+        let covered = match self.presentation_epoch(owner) {
+            Ok(epoch) => self.open_account(epoch, list, None, None).await.is_ok(),
+            Err(_) => false,
+        };
+        let ended = self.views.lock().expect("views").runtime.take();
+        self.presentation.lock().expect("presentation").remote = None;
+        if let Some(ended) = ended {
+            if let Some(view) = self.app.get_webview(&ended.label) {
+                let _ = view.hide();
+            }
+            if let Err(error) = self.retire_runtime(ended).await {
+                eprintln!("desktop ended document: {}", error.code);
+            }
+        }
+        if covered {
+            // It leads back to whatever is put behind it next (`replace_local`).
+            if let Some(list) = self.views.lock().expect("views").account.as_mut() {
+                list.returning = None;
+            }
+            return Ok(());
+        }
+        self.list_missing.store(true, Ordering::SeqCst);
+        self.replace_local(owner, false).await
+    }
+
+    /// The instance was not opened again and the list stays: this computer's
+    /// Workbench stands behind it, as behind any account page.
+    async fn stand_behind_list(&self) -> Result<(), ClientError> {
+        let _windows = self.windows.lock().await;
+        let client = self.app.state::<Client>();
+        let owner = client.coordinator.presentation_owner();
+        // Never under `views`: a commit takes the coordinator's state first and
+        // `views` second (`committed`).
+        let local = client.coordinator.state().connection.committed.is_local();
+        let alone = {
+            let views = self.views.lock().expect("views");
+            views.runtime.is_none() && views.account.is_some()
+        };
+        if local && alone {
+            self.replace_local(owner, true).await?;
+        }
+        Ok(())
     }
     fn local_url(&self) -> Result<Url, ClientError> {
         if let Some(origin) = self.local_origin.lock().ok().and_then(|origin| origin.clone()) {
@@ -4180,12 +4551,24 @@ impl ClientView for NativeView {
         if rendezvous.origin().origin() != url.origin() {
             return Err(ClientError::new("invalid_instance_origin"));
         }
-        let result = async {
+        // Used up only when this opening stands: a failed one is tried again.
+        let resume = self
+            .resume
+            .lock()
+            .expect("resumed instance")
+            .clone()
+            .filter(|resume| resume.instance_id == instance_id && resume.account == rendezvous.account())
+            .map(|mut resume| {
+                resume.place = resume.place.filter(|place| place.origin() == url.origin());
+                resume
+            });
+        let resumed = resume.is_some();
+        let result: Result<(), ClientError> = async {
             let prepared = direct::prepare_opening(&self.app, instance_id, rendezvous, epoch.clone(), lan_deadline)
                 .await
                 .map(|route| (route, lan_deadline));
             let candidate = self
-                .build_candidate(epoch.clone(), url.clone(), true, cookies, prepared)
+                .build_candidate(epoch.clone(), url.clone(), true, cookies, prepared, resume)
                 .await?;
             epoch.check()?;
             // From this point onward the old role is terminal. Its cookies and
@@ -4201,10 +4584,19 @@ impl ClientView for NativeView {
             self.show(epoch.clone(), &candidate, &url).await?;
             epoch.check()?;
             self.presentation.lock().expect("presentation").pending_commit = Some(epoch.value);
+            if resumed {
+                self.resume.lock().expect("resumed instance").take();
+            }
             Ok(())
         }
         .await;
-        if result.is_err() {
+        if let Err(error) = &result {
+            if resumed && error.code != "stale_generation" {
+                // The place may be what fails: the next try opens the instance itself.
+                if let Some(resume) = self.resume.lock().expect("resumed instance").as_mut() {
+                    resume.place = None;
+                }
+            }
             self.discard_candidate().await?;
         }
         result
@@ -4219,8 +4611,16 @@ impl ClientView for NativeView {
         let owner = epoch.value;
         self.presentation_epoch(owner)?;
         self.discard_candidate().await?;
+        if destination == RestoreDestination::SignedOut {
+            return self.leave_signed_out(owner).await;
+        }
         if destination != RestoreDestination::Local {
-            self.views.lock().expect("views").check_return()?;
+            let views = self.views.lock().expect("views");
+            // An ended sign-in took what stood behind the page (`leave_signed_out`):
+            // going back is to this computer, and its Workbench is built below.
+            if !(target.is_local() && views.runtime.is_none()) {
+                views.check_return()?;
+            }
         }
         if let Some(runtime) = runtime_webview(&self.app) {
             let same = runtime.url().is_ok_and(|url| match &target {
@@ -4262,6 +4662,7 @@ impl ClientView for NativeView {
         // A newer escape may already have replaced every old role. Never erase
         // that successor while completing the earlier cleanup obligation.
         self.views.lock().expect("views").take_signed_out(owner);
+        self.resume.lock().expect("resumed instance").take();
         let retired = settle_retired_roles(&self.views, &self.retire_settle, self).await;
         if self.presentation_epoch(owner).is_err() {
             return retired;
@@ -4341,6 +4742,75 @@ fn workbench_home(current: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was typed goes from page to page as data. Whatever is in it, it
+    /// stays strings in one object of the script, for that instance alone.
+    #[test]
+    fn unsent_text_is_carried_as_strings_and_put_back_once() {
+        let kept = r#"{"avibe.session-draft.v1.a":"{\"text\":\"</script> \\u2028 \\\" ${x}\"}"}"#;
+        let entries = unsent_entries(kept).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&entries).unwrap(),
+            serde_json::from_str::<serde_json::Value>(kept).unwrap()
+        );
+        // A page answers what it likes: other names and too much stay behind.
+        let others = r#"{"avibe.session-draft.v1.a":"x","avibe.boot-session":"y","":"z"}"#;
+        assert_eq!(
+            unsent_entries(others).as_deref(),
+            Some(r#"{"avibe.session-draft.v1.a":"x"}"#)
+        );
+        let much = serde_json::json!({
+            "avibe.session-draft.v1.a": "x".repeat(1024 * 1024), "avibe.session-draft.v1.b": "typed"
+        });
+        assert_eq!(
+            unsent_entries(&much.to_string()).as_deref(),
+            Some(r#"{"avibe.session-draft.v1.b":"typed"}"#)
+        );
+        assert_eq!(unsent_entries(&" ".repeat(9 * 1024 * 1024)), None);
+        for nothing in ["{}", "", "null", "[]", r#"{"a":1}"#, r#"{"a":{"b":"c"}}"#] {
+            assert_eq!(unsent_entries(nothing), None, "{nothing}");
+        }
+        let script = restore_unsent(&entries, &"https://one.avibe.bot/sessions/x".parse().unwrap());
+        assert!(script.contains(r#"location.origin === "https://one.avibe.bot")"#));
+        assert!(script.contains(&format!("Object.entries({entries})")));
+        assert!(script.contains("localStorage.getItem(restored) === null"));
+    }
+
+    /// The place comes from the instance's page: it only ever names one of that
+    /// instance's own pages, and never a step of its sign-in.
+    #[test]
+    fn an_ended_sign_in_is_resumed_only_at_a_page_of_the_same_instance() {
+        let place = |next: &str| {
+            let mut asked: Url = "https://one.avibe.bot/auth/login".parse().unwrap();
+            asked.query_pairs_mut().append_pair("next", next);
+            place_after_sign_in(&asked).map(String::from)
+        };
+        assert_eq!(
+            place("/sessions/a%20b?tab=files").as_deref(),
+            Some("https://one.avibe.bot/sessions/a%20b?tab=files")
+        );
+        assert_eq!(place("/").as_deref(), Some("https://one.avibe.bot/"));
+        for elsewhere in [
+            "",
+            "sessions",
+            "//two.avibe.bot/",
+            "/\\two.avibe.bot/",
+            "https://two.avibe.bot/",
+            "javascript:alert(1)",
+            "/auth/logout",
+            "/x/../auth/login?next=/",
+            "/%61uth/login",
+            "/.//auth/login",
+            "//user:pass@one.avibe.bot/foo",
+            "/\\user:pass@one.avibe.bot/foo",
+        ] {
+            assert_eq!(place(elsewhere), None, "{elsewhere}");
+        }
+        assert_eq!(
+            place_after_sign_in(&"https://one.avibe.bot/auth/login".parse().unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn sign_in_home_keeps_the_selected_origin_and_clears_the_old_route() {
