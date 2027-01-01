@@ -617,22 +617,61 @@ def test_post_publish_read_failure_withdraws_only_our_own_generation(serving, la
         assert read() == initial and not remote._candidate_pid_path().exists()
 
 
+@pytest.mark.parametrize('case', ['invalid', 'restore_non_object', 'invalid_utf8', 'candidate', 'marker', 'io'])
+def test_only_an_uncontested_primary_recovers_damaged_state(serving, launch, monkeypatch, case):
+    remote._pid_path().unlink()
+    path = remote._state_path()
+    data = {'restore_non_object': b'[]', 'invalid_utf8': b'\xff'}.get(case, b'{')
+    path.write_bytes(data)
+    monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
+    if case == 'candidate':
+        with pytest.raises(connector_policy.HandoverFailed):
+            remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
+    else:
+        if case == 'marker':
+            remote._candidate_pid_path().write_text('41')
+        if case == 'io':
+            read = Path.read_text
+
+            def denied(self, *args, **kw):
+                if self == path:
+                    raise PermissionError
+                return read(self, *args, **kw)
+
+            monkeypatch.setattr(Path, 'read_text', denied)
+        if case == 'restore_non_object':
+            remote._connector_requested_path().touch()
+            monkeypatch.setattr(remote.tunnel_renewal, 'wait_before_restore', lambda: None)
+            result = remote.restore_connector()
+        else:
+            result = remote.start(serving.config)
+        if case not in ('io', 'marker'):
+            assert result['ok'] and result['started'] and launch.admitted == [42]
+            assert remote._read_pid() == 42 and remote._state_connector('active')['pid'] == 42
+            assert result['network_policy']['state'] == 'applied'
+            return
+        assert not result['ok']
+    assert path.read_bytes() == data and not launch.attempts
+    if case == 'marker':
+        assert remote._candidate_pid_path().read_text() == '41'
+
+
 @pytest.mark.parametrize('stage', ['prior', 'candidate'])
 def test_unreadable_active_record_is_never_replaced_by_a_candidate(serving, launch, monkeypatch, stage):
-    read = remote._read_state
-    initial = read()
+    initial = remote._read_state()
+    read = Path.read_text
     fault = []
 
-    def fail_once():
-        if not fault and remote._candidate_pid_path().exists() == (stage == 'candidate'):
+    def fail_once(self, *args, **kw):
+        if self == remote._state_path() and not fault and remote._candidate_pid_path().exists() == (stage == 'candidate'):
             fault.append(True)
-            return None
-        return read()
+            raise OSError('temporary')
+        return read(self, *args, **kw)
 
-    monkeypatch.setattr(remote, '_read_state', fail_once)
+    monkeypatch.setattr(Path, 'read_text', fail_once)
     with pytest.raises(connector_policy.HandoverFailed):
         remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
-    assert fault and not launch.admitted and read() == initial
+    assert fault and not launch.admitted and remote._read_state() == initial
     assert not remote._candidate_pid_path().exists() and remote._read_pid() == 41
 
 

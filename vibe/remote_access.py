@@ -745,18 +745,26 @@ def _connector_environment(config: V2Config, protocol: str, *, inherit: bool = T
     return environment
 
 
-def _launch_state() -> dict[str, Any] | None:
-    """An unreadable record cannot be replaced or used as a rollback baseline."""
-    state = _read_state()
-    if state is None:
-        try:
-            _state_path().lstat()
-        except FileNotFoundError:
+def _launch_state(*, primary: bool = False) -> dict[str, Any] | None:
+    """Only a fresh primary may replace a positively damaged, unclaimed record."""
+    try:
+        return _read_state_file()
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        if primary:
+            for marker in (_pid_path(), _candidate_pid_path()):
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+                raise connector_policy.HandoverFailed() from None
             return None
-        except OSError:
-            pass
-        raise connector_policy.HandoverFailed()
-    return state
+    except (OSError, RecursionError):
+        pass  # A failed read is not evidence of damage.
+    raise connector_policy.HandoverFailed() from None
 
 
 def _spawn_connector(
@@ -769,7 +777,7 @@ def _spawn_connector(
     if connector_policy.managed_macos(config, command[0]):
         # Under the lifecycle lock. Roll back the early slot only after the
         # failed child is known gone, and only if this is still our publication.
-        previous = _launch_state()
+        previous = _launch_state(primary=not candidate)
         published = None
         slot = 'candidate' if candidate else 'active'
 
@@ -892,12 +900,18 @@ def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
     }
 
 
+def _read_state_file() -> dict[str, Any]:
+    payload = json.loads(_state_path().read_text(encoding='utf-8'))
+    if not isinstance(payload, dict):
+        raise ValueError('invalid_connector_record')
+    return payload
+
+
 def _read_state() -> dict[str, Any] | None:
     try:
-        payload = json.loads(_state_path().read_text(encoding="utf-8"))
+        return _read_state_file()
     except Exception:
         return None
-    return payload if isinstance(payload, dict) else None
 
 
 def _normalize_active_hostnames(value: Any) -> tuple[str, ...]:
