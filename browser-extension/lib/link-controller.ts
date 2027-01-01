@@ -653,7 +653,10 @@ export class LinkController {
           instanceName: asString(frame.instance_name), origin: pin.origin, expiresAt: asInteger(frame.expires_at),
           chatTitle: frame.chat_title === undefined ? undefined : asString(frame.chat_title),
           agentName: frame.agent_name === undefined ? undefined : asString(frame.agent_name) };
-        if (isPending(offer, now()) && offer.expiresAt <= now() + 310) this.offers.set(offerKey(pin.id, offer.requestId), offer);
+        if (isPending(offer, now()) && offer.expiresAt <= now() + 310) {
+          this.offers.set(offerKey(pin.id, offer.requestId), offer);
+          this.ended = undefined; // The end of the last handover has been said; it must not stand in front of a new request.
+        }
         break;
       }
       case 'handover.cancelled':
