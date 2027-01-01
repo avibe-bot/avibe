@@ -9,7 +9,7 @@ import zlib
 
 from PIL import Image, PngImagePlugin
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core import mail, mail_faces, mail_friends as grants, mail_list, mail_own_exchange
 from core.bots import AVATAR_FILENAME, list_bots_in
@@ -44,7 +44,7 @@ def _rounds(homes, count=3, seconds=70, names=("One", "Two")):  # noqa: F811
 
 def _work(homes, name, *kinds):  # noqa: F811
     with homes.services[name].engine.connect() as conn:
-        return {(row.kind, row.slot) for row in conn.execute(select(W).where(W.c.kind.in_(kinds or ("face", "face_picture", "face_told", "face_came"))))}
+        return {(row.kind, row.slot) for row in conn.execute(select(W).where(W.c.kind.in_(kinds or mail_faces._KINDS)))}
 
 
 def _rows(homes, name, kind):  # noqa: F811
@@ -144,7 +144,15 @@ def test_it_goes_once_and_again_when_it_changes_and_after_thirty_days(met, monke
     assert said[2:] == [dict(name="alice", face=None)] and not _seen(met)
     met.relay.advance(31 * 86400)
     _rounds(met, 2)
-    assert said[3:] == [dict(name="alice", face=None)]
+    assert len(said) == 3  # Nothing over there any more, and nothing to tell.
+    _set(met, "One", "alice", FOX)
+    _rounds(met, 2)
+    met.relay.advance(29 * 86400)
+    _rounds(met, 1)
+    assert len(said) == 4
+    met.relay.advance(86400)
+    _rounds(met, 2)
+    assert said[3:] == [dict(name="alice", face=FOX)] * 2
 
 
 def test_a_picture_is_drawn_anew_on_both_sides_and_nothing_else_of_it_comes_along(met):
@@ -279,9 +287,24 @@ def test_one_avibe_has_room_for_twenty_names(met):
     assert len(_work(met, "Two", "face_came")) == mail_faces.MOST
 
 
-def test_a_name_that_nobody_here_has_to_do_with_is_not_even_laid_aside(met):
+def test_a_name_that_nobody_here_has_to_do_with_goes_undecoded(met, monkeypatch):
     before = _work(met, "Two")
-    assert _say(met, OWL, "made-up") and _work(met, "Two") == before
+    assert _say(met, OWL, "made-up")
+    met.relay.advance(70)
+    monkeypatch.setattr(mail_faces, "_taken", lambda _face: pytest.fail("decoded"))
+    assert met.tick("Two") == State.READY and _work(met, "Two") == before
+
+
+def test_taking_a_letter_in_looks_nothing_up_in_the_letters(met):
+    """It holds the one writer of this Avibe. A contact may have ten thousand letters here."""
+    seen = []
+    engine = met.services["Two"].engine
+    event.listen(engine, "before_cursor_execute", note := lambda _c, _cur, statement, *_: seen.append(statement))
+    try:
+        assert _say(met, OWL, "made-up")
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert seen and not [statement for statement in seen if "mail_letters" in statement]
 
 
 def _friend(homes, **values):  # noqa: F811
@@ -351,6 +374,36 @@ def test_once_it_writes_to_us_from_its_contacts_it_has_the_face_within_minutes(m
     assert [json.loads(row.payload_json).get("refused") for row in _rows(met, "One", "face_told")] == [None]
 
 
+def test_each_sending_counts_for_the_hour_also_of_the_same_name(met):
+    faces = mail_faces.Faces(grants.Friends(met.store("One")), "key")
+    _rounds(met, 1, 3700)
+    for n in range(2 * mail_faces.HOURLY):  # It changes every seven minutes, for eighty-four.
+        met.relay.advance(420)
+        _set(met, "One", "alice", FOX if n % 2 else OWL)
+        for peer, kind, _, settles in faces.due():
+            faces.told(peer, kind, settles)
+        row = next(row for row in _rows(met, "One", "face_told") if row.slot == "alice@Two")
+        assert len(mail_faces._lately(row, mail._now())) <= mail_faces.HOURLY
+
+
+@pytest.mark.parametrize("end", ["refused", "cut"])
+def test_a_face_that_may_be_there_is_taken_back_when_he_chooses_none(met, monkeypatch, end):
+    """Whatever became of the sending before: turned away because the mailbox was full, or cut with no answer."""
+    _set(met, "One", "alice", OWL)
+    if end == "refused":
+        met.relay.override["send"] = 409, {"error": "mailbox_full"}
+    else:
+        met.relay.losses["send"] = "after"
+    met.relay.advance(700)
+    met.tick("One")
+    met.relay.override.pop("send", None)
+    _set(met, "One", "alice", None)
+    _rounds(met, 4, 700, names=("One",))
+    met.relay.advance(7 * 3600)
+    _rounds(met, 4, 700)
+    assert not _seen(met) and not _work(met, "One", "face_there")
+
+
 def test_a_version_before_this_one_throws_it_away_unread(met, monkeypatch):
     """Of what comes, the one line that asks `heard` is all that is new. Without it the code of 3.3.0 stands there."""
     monkeypatch.setattr(mail_faces, "heard", lambda *_: False)
@@ -392,7 +445,7 @@ def test_faces_leave_room_for_letters(met):
     now = mail._now()
     with store.store._connection(write=True) as conn:
         for n in range(mail_faces.HOURLY):
-            grants._put(conn, store.scope, "face_told", f"gone-{n}@Two", dict(mark="x"), now - timedelta(minutes=20))
+            grants._put(conn, store.scope, "face_told", f"gone-{n}@Two", dict(mark="x", lately=[(now - timedelta(minutes=20)).isoformat()]), now - timedelta(minutes=20))
     _set(met, "One", "alice", OWL)
     met.relay.advance(660)
     assert store.due() == []

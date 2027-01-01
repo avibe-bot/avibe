@@ -29,9 +29,9 @@ from storage.models import mail_friend_work as work, mail_friends as friends, ma
 
 logger = logging.getLogger(__name__)
 
-#: In ``mail_friend_work``, each by "name@number": what they have from us of a name of ours; what has just come, as it came; what is shown of it; and
-#: its picture apart, so that a list reads none.
-TOLD, CAME, FACE, PICTURE = "face_told", "face_came", "face", "face_picture"
+#: In ``mail_friend_work``, each by "name@number": what they were told last of a name of ours, and that they may have a face of it; what has just come,
+#: as it came; what is shown of it; and its picture apart, so that a list reads none.
+TOLD, THERE, CAME, FACE, PICTURE = _KINDS = "face_told", "face_there", "face_came", "face", "face_picture"
 MOST, LARGEST = 20, 16_384
 SIDES = (168, 128, 96)  # The sharpest that fits. A card on a phone draws 168; the smallest always fits.
 SOONEST, TURNED_AWAY, ANEW, FORGOTTEN = timedelta(minutes=10), timedelta(hours=6), timedelta(days=30), timedelta(days=40)
@@ -100,6 +100,11 @@ def _met(conn, scope) -> dict[str, dict[str, str]]:
     return found
 
 
+def _lately(row, now: datetime) -> list[str]:
+    """When this name went there within the last hour: each time, for each took one of the thirty."""
+    return [at for at in json.loads(row.payload_json).get("lately", []) if timedelta(0) <= now - datetime.fromisoformat(at) < timedelta(hours=1)] if row else []
+
+
 class Faces:
     """What the other side is told. The four calls are those that `OwnExchange._tell` makes."""
 
@@ -115,17 +120,19 @@ class Faces:
             bots, called = {bot.handle: bot for bot in list_bots_in(conn)}, mail_names._bots(conn)
             names = {row.name: row for row in conn.execute(select(n.name, n.bot, n.writes_from).filter_by(closed_at=None).order_by(n.name)) if row.bot in called}
             met, told = _met(conn, self.scope), {row.slot: row for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
+            have = set(conn.scalars(select(work.c.slot).filter_by(**self.scope, kind=THERE)))
         faces = {name: _face(bots[row.bot]) for name, row in names.items()}
         for row in there:
             if row.instance_id in rest:
                 continue
             knows, now_due, own = met.get(row.instance_id, {}), [], row.added_by == mail_own.OWN
             wrote = max(knows.values(), default="")
-            left = HOURLY - sum(timedelta(0) <= now - datetime.fromisoformat(each.created_at) < timedelta(hours=1) for slot, each in told.items() if slot.endswith("@" + row.instance_id))
+            left = HOURLY - sum(len(_lately(each, now)) for slot, each in told.items() if slot.endswith("@" + row.instance_id))
             for name in [name for name, each in names.items() if (each.writes_from if own else name in knows)][:MOST]:
-                before = told.get(f"{name}@{row.instance_id}")
+                slot = f"{name}@{row.instance_id}"
+                before = told.get(slot)
                 last = json.loads(before.payload_json) if before else {}
-                if faces[name] is None and (not before or last.get("refused")):
+                if faces[name] is None and slot not in have:
                     continue  # None chosen, and nothing over there to take away.
                 body = json.dumps(dict(name=name, face=faces[name]), ensure_ascii=False, separators=(",", ":"))
                 # Another pair on either side: whoever has it has nothing of the one before.
@@ -134,7 +141,7 @@ class Faces:
                     since = now - datetime.fromisoformat(before.created_at)
                     if timedelta(0) <= since < (TURNED_AWAY if last.get("refused") and not own else ANEW if last["mark"] == mark and not last.get("refused") else SOONEST):
                         continue
-                now_due.append((grants._peer(row), "roster", body, f"{name} {mark}"))
+                now_due.append((grants._peer(row), "roster", body, f"{name} {mark} {'some' if faces[name] else 'none'}"))
             found += now_due[:max(left, 0)]
         return found
 
@@ -145,18 +152,39 @@ class Faces:
         name = json.loads(body)["name"]  # That one it knows. Any other would tell it of a partner.
         return build_content(Content(name, name, "", mail._now().isoformat(), 0, letter_id, None, None, body, self.book.label, letter_id, None, type=kind))
 
-    def told(self, peer: Peer, _kind: str, settles: str, *, refused=False) -> None:
-        name, mark = settles.split(" ")
+    def leaves(self, peer: Peer, name: str) -> None:
+        """Before a face goes out: from now on they may have it, whatever becomes of the answer."""
         with self.store._connection(write=True) as conn:
-            grants._put(conn, self.scope, TOLD, f"{name}@{peer.instance_id}", dict(mark=mark, **(dict(refused=True) if refused else {})), mail._now())
+            grants._put(conn, self.scope, THERE, f"{name}@{peer.instance_id}", {}, mail._now())
+
+    def told(self, peer: Peer, _kind: str, settles: str, *, refused=False) -> None:
+        name, mark, face = settles.split(" ")
+        slot, now = f"{name}@{peer.instance_id}", mail._now()
+        with self.store._connection(write=True) as conn:
+            lately = [*_lately(grants._entry(conn, self.scope, TOLD, slot), now), now.isoformat()]
+            grants._put(conn, self.scope, TOLD, slot, dict(mark=mark, lately=lately, **(dict(refused=True) if refused else {})), now)
+            if face == "none" and not refused:
+                conn.execute(work.delete().filter_by(**self.scope, kind=THERE, slot=slot))
 
     def came(self) -> list:
         """What may be looked at now. The newest counts, for while this computer slept more than one may have come."""
         now = mail._now()
         with self.store._connection() as conn:
-            rows = conn.execute(select(work).filter_by(**self.scope, kind=CAME)).all()
-        return [row for row in rows if "face" in (said := json.loads(row.payload_json)) and not (
-            said["last"] and timedelta(0) <= now - datetime.fromisoformat(said["last"]) < SOONEST)]
+            rows = [row for row in conn.execute(select(work).filter_by(**self.scope, kind=CAME)) if "face" in (said := json.loads(row.payload_json)) and not (
+                said["last"] and timedelta(0) <= now - datetime.fromisoformat(said["last"]) < SOONEST)]
+            there = {row.instance_id: row for row in conn.execute(_there(self.scope))} if rows else {}
+            strange = [row for row in rows if not self._ours(conn, there, row.slot)]
+        if strange:
+            with self.store._connection(write=True) as conn:
+                conn.execute(work.delete().filter_by(**self.scope).where(work.c.id.in_([row.id for row in strange])))
+        return [row for row in rows if row not in strange]
+
+    def _ours(self, conn, there, slot: str) -> bool:
+        """Whether anybody here has to do with that name: it stands in Contacts, or there is a letter. Else it is made up, and goes undecoded."""
+        name, _, instance = slot.rpartition("@")
+        c = letters.c
+        return instance in there and (grants.stands(conn, self.scope, there[instance], name) or conn.scalar(
+            select(c.id).where(c.peer_instance_id == instance, (c.from_bot == slot) | (c.to_bot == slot)).limit(1)) is not None)
 
     def keep(self, row, face: dict | None) -> None:
         now, said = mail._now(), json.loads(row.payload_json)
@@ -195,6 +223,12 @@ class FaceExchange(OwnExchange):
         if turn.relay.available("send"):
             self.tell(self.store.due())
 
+    def _tell(self, peer, kind: str, body: str, settles: str, item: str) -> None:
+        name, _, face = settles.split(" ")
+        if face == "some":
+            self.turn.commit(self.store.leaves, peer, name)
+        super()._tell(peer, kind, body, settles, item)
+
     def refused(self, peer, settles: str, _item: str) -> None:
         """avibe.bot says so for whoever has not added us. Nobody is told, and it is no hurry: `due`."""
         self.turn.commit(self.store.told, peer, "roster", settles, refused=True)
@@ -226,8 +260,8 @@ def _taken(face) -> dict | None:
 
 
 def heard(conn, scope, friend, value: Content, now) -> bool:
-    """Whether this letter was about a face. It is laid aside as it came, for this runs within a write. From an active friend under the pair that he has
-    taken: the caller has looked."""
+    """Whether this letter was about a face. It is laid aside as it came, and nothing is looked up by it, for this runs within a write: `Faces.came`.
+    From an active friend under the pair that he has taken: the caller has looked."""
     try:
         said = json.loads(value.body, object_pairs_hook=_unique)
         if not isinstance(said, dict) or said.keys() != {"name", "face"}:
@@ -238,10 +272,8 @@ def heard(conn, scope, friend, value: Content, now) -> bool:
     except (ValueError, RecursionError):
         return False
     slot, its = f"{said['name']}@{friend.instance_id}", select(work).filter_by(**scope, kind=CAME)
-    c = letters.c
-    if friend.blocked_at or not grants.stands(conn, scope, friend, said["name"]) and not conn.scalar(select(c.id).where(
-            c.peer_instance_id == friend.instance_id, (c.from_bot == slot) | (c.to_bot == slot)).limit(1)):
-        return True  # Nobody here has to do with that name, or it is made up.
+    if friend.blocked_at:
+        return True
     before = conn.execute(its.where(work.c.slot == slot)).first()
     if not before and len(conn.execute(its.where(work.c.slot.endswith("@" + friend.instance_id, autoescape=True)).limit(MOST)).all()) >= MOST:
         return True
@@ -276,9 +308,9 @@ def picture(conn, scope, uid: str) -> str:
 
 def sweep(conn, scope, now: datetime) -> None:
     """Of an Avibe that is in Contacts no more it stays a while, as his own words for it do, should he want it back."""
-    its, there = (FACE, PICTURE, TOLD, CAME), {row.instance_id for row in conn.execute(_there(scope))}
+    there = {row.instance_id for row in conn.execute(_there(scope))}
     forgotten = (now - FORGOTTEN).isoformat()  # It is told again every thirty days. Who tells it no more has no such partner any longer.
-    for row in conn.execute(select(work.c.id, work.c.slot, work.c.due_at, work.c.created_at).filter_by(**scope).where(work.c.kind.in_(its))).all():
+    for row in conn.execute(select(work.c.id, work.c.slot, work.c.due_at, work.c.created_at).filter_by(**scope).where(work.c.kind.in_(_KINDS))).all():
         stands = row.slot.rpartition("@")[2] in there
         if row.created_at <= forgotten or not stands and row.due_at and row.due_at <= now.isoformat():
             conn.execute(work.delete().filter_by(**scope, id=row.id))
