@@ -8537,7 +8537,6 @@
       "solanaImportHint": "地址会在创建后显示。暂不支持助记词。",
       "solanaImportInfo": "粘贴的私钥先在你的浏览器里加密，再交给这台电脑上的 avault 校验和保存。",
       "protectedKeyInfo": "密钥在一个隔离的沙箱里生成并加密，私钥从不离开沙箱，Avibe 只收到加密后的密钥和地址。",
-      "protectedBitcoinInfo": "保护档 Bitcoin 密钥只能在兼容的安全窗口里，从这把密钥显示的地址类型付款。",
       "moreInfo": "说明",
       "keySource": "密钥来源",
       "signingImportHint": "粘贴后会显示它的地址，可以先核对再创建。",
@@ -8662,6 +8661,7 @@
       "btcInputType": "{{type}} {{code}}",
       "btcInputNetwork": "网络：{{network}}（请求方填写的标签）",
       "btcInputReview": "金额、收款方和手续费，点「签名」后在安全窗口里显示和核对。",
+      "contentReviewInWindow": "点「签名」以后，先在安全窗口里看内容，再决定签不签。",
       "rawDigestNote": "这是原始哈希，无法显示转账内容；只批准你认识的请求。",
       "solanaBlockhashHint": "Solana 交易通常只在一两分钟内有效。批准晚了，这笔交易可能已经过期，需要重新发起；使用持久 nonce 的交易不受此限。"
     },

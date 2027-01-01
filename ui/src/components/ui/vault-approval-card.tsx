@@ -140,6 +140,20 @@ const BTC_INPUT_CONTEXTS = {
 } as const;
 const BTC_NETWORKS = new Set(['bitcoin', 'testnet', 'signet', 'regtest']);
 
+const MESSAGE_CONTEXTS = new Set(['eip-191-personal-sign-v1', 'bitcoin-message-v1', 'solana-offchain-message-v1']);
+
+/** What a Protected key is asked to sign when it is no transaction or typed order this card knows: content the
+ *  secure window will show, or only a digest. An EIP-712 order that came without its fields is a digest too. */
+function protectedSignContent(context: unknown): { content: string } | 'digest' | null {
+  if (typeof context !== 'object' || context === null) return null;
+  const { kind, contentHex, messageHex } = context as Record<string, unknown>;
+  if (kind === 'raw-digest-v1') return 'digest';
+  if (kind === 'arbitrary-content-v1' && typeof contentHex === 'string') {
+    return contentHex.length === 132 && contentHex.startsWith('1901') ? 'digest' : { content: contentHex };
+  }
+  return typeof kind === 'string' && MESSAGE_CONTEXTS.has(kind) && typeof messageHex === 'string' ? { content: messageHex } : null;
+}
+
 function protectedBitcoinInput(context: unknown): { type: BitcoinAddressType; code: string | null; network: string } | null {
   if (typeof context !== 'object' || context === null || Array.isArray(context)) return null;
   const { kind, addressType, network } = context as Record<string, unknown>;
@@ -301,6 +315,39 @@ const SignMessage: React.FC<{ messageHex: string; scheme: string; address?: stri
         </div>
       ) : null}
     </>
+  );
+};
+
+/** Content a Protected key signs (ui/design: vault/sign-any/*): how long it is, and that this press does not sign yet.
+ *  It never says what the content is: the secure window alone reads it, so the two can never disagree. */
+const SignProtectedContent: React.FC<{ contentHex: string; scheme?: string; windowNext: boolean }> = ({ contentHex, scheme, windowNext }) => {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const bytes = Math.floor(contentHex.length / 2);
+  return (
+    <DetailRow label={t('vaults.approval.message')}>
+      <span className="text-[13px] text-foreground">
+        {bytes > 0 ? t('vaults.approval.messageBytes', { count: bytes }) : t('vaults.approval.emptyMessage')}
+      </span>
+      {bytes > 0 ? (
+        <button
+          type="button"
+          onClick={() => {
+            void copyTextToClipboard(contentHex).then((ok) => {
+              if (!ok) return;
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1500);
+            });
+          }}
+          aria-label={t('vaults.approval.copyMessage')}
+          className="shrink-0 text-muted transition-colors hover:text-foreground"
+        >
+          {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5" />}
+        </button>
+      ) : null}
+      {scheme ? <Badge variant="secondary">{scheme}</Badge> : null}
+      {windowNext ? <span className="w-full text-[12px] leading-snug text-muted">{t('vaults.approval.contentReviewInWindow')}</span> : null}
+    </DetailRow>
   );
 };
 
@@ -687,13 +734,13 @@ export const VaultApprovalCard: React.FC<{
         // A protected wallet account (contract rev0.7 §5): the completion repeats the persisted chain,
         // account and Bitcoin type and the signing context exactly; the daemon refuses anything else.
         const derivation = delivery.derivation;
-        // An exact-message completion is bound to the context it was requested with: the daemon
-        // compares it with the stored request and refuses a completion that leaves it out.
+        // A message, a wallet account and any other content are bound to the context they were requested with:
+        // the daemon compares it with the stored request and refuses a completion that leaves it out.
         failIfNotOk(await api.signVaultDigest({
           name, request_id: request.id, ...signed, scheme, signature,
           ...(derivation ? { chain: derivation.chain, account: derivation.account } : {}),
           ...(derivation?.address_type ? { address_type: derivation.address_type } : {}),
-          ...(signsMessage || derivation ? { signing_context: signingContext } : {}),
+          ...(signsMessage || derivation || protectedSignContent(signingContext) ? { signing_context: signingContext } : {}),
         }));
       } else {
         // Standard keypair: avault signs; we only relay the approved request.
@@ -732,7 +779,9 @@ export const VaultApprovalCard: React.FC<{
   // The path this request signs with. A Bitcoin request names its type, whose path is the snapshot's
   // `bitcoin_path`; the account's `paths.bitcoin` is Taproot's, so it stands in only for Taproot.
   // Protected requests only: a standard request's context is never decoded, so it says nothing more.
-  const bitcoinInput = isSign && isProtected ? protectedBitcoinInput(delivery.signing_context ?? delivery.signingContext) : null;
+  const signContext = delivery.signing_context ?? delivery.signingContext;
+  const bitcoinInput = isSign && isProtected ? protectedBitcoinInput(signContext) : null;
+  const signsContent = isSign && isProtected ? protectedSignContent(signContext) : null;
   const signingPath = hdDerivation ? hdSigningPath(hdAccount, hdDerivation.chain, hdAccount?.bitcoin_address_type ?? delivery.derivation?.address_type) : undefined;
 
   const deny = () =>
@@ -778,9 +827,9 @@ export const VaultApprovalCard: React.FC<{
 
   // A pending Solana signature may wait longer than its transaction stays valid (a minute or two,
   // unless it uses a durable nonce). The card does not parse the message, so the hint is shown for
-  // every pending `ed25519` request (ui/design: vault/solana/approval); once this card or the daemon
-  // settles the request it is gone.
-  const showBlockhashHint = isSign && signsMessage && request.status === 'pending' && !resolved;
+  // every pending `ed25519` request (ui/design: vault/solana/approval) but a text or other content,
+  // which does not expire; once this card or the daemon settles the request it is gone.
+  const showBlockhashHint = isSign && signsMessage && !protectedSignContent(signContext) && request.status === 'pending' && !resolved;
   // A wallet whose address check failed in this browser is not signed with from here either.
   const walletBlocked = isSign && Boolean(hdDerivation) && Boolean(card?.secret_name) && isHdWalletBlocked(card?.secret_name ?? '');
   const approveDisabled = busy || preparing || entryBlocked || walletBlocked || !canApprove || (isDelete && !canManageDelete) || (!isSign && !isDelete && !option);
@@ -955,7 +1004,9 @@ export const VaultApprovalCard: React.FC<{
             protectedKey={isProtected && isKeypair}
           />
         ) : null}
-        {isSign && signsMessage && typeof signInput === 'string' ? (
+        {signsContent && signsContent !== 'digest' ? (
+          <SignProtectedContent contentHex={signsContent.content} scheme={delivery.scheme} windowNext={!approveInBrowser} />
+        ) : isSign && signsMessage && typeof signInput === 'string' ? (
           <SignMessage messageHex={signInput} scheme={delivery.scheme ?? 'ed25519'} address={signingAddresses?.solana} />
         ) : isSign && typeof signInput === 'string' ? (
           <DetailRow label={t('vaults.approval.digest')}>
@@ -985,8 +1036,9 @@ export const VaultApprovalCard: React.FC<{
               </div>
               {delivery.scheme ? <Badge variant="secondary" className="self-start">{delivery.scheme}</Badge> : null}
               {/* A standard digest is a blind signature even when a context rides along: this path
-                  never decodes it or checks it against the digest, so say so plainly. */}
-              {!isProtected ? (
+                  never decodes it or checks it against the digest, so say so plainly. So is a
+                  protected one that came without its content. */}
+              {!isProtected || signsContent === 'digest' ? (
                 <span role="note" className="text-[12px] leading-snug text-gold-ink">{t('vaults.approval.rawDigestNote')}</span>
               ) : null}
             </div>

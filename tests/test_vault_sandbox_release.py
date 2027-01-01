@@ -41,24 +41,28 @@ def test_exact_packaged_pin_advertises_only_implemented_input_classes():
     pin = release.load_packaged_pin()
     support = release.support_for_pin(pin)
     assert support is not None
-    assert support.pin_id == "3b065c636446ad150559ac3659a8949daea5c326ff541dd5eb789f2807a6aa65"
+    assert support.pin_id == "ac2960af4a0c717adadadc438cab506ce71400b0ee2e1973e19ff58a1f51f5f9"
     assert support.pin_id == hashlib.sha256(vault_policy.canonical_json(pin).encode()).hexdigest()
-    assert support.build_hash == "f97de79176370dcf3051854254aaaf283fe8a57365ce9fbf711e0746da7c72f3"
-    assert support.manifest_hash == "sha256-EjEV9rzQBi0jVHI6YQErD9ynimPqt6sQftxxXkQl2Ow="
+    assert support.build_hash == "bfd48841a73f427bcec0f24a33bd8b44580282678c1311b49aaa21252e1f2b9a"
+    assert support.manifest_hash == "sha256-K1D0dNJmlEFHm0gZa3SA8OpFzojV/AcR0g1gsBoxpMk="
     assert support.ordinary_input_types == support.hd_input_types == support.ecdsa_return_types == ("p2pkh", "p2wpkh", "p2tr")
     assert support.totp_reveal is True
     assert release.TOTP_REVEAL_PIN_IDS == {
         support.pin_id,
+        "3b065c636446ad150559ac3659a8949daea5c326ff541dd5eb789f2807a6aa65",
         "850ea3782bbb3c6fff474eef7f8652dc9766e0abf31708c63de82667addec6b1",
         "2210a6e1e31de20a5212fb97a8cb29058ff456fb9856e43b3978d0fd7a574a33",
         "d0f87242c7d3e08c59dca829ddd6d3c666579bfdb36d90f85327ced2cde45f90",
     }
     assert release.PASSKEY_CHANGE_PIN_IDS == {
         support.pin_id,
+        "3b065c636446ad150559ac3659a8949daea5c326ff541dd5eb789f2807a6aa65",
         "850ea3782bbb3c6fff474eef7f8652dc9766e0abf31708c63de82667addec6b1",
         "2210a6e1e31de20a5212fb97a8cb29058ff456fb9856e43b3978d0fd7a574a33",
     }
     assert support.passkey_change and release.supports_passkey_change()
+    assert release.ARBITRARY_SIGN_PIN_IDS == {support.pin_id}
+    assert support.arbitrary_sign and release.supports_arbitrary_sign()
     assert support.cohort == {"pin_id": support.pin_id, "buildHash": pin["buildHash"], "manifestHash": pin["manifestHash"]}
 
 

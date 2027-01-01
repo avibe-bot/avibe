@@ -27,9 +27,10 @@ def _native():
 
 def _read_cli(path=None, raw=None, context=None):
     context = context or _native()
+    args, help_command = SimpleNamespace(signing_context_json=raw, signing_context_file=path), "vibe vault sign --help"
     return cli._vault_cli_signing_context(
-        SimpleNamespace(signing_context_json=raw, signing_context_file=path),
-        digest=context["digest"], message_hex=None, help_command="vibe vault sign --help",
+        args, cli._read_vault_cli_signing_context(args, help_command=help_command),
+        digest=context["digest"], message_hex=None, help_command=help_command,
     )
 
 
