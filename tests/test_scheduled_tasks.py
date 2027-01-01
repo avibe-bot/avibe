@@ -18654,6 +18654,29 @@ def _add_command_task(
     )
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_running_command_counts_as_work(tmp_path: Path, monkeypatch, fails: bool) -> None:
+    """A backup has no Turn. An engine that may take Avibe down is not tried while it runs."""
+
+    _command_task_env(tmp_path, monkeypatch)
+    store = ScheduledTaskStore()
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    execute, seen = service._execute_command_task, []
+
+    async def watched(*args, **kwargs):
+        seen.append(service.commands_running)
+        if fails:
+            raise RuntimeError("cut short")
+        return await execute(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_execute_command_task", watched)
+    try:
+        _fire_command_task(service, _add_command_task(store, shell_command="exit 0", cwd=str(tmp_path)))
+    except RuntimeError:
+        assert fails
+    assert seen == [1] and service.commands_running == 0
+
+
 def test_command_task_fire_records_a_successful_run_and_exit_code(
     tmp_path: Path, monkeypatch
 ) -> None:

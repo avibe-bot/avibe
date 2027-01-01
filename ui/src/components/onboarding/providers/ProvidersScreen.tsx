@@ -551,6 +551,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // leaving the card stuck on 「正在安装」 and the shell's runtime read describing a
     // machine that has since changed. What supersedes an attempt is another attempt.
     const attemptedRef = React.useRef<number | null>(null);
+    /** The attempt he asked for with Retry. All others this screen makes by itself. */
+    const pressedRef = React.useRef<number | null>(null);
 
     // Held in a ref for the same reason the publication is: a shell whose callback is
     // re-created each render would otherwise re-run the effect below, re-arming an
@@ -580,10 +582,16 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     evidenceRef.current = { runtimeRead, gatewayEnabled, capability };
 
     React.useEffect(() => {
-      if (!active || resumeStep === null || attemptedRef.current === gatewayToken) return;
+      if (!active || attemptedRef.current === gatewayToken) return;
+      if (resumeStep === null) {
+        pressedRef.current = null; // It runs already: what he asked for is done, and a later start is this screen's own.
+        return;
+      }
       const runtime = resumeRuntimeRef.current;
       if (runtime === null) return;
       attemptedRef.current = gatewayToken;
+      const automatic = pressedRef.current !== gatewayToken;
+      const api = { ...modelsApi, startRuntime: () => modelsApi.startRuntime({ automatic }) };
       const superseded = () => attemptedRef.current !== gatewayToken;
       setGatewayRun({
         kind: 'running',
@@ -599,7 +607,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           // engine exactly as it was — card idle, no retry beside it, Continue blocked
           // on a read that never moves, and the screen that installs assistants on the
           // far side of it.
-          const started = await resumeInstallAndStartRuntime(modelsApi, runtime, (value) => {
+          const started = await resumeInstallAndStartRuntime(api, runtime, (value) => {
             // Install and start are one press and two waits; the helper reports the
             // crossing, so the card can say which one it is in.
             const step = installAndStartStep(value);
@@ -630,7 +638,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           const backend = agents.kind === 'current' ? adoptionBackend(agents.value) : null;
           const outcome = backend === null
             ? { ok: true as const }
-            : await resumeGatewayAdoption(modelsApi, agentReads, backend);
+            : await resumeGatewayAdoption(api, agentReads, backend);
           if (superseded()) return;
           setGatewayRun(outcome.ok
             // Recorded against the evidence standing NOW, in the same update that
@@ -687,8 +695,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       // card goes on describing the fresh read rather than this screen's last attempt.
       if (resumeStep === null) return;
       setGatewayRun({ kind: 'idle' });
-      setGatewayToken((token) => token + 1);
-    }, [active, resumeRequested, runtimeRead, gatewayEnabled, capability, resumeStep]);
+      pressedRef.current = gatewayToken + 1;
+      setGatewayToken(gatewayToken + 1);
+    }, [active, resumeRequested, runtimeRead, gatewayEnabled, capability, resumeStep, gatewayToken]);
 
     // The other half of the same rule, for the refresh an ATTEMPT asks for when it
     // finishes. The answer to that one may not re-arm anything — a machine the engine
