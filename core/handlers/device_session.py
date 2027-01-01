@@ -83,6 +83,8 @@ class Envelope:
     parts: tuple[str, ...]
     phase: str = "prepared"
     speech_stream_started: bool = False
+    stream_pcm: bool = False
+    stream_first_frame_authorized: bool = False
     result: device_pending.Result | None = None
     news: device_pending.Result | None = None
     playback_id: str | None = None
@@ -711,17 +713,26 @@ class DeviceSessions:
                 or getattr(envelope, "prompt_ref", None) is not None):
             raise ValueError("speech_withheld")
 
-        async def authorize(*, current=True):
+        async def authorize(*, current=True, pcm=False):
             await self.check(peer, conversation)
-            if ((current and not await self._can_start_audio(peer, conversation, envelope))
-                    or conversation.closed or conversation.envelope is not envelope):
+            if ((current and not await self._can_start_audio(peer, conversation, envelope, stream=True))
+                    or conversation.closed or conversation.envelope is not envelope
+                    or envelope.phase not in {"prepared", "started"}):
                 raise ValueError("speech_withheld")
+            if pcm:
+                envelope.stream_pcm = True
+
+        async def overage():
+            await authorize()
+            # The streaming request was already admitted. A real-time source
+            # may exceed 30 seconds after that admission deadline has elapsed.
+            await self._withhold_playback(peer, conversation, envelope, "audio_too_long", deadline=None)
 
         await authorize(current=False)
         if envelope.speech_stream_started or envelope.phase != "prepared":
             raise ValueError("speech_withheld")
         envelope.speech_stream_started = True
-        return envelope.parts[0], authorize
+        return envelope.parts[0], authorize, overage
 
     async def _envelope(self, peer, cid, rid, segments):
         conversation = self._conversation(cid)
@@ -740,9 +751,15 @@ class DeviceSessions:
 
     async def playback_unavailable(self, peer, cid, rid, segments, reason, *, deadline=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
+        if reason == "speech_withheld" and envelope.speech_stream_started and envelope.phase in {"prepared", "started"}:
+            self._clear_withheld(conversation, envelope)
+            return
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
-        envelope.phase = "withheld"  # The same prepared envelope cannot now start.
+        await self._withhold_playback(peer, conversation, envelope, reason, deadline=deadline)
+
+    async def _withhold_playback(self, peer, conversation, envelope, reason, *, deadline):
+        envelope.phase = "withheld"  # Refuse new playback and drain while the failure is recorded.
         try:
             if envelope.result is not None and reason == "audio_too_long":
                 def mark(until):
@@ -773,7 +790,14 @@ class DeviceSessions:
                     self._retire(conversation, envelope.result or envelope.news)
                 conversation.signal.set()
 
-    async def _can_start_audio(self, peer, conversation, envelope):
+    @staticmethod
+    def _clear_withheld(conversation, envelope):
+        if conversation.envelope is envelope:
+            conversation.envelope = None
+            if conversation.idle_link:
+                conversation.signal.set()
+
+    async def _can_start_audio(self, peer, conversation, envelope, *, stream=False):
         if not await self._prompt_current(peer, conversation, envelope):
             return False
         if envelope.notify:
@@ -782,7 +806,9 @@ class DeviceSessions:
             return True
         current = await asyncio.to_thread(self._read_current_result, peer, conversation, envelope.result)
         return (current == envelope.result
-                and (not envelope.requires_recent or current.recent_at(device_pending.utc_now())))
+                and (not stream or current.parts == envelope.parts)
+                and (not envelope.requires_recent or (stream and envelope.stream_first_frame_authorized)
+                     or current.recent_at(device_pending.utc_now())))
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
@@ -791,19 +817,25 @@ class DeviceSessions:
             # This freezes eligibility before wire playback, never a heard receipt.
             if conversation.epoch is not None:
                 playback_id = identifier(playback_id)
-            if not await self._can_start_audio(peer, conversation, envelope):
+            if not await self._can_start_audio(peer, conversation, envelope, stream=envelope.stream_pcm):
                 if envelope.notify:
                     raise ValueError("device_playback_mismatch")
-                if conversation.envelope is envelope:
-                    conversation.envelope = None
-                    if conversation.idle_link:
-                        conversation.signal.set()
+                self._clear_withheld(conversation, envelope)
                 raise ValueError("speech_withheld")
             if conversation.closed or conversation.envelope is not envelope or envelope.phase != "prepared":
                 raise ValueError("device_playback_mismatch")
             envelope.playback_id = playback_id
             envelope.phase = "started"
             return check_first_frame
+        if phase == "stream_frame":
+            if not envelope.stream_pcm or envelope.phase != "started" or envelope.playback_id != playback_id:
+                raise ValueError("device_playback_mismatch")
+            if (not await self._can_start_audio(peer, conversation, envelope, stream=True)
+                    or conversation.closed or conversation.envelope is not envelope or envelope.phase != "started"):
+                raise ValueError("speech_withheld")
+            # Only first-frame wire admission freezes the recentness check.
+            envelope.stream_first_frame_authorized = True
+            return
         if phase == "first_frame":
             if not check_first_frame or envelope.phase != "started" or envelope.playback_id != playback_id:
                 raise ValueError("device_playback_mismatch")

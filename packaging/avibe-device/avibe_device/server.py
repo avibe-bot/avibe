@@ -28,7 +28,7 @@ from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
 from .farewell import is_farewell
-from .host import OPEN_SECONDS, REASONS, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
+from .host import OPEN_SECONDS, REASONS, SPEECH_MAX_SAMPLES, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -1004,13 +1004,23 @@ class Conversation:
         return outcome
 
     async def _play_streamed_session(self, segment_id, deadline, enter, log):
-        """Prebuffer a bounded prefix while one owner reads and validates speech."""
-        queue = asyncio.Queue(maxsize=SPEECH_PREBUFFER_FRAMES)
+        """Pace playback independently of the reader that delivers terminal failures."""
+        staged = bytearray()
         ready = asyncio.Event()
+        started = False
 
         async def on_pcm(pcm):
-            await queue.put(pcm)
+            # Bound the whole utterance by decoded bytes. The reader can still
+            # reach a terminal while the board is pacing or awaiting start.
+            if len(staged) + len(pcm) > SPEECH_MAX_SAMPLES * 2:
+                raise ValueError("host_response_too_large")
+            staged.extend(pcm)
             ready.set()
+
+        def enter_playback(phase):
+            nonlocal started
+            enter(phase)
+            started = True
 
         async def fetch():
             try:
@@ -1026,10 +1036,14 @@ class Conversation:
                 producer.result()
 
         async def blocks():
+            offset = 0
             while True:
                 check_source()
-                if not queue.empty():
-                    yield queue.get_nowait()
+                if offset < len(staged):
+                    end = min(len(staged), offset + FRAME_MS * 24 * 2)
+                    block = staged[offset:end]
+                    offset = end
+                    yield block
                 elif producer.done():
                     return
                 else:
@@ -1073,8 +1087,18 @@ class Conversation:
                             raise ValueError("invalid_audio")
                         yield frame
 
-                return await self._play_session_frames(paced(), [segment_id], deadline, enter, log,
-                                                       check_source=check_source)
+                return await self._play_session_frames(paced(), [segment_id], deadline, enter_playback, log,
+                                                       check_source=check_source if staged else None)
+        except HostFailure as error:
+            if started or error.reason not in {"speech_withheld", "audio_too_long"}:
+                raise
+            if error.reason == "speech_withheld":
+                await asyncio.wait_for(self.host.call("playback_unavailable", conversation_id=self.conversation_id,
+                    request_id=self.request_id, segment_ids=[segment_id], reason="speech_withheld"),
+                    max(0, deadline - time.monotonic()))
+            # Stream overage has already been recorded by the reader; neither
+            # failure needs to close an idle link before tts/start.
+            return False
         finally:
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
@@ -1126,7 +1150,7 @@ class Conversation:
                 if error.reason == "speech_withheld":
                     return False
                 raise
-            if reply.get("check_first_frame") is True:
+            if check_source is None and reply.get("check_first_frame") is True:
                 first_frame = self._first_frame_check(segments)
             if check_source is not None:
                 check_source()
@@ -1368,9 +1392,12 @@ class Conversation:
         if not self.session_mode:
             self.playback_id = str(uuid4())
         async def control(state):
-            if self.idle_link:
+            if self.idle_link or check_source is not None:
                 async def permit():
-                    self.playback_gate = state
+                    if check_source is not None and state == "stop":
+                        await authorize_stream()
+                    if self.idle_link:
+                        self.playback_gate = state
                     return True
                 await self.scope.send_json({"type": "tts", "state": state, "session_id": self.session_id,
                     "request_id": self.request_id, "playback_id": self.playback_id}, authorize=permit)
@@ -1383,11 +1410,17 @@ class Conversation:
         due = time.monotonic()
         log["speech_frames"] = 0
 
+        async def authorize_stream():
+            check_source()
+            await self.host.call("playback", conversation_id=self.conversation_id, request_id=self.request_id,
+                                 segment_ids=played, phase="stream_frame", playback_id=self.playback_id)
+            check_source()
+
         async def may_send():
             if first_frame is not None and not await first_frame():
                 return False
             if check_source is not None:
-                check_source()
+                await authorize_stream()
             return True
 
         async for frame in frames:

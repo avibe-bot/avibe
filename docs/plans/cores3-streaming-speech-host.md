@@ -1,8 +1,7 @@
 # Streaming speech: host and device contract (#7247)
 
-Status: draft host implementation. The backend owns synthesis, cloud
-authorization and billing. Promote the draft only after 3.3.0 ships and the
-real backend stream passes integration.
+The backend owns synthesis, cloud authorization and billing. This plan covers
+the managed host and listener; the board protocol stays unchanged.
 
 ## Cloud to host
 
@@ -42,17 +41,19 @@ not acknowledge device playback or alter the backend's whole-utterance charge.
 The managed host advertises `speech_stream` on open. The listener names the
 conversation, request and segment; the host takes text from the selected
 single-part wake envelope and authorizes that synthesis once. Kernel peer,
-signed binding, owner and epoch checks remain in force. Recheck the envelope
-before dispatch, each bounded batch and success. Closing the consumer cancels
-the same cloud read.
+signed binding, owner and epoch checks remain in force. Recheck the envelope and selected rendering before dispatch, on each PCM
+block and at successful completion. Closing the consumer cancels the same
+cloud read.
 
 The host emits ordered `speech_pcm` NDJSON records with `seq`, `pcm_b64` and a
 monotonic `at_ns`. The listener independently validates sample alignment, record
 size, sequence and aggregate duration for that playback. The existing terminal
 `result` envelope carries `total_samples` on success or a fixed failure on
 error. This stream accepts success only after the one terminal and clean EOF.
-Cap line size, aggregate bytes and buffered audio independently. Await downstream
-delivery so a slow listener does not accumulate an unbounded queue.
+Cap line size and aggregate IPC bytes. Stage up to 720,000 decoded samples
+(1.44 MB) with a single read cursor. The IPC reader stays independent of board
+pacing so a terminal failure can invalidate PCM already staged for playback,
+even while the device is waiting to acknowledge `tts/start`.
 
 ## Listener to CoreS3
 
@@ -67,20 +68,26 @@ its incomplete tail. Buffer at least 600 ms before start (or a shorter
 verified complete clip), based on the preview's 591 ms maximum gap. Abort
 after a 600 ms stall once the buffered frames run out; never burst to catch up.
 
-Keep existing ownership, notification rechecks and playback IDs. Before
-playback, release or cancel the offer using the current control sequence. After
-playback begins, use the existing connection-close failure path: a partial
-sentence cannot produce a successful `tts/stop`, matching drain, delivery
-settlement or cache write. Preserve pending work; do not auto-replay on
-reconnect. Only valid completion plus matching drain can settle the exact
-revision. The first phase needs no firmware change. A future in-place abort
-requires a negotiated protocol and matching acknowledgement.
+Keep existing ownership, notification rechecks and playback IDs. Check for a
+source failure and authorize the current owner, epoch and rendering under the
+listener's wire lock before each PCM frame and before `tts/stop`. The recent
+window gates first-frame admission; crossing it mid-play does not interrupt a
+still-current result. Before `tts/start`, a speech refusal clears the selected
+envelope and lets a negotiated idle link end the conversation normally. After
+`tts/start`, use the existing connection-close failure path: a partial sentence
+cannot produce a successful `tts/stop`, matching drain, delivery settlement or
+cache write. An overage measured from validated PCM marks only the exact current
+rendering as too long without recording it as heard. A bad `done` count alone
+cannot mark it. A future wake can then reach a later playable result. The host
+does not replay the same HTTP request. Only valid completion plus matching
+drain can settle the exact revision. A future in-place abort requires a
+negotiated protocol and matching acknowledgement.
 
 ## Acceptance order
 
 1. Run local contracts against a loopback server and the real Opus
-   encoder. Verify early prefix delivery, backpressure, terminal gating,
-   split-independent frames and unchanged legacy audio.
+   encoder. Verify early prefix delivery, bounded read-ahead, failure with
+   staged audio, first-frame authorization, measured overage and unchanged WAV.
 2. At integration, confirm the actual backend profile and limits. Capture
    arrival times through the real provider over the production route; preview
    with a substitute provider did not establish those timings.

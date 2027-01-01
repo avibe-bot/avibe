@@ -308,7 +308,7 @@ def current_result(conn, store, binding, request_id, playable):
 
 
 def mark_audio_too_long(conn, store, binding, prepared, playable):
-    """Mark one verified pre-start whole rendering in its existing request entry."""
+    """Mark one measured over-budget rendering in its existing request entry."""
     scope, entries = _window(conn, store, binding)
     entry = entries.get(prepared.request_id)
     if scope != prepared.scope or not entry or not prepared.parts or prepared.over_budget:

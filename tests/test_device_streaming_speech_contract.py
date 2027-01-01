@@ -392,10 +392,288 @@ async def test_managed_core_speaks_prefix_but_only_complete_drain_settles(
                     assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
                     assert not _pending_window(runtime)["requests"][original]["settled"]
                 phases = [args["phase"] for _, args, _, _ in observed["calls"]
-                          if args["action"] == "playback" and args["request_id"] == rid]
+                          if args["action"] == "playback" and args["request_id"] == rid and args["phase"] != "stream_frame"]
                 assert phases == (["started", "drained"] if ending == "done" else ["started"])
         [(body, headers)] = requests
         assert body["text"] == ANSWER and headers["X-Avibe-Speech-Stream"] == "1"
         assert len(_durable_rows(runtime)[1]) == 1
+    finally:
+        finish.set()
+
+
+def _install_stream_cloud(runtime, cloud, monkeypatch):
+    config, requests, handlers = cloud
+    runtime.controller.config.remote_access.vibe_cloud = config.remote_access.vibe_cloud
+    monkeypatch.setattr(AudioAsrService, "_runtime_config", RESOLVE_RUNTIME)
+    monkeypatch.setattr(device_voice, "cloud_audio", cloud_audio)
+    return requests, handlers
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
+@pytest.mark.parametrize("ending", ["revoked", "upstream_error", "local_revision"])
+async def test_staged_pcm_cannot_cross_a_refusal_or_revision_change(device_runtime, cloud, monkeypatch, ending):
+    from storage.models import messages
+    from tests.test_device_idle_link_e2e import clocked, idle_hello, wake
+    from tests.test_device_idle_scan_concurrency import seed_window
+
+    runtime = device_runtime
+    clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=0)
+    requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
+    prefix_sent, reject, terminal_sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed = _host_observer(monkeypatch)
+    pcm = signal(1440)
+
+    async def respond(request):
+        response = web.StreamResponse(headers={"Content-Type": PROFILE})
+        await response.prepare(request)
+        for seq in range(52):
+            await response.write(audio(seq, pcm))
+        prefix_sent.set()
+        await reject.wait()
+        if ending == "local_revision":
+            # Every PCM byte can already be staged. There need not be any more
+            # upstream events to discover that the stored rendering changed.
+            await response.write(event("done", total_samples=52 * 1440))
+        else:
+            await response.write(event("abort", code=ending))
+        terminal_sent.set()
+        return response
+
+    handlers.append(respond)
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin, [message_id] = await seed_window(client, runtime, (ANSWER,))
+            [original] = _pending_window(runtime)["requests"]
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                sid = await idle_hello(ws, 1)
+                await wake(ws, sid)
+                rid = await _capture(ws, silent=True)
+                tts = await ws.receive_json(timeout=6)
+                assert (tts["type"], tts["state"], tts["request_id"]) == ("tts", "start", rid)
+                await asyncio.wait_for(prefix_sent.wait(), 3)
+                if ending == "local_revision":
+                    # Once IPC accepts the whole stream, the listener's send
+                    # boundary is the only place that can detect this edit.
+                    reject.set()
+                    await _until(lambda: any(args["action"] == "speech_stream" and payload["ok"]
+                                             for _, args, _, payload in observed["calls"]), "stream accepted")
+                    await ws.send_json({**tts, "type": "playback", "state": "started"})
+                    assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
+                    with runtime.engine.begin() as conn:
+                        conn.execute(messages.update().where(messages.c.id == message_id).values(content_text="An edited result."))
+                else:
+                    reject.set()
+                    await asyncio.wait_for(terminal_sent.wait(), 3)
+                    await _until(lambda: any(args["action"] == "speech_stream" and not payload["ok"]
+                                             for _, args, _, payload in observed["calls"]), "stream failure forwarded")
+                # Even when the board belatedly acknowledges start, no PCM may
+                # escape after refusal or withdrawal of this selected revision.
+                if ending != "local_revision":
+                    await ws.send_json({**tts, "type": "playback", "state": "started"})
+                message = await ws.receive(timeout=4)
+                assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                assert not _pending_window(runtime)["requests"][original]["settled"]
+                assert len(requests) == 1
+    finally:
+        reject.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
+@pytest.mark.parametrize("refusal", ["revoked", "quota"])
+async def test_stream_refusal_before_start_keeps_only_withheld_idle_link(device_runtime, cloud, monkeypatch, refusal):
+    from tests.test_device_idle_link_e2e import clocked, idle_hello, wake
+    from tests.test_device_idle_scan_concurrency import seed_window
+
+    runtime = device_runtime
+    clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=0)
+    requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
+    observed = _host_observer(monkeypatch)
+
+    async def respond(_request):
+        if refusal == "quota":
+            return web.json_response({"error": "model_quota_exhausted", "code": "model_quota_exhausted"}, status=429)
+        return web.Response(body=event("abort", code="revoked"), headers={"Content-Type": PROFILE})
+
+    handlers.append(respond)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin, _ = await seed_window(client, runtime, (ANSWER,))
+        [original] = _pending_window(runtime)["requests"]
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws, 1)
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            message = await ws.receive(timeout=4)
+            if refusal == "revoked":
+                assert message.type == aiohttp.WSMsgType.TEXT
+                end = message.json()
+                assert end == {"type": "conversation", "state": "end", "session_id": sid}
+                [conversation] = runtime.controller.device_sessions.conversations.values()
+                assert conversation.envelope is None
+                await ws.send_json(end)
+                await wake(ws, sid)
+                assert (await ws.receive_json(timeout=4))["state"] == "start"
+            else:
+                assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            [failure] = [payload for _, args, _, payload in observed["calls"] if args["action"] == "speech_stream"]
+            assert (failure["reason"], failure["failure_detail"]) == (
+                ("speech_withheld", "protocol") if refusal == "revoked" else ("voice_quota_exhausted", 429))
+            assert not any(args["action"] == "playback" for _, args, _, _ in observed["calls"])
+            assert not _pending_window(runtime)["requests"][original]["settled"]
+            assert len(requests) == 1 and requests[0][1]["X-Avibe-Speech-Stream"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
+@pytest.mark.parametrize("crosses", ["before_first", "after_first"])
+async def test_stream_crosses_recent_cutoff_only_after_first_frame(device_runtime, cloud, monkeypatch, crosses):
+    from datetime import timedelta
+
+    from tests.test_device_idle_link_e2e import clocked, expect_badge, idle_hello, wake
+    from tests.test_device_idle_scan_concurrency import seed_window
+
+    runtime = device_runtime
+    clock, _ = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=0)
+    requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
+    finish = asyncio.Event()
+    pcm = signal(1440)
+
+    async def respond(request):
+        response = web.StreamResponse(headers={"Content-Type": PROFILE})
+        await response.prepare(request)
+        for seq in range(10):
+            await response.write(audio(seq, pcm))
+        await finish.wait()
+        for seq in range(10, 14):
+            await response.write(audio(seq, pcm))
+        await response.write(event("done", total_samples=14 * 1440))
+        return response
+
+    handlers.append(respond)
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin, [message_id] = await seed_window(client, runtime, (ANSWER,))
+            [original] = _pending_window(runtime)["requests"]
+            clock[0] += timedelta(seconds=179)
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                sid = await idle_hello(ws, 1)
+                await wake(ws, sid)
+                await _capture(ws, silent=True)
+                tts = await ws.receive_json(timeout=5)
+                assert tts["type"] == "tts" and tts["state"] == "start"
+                if crosses == "before_first":
+                    clock[0] += timedelta(seconds=2)
+                    await ws.send_json({**tts, "type": "playback", "state": "started"})
+                    assert (await ws.receive(timeout=4)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                    assert not _pending_window(runtime)["requests"][original]["settled"]
+                    assert len(requests) == 1
+                    return
+                await ws.send_json({**tts, "type": "playback", "state": "started"})
+                assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
+                clock[0] += timedelta(seconds=2)
+                finish.set()
+                for _ in range(13):
+                    assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
+                assert await ws.receive_json(timeout=4) == {**tts, "state": "stop"}
+                assert not _pending_window(runtime)["requests"][original]["settled"]
+                await ws.send_json({**tts, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                await expect_badge(ws, sid, 0)
+                assert set(_pending_window(runtime)["requests"][original]["settled"]) == {message_id}
+            assert len(requests) == 1
+    finally:
+        finish.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")
+@pytest.mark.parametrize("proof", ["overage", "untrusted_count"])
+async def test_only_measured_stream_overage_retires_its_rendering(device_runtime, cloud, monkeypatch, proof):
+    import time
+    from dataclasses import replace
+
+    from tests.test_device_idle_link_e2e import clocked, expect_badge, idle_hello, playback, wake
+    from tests.test_device_idle_scan_concurrency import seed_window
+
+    runtime = device_runtime
+    clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=0)
+    requests, handlers = _install_stream_cloud(runtime, cloud, monkeypatch)
+    observed = _host_observer(monkeypatch)
+    finish = asyncio.Event()
+    pcm = signal(1440)
+    short = "A different result."
+    admission = None
+    handle = device_voice.handle_device_voice
+
+    async def short_admission(controller, request, **options):
+        nonlocal admission
+        if request.arguments["action"] == "speech_stream" and admission is None:
+            # Accelerate the admission clock, keeping real IPC and playback.
+            # The overage must have its own bounded writer window afterwards.
+            admission = time.time() + 2
+            request = replace(request, deadline=admission)
+        return await handle(controller, request, **options)
+
+    monkeypatch.setattr(device_voice, "handle_device_voice", short_admission)
+
+    async def respond(request):
+        if len(requests) > 1:
+            return web.Response(body=audio(0, pcm) + event("done", total_samples=1440), headers={"Content-Type": PROFILE})
+        response = web.StreamResponse(headers={"Content-Type": PROFILE})
+        await response.prepare(request)
+        for seq in range(52):
+            await response.write(audio(seq, pcm))
+        await finish.wait()
+        if proof == "overage":
+            # 500 full frames + one sample. The done count is unnecessary:
+            # the sum of decoded, ordered PCM already proves the overage.
+            for seq in range(52, 500):
+                await response.write(audio(seq, pcm))
+            await response.write(audio(500, pcm[:2]))
+        else:
+            await response.write(event("done", total_samples=720001))
+        return response
+
+    handlers.append(respond)
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin, ids = await seed_window(client, runtime, (ANSWER, short))
+            long_id, short_id = _pending_window(runtime)["requests"]
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                sid = await idle_hello(ws, 2)
+                await wake(ws, sid)
+                await _capture(ws, silent=True)
+                tts = await ws.receive_json(timeout=5)
+                assert tts["type"] == "tts" and tts["state"] == "start"
+                await ws.send_json({**tts, "type": "playback", "state": "started"})
+                assert (await ws.receive(timeout=4)).type == aiohttp.WSMsgType.BINARY
+                await asyncio.sleep(max(0, admission - time.time()) + .05)
+                finish.set()
+                await _until(lambda: any(args["action"] == "speech_stream" and not payload["ok"]
+                                         for _, args, _, payload in observed["calls"]), "stream failure checked", timeout=5)
+                while True:
+                    message = await ws.receive(timeout=4)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        continue
+                    if message.type == aiohttp.WSMsgType.TEXT and message.json()["type"] == "link":
+                        continue
+                    assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                    break
+            entries = _pending_window(runtime)["requests"]
+            assert not entries[long_id]["settled"] and not entries[short_id]["settled"]
+            assert bool(entries[long_id].get("audio_too_long")) == (proof == "overage")
+            assert not entries[short_id].get("audio_too_long")
+            if proof == "overage":
+                await _until(lambda: not runtime.controller.device_sessions.conversations, "failed owner closed")
+                async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                    sid = await idle_hello(ws, 2)
+                    await wake(ws, sid)
+                    await _capture(ws, silent=True)
+                    await playback(ws)
+                    await expect_badge(ws, sid, 1)
+                entries = _pending_window(runtime)["requests"]
+                assert not entries[long_id]["settled"] and set(entries[short_id]["settled"]) == {ids[1]}
+            assert [body["text"] for body, _ in requests] == ([ANSWER, short] if proof == "overage" else [ANSWER])
     finally:
         finish.set()

@@ -39,6 +39,7 @@ VOICE_FAILURE_REASONS = {
     "voice_unavailable": "voice_unavailable", "voice_upstream_unavailable": "voice_upstream_unavailable",
     "voice_response_too_large": "voice_response_too_large", "audio_too_large": "audio_too_large",
     "invalid_speech": "invalid_speech", "speech_withheld": "speech_withheld", "invalid_device_id": "invalid_device_id",
+    "audio_too_long": "audio_too_long",
     "device_realtime_unavailable": "voice_upstream_unavailable",
     "device_chat_tools_forbidden": "chat_failed",
     "device_chat_unavailable": "chat_failed", "device_chat_not_active": "chat_failed", "device_chat_closed": "chat_failed",
@@ -51,6 +52,13 @@ class VoiceUpstreamFailure(ValueError):
     def __init__(self, detail: int | str, *, reason: str = "voice_upstream_unavailable"):
         super().__init__(reason)
         self.detail = detail
+
+
+class SpeechPCMOverage(VoiceUpstreamFailure):
+    """Ordered, decoded samples exceeded the playback budget."""
+
+    def __init__(self):
+        super().__init__("protocol", reason="audio_too_long")
 
 
 def _failure(controller, code: str, key: str) -> dict:
@@ -382,7 +390,7 @@ async def _read_speech_pcm(content, on_pcm):
                 raise VoiceUpstreamFailure("protocol")
             samples += len(pcm) // 2
             if samples > SPEECH_PCM_SAMPLES:
-                raise VoiceUpstreamFailure("protocol")
+                raise SpeechPCMOverage()
             await on_pcm(pcm)
             seq += 1
         elif kind == b"done" and data.keys() == {"total_samples"}:
@@ -780,20 +788,24 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             payload = await cloud_audio(controller.config, "speech", args["text"], voice=voice)
         elif action == "speech_stream" and emit and set(args) == {
                 "action", "conversation_id", "request_id", "segment_id"}:
-            text, authorize = await sessions.speech_stream_source(
+            text, authorize, overage = await sessions.speech_stream_source(
                 peer, args["conversation_id"], args["request_id"], args["segment_id"])
             voice = await run_sync(lambda: sessions.voice(launch))
             seq = 0
 
             async def on_pcm(pcm):
                 nonlocal seq
-                await authorize()
+                await authorize(pcm=True)
                 await emit({"event": "speech_pcm", "seq": seq, "pcm_b64": base64.b64encode(pcm).decode("ascii"),
                             "at_ns": time.monotonic_ns()})
                 seq += 1
 
-            await authorize(current=False)
-            payload = await cloud_audio(controller.config, "speech", text, voice=voice, on_pcm=on_pcm)
+            await authorize()
+            try:
+                payload = await cloud_audio(controller.config, "speech", text, voice=voice, on_pcm=on_pcm)
+            except SpeechPCMOverage:
+                await overage()
+                raise
             # A complete WAV keeps the original pre-playback overage and revision checks.
             await authorize(current=seq > 0)
         elif action == "device_control" and set(args) == {

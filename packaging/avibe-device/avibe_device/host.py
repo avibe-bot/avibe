@@ -28,7 +28,7 @@ HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_re
 VOICE_SERVICE_REASONS = {"voice_not_configured", "voice_quota_exhausted"}
 REASONS = VOICE_SERVICE_REASONS | {
     "voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-    "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted",
+    "invalid_speech", "speech_withheld", "audio_too_long", "invalid_device_id", "chat_failed", "chat_interrupted",
 }
 
 
