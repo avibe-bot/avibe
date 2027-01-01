@@ -983,6 +983,7 @@ const NON_KEY_LITERALS = [
   'localNotifications.enable',
   'localNotifications.status',
   'localNotifications.test',
+  'network.status',
   'notifications.reconcile',
   'notifications.unread',
   'page.reloadReason',
