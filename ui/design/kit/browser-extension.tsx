@@ -435,7 +435,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
     case 'signed-out':
       return (
         <Popup signedIn={false}>
-          <Title sub={t('Agent 在会话里请求，你在要交出的标签页上点一下，它才开始用这个浏览器。', 'An Agent asks in its chat. It uses this browser only after you click on the tab you hand over.')}>
+          <Title sub={t('Agent 在会话里请求，你在要交出的标签页上点一下，它才读得到。', 'An Agent asks in its chat. It can read a tab only after you hand it over.')}>
             {t('让你的 Agent 读你选的标签页', 'Let your Agents read a tab you choose')}
           </Title>
           <ul className="flex flex-col gap-2 text-xs leading-5 text-muted">
