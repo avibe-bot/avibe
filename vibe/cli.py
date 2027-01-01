@@ -6465,9 +6465,8 @@ def _vault_cli_delivery(args, **fields) -> dict:
     return delivery
 
 
-def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
-    from vibe import api
-    from storage import vault_bitcoin, vault_signing_input
+def _read_vault_cli_signing_context(args, *, help_command: str) -> Any:
+    from storage import vault_signing_input
 
     raw = getattr(args, "signing_context_json", None)
     path = getattr(args, "signing_context_file", None)
@@ -6478,9 +6477,18 @@ def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | N
         # before this function or any storage/file access can run.
         raise TaskCliError("signing-context input flags are mutually exclusive", code="invalid_signing_context", help_command=help_command)
     try:
-        context = vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
+        return vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
     except vault_signing_input.SigningInputError as exc:
         raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+
+
+def _vault_cli_signing_context(args, context: Any, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
+    from vibe import api
+    from storage import vault_bitcoin
+
+    path = getattr(args, "signing_context_file", None)
+    if getattr(args, "signing_context_json", None) is None and path is None:
+        return None
     try:
         return api._verifiable_signing_context_from_payload(
             {"signing_context": context}, digest=digest, message_hex=message_hex, required=True,
@@ -9486,18 +9494,20 @@ def cmd_vault_sign(args):
         except vault_arbitrary.ArbitrarySigningError as exc:
             raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
         built = signing_context is not None
+        # A message or content context decides the scheme, so it is read first; the other kinds keep their order.
+        given = signing_context if built else _read_vault_cli_signing_context(args, help_command=help_command)
         scheme, digest, message_hex = api._sign_input_from_payload(
             {
                 **selection,
                 "scheme": scheme if built else getattr(args, "scheme", None),
                 "digest": digest if built else getattr(args, "digest", None),
                 "message_hex": message_hex if built else getattr(args, "message_hex", None),
-                **({"signing_context": signing_context} if built else {}),
+                **({"signing_context": given} if vault_arbitrary.is_arbitrary_or_message_context(given) else {}),
             }
         )
         if not built:
             signing_context = _vault_cli_signing_context(
-                args, digest=digest, message_hex=message_hex, help_command=help_command,
+                args, given, digest=digest, message_hex=message_hex, help_command=help_command,
             )
         engine = _open_vault_engine()
         derivation = api._preflight_hd_signing(engine, name, derivation, scheme, signing_context=signing_context)

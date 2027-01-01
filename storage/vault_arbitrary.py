@@ -245,7 +245,7 @@ def _check_previous_keys(envelope: str, signing_key: Any) -> None:
             digest_bytes=_sha256(_PROGRAM_LAYER_KEYS_PREFIX + payload),
             scheme=vault_bitcoin.ECDSA_SCHEME, signature={"signature": value["signature"]},
         )
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise ArbitrarySigningError("the previous key list is not one this key has signed") from exc
 
 

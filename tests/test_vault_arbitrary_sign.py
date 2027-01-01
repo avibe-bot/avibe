@@ -418,12 +418,62 @@ def test_previous_list_of_another_key_is_refused_before_a_card_is_raised(monkeyp
     stranger = ec.derive_private_key(8, ec.SECP256K1())
     before = b'{"keys":[],"kind":"keys","schema_version":1,"version":1}'
     signature = _sign_ecdsa_der(stranger, hashlib.sha256(b"avibe:program-layer:keys:v1\n" + before).hexdigest())
-    for envelope in (json.dumps({"schema_version": 1, "payload": base64.b64encode(before).decode(), "signature": signature}), "{}", "[]", "x"):
+    for envelope in (json.dumps({"schema_version": 1, "payload": base64.b64encode(before).decode(), "signature": signature}), "{}", "[]", "x", "[" * 30_000, '{"a":' * 9_000):
         context = _context_of(b"avibe:program-layer:keys:v1\n{}", previousSignedKeysEnvelope=envelope)
         with pytest.raises(api.VaultApiError, match="not one this key has signed"):
             api.vault_sign({"name": "ROOT_KEY", "scheme": "ecdsa-secp256k1-der", "digest": context["digest"], "signing_context": context})
     with api._vault_engine().connect() as conn:
         assert conn.execute(select(vault_requests)).first() is None
+
+
+@pytest.mark.parametrize("where", ["payload", "delivery"])
+@pytest.mark.parametrize("key", ["signing_context", "signingContext"])
+def test_history_never_keeps_the_content_however_the_context_is_spelled(monkeypatch, where, key):
+    _enable_arbitrary_pin(monkeypatch)
+    priv, pub_hex = _make_secp_keypair()
+    _seed_protected_secp("ROOT_KEY", pub_hex)
+    before = b'{"keys":[],"kind":"keys","schema_version":1,"version":1}'
+    signature = _sign_ecdsa_der(priv, hashlib.sha256(b"avibe:program-layer:keys:v1\n" + before).hexdigest())
+    context = _context_of(b"avibe:program-layer:keys:v1\n{}", previousSignedKeysEnvelope=json.dumps(
+        {"schema_version": 1, "payload": base64.b64encode(before).decode(), "signature": signature}))
+    request = {"name": "ROOT_KEY", "scheme": "ecdsa-secp256k1-der", "digest": context["digest"]}
+    raised = api.request_vault_sign({**request, key: context} if where == "payload" else {**request, "delivery": {key: context}})["request"]
+    assert raised["delivery"]["signing_context"] == context and "signingContext" not in raised["delivery"]
+    with api._vault_engine().connect() as conn:
+        written = [row["delivery"] for row in conn.execute(select(vault_audit).where(vault_audit.c.request_id == raised["id"])).mappings()]
+    assert written and all(context["contentHex"] not in text and "nvelope" not in text for text in written)
+    assert json.loads(written[0])["content_sha256"] == context["digest"]
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(monkeypatch, tmp_path, capsys, from_file):
+    from tests.test_vault_protected_hd import payload as hd_wallet
+
+    _enable_arbitrary_pin(monkeypatch)
+    _, pub_hex = _make_secp_keypair()
+    _seed_protected_secp("ROOT_KEY", pub_hex)
+    with api._vault_engine().begin() as conn:
+        seed_root(conn)
+    wallet = api.create_vault_secret(hd_wallet())["secret"]["name"]
+
+    def bitcoin(standard, address_type, digest, algorithm):
+        return {"kind": "bitcoin-message-v1", "standard": standard, "network": "bitcoin", "addressType": address_type,
+                "messageHex": b"hi".hex(), "digestAlgorithm": algorithm, "digest": digest}
+
+    bip137 = bitcoin("bip137", "p2wpkh", vault_arbitrary.compute_bip137_digest(b"hi"), "bip137-bitcoin-message")
+    bip322 = bitcoin("bip322-simple", "p2tr", vault_arbitrary.compute_bip322_simple_digest(b"hi", pub_hex, "p2tr"), "bip322-simple-p2tr")
+    for name, selection, context, scheme in (
+        (wallet, ["--chain", "bitcoin", "--address-type", "p2wpkh"], bip137, "ecdsa-secp256k1-recoverable"),
+        ("ROOT_KEY", [], bip322, "schnorr-secp256k1-bip341-keypath"),
+    ):
+        path = tmp_path / "context.json"
+        path.write_text(json.dumps(context), encoding="utf-8")
+        given = ["--signing-context-file", str(path)] if from_file else ["--signing-context-json", json.dumps(context)]
+        args = cli.build_parser().parse_args(["vault", "sign", name, *selection, "--digest", context["digest"], *given, "--no-callback"])
+        with patch("vibe.cli._publish_cli_vaults_updated"):
+            assert cli.cmd_vault_sign(args) == 0, capsys.readouterr()
+        delivery = json.loads(capsys.readouterr().out)["request"]["delivery"]
+        assert (delivery["scheme"], delivery["signing_context"]) == (scheme, context)
 
 
 @pytest.mark.parametrize("name", ["\ud800", "\U0001f600" * 65])

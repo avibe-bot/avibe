@@ -11072,6 +11072,8 @@ def _create_sign_request(
         delivery_payload["digest"] = digest
     else:
         delivery_payload["message_hex"] = message_hex
+    # The checked context is the only copy: a caller's second spelling would reach the card and the history unread.
+    delivery_payload.pop("signingContext", None)
     if signing_context is not None:
         delivery_payload["signing_context"] = signing_context
     stored_requester = _requester_with_authorization(conn, requester, context)
