@@ -53,7 +53,10 @@ the rest stays for the voice box. The answer names the first day of the next mon
 
 ## The page
 
-`ui/src/lib/readAloud.ts` holds the one reading of the page. The tap opens one player: on a source that the pieces go into one
+`ui/src/lib/readAloud.ts` holds the one reading of the page: what is drawn, the player and the stop. How it is read,
+`readAloudPart.ts`, is not in the first load; an open chat fetches it when it is idle. A press before that opens the player
+in the tap all the same, on silence, and shows the waiting; if the part cannot be loaded, the corner says that it failed and
+the next press tries again. The tap opens one player: on a source that the pieces go into one
 after the other as they come (`soundFlow.ts`), so nothing stands between two; or on silence, and every whole piece is given to
 that player, because a phone lets a sound out a second later only from a player the tap has opened. Should it refuse all the
 same, the piece is kept and the next tap plays it. One sound at a time (`oneSound.ts`): the microphone, a voice's sample, a

@@ -54,6 +54,7 @@ export function VoiceCard({
   actions,
   level,
   liveUnavailable = false,
+  weakConnection = false,
   captureState = 'live',
   starting = false,
   onCancel,
@@ -72,6 +73,9 @@ export function VoiceCard({
   /** Live recognition is not working for this take: the card says so, quietly, and that the
    *  take is still transcribed in full on release (`useHoldToTalk().liveUnavailable`). */
   liveUnavailable?: boolean;
+  /** Sent speech went 3 s without any live preview echo (`useHoldToTalk().weakConnection`):
+   *  replaces the empty listening prompt (or sits quietly below prior words) while recording goes on. */
+  weakConnection?: boolean;
   /** Recorded without Web Audio (`recorder`: no level to draw, so the meter holds still), or so
    *  and getting no sound from the microphone (`no_sound`: the card says so; the take goes on). */
   captureState?: VoiceCaptureState;
@@ -91,6 +95,7 @@ export function VoiceCard({
   const micStarting = phase === 'starting' || ((locked || armed) && starting);
   const running = phase === 'starting' || phase === 'listening' || phase === 'recording' || armed || locked;
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
+  const showWeakConnection = running && !armed && !micStarting && captureState !== 'no_sound' && weakConnection;
   // Keep the newest words in view while they arrive (once the take is over the reader scrolls),
   // and fade the top edge only when there is more above. Skip layout reads while empty.
   useLayoutEffect(() => {
@@ -177,6 +182,8 @@ export function VoiceCard({
                   <span className="text-foreground">{text}</span>
                   <span className="text-muted">{stash}</span>
                 </>
+              ) : showWeakConnection ? (
+                <span className="text-muted" role="status">{t('voice.weakConnection')}</span>
               ) : (
                 <span className="text-muted">
                   {running ? t(micStarting ? 'voice.starting' : 'pet.voice.listening') : t('voice.noText')}
@@ -213,7 +220,13 @@ export function VoiceCard({
             {t('voice.noSoundNow')}
           </div>
         )}
-        {running && !armed && captureState !== 'no_sound' && liveUnavailable && (
+        {showWeakConnection && Boolean(text || stash) && (
+          <div className="flex items-center gap-1.5 text-xs text-muted" role="status">
+            <CloudOff className="size-3.5 shrink-0" />
+            {t('voice.weakConnection')}
+          </div>
+        )}
+        {running && !armed && captureState !== 'no_sound' && !showWeakConnection && liveUnavailable && (
           <div className="flex items-center gap-1.5 text-xs text-muted" role="status">
             <CloudOff className="size-3.5 shrink-0" />
             {t('voice.liveUnavailable')}

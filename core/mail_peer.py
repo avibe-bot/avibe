@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_asks, mail_enclosed, mail_failures, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_enclosed, mail_faces, mail_failures, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -272,6 +272,8 @@ class PeerMailStore:
         except (ValueError, RecursionError):
             return Decision("refused", "unreadable")
         if value.type in ("roster", "not_mine"):
+            if value.type == "roster" and mail_faces.heard(conn, asdict(self.binding), friend, value, now):
+                return Decision("discarded")
             if friend.added_by == mail_own.OWN and friend.state == "friend":
                 mail_own.heard(conn, mail_friends.Friends(self), friend, value, now)
             return Decision("discarded")
@@ -369,6 +371,7 @@ class PeerMailStore:
                 limits.c.expires_at <= now.isoformat()))
             # Hourly local cleanup also runs on failed/paused exchange rounds.
             mail_threads.let_go(conn, asdict(self.binding), now)
+            mail_faces.sweep(conn, asdict(self.binding), now)
             mail_quiet.expire(conn, now)
             mail_quiet.trim(conn)
             return mail_holds.expire(conn, self.binding, now)

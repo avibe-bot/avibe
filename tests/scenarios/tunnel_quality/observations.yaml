@@ -17,3 +17,7 @@ observations:
     scenario_ids: [RA-TQ-033]
     source: live_local_diagnosis
     note: Egress UDP to the edge failed for about ten minutes while TCP 7844 stayed reachable. All QUIC connections dropped, cloudflared still reported one ready connection, and every public probe failed. Cooldown from an earlier tail-latency attempt blocked recovery until the owner pinned HTTP/2, after which four connections registered within seconds.
+  - date: 2026-12-29
+    scenario_ids: [RA-TQ-042]
+    source: incident_timeline
+    note: All four lines timed out. The original registered lines again 7–17 seconds after a replacement launched, but the handoff retired it. The regression replays the registration timing with synthetic RTTs; the original incident did not record per-line RTT.

@@ -294,7 +294,7 @@ export function FriendCardView({
       {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
-        <ContactAvatar name={displayName} address={friend.address} size={56} className="md:!size-10 md:!text-[17px]" />
+        <ContactAvatar name={displayName} address={friend.address} avatar={friend.avatar} size={56} className={cn('md:!size-10', friend.avatar ? 'md:!text-[19px]' : 'md:!text-[17px]')} />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
