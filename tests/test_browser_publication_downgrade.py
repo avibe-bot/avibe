@@ -185,8 +185,10 @@ def test_first_start_cut_off_before_its_journal_costs_no_new_binding(paired_conf
         assert successor.number == 2, "the number reserved before the crash is not used again"
         assert _publish(successor).binding_id == BINDING
         assert "POST" not in [method for method, _ in account.calls]
-        return
-    if evidence == "key":
+        # From here on the same loss is a real one: the account knows of a publication, and its proof is gone.
+        publication._journal_path().unlink()
+        account.calls.clear()
+    elif evidence == "key":
         identity._key_path().write_text("{}")
     elif evidence == "marker":
         with settings_writer() as db:
