@@ -170,7 +170,7 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
     if held:
         # One the owner signed out stays gone, whatever session an older version gave it since.
         if held.standing in _CAME_IN:
-            conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
+            conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now, waits_until=None))
         return
     conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
                                        recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
