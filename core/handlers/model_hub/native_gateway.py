@@ -35,6 +35,7 @@ _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 # How long a Source that failed here one, two, three ... times in a row is served over HTTP only. Many relays speak
 # Responses but no WebSocket: without this every request would first try, and a silent one would cost 30 s each time.
 _REST_SECONDS = (60, 600, 3600, 21600)
+_SEARCHED = "searched"
 # How long a Source that has not answered here yet may stay silent after the first write. An answer begins at once
 # (``response.created``); a proxy that takes the connection and knows nothing of it would hold a person for 600 s.
 _FIRST_SIGN_SECONDS = 120
@@ -90,7 +91,7 @@ def _request(raw, model, pins, source):
     content = classify(body, pins, source)
     if content.refusals:
         raise NotSent
-    return body, parent, content.search
+    return body, parent, content
 
 
 class NativeGateway:
@@ -99,8 +100,10 @@ class NativeGateway:
         self.pool = ResponsesSocketPool()
         self.launches: dict[str, _Launch] = {}
         self.pending: set[str] = set()
-        self.resting: dict[str, tuple[int, float]] = {}  # Source identity: failures in a row, and until when.
-        self.proven: set[str] = set()  # Source identities whose last call here was answered.
+        # Source identity, or that and _SEARCHED: failures in a row, and until when. A Source that refuses only a
+        # conversation with a search in it still serves all others here.
+        self.resting: dict[str | tuple[str, str], tuple[int, float]] = {}
+        self.proven: set[str | tuple[str, str]] = set()  # Those whose last call here was answered.
         self.closed = False
 
     def _live(self, token, turn):
@@ -135,7 +138,7 @@ class NativeGateway:
         token = launch.gateway_token
         if launch.channel != "hub":
             return NativeRefusal.ROUTE
-        if self.resting.get(launch.source_identity, (0, 0.0))[1] > service.recovery.monotonic():
+        if self._rests(launch.source_identity):
             return NativeRefusal.RESTING
         if not token:
             return NativeRefusal.TOKEN
@@ -271,6 +274,9 @@ class NativeGateway:
             return NativeRefusal.IDENTITY
         return hop.source
 
+    def _rests(self, identity):
+        return self.resting.get(identity, (0, 0.0))[1] > self.gateway.service.recovery.monotonic()
+
     def _learn(self, identity, binding, kind, *, parent, sent, failed, frame_bytes=0):
         """Rest a Source whose connection failed, and forget it with the next answer. An ended parent is no failure."""
         if kind == "committed":
@@ -293,8 +299,9 @@ class NativeGateway:
         seconds = _REST_SECONDS[min(failures, len(_REST_SECONDS)) - 1]
         self.resting[identity] = (failures, now + seconds)
         logger.info(
-            "Model Hub sends whole conversations for %s s: source=%s model=%s reason=%s",
+            "Model Hub sends whole conversations for %s s: source=%s model=%s reason=%s%s",
             seconds, binding.source, binding.model, "provider_error" if failed else kind,
+            " (only those with a search in them)" if isinstance(identity, tuple) else "",
         )
 
     def _revoke(self, grant):
@@ -398,16 +405,18 @@ class NativeGateway:
                 try:
                     raw = await asyncio.wait_for(request.read(), timeout=20)
                     binding = grant.authorized.binding
-                    body, parent, search = await run_owned_in_thread(_request, raw, binding.model, pins, binding.source)
+                    body, parent, content = await run_owned_in_thread(_request, raw, binding.model, pins, binding.source)
                 except (ValueError, RecursionError, NotSent, asyncio.TimeoutError, web.HTTPRequestEntityTooLarge):
                     return _result({"disposition": "not_sent"} if self._owns(token, turn, grant) else FRESH)
                 # The parse-error path above cannot reinterpret a model attempt or start a second response.
-                return await self._exchange(request, token, grant, body, parent, search)
+                return await self._exchange(request, token, grant, body, parent, content)
         finally:
             self.pending.discard(session)
 
-    async def _exchange(self, request, token, grant, body, parent, search):
+    async def _exchange(self, request, token, grant, body, parent, content):
         service = self.gateway.service
+        search = content.search
+        learns = (grant.identity, _SEARCHED) if content.searched else grant.identity
         adapter = service.adapter
         turn, binding = grant.witness.turn, grant.authorized.binding
         outcome = None
@@ -530,6 +539,8 @@ class NativeGateway:
             try:
                 def begin(snapshot_route, config):
                     nonlocal route, source, work, release_transport, gen
+                    if self._rests(learns):
+                        raise NotSent
                     route = snapshot_route
                     source = validate(route, config)
                     work = owned.enter_context(self.pool.turn(live, parent))
@@ -568,7 +579,7 @@ class NativeGateway:
                 await response.prepare(request)
                 result = await wire.observe(
                     work, event_id, work.ready, parent, emit, commit_check,
-                    **({} if grant.identity in self.proven else {"first_wait": _FIRST_SIGN_SECONDS}),
+                    **({} if learns in self.proven else {"first_wait": _FIRST_SIGN_SECONDS}),
                 )
                 if isinstance(result, ReceivedUpstreamError):
                     received = result
@@ -637,7 +648,7 @@ class NativeGateway:
             kind = disposition["disposition"]
             if not ended_here:
                 self._learn(
-                    grant.identity, binding, kind, parent=parent, sent=work is not None and work.attempted,
+                    learns, binding, kind, parent=parent, sent=work is not None and work.attempted,
                     failed=received is not None, frame_bytes=disposition.get("frame_bytes", 0),
                 )
             if kind in ("not_sent", "not_begun"):

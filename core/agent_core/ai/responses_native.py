@@ -59,13 +59,14 @@ def ineligible(req, wire):
     prior = req.thread_observation and _parents.get(req.thread_observation.session_id) is _HTTP_NEXT
     # Inspect canonical history as well as the complete HTTP rendering, before slicing any suffix. The
     # transformer may already have rendered an opaque item portably; that is not native replay evidence.
-    used = any(isinstance(m, AssistantMessage) and (m.hosted_summary or m.hosted_call_unretained) for m in req.messages)
+    # What a finished search left behind is in the rendering, and judged there. One whose record was not kept is not.
+    lost = any(isinstance(m, AssistantMessage) and m.hosted_call_unretained for m in req.messages)
     return tuple(bit for bit, failed in (
         ('not_hub', not ep.via_hub), ('no_grant', not ep.native_responses_grant),
         ('scheme', url.scheme not in ('http', 'https')), ('non_loopback', url.hostname not in ('127.0.0.1', '::1')),
         ('url_userinfo', url.username is not None or url.password is not None), ('missing_source', not ep.source_id),
         ('missing_identity', not ep.source_identity), ('portable', ep.portable),
-        ('hosted_history', used), ('unreusable_parent', prior),
+        ('hosted_history', lost), ('unreusable_parent', prior),
     ) if failed) + content.refusals
 
 
