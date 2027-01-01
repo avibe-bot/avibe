@@ -370,6 +370,12 @@ print(json.dumps({{'viewer_parent_count': len(p_reqs), 'viewer_child_count': len
         assert sp.returncode == 0, f"viewer_check failed: {sp.stderr}"
         return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
+    def set_always_ask(self, secret_name: str) -> dict[str, Any]:
+        api = self._api()
+        st, res = api("PATCH", f"/api/vault/secrets/{secret_name}", {"policy": {"always_ask": True}})
+        assert st in (200, 201), f"PATCH always_ask failed ({st}): {res}"
+        return {"ok": True, "status": st}
+
     def cleanup(self) -> None:
         subprocess.run([self.vibe_bin, "stop"], cwd="/tmp", env=self._env(), capture_output=True, timeout=45, check=False)
         self.standin.stop()
@@ -409,6 +415,9 @@ def main() -> int:
                 return
             if parsed.path == "/__control/viewer-check":
                 self._json(ctrl.viewer_check((qs.get("parent_id") or [""])[0], (qs.get("child_id") or [""])[0]))
+                return
+            if parsed.path == "/__control/set-always-ask":
+                self._json(ctrl.set_always_ask((qs.get("secret_name") or [""])[0]))
                 return
             self.send_response(404)
             self.end_headers()

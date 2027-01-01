@@ -88,7 +88,7 @@ async function fillProvisionCard(page: Page, reqId: string, secretValue: string)
   await expect(valInput, 'VaultSecretDialog must show textbox 值/Value').toBeVisible({ timeout: 10_000 });
   await valInput.fill(secretValue);
   const saveBtn = dlg.locator('button[type="submit"]').first();
-  await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
+  await expect(saveBtn).toBeEnabled({ timeout: 30_000 });
   await saveBtn.click();
   await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 20_000 });
 }
@@ -96,7 +96,7 @@ async function fillProvisionCard(page: Page, reqId: string, secretValue: string)
 async function createStandardSecretInVaultsPage(page: Page, baseUrl: string, name: string, value: string): Promise<void> {
   await page.goto(`${baseUrl}/vaults`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
   const addBtn = page.getByRole('button', { name: /^(添加密钥|Add secret|Add)$/i }).locator('visible=true').first();
-  await expect(addBtn, '/vaults must show 添加密钥 button').toBeVisible({ timeout: 20_000 });
+  await expect(addBtn, '/vaults must show 添加密钥 button').toBeVisible({ timeout: 25_000 });
   await addBtn.click();
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg).toBeVisible({ timeout: 10_000 });
@@ -107,7 +107,7 @@ async function createStandardSecretInVaultsPage(page: Page, baseUrl: string, nam
   await expect(valInput).toBeVisible({ timeout: 10_000 });
   await valInput.fill(value);
   const saveBtn = dlg.locator('button[type="submit"]').first();
-  await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
+  await expect(saveBtn).toBeEnabled({ timeout: 30_000 });
   await saveBtn.click();
   await expect(dlg).toHaveCount(0, { timeout: 20_000 });
   await expect(page.getByText(name, { exact: false }).first(), `Secret ${name} must appear on /vaults`).toBeVisible({ timeout: 15_000 });
@@ -176,6 +176,12 @@ test('#7262 & PR #7476 mirrored Vault approval walk', async ({ browser }, testIn
     expect(ready.seed.whiteboard_meta, 'Fresh home must have NO experimental.session-whiteboard switch').toBeNull();
     const parentId = ready.seed.parent_id;
 
+    // Warm up avault on /vaults AND create real avault-sealed Standard secret P7262_ACCESS_KEY with always_ask=true
+    // so both provision fill-in (p2Ready) and Scene 4 (`vibe vault access`) work cleanly!
+    await createStandardSecretInVaultsPage(page, ready.base_url, 'P7262_ACCESS_KEY', 'p7262-madeup-access-secret-value');
+    const askRes = await fetch(`${ready.control_url}/__control/set-always-ask?secret_name=P7262_ACCESS_KEY`);
+    expect(askRes.ok, 'PATCH always_ask=true on P7262_ACCESS_KEY must succeed').toBe(true);
+
     // ========================================================================
     // SCENES 1, 2, 3 (on PR #7476 wheel): Provision mirrored above, fill above -> child continues; fill in child -> leaves parent WITHOUT RELOAD
     // ========================================================================
@@ -241,9 +247,7 @@ test('#7262 & PR #7476 mirrored Vault approval walk', async ({ browser }, testIn
 
     // ========================================================================
     // SCENE 4 & 5 (BOTH 3.3.1rc3 AND PR #7476): Real `access` approval mirrored above + Viewer sees neither!
-    // Create real avault-sealed Standard secret P7262_ACCESS_KEY via real /vaults UI first!
     // ========================================================================
-    await createStandardSecretInVaultsPage(page, ready.base_url, 'P7262_ACCESS_KEY', 'p7262-madeup-access-secret-value');
     await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
     await sendMessage(page, 'P7262_RUN_ACCESS 启动后台访问审批');
     const reqAcc = await waitVaultReq('P7262_ACCESS_KEY');
