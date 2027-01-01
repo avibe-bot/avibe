@@ -1148,8 +1148,8 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
 #: a just-seeded one without a pid, or a live pid whose identity cannot be read.
 _SEED_GRACE_SECONDS = 60.0
 _CHANGE_POLL_SECONDS = 0.2
-# Longer than every wait of a change and of its way back together. A job that hangs must not
-# keep Avibe from being started for good.
+# Almost three times the slowest restart seen on a database of many gigabytes (216 s; the usual
+# one takes 7 to 21 s). A job that hangs must not keep Avibe from being started for good.
 _CHANGE_LIMIT_SECONDS = 10 * 60.0
 
 
