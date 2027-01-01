@@ -217,7 +217,7 @@ A **selection** is one opened runtime, between the App's `openRuntime` and `stop
 - the instance authority;
 - the rendezvous generation.
 
-A transport report counts only for the selection it was made for, and is dropped after that selection ends. Before direct is authorized, the controller checks the lease with `MobileSessionCoordinator.isCurrentRuntime`. The App's open path (the open, route preparation, the release of a held open, and WebView registration) asks `keepsSelectedRuntime` instead, so it stands across a selection-keeping request such as the push update an open starts. Within a selection, a rendezvous generation that a newer one replaced is never accepted again.
+A transport report counts only for the selection it was made for, and is dropped after that selection ends. Before direct is authorized, the controller checks the lease with `MobileSessionCoordinator.keepsSelectedRuntime`, as the App's open path does (the open, route preparation, the release of a held open, and WebView registration), and the page for the rendezvous request is handed out under the same check: all of them stand across a request that keeps the account, its store and the selection, such as the push update the App starts at every return. Until build 105 the direct path asked `isCurrentRuntime` and so waited for that request to the control plane: in the owner's log a path that was usable inside the first second of a return was preferred 0.15 to 0.7 s later (101.1: in none of 54 returns at the same moment), and the hold on return ran out meanwhile. A return's row says what was missing when a usable path was not preferred (`lack`). An operation that does not keep the selection (a sign-out, a reset, a second factor's check) still holds the direct path back, and an answer that changes the account or the list ends the selection as before. Within a selection, a rendezvous generation that a newer one replaced is never accepted again.
 
 **Every relay records its backend, its selection, and the path generation it was opened on.** The path generation advances on each event below.
 
@@ -555,7 +555,7 @@ Open-source notices for iroh are shipped by the licenses work, a separate task, 
 1. **D3, the rendezvous fetch.** A fixed script in the runtime primary's `WKContentWorld.defaultClient`, or a second hidden transport on the instance origin. We would start with the first.
 2. **D4, Local Network permission,** and **D5, the minimum iOS version:** unchanged from the Phase 1 plan.
 3. **The cold-launch wait** (sections 5 and 9). The store's first load waits, with a short bound, for the listener. Only builds with a registered transport do this.
-4. **Admission while the coordinator is busy.** `isCurrentRuntime` is false during a push-management request, so a `usable` report then is refused once, and the transport reports again.
+4. **Admission while the coordinator is busy.** Closed in build 105 (section 7): a push-management request no longer holds the direct path back.
 5. **A navigation in flight when the direct path is lost** ends as a failed load, and Retry loads over the public backend. Should the shell reload once by itself?
 
 ### 「仅直连和中继」 and Action Button takes

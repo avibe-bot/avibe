@@ -578,6 +578,35 @@ final class DirectRendezvousTests: XCTestCase {
         )
     }
 
+    func testTheRequestCarriesWhatTheReturnsFromMemoryConsistedOf() {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let row = DirectMemoryReturn(askedMs: 3, answeredMs: 1180, dialledMs: 95, carriedMs: 1184, word: .yes)
+        XCTAssertEqual(
+            row.json,
+            "{\"asked_ms\":3,\"answered_ms\":1180,\"dialled_ms\":95,\"carried_ms\":1184,\"word\":\"yes\"}"
+        )
+        // What did not happen is -1, and no number leaves the instance's bounds.
+        let odd = DirectMemoryReturn(askedMs: 2, answeredMs: -1, dialledMs: -7, carriedMs: 9_000_000, word: .answer)
+        XCTAssertEqual(
+            odd.json,
+            "{\"asked_ms\":2,\"answered_ms\":-1,\"dialled_ms\":-1,\"carried_ms\":600000,\"word\":\"answer\"}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, memoryReturns: [row.json, odd.json], listenerFaults: []),
+            head + ",\"memory_returns\":[" + row.json + "," + odd.json + "]}"
+        )
+        // The newest eight are kept, and a row recorded while a request was on its way stays.
+        let returns = DirectMemoryReturns()
+        for index in 0..<10 {
+            returns.record(DirectMemoryReturn(askedMs: index, answeredMs: 1, dialledMs: 1, carriedMs: 1, word: .yes))
+        }
+        let carried = returns.pending
+        XCTAssertEqual(carried.map(\.askedMs), Array(2..<10))
+        returns.record(odd)
+        returns.answered(carried)
+        XCTAssertEqual(returns.pending, [odd])
+    }
+
     // MARK: The listener's failures
 
     private func failure(
