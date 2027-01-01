@@ -62,6 +62,9 @@ async def test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
         await answer.wait()
         yield Done(assistant("answer"))
 
+    def seen_read():
+        return [row["text"] for name, row in published if name == "message.updated" and row.get("seen_read")]
+
     h = _Harness(engine, tmp_path, "avibe", [
         [Done(assistant("", calls=(ToolCallBlock(id="call_1", name="echo", arguments={}),)))], silent_at_first,
     ], tools=[FakeTool("echo", execute=tool)])
@@ -69,14 +72,14 @@ async def test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
     assert session in _standing(engine)
     running = asyncio.create_task(h.agent.handle_message(request))
     await asyncio.wait_for(in_tool.wait(), 5)
-    await _until(lambda: _eyes(engine, session) == ("Work", "read"))
+    await _until(lambda: seen_read() == ["Work"])
+    assert _eyes(engine, session) == ("Work", "read")
     await _steer(h, session, request, "While you are at it")
     assert _eyes(engine, session) == ("While you are at it", "waits")
     go_on.set()
     # The model has not said anything yet, and will not before it is told to.
-    await _until(lambda: _eyes(engine, session) == ("While you are at it", "read"))
-    await _until(lambda: [row["text"] for name, row in published if name == "message.updated" and row.get("seen_read")] == [
-        "Work", "While you are at it"])
+    await _until(lambda: seen_read() == ["Work", "While you are at it"])
+    assert _eyes(engine, session) == ("While you are at it", "read")
     answer.set()
     await asyncio.wait_for(running, 5)
 
