@@ -260,12 +260,22 @@ def test_gpt_searches_apart_on_its_own_source_so_that_it_keeps_what_it_found(tmp
     turn = freeze_turn_tools(config, evidence=evidence, spec_for=hosted_tool_spec, primary_source_id=openai.id, primary_model_id="gpt-6.3-astra")
     slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID and slot.enabled]
     assert [(slot.source_id, slot.preferred) for slot in slots] == runs
+    # With the model that would have searched itself; for other chats the Source keeps its light one.
+    assert [slot.model_id for slot in slots if slot.source_id == openai.id] == (["gpt-6.3-astra"] if runs[0][1] else ["gpt-6-luna"] if own_row else [])
     hop = hop_hosted_tools(turn, openai, "gpt-6.3-astra", evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
     assert hop == {"native": "unsupported", "replay": "unsupported"}
     # Others keep their own: what Claude finds comes back with its answer.
     claude = _source("src_claude0001", kind="api_key", vendor="anthropic", protocol="anthropic", models=("claude-opus-5-6",))
     other = hop_hosted_tools(turn, claude, "claude-opus-5-6", evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
     assert other["native"] == ("assumed" if prefers else "unsupported")
+
+
+def test_a_model_the_source_does_not_list_searches_with_the_light_one(tmp_path):
+    """A key serves models it does not list, but an executor runs only on a listed one."""
+    openai = _source("src_openai0001", kind="api_key", vendor="openai", protocol="openai_responses", models=("gpt-6-luna",))
+    turn = freeze_turn_tools(_config_with([openai]), evidence=_evidence(tmp_path), spec_for=hosted_tool_spec, primary_source_id=openai.id, primary_model_id="gpt-6.3-astra")
+    first = turn.executors["web_search"][0]
+    assert (first.source_id, first.model_id, first.preferred) == (openai.id, "gpt-6-luna", True)
 
 
 def test_gpt_keeps_its_own_search_when_nothing_else_can_search(tmp_path):

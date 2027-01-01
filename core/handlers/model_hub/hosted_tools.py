@@ -683,20 +683,25 @@ def _forgets_its_search(source: ModelHubSourceConfig, model_id: str, *, spec_for
 
 def _own_source_executor(
     candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None, *,
-    spec_for: SpecLookup,
+    evidence: HostedEvidence, spec_for: SpecLookup,
 ) -> Optional[ExecutorCandidate]:
     """The turn's own Source as its search executor, where its model cannot search itself or would forget what it found."""
 
-    if source_id is None or not _model_uses_own_source_google_search(primary_model_id):
+    if source_id is None or not primary_model_id or not _model_uses_own_source_google_search(primary_model_id):
         return None
     for candidate in candidates:
         if (
-            candidate.source.id == source_id
-            and candidate.kind == "model"
-            and (_antigravity(candidate.source) or _forgets_its_search(candidate.source, primary_model_id or "", spec_for=spec_for))
-            and (candidate.settings or {}).get("enabled", True)
+            candidate.source.id != source_id or candidate.kind != "model"
+            or not (candidate.settings or {}).get("enabled", True)
         ):
+            continue
+        if _antigravity(candidate.source):
             return candidate
+        if _forgets_its_search(candidate.source, primary_model_id, spec_for=spec_for):
+            # It searches with the model that would have searched. The light one brought an older version home as the
+            # newest in three of six searches, this one in none, and the chat can only repeat what it is given.
+            own = executor_candidate(candidate.source, primary_model_id, "web_search", evidence=evidence, spec_for=spec_for)
+            return candidate if own is None else replace(own, settings=candidate.settings)
     return None
 
 
@@ -715,12 +720,15 @@ def freeze_turn_tools(
     for tool in tools:
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
-            _own_source_executor(candidates, primary_source_id, primary_model_id, spec_for=spec_for)
+            _own_source_executor(candidates, primary_source_id, primary_model_id, evidence=evidence, spec_for=spec_for)
             if tool == "web_search" and prefer_native
             else None
         )
         if preferred is not None:
-            candidates = (preferred, *(candidate for candidate in candidates if candidate is not preferred))
+            candidates = (preferred, *(
+                candidate for candidate in candidates
+                if (candidate.source.id, candidate.kind) != (preferred.source.id, preferred.kind)
+            ))
         executors[tool] = tuple(
             ExecutorSlot(
                 candidate.source.id, candidate.model_id, identity_digest(candidate.source),

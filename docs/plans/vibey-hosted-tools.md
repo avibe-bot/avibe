@@ -321,7 +321,9 @@ The evidence store, its record and its owner are the capability model's §3. v2 
     their content. An agent goes on after a search, for it speaks by a tool, and GPT then took back what it had just
     said rightly, or searched again and again (nine of nine chats on a real relay, 2027-01-02). `web_search` is then
     the function, and the turn's own Source runs it first while "prefer the model's own search" is on, as an
-    Antigravity Source does (§6): the same provider and key, and the result stays in the conversation.
+    Antigravity Source does (§6), but with the turn's own model where the Source lists it: the light model brought an
+    older version home as the newest in three of six searches, the turn's model in none of six. The same provider and
+    key, and the result stays in the conversation.
 
   `replay` is `assumed` when `native` is, the protocol replays natively (`anthropic`, `openai_responses`), and no
   current negative `replay` evidence exists.
