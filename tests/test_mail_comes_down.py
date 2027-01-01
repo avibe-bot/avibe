@@ -487,6 +487,22 @@ def test_what_lies_half_here_goes_once_nobody_waits_for_it(down, small):
     assert not half.exists() and beside.read_bytes() == b"his"
 
 
+def test_a_row_that_nobody_can_read_ends_no_sweep(down, small):
+    """The files of a deleted letter go all the same, and what lies half there of the one that cannot be read stays."""
+    down.write(("film.mov", _data(5 * small)))
+    down.up.gives = [None, None, Answer.UNKNOWN]
+    down.run()
+    half, = down.files.glob("*/.coming-*")
+    gone = down.files / "01MAC7J3G0DELETEDLETTER000"
+    gone.mkdir()
+    _old(half), _old(gone)
+    engine = down.up.homes.services["Two"].engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_friend_work.update().filter_by(kind=mail_comes_down.AVIBES.kind).values(payload_json="no json"))
+    mail_files.sweep(engine)
+    assert half.exists() and not gone.exists()
+
+
 def test_days_that_end_within_a_piece_leave_nothing_half(down, small, monkeypatch):
     down.write(("film.mov", _data(5 * small)))
     lane, fetched = type(down), type(down)._fetched
