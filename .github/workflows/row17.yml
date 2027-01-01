@@ -281,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        must: ${{ fromJSON(contains(github.event.head_commit.message, '[key]') && '["key","off"]' || contains(github.event.head_commit.message, '[both]') && '["after","more"]' || contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
+        must: ${{ fromJSON(contains(github.event.head_commit.message, '[nocatalog]') && '["nocatalog"]' || contains(github.event.head_commit.message, '[key]') && '["key","off"]' || contains(github.event.head_commit.message, '[both]') && '["after","more"]' || contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -305,7 +305,7 @@ jobs:
             PYTHONDONTWRITEBYTECODE=1 python3 row17/words_more.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$W"; exit
           fi
           uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
-          case "${{ matrix.must }}" in key|off) PYTHONDONTWRITEBYTECODE=1 python3 row17/words_key_only.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"; exit;; esac
+          case "${{ matrix.must }}" in key|off|nocatalog) if [ "${{ matrix.must }}" = nocatalog ]; then echo "127.0.0.1 models.dev" | sudo tee -a /etc/hosts; curl -sS -m 5 https://models.dev/api.json -o /dev/null && exit 1; fi; PYTHONDONTWRITEBYTECODE=1 python3 row17/words_key_only.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"; exit;; esac
           PYTHONDONTWRITEBYTECODE=1 python3 row17/words_first.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
