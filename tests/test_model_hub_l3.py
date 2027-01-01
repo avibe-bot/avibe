@@ -2885,6 +2885,51 @@ def test_opencode_gateway_round_trips_aliased_tool_names(tmp_path: Path) -> None
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("backend,endpoint,final", [
+    ("codex", "responses", 400), ("claude", "messages", 424), ("opencode", "chat/completions", 424),
+])
+@pytest.mark.parametrize("locked", [True, False])
+def test_an_engine_that_was_given_up_is_said_at_once_and_nobody_asks_again(tmp_path, backend, endpoint, final, locked):
+    """Every client asked again for most of a minute, and then the chat named no way out."""
+    from core.agent_core.ai.errors import classify_http_error
+    from modules.agents.model_hub import refusal_fixed_in_models
+
+    async def exercise() -> None:
+        service = _service(tmp_path, sources=[_source("src_primary01", "Primary")])
+
+        async def fail_sync(_bindings) -> None:
+            raise RuntimeError("engine_quarantined")
+
+        async def engine_locked() -> bool:
+            return locked
+
+        service.adapter.sync_sources, service.adapter.engine_locked = fail_sync, engine_locked
+        gateway = ModelHubTurnGateway(service)
+        base_url, token = await gateway.endpoint(
+            backend, process_scope="/repo", turn_id="turn_locked", requested_model_id="shared-model",
+            resolved_model_id="shared-model", source_id="src_primary01",
+        )
+        body = {"input": "ping"} if endpoint == "responses" else {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 9}
+        try:
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                response = await client.post(
+                    f"{base_url}/v1/{endpoint}", json={"model": "shared-model", "stream": True, **body},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                status, text = response.status, await response.text()
+        finally:
+            await gateway.close()
+        key = "modelHub.launch.engine_locked" if locked else "modelHub.errors.engine_down"
+        assert status == (final if locked else 503) and json.loads(text)["error"]["message"] == i18n_t(key, "en")
+        heard = classify_http_error(status, text)  # As Vibey hears it.
+        assert heard.retryable is heard.continuable is (not locked)
+        if backend != "opencode":  # One process serves all its chats: the words above are what it says.
+            ending = gateway.correlation.terminal_projection("turn_locked", backend=backend)
+            assert refusal_fixed_in_models(outcome=ending) is locked
+
+    asyncio.run(exercise())
+
+
 def test_gateway_terminalizer_records_pre_observer_engine_down_before_return(
     tmp_path: Path,
 ) -> None:

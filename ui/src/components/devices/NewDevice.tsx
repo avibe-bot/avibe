@@ -264,10 +264,10 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
     <button type="button" onClick={onSignOut} className="text-[12px] text-muted underline-offset-2 hover:text-foreground hover:underline">{t('devices.guard.wait.signOut')}</button>
   );
   const failure = failed && <p role="alert" className="mt-4 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>;
-  // It changes by itself while nobody touches it: what it says now is read out.
+  // It changes by itself while nobody touches it, or he comes here from his own sign-out: what it says now is read out.
   const said = useRef<HTMLHeadingElement>(null);
   const over = state !== 'waiting' || !device;
-  const waited = useRef(!over);
+  const waited = useRef(!over || state === 'left');
   useEffect(() => {
     if (over && waited.current) said.current?.focus();
     waited.current = !over;

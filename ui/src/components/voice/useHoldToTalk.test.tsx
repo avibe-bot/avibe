@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useLayoutEffect, useRef } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { NATIVE_HOLD_GONE, nativeCaptureEndedError } from '../../lib/nativeVoiceCapture';
+import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
+import { nativeCaptureEndedError } from '../../lib/nativeCaptureEnd';
 import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
 import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
@@ -5119,6 +5120,35 @@ describe('plain release within 500 ms converts to a tap', () => {
       loadSpy.mockRestore();
     }
   });
+
+  it.each([[1_200, 'let go', 'mic-failed', 0], [300, 'let go', null, 1], [1_200, 'slides away', 'mic-failed', 0], [150, 'slides away', null, 0]] as const)(
+    'after %d ms he %s while the recording part is on its way: outcome %s, taps %d', async (ms, how, outcome, taps) => {
+      let arrive!: (runtime: voiceRuntimeLoader.VoiceRuntime) => void;
+      const runtime = await loadVoiceRuntime();
+      const loadSpy = vi.spyOn(voiceRuntimeLoader, 'loadVoiceRuntime')
+        .mockReturnValue(new Promise((resolve) => { arrive = resolve; }));
+      const loadedSpy = vi.spyOn(voiceRuntimeLoader, 'getLoadedVoiceRuntime').mockReturnValue(null);
+      try {
+        const el = await mount();
+        onTap.mockClear();
+        telemetry.emit.mockClear();
+        down(el);
+        await elapse(ms);
+        if (how === 'let go') up(el);
+        else move(el, 440);
+        expect([hold.phase, hold.outcome]).toEqual(['idle', outcome]);
+        const failures = telemetry.emit.mock.calls.filter(([event]) => event.entry === 'hold' && event.outcome === 'failed');
+        expect(failures).toHaveLength(outcome ? 1 : 0);
+        expect(onTap).toHaveBeenCalledTimes(taps);
+        // The part that comes now starts nothing for a finger that is gone.
+        arrive(runtime);
+        await flush();
+        expect([hold.phase, pipeline.takes.length]).toEqual(['idle', 0]);
+      } finally {
+        loadSpy.mockRestore();
+        loadedSpy.mockRestore();
+      }
+    });
 
   it('drives the pressing ring with CSS (zero per-frame React re-renders) and fires onRingStart once at ringDelayMs', async () => {
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame');

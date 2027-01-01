@@ -1047,6 +1047,8 @@ impl ResolvedVibeExecutable {
         let extra_keep = if self.publish_current_runtime_pointer() {
             #[cfg(target_os = "macos")]
             crate::terminal::install(bundle.install_root(), || self.login_path());
+            #[cfg(windows)]
+            crate::terminal::install(bundle.install_root());
             None
         } else {
             // Pointer publish failed (e.g. future schema_version 2 after downgrade,
@@ -3390,7 +3392,6 @@ mod tests {
     }
 
     /// A launcher of this shell's own Runtime, whose CLI is of the shell's version.
-    #[cfg(unix)]
     fn identified(executable: PathBuf) -> ResolvedVibeExecutable {
         ResolvedVibeExecutable {
             command: RuntimeCommand::installed(executable),
@@ -5110,6 +5111,144 @@ mod tests {
             .success());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    // The same boundary on Windows, with the two shells people open there.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_windows_terminal_finds_vibe_and_nothing_of_the_user_is_touched() {
+        use std::fs;
+
+        let Some(home) = env::var_os("AVIBE_TEST_DESKTOP_TERMINAL_HOME").map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("张 伟");
+            let windows = PathBuf::from(env::var_os("SystemRoot").unwrap());
+            let system = windows.join("System32");
+            let path = env::join_paths([
+                system.clone(),
+                system.join("WindowsPowerShell").join("v1.0"),
+                home.join("tools"),
+                home.join(r"AppData\Local\Microsoft\WindowsApps"),
+            ])
+            .unwrap();
+            fs::create_dir_all(home.join("tools")).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher::tests::a_new_windows_terminal_finds_vibe_and_nothing_of_the_user_is_touched",
+                ])
+                .env("AVIBE_TEST_DESKTOP_TERMINAL_HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("LOCALAPPDATA", home.join(r"AppData\Local"))
+                .env("PATH", path)
+                .env_remove("UV_TOOL_BIN_DIR")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+        let local = home.join(r"AppData\Local");
+        let app = local.join("bot.avibe.desktop");
+        let commands = local.join(r"Microsoft\WindowsApps");
+        let entry = commands.join("vibe.cmd");
+        let bundle = || PrivateRuntimeBundle::new(app.join("bundle"), app.join("runtime"));
+        let ready = |version: &str| {
+            let bundle = bundle();
+            let tree = bundle.trees_root().join(version).join("0123456789abcdef");
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join(".avibe-runtime.json"), "{}").unwrap();
+            let python = tree.join("python.cmd");
+            fs::write(&python, format!("@echo off\r\necho {version} %*\r\nexit /b 7\r\n")).unwrap();
+            let mut resolved = identified(python.clone());
+            resolved.cleanup = Some((bundle, tree.clone()));
+            resolved.pointer = Some(crate::trampoline::CurrentRuntimePointer::new(
+                version.into(),
+                "a".repeat(64),
+                tree.clone(),
+                python,
+                tree.join("node.exe"),
+                tree.join("npm-cli.js"),
+                app.join("backends"),
+            ));
+            resolved.prune_superseded_with_check(|_, _| Ok(Default::default()));
+        };
+        let shells = || {
+            [
+                ("cmd.exe", vec!["/D", "/C", "vibe remote login"]),
+                (
+                    "powershell.exe",
+                    vec![
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "vibe remote login; exit $LASTEXITCODE",
+                    ],
+                ),
+            ]
+            .map(|(shell, arguments)| Command::new(shell).args(arguments).current_dir(&home).output().unwrap())
+        };
+        let answers = |version: &str| {
+            for out in shells() {
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    format!("{version} -I -B -m vibe remote login"),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.status.code(), Some(7), "the command's own exit code comes through");
+            }
+        };
+
+        // Windows makes the folder. Where it is missing it is not on the PATH either.
+        ready("3.3.1");
+        assert!(!commands.exists());
+
+        fs::create_dir_all(&commands).unwrap();
+        ready("3.3.1");
+        answers("3.3.1");
+        let launcher = fs::read(&entry).unwrap();
+        ready("3.3.2");
+        assert_eq!(fs::read(&entry).unwrap(), launcher);
+        answers("3.3.2");
+
+        // The app's folder is gone without its uninstaller: one plain sentence with the ways on.
+        fs::remove_file(app.join("current-runtime.json")).unwrap();
+        for out in shells() {
+            let message = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(
+                message.contains("reinstall Avibe Desktop") && message.contains(r"WindowsApps\vibe.cmd"),
+                "{message}"
+            );
+        }
+        ready("3.3.2");
+        answers("3.3.2");
+        bundle().remove_all().unwrap();
+        assert!(!entry.exists());
+
+        // Somebody else's file of that name stays, byte for byte, whatever Avibe does.
+        let foreign = b"@echo off\r\nrem mine\r\nexit /b 0\r\n";
+        fs::write(&entry, foreign).unwrap();
+        ready("3.3.2");
+        bundle().remove_all().unwrap();
+        assert_eq!(fs::read(&entry).unwrap(), foreign);
+        fs::remove_file(&entry).unwrap();
+
+        // Another vibe that a terminal finds, or that the install script has put into its own folder, goes first.
+        for other in [
+            home.join("tools").join("vibe.exe"),
+            home.join("tools").join("vibe.ps1"),
+            home.join(r".local\bin").join("vibe.exe"),
+        ] {
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, b"his own").unwrap();
+            ready("3.3.2");
+            assert!(!entry.exists(), "{}", other.display());
+            fs::remove_file(&other).unwrap();
+        }
+        ready("3.3.2");
+        answers("3.3.2");
     }
 
     // The bundled launcher already publishes the pointer at readiness. Exercise

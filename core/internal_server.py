@@ -35,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from typing import Any, Callable, Coroutine, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
@@ -64,6 +64,29 @@ _RESET_CARD_REQUEST_MAX_BYTES = 1024
 _FAST_CLI_REQUEST_MAX_BYTES = 64 * 1024
 _COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
 _last_computer_use_runtime_log = 0.0
+
+
+async def _file_selection_until_disconnect(
+    request: Request, selection: Coroutine[Any, Any, dict[str, Any]],
+) -> dict[str, Any]:
+    # FastAPI can keep serving a disconnected request. Cancel the local waiter
+    # to revoke its lease while the Computer Use server waits for native cleanup.
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    action = asyncio.create_task(selection)
+    receiver = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((action, receiver), return_when=asyncio.FIRST_COMPLETED)
+        if action in done:
+            return action.result()
+        raise HTTPException(status_code=499, detail="Computer Use caller disconnected")
+    finally:
+        receiver.cancel()
+        if not action.done():
+            action.cancel()
+        await asyncio.gather(action, receiver, return_exceptions=True)
 
 
 async def _computer_use_runtime_unavailable_response(*, include_dispatched: bool = False) -> JSONResponse:
@@ -345,7 +368,8 @@ def create_app(
         ComputerScriptSessionError,
         ComputerScriptSessionManager,
     )
-    from core.computer_cli import DIALOG_WAIT_TOOL
+    from core.computer_cli import DIALOG_WAIT_TOOL, FILE_SELECTION_READBACK_TOOL
+    from core.computer_file_selection import SELECT_FILE, FileSelection
     from core.computer_script_interactions import (
         MAX_INTERACTION_REQUEST_BYTES,
         MAX_MESSAGE_BYTES,
@@ -440,7 +464,7 @@ def create_app(
                     pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-                and arguments.get("action") in {"chat_stream", "voice_turn"}):
+                and arguments.get("action") in {"chat_stream", "voice_turn", "speech_stream"}):
             async def device_stream():
                 # One request owns all work. Backpressure is bounded and closing
                 # the response cancels the same host operation as ordinary IPC.
@@ -1208,7 +1232,7 @@ def create_app(
     @app.get("/internal/desktop/capabilities")
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
-            COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
+            COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_FILE_PICKER_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
             COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
@@ -1221,6 +1245,7 @@ def create_app(
         # gates discovery and every request independently of the daemon cycle.
         if sys.platform == "darwin":
             result["computer_use_desktop_profile"] = COMPUTER_USE_DESKTOP_PROFILE
+            result["computer_use_file_picker_profile"] = COMPUTER_USE_FILE_PICKER_PROFILE
         if os.name == "nt":
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
@@ -1312,13 +1337,29 @@ def create_app(
                 )
             controller.computer_use_server = computer_server
 
-        result = await computer_server.call_tool(
-            tool,
-            {
-                **arguments,
-                "session": admission.session_id,
-            },
-        )
+        forwarded = {**arguments, "session": admission.session_id}
+        if tool == SELECT_FILE:
+            def turn_is_live() -> bool:
+                current, _ = manager.begin_computer_use_request(admission.session_id)
+                return (
+                    current is not None and current.turn is admission.turn
+                    and current.logical_turn_id == admission.logical_turn_id
+                )
+
+            operation = FileSelection(admission.session_id, admission.logical_turn_id, turn_is_live)
+
+            def turn_done(_task: asyncio.Task[Any]) -> None:
+                operation.revoke()
+
+            admission.turn.task.add_done_callback(turn_done)
+            try:
+                result = await _file_selection_until_disconnect(
+                    request, computer_server.select_file(forwarded, operation),
+                )
+            finally:
+                admission.turn.task.remove_done_callback(turn_done)
+        else:
+            result = await computer_server.call_tool(tool, forwarded)
         try:
             await computer_script_interactions.notice_cli_dialog(
                 admission, computer_server, result, arguments,
@@ -1480,13 +1521,15 @@ def create_app(
                 )
             controller.computer_use_server = computer_server
 
-        if tool == DIALOG_WAIT_TOOL:
+        if tool in {DIALOG_WAIT_TOOL, FILE_SELECTION_READBACK_TOOL}:
             from core.computer_script_handles import ComputerScriptHandleError
 
             try:
-                result = await computer_script_interactions.wait_for_dialog(
-                    connection_token, computer_server, forwarded, descriptor,
+                interaction = (
+                    computer_script_interactions.wait_for_dialog if tool == DIALOG_WAIT_TOOL
+                    else computer_script_interactions.file_selection_readback
                 )
+                result = await interaction(connection_token, computer_server, forwarded, descriptor)
             except ComputerScriptHandleError as exc:
                 return _computer_script_interaction_error(
                     ComputerScriptInteractionError(exc.code, status_code=400, params=exc.params)
@@ -1494,11 +1537,19 @@ def create_app(
             except (ComputerScriptSessionError, ComputerScriptInteractionError) as exc:
                 return _computer_script_interaction_error(exc)
         else:
-            result = await computer_server.call_tool(
-                tool,
-                forwarded,
-                handle_descriptor=descriptor,
-            )
+            if tool == SELECT_FILE:
+                try:
+                    result = await _file_selection_until_disconnect(
+                        request, computer_script_interactions.select_file(
+                            connection_token, computer_server, forwarded, descriptor,
+                        ),
+                    )
+                except (ComputerScriptSessionError, ComputerScriptInteractionError) as exc:
+                    return _computer_script_interaction_error(exc)
+            else:
+                result = await computer_server.call_tool(
+                    tool, forwarded, handle_descriptor=descriptor,
+                )
             try:
                 await computer_script_interactions.notice_dialog(
                     connection_token, computer_server, result, descriptor,
@@ -2022,6 +2073,13 @@ def create_app(
         from core.backend_failure_retry import retry_binding
 
         failure_retry = retry_binding(delivery)
+        hub = getattr(controller, "model_hub_service", None)
+        if failure_retry and failure_retry.get("manages") and delivery["state"] in ("reserved", "queued") and hub is not None:
+            # The Retry of somebody who has the one in Models is worth the same. Should it fail, the message says so itself.
+            try:
+                await hub.retry_locked_engine()
+            except Exception:
+                logger.warning("A Retry could not unlock the Model Hub engine", exc_info=True)
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import try_wake
 

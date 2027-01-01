@@ -25,9 +25,12 @@ export function keepNext(next: string): void {
 }
 
 export function wantedNext(): string {
-  const asked = new URLSearchParams(window.location.search).get('next');
+  const params = new URLSearchParams(window.location.search);
+  const asked = params.get('next');
   if (asked) return asked;
   try {
+    // He signed out here: who signs in next may be somebody else, and is not led to where he was going.
+    if (params.has('left')) window.sessionStorage.removeItem(NEXT_KEY);
     return window.sessionStorage.getItem(NEXT_KEY) ?? '/';
   } catch {
     return '/';

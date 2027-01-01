@@ -105,7 +105,7 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
       // is not pinned to the version clicked; a release offered since speaks instead), or nothing changed
       // and it did not finish. The shell takes a retry from then on.
       result: (install?.phase === 'failed' && !unreachableUpgraded) || (accepted && !followed && !changed)
-        ? { ok: false, target: install?.target ?? null }
+        ? { ok: false, target: install?.target ?? null, installFailure: install?.install_failure ?? null }
         : ((accepted && !followed) || unreachableUpgraded) && !offered
           ? { ok: true, target: snapshot.current }
           : null,

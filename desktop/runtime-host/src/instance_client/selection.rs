@@ -13,6 +13,18 @@ use super::{
 
 /// `vibe/ui_server.py::REMOTE_OAUTH_DEVICE_COOKIE_NAME`.
 const DEVICE_COOKIE: &str = "__Host-vibe_oauth_device";
+/// `vibe/remote_access.py::SESSION_COOKIE_NAME`.
+pub(super) const SESSION_COOKIE: &str = "__Host-vibe_remote_session";
+
+/// Two codes end the account's sign-in here (`Coordinator::request`), and only
+/// avibe.bot may say them. An instance, or what stands before it, can write
+/// anything into its answer.
+fn said_by_instance(error: ClientError) -> ClientError {
+    match error.code.as_str() {
+        "signed_out" | "account_changed" => ClientError::new("request_failed"),
+        _ => error,
+    }
+}
 
 /// What an instance says of a session this run kept (`Selection::recheck`).
 pub enum Recheck {
@@ -69,23 +81,26 @@ impl Selection {
     /// Starts a new sign-in to `instance` at `origin` (from `find`). `device`
     /// is what that instance knows this app by from one run to the next: a
     /// browser keeps this cookie by itself, this app keeps no instance's.
+    /// `ended` is the session the instance just refused, shown to it once more
+    /// as a browser would: an owner's sign-out of it may still have to end the
+    /// account's sign-in, and that is how the instance finds it.
     pub async fn begin(
         instance: Instance,
         origin: Url,
         device: Option<String>,
+        ended: Option<String>,
         state: &mut ClientState,
         transport: Arc<dyn Transport>,
         epoch: Epoch,
     ) -> Result<Self, ClientError> {
         let mut session = NativeSession::new(origin.clone(), transport);
-        if let Some(device) = device {
-            let cookie = cookie::Cookie::build((DEVICE_COOKIE, device))
-                .path("/")
-                .secure(true)
-                .http_only(true)
-                .build();
-            session.store_cookies(vec![cookie], &origin);
-        }
+        let cookies = [(DEVICE_COOKIE, device), (SESSION_COOKIE, ended)]
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let cookie = cookie::Cookie::build((name, value?));
+                Some(cookie.path("/").secure(true).http_only(true).build())
+            });
+        session.store_cookies(cookies.collect(), &origin);
         session.fence(epoch);
         let response = session.request(Method::GET, "/auth/login?next=/", None).await?;
         if !matches!(response.status, 302 | 303 | 307) {
@@ -195,7 +210,17 @@ impl Selection {
                 }
                 let response = self.session.request(Method::GET, callback.as_str(), None).await?;
                 if !response.success() && !matches!(response.status, 302 | 303) {
-                    return Err(response.error());
+                    if response.status == 403 {
+                        // So an instance refuses an account session its owner signed
+                        // out there, which avibe.bot may hear of a moment later. Only
+                        // avibe.bot says that the account's sign-in ended (`discover`
+                        // fails then): what stands in between can answer 403 as well.
+                        for seconds in [1, 2, 4] {
+                            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                            account.discover(state).await?;
+                        }
+                    }
+                    return Err(said_by_instance(response.error()));
                 }
                 if let Some(location) = response.headers.get(LOCATION) {
                     let next = self
@@ -228,7 +253,8 @@ impl Selection {
     }
 
     pub async fn readiness(&mut self, state: &ClientState) -> Result<(), ClientError> {
-        let session = successful_json(self.session.request(Method::GET, "/api/session", None).await?)?;
+        let session = successful_json(self.session.request(Method::GET, "/api/session", None).await?)
+            .map_err(said_by_instance)?;
         if session.get("instance_id").is_none() {
             return Err(ClientError::new("instance_upgrade_required"));
         }
@@ -250,7 +276,7 @@ impl Selection {
             return Recheck::Refused;
         }
         if !response.success() {
-            return Recheck::Unavailable(response.error());
+            return Recheck::Unavailable(said_by_instance(response.error()));
         }
         let Ok(session) = response.json() else {
             return Recheck::Unavailable(ClientError::new("invalid_response"));

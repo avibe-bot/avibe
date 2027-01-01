@@ -514,6 +514,15 @@ def definition_owner_session_id(metadata: Any) -> Optional[str]:
     return raw_owner.strip() or None
 
 
+def command_failure_policy(metadata: Any) -> str:
+    """What a failed command run does: ``agent`` reports each one, ``auto``, the default, a repeated one once.
+
+    A row that says nothing, or ``none`` as until 3.3.1, has the default: a Task had failed 620 times there and nobody
+    was told (2027-01-01). The row stays as it is, for an older Avibe."""
+    said = metadata.get("on_failure") if isinstance(metadata, dict) else None
+    return "agent" if str(said or "").strip().lower() == "agent" else "auto"
+
+
 def failure_owner_session_id(session_id: Any, session_policy: Any, metadata: Any) -> Optional[str]:
     """A success-only reserved Session never owns a definition's failure."""
     if session_policy in (None, "", "existing") and isinstance(session_id, str) and session_id.strip():
@@ -3072,6 +3081,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                                                             timezone=expected_timezone, live_due=None, notice=True)
                 if snapshot is not None:
                     metadata[COMMAND_SNAPSHOT_METADATA_KEY] = snapshot
+                    # Also of a Run whose command never begins: nothing else would say it then.
+                    metadata["on_failure"] = command_failure_policy(metadata)
                 else:
                     metadata.pop(COMMAND_SNAPSHOT_METADATA_KEY, None)
                 if (cron_due_at and suppress_scheduler_successor and values["source_kind"] == "scheduler"

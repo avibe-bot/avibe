@@ -635,16 +635,20 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+def _active_turn_query(session_id: str, *columns) -> Select[Any]:
+    # Match the unique partial index: there cannot be two owners to sort.
+    return select(*columns).where(session_turns.c.session_id == session_id, live_turn_predicate()).limit(1)
+
+
 @outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(session_turns)
-        .where(session_turns.c.session_id == session_id)
-        # Match the unique partial index: there cannot be two owners to sort.
-        .where(live_turn_predicate())
-        .limit(1),
-    )
+    return _one(conn, _active_turn_query(session_id, session_turns))
+
+
+@outside_read_family("turn_get")
+def active_turn_created_at(conn: Connection, session_id: str) -> str | None:
+    """The live owner's creation time without dispatch text and receipts."""
+    return conn.scalar(_active_turn_query(session_id, session_turns.c.created_at))
 
 
 #: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.
@@ -2054,7 +2058,7 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
-        elif (turn["backend"] == "claude" and receipt.get("restart_streak")
+        elif (turn["backend"] in ("claude", "opencode") and receipt.get("restart_streak")
               and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
             # The first bind after rotation owns a new wire input and writer.
             # A duplicate bind within that generation may not change either.
@@ -2085,7 +2089,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude", "opencode"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
@@ -3855,6 +3859,37 @@ def continuation_batch(
         delivery_payload(row) for row in outage_holds(conn, held_for) if row['session_id'] == sid]
     if not prefix or prefix[0]['id'] != head['id']:
         return []
+    return _continuation_group(conn, head, prefix)
+
+
+def answered_steer_boundaries(
+    conn: Connection, rows: list[dict[str, Any]],
+) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """A same-sender replay must not take a later continuation into its text.
+
+    Preview only: the actual claim still has to reach the FIFO head and prove it again.
+    """
+    prefix = None
+    checked = set()
+    for index, row in enumerate(rows):
+        carry = turn_carry(row) or {}
+        if not carry.get('answered_steer') or carry['source_turn_id'] in checked:
+            continue
+        checked.add(carry['source_turn_id'])
+        if not index:
+            continue
+        if prefix is None:
+            prefix = claimable_fifo_prefix(conn, row['session_id'])
+            if [p['id'] for p in prefix[:len(rows)]] != [r['id'] for r in rows]:
+                return
+        group = _continuation_group(conn, row, prefix[index:])
+        if group:
+            yield index, group
+
+
+def _continuation_group(conn, head, prefix):
+    sid = head['session_id']
+    origin = turn_carry(head)
     group = []
     authority = _delegated_authority_merge_identity(prefix[0]['metadata'])
     # A rewind or compaction after the input may have replaced it. Don't read
@@ -4018,7 +4053,7 @@ def carry_accepted_inputs(
             user_started = conn.execute(select(messages.c.author).where(messages.c.id == initial["message_id"])).scalar() == "user"
             if user_started:
                 reason = "failed_user"
-    ordinary = (provider_failed and not owns_outage_failure and not quota_owned
+    ordinary = (reason in ('failed', 'failed_user') and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
     last_response = None
@@ -4088,6 +4123,7 @@ def carry_accepted_inputs(
                 "snapshot_json": envelope[0],
                 "dispatch_text": str(envelope[1] or ""),
                 "run_ids": list(run_ids),
+                "callback_only": bool(prior.get('answered_steer') and continues_context(row)),
             })
             exhausted_runs.update({
                 run_id: {"input": original_id, "authority": admitted_authority(envelope[0])}
@@ -4098,13 +4134,15 @@ def carry_accepted_inputs(
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             metadata = _json_object(snapshot.get("metadata_json"))
             # What went on once as "go on" has been worked on. Whatever fails next, and however often, its text is not sent again.
-            retained = prior.get('context_input') if continues_context(row) else (
-                _carry_context(conn, turn, row, snapshot, metadata) if ordinary and run_ids and depth <= 3 else None)
+            continuing = continues_context(row)
+            retained = prior.get('context_input') if continuing else (
+                _carry_context(conn, turn, row, snapshot, metadata)
+                if ordinary and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
             # Keep the request with the response it preceded, even on a real
             # replay. A shared continuation fact is never the original request.
             keep_request = False
             if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
-                    and row['message_id'] and not continues_context(row)):
+                    and row['message_id'] and not continuing):
                 if last_response is None:
                     last_response = _last_carry_response(conn, turn)
                 if last_response:
@@ -4112,6 +4150,11 @@ def carry_accepted_inputs(
                         messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
                     ))
                     keep_request = seq is not None and seq < last_response
+            # A refusal may be about the last letter itself. Only continue earlier work.
+            if not provider_failed and not keep_request:
+                retained = None
+            # Carry this distinction through passing errors, not through a real replay after a checkpoint.
+            answered_steer = retained and (not provider_failed or (continuing and prior.get('answered_steer')))
             if own_words:
                 # They stand in the chat already. The copy is read, not shown.
                 snapshot["type"] = "agent_initiated"
@@ -4147,6 +4190,7 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
+                    **({'answered_steer': True} if answered_steer else {}),
                     **({'keep_request': True} if keep_request else {}),
                     **({'unread': True} if stopped else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,

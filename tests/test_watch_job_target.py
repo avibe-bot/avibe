@@ -788,6 +788,25 @@ def test_a_hand_over_that_loses_its_creation_check_to_a_concurrent_owner_returns
     assert watch_id == concurrent_id
 
 
+@pytest.mark.skipif(sys.platform not in ('linux', 'darwin'), reason='POSIX job Watch')
+async def test_job_watch_appends_one_survivor_line_only_on_completion(tmp_path: Path) -> None:
+    # The foreground renderer does not build the Watch follow-up or its accounting.
+    store = ManagedWatchStore()
+    host = _host(tmp_path, store)
+    job = await _start_job(host, tmp_path, 'sleep 15 & echo $! > child.pid; exit 7')
+    try:
+        watch_id = await host.hand_over(job)
+        assert (await host.wait(job, deadline_s=5)).exit_code == 7
+        pid = int((tmp_path / 'child.pid').read_text())
+        await _service(store)._commit_job_result_async(store.get_watch(watch_id))
+        (follow_up,) = _follow_ups(watch_id)
+        assert follow_up.prompt.endswith(f'Command exited with code 7\n\nStill running after this command: sleep (pid {pid}).')
+        assert _settled_row(watch_id)['metadata']['watch_target']['remaining_programs'] == ['sleep']
+        assert not _gone(pid)
+    finally:
+        await host.kill(job)
+
+
 @pytest.mark.parametrize(
     ("exit_code", "detail"),
     [(0, "normal"), (64, "error"), (75, "error"), (124, "error")],

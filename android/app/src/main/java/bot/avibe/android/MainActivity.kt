@@ -62,7 +62,7 @@ open class MainActivity : Activity() {
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
     private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
     private val webViewSupportNoticeKey by lazy {
-        webViewNoticeKey(runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+        webViewNoticeKey(webViewUserAgent())
     }
     private val initialPageColor get() = getColor(R.color.page_background)
 
@@ -117,6 +117,11 @@ open class MainActivity : Activity() {
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
+        // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
+        if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
+            showAccountUnavailable()
+            return
+        }
         if (!directFixture && !isolatedProcess) {
             if (!prepareLauncherStorage()) {
                 showAccountUnavailable()
@@ -409,6 +414,8 @@ open class MainActivity : Activity() {
         startActivityForResult(activity, COMPATIBILITY_ACTIVITY)
     }
 
+    private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
+
     private fun showAccountUnavailable() {
         screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
     }
@@ -489,6 +496,8 @@ open class MainActivity : Activity() {
     }
 
     private fun showAccountFromRuntime(fragment: String): Boolean {
+        // A second tap already on its way when the sheet opened asks for what is there. Older pages sign out on a refusal.
+        if (onboarding != null) return true
         if (account == null || selected == null || !isForeground) return false
         returnOrigin = activeOrigin?.url
         returnAccount = selected?.accountId

@@ -794,10 +794,14 @@ fn verify_windows_rollback_backup_with_command(
     };
     // Fail-closed Authenticode verification pinned to our publisher SimpleName +
     // code-signing EKU (no issuer/expiry/thumbprint pin so certificate rotation works).
+    // Preload Windows' own Security module by $PSHOME path to avoid PowerShell 5.1's
+    // slow module-analysis scan on machines with many modules; catch load failures so
+    // the signature check itself remains the sole verdict.
     // Exit 2 distinguishes a completed negative verification from a runtime/module
     // failure (exit 1 or other non-2 code), which means the signature could not be checked.
     let script = concat!(
         "$ErrorActionPreference='Stop';",
+        r#"try{Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"}catch{};"#,
         "function Verify-Pe([string]$p){",
         "$s=Get-AuthenticodeSignature -LiteralPath $p;",
         "if($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or $null -eq $s.SignerCertificate){exit 2};",

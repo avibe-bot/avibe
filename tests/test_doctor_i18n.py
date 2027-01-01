@@ -138,6 +138,21 @@ def test_desktop_terminal_path_uses_the_user_launcher_not_the_private_bin(monkey
     assert not any(item.get("copy_action") for item in cli._local_cli_installation_items(language=language))
 
 
+def test_on_windows_doctor_names_the_command_a_terminal_finds(monkeypatch, tmp_path):
+    root, commands = tmp_path / "runtime", tmp_path / "WindowsApps"
+    for folder in (root / "bin", commands):
+        folder.mkdir(parents=True)
+        (folder / "vibe.cmd").write_text("@echo off\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\nrem Avibe Desktop standalone launcher\n")
+        (folder / "vibe.cmd").chmod(0o755)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(root))
+    monkeypatch.setattr(cli.os, "get_exec_path", lambda: [str(root / "bin"), str(commands)])
+    items = cli._local_cli_installation_items()
+    assert [item["status"] for item in items] == ["pass"]
+    assert str(commands / "vibe.cmd") in items[0]["message"]
+
+
 def test_doctor_finite_vocabulary_has_one_projection_owner() -> None:
     assert set(cli.DOCTOR_DISPLAY_PROJECTIONS) == {
         "tunnel_state",

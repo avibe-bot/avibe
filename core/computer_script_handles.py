@@ -83,6 +83,7 @@ _WINDOW_HANDLE_TOOLS = frozenset(
         "drag",
         "set_value",
         "invoke_menu",
+        "select_file",
     }
 )
 

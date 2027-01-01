@@ -11,7 +11,7 @@ import { Switch } from '../ui/switch';
 import { AppSearchResultSection } from './search/AppSearchResults';
 import { SearchResultGroup } from './search/SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './search/useAppSearch';
-import { KeptList } from './todo/TodoTab';
+import { KeptListOnDemand } from './todo/LazyKeptList';
 import { useTodos } from './todo/TodosContext';
 
 // Mobile full-screen app + message-content search (ui/design:
@@ -160,7 +160,7 @@ export const SearchPage: React.FC = () => {
           />
           {t('workbench.search.includeArchived')}
         </label>
-        {showHint && showKept && <KeptList onFocusSearch={() => inputRef.current?.focus()} />}
+        {showHint && showKept && <KeptListOnDemand onFocusSearch={() => inputRef.current?.focus()} />}
         {showHint && !showKept && (
           <div className="px-2.5 py-12 text-center text-[13px] text-muted">
             {t('workbench.search.hint')}

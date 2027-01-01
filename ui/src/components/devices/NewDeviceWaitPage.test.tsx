@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '../../i18n';
+import { markSignedOut, signedOutHere } from '@/lib/signedOutHere';
 import { NewDeviceWaitPage } from './NewDeviceWaitPage';
 
 const apiFetch = vi.hoisted(() => vi.fn());
@@ -22,7 +23,7 @@ describe('a new device that waits', () => {
     stand = { state: 'waiting', device, until: Math.floor(Date.now() / 1000) + 86_400, known: true };
     apiFetch.mockReset().mockImplementation(async () => ({ ok: true, status: 200, json: async () => stand }));
   });
-  afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); markSignedOut(false); });
 
   it('says that it is new and who can let it in, and nothing about whose Avibe this is', async () => {
     render(<NewDeviceWaitPage />);
@@ -49,6 +50,34 @@ describe('a new device that waits', () => {
     render(<NewDeviceWaitPage />);
     expect(await screen.findByText('已确认，正在打开…')).toBeTruthy();
     expect(replaced).toHaveLength(1);
+  });
+
+  it('says that he signed out, and signs in again only when he presses', async () => {
+    vi.stubGlobal('location', { ...window.location, search: '?left', replace: (to: string) => replaced.push(to) });
+    markSignedOut(true);
+    stand = { remote: true, authenticated: false };
+    render(<NewDeviceWaitPage />);
+    const said = screen.getByRole('heading');
+    expect(said.textContent).toBe('这台设备已退出登录。');
+    expect(document.activeElement, 'it is read out').toBe(said);
+    await later();
+    expect(apiFetch.mock.calls.map(([path]) => path)).toEqual(['/api/session']);
+    expect(replaced).toEqual([]);
+    expect(signedOutHere()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '重新登录' }));
+    expect(replaced).toEqual(['/auth/login?next=%2F']);
+    expect(signedOutHere()).toBe(false);
+  });
+
+  it.each(['pageshow', 'focus'])('does not go on saying it where he is in again (%s)', async (event) => {
+    vi.stubGlobal('location', { ...window.location, search: '?left', replace: (to: string) => replaced.push(to) });
+    stand = { remote: true, authenticated: false };
+    render(<NewDeviceWaitPage />);
+    await later();
+    stand = { remote: true, authenticated: true };
+    act(() => { window.dispatchEvent(new Event(event)); });
+    await later();
+    expect(replaced).toEqual(['/']);
   });
 
   it.each([['refused', '这台设备没有获准进入这个 Avibe。', false], ['expired', '这个请求已过期，没有人确认。', true]])('stops at %s', async (state, words, again) => {

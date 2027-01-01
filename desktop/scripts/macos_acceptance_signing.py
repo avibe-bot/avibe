@@ -52,7 +52,7 @@ RESOURCES = {"icon.icns", "runtime/.keep", "runtime/runtime.zip", "runtime/runti
              *(f"{lang}.lproj/{f}.strings" for lang in ("en", "zh-Hans") for f in ("InfoPlist", "ServicesMenu"))}
 PROFILE_DIRS = {
     f"Contents/Resources/computer-use/{profile}"
-    for profile in ("legacy", "menu", "desktop-control")
+    for profile in ("legacy", "menu", "desktop-control", "file-picker")
 }
 PROFILE_FILES = {f"{directory}/{name}" for directory in PROFILE_DIRS for name in ("policy.yaml", "tools-v0.31.0.json")}
 APP_FILES = {MAIN, HELPER, "Contents/Info.plist", signing.EMBEDDED_PROFILE, "Contents/_CodeSignature/CodeResources",
@@ -162,6 +162,12 @@ def inspect_app(app: Path, version: str) -> None:
         # contain the legacy and menu pairs only.
         missing -= {
             f"Contents/Resources/computer-use/desktop-control/{name}"
+            for name in ("policy.yaml", "tools-v0.31.0.json")
+        }
+    if not any(path.startswith("Contents/Resources/computer-use/file-picker/") for path in seen):
+        # Older acceptance bundles predate the managed file picker pair.
+        missing -= {
+            f"Contents/Resources/computer-use/file-picker/{name}"
             for name in ("policy.yaml", "tools-v0.31.0.json")
         }
     if missing:

@@ -48,6 +48,9 @@ CALLER_CONTEXT_ENV_NAMES = frozenset(
 #: ``CALLER_CONTEXT_ENV_NAMES`` so older services never reject unknown caller_env keys.
 AVIBE_SPEECH_CALL_ENV = "AVIBE_SPEECH_CALL"
 
+#: In the environment of the OpenCode server Avibe starts, and so of each of its commands: where its plugin finds who calls.
+OPENCODE_CONTEXT_ENV = "AVIBE_OPENCODE_CALLER_CONTEXT_PATH"
+
 _RESOURCE_USER_CONTEXT_METADATA_KEY = "resource_user_context"
 
 
@@ -284,7 +287,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES and key not in {"AVIBE_DESKTOP_SHELL", AVIBE_SPEECH_CALL_ENV}
+        if key not in CALLER_CONTEXT_ENV_NAMES and key not in {"AVIBE_DESKTOP_SHELL", AVIBE_SPEECH_CALL_ENV, OPENCODE_CONTEXT_ENV}
     }
 
 

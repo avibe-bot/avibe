@@ -42,11 +42,6 @@ internal class PageStatusBar(
         if (installed && isCurrentDocument()) view.evaluateJavascript(OBSERVE_PALETTE, null)
     }
 
-    fun close() {
-        if (installed) WebViewCompat.removeWebMessageListener(view, PORT)
-        installed = false
-    }
-
     private companion object {
         const val PORT = "avibeStatusBarColor"
         val OBSERVE_PALETTE = """

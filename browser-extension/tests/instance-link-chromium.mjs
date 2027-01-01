@@ -102,6 +102,14 @@ async function verifyLink() {
     return popup;
   }
   let popup = await openPopup();
+  // "Done" closes its own window, sometimes before the click has reported back. What counts is that the window closes.
+  async function finish() {
+    const closed = popup.waitForEvent('close');
+    const clicked = popup.getByRole('button', { name: 'Done', exact: true }).click().catch((error) => error);
+    await closed.catch(async (error) => { throw await clicked ?? error; });
+    await clicked;
+    popup = await openPopup();
+  }
   await popup.getByRole('button', { name: 'Sign in to Avibe' }).click();
   await expect(popup.getByText('Local café')).toBeVisible();
   assert.equal((await control()).gets, 0, 'Directory browsing must not connect without confirmation');
@@ -154,10 +162,7 @@ async function verifyLink() {
     assert.equal((await control()).active.length, 0);
     if (clearsFailure) await expect(actionFailed()).toHaveCount(0);
     await capture?.();
-    const closed = popup.waitForEvent('close');
-    await popup.getByRole('button', { name: 'Done', exact: true }).click();
-    await closed;
-    popup = await openPopup();
+    await finish();
   }
   async function snapshot(hold) {
     return control({ snapshot: hold });
@@ -308,10 +313,7 @@ async function verifyLink() {
   await popup.reload();
   await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
   assert.equal((await control()).local_gets, startupStream, 'Service worker suspension must keep the existing instance stream');
-  const endedPopup = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Done', exact: true }).click();
-  await endedPopup;
-  popup = await openPopup();
+  await finish();
   const firstHold = await accept();
   if (evidence) await popup.screenshot({ path: join(evidence, 'encrypted-handover.png') });
   if (snapshotMode === '1') {
@@ -442,10 +444,7 @@ async function verifyLink() {
   const archivedHold = await accept(false);
   const replacementOffer = await control({ archive_and_offer: true });
   await expect(popup.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
-  const closedAfterArchive = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Done', exact: true }).click();
-  await closedAfterArchive;
-  popup = await openPopup();
+  await finish();
   const replacementHold = await accept(false);
   assert.notEqual(replacementHold, archivedHold);
   const afterArchive = await control();

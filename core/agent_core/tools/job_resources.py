@@ -105,6 +105,19 @@ class _Linux:
         self._headroom = 0
         self._members: set[int] = set()
 
+    def session_pids(self):
+        return (int(name) for name in os.listdir('/proc') if name.isdecimal())
+
+    def session_member(self, pid: int, session: int) -> tuple[bytes, str] | None:
+        # A command may use job control: include a different pgrp in this
+        # session for reporting only. Never widen the group used for Stop.
+        record = _read(f'/proc/{pid}/stat')
+        comm, rest = record.rsplit(b') ', 1)
+        fields = rest.split()
+        if fields[0] in (b'Z', b'X') or int(fields[3]) != session:
+            return None
+        return fields[19], comm.split(b'(', 1)[1].decode(errors='replace')
+
     def _candidates(self) -> tuple[set[int], bool]:
         # Avoid a host-wide sweep for each quiet group, even next to a build.
         # nr_last_pid is a hint only: a namespace wrap, churn or a periodic
@@ -220,22 +233,38 @@ class _Darwin:
             return None
         return bsd[30], bsd[31], bsd[32], bsd[33]
 
-    def sample(self, group: int, memory_limit: int, process_limit: int = 768) -> Usage:
+    def session_pids(self):
+        return self._list_pids(1, 0)[0]  # PROC_ALL_PIDS, only for the exit report
+
+    def session_member(self, pid: int, session: int) -> tuple[tuple[int, ...], str] | None:
         import ctypes
 
-        # PROC_PGRP_ONLY. No per-wrapper scan of the entire machine.
+        birth = self.identity(pid, os.getpgid(pid))
+        if birth is None or os.getsid(pid) != session:
+            return None
+        name = ctypes.create_string_buffer(64)
+        if self.lib.proc_name(pid, name, len(name)) <= 0:
+            return None
+        return birth, name.value.decode(errors='replace')
+
+    def _list_pids(self, kind: int, ident: int) -> tuple[list[int], bool]:
+        import ctypes
+
         while True:
             size = ctypes.sizeof(self.pids)
-            n = self.lib.proc_listpids(2, group, self.pids, size)
+            n = self.lib.proc_listpids(kind, ident, self.pids, size)
             if n <= 0:
                 raise OSError('proc_listpids failed')
             if n < size or size >= 1024 * 1024:
                 break
             self.pids = (ctypes.c_int * (2 * len(self.pids)))()
-        pids = self.pids[:n // 4]
+        return self.pids[:n // 4], n < size
+
+    def sample(self, group: int, memory_limit: int, process_limit: int = 768) -> Usage:
+        pids, complete = self._list_pids(2, group)  # PROC_PGRP_ONLY on the sampling path
         members = []
         largest = 0
-        complete = n < size and group in pids
+        complete = complete and group in pids
         for pid in set(pids):
             if pid <= 0 or pid == group:
                 continue
@@ -272,6 +301,34 @@ class GroupGuard:
                     and self.reader.identity(self.pid, self.pid) == self.birth)
         except (OSError, ValueError, IndexError):
             return False
+
+    def session_members(self, *, first_only: bool = False) -> dict[int, str]:
+        """Report-only snapshot while the wrapper still pins the session ID."""
+        if not self.owns_group():
+            return {}
+        members = {}
+        for pid in self.reader.session_pids():
+            if pid <= 0 or pid == self.pid:
+                continue
+            try:
+                if os.getsid(pid) != self.pid:
+                    continue
+                member = self.reader.session_member(pid, self.pid)
+                if member:
+                    if first_only:
+                        return {pid: member[1]}
+                    members[pid] = member
+            except (OSError, ValueError, IndexError):
+                continue
+        live = {}
+        for pid, (birth, _) in members.items():
+            try:
+                current = self.reader.session_member(pid, self.pid)
+                if current and current[0] == birth:
+                    live[pid] = current[1]
+            except (OSError, ValueError, IndexError):
+                continue
+        return live
 
     def check(self, *, force: bool = False) -> tuple[bool, str | None]:
         """Whether to keep watch, and the first limit exceeded in this sample."""

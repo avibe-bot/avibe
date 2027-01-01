@@ -83,6 +83,7 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
     conversation.host = Host()
     conversation.conversation_id, conversation.request_id = h.conversation.id, str(uuid4())
     conversation.session_mode, conversation.epoch_receipts, conversation.idle_link = True, False, False
+    conversation.speech_stream = False
     conversation._timing = lambda *_: None
 
     # Only audio encoding and firmware are doubles. The actual plugin collects,

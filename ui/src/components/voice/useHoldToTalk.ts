@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom';
 import { apiFetch } from '../../lib/apiFetch';
 import { beginBackgroundWorkPause } from '../../lib/backgroundWorkPause';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { getLoadedVoiceRealtimeStandby, loadVoiceRealtimeStandby } from '../../lib/voiceRealtimeStandbyLoader';
 import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
@@ -27,7 +28,7 @@ import {
   VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
-import { nativeCaptureEndReason } from '../../lib/nativeVoiceCapture';
+import { nativeCaptureEndReason } from '../../lib/nativeCaptureEnd';
 import {
   holdFollowed,
   holdMissReason,
@@ -1824,7 +1825,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }, () => {
       if (!mounted.current) return;
       if (pendingPress && press.current !== pendingPress) return;
-      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
       end('mic-failed');
     });
   }, [end, startTakeWithRuntime]);
@@ -1885,7 +1885,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       return;
     }
     if (!runtimeResult.ok) {
-      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
       end('mic-failed');
       return;
     }
@@ -2605,7 +2604,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (consent !== 'granted') return;
     if (!runtimeResult.ok) {
       detachIfOverSend();
-      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
       end('mic-failed');
       return;
     }
@@ -2834,13 +2832,23 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     );
   }, [setOver, toPhase]);
 
+  /** Held like a message while the recording part (voiceRuntimeLoader) was still on its way: nothing was recorded, and
+   *  that is said. As a tap it would open the keyboard, or a Bot's conversation, without a word. */
+  const heldForNothing = useCallback((current: NonNullable<typeof press.current>) => (
+    current.reached
+    && !getLoadedVoiceRuntime()
+    && availableRef.current !== false
+    && voiceConsentForPress() === 'granted'
+    && Date.now() - current.startedAt >= HOLD_MIN_TAKE_MS
+  ), []);
+
   const onPointerMove = useCallback((event: PointerAt) => {
     const current = press.current;
     if (!current || event.pointerId !== current.pointerId) return;
     const { slopPx, cancel, cancelPx, uncancelPx } = current.gesture;
     if (!take.current) {
       // Before the hold: moving gives the press back to the page.
-      if (phaseRef.current === 'pressing' && Math.hypot(event.clientX - current.x, event.clientY - current.y) > slopPx) end(null);
+      if (phaseRef.current === 'pressing' && Math.hypot(event.clientX - current.x, event.clientY - current.y) > slopPx) end(heldForNothing(current) ? 'mic-failed' : null);
       return;
     }
     if (take.current.ending !== 'none') return;
@@ -2856,7 +2864,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const nextArmed = armed.current ? distance > uncancelPx : distance > cancelPx;
     if (nextArmed === armed.current) return;
     applyOver(nextArmed ? (current.mouse ? 'away' : 'cancel') : 'home', take.current);
-  }, [applyOver, end]);
+  }, [applyOver, end, heldForNothing]);
 
   const onPointerUp = useCallback((event: PointerAt) => {
     const current = press.current;
@@ -2878,6 +2886,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ) {
         reportHold('hold_tap', null);
       }
+      if (heldForNothing(current)) {
+        end('mic-failed');
+        return;
+      }
       // Released before the hold: a tap, handled inside the gesture so it may focus.
       end(null);
       latest.current.onTap?.();
@@ -2890,7 +2902,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     else if (finalOver === 'lock') lockTake();
     else if (finalOver === 'edit') finishTake('edit');
     else finishTake('send', { plainRelease: true });
-  }, [end, finishTake, lockTake]);
+  }, [end, finishTake, heldForNothing, lockTake]);
 
   const onPointerCancel = useCallback((event: Pick<PointerAt, 'pointerId'>) => {
     if (press.current && event.pointerId === press.current.pointerId) systemTook();
@@ -3041,7 +3053,17 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // overlap the ~200 ms hold delay instead of waiting for hold recognition.
     // When the runtime is already loaded, invoke prewarmVoiceCapture() synchronously on the
     // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
-    if (availableRef.current === true && voiceConsentForPress() === 'granted') primeCloudToken();
+    if (availableRef.current === true && voiceConsentForPress() === 'granted') {
+      primeCloudToken();
+      const loadedStandby = getLoadedVoiceRealtimeStandby();
+      if (loadedStandby) {
+        loadedStandby.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+      } else {
+        void loadVoiceRealtimeStandby().then((mod) => {
+          mod.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+        }).catch(() => undefined);
+      }
+    }
     const loadedRuntime = getLoadedVoiceRuntime();
     if (loadedRuntime) {
       if (!appRecordsEveryTake()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);

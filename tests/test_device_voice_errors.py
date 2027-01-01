@@ -71,6 +71,15 @@ def diagnostics():
 async def test_voice_refusal_ends_old_board_turn_without_retry_or_audio(
     device_runtime, monkeypatch, cloud, action, frames, status, body, language, reason, message, retry,
 ):
+    from core.handlers.device_voice import handle_device_voice
+
+    async def old_wav_host(*args, **kwargs):
+        result = await handle_device_voice(*args, **kwargs)
+        result["payload"].pop("speech_stream", None)
+        return result
+
+    # Keep the old managed-host contract, including its voice-field compatibility retry.
+    monkeypatch.setattr("core.handlers.device_voice.handle_device_voice", old_wav_host)
     requests, replies = cloud
     device_runtime.controller.config.language = language
     if action == "speech":

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // WF-2V: cards read the real shared projection; no provider/price decisions in fixtures.
 import * as React from 'react';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeAll, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
@@ -9,6 +9,9 @@ import i18n from '@/i18n';
 import fixtures from '@/lib/hostedFetchActivity.fixture.json';
 import { hostedActivityFrom } from '@/lib/hostedActivity';
 import { HostedToolRow } from './HostedToolRow';
+import { LazyHostedToolRow } from './LazyHostedToolRow';
+
+beforeAll(async () => { await LazyHostedToolRow.preload(); });
 
 afterEach(cleanup);
 const show = (name: keyof typeof fixtures) => render(<I18nextProvider i18n={i18n.cloneInstance({ lng: 'zh' })}><HostedToolRow card={hostedActivityFrom(fixtures[name].activity)!} /></I18nextProvider>);

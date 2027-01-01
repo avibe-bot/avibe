@@ -5,7 +5,6 @@ import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
-import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -49,7 +48,6 @@ internal class NativeBridge(
         .put("shellVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         .put("capabilities", capabilities)
         .apply { instanceName?.let { put("instance", JSONObject().put("name", it)) } }
-    private var script: ScriptHandler? = null
     private var installed = false
     private var compatibilitySource: String? = null
     private var compatibilityDocument: String? = null
@@ -77,7 +75,7 @@ internal class NativeBridge(
             return true
         }
         try {
-            script = WebViewCompat.addDocumentStartJavaScript(webView, javascript.replace("__AVIBE_DOCUMENT__", "null"), origins)
+            WebViewCompat.addDocumentStartJavaScript(webView, javascript.replace("__AVIBE_DOCUMENT__", "null"), origins)
         } catch (_: UnsupportedOperationException) {
             WebViewCompat.removeWebMessageListener(webView, PORT)
             return false
@@ -120,10 +118,8 @@ internal class NativeBridge(
         emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
     }
 
+    /** The view is destroyed next and takes its script and listener along; see [MobileOnboardingView.close]. */
     fun close() {
-        script?.remove()
-        if (installed) WebViewCompat.removeWebMessageListener(webView, PORT)
-        script = null
         installed = false
         compatibilitySource = null
         clearDocument()
@@ -220,7 +216,6 @@ internal class NativeBridge(
             when {
                 showAccount == null -> unsupported()
                 !valid -> error("invalid_argument", "Invalid account presentation parameters.")
-                !isForegroundInstance() -> inactive()
                 showAccount(when {
                     instances -> "sheet-instances"
                     params.opt("start") == "account" -> "sheet-account"

@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 
 from config import paths
+from core.caller_context import OPENCODE_CONTEXT_ENV
 from core.folder_health import FolderTimeout, read_folder
 
 try:  # POSIX-only; the PTY + tmux terminal is not supported on native Windows.
@@ -766,6 +767,8 @@ def _spawn_env() -> dict[str, str]:
     # TMUX/TMUX_PANE itself inside the persistent panes it creates.
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
+    # A service an Agent on OpenCode has started again can have it from there: this terminal is the user's.
+    env.pop(OPENCODE_CONTEXT_ENV, None)
     # macOS lacks a C.UTF-8 locale; fall back to one that exists there so inner
     # programs don't warn on startup. Only override a missing/C/POSIX locale — a
     # real UTF-8 locale inherited from the user is kept as-is.

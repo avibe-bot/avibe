@@ -11,7 +11,11 @@ from fastapi.testclient import TestClient
 import pytest
 
 from core import internal_server
-from core.computer_use import COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256, ComputerUseStatus
+from core.computer_use import (
+    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+    COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256,
+    ComputerUseStatus,
+)
 from vibe import desktop_runtime, internal_client, ui_server
 from vibe.ui_server import app
 from tests.ui_server_test_helpers import csrf_headers
@@ -40,6 +44,7 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_pl
     expected = {"computer_use_schema": 1, "computer_use_tool_profile": "session-display-v1", "controller_id": "controller-test"}
     if sys_platform == "darwin":
         expected["computer_use_desktop_profile"] = "mac-desktop-control-v2"
+        expected["computer_use_file_picker_profile"] = "mac-file-picker-v1"
     if sys_platform == "win32":
         expected["computer_use_windows_schema"] = windows_schema
         if windows_schema == 1:
@@ -132,6 +137,7 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
     }
 
 
+@pytest.mark.parametrize("picker_marker", [None, "mac-file-picker-v1"])
 @pytest.mark.parametrize(
     ("snapshot_sha256", "expected"),
     [
@@ -143,21 +149,30 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
             COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
             {"supported": True, "available": True, "reason": None},
         ),
+        (COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256, None),
         (None, {"supported": True, "available": False, "reason": "desktop_profile_unavailable"}),
     ],
 )
-def test_desktop_setting_availability_rejects_an_older_ready_snapshot(
+def test_desktop_setting_availability_requires_an_approved_ready_snapshot(
     monkeypatch,
     snapshot_sha256,
     expected,
+    picker_marker,
 ) -> None:
     monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
-        return {"computer_use_desktop_profile": "mac-desktop-control-v2"}
+        payload = {"computer_use_desktop_profile": "mac-desktop-control-v2"}
+        if picker_marker is not None:
+            payload["computer_use_file_picker_profile"] = picker_marker
+        return payload
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    if snapshot_sha256 == COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256:
+        available = picker_marker == "mac-file-picker-v1"
+        expected = {"supported": True, "available": available,
+                    "reason": None if available else "desktop_profile_unavailable"}
     state = (
         None
         if snapshot_sha256 is None

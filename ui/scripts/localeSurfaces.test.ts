@@ -92,6 +92,7 @@ describe('the copy each surface holds', () => {
       apps: [],
       update: [],
       pet: [],
+      hosted: [],
       inbox: [],
       projects: [],
       sidebar: [],

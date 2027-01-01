@@ -1535,6 +1535,9 @@ scenarios:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_remote_update_popup_requires_recovery_acknowledgement_and_fresh_request
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_popup_delayed_native_work_cannot_show_after_source_retirement
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_recovery_finalization_retires_an_approved_loading_remote_popup
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed
   - id: AUTH-SETUP-177
     name: Remote and embedded documents gain no Desktop local capability or account credentials
     status: gap
@@ -2178,4 +2181,18 @@ scenarios:
       is checked in tests/test_device_passkeys.py.
     supporting_tests:
       - tests/test_device_passkeys.py
+  - id: AUTH-SETUP-974
+    name: Signing out in the page leads nobody back in, here or with the same sign-in at avibe.bot
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_sign_out_scenario.py::test_signing_out_in_the_page_leads_nobody_back_in
+    reason: >-
+      A browser goes through the real login, callback and logout routes over the real store, with the reference in the
+      claims of the exchange, and the real worker sends what is queued. Only avibe.bot's answers are fixtures.
+    supporting_tests:
+      - tests/test_known_devices.py
+      - tests/test_device_account_signout.py
 next_priority: []

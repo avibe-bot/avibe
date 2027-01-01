@@ -2,6 +2,14 @@
 # Only the app installation directory is copied/swapped; user/Runtime data is outside it.
 param([string]$Request)
 $ErrorActionPreference = 'Stop'
+# Preload Windows PowerShell's own core modules by $PSHOME path to avoid slow
+# command-discovery scans on machines with many modules. A failed preload is
+# non-fatal so updates and rollbacks still fall back to normal module resolution.
+foreach ($avibePsModule in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security')) {
+    try {
+        Import-Module -Name "$PSHOME\Modules\$avibePsModule\$avibePsModule.psd1"
+    } catch { }
+}
 
 function ConvertFrom-AvibeVerbatimPath([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return $Path }

@@ -45,7 +45,9 @@ def _node(path, kind, *, optional=False):
 
 
 def _file_stamp(info):
-    return None if info is None else (_id(info), info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    """What a file's path and its open handle both say of it. On Windows they do not agree about st_ctime: one gives the birth of
+    the file, the other its last change. There the file's identity, which a pinned file keeps, and its content stand for it."""
+    return None if info is None else (_id(info), info.st_mtime_ns, 0 if os.name == "nt" else info.st_ctime_ns, info.st_size)
 
 
 @dataclass(frozen=True, repr=False)

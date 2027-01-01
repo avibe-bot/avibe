@@ -335,7 +335,12 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": reason,
         }
-    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
+    from core.computer_use import COMPUTER_USE_FILE_PICKER_PROFILE, COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256
+
+    approved = {profile[1]}
+    if host == "macos" and capabilities.get("computer_use_file_picker_profile") == COMPUTER_USE_FILE_PICKER_PROFILE:
+        approved.add(COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256)
+    if status.state is None or status.state.tool_snapshot.sha256 not in approved:
         return {
             "supported": True,
             "available": False,
@@ -4637,6 +4642,14 @@ class _DirectIngressLiveHostMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] in {"http", "websocket"} and scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None:
+            if scope["type"] == "http" and scope.get("method", "GET") not in {"GET", "HEAD", "OPTIONS"}:
+                # Count arrival, not authorization or the route's eventual result.
+                with suppress(Exception):
+                    from vibe.direct_rendezvous import rendezvous
+
+                    ua = next((v for k, v in scope.get("headers") or () if k == b"user-agent"), b"")
+                    client = direct_path_use.client_from_user_agent(ua.decode("latin-1")) or "web"
+                    rendezvous.note_write(scope[DIRECT_INGRESS_SCOPE_KEY]["peer"], client)
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
             if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":
@@ -10171,6 +10184,7 @@ def direct_rendezvous():
             except (OSError, SQLAlchemyError):
                 pass  # Optional diagnostic; don't deny an otherwise valid offer.
         result = rendezvous_state.rendezvous.offer(
+            direct_ingress=_is_direct_ingress_request(),
             session=registered_session, session_kind=session_kind,
             # Asked for by the App that keeps its transport key (the contract's
             # "Lasting admission"). The identity is what its renewal will ask about.
@@ -10188,6 +10202,7 @@ def direct_rendezvous():
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_dial_faults(payload.get("dial_faults"))
+    rendezvous_state.log_request_faults(payload.get("request_faults"))
     rendezvous_state.log_memory_returns(payload.get("memory_returns"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
@@ -10256,6 +10271,9 @@ def direct_confirm():
         response.status_code = 503
     else:
         response = jsonify({"current": current})
+        if current:
+            with suppress(Exception):
+                rendezvous_state.rendezvous.note_public_yes()
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -10959,13 +10977,13 @@ def _device_viewer():
 
 
 def _device_issuer_scope(viewer):
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
     from vibe.remote_access import device_binding
     binding, _, _, caller = viewer
     config = _load_remote_access_config()
     if config and (binding == device_binding(config) or (not binding and not caller)):
-        return pairing_epoch(config)
-    return None
+        return credential_scope(config)
+    return None, None
 
 
 def _device_owner_scope(viewer):
@@ -11508,7 +11526,7 @@ async def device_list():
             now = int(time.time())
             snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity,
                                            **storage)
-            sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, viewer[2], now)
+            sign_outs = recent(conn, _device_issuer_scope(viewer)[0] or binding, subject, viewer[2], now)
             guard_fields.update(_devices_waiting(conn, viewer, scope[1]))
             return *snap, sign_outs, viewer[2]
 
@@ -11904,7 +11922,7 @@ def device_sign_out(device_id=None):
     if device_id == 'host':
         return jsonify({'error': 'host_has_no_session'}), 400
     ensure_sqlite_state()
-    issuer_scope = _device_issuer_scope(viewer)
+    issuer_scope, proof_generation = _device_issuer_scope(viewer)
     host_epoch = issuer_scope if binding and not caller else None
     try:
         context = _request_authorization_context()
@@ -11918,6 +11936,7 @@ def device_sign_out(device_id=None):
                                       retired_channel_devices=retired_channel_devices, **selection,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
+                                      proof_generation=proof_generation,
                                       # Only the real owner's action (or this computer): never a
                                       # maintenance admin's, which has the owner role but not the source.
                                       by_owner=delegate)
@@ -12751,6 +12770,7 @@ def _cloud_token_response(result: dict[str, Any]):
 def remote_access_logout():
     from storage import device_proofs
     from vibe import remote_access
+    from vibe.account_session_revoke import credential_scope
 
     config = _load_remote_access_config()
     # Desktop can retire an obsolete path without the user signing out.
@@ -12775,16 +12795,20 @@ def remote_access_logout():
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
+    body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
+        # Asked for by the person in the page: who opens this browser next is not in with one press. An app
+        # that only ends its own session here says nothing of the account.
+        account = not keep and body.get("account") is True
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
-            identity, logout=not keep, proof=proof,
+            identity, logout=not keep, account=account, proof=proof,
+            proof_generation=credential_scope(config)[1] if account else None,
         )
     elif proof:
         device_proofs.forget_cookie(proof)
     if signed_in:
-        body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
         endpoint = body.get("endpoint")
         try:

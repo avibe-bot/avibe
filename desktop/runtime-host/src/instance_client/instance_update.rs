@@ -57,6 +57,10 @@ pub struct Receipt {
     /// An install only: the version the instance ran when it was sent (a
     /// validated version, from the snapshot); null otherwise or when unknown.
     pub installed_from: Option<String>,
+    /// A failed install only, where the instance says why (`install_failure`).
+    /// Absent otherwise, and from an instance that does not say it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_failure: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -354,6 +358,20 @@ pub(crate) fn error_code(value: Option<&str>) -> String {
         .to_owned()
 }
 
+/// Why `/api/upgrade` did not install, as the instance names it. Unlike the
+/// codes above it is not a closed list: an instance newer than this app may name
+/// a cause the app has no words for, and the page then says what it says for an
+/// unknown one. It has to be a name, so that none of the instance's text passes.
+pub(crate) fn install_failure(reply: &Value) -> Option<String> {
+    let named = |code: &&str| {
+        (1..=64).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    reply["install_failure"].as_str().filter(named).map(str::to_owned)
+}
+
 fn invalid() -> ClientError {
     ClientError::new("invalid_response")
 }
@@ -601,6 +619,7 @@ mod tests {
                 updated_at: "2026-11-20T07:00:00Z".into(),
                 following: true,
                 installed_from: Some("3.2.7".into()),
+                install_failure: None,
             }),
             request_seen: true,
             ..InstanceUpdate::loading("one".into())

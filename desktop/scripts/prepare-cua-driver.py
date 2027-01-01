@@ -37,6 +37,8 @@ TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-v0.31.0.json"
 WINDOWS_TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-windows-v0.31.0.json"
 DESKTOP_CONTROL_POLICY = ROOT / "cua-driver" / "desktop-control" / "policy.yaml"
 DESKTOP_CONTROL_SNAPSHOT = ROOT / "cua-driver" / "desktop-control" / "tools-v0.31.0.json"
+FILE_PICKER_POLICY = ROOT / "cua-driver" / "file-picker" / "policy.yaml"
+FILE_PICKER_SNAPSHOT = ROOT / "cua-driver" / "file-picker" / "tools-v0.31.0.json"
 WINDOWS_DESKTOP_CONTROL_POLICY = ROOT / "cua-driver" / "desktop-control" / "policy-windows.yaml"
 WINDOWS_DESKTOP_CONTROL_SNAPSHOT = (
     ROOT / "cua-driver" / "desktop-control" / "tools-windows-v0.31.0.json"
@@ -45,6 +47,12 @@ WINDOWS_DESKTOP_CONTROL_SNAPSHOT = (
 # advertise the current profile. Bytes are frozen: these digests are what the
 # released Runtimes approve, so a change here can never be compatible.
 RELEASED_PROFILE_ASSETS = (
+    (
+        DESKTOP_CONTROL_POLICY,
+        "025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9",
+        DESKTOP_CONTROL_SNAPSHOT,
+        "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8",
+    ),
     (
         ROOT / "cua-driver" / "legacy" / "policy.yaml",
         "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b",
@@ -188,6 +196,7 @@ def load_manifest(path: Path = SOURCES) -> dict:
     load_windows_snapshot(payload)
     verify_released_profile_assets()
     verify_desktop_control_assets(macos.get("desktop_control_profile"))
+    verify_file_picker_assets(macos.get("file_picker_profile"))
     verify_windows_desktop_control_assets(driver["windows"].get("desktop_control_profile"))
     return payload
 
@@ -203,6 +212,21 @@ def verify_desktop_control_assets(profile: dict | None) -> None:
     verify_managed_policy_surface(
         policy_path=DESKTOP_CONTROL_POLICY, snapshot_path=DESKTOP_CONTROL_SNAPSHOT
     )
+
+
+def verify_file_picker_assets(profile: dict | None) -> None:
+    if profile != {
+        "policy": "file-picker/policy.yaml",
+        "policy_sha256": digest(FILE_PICKER_POLICY),
+        "tool_snapshot": "file-picker/tools-v0.31.0.json",
+        "tool_snapshot_sha256": digest(FILE_PICKER_SNAPSHOT),
+    }:
+        raise ValueError("invalid macOS file picker profile assets")
+    verify_managed_policy_surface(policy_path=FILE_PICKER_POLICY, snapshot_path=FILE_PICKER_SNAPSHOT)
+    existing = json.loads(DESKTOP_CONTROL_SNAPSHOT.read_text(encoding="utf-8"))["tools"]
+    current = json.loads(FILE_PICKER_SNAPSHOT.read_text(encoding="utf-8"))["tools"]
+    if [tool for tool in current if tool["name"] != "select_file"] != existing:
+        raise ValueError("macOS file picker profile changed the released desktop control inventory")
 
 
 def verify_windows_desktop_control_assets(profile: dict | None) -> None:
@@ -509,23 +533,28 @@ def verify_desktop_control_contract(binary: Path) -> None:
             "CUA_DRIVER_RS_UPDATE_CHECK": "false",
             "CUA_DRIVER_EMBEDDED": "1",
             "CUA_DRIVER_HOST_BUNDLE_ID": "bot.avibe.desktop",
-            "CUA_DRIVER_MANAGED_POLICY_FILE": str(DESKTOP_CONTROL_POLICY),
             "AVIBE_MAC_DESKTOP_CONTROL_POLICY": str(base / "unused-desktop-policy.json"),
         })
-        try:
-            metadata = subprocess.check_output(
-                [str(binary), "dump-docs", "--type", "mcp-wire"],
-                env=env, encoding="utf-8", timeout=30,
-            )
-            actual = json.loads(metadata)["tools"]
-            expected = json.loads(DESKTOP_CONTROL_SNAPSHOT.read_text(encoding="utf-8"))["tools"]
-            by_name = {tool["name"]: tool for tool in actual}
-            if len(by_name) != len(actual) or any(by_name.get(tool["name"]) != tool for tool in expected):
-                raise ValueError("tool definitions differ")
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            raise ValueError(
-                "patched Cua Driver hosted metadata does not match the macOS desktop control profile"
-            ) from exc
+        for policy, snapshot, picker in (
+            (DESKTOP_CONTROL_POLICY, DESKTOP_CONTROL_SNAPSHOT, False),
+            (FILE_PICKER_POLICY, FILE_PICKER_SNAPSHOT, True),
+        ):
+            env["CUA_DRIVER_MANAGED_POLICY_FILE"] = str(policy)
+            try:
+                metadata = subprocess.check_output(
+                    [str(binary), "dump-docs", "--type", "mcp-wire"],
+                    env=env, encoding="utf-8", timeout=30,
+                )
+                actual = json.loads(metadata)["tools"]
+                expected = json.loads(snapshot.read_text(encoding="utf-8"))["tools"]
+                by_name = {tool["name"]: tool for tool in actual}
+                if (len(by_name) != len(actual) or ("select_file" in by_name) != picker
+                        or any(by_name.get(tool["name"]) != tool for tool in expected)):
+                    raise ValueError("tool definitions differ")
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                raise ValueError(
+                    f"patched Cua Driver hosted metadata does not match {snapshot.parent.name}"
+                ) from exc
 
 
 def verify_windows_desktop_control_contract(binary: Path) -> None:

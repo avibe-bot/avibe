@@ -107,6 +107,15 @@ describe('the third way on the waiting page', () => {
   });
 });
 
+it('leads nobody to where the one who signed out here was going', async () => {
+  window.sessionStorage.setItem('avibe-new-device-next', '/chat/1');
+  window.history.replaceState(null, '', '/new-device/wait?left');
+  render(<NewDeviceWaitPage />);
+  fireEvent.click(await screen.findByRole('button', { name: '重新登录' }));
+  expect(went).toEqual(['/auth/login?next=%2F']);
+  expect(window.sessionStorage.getItem('avibe-new-device-next')).toBeNull();
+});
+
 describe('back from the page that asks for the key', () => {
   beforeEach(() => {
     window.sessionStorage.setItem('avibe-new-device-next', '/inbox');

@@ -454,3 +454,51 @@ def test_malformed_signatures_and_keys_are_refused(loader):
     for public in (b"", key.public[:-1], b"\x04" + key.public[1:], b"\x02" + b"\xff" * 32, b"\x02" + bytes(31) + b"\x05"):
         with pytest.raises(ValueError):
             loader.signature_valid(public, digest, signature)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there are no program layers on Windows")
+@pytest.mark.parametrize("program", ["7302-bbbbbbbbbbbb", "sealed", None])
+def test_the_program_of_the_service_is_read_from_the_entry_it_was_started_with(loader, monkeypatch, tmp_path, program):
+    from core import program_layer
+    from vibe import runtime
+
+    site = tmp_path / "site-packages"
+    root = {"sealed": site, None: tmp_path / "elsewhere"}.get(program, tmp_path / "program" / "layers" / str(program))
+    for directory in (site, root):
+        (directory / "vibe").mkdir(parents=True, exist_ok=True)
+        (directory / "vibe" / "service_main.py").write_text("print('runs', flush=True)\ninput()")
+    monkeypatch.setattr(loader, "_SITE", str(site))
+    monkeypatch.setattr(loader, "program_home", str(tmp_path / "program"))
+    monkeypatch.setattr(program_layer, "sealed_loader", lambda: loader)
+    service = subprocess.Popen(
+        [sys.executable, "-I", "-B", str(root / "vibe" / "service_main.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        # Linux shows an empty command line for an instant after a start; a service that speaks is past it.
+        assert service.stdout.readline().strip() == b"runs"
+        monkeypatch.setattr(runtime, "service_occupant_pid", lambda: service.pid)
+        assert runtime._program_of_the_service() == program
+        monkeypatch.setattr(runtime, "service_occupant_pid", lambda: None)
+        assert runtime._program_of_the_service() is None
+    finally:
+        service.communicate(b"\n")
+
+
+@pytest.mark.parametrize(("starting", "asks", "foreign"), [(None, "7302-bbbbbbbbbbbb", False), (None, None, True), ("7302-bbbbbbbbbbbb", None, False)])
+def test_in_the_instant_a_service_shows_no_command_line_its_starter_says_which_program_it_is(loader, monkeypatch, starting, asks, foreign):
+    """Whoever asks then has just started the service, as its own program or the one it names: any other start waits for a change to end."""
+
+    from core import program_layer
+    from vibe import runtime
+
+    just_started = SimpleNamespace(cmdline=lambda: [], environ=lambda: {loader.TRY_ENV: "7302-bbbbbbbbbbbb"})
+    monkeypatch.setattr(loader, "program_home", "/nowhere")
+    monkeypatch.setattr(loader, "active", asks)
+    monkeypatch.setattr(program_layer, "sealed_loader", lambda: loader)
+    monkeypatch.setattr(runtime.psutil, "Process", lambda _pid: just_started)
+    monkeypatch.setattr(runtime, "service_occupant_pid", lambda: 1)
+    monkeypatch.delenv(loader.TRY_ENV, raising=False)
+    if starting:
+        monkeypatch.setenv(loader.TRY_ENV, starting)
+    assert runtime._program_of_the_service() is None
+    assert runtime._ui_of_another_program(1) is foreign

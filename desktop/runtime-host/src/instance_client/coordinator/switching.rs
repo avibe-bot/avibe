@@ -217,6 +217,23 @@ impl Coordinator {
         }
     }
 
+    /// An opening that is not tried: the list tells it as a failed one, with its Retry.
+    pub(super) fn switch_refused(&self, owner: u64, instance_id: String, name: String) {
+        let state = {
+            let mut inner = self.inner.lock().expect("client state");
+            if self.presentation_owner() != owner {
+                return;
+            }
+            inner.begin_selection(instance_id, Some(name), false);
+            if let Some(progress) = inner.state.instance_switch.as_mut() {
+                progress.error_code = Some("instance_authorization_unavailable".into());
+            }
+            inner.state.revision += 1;
+            inner.state.clone()
+        };
+        self.view.changed(&state);
+    }
+
     pub(super) fn project_switch_result(&self, working: &mut Inner, epoch: &Epoch, error: Option<&ClientError>) {
         let inner = self.inner.lock().expect("client state");
         if epoch.check().is_err() {

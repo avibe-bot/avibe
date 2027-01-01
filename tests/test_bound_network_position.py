@@ -885,3 +885,101 @@ async def test_idle_terminal_closes_on_first_tick_and_host_terminal_stays_open(m
         for task, _, _ in both:
             task.cancel()
         await asyncio.gather(*(task for task, _, _ in both), return_exceptions=True)
+
+
+def test_setup_stream_anyio_cancel_during_monitor_teardown_does_not_leak_bare_cancelled_error(monkeypatch):
+    """Force the teardown ordering where an outer AnyIO CancelScope cancels
+    serve_setup_connection right after monitor.cancel() and before monitor wakes up."""
+    import anyio
+    from vibe import setup_network_stream
+
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(setup_network_stream, "position_snapshot", lambda: (None, None))
+
+    async def scenario():
+        with anyio.fail_after(2):
+            with anyio.CancelScope() as cs:
+                async def controlled_sleep(delay):
+                    if delay != setup_network_stream.CHECK_INTERVAL_SECONDS:
+                        return await orig_sleep(delay)
+                    fut = asyncio.get_running_loop().create_future()
+                    fut.add_done_callback(lambda _f: cs.cancel())
+                    await fut
+
+                monkeypatch.setattr(setup_network_stream.asyncio, "sleep", controlled_sleep)
+
+                async def app(_scope, _receive, send):
+                    await send({"type": "websocket.accept"})
+                    await orig_sleep(0)
+
+                await setup_network_stream.serve_setup_connection(
+                    app,
+                    {"type": "websocket"},
+                    lambda: orig_sleep(0),
+                    lambda _m: orig_sleep(0),
+                    lambda _cfg, _state: True,
+                )
+                assert cs.cancel_called
+                await anyio.sleep_forever()
+            assert cs.cancelled_caught
+
+    anyio.run(scenario)
+
+
+async def test_setup_stream_native_cancel_during_monitor_teardown_preserves_reason_and_drains_monitor(monkeypatch):
+    """An external Task.cancel(reason) arriving during monitor teardown must drain
+    monitor (even across an extra yield) and propagate the caller's exact reason."""
+    from vibe import setup_network_stream
+
+    orig_sleep = asyncio.sleep
+    orig_create_task = asyncio.create_task
+    monitor_ref = []
+    seen_args = []
+    drained_at_raise = []
+
+    monkeypatch.setattr(setup_network_stream, "position_snapshot", lambda: (None, None))
+
+    def capture_task(coro, *args, **kwargs):
+        task = orig_create_task(coro, *args, **kwargs)
+        monitor_ref.append(task)
+        return task
+
+    monkeypatch.setattr(setup_network_stream.asyncio, "create_task", capture_task)
+
+    async def worker():
+        owner = asyncio.current_task()
+
+        async def controlled_sleep(delay):
+            if delay != setup_network_stream.CHECK_INTERVAL_SECONDS:
+                return await orig_sleep(delay)
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(lambda _f: owner.cancel("caller-shutdown"))
+            try:
+                await fut
+            finally:
+                await orig_sleep(0)
+
+        monkeypatch.setattr(setup_network_stream.asyncio, "sleep", controlled_sleep)
+
+        async def app(_scope, _receive, send):
+            await send({"type": "websocket.accept"})
+            await orig_sleep(0)
+
+        try:
+            await setup_network_stream.serve_setup_connection(
+                app,
+                {"type": "websocket"},
+                lambda: orig_sleep(0),
+                lambda _m: orig_sleep(0),
+                lambda _cfg, _state: True,
+            )
+        except asyncio.CancelledError as exc:
+            seen_args.append(exc.args)
+            drained_at_raise.append(len(monitor_ref) == 1 and monitor_ref[0].done())
+            raise
+
+    task = orig_create_task(worker())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert seen_args == [("caller-shutdown",)]
+    assert drained_at_raise == [True]

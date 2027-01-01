@@ -132,6 +132,11 @@ for an install, `installed_from` (the version the instance ran when the
 install was accepted). The page no longer works either out from the receipt,
 the last answer and the time elapsed (`ui/src/desktop/instanceUpdateModel.ts`).
 
+A failed install also carries `install_failure`, the cause as the instance's
+`/api/upgrade` names it, so the section gives the same reason as the instance's
+own page. It is a name (lowercase letters, digits, `_`, at most 64), never text;
+anything else is dropped, and a missing or unknown name reads as before.
+
 The shell stops following a standalone install that evidently did not take:
 when the Runtime has answered on `installed_from`, with no `install` report of
 its own, five minutes after acceptance. The section then says the update did

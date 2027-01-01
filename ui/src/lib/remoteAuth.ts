@@ -4,6 +4,7 @@ import { forgetBootSession } from './bootSession';
 import { wipeLocalStore } from './localStore';
 import { isNativeShell, reportNativePageReloadReason } from './native';
 import { isIosDevice, isStandalonePwa } from './platform';
+import { noteSignedIn, SIGNED_OUT_PATH, signedOutHere } from './signedOutHere';
 
 export const REMOTE_AUTH_REQUIRED_EVENT = 'avibe.remote-auth-required';
 export const REMOTE_AUTH_STATE_EVENT = 'avibe.remote-auth-state';
@@ -64,6 +65,9 @@ export function remoteLoginPath(target: string): string {
   return `${REMOTE_LOGIN_PATH}?next=${encodeURIComponent(next)}`;
 }
 
+/** Where a page goes by itself once its session has ended: to the sign-in, but not for somebody who signed out here. */
+export const pathAfterSession = (target: string): string => (signedOutHere() ? SIGNED_OUT_PATH : remoteLoginPath(target));
+
 export function isSetupCheckBypassed(path: string): boolean {
   return SETUP_CHECK_BYPASS_PATHS.has(path);
 }
@@ -77,6 +81,7 @@ export async function checkRemoteAuthForPath<Session extends RemoteSession>(
   getSession: () => Promise<Session>,
 ): Promise<{ session: Session; loginRequired: boolean; checkSetup: boolean }> {
   const session = await getSession();
+  if (session.remote && session.authenticated) noteSignedIn();
   return {
     session,
     loginRequired: session.remote && !session.authenticated,
@@ -201,5 +206,5 @@ function beginRemoteAuthRecovery(): void {
   redirectingForRemoteAuth = true;
   const target = window.location.pathname + window.location.search;
   reportNativePageReloadReason('login_redirect');
-  window.location.assign(remoteLoginPath(target));
+  window.location.assign(pathAfterSession(target));
 }
