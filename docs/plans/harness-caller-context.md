@@ -41,6 +41,10 @@ table.
   `sessionID` from OpenCode and uses that binding to return
   `AVIBE_SESSION_ID`/`AVIBE_RUN_ID` to the shell subprocess. This avoids
   guessing from Avibe's many-to-one native session mappings.
+  OpenCode asks a plugin for `shell.env` since 1.1.50. On an older one no command
+  knows its chat (`tells_who_calls`), so its chats are answered by the final
+  message, and `vibe send` refuses there instead of passing for the user's
+  terminal. The same refusal meets a helper chat of OpenCode's own.
 
 ## CLI Semantics
 
