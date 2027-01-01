@@ -1612,6 +1612,31 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
 
 
+def test_windows_agent_isolates_the_full_arm_installer_regardless_of_smoke() -> None:
+    from scripts.ci_scenario_evidence import matrix_size
+
+    job = _jobs()["windows-agent"]
+    assert job["timeout-minutes"] == 20 and job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"] == {"include": [
+        {"os": "windows-latest", "suite": "agent"},
+        {"os": "windows-11-arm", "suite": "agent"},
+        {"os": "windows-11-arm", "suite": "installer"},
+    ]}
+    assert matrix_size(job) == 3  # scenario-evidence must expect the extra JUnit artifact
+    steps = job["steps"]
+    assert not any(step.get("continue-on-error") for step in steps)
+    installer = "tests/test_windows_install_release.py"
+    checks = [step for step in steps if "python -m pytest" in step.get("run", "")]
+    release, = [step for step in checks if installer in step["run"]]
+    assert release["if"] == "matrix.os == 'windows-latest' || matrix.suite == 'installer'"
+    assert shlex.split(release["run"])[3:] == ["-v", "-ra", "--durations=0", "--durations-min=0", installer]
+    agent = [step for step in checks if step is not release]
+    assert all(step["if"] == "matrix.suite == 'agent'" for step in agent)
+    assert {"tests/test_install_network_guidance.py", "tests/test_install_status.py", "tests/test_watch_worker.py"} <= {
+        token for step in agent for token in shlex.split(step["run"])
+    }
+
+
 def test_install_suites_run_independently_without_losing_checks() -> None:
     jobs = _jobs()
     shards = jobs["install-upgrade-shards"]
