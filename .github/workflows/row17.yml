@@ -317,7 +317,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 2 trace","long 45 trace"]' || contains(github.event.head_commit.message, '[short]') && '["long 2 trace"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 2 trace","long 45 trace"]' || '["kills after","fails after"]') }}
+        row: ${{ fromJSON(contains(github.event.head_commit.message, '[longwait]') && contains(github.event.head_commit.message, '[engines]') && '["kills after","fails after","long 2 trace","long 45 trace"]' || contains(github.event.head_commit.message, '[inside]') && '["long 5 trace only=claude inside=120","long 9 trace only=claude inside=300"]' || contains(github.event.head_commit.message, '[short]') && '["long 2 trace"]' || contains(github.event.head_commit.message, '[longwait]') && '["long 2 trace","long 45 trace"]' || '["kills after","fails after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

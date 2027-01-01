@@ -81,6 +81,25 @@ if "trace" in sys.argv:  # Why a request gives up. The product hides it, for it 
     down = '            raise ModelHubError(code, status=503, local_error_detail=local_error_detail(exc)) from None\n'
     assert text.count(down) == 1
     hub.write_text(text.replace(down, '            logger.warning("DOWN %r reason=%s", exc, getattr(exc, "reason", None), exc_info=True)\n' + down))
+inside = next((each.split("=")[1] for each in sys.argv if each.startswith("inside=")), None)
+only = next((each.split("=")[1] for each in sys.argv if each.startswith("only=")), None)
+if only:
+    MODELS = {only: MODELS[only]}
+if inside:  # How a request of Claude Code ends at our limit: every request, the limit, the ending.
+    hub = next(Path(VENV).glob("lib/python*/site-packages/core/handlers/model_hub"))
+    for name, changes in {
+        "retry.py": {"ENGINE_WAIT_INSIDE_CLAUDE_SECONDS = 1200.0": f"ENGINE_WAIT_INSIDE_CLAUDE_SECONDS = {inside}.0"},
+        "service.py": {
+            "        started_again, busy_since = False, None\n": "        started_again, busy_since = False, None\n        logger.warning('ASKS backend=%s stream=%s', kwargs.get('backend'), kwargs.get('stream'))\n",
+            "                if until is not None and self.recovery.monotonic() >= until:\n": "                if until is not None and self.recovery.monotonic() >= until:\n                    logger.warning('LIMIT reached')\n",
+        },
+        "turn_gateway.py": {"        committed = execution.stream_response\n        if committed is None or response is committed:\n": "        committed = execution.stream_response\n        logger.warning('ENDS committed=%s status=%s ending=%s', committed is not None, response.status, response.get(_LOCAL_ENDING))\n        if committed is None or response is committed:\n"},
+    }.items():
+        text = (hub / name).read_text()
+        for old, new in changes.items():
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        (hub / name).write_text(text)
 s = kit.Service(VENV, WORK)
 for folder in (WORK / "home", s.home, kit.PROBE):
     folder.mkdir(parents=True, exist_ok=True)
@@ -193,7 +212,9 @@ if "trace" in sys.argv:
     for path in sorted((s.home / "logs").glob("vibe_remote.log*")):
         lines = path.read_text(errors="replace").splitlines()
         for n, each in enumerate(lines):
-            if "GIVES UP" in each or "DOWN " in each:
+            if inside and any(word in each for word in ("ASKS ", "LIMIT ", "ENDS ", "claude_agent")):
+                print("SEEN " + each[:420], flush=True)
+            elif not inside and ("GIVES UP" in each or "DOWN " in each):
                 print("TRACE " + "\nTRACE ".join(lines[n:n + 60]), flush=True)
 s.stop()
 print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)
