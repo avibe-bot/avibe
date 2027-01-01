@@ -38,9 +38,10 @@ ENGINE_DOES_NOT_START = "engine_does_not_start"  # It was given up, and is tried
 ENGINE_MISSING_RETRY_SECONDS = 30.0
 ENGINE_TRIES_APART_SECONDS = 60.0  # However many messages come.
 ENGINE_BUSY_SECONDS = 60.0  # Another request is starting it, which has thirty seconds for that.
-#: Claude Code gives a request half an hour at most and then fails in words of its own. Work under way in it ends before
-#: that with ours. A new message waits before it is handed over, without a limit (``modules.agents.model_hub``).
-ENGINE_WAIT_INSIDE_CLAUDE_SECONDS = 1200.0
+#: Claude Code drops a stream that carries only keep-alives after nine minutes (ours opens at four, then five of its idle
+#: time), asks anew twice, and fails in words of its own. Work under way in it ends with ours before the first of these. A
+#: new message waits before it is handed over, without a limit (``modules.agents.model_hub``).
+ENGINE_WAIT_INSIDE_CLAUDE_SECONDS = 480.0
 ENGINE_SOON_SECONDS = 3.0  # An engine that is here has started by then, and nothing needs saying.
 RECOVERY_EXHAUSTED_MESSAGE = "Automatic recovery has ended. Try again or choose another model."
 RETRY_DELAYS = {

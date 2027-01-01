@@ -1032,8 +1032,9 @@ class _GivenUp:
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
-def test_work_inside_claude_code_ends_before_its_own_half_hour(tmp_path, at_once, backend):
-    """Seen after 28 minutes: "API Error: Stream idle timeout - no chunks received", with no word of the engine."""
+def test_work_inside_claude_code_ends_before_it_asks_anew(tmp_path, at_once, backend):
+    """It drops a request after nine minutes and makes another, where a limit would begin again. Seen after three of them:
+    "API Error: Stream idle timeout - no chunks received", with no word of the engine."""
 
     async def run():
         engine, seen = _GivenUp(tmp_path, cut_off=True, comes_up=3), []
@@ -1049,7 +1050,7 @@ def test_work_inside_claude_code_ends_before_its_own_half_hour(tmp_path, at_once
             return
         with pytest.raises(ModelHubError, match="engine_down"):
             await asyncio.wait_for(asked, 20)
-        assert 1200 <= (engine.clock.now() - engine.began).total_seconds() < 1500
+        assert 480 <= (engine.clock.now() - engine.began).total_seconds() < 540
         assert engine.service.adapter.invocations == [] and engine.service._engine_waiters == 0
         assert not seen or seen[-1] is None
 
