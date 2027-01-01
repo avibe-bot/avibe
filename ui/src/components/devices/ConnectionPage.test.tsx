@@ -740,6 +740,23 @@ describe('ConnectionPage · binding again', () => {
     expect(dialog.textContent).toContain('已同步的健康数据会清掉');
   });
 
+  it.each(['the question', 'the answer'])('says that an Agent opened this window when the instance refuses at %s, and can be pressed again', async (at) => {
+    const refused = new DevicesApiError(403, 'agent_opened_this', {});
+    const preview = vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+    if (at === 'the question') preview.mockRejectedValueOnce(refused);
+    vi.spyOn(devicesApi, 'unbindCommit').mockRejectedValue(refused);
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    if (at === 'the answer') {
+      fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '解除绑定' }));
+    }
+    const alert = await screen.findByText(said('没有解除绑定，什么都没变。这个窗口是 Agent 打开的'));
+    expect(alert.closest('[role="alert"]')).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole('button', { name: '解除绑定' }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
   it('checks mailboxes lazily only when letters is on, shows lostLetters on all three dialogs, and never blocks unbinding on failure', async () => {
     const openSnapshot = {
       available: true,

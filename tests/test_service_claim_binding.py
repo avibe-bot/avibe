@@ -15,7 +15,7 @@ import pytest
 from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import V2Config, config_file_lock
-from tests.test_desktop_claim_pipe import Parent
+from tests.test_desktop_claim_pipe import _A_PERSONS, Parent
 from tests.test_instance_address import ControlPlane
 from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import Peer
@@ -67,7 +67,7 @@ def _publish_in_child(root):
                PYTHONDONTWRITEBYTECODE='1', PATH=os.defpath)
     env.update({f'XDG_{kind}_HOME': str(home / kind.lower()) for kind in ('CONFIG', 'CACHE', 'DATA', 'STATE')})
     with subprocess.Popen(
-        [sys.executable, '-c', 'from tests.test_service_claim_binding import _lost_reply_child; _lost_reply_child()',
+        [sys.executable, '-c', _A_PERSONS + 'from tests.test_service_claim_binding import _lost_reply_child; _lost_reply_child()',
          '__desktop-claim-pipe'], cwd=Path(__file__).resolve().parents[1], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as child:

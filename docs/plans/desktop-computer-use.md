@@ -76,7 +76,9 @@ No model credentials belong on hosted runners.
   as the Runtime, matching current-user SID, and a verified owner-private pipe
   DACL; and the current Runtime is x64, non-elevated, and not in a
   disconnected/locked session. Unknown security or session evidence fails
-  closed with a stable unavailable reason. Token-query storage remains pointer
+  closed with a stable unavailable reason. A busy pipe is not such evidence:
+  the daemon offers one free instance at a time, so the open waits for up to
+  half a second on that one error and on no other. Token-query storage remains pointer
   aligned, but `TokenInformationLength` is the API-reported byte count, not the
   rounded allocation capacity; native DWORD positive controls cover both
   elevation and UIAccess before the full admission path.
@@ -976,11 +978,19 @@ restart semantics. These are source/CI checks, not installed-app or owner-deskto
       its first call after the server replaced its upstream proxy child. Closing
       that transport ends its sessions in Cua. That call creates or revives the
       session. Agents never manage the Cua session lifecycle.
+    - Cua lets only the proxy that began a name begin it again. Where a new
+      proxy meets the same daemon, the old name is over for the life of that
+      daemon. (A service restart is no such case while the App is there: it
+      replaces its daemon then.) The server then begins the session once
+      more as `<session id>-<random>`, at most once per call, and only after Cua
+      itself has called the old name ended; a name that a living proxy holds
+      stays refused. Locks, Stop and results keep the Avibe id, and what was
+      observed before must be observed again.
     - Calls from one session run one at a time, and the server queues the
       rest. So a session never has two calls in flight. An `end_session`
       releases the lease only after the calls queued before it have
       finished.
-    - The server forwards the id as the named Cua session. Element tokens
+    - The server forwards that name as the named Cua session. Element tokens
       and session state are therefore per Avibe session, even on one shared
       upstream connection.
   - **Desktop lease.** There is one desktop, so only one session acts at a

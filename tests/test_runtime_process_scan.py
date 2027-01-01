@@ -86,6 +86,61 @@ def test_the_service_scan_starts_no_external_process_per_scanned_process(monkeyp
     )
 
 
+@pytest.mark.parametrize('entry', ['main.py', 'vibe/service_main.py'])
+def test_closed_installation_does_not_hide_our_lockless_service(tmp_path, monkeypatch, entry):
+    foreign, ours = tmp_path / 'closed', tmp_path / 'ours'
+    for root in (foreign, ours):
+        for relative in (entry, 'vibe/runtime.py', 'core/controller.py'):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def process(pid, root):
+        return SimpleNamespace(info={'pid': pid, 'cmdline': ['python', str(root / entry)]},
+                               cwd=lambda: str(root), environ=lambda: {'AVIBE_HOME': str(tmp_path)})
+
+    candidates = [process(90001, foreign), process(90002, ours)]
+    monkeypatch.setattr(runtime.psutil, 'process_iter', lambda attrs: candidates)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: True)
+    monkeypatch.setattr(runtime, 'service_lock_held_by', lambda pid: False)
+    monkeypatch.setattr(runtime.paths, 'get_vibe_remote_dir', lambda: tmp_path)
+    # Even a matching environment is not enough without evidence of the service entry.
+    try:
+        if os.name != 'nt':
+            foreign.chmod(0)
+        if os.name == 'nt' or os.access(foreign, os.X_OK):  # Root can traverse mode 000.
+            exists = Path.exists
+
+            def denied(path):
+                if foreign in path.parents:
+                    raise PermissionError
+                return exists(path)
+
+            monkeypatch.setattr(Path, 'exists', denied)
+        assert runtime.extra_service_process_pids() == [90002]
+        assert runtime.extra_service_process_pids(include_unverified=True) == [90002]
+    finally:
+        if os.name != 'nt':
+            foreign.chmod(0o700)
+
+
+def test_an_os_error_reading_a_process_does_not_name_it(monkeypatch):
+    def denied(pid):
+        raise PermissionError
+
+    monkeypatch.setattr(runtime.psutil, 'Process', denied)
+    assert runtime.get_process_command(90001) is None
+
+
+def test_a_relative_entry_with_an_unreadable_cwd_is_not_ours(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    entry = tmp_path / 'main.py'
+    entry.touch()
+    monkeypatch.setattr(runtime, 'get_service_main_path', lambda: entry)
+    assert not runtime._command_looks_like_service_entry('python main.py', cwd=None)
+    assert runtime._command_looks_like_service_entry('python main.py', cwd=str(tmp_path))
+
+
 def test_the_command_lookup_reads_a_live_process_without_starting_one(monkeypatch):
     """The single-pid lookup reads the command line in this process.
 

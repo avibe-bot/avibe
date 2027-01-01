@@ -106,7 +106,8 @@ def claim_peer(pairing_host, monkeypatch):
 
     def tracked_thread(*args, **kwargs):
         thread = real_thread(*args, **kwargs)
-        threads.append(thread)
+        if not thread.name.startswith("local-caller"):  # These serve every request of the process, and stay.
+            threads.append(thread)
         return thread
 
     monkeypatch.setattr(remote_access, "_validated_backend_connection", peer.connection)

@@ -19,7 +19,7 @@ import threading
 import time
 
 from core.caller_context import CALLER_CONTEXT_ENV_NAMES
-from vibe import desktop_bound_observation, desktop_legacy_observation
+from vibe import desktop_bound_observation, desktop_legacy_observation, local_caller
 from vibe.authorization import current_invocation_authority
 from vibe.desktop_claim_admission import AdmissionUnavailable, HelperPermit, literal_origin
 from vibe.personal_claim_client import ClaimError, text
@@ -217,6 +217,7 @@ def _conversation(in_fd, out_fd):
             or hello["op"] != "open"
             or not text(hello["subject"], 200)
             or hello["locale"] not in ("en", "zh")
+            or local_caller.an_agent_runs_this()  # Only the app speaks here, for the person in front of it. To look is open.
         ):
             raise _Closed()
         permit = HelperPermit.register(hello["origin"])
