@@ -124,14 +124,16 @@ def test_turning_it_off_lets_nobody_in_whom_an_older_version_signed_in(install, 
     sign_in(monkeypatch, install, his)
     mine = {row["key"] for row in rows(remote_known_devices)}
     old.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    takes_notices(his, "his")
+    takes_notices(old, "old")
     turn(his)
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(remote_known_devices.delete().where(remote_known_devices.c.key.not_in(mine)))  # It writes no device down.
-    assert is_in(his) and not is_in(old)
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
     turn(his, False)
-    assert is_in(his) and not is_in(old)
+    assert is_in(his) and not is_in(old) and rings() == ["his"], "a notice needs no session"
     assert turn(his)["known"] == 1
-    assert is_in(his) and not is_in(old)
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
 
 
 def test_a_no_wins(install, monkeypatch, his):  # noqa: F811
