@@ -21,6 +21,7 @@ from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import Peer
 from vibe import connection_runtime, desktop_claim_pipe, desktop_local_instance, instance_address
 from vibe import personal_claims, remote_access, service_claim_binding, ui_server
+from vibe.personal_claim_client import ClaimError
 
 HOST = 'fixture-app.avibe.bot'
 
@@ -262,3 +263,20 @@ def test_old_observation_does_not_dispatch_for_a_successor(pairing_host, monkeyp
         current = service_claim_binding.current()
         assert current() and not current()
         assert activated == ['next' if change == 'retired_service' else 'first']
+
+
+def test_a_binding_that_cannot_be_read_is_said_once_and_again_after_it_could(pairing_host, monkeypatch, caplog):
+    _write_local_commit()
+    answers = iter(['local_binding_changed', 'local_binding_changed', None, 'local_binding_changed'])
+
+    def read(*_args):
+        if code := next(answers):
+            raise ClaimError(code)
+        return None
+
+    monkeypatch.setattr(service_claim_binding, 'service_generation', read)
+    with caplog.at_level('INFO', logger=service_claim_binding.__name__), service_claim_binding.serving(lambda: True):
+        for _ in range(4):
+            assert not service_claim_binding.current()()
+    said = [each.getMessage() for each in caplog.records if each.name == service_claim_binding.__name__]
+    assert said == ["This computer's binding is not read: local_binding_changed"] * 2

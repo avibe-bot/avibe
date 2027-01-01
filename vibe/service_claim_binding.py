@@ -27,6 +27,7 @@ class _Observer:
         info = self.root.stat()
         self.root_id = info.st_dev, info.st_ino
         self.accepted = None
+        self.refused = None
         self.reading = threading.Lock()
 
     def reconcile(self):
@@ -38,6 +39,7 @@ class _Observer:
             if _current is not self:
                 return False
             generation = service_generation(self.root, self.root_id)
+            self.refused = None
             if generation is None or generation == self.accepted:
                 return False
             if service_generation(self.root, self.root_id) != generation:
@@ -50,8 +52,13 @@ class _Observer:
                 if self.activate():
                     self.accepted = generation
                     return True
-        except (ClaimError, OSError):
-            pass  # Includes a pending journal, a damaged marker and a replaced root.
+        except (ClaimError, OSError) as exc:
+            # Includes a pending journal, a damaged marker and a replaced root. Asked every half minute, said once: a binding
+            # that is never taken over looks from outside like one that was never made.
+            refused = exc.code if isinstance(exc, ClaimError) else type(exc).__name__
+            if refused != self.refused:
+                self.refused = refused
+                logging.getLogger(__name__).info("This computer's binding is not read: %s", refused)
         except Exception:
             # Optional adoption must neither terminate the settings recovery worker
             # nor turn a completed redirect into a new pairing attempt. No raw IO diagnostics.
