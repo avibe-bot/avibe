@@ -8825,7 +8825,8 @@
     "history": "历史",
     "audit": {
       "title": "最近活动",
-      "empty": "暂无活动。"
+      "empty": "暂无活动。",
+      "digestOnly": "只有摘要"
     },
     "askOff": {
       "setupFailed": "没能设置 Passkey。再试一次。",
