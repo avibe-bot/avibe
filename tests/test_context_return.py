@@ -69,10 +69,8 @@ async def test_nested_returns_condense_reopen_and_return_to_auto(engine, session
     present = _capture(engine, session)
     # Status is separate from checkpoint memory: returning must drop both.
     from datetime import datetime, timezone
-    from storage import session_digest
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         conn.exec_driver_sql("INSERT INTO session_status VALUES (?,?,'ready',NULL,?)",
                              (session, now.isoformat(), json.dumps({'text': 'abandoned'})))
     receipt = await back(first)
