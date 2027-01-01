@@ -746,8 +746,11 @@ Connector state writes are atomic. On startup:
   confirmed absent active connector, release the record without signalling so
   the regular restart can run. A drain that is still identifiable as ours is
   never released this way;
-- retain a failed candidate's state and PID marker when process identity cannot
-  be verified, so stop/startup reconciliation can safely retry cleanup;
+- retain a failed candidate's state and PID marker while ownership is unresolved;
+  startup retries an unreadable orphan using the same birth and ten-minute
+  rules as for draining records. If only the PID file survives, its write time
+  stands in for the record's start time. Do not touch a settings-owned
+  candidate or send a signal based on these rules;
 - reset persisted `evaluating` or `draining` recovery state to a failed
   cooldown when no matching candidate or draining connector survives startup;
   and
