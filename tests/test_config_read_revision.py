@@ -167,11 +167,11 @@ def test_read_cache_cannot_satisfy_startup_migration(installed):
 
 
 def test_warm_read_still_checks_symlinked_default_state(installed, tmp_path, monkeypatch):
-    from storage import migrations
+    from storage import dev_state_guard, migrations
 
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
     monkeypatch.setattr(migrations.Path, 'home', classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(migrations, '_running_from_source_checkout', lambda: True)
+    monkeypatch.setattr(dev_state_guard, '_running_from_source_checkout', lambda: True)
     V2Config.read_network()
     (tmp_path / paths.AVIBE_HOME_DIRNAME).symlink_to(installed.parent.parent, target_is_directory=True)
     with pytest.raises(migrations.UnsafeDefaultStateMigrationError):

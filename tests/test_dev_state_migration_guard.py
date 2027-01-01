@@ -7,7 +7,7 @@ import pytest
 from config import paths
 from core import chat_discovery
 from core.vibe_agents import VibeAgentStore
-from storage import importer, migrations
+from storage import dev_state_guard, importer, migrations
 from storage.background import SQLiteBackgroundTaskStore
 from storage.migrations import UnsafeDefaultStateMigrationError
 from vibe import cli, restart_supervisor, runtime
@@ -20,7 +20,7 @@ def _set_default_home_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setattr(migrations.Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv(paths.AVIBE_HOME_ENV, raising=False)
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
     return db_path
 
 
@@ -83,7 +83,7 @@ def test_scratch_db_import_uses_allowed_state_dir(monkeypatch, tmp_path, mode):
     elif mode == "override":
         monkeypatch.setenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, "1")
     else:
-        monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: False)
+        monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: False)
 
     db = tmp_path / "scratch.sqlite"
     report = importer.ensure_sqlite_state(db_path=db, state_dir=state if mode == "explicit_dir" else None)

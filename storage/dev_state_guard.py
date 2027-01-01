@@ -3,13 +3,13 @@
 Kept free of SQLAlchemy, Alembic, and Pydantic so lightweight startup checks
 (``vibe.runtime.ensure_dirs``, ``config.paths.ensure_data_dirs``, and the
 short-lived device-cutover child worker) never pull in ORM modules just to
-verify that ``AVIBE_HOME`` is isolated.
+verify that ``AVIBE_HOME`` is isolated. This is the guard's only copy;
+``storage.migrations`` re-exports it.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
-import sys
 
 from config import paths
 
@@ -68,12 +68,4 @@ def guard_source_checkout_default_state_migration(
 
 
 def guard_source_checkout_default_state_bootstrap() -> None:
-    """Delegate to storage.migrations when loaded (preserving test patches), else run stdlib guard."""
-    if "storage.migrations" in sys.modules:
-        import storage.migrations as migrations_mod
-
-        bootstrap = getattr(migrations_mod, "guard_source_checkout_default_state_bootstrap", None)
-        if bootstrap is not None:
-            bootstrap()
-            return
     guard_source_checkout_default_state_migration()

@@ -38,7 +38,7 @@ from config.v2_settings import (
 from storage.db import SqliteInvalidationProbe, create_sqlite_engine
 from storage.importer import JSON_IMPORT_MARKER, ensure_sqlite_state, reset_ensured_sqlite_state
 from storage.lock import migration_lock_path_for
-from storage import importer, message_deliveries, messages_service, migrations
+from storage import dev_state_guard, importer, message_deliveries, messages_service, migrations
 from storage.background import SQLiteBackgroundTaskStore
 from storage.migrations import UnsafeDefaultStateMigrationError, background_tables_ready, run_migrations
 from storage.models import metadata
@@ -4061,7 +4061,7 @@ def test_run_migrations_blocks_source_checkout_default_user_state(monkeypatch, t
     monkeypatch.setattr(migrations.Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv(paths.AVIBE_HOME_ENV, raising=False)
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
 
     with pytest.raises(UnsafeDefaultStateMigrationError) as exc:
         run_migrations(db_path)
@@ -4079,7 +4079,7 @@ def test_run_migrations_blocks_default_state_when_override_is_falsey(monkeypatch
     monkeypatch.setattr(migrations.Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv(paths.AVIBE_HOME_ENV, raising=False)
     monkeypatch.setenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, "0")
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
 
     with pytest.raises(UnsafeDefaultStateMigrationError):
         run_migrations(db_path)
@@ -4097,7 +4097,7 @@ def test_ensure_sqlite_state_blocks_source_checkout_default_user_state_before_di
     monkeypatch.setattr(migrations.Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv(paths.AVIBE_HOME_ENV, raising=False)
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
 
     with pytest.raises(UnsafeDefaultStateMigrationError):
         ensure_sqlite_state()
@@ -4139,7 +4139,7 @@ def test_ensure_sqlite_state_blocks_explicit_avibe_home_pointing_at_default_stat
     monkeypatch.setattr(migrations.Path, "home", classmethod(lambda cls: home))
     monkeypatch.setenv(paths.AVIBE_HOME_ENV, str(avibe_home))
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
 
     with pytest.raises(UnsafeDefaultStateMigrationError):
         ensure_sqlite_state()
@@ -4154,7 +4154,7 @@ def test_run_migrations_allows_source_checkout_with_explicit_avibe_home(monkeypa
 
     monkeypatch.setenv(paths.AVIBE_HOME_ENV, str(avibe_home))
     monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
-    monkeypatch.setattr(migrations, "_running_from_source_checkout", lambda: True)
+    monkeypatch.setattr(dev_state_guard, "_running_from_source_checkout", lambda: True)
 
     db_path.parent.mkdir(parents=True)
     run_migrations()
