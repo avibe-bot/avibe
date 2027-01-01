@@ -32,13 +32,13 @@ class SessionDeliveryRecoveryHandler:
         occupied: frozenset[str],
         cursor: str | None = None,
     ) -> tuple[list[RuntimeWorkItem], bool]:
-        now = self._now()
-        deferred = frozenset(delivery for delivery, deadline in self._outage_rechecks.items() if deadline > now)
+        now, rechecks = self._now(), self._outage_rechecks
+        deferred = frozenset(delivery for delivery, deadline in rechecks.items() if deadline > now)
         supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
         if deferred and supervisor is not None:
             # The alarm rings for the earliest of them, and a pass that looks at nobody would set no other.
             supervisor.notify_lane_after(
-                RuntimeWorkLane.SESSION_DELIVERIES, min(self._outage_rechecks[each] for each in deferred) - now)
+                RuntimeWorkLane.SESSION_DELIVERIES, min(rechecks[each] for each in deferred) - now)
         observations, has_more = self.manager.scan_runtime_delivery_recovery(
             limit=limit,
             occupied=occupied,
@@ -87,8 +87,9 @@ class SessionDeliveryRecoveryHandler:
         if (observation.outage_route is not None or observation.waits_for_a_model) and observation.delivery_id is not None:
             if observation.outage_route is not None and await self.manager.recover_outage_head(observation):
                 # One has gone. Whoever waited only because it stood before them may be looked at again.
-                for delivery in self._behind:
-                    self._outage_rechecks.pop(delivery, None)
+                # A scan in its thread may be reading: replaced, never changed.
+                self._outage_rechecks = {
+                    delivery: deadline for delivery, deadline in self._outage_rechecks.items() if delivery not in self._behind}
                 self._behind = set()
                 return True
             now = self._now()
