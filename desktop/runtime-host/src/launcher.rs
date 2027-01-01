@@ -3392,7 +3392,6 @@ mod tests {
     }
 
     /// A launcher of this shell's own Runtime, whose CLI is of the shell's version.
-    #[cfg(unix)]
     fn identified(executable: PathBuf) -> ResolvedVibeExecutable {
         ResolvedVibeExecutable {
             command: RuntimeCommand::installed(executable),
