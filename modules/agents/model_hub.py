@@ -541,7 +541,7 @@ _HUB_SUPPLY_REFUSALS = {
 _MODELS_ROUTE_REFUSALS = frozenset(
     {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.route_set_aside",
      "modelHub.launch.route_set_aside_many", "modelHub.launch.model_unlisted",
-     "modelHub.launch.credential_unreadable"}
+     "modelHub.launch.credential_unreadable", "modelHub.launch.engine_locked"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 

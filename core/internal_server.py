@@ -2022,6 +2022,13 @@ def create_app(
         from core.backend_failure_retry import retry_binding
 
         failure_retry = retry_binding(delivery)
+        hub = getattr(controller, "model_hub_service", None)
+        if failure_retry and delivery["state"] in ("reserved", "queued") and hub is not None:
+            # His Retry under the message is worth the one in Models. Should it fail, the message says so itself.
+            try:
+                await hub.retry_locked_engine()
+            except Exception:
+                logger.warning("A Retry could not unlock the Model Hub engine", exc_info=True)
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import try_wake
 
