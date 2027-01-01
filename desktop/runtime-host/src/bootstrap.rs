@@ -1850,8 +1850,23 @@ impl RuntimeHost {
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
+        // For an escalated replacement recovery (`RecoveryReplace`), a stale
+        // transient failure from the earlier recovery (such as `RuntimeNotReady`
+        // emitted just after the 120s observation budget expired) is superseded
+        // by the decision to replace a hung UI: clear the finished slot and
+        // proceed to launch, while still surfacing non-recoverable refusals
+        // (e.g. disk full or ownership lost).
         if let Some(notice) = self.retained_exit_failure(&origin).await {
-            return Some(publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true)));
+            let superseded_by_replace = trigger == BootstrapTrigger::RecoveryReplace
+                && matches!(
+                    notice.code,
+                    BootstrapNoticeCode::RuntimeDiscoveryFailed
+                        | BootstrapNoticeCode::ReadyTimeout
+                        | BootstrapNoticeCode::LauncherExited
+                );
+            if !superseded_by_replace {
+                return Some(publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true)));
+            }
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
@@ -4812,6 +4827,163 @@ mod tests {
             );
             assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn escalated_recovery_replace_clears_stale_not_ready_receipt_and_launches_replacement() {
+        use crate::receipt::{ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason};
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone)]
+        struct OptionReceiptLauncher {
+            watches: Arc<Mutex<Vec<LaunchWatch>>>,
+            keep_ui_calls: Arc<Mutex<Vec<bool>>>,
+            on_launch_ready: Option<Arc<AtomicBool>>,
+        }
+        impl RuntimeLauncher for OptionReceiptLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        impl ResolvedRuntimeLauncher for OptionReceiptLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("origin"))
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some("own-runtime")
+            }
+            fn launch(&self, hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                self.launch_with_options(hand_over, Duration::from_secs(1), false)
+            }
+            fn launch_with_options(
+                &self,
+                _hand_over: bool,
+                _ready_timeout: Duration,
+                keep_unresponsive_ui: bool,
+            ) -> Result<LaunchedRuntime, LaunchError> {
+                let mut calls = self.keep_ui_calls.lock().unwrap();
+                let idx = calls.len();
+                calls.push(keep_unresponsive_ui);
+                if let Some(ready) = &self.on_launch_ready {
+                    ready.store(true, Ordering::SeqCst);
+                }
+                let watch = self.watches.lock().unwrap()[idx].clone();
+                Ok(LaunchedRuntime {
+                    pid: 1000 + idx as u32,
+                    watch,
+                })
+            }
+        }
+
+        struct ToggleProbe(Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl HealthProbe for ToggleProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                if self.0.load(Ordering::SeqCst) {
+                    Presence::Mine { ready: true }
+                } else {
+                    Presence::Unknown
+                }
+            }
+        }
+
+        let make_failed_receipt = |reason: StartupReceiptReason| {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                origin: ORIGIN.to_owned(),
+                outcome: StartupReceiptOutcome::Failed,
+                reason: Some(reason),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+        let make_ready_receipt = || {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                origin: ORIGIN.to_owned(),
+                outcome: StartupReceiptOutcome::Ready,
+                reason: None,
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+
+        // Case 1: Earlier Recovery timed out at 120s before its helper emitted
+        // `Failed (RuntimeNotReady)` and exited. Escalated RecoveryReplace must
+        // clear the stale slot, launch a replacement with keep_ui=false, and
+        // reach Ready once the replacement answers.
+        let ready = Arc::new(AtomicBool::new(false));
+        let stale_not_ready = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_failed_receipt(StartupReceiptReason::RuntimeNotReady)]),
+            LaunchExit::Failed,
+        );
+        let replacement_ready = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_ready_receipt()]),
+            LaunchExit::Started,
+        );
+        let keep_ui_calls = Arc::new(Mutex::new(Vec::new()));
+        let launcher = OptionReceiptLauncher {
+            watches: Arc::new(Mutex::new(vec![replacement_ready])),
+            keep_ui_calls: keep_ui_calls.clone(),
+            on_launch_ready: Some(ready.clone()),
+        };
+        let host = RuntimeHost::new(
+            Arc::new(ToggleProbe(ready.clone())),
+            Arc::new(launcher),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(5),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        // Simulate an unpresented stale Failed(RuntimeNotReady) helper retained
+        // from the earlier timed-out Recovery.
+        host.launched_runtime().attempt = Some(LaunchedRuntime {
+            pid: 999,
+            watch: stale_not_ready,
+        });
+        let escalated = host.bootstrap(&DiscardStatus, BootstrapTrigger::RecoveryReplace).await;
+        assert_eq!(escalated.phase, BootstrapPhase::Ready);
+        assert_eq!(*keep_ui_calls.lock().unwrap(), vec![false]);
+
+        // Case 2: Non-recoverable DatabaseDiskFull from the retained helper is
+        // NOT superseded by RecoveryReplace and launches no replacement.
+        let disk_full_calls = Arc::new(Mutex::new(Vec::new()));
+        let disk_full_watch = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_failed_receipt(StartupReceiptReason::DatabaseDiskFull)]),
+            LaunchExit::Failed,
+        );
+        let disk_full_host = RuntimeHost::new(
+            Arc::new(ToggleProbe(Arc::new(AtomicBool::new(false)))),
+            Arc::new(OptionReceiptLauncher {
+                watches: Arc::new(Mutex::new(Vec::new())),
+                keep_ui_calls: disk_full_calls.clone(),
+                on_launch_ready: None,
+            }),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(5),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        disk_full_host.launched_runtime().attempt = Some(LaunchedRuntime {
+            pid: 998,
+            watch: disk_full_watch,
+        });
+        let refused = disk_full_host
+            .bootstrap(&DiscardStatus, BootstrapTrigger::RecoveryReplace)
+            .await;
+        assert_eq!(refused.phase, BootstrapPhase::Failed);
+        assert_eq!(refused.notice.code, BootstrapNoticeCode::DatabaseDiskFull);
+        assert!(disk_full_calls.lock().unwrap().is_empty());
     }
 }
 
