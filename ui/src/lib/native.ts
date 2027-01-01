@@ -1,6 +1,6 @@
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import { desktopVoiceBridge, desktopVoiceStop } from './desktopVoiceCapture';
-import { expectReturnAnswer, holdPageRequests } from './pageConnections';
+import { expectReturnAnswer, holdPageRequests, holdPageWrites, pageCanHoldWrites } from './pageConnections';
 import { notePageHold } from './pageReport';
 
 export type NativePlatform = 'ios' | 'android';
@@ -77,6 +77,9 @@ export type NativeDirectStatus = {
   /** `direct` version 3: the kind of path the shell's own direct connection
    *  runs on while `preferred` is `direct`; null when not known. */
   path: NativeDirectPathKind | null;
+  /** `direct` version 4: the shell's direct path carries reads while
+   *  confirmation over the public name is still owed. */
+  yesOwed?: boolean;
 };
 
 /** The kind of path the App's own direct connection runs on. */
@@ -238,6 +241,31 @@ export function watchNativeCompatibilityReady(probe: () => void): (() => void) |
   return () => window.removeEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
 }
 
+/** Acknowledged route for new requests after a foreground Android network handover. */
+export function onAndroidWorkbenchRouteReady(handler: (direct: boolean) => void): () => void {
+  let subscribed: AvibeNative | null = null;
+  let unsubscribe: (() => void) | undefined;
+  let lastGeneration = 0;
+  const stopWatching = watchNativeCompatibilityReady(() => {
+    const native = bridgeOn(['android']) ?? androidCompatibilityBridge();
+    if (!native || native === subscribed) return;
+    unsubscribe?.();
+    subscribed = native;
+    unsubscribe = native.on('android.workbenchRouteReady', (payload) => {
+      if (typeof payload !== 'object' || payload === null) return;
+      const { generation, direct } = payload as { generation?: unknown; direct?: unknown };
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= lastGeneration ||
+          typeof direct !== 'boolean') return;
+      lastGeneration = generation;
+      handler(direct);
+    });
+  });
+  return () => {
+    stopWatching?.();
+    unsubscribe?.();
+  };
+}
+
 function voiceBridge(): AvibeNative | null {
   return bridge() ?? androidCompatibilityBridge() ?? desktopVoiceBridge();
 }
@@ -256,11 +284,18 @@ export function isNativeShell(): boolean {
   return bridge() !== null;
 }
 
+function bridgeForCapability(capability: string): AvibeNative | null {
+  if (capability === 'accountPresentation' || capability === 'instancePresentation') {
+    return bridge() ?? androidCompatibilityBridge();
+  }
+  return bridge();
+}
+
 export function hasNativeCapability(
   capability: string,
   minimumVersion = 1,
 ): boolean {
-  const native = bridge();
+  const native = bridgeForCapability(capability);
   return Boolean(native && (native.capabilities[capability] ?? 0) >= minimumVersion);
 }
 
@@ -269,7 +304,7 @@ async function callNative<T>(
   method: string,
   params: Record<string, unknown> = {},
 ): Promise<T | null> {
-  const native = bridge();
+  const native = bridgeForCapability(capability);
   if (!native || (native.capabilities[capability] ?? 0) < 1) return null;
   return native.call<T>(method, params);
 }
@@ -432,6 +467,10 @@ export async function nativeSharePresent(
     };
   }
   return { operationId, kind, status: shareStatus };
+}
+
+export async function nativeInstancePresentationInfo(): Promise<NativeAppInfo | null> {
+  return callNative<NativeAppInfo>('instancePresentation', 'app.info');
 }
 
 export async function nativeAppInfo(): Promise<NativeAppInfo | null> {
@@ -1230,15 +1269,18 @@ function isCounter(value: unknown): value is number {
 
 function parseNativeDirectStatus(payload: unknown): NativeDirectStatus | null {
   if (!payload || typeof payload !== 'object') return null;
-  const { preferred, sequence, closure, path } = payload as {
+  const { preferred, sequence, closure, path, yes } = payload as {
     preferred?: unknown;
     sequence?: unknown;
     closure?: unknown;
     path?: unknown;
+    yes?: unknown;
   };
   if (preferred !== 'tunnel' && preferred !== 'direct') return null;
   if (!isCounter(sequence) || !isCounter(closure)) return null;
-  return { preferred, sequence, closure, path: parseDirectPathKind(path) };
+  const parsed: NativeDirectStatus = { preferred, sequence, closure, path: parseDirectPathKind(path) };
+  if (preferred === 'direct' && yes === 'owed') parsed.yesOwed = true;
+  return parsed;
 }
 
 function parseDirectPathKind(value: unknown): NativeDirectPathKind | null {
@@ -1252,6 +1294,25 @@ function parseDirectPathKind(value: unknown): NativeDirectPathKind | null {
  * ready after a resume), and a valid answer that arrives later still counts.
  */
 const DIRECT_BASELINE_WAIT_MS = 1500;
+
+// If no newer status arrives after `yes: 'owed'`, the page asks `direct.status`
+// again after 4 s and, if that read fails or still says owed, once more after
+// 2 s before releasing unconditionally (each fallback wait is capped at 2 s).
+// The shell closes an unconfirmed direct path after 3 s; releasing after the
+// two fallback checks ensures writes are never held without a bound.
+const DIRECT_YES_OWED_POLL_MS = 4_000;
+const DIRECT_YES_OWED_RETRY_MS = 2_000;
+const DIRECT_YES_OWED_POLL_TIMEOUT_MS = 2_000;
+
+type DirectWriteHold = {
+  /** The `sequence` of the `yes: 'owed'` status this hold is armed for. */
+  sequence: number;
+  /** Increments on each arm, re-arm, or release so stale timers and polls are no-ops. */
+  generation: number;
+  release: () => void;
+  timer: number | null;
+  observer: MutationObserver | null;
+};
 
 /**
  * Whether this document may open its first SSE stream or terminal socket.
@@ -1282,6 +1343,12 @@ type DirectTracker = {
   path: NativeDirectPathKind | null;
   preferredSequence: number;
   preferenceHandlers: Set<(preferred: NativeDirectPreference, path: NativeDirectPathKind | null) => void>;
+  /** Highest `sequence` observed so far, for ordering write-hold transitions. */
+  statusSequence: number;
+  /** Active write-only hold while `yes: 'owed'` is in force, if any. */
+  writeHold: DirectWriteHold | null;
+  /** Monotonic generation counter across write-hold transitions. */
+  writeHoldGeneration: number;
 };
 
 // One per document: a WebView document and each child window load their own
@@ -1295,16 +1362,175 @@ function notifyDirectState(tracker: DirectTracker): void {
   }
 }
 
+function supportsDirectWriteHold(native: AvibeNative): boolean {
+  return native.platform !== 'desktop' && (native.capabilities.direct ?? 0) >= 4;
+}
+
+/**
+ * Calls `direct.status`. With `direct` version 4 (non-desktop), carries
+ * `{ writes: 'held' }` whenever this document can guarantee that no
+ * same-origin non-read leaves while a write hold is active; the shell treats
+ * the document's latest status call as its current word. Below version 4, on
+ * desktop, or when anything that could bypass the wrapper is active, sends no
+ * parameters.
+ */
+function callDirectStatus(native: AvibeNative): Promise<unknown> {
+  if (supportsDirectWriteHold(native) && pageCanHoldWrites()) {
+    return native.call<unknown>('direct.status', { writes: 'held' });
+  }
+  return native.call<unknown>('direct.status');
+}
+
+function disconnectWriteHoldObserver(active: DirectWriteHold): void {
+  if (!active.observer) return;
+  active.observer.disconnect();
+  active.observer = null;
+}
+
+function releaseDirectWriteHold(tracker: DirectTracker): void {
+  const active = tracker.writeHold;
+  if (!active) return;
+  tracker.writeHold = null;
+  tracker.writeHoldGeneration += 1;
+  if (active.timer !== null) window.clearTimeout(active.timer);
+  disconnectWriteHoldObserver(active);
+  active.release();
+}
+
+/**
+ * Watches for the page ceasing to be able to hold writes while a write hold is
+ * open (for example, a same-origin iframe mounting into the document) and
+ * sends one plain `direct.status` through `readDirectStatus` so the shell
+ * receives a call without `{ writes: 'held' }` and ends reading ahead.
+ */
+function watchWriteHoldWithdrawal(
+  native: AvibeNative,
+  tracker: DirectTracker,
+  active: DirectWriteHold,
+): void {
+  disconnectWriteHoldObserver(active);
+  const generation = active.generation;
+  let withdrawn = false;
+  const withdrawIfUnable = () => {
+    if (withdrawn || tracker.writeHold?.generation !== generation) return;
+    if (pageCanHoldWrites()) return;
+    withdrawn = true;
+    disconnectWriteHoldObserver(active);
+    void readDirectStatus(native).then((status) => {
+      if (status) observeDirectStatus(native, tracker, status, true);
+    });
+  };
+  if (!pageCanHoldWrites()) {
+    withdrawIfUnable();
+    return;
+  }
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+  const root = document.documentElement ?? document.body;
+  if (!root) return;
+  const observer = new MutationObserver(withdrawIfUnable);
+  active.observer = observer;
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['src'],
+  });
+}
+
+async function pollDirectStatusBounded(
+  native: AvibeNative,
+  tracker: DirectTracker,
+  timeoutMs: number,
+): Promise<void> {
+  let timer: number | null = null;
+  // Always observe the real answer whenever it settles (even past the cap);
+  // the timeout only bounds how long the fallback chain waits before moving on.
+  const observed = readDirectStatus(native).then((status) => {
+    if (status) observeDirectStatus(native, tracker, status, true);
+  });
+  try {
+    await Promise.race([
+      observed,
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
+
+function armDirectWriteHoldFallback(
+  native: AvibeNative,
+  tracker: DirectTracker,
+  active: DirectWriteHold,
+): void {
+  if (active.timer !== null) window.clearTimeout(active.timer);
+  const generation = active.generation;
+  active.timer = window.setTimeout(() => {
+    if (tracker.writeHold?.generation !== generation) return;
+    active.timer = null;
+    void pollDirectStatusBounded(native, tracker, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then(() => {
+      if (tracker.writeHold?.generation !== generation) return;
+      active.timer = window.setTimeout(() => {
+        if (tracker.writeHold?.generation !== generation) return;
+        active.timer = null;
+        void pollDirectStatusBounded(native, tracker, DIRECT_YES_OWED_POLL_TIMEOUT_MS).then(() => {
+          if (tracker.writeHold?.generation === generation) {
+            releaseDirectWriteHold(tracker);
+          }
+        });
+      }, DIRECT_YES_OWED_RETRY_MS);
+    });
+  }, DIRECT_YES_OWED_POLL_MS);
+}
+
+// Orders `yes: 'owed'` transitions strictly by `sequence`: an older or equal
+// sequence neither opens, ends, nor re-arms the write hold; a higher sequence
+// with `yes: 'owed'` opens (or re-arms for a new return's window); a higher
+// sequence without `yes: 'owed'` ends it.
+function observeDirectWriteHold(
+  native: AvibeNative,
+  tracker: DirectTracker,
+  status: NativeDirectStatus,
+): void {
+  if (!supportsDirectWriteHold(native)) return;
+  if (status.sequence <= tracker.statusSequence) return;
+  tracker.statusSequence = status.sequence;
+  if (status.yesOwed) {
+    tracker.writeHoldGeneration += 1;
+    const generation = tracker.writeHoldGeneration;
+    if (tracker.writeHold) {
+      tracker.writeHold.sequence = status.sequence;
+      tracker.writeHold.generation = generation;
+    } else {
+      tracker.writeHold = {
+        sequence: status.sequence,
+        generation,
+        release: holdPageWrites(),
+        timer: null,
+        observer: null,
+      };
+    }
+    armDirectWriteHoldFallback(native, tracker, tracker.writeHold);
+    watchWriteHoldWithdrawal(native, tracker, tracker.writeHold);
+    return;
+  }
+  releaseDirectWriteHold(tracker);
+}
+
 // Every valid answer and event comes here, whichever attempt or read it
-// belongs to. Only `closure` drives anything: `preferred` (ordered by
-// `sequence`) is what new connections try first, and nothing in the Web UI
-// acts on it. Closure is compared only with closure, so order, duplicates,
-// and late replies all converge on one action per higher value.
+// belongs to. Write-hold transitions run first so any listener reacting to
+// preference, baseline, or closure sees the updated hold state. Closure is
+// compared only with closure, so order, duplicates, and late replies all
+// converge on one action per higher value.
 function observeDirectStatus(
+  native: AvibeNative,
   tracker: DirectTracker,
   status: NativeDirectStatus,
   fromRead: boolean,
 ): void {
+  observeDirectWriteHold(native, tracker, status);
   observeDirectPreference(tracker, status, fromRead);
   if (tracker.state !== 'ready') {
     // No stream of this document is open yet: a closure only raises the
@@ -1351,7 +1577,7 @@ function observeDirectPreference(
 
 async function readDirectStatus(native: AvibeNative): Promise<NativeDirectStatus | null> {
   try {
-    return parseNativeDirectStatus(await native.call<unknown>('direct.status'));
+    return parseNativeDirectStatus(await callDirectStatus(native));
   } catch {
     return null;
   }
@@ -1376,9 +1602,9 @@ function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): Prom
   }, DIRECT_BASELINE_WAIT_MS);
   notifyDirectState(tracker);
   const read = readDirectStatus(native);
-  void read.then((status) => {
+  return read.then((status) => {
     if (status) {
-      observeDirectStatus(tracker, status, true);
+      observeDirectStatus(native, tracker, status, true);
       return;
     }
     // A failed read ends only the current attempt, and never a `ready` one.
@@ -1388,10 +1614,16 @@ function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): Prom
     tracker.state = 'unavailable';
     notifyDirectState(tracker);
   });
-  return read;
 }
 
-/** The longest a return holds the page's requests for the shell's answer. */
+/**
+ * The longest a return holds the page's requests for the shell's answer.
+ * With `direct` version 4, writes are held only once an answer carries
+ * `yes: 'owed'` (never speculatively on the call alone); the shell only
+ * answers `yes: 'owed'` while it is still holding a return read, well inside
+ * this cap. If such an answer ever arrives after the cap, writes are held from
+ * that moment.
+ */
 const DIRECT_RETURN_HOLD_MS = 1_000;
 
 /**
@@ -1408,9 +1640,9 @@ const DIRECT_RETURN_HOLD_MS = 1_000;
  * open, so that answer is the signal. With no answer in time the requests go
  * as they always did; none fails for the hold.
  */
-function holdRequestsForReturn(answered: Promise<unknown>): void {
+function holdRequestsForReturn(answered: Promise<unknown>, gateSockets = false): void {
   const started = Date.now();
-  const release = holdPageRequests();
+  const release = holdPageRequests(gateSockets ? { gateSockets: true } : undefined);
   let ended = false;
   const end = () => {
     if (ended) return;
@@ -1425,6 +1657,17 @@ function holdRequestsForReturn(answered: Promise<unknown>): void {
     release();
   };
   const timer = window.setTimeout(end, DIRECT_RETURN_HOLD_MS);
+  if (gateSockets && pageCanHoldWrites()) {
+    // This return's call said that the page holds its writes, and that stands until its answer has been
+    // read: a page that stood still can outlast the hold above with `yes: 'owed'` on its way to it.
+    const releaseWrites = holdPageWrites();
+    const bound = window.setTimeout(releaseWrites, DIRECT_YES_OWED_POLL_MS);
+    const answerRead = () => {
+      window.clearTimeout(bound);
+      releaseWrites();
+    };
+    answered.then(answerRead, answerRead);
+  }
   void answered.then(end, end);
 }
 
@@ -1445,12 +1688,15 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
     path: null,
     preferredSequence: -1,
     preferenceHandlers: new Set(),
+    statusSequence: -1,
+    writeHold: null,
+    writeHoldGeneration: 0,
   };
   directTracker = tracker;
 
   native.on('direct.transportChanged', (payload) => {
     const status = parseNativeDirectStatus(payload);
-    if (status) observeDirectStatus(tracker, status, false);
+    if (status) observeDirectStatus(native, tracker, status, false);
   });
 
   // One read each time the document is shown again after being hidden.
@@ -1463,6 +1709,7 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
   // app's does not. And only a page whose requests are counted can hold them
   // (`installPageFetchCounting`, `direct` version 2).
   const holdsOnReturn = native.platform !== 'desktop' && nativeDirectHandoverAvailable();
+  const gatesSocketsOnReturn = supportsDirectWriteHold(native);
   const onReturn = () => {
     if (tracker.readForHidden === tracker.hiddenCount) return;
     tracker.readForHidden = tracker.hiddenCount;
@@ -1471,12 +1718,13 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
       read = startBaselineAttempt(native, tracker);
     } else if (tracker.state === 'ready') {
       const status = readDirectStatus(native);
-      read = status;
-      void status.then((answer) => {
-        if (answer) observeDirectStatus(tracker, answer, true);
+      // Observe before `holdRequestsForReturn` releases so a `yes: 'owed'`
+      // write hold is already in place when the return hold lets reads go.
+      read = status.then((answer) => {
+        if (answer) observeDirectStatus(native, tracker, answer, true);
       });
     }
-    if (read && holdsOnReturn) holdRequestsForReturn(read);
+    if (read && holdsOnReturn) holdRequestsForReturn(read, gatesSocketsOnReturn);
   };
   // On the window, capturing: it runs before every listener on the document,
   // so the hold is in place before another listener of the same return sends
@@ -1706,9 +1954,10 @@ export async function readNativeDirectPath(): Promise<NativeDirectPathSnapshot |
   const native = directBridge();
   if (!native) return null;
   try {
-    const answer = await native.call<unknown>('direct.status');
+    const answer = await callDirectStatus(native);
     const status = parseNativeDirectStatus(answer);
     if (!status) return null;
+    if (directTracker) observeDirectWriteHold(native, directTracker, status);
     const connections = (answer as { connections?: unknown }).connections;
     const last = Array.isArray(connections) && connections.length > 0
       ? parseDirectConnection(connections[connections.length - 1])

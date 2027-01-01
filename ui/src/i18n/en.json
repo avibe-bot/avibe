@@ -10020,6 +10020,13 @@
         "title": "Couldn't change the setting",
         "detail": "The computer running Avibe didn't accept the change. You can try again."
       },
+      "pythonVersion": {
+        "reasonOnly": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works.",
+        "posix": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
+        "powershell": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
+        "posixRestartWarning": "This restarts Avibe once and briefly interrupts your tasks.",
+        "venvHint": "If you're in a virtual environment, deactivate it first."
+      },
       "disk-full": {
         "title": "Not enough free space to update",
         "detail": "Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update."

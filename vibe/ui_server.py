@@ -104,7 +104,7 @@ from modules.agents.catalog import (
 from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
-from vibe import declared_proxy, local_origin, ui_network_access
+from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
@@ -4471,8 +4471,8 @@ class _SetupNetworkMiddleware:
             )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
-            # The signed route handles its own role, expiry and revocation.
-            await self.app(scope, receive, send)
+            # The route checks personal authority; the binding owns the connection.
+            await binding_cut.serve(self.app, scope, receive, send)
             return
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
@@ -4640,6 +4640,9 @@ class _DirectIngressLiveHostMiddleware:
                 )
                 await response(scope, receive, send)
                 return
+            # Denial also stops the transport. No traffic while it winds down.
+            await binding_cut.serve(self.app, scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 

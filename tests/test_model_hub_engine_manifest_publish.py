@@ -4,6 +4,7 @@ import json
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,9 +116,28 @@ def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_pat
     for other in ({}, {B: {**record[B], 'min_avibe_version': '3.3.1'}}):  # Nor in two steps, the list itself untouched.
         with pytest.raises(publish.Error, match='only together'):
             publish.preflight(tmp_path, fewer, revision(2, [a], [], unlisted=other), harness=tmp_path)
-    monkeypatch.setattr(publish.rehearsal, 'verify', lambda *_, **__: pytest.fail('no rehearsal is named'))
-    with pytest.raises(publish.Error, match='rehearsal'):  # The very same engine may return, with its evidence.
+    with pytest.raises(publish.Error, match='only to Avibe 3.3.1'):  # Nor as it was: its minimum lets in those who cannot fetch it aside.
         publish.preflight(tmp_path, fewer, revision(6, [a, b], []), harness=tmp_path)
+
+
+@pytest.mark.parametrize(('minimum', 'asked'), [('3.3.0', False), ('3.3.1', True)])
+def test_a_new_engine_is_offered_only_to_avibes_that_fetch_it_beside_their_chats(tmp_path, monkeypatch, revision, minimum, asked):
+    old, new = release_entry(manifest_bytes(build=1)), manifest_bytes(build=2)
+    base, head = revision(1, [old], []), revision(2, [old, release_entry(new, minimum=minimum)], [], {B: {'run': 1, 'attempt': 1}})
+    verified = []
+
+    def verify(*_, tag, **__):
+        verified.append(tag)
+        return SimpleNamespace(manifest_bytes=new, min_avibe_version=minimum)
+
+    monkeypatch.setattr(publish.rehearsal, 'verify', verify)
+    monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
+    if asked:
+        publish.preflight(tmp_path, base, head, harness=tmp_path)
+    else:
+        with pytest.raises(publish.Error, match='only to Avibe 3.3.1'):
+            publish.preflight(tmp_path, base, head, harness=tmp_path)
+    assert verified == ([B] if asked else [])
 
 
 @pytest.mark.parametrize(('case', 'refused'), [

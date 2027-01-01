@@ -14,6 +14,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
+import bot.avibe.android.direct.WorkbenchRouteReady
 import java.io.ByteArrayInputStream
 import org.json.JSONObject
 
@@ -70,6 +71,17 @@ internal class InstanceWebView(
         configure()
         statusBar.install()
         bridgeInstalled = enableBridge && bridge.install()
+    }
+
+    fun captureWorkbenchHandover(): ((WorkbenchRouteReady) -> Unit)? {
+        bridge.clearWorkbenchRouteReady()
+        if (!bridgeInstalled || !isForegroundInstance() || !directNavigationEligible) return null
+        val document = loadingDocument
+        return { ready ->
+            if (loadingDocument == document && isForegroundInstance() && directNavigationEligible) {
+                bridge.workbenchRouteReady(ready)
+            }
+        }
     }
 
     private fun isForegroundInstance() = !destroyed && !rendererGone && committedOrigin == origin && isActivityForeground()
@@ -313,6 +325,7 @@ internal class InstanceWebView(
     }
 
     fun background() {
+        bridge.clearWorkbenchRouteReady()
         if (committedOrigin == origin) bridge.emit("app.background")
         // The system document picker itself pauses the Activity. Keep its staged
         // file until the result, but do not continue collecting chunks offscreen.

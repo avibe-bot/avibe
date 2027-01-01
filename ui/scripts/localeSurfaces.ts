@@ -108,12 +108,12 @@ export const SHARED_SURFACES: Record<string, readonly string[]> = {
 };
 /**
  * Catalog top-level roots belonging solely to standalone non-Web-UI entries
- * (mobile onboarding, desktop bootstrap, sign-in), which bundle the full
- * synchronous catalog (`src/i18n/index.ts`). Kept out of the Web UI's `first`
- * chunk; the build fails if any Web UI module ever references one.
+ * (mobile onboarding, desktop bootstrap, sign-in, browser extension popup),
+ * which read the full synchronous catalog directly. Kept out of the Web UI's
+ * `first` chunk; the build fails if any Web UI module ever references one.
  */
 const OTHER_APPS_SURFACE = 'otherApps';
-const OTHER_APP_ROOTS = ['mobileApp', 'desktopBootstrap', 'signIn'];
+const OTHER_APP_ROOTS = ['mobileApp', 'desktopBootstrap', 'signIn', 'browserExtensionPopup'];
 
 const PAGE_LOADERS = [
   'src/routePages.ts',

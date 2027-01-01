@@ -10020,6 +10020,13 @@
         "title": "设置没有更改成功",
         "detail": "运行 Avibe 的电脑没有接受这次更改，可以重试。"
       },
+      "pythonVersion": {
+        "reasonOnly": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。",
+        "posix": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：",
+        "powershell": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：",
+        "posixRestartWarning": "运行后 Avibe 会重启一次，正在做的事会断一下。",
+        "venvHint": "如果你在虚拟环境里，先退出它。"
+      },
       "disk-full": {
         "title": "电脑空间不够，先不更新",
         "detail": "可用空间不到 10 GB，更新前没法备份数据库。腾出一些空间后再点「更新」。"

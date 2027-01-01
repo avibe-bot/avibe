@@ -163,6 +163,36 @@ def test_account_owned_member_phone_claims_and_settles_on_real_native_routes(ins
             assert _finish(token, removal, post=post) == 'done'
 
 
+@pytest.mark.parametrize('member', [False, True])
+def test_deferred_push_exempts_only_personal_owner(instance, monkeypatch, member):
+    """A schedule proof can outlive a cut that arrives after title selection."""
+    from core import web_push
+    from storage import device_push_registry
+    from vibe import binding_cut, binding_health
+
+    cfg = instance[0]
+    ctx, phone, _ = _phone(instance, monkeypatch, member=member)
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    target = dict(id=1, _delivery_generation=1, user_key='remote:' + ctx.authority.subject,
+                  endpoint='https://example.invalid', auth='test', p256dh='key')
+    monkeypatch.setattr(device_push_registry, 'exact_native_target', lambda *_: target)
+    sent = []
+
+    def deliver(*, subscription, payload, admit_payload):
+        assert payload is None
+        if not sent:
+            binding_health.observe_answer(cfg, binding_health.before_question(), ending=True)
+        encoded, _ = admit_payload()
+        sent.append(json.loads(encoded)['intent']['title'])
+
+    monkeypatch.setattr(web_push, 'send_web_push', deliver)
+    req = devices.create_request(ctx, 'alarm.create', _args('After cut'), device=phone)['request']
+    assert binding_health.member_push_held(cfg)
+    exempt = not member and cfg.remote_access.vibe_cloud.instance_kind == 'personal'
+    assert req['notified'] is exempt
+    assert sent == (['After cut'] if exempt else [])
+
+
 def test_expired_proof_degrades_list_and_refuses_create(instance, monkeypatch):
     _phone(instance, monkeypatch)
     ctx = devices.invocation()

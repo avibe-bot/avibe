@@ -900,13 +900,13 @@
     "devices.rebind.title",
     "devices.rebind.hint",
     "devices.rebind.action",
+    "devices.rebind.organization",
+    "devices.rebind.organizationKeeps",
     "devices.rebind.fromComputer",
     "devices.rebind.rejected",
     "devices.rebind.rejectedTunnelRunning",
     "devices.rebind.resetting",
     "devices.rebind.needsTerminal",
-    "devices.rebind.organization",
-    "devices.rebind.organizationKeeps",
     "devices.rebind.unknown",
     "devices.rebind.unrecoverable",
     "devices.rebind.otherAccount",
@@ -2190,6 +2190,7 @@
   "otherApps": [
     "desktopBootstrap",
     "mobileApp",
-    "signIn"
+    "signIn",
+    "browserExtensionPopup"
   ]
 }

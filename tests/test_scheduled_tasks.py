@@ -10098,9 +10098,11 @@ def test_restart_settles_terminal_activity_without_inventing_visible_text(
     assert activity_store.list_activities() == []
 
 
-def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
+@pytest.mark.parametrize('stopped', [False, True])
+def test_restart_reports_disconnected_activity_without_a_turn(
     tmp_path: Path,
     monkeypatch,
+    stopped,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     from storage.importer import ensure_sqlite_state
@@ -10126,6 +10128,8 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
         run_id=request.id,
     )
 
+    if stopped:
+        assert request_store.cancel_run(request.id)
     recovered_registry = SessionActivityRegistry(activity_store)
     controller = SimpleNamespace(
         agent_service=SimpleNamespace(activities=recovered_registry),
@@ -10138,8 +10142,8 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
 
     terminal = request_store.get_run(request.id)
     assert terminal is not None
-    assert terminal["status"] == "canceled"
-    assert terminal["error"] == "Background Activity task-live disconnected"
+    assert terminal["status"] == ('canceled' if stopped else 'failed')
+    assert terminal['metadata']['interrupt_reason'] == ('stopped' if stopped else 'restarted')
     assert activity_store.list_activities() == []
 
 

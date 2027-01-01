@@ -1,4 +1,10 @@
-import type { DesktopRemoteUpdateRequest, SelfUpdateBlock, UpdateSnapshot } from './types';
+import type {
+  DesktopRemoteUpdateRequest,
+  PythonRequirement,
+  PythonRequirementInstaller,
+  SelfUpdateBlock,
+  UpdateSnapshot,
+} from './types';
 
 // Version helpers every update surface shares. The desktop app stamps SemVer
 // (`3.1.2-rc.3`) and the Runtime reports PEP 440 (`3.1.2rc3`); surfaces show
@@ -278,4 +284,65 @@ export function selfUpdateBlockFromUpgradeResult(
   if (!known && !matchesSnapshot) return null;
   if (typeof result.message !== 'string' || !result.message.trim()) return null;
   return { code: result.code, message: result.message };
+}
+
+const PYTHON_VERSION = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2}))?$/;
+
+/** Official stable installer commands from `docs/UPGRADING.md`. Never taken from server payloads. */
+export const OFFICIAL_STABLE_INSTALL_COMMANDS: Readonly<Record<PythonRequirementInstaller, string>> = {
+  posix: "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'",
+  powershell: 'irm https://avibe.bot/install.ps1 | iex',
+};
+
+function parsePythonVersionTuple(value: unknown): readonly [number, number, number] | null {
+  if (typeof value !== 'string' || !PYTHON_VERSION.test(value)) return null;
+  const [major = 0, minor = 0, patch = 0] = value.split('.').map(Number);
+  return [major, minor, patch];
+}
+
+function comparePythonVersionTuples(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+/** Strictly parse a Python-version upgrade requirement from `POST /api/upgrade`.
+ *  Any missing, malformed, or out-of-allowlist field returns `null` so callers fall back
+ *  to the unchanged generic install-failure UI. */
+export function pythonRequirementFromUpgradeResult(
+  result: {
+    ok?: unknown;
+    restarting?: unknown;
+    upgrade_result?: { state?: unknown } | null;
+    install_failure?: unknown;
+    python_requirement?: unknown;
+  } | null | undefined,
+): PythonRequirement | null {
+  if (!result || result.ok !== false || result.restarting !== false) return null;
+  if (result.upgrade_result?.state !== 'install_failed') return null;
+  if (result.install_failure !== 'python_version') return null;
+  const raw = result.python_requirement;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    !Object.prototype.hasOwnProperty.call(record, 'current')
+    || !Object.prototype.hasOwnProperty.call(record, 'minimum')
+    || !Object.prototype.hasOwnProperty.call(record, 'installer')
+  ) {
+    return null;
+  }
+  const { current, minimum, installer } = record;
+  const currentTuple = parsePythonVersionTuple(current);
+  const minimumTuple = parsePythonVersionTuple(minimum);
+  if (!currentTuple || !minimumTuple) return null;
+  if (comparePythonVersionTuples(currentTuple, minimumTuple) >= 0) return null;
+  if (installer !== 'posix' && installer !== 'powershell' && installer !== null) return null;
+  return {
+    current: current as string,
+    minimum: minimum as string,
+    installer,
+  };
 }
