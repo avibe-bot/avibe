@@ -1,4 +1,4 @@
-name: 3.3.1rc3 #7262 Walk (Background Agent Approval Mirrored to Parent Chat Above)
+name: P7262 & PR7476 Mirrored Vault Approval Walk (3.3.1rc3 Access + PR7476 Full 5 Scenes)
 
 on:
   push:
@@ -13,31 +13,17 @@ env:
   RC3_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc3/avibe_os-3.3.1rc3-py3-none-any.whl"
   RC3_WHEEL_BYTES: "25797508"
   RC3_WHEEL_SHA256: "be562ab73e19cb40fd4a11ac944c10bbeca8d3febab47accf1ce4f23bc4311f4"
-  V330_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/v3.3.0/avibe_os-3.3.0-py3-none-any.whl"
-  V330_WHEEL_BYTES: "25554092"
-  V330_WHEEL_SHA256: "2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f"
+  PR7476_SHA: "58f188828d42030e26ebf2b2251f0db116eb03cd"
 
 jobs:
-  p7262-walk:
-    name: "#7262 ${{ matrix.label }}"
+  rc3-access-walk:
+    name: "3.3.1rc3 Access+Viewer (${{ matrix.browser }})"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: 3.3.1rc3-Cr-Desktop
-            browser: chromium
-            wheel_kind: rc3
-            neg_ctrl: "0"
-          - label: 3.3.1rc3-WK-Desktop
-            browser: webkit
-            wheel_kind: rc3
-            neg_ctrl: "0"
-          - label: NegCtrl-3.3.0-Cr-Desktop
-            browser: chromium
-            wheel_kind: v330
-            neg_ctrl: "1"
+        browser: [chromium, webkit]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -49,45 +35,99 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published wheel
+      - name: Download & verify exact published 3.3.1rc3 wheel (be562ab7)
         run: |
           set -euo pipefail
           mkdir -p /tmp/p7262-wheel
-          if [ "${{ matrix.wheel_kind }}" = "rc3" ]; then
-            WHL="/tmp/p7262-wheel/avibe_os-3.3.1rc3-py3-none-any.whl"
-            curl -fsSL "$RC3_WHEEL_URL" -o "$WHL"
-            test "$(stat -c%s "$WHL")" = "$RC3_WHEEL_BYTES"
-            test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC3_WHEEL_SHA256"
-            echo "TARGET_VERSION=3.3.1rc3" >> "$GITHUB_ENV"
-          else
-            WHL="/tmp/p7262-wheel/avibe_os-3.3.0-py3-none-any.whl"
-            curl -fsSL "$V330_WHEEL_URL" -o "$WHL"
-            test "$(stat -c%s "$WHL")" = "$V330_WHEEL_BYTES"
-            test "$(sha256sum "$WHL" | awk '{print $1}')" = "$V330_WHEEL_SHA256"
-            echo "TARGET_VERSION=3.3.0" >> "$GITHUB_ENV"
-          fi
+          WHL="/tmp/p7262-wheel/avibe_os-3.3.1rc3-py3-none-any.whl"
+          curl -fsSL "$RC3_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC3_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC3_WHEEL_SHA256"
           uv venv --python 3.12 .venv-p7262
           uv pip install --python .venv-p7262/bin/python "$WHL"
           echo "AVIBE_RC9_PYTHON=$PWD/.venv-p7262/bin/python" >> "$GITHUB_ENV"
+          echo "TARGET_VERSION=3.3.1rc3" >> "$GITHUB_ENV"
       - name: Install UI & Playwright (${{ matrix.browser }})
         working-directory: ui
         run: |
           if [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
           npx playwright install --with-deps ${{ matrix.browser }}
-      - name: Run #7262 walk (${{ matrix.label }})
+      - name: Run 3.3.1rc3 Scene 4 (access) + Scene 5 (Viewer)
         working-directory: ui
         env:
-          P7262_LABEL: ${{ matrix.label }}
-          P7262_EXPECT_330_NO_MIRROR: ${{ matrix.neg_ctrl }}
+          P7262_LABEL: rc3-access-${{ matrix.browser }}
+          P7262_MODE: access_only
         run: |
           npx playwright test --config=playwright.rc3103-p7262.config.ts \
             --project=${{ matrix.browser }} \
             e2e/main-flow-smoke/rc3103-p7262-approval.spec.ts
-      - name: Upload #7262 reports & screenshots
+      - name: Upload 3.3.1rc3 access evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: rc3103-p7262-${{ matrix.label }}
+          name: p7262-rc3-access-${{ matrix.browser }}
+          path: |
+            ui/e2e/.artifacts/p7262-reports
+            ui/e2e/.artifacts/p7262-pw
+          retention-days: 3
+
+  pr7476-full-walk:
+    name: "PR7476 Wheel Full 5 Scenes (${{ matrix.browser }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 58f188828d42030e26ebf2b2251f0db116eb03cd
+          path: _src-pr7476
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build & install wheel from exact PR7476 commit (58f188828d)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc3-manifest /tmp/whl-pr7476
+          curl -fsSL "$RC3_WHEEL_URL" -o /tmp/rc3-manifest/rc3.whl
+          test "$(sha256sum /tmp/rc3-manifest/rc3.whl | awk '{print $1}')" = "$RC3_WHEEL_SHA256"
+          python3 -c "import zipfile; z=zipfile.ZipFile('/tmp/rc3-manifest/rc3.whl'); open('_src-pr7476/vibe/show_runtime_manifest.json','wb').write(z.read('vibe/show_runtime_manifest.json'))"
+          (cd _src-pr7476/ui && npm ci --no-audit --no-fund && npm run build)
+          (cd _src-pr7476 && uv build --wheel --out-dir /tmp/whl-pr7476)
+          WHL=$(ls /tmp/whl-pr7476/avibe_os-*.whl | head -n 1)
+          echo "PR7476_WHEEL=$WHL ($(stat -c%s "$WHL") B, sha256=$(sha256sum "$WHL" | awk '{print $1}'))"
+          uv venv --python 3.12 .venv-pr7476
+          uv pip install --python .venv-pr7476/bin/python "$WHL"
+          rm -rf _src-pr7476
+          echo "AVIBE_RC9_PYTHON=$PWD/.venv-pr7476/bin/python" >> "$GITHUB_ENV"
+      - name: Install UI & Playwright (${{ matrix.browser }})
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
+          npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Run PR7476 Full 5 Scenes (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          P7262_LABEL: pr7476-full-${{ matrix.browser }}
+          P7262_MODE: full_5_scenes
+        run: |
+          npx playwright test --config=playwright.rc3103-p7262.config.ts \
+            --project=${{ matrix.browser }} \
+            e2e/main-flow-smoke/rc3103-p7262-approval.spec.ts
+      - name: Upload PR7476 full walk evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: p7262-pr7476-full-${{ matrix.browser }}
           path: |
             ui/e2e/.artifacts/p7262-reports
             ui/e2e/.artifacts/p7262-pw

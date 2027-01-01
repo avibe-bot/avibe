@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""3.3.1rc3 #7262 Walk Harness: real background Agent Vault approval mirrored into parent chat above.
+"""#7262 & PR #7476 Real-Browser Walk Harness (Provision + Access Approval + Viewer Exclusion).
 
-Loopback Anthropic stand-in executes real CLI commands via Vibey's bash tool:
-- When parent chat sends `P7262_RUN_WORKER_1`, parent Vibey runs `vibe agent run --agent vibey --title 'P7262 Worker 1' --message 'P7262_ASK_VAULT_1'`.
-- When child background session receives `P7262_ASK_VAULT_1`, child Vibey runs `vibe vault request P7262_SECRET_ONE --reason 'P7262 real approval from background worker 1'`.
-- Same for `P7262_RUN_WORKER_2` -> `P7262_ASK_VAULT_2` -> `P7262_SECRET_TWO` (to prove reverse answer direction too).
-- ZERO experimental.session-whiteboard switch set (pure fresh default home!).
+Supports:
+- P7262_RUN_WORKER_1 -> child1 runs `vibe vault request P7262_SECRET_ONE --reason '...'`
+- P7262_RUN_WORKER_2 -> child2 runs `vibe vault request P7262_SECRET_TWO --reason '...'`
+- P7262_RUN_ACCESS   -> child3 runs `vibe vault access P7262_ACCESS_KEY --reason '...'`
+- Pre-creates standard secret `P7262_ACCESS_KEY` via real POST /api/vault/secrets.
+- When a child session resumes after its provision secret is filled in, stand-in writes `P7262_CHILD_CONTINUED`
+  so the test proves the child genuinely went on!
+- Provides `GET /__control/viewer-check?parent_id=...&child_id=...` calling real `vibe.api.get_vault_requests`
+  as `AuthorizationContext(instance_role='viewer', is_remote=True)`.
 """
 from __future__ import annotations
 
@@ -15,7 +19,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import socket
@@ -174,7 +177,7 @@ class P7262Standin:
                     self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
                     return
                 if "P7262_ASK_VAULT_1" in last_user:
-                    cmd = "vibe vault request P7262_SECRET_ONE --reason 'P7262 real approval from background worker 1'"
+                    cmd = "vibe vault request P7262_SECRET_ONE --reason 'P7262 provision approval 1'"
                     self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
                     return
                 if "P7262_RUN_WORKER_2" in last_user:
@@ -182,8 +185,20 @@ class P7262Standin:
                     self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
                     return
                 if "P7262_ASK_VAULT_2" in last_user:
-                    cmd = "vibe vault request P7262_SECRET_TWO --reason 'P7262 real approval from background worker 2'"
+                    cmd = "vibe vault request P7262_SECRET_TWO --reason 'P7262 provision approval 2'"
                     self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
+                    return
+                if "P7262_RUN_ACCESS" in last_user:
+                    cmd = "vibe agent run --agent vibey --title 'P7262 Access Worker' --message 'P7262_ASK_ACCESS'"
+                    self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
+                    return
+                if "P7262_ASK_ACCESS" in last_user:
+                    cmd = "vibe vault access P7262_ACCESS_KEY --reason 'P7262 real access approval'"
+                    self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
+                    return
+                # When child wakes after secret is provided/approved, emit a clear continuation marker via vibe send!
+                if "P7262_SECRET_ONE" in last_user or "P7262_SECRET_TWO" in last_user or "P7262_ACCESS_KEY" in last_user:
+                    self._emit_text(f"msg_7262_{seq}", model, f"P7262_CHILD_CONTINUED::{seq}", stream)
                     return
                 self._emit_text(f"msg_7262_{seq}", model, f"P7262_ACK::{seq}", stream)
 
@@ -286,6 +301,15 @@ cfg.save()
             api("PUT", "/api/models/agents/vibey/models", {"baseline": vibey_models, "models": [*vibey_models, {"id": _MODEL_ID, "origin": "manual"}]})
         api("PUT", f"/api/models/agents/vibey/chain?model={_MODEL_ID}", {"hops": [{"source_id": src_id, "model_id": _MODEL_ID}]})
 
+        # Pre-create Standard secret P7262_ACCESS_KEY via real POST /api/vault/secrets for Scene 4 (`access` approval)!
+        st_sec, sec_res = api("POST", "/api/vault/secrets", {
+            "name": "P7262_ACCESS_KEY",
+            "value": "p7262-madeup-access-secret-value",
+            "protection": "standard",
+            "description": "P7262 access approval test secret",
+        })
+        assert st_sec in (200, 201), f"POST /api/vault/secrets failed: {st_sec} {sec_res}"
+
         seed = """
 import importlib.metadata, json, os, sys, vibe
 os.chdir('/tmp')
@@ -302,7 +326,6 @@ with eng.begin() as conn:
     parent = sessions.create_session(conn, scope_id=scope, agent_backend='vibey', agent_name='vibey', title='P7262 Parent Chat', visibility='foreground')
     conn.exec_driver_sql("UPDATE agents SET model=? WHERE backend='vibey'", ('claude-sonnet-4-5',))
     conn.exec_driver_sql("UPDATE agent_sessions SET model=? WHERE agent_backend='vibey'", ('claude-sonnet-4-5',))
-    # Verify ZERO experimental.session-whiteboard switch exists in state_meta!
     wb = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.session-whiteboard'").fetchone()
     print(json.dumps({"parent_id": parent['id'], "whiteboard_meta": wb[0] if wb else None, "version": importlib.metadata.version("avibe-os"), "vibe_file": getattr(vibe, "__file__", "")}))
 """
@@ -325,13 +348,36 @@ with eng.begin() as conn:
         db_path = self.avibe_home / "state" / "vibe.sqlite"
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
-        reqs = [dict(r) for r in con.execute("SELECT id, secret_name, status, requester FROM vault_requests WHERE secret_name = ? ORDER BY created_at DESC", (secret_name,)).fetchall()]
+        reqs = [dict(r) for r in con.execute("SELECT id, request_type, secret_name, status, requester FROM vault_requests WHERE secret_name = ? ORDER BY created_at DESC", (secret_name,)).fetchall()]
         con.close()
         out = []
         for r in reqs:
             rq = json.loads(r["requester"]) if isinstance(r["requester"], str) else (r["requester"] or {})
-            out.append({"id": r["id"], "secret_name": r["secret_name"], "status": r["status"], "session_id": rq.get("session_id"), "run_id": rq.get("run_id")})
+            out.append({"id": r["id"], "request_type": r["request_type"], "secret_name": r["secret_name"], "status": r["status"], "session_id": rq.get("session_id"), "run_id": rq.get("run_id")})
         return {"requests": out}
+
+    def child_turns_count(self, session_id: str) -> dict[str, Any]:
+        db_path = self.avibe_home / "state" / "vibe.sqlite"
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        rows = con.execute("SELECT id, type, author, content_text FROM messages WHERE session_id = ? ORDER BY rowid ASC", (session_id,)).fetchall()
+        con.close()
+        return {"count": len(rows), "continued": any("P7262_CHILD_CONTINUED" in (r[3] or "") for r in rows), "snips": [(r[1], r[2], (r[3] or "")[:80]) for r in rows[-6:]]}
+
+    def viewer_check(self, parent_id: str, child_id: str) -> dict[str, Any]:
+        code = f"""
+import json, os, sys
+os.chdir('/tmp')
+sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
+from vibe import api
+from vibe.authorization import AuthorizationContext
+viewer = AuthorizationContext(instance_role='viewer', is_remote=True)
+p_reqs = api.get_vault_requests(session={parent_id!r}, user_context=viewer).get('requests', [])
+c_reqs = api.get_vault_requests(session={child_id!r}, user_context=viewer).get('requests', [])
+print(json.dumps({{'viewer_parent_count': len(p_reqs), 'viewer_child_count': len(c_reqs)}}))
+"""
+        sp = subprocess.run([self.vibe_python, "-c", code], cwd="/tmp", env=self._env(), capture_output=True, text=True, timeout=30)
+        assert sp.returncode == 0, f"viewer_check failed: {sp.stderr}"
+        return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
     def cleanup(self) -> None:
         subprocess.run([self.vibe_bin, "stop"], cwd="/tmp", env=self._env(), capture_output=True, timeout=45, check=False)
@@ -353,16 +399,25 @@ def main() -> int:
         def log_message(self, fmt: str, *a: Any) -> None:
             pass
 
+        def _json(self, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
             if parsed.path == "/__control/vault-state":
-                name = (parse_qs(parsed.query).get("secret_name") or [""])[0]
-                raw = json.dumps(ctrl.vault_state(name), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                self._json(ctrl.vault_state((qs.get("secret_name") or [""])[0]))
+                return
+            if parsed.path == "/__control/child-turns":
+                self._json(ctrl.child_turns_count((qs.get("session_id") or [""])[0]))
+                return
+            if parsed.path == "/__control/viewer-check":
+                self._json(ctrl.viewer_check((qs.get("parent_id") or [""])[0], (qs.get("child_id") or [""])[0]))
                 return
             self.send_response(404)
             self.end_headers()

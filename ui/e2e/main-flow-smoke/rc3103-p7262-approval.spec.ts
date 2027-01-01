@@ -1,11 +1,14 @@
 /**
- * 3.3.1rc3 #7262 Walk (sesk4xcxve4ev/61176):
- *   A real background Agent spawned from a foreground chat asks for a real Vault approval (`vibe vault request`):
- *   - Direction 1: Pending card stands in BOTH child session AND parent chat above (NO experimental whiteboard switch!);
- *                  answering (denying) it in the parent chat above settles it in BOTH parent & child!
- *   - Direction 2: Second background worker raises a second Vault approval; answering it in the child session settles
- *                  it in BOTH child & parent above!
- *   - Negative control on 3.3.0 (`P7262_EXPECT_330_NO_MIRROR=1`): child has the card, parent above has ZERO card!
+ * #7262 & PR #7476 Real-Browser Walk (per ses2cy36p3y3m/62172 & sesk4xcxve4ev/62162):
+ *   P7262_MODE=access_only (on 3.3.1rc3 be562ab7):
+ *     - Scene 4: Background Agent runs `vibe vault access P7262_ACCESS_KEY` -> real `access` approval card stands in
+ *       BOTH child & parent above -> Viewer sees neither -> approved in parent above -> settled in BOTH!
+ *   P7262_MODE=full_5_scenes (on PR #7476 wheel 58f188828d):
+ *     - Scene 1 & 2: Provision request `P7262_SECRET_ONE` stands ONCE in child & ONCE in parent above (`from_elsewhere: true`)
+ *       -> Viewer sees neither -> filled in ABOVE with a made-up value (`保存并让 AI 继续`) -> child goes on & card leaves BOTH!
+ *     - Scene 3: Provision request `P7262_SECRET_TWO` stands in BOTH (Page 1 stays open on parent!) -> filled in CHILD on Page 2
+ *       -> card leaves Page 1 (parent above) WITHOUT A RELOAD!
+ *     - Scene 4: Real `access` approval `P7262_ACCESS_KEY` stands in BOTH -> Viewer sees neither -> approved in parent above -> settled in BOTH!
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -74,51 +77,62 @@ async function sendMessage(page: Page, text: string): Promise<void> {
   await postDone;
 }
 
-async function answerVaultCardByDeny(page: Page, reqId: string): Promise<void> {
+async function fillProvisionCard(page: Page, reqId: string, secretValue: string): Promise<void> {
   const card = page.locator(`[data-request-id="${reqId}"]`).first();
-  await expect(card, `Vault card ${reqId} must be visible before answering`).toBeVisible({ timeout: 15_000 });
-  const provideBtn = card.getByRole('button', { name: /^(填写|Provide|审阅|Review)$/i }).first();
-  await expect(provideBtn).toBeVisible({ timeout: 10_000 });
-  await provideBtn.click();
+  await expect(card, `Provision card ${reqId} must be visible`).toBeVisible({ timeout: 15_000 });
+  await card.getByRole('button', { name: /^(填写|Provide)$/i }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg).toBeVisible({ timeout: 10_000 });
-  const denyBtn = dlg.getByRole('button', { name: /^(拒绝|Deny|Reject)$/i }).first();
-  await expect(denyBtn, 'VaultSecretDialog must show 拒绝 button').toBeVisible({ timeout: 10_000 });
-  await denyBtn.click();
-  // Confirm denial dialog ("拒绝这次填写请求？")
-  const confirmDeny = page.locator('[role="alertdialog"] button, [role="dialog"] button').filter({ hasText: /^(拒绝|确认拒绝|Deny|Reject|Confirm)$/i }).last();
-  if (await confirmDeny.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false)) {
-    await confirmDeny.click();
-  }
-  await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 15_000 });
+  const valInput = dlg.locator('input[type="password"], textarea, input:not([readonly]):not([disabled])').last();
+  await expect(valInput, 'VaultSecretDialog must show editable secret value input').toBeVisible({ timeout: 10_000 });
+  await valInput.fill(secretValue);
+  const saveBtn = dlg.getByRole('button', { name: /保存并让 AI 继续|Save and resume|保存|Save/i }).first();
+  await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
+  await saveBtn.click();
+  await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 20_000 });
 }
 
-test('#7262: background Agent approval stands in both child and parent above, answering in one settles the other', async ({ browser }, testInfo) => {
+async function approveAccessCard(page: Page, reqId: string): Promise<void> {
+  const card = page.locator(`[data-request-id="${reqId}"]`).first();
+  await expect(card, `Access approval card ${reqId} must be visible`).toBeVisible({ timeout: 15_000 });
+  await card.getByRole('button', { name: /^(审阅|Review)$/i }).first().click();
+  const dlg = page.locator('[role="dialog"]').last();
+  await expect(dlg).toBeVisible({ timeout: 10_000 });
+  const approveBtn = dlg.getByRole('button', { name: /^(批准|Approve)$/i }).first();
+  await expect(approveBtn, 'VaultApprovalDialog must show 批准 button').toBeVisible({ timeout: 10_000 });
+  await approveBtn.click();
+  await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 20_000 });
+}
+
+test('#7262 & PR #7476 mirrored Vault approval walk', async ({ browser }, testInfo) => {
   test.setTimeout(360_000);
   const engine = testInfo.project.name;
   const label = process.env.P7262_LABEL || `p7262-${engine}`;
-  const isNegCtrl330 = process.env.P7262_EXPECT_330_NO_MIRROR === '1';
+  const mode = process.env.P7262_MODE || 'full_5_scenes';
   const outDir = path.resolve(process.cwd(), 'e2e/.artifacts/p7262-reports', label);
   await fs.mkdir(outDir, { recursive: true });
 
   const { ready, stop } = await startHarness();
-  const report: Record<string, unknown> = { label, engine, isNegCtrl330, seed: ready.seed, steps: {} };
+  const report: Record<string, unknown> = { label, engine, mode, seed: ready.seed, steps: {} };
   const steps = report.steps as Record<string, unknown>;
   const pageErrors: string[] = [];
 
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN', colorScheme: 'light' });
   await stubVoiceWorklet(ctx);
   const page = await ctx.newPage();
-  page.on('pageerror', (e) => {
-    if (engine === 'webkit' && /due to access control checks/i.test(e.message)) return;
-    pageErrors.push(e.message);
-  });
+  const trackErrors = (p: Page) => {
+    p.on('pageerror', (e) => {
+      if (engine === 'webkit' && /due to access control checks/i.test(e.message)) return;
+      pageErrors.push(e.message);
+    });
+  };
+  trackErrors(page);
 
   const waitVaultReq = async (secretName: string) => {
-    let found: { id: string; session_id: string; status: string } | null = null;
+    let found: { id: string; request_type: string; session_id: string; status: string } | null = null;
     await expect.poll(async () => {
       const r = await fetch(`${ready.control_url}/__control/vault-state?secret_name=${encodeURIComponent(secretName)}`);
-      const j = (await r.json()) as { requests: Array<{ id: string; session_id: string; status: string }> };
+      const j = (await r.json()) as { requests: Array<{ id: string; request_type: string; session_id: string; status: string }> };
       const p = j.requests.find((x) => x.status === 'pending');
       if (p) found = p;
       return Boolean(p);
@@ -126,84 +140,120 @@ test('#7262: background Agent approval stands in both child and parent above, an
     return found!;
   };
 
+  const assertViewerSeesNeither = async (parentId: string, childId: string) => {
+    const r = await fetch(`${ready.control_url}/__control/viewer-check?parent_id=${encodeURIComponent(parentId)}&child_id=${encodeURIComponent(childId)}`);
+    const j = (await r.json()) as { viewer_parent_count: number; viewer_child_count: number };
+    expect(j.viewer_parent_count, 'Scene 5: Viewer must see ZERO pending requests in parent chat').toBe(0);
+    expect(j.viewer_child_count, 'Scene 5: Viewer must see ZERO pending requests in child session').toBe(0);
+    return j;
+  };
+
   try {
     if (process.env.TARGET_VERSION) {
       expect(ready.seed.version).toBe(process.env.TARGET_VERSION);
     }
     expect(ready.seed.whiteboard_meta, 'Fresh home must have NO experimental.session-whiteboard switch').toBeNull();
-
     const parentId = ready.seed.parent_id;
-    await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await sendMessage(page, 'P7262_RUN_WORKER_1 启动后台助手申请密钥');
 
-    const req1 = await waitVaultReq('P7262_SECRET_ONE');
-    expect(req1.session_id).not.toBe(parentId);
-    steps.req1 = req1;
+    // ========================================================================
+    // SCENES 1, 2, 3 (on PR #7476 wheel): Provision mirrored above, fill above -> child continues; fill in child -> leaves parent WITHOUT RELOAD
+    // ========================================================================
+    if (mode === 'full_5_scenes') {
+      await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await sendMessage(page, 'P7262_RUN_WORKER_1 启动后台助手一');
+      const req1 = await waitVaultReq('P7262_SECRET_ONE');
+      expect(req1.session_id).not.toBe(parentId);
+      steps.scene1_req1 = req1;
 
-    // 1. Child session shows pending card!
-    await page.goto(`${ready.base_url}/chat/${req1.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await expect(page.locator(`[data-request-id="${req1.id}"]`).first()).toBeVisible({ timeout: 20_000 });
-    await expect(page.locator(`[data-request-id="${req1.id}"]`).first()).toContainText('P7262_SECRET_ONE');
-    await page.screenshot({ path: path.join(outDir, 'p7262-1-child-pending.png') });
-    steps.childHasCard1 = true;
+      // Scene 5 (Viewer check while provision req1 is pending!)
+      steps.scene5_viewer_provision = await assertViewerSeesNeither(parentId, req1.session_id);
 
-    // 2. Parent chat above check!
-    await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    const parentApiResp = await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(parentId)}`);
-    expect(parentApiResp.status()).toBe(200);
-    const parentApiJson = (await parentApiResp.json()) as { requests?: Array<{ id: string; raised_by_session_id?: string }> };
-    const mirrored = (parentApiJson.requests || []).find((r) => r.id === req1.id);
+      // Scene 1: Child has EXACTLY 1 card (no duplicate!) AND Parent above has EXACTLY 1 card (from_elsewhere: true)!
+      await page.goto(`${ready.base_url}/chat/${req1.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(page.locator(`[data-request-id="${req1.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+      await expect(page.locator(`[data-request-id="${req1.id}"]`).first()).toContainText('P7262_SECRET_ONE');
+      await page.screenshot({ path: path.join(outDir, 's1-child1-pending.png') });
 
-    if (isNegCtrl330) {
-      await page.waitForTimeout(800);
-      await page.screenshot({ path: path.join(outDir, 'p7262-negctrl-330-parent-empty.png') });
-      expect(mirrored, 'NegCtrl 3.3.0: without whiteboard switch, parent chat must NOT mirror child request').toBeUndefined();
+      await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      const pApi1 = await (await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(parentId)}`)).json() as { requests?: Array<{ id: string; raised_by_session_id?: string; from_elsewhere?: boolean }> };
+      const mirrored1 = (pApi1.requests || []).find((r) => r.id === req1.id);
+      expect(mirrored1?.raised_by_session_id).toBe(req1.session_id);
+      expect(mirrored1?.from_elsewhere).toBe(true);
+      await expect(page.locator(`[data-request-id="${req1.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+      await expect(page.locator(`[data-request-id="${req1.id}"]`).first()).toContainText('P7262_SECRET_ONE');
+      await page.screenshot({ path: path.join(outDir, 's1-parent-above-pending.png') });
+      steps.scene1_bothShowCardOnce = true;
+
+      // Scene 2: Fill in ABOVE with a made-up value -> child goes on & card leaves BOTH chats!
+      await fillProvisionCard(page, req1.id, 'p7262-madeup-val-above-001');
+      await page.screenshot({ path: path.join(outDir, 's2-parent-after-fill.png') });
+      await expect.poll(async () => {
+        const r = await fetch(`${ready.control_url}/__control/child-turns?session_id=${encodeURIComponent(req1.session_id)}`);
+        const j = (await r.json()) as { continued: boolean };
+        return j.continued;
+      }, { timeout: 30_000, message: 'Scene 2: child session must wake and continue after parent fills secret' }).toBe(true);
+      await page.goto(`${ready.base_url}/chat/${req1.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(page.locator('main').getByText('P7262_CHILD_CONTINUED', { exact: false }).first()).toBeVisible({ timeout: 15_000 });
       expect(await page.locator(`[data-request-id="${req1.id}"]`).count()).toBe(0);
-      steps.negCtrl330NoMirror = true;
-      report.ok = true;
-      return;
+      await page.screenshot({ path: path.join(outDir, 's2-child-continued-and-settled.png') });
+      steps.scene2_fillAboveChildContinues = true;
+
+      // Scene 3: Worker 2 -> keep Page 1 open on parent (card visible!) -> fill in CHILD on Page 2 -> card leaves Page 1 WITHOUT A RELOAD!
+      await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await sendMessage(page, 'P7262_RUN_WORKER_2 启动后台助手二');
+      const req2 = await waitVaultReq('P7262_SECRET_TWO');
+      await expect(page.locator(`[data-request-id="${req2.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+      await page.screenshot({ path: path.join(outDir, 's3-parent-before-child-fill.png') });
+
+      const childPage = await ctx.newPage();
+      trackErrors(childPage);
+      await childPage.goto(`${ready.base_url}/chat/${req2.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(childPage.locator(`[data-request-id="${req2.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+      await fillProvisionCard(childPage, req2.id, 'p7262-madeup-val-child-002');
+      await childPage.close();
+
+      // Page 1 (parent above) MUST drop the card live WITHOUT any reload!
+      await expect(page.locator(`[data-request-id="${req2.id}"]`), 'Scene 3: card must leave parent chat WITHOUT a reload when filled in child').toHaveCount(0, { timeout: 20_000 });
+      await page.screenshot({ path: path.join(outDir, 's3-parent-settled-without-reload.png') });
+      steps.scene3_fillChildSettlesParentWithoutReload = true;
     }
 
-    expect(mirrored, '#7262: parent chat API must mirror pending child request with raised_by_session_id').toBeTruthy();
-    expect(mirrored?.raised_by_session_id).toBe(req1.session_id);
-    await expect(page.locator(`[data-request-id="${req1.id}"]`).first(), '#7262: parent chat above must render mirrored Vault approval card').toBeVisible({ timeout: 20_000 });
-    await expect(page.locator(`[data-request-id="${req1.id}"]`).first()).toContainText('P7262_SECRET_ONE');
-    await page.screenshot({ path: path.join(outDir, 'p7262-2-parent-above-pending.png') });
-    steps.parentAboveHasCard1 = true;
-
-    // 3. Answer (deny) in parent chat above -> settled in parent!
-    await answerVaultCardByDeny(page, req1.id);
-    await page.screenshot({ path: path.join(outDir, 'p7262-3-parent-settled.png') });
-    const parentAfter1 = await (await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(parentId)}`)).json() as { requests?: unknown[] };
-    expect(parentAfter1.requests || []).toEqual([]);
-
-    // 4. Return to child session -> settled there too!
-    await page.goto(`${ready.base_url}/chat/${req1.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await page.waitForTimeout(500);
-    expect(await page.locator(`[data-request-id="${req1.id}"]`).count(), '#7262: answering in parent above must settle card in child session').toBe(0);
-    const childAfter1 = await (await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(req1.session_id)}`)).json() as { requests?: unknown[] };
-    expect(childAfter1.requests || []).toEqual([]);
-    await page.screenshot({ path: path.join(outDir, 'p7262-4-child-settled.png') });
-    steps.dir1ParentAnswerSettlesChild = true;
-
-    // 5. Reverse direction: Worker 2 -> see in parent & child -> answer in CHILD -> settled in PARENT above!
+    // ========================================================================
+    // SCENE 4 & 5 (BOTH 3.3.1rc3 AND PR #7476): Real `access` approval mirrored above + Viewer sees neither!
+    // ========================================================================
     await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await sendMessage(page, 'P7262_RUN_WORKER_2 启动第二个后台助手');
-    const req2 = await waitVaultReq('P7262_SECRET_TWO');
-    steps.req2 = req2;
-    await expect(page.locator(`[data-request-id="${req2.id}"]`).first()).toBeVisible({ timeout: 20_000 });
+    await sendMessage(page, 'P7262_RUN_ACCESS 启动后台访问审批');
+    const reqAcc = await waitVaultReq('P7262_ACCESS_KEY');
+    expect(reqAcc.request_type).toBe('access');
+    expect(reqAcc.session_id).not.toBe(parentId);
+    steps.scene4_reqAccess = reqAcc;
 
-    await page.goto(`${ready.base_url}/chat/${req2.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await expect(page.locator(`[data-request-id="${req2.id}"]`).first()).toBeVisible({ timeout: 20_000 });
-    await answerVaultCardByDeny(page, req2.id);
+    // Scene 5: Viewer sees neither parent nor child access approval!
+    steps.scene5_viewer_access = await assertViewerSeesNeither(parentId, reqAcc.session_id);
 
+    // Child shows access approval card
+    await page.goto(`${ready.base_url}/chat/${reqAcc.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    await expect(page.locator(`[data-request-id="${reqAcc.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.locator(`[data-request-id="${reqAcc.id}"]`).first()).toContainText('P7262_ACCESS_KEY');
+    await page.screenshot({ path: path.join(outDir, 's4-child-access-pending.png') });
+
+    // Parent above shows the exact same access approval card -> approve in parent above!
     await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    await expect(page.locator(`[data-request-id="${reqAcc.id}"]`)).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.locator(`[data-request-id="${reqAcc.id}"]`).first()).toContainText('P7262_ACCESS_KEY');
+    await page.screenshot({ path: path.join(outDir, 's4-parent-access-pending.png') });
+
+    await approveAccessCard(page, reqAcc.id);
+    await page.screenshot({ path: path.join(outDir, 's4-parent-access-approved.png') });
+
+    // Return to child -> access approval settled there too!
+    await page.goto(`${ready.base_url}/chat/${reqAcc.session_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
     await page.waitForTimeout(500);
-    expect(await page.locator(`[data-request-id="${req2.id}"]`).count(), '#7262: answering in child must settle card in parent above').toBe(0);
-    const parentAfter2 = await (await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(parentId)}`)).json() as { requests?: unknown[] };
-    expect(parentAfter2.requests || []).toEqual([]);
-    await page.screenshot({ path: path.join(outDir, 'p7262-5-reverse-parent-settled.png') });
-    steps.dir2ChildAnswerSettlesParent = true;
+    expect(await page.locator(`[data-request-id="${reqAcc.id}"]`).count()).toBe(0);
+    const childAccAfter = await (await page.request.get(`${ready.base_url}/api/vault/requests?status=pending&session=${encodeURIComponent(reqAcc.session_id)}`)).json() as { requests?: unknown[] };
+    expect(childAccAfter.requests || []).toEqual([]);
+    await page.screenshot({ path: path.join(outDir, 's4-child-access-settled.png') });
+    steps.scene4_accessMirroredAndSettled = true;
 
     expect(pageErrors, `Zero pageErrors allowed: ${pageErrors.join(' | ')}`).toEqual([]);
     report.ok = true;
