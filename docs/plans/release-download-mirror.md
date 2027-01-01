@@ -161,7 +161,12 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
   from the `android-release` signing job and `release-mirror` R2 credentials)
   and populate only `latest/Avibe_android.apk` and
   `latest/Avibe_android.apk.sha256`. Its optional `source_sha` names the proven
-  master commit to build; the tools stay at master's head. A matching tag is not authorization to
+  master commit to build; the tools stay at master's head. If that commit's
+  workflow files differ from master's, GitHub refuses the run's own token the
+  release: sign with `publish=false`, run `scripts/android_release_publish.py
+  publish` from master on the signed artifact, with a login that has the
+  `workflow` scope and the SHA-256 of the artifact that was tested, then start
+  `release-mirror`. A matching tag is not authorization to
   install a runtime.
 - Other Avibe tags are named in a warning and skipped before asset validation.
   Previously published objects under now-ignored tags (including Iroh Apple,

@@ -234,7 +234,8 @@ class SystemSecretStore:
             if item.group.startswith("im."):
                 get_platform_descriptor(item.section).create_config({item.field: value})
             generation = secrets.token_hex(16)
-            result[key] = Prepared(key, generation, _verify(key, value.encode()), mask_secret_value(value))
+            masked = '****' if key == _INSTANCE_KEY and _is_document(value) else mask_secret_value(value)
+            result[key] = Prepared(key, generation, _verify(key, value.encode()), masked)
         return result
 
     def prepare_live(self, updates: Mapping[str, str | None]) -> dict[str, Prepared | None]:
@@ -559,6 +560,45 @@ def _remote_key(cloud, config_path=None):
     return os.getpid(), Path(path).absolute(), refs
 
 
+_INSTANCE_KEY = 'sys.remote.vibe_cloud.default.instance_secret'
+_PROOF = 'instance_proof'
+
+
+@dataclass(frozen=True)
+class _InstanceProof:
+    value: str = field(repr=False)
+    generation: str
+
+
+def _is_document(value: str) -> bool:
+    return value.lstrip().startswith(('{', '[', '"', '\ufeff'))
+
+
+def _split_instance_secret(values: dict, generation: str | None) -> None:
+    """Keep only the filing name in the ordinary field. A document is never itself a credential."""
+    if not _is_document(value := values.get(_INSTANCE_KEY, '')):
+        return
+
+    def unique(pairs):
+        doc = dict(pairs)
+        if len(doc) != len(pairs):
+            raise ValueError('ambiguous instance credential')
+        return doc
+
+    def valid(part):
+        # The mail transport also rejects joined header values and values over 512 bytes.
+        return (isinstance(part, str) and 0 < len(part) <= 512 and part.isascii() and part.isprintable()
+                and ' ' not in part and ',' not in part)
+
+    doc = json.loads(value, object_pairs_hook=unique)
+    if (not generation or not isinstance(doc, dict) or doc.keys() != {'v', 'name', 'proof'}
+            or type(doc['v']) is not int or doc['v'] != 1 or doc['name'] == doc['proof']
+            or not valid(doc['name']) or not valid(doc['proof'])):
+        raise ValueError('unsupported instance credential')
+    values[_INSTANCE_KEY] = doc['name']
+    values[_PROOF] = _InstanceProof(doc['proof'], generation)
+
+
 _SESSION_KEY = 'sys.remote.vibe_cloud.default.session_secret'
 _SIGNING = 'session_signing'
 
@@ -593,6 +633,10 @@ def _open_remote(cloud, key, *, bypass_agent=False):
             result.errors[item.key] = 'corrupt_envelope'
         elif not result.values.get(item.key, '').strip():
             result.errors.setdefault(item.key, 'corrupt_envelope' if item.key in result.values else 'avault_unavailable')
+    try:
+        _split_instance_secret(result.values, result.generations.get(_INSTANCE_KEY))
+    except (ValueError, KeyError, TypeError, RecursionError):
+        result.errors.setdefault(_INSTANCE_KEY, 'unsupported_credential')
     try:
         _split_session_keys(result.values)
     except (ValueError, KeyError, TypeError, RecursionError):
@@ -666,6 +710,7 @@ def resolve_remote_access(config, *, fresh=False, bypass_agent=False) -> tuple[V
                 setattr(runtime, item.field + '_ref', None)
                 setattr(runtime, item.field + '_generation', None)
         runtime._session_signing = values.get(_SIGNING)
+        runtime._instance_proof = values.get(_PROOF)
     return runtime, status
 
 
@@ -691,7 +736,8 @@ def instance_proof(cloud: VibeCloudRemoteAccessConfig) -> str:
     """What a resolved snapshot sends to the issuer, never the source of a local name."""
     if _remote_key(cloud) is not None or not cloud.instance_secret:
         raise RemoteCredentialUnavailable('remote_access_outside_gui_session')
-    return cloud.instance_secret
+    proof = getattr(cloud, '_instance_proof', None)
+    return proof.value if proof else cloud.instance_secret
 
 
 def request_credentials(cloud: VibeCloudRemoteAccessConfig) -> tuple[str, str, str] | None:
@@ -1019,9 +1065,13 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
         resolved, status = resolve_remote_access(cloud, bypass_agent=True)
         if status.error:
             return
-    prepared = store.prepare({**{item.key: getattr(resolved, item.field) for item in REMOTE_FIELDS},
-                              _SESSION_KEY: _session_document(resolved)})
-    if not all(prepared.get(item.key) for item in REMOTE_FIELDS):
+    # A partial migration must not overwrite a sealed pair with its filing name.
+    updates = {item.key: getattr(resolved, item.field) for item in REMOTE_FIELDS}
+    if getattr(resolved, '_instance_proof', None):
+        del updates[_INSTANCE_KEY]
+    updates[_SESSION_KEY] = _session_document(resolved)
+    prepared = store.prepare(updates)
+    if not all(prepared.get(key) for key in updates):
         return
     # Recheck the full snapshot with exclusive binding admission held.
     with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):

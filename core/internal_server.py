@@ -440,7 +440,7 @@ def create_app(
                     pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-                and arguments.get("action") in {"chat_stream", "voice_turn"}):
+                and arguments.get("action") in {"chat_stream", "voice_turn", "speech_stream"}):
             async def device_stream():
                 # One request owns all work. Backpressure is bounded and closing
                 # the response cancels the same host operation as ordinary IPC.
@@ -2022,6 +2022,13 @@ def create_app(
         from core.backend_failure_retry import retry_binding
 
         failure_retry = retry_binding(delivery)
+        hub = getattr(controller, "model_hub_service", None)
+        if failure_retry and failure_retry.get("manages") and delivery["state"] in ("reserved", "queued") and hub is not None:
+            # The Retry of somebody who has the one in Models is worth the same. Should it fail, the message says so itself.
+            try:
+                await hub.retry_locked_engine()
+            except Exception:
+                logger.warning("A Retry could not unlock the Model Hub engine", exc_info=True)
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import try_wake
 

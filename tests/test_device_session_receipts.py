@@ -1208,13 +1208,15 @@ async def test_matching_drain_deadline_limits_admission_not_an_acquired_receipt_
     assert conversation.envelope is None
 
 
-async def test_audio_limit_marker_failed_write_keeps_original_result_recoverable(receipt_owner):
+async def test_failed_audio_limit_write_retries_without_resynthesizing(receipt_owner):
     from sqlalchemy import event
     from sqlalchemy.exc import OperationalError
 
     h = receipt_owner
     original = await h.reserve()
     h.complete(original, "Original result.")
+    later = await h.reserve()
+    h.complete(later, "Shorter result.")
     rid, _ = await h.answer()
     envelope = h.conversation.envelope
     writer = get_cached_sqlite_engine(synchronous_full=True)
@@ -1233,7 +1235,11 @@ async def test_audio_limit_marker_failed_write_keeps_original_result_recoverable
     assert h.conversation.envelope is None
     assert set(h.pending_entries[original]) == {"delivery", "settled"}
     await h.answer()
-    assert h.speech == ["Original result."]
+    assert h.speech == ["Shorter result."]
+    async with asyncio.timeout(3):
+        while "audio_too_long" not in h.pending_entries[original]:
+            await asyncio.sleep(.01)
+    assert not h.pending_entries[original]["settled"]
 
 
 async def test_audio_limit_report_cannot_clear_a_replaced_envelope_in_writer(receipt_owner, monkeypatch):
@@ -1249,12 +1255,30 @@ async def test_audio_limit_report_cannot_clear_a_replaced_envelope_in_writer(rec
     def replace_during_writer(*args, **kwargs):
         with bound(*args, **kwargs) as snapshot:
             if kwargs.get("write"):
-                assert envelope.phase == "withheld"
+                assert envelope.phase == "withheld" and h.conversation.envelope is envelope
+                assert kwargs.get("conversation") is None
                 h.conversation.envelope = replacement
             yield snapshot
 
     monkeypatch.setattr(h.owner, "_bound", replace_during_writer)
-    with pytest.raises(ValueError, match="device_playback_mismatch"):
-        await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
+    await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
     assert h.conversation.envelope is replacement
-    assert set(h.pending_entries[original]) == {"delivery", "settled"} and not h.pending_entries[original]["settled"]
+    assert h.pending_entries[original]["audio_too_long"] == envelope.result.rendered_revision
+    assert not h.pending_entries[original]["settled"]
+
+
+async def test_display_name_change_is_a_new_rendering_after_audio_limit(receipt_owner):
+    h = receipt_owner
+    original = await h.reserve()
+    h.complete(original, "@<bot:main> finished the check.")
+    rid, _ = await h.answer()
+    envelope = h.conversation.envelope
+    assert h.speech == ["Vibey finished the check."]
+    await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
+    assert h.pending_entries[original]["audio_too_long"] == envelope.result.rendered_revision
+    assert not h.pending_entries[original]["settled"]
+    with BotService() as bots:
+        bots.update_bot("main", display_name="New partner")
+    await h.answer()
+    assert h.conversation.envelope.result.rendered_revision != envelope.result.rendered_revision
+    assert h.speech == ["New partner finished the check."]

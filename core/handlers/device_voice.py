@@ -25,6 +25,10 @@ MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
 MAX_VOICE_ERROR_BYTES = 1024
 VOICE_ERROR_READ_SECONDS = 1
+SPEECH_PROFILE = "avibe-speech-v1"
+SPEECH_PCM_BLOCK_BYTES = 9600
+SPEECH_PCM_SAMPLES = 24000 * 30
+SPEECH_EVENT_BYTES = SPEECH_PCM_BLOCK_BYTES * 4 // 3 + 512
 VOICE_SERVICE_MESSAGES = {
     "voice_not_configured": "voiceNotConfigured",
     "voice_quota_exhausted": "voiceQuotaExhausted",
@@ -35,6 +39,7 @@ VOICE_FAILURE_REASONS = {
     "voice_unavailable": "voice_unavailable", "voice_upstream_unavailable": "voice_upstream_unavailable",
     "voice_response_too_large": "voice_response_too_large", "audio_too_large": "audio_too_large",
     "invalid_speech": "invalid_speech", "speech_withheld": "speech_withheld", "invalid_device_id": "invalid_device_id",
+    "audio_too_long": "audio_too_long",
     "device_realtime_unavailable": "voice_upstream_unavailable",
     "device_chat_tools_forbidden": "chat_failed",
     "device_chat_unavailable": "chat_failed", "device_chat_not_active": "chat_failed", "device_chat_closed": "chat_failed",
@@ -47,6 +52,13 @@ class VoiceUpstreamFailure(ValueError):
     def __init__(self, detail: int | str, *, reason: str = "voice_upstream_unavailable"):
         super().__init__(reason)
         self.detail = detail
+
+
+class SpeechPCMOverage(VoiceUpstreamFailure):
+    """Ordered, decoded samples exceeded the playback budget."""
+
+    def __init__(self):
+        super().__init__("protocol", reason="audio_too_long")
 
 
 def _failure(controller, code: str, key: str) -> dict:
@@ -94,12 +106,13 @@ async def _cloud_audio_failure(response: aiohttp.ClientResponse, action: str) ->
 
 def _voice_failure(controller, action: str, error: Exception) -> dict:
     reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
-    if isinstance(error, VoiceUpstreamFailure) and action in {"transcribe", "speech"} and str(error) in VOICE_SERVICE_MESSAGES:
+    if (isinstance(error, VoiceUpstreamFailure) and action in {"transcribe", "speech", "speech_stream"}
+            and str(error) in VOICE_SERVICE_MESSAGES):
         reason = str(error)
     response = _failure(controller, "device_voice_unavailable", VOICE_SERVICE_MESSAGES.get(reason, "unavailable"))
     if reason:
         response["payload"]["reason"] = reason
-    if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
+    if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe", "speech_stream"}:
         response["payload"]["failure_detail"] = error.detail
     return response
 
@@ -312,9 +325,94 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
+async def _speech_events(content):
+    """Bound a complete SSE record across arbitrary HTTP reads."""
+    pending = bytearray()
+    fields = {}
+    size = 0
+    async for chunk in content.iter_chunked(4096):
+        lines = chunk.split(b"\n")
+        for piece in lines[:-1]:
+            pending.extend(piece)
+            size += len(pending) + 1
+            if size > SPEECH_EVENT_BYTES:
+                raise VoiceUpstreamFailure("protocol")
+            line = bytes(pending).removesuffix(b"\r")
+            pending.clear()
+            if not line:
+                if fields:
+                    if fields.keys() != {b"event", b"data"}:
+                        raise VoiceUpstreamFailure("protocol")
+                    yield fields[b"event"], fields[b"data"]
+                    fields.clear()
+                size = 0
+            elif not line.startswith(b":"):
+                key, sep, value = line.partition(b":")
+                if not sep or key not in {b"event", b"data"} or key in fields:
+                    raise VoiceUpstreamFailure("protocol")
+                fields[key] = value.removeprefix(b" ")
+        pending.extend(lines[-1])
+        if size + len(pending) > SPEECH_EVENT_BYTES:
+            raise VoiceUpstreamFailure("protocol")
+    if pending or fields:
+        raise VoiceUpstreamFailure("protocol")
+
+
+def _speech_data(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate_key")
+    return data
+
+
+async def _read_speech_pcm(content, on_pcm):
+    samples = seq = 0
+    complete = False
+    async for kind, raw in _speech_events(content):
+        if complete:
+            raise VoiceUpstreamFailure("protocol")
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_speech_data)
+        except (ValueError, RecursionError):
+            raise VoiceUpstreamFailure("protocol") from None
+        if not isinstance(data, dict):
+            raise VoiceUpstreamFailure("protocol")
+        if kind == b"audio" and data.keys() == {"seq", "pcm_b64"}:
+            encoded = data["pcm_b64"]
+            if (type(data["seq"]) is not int or data["seq"] != seq or not isinstance(encoded, str)
+                    or not 0 < len(encoded) <= SPEECH_PCM_BLOCK_BYTES * 4 // 3):
+                raise VoiceUpstreamFailure("protocol")
+            try:
+                pcm = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise VoiceUpstreamFailure("protocol") from None
+            if not 0 < len(pcm) <= SPEECH_PCM_BLOCK_BYTES or len(pcm) % 2:
+                raise VoiceUpstreamFailure("protocol")
+            samples += len(pcm) // 2
+            if samples > SPEECH_PCM_SAMPLES:
+                raise SpeechPCMOverage()
+            await on_pcm(pcm)
+            seq += 1
+        elif kind == b"done" and data.keys() == {"total_samples"}:
+            count = data["total_samples"]
+            if type(count) is not int or count != samples or not samples:
+                raise VoiceUpstreamFailure("protocol")
+            complete = True
+        elif kind == b"abort" and data.keys() == {"code"} and data["code"] == "revoked":
+            raise VoiceUpstreamFailure("protocol", reason="speech_withheld")
+        elif kind == b"abort" and data.keys() == {"code"} and data["code"] == "upstream_error":
+            raise VoiceUpstreamFailure("upstream")
+        else:
+            raise VoiceUpstreamFailure("protocol")
+    if not complete:
+        raise VoiceUpstreamFailure("protocol")
+    return {"total_samples": samples}
+
+
 async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
                       mp3: bool = False, prompt_key: str | None = None, runtime=None,
-                      on_sound: Callable[[bytes], None] | None = None) -> dict:
+                      on_sound: Callable[[bytes], None] | None = None, on_pcm=None,
+                      lines: aiohttp.TCPConnector | None = None) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
@@ -322,10 +420,16 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     the cloud holds that to a share of the month's limit; one that does not know it ignores it. ``mp3`` asks for speech as
     MP3, which the answer's ``type`` then names; a cloud or a model that cannot give it answers with WAV as ever.
     ``on_sound``, with ``mp3``, gets the sound while it is being made, where the cloud sends it so; the answer is the same,
-    and what fails after the first sound was paid for and is not asked again.
+    and what fails after the first sound was paid for and is not asked again. ``lines`` holds a line that is open already
+    (``core.cloud_line``); without it the call opens its own.
+
+    ``on_pcm`` opts managed speech into v1. It receives validated PCM with
+    backpressure. A legacy server can return its complete WAV on the same POST.
     """
     from core.audio_asr import AudioAsrService
 
+    if on_pcm is not None and (action != "speech" or mp3):
+        raise ValueError("invalid_speech")
     asr = AudioAsrService(config)
     if runtime is None:
         runtime = await asr.runtime_config(require_asr=action == "transcribe")
@@ -355,13 +459,13 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
         "X-Vibe-Device-Secret": runtime.device_secret,
         **({"X-Avibe-Speech-Use": use} if use else {}),
         **({"Accept": "audio/mpeg"} if mp3 else {}),
-        **({"X-Avibe-Speech-Stream": "1"} if mp3 and on_sound else {}),
+        **({"X-Avibe-Speech-Stream": "1"} if on_pcm is not None or (mp3 and on_sound) else {}),
     }
     until = time.monotonic() + 60
     cached = None
-    # Only the default WAV path may reuse a managed fixed prompt, even if a
-    # client requesting MP3 ends up receiving WAV from an older service.
-    if action != "speech" or use is not None or mp3:
+    # Only the default WAV path may reuse a managed fixed prompt, even if
+    # an opted-in stream or MP3 request receives WAV from an older service.
+    if action != "speech" or use is not None or mp3 or on_pcm is not None:
         prompt_key = None
     if prompt_key:
         cached = await cache.load(prompt_key)
@@ -378,9 +482,9 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
         return await client.post(url, headers=headers, allow_redirects=False, timeout=left, **body)
 
     try:
-        async with aiohttp.ClientSession() as client:
+        async with aiohttp.ClientSession(connector=lines, connector_owner=lines is None) as client:
             response = await ask(client, kwargs)
-            if response.status == 422 and voice:
+            if response.status == 422 and voice and on_pcm is None:
                 # A cloud from before the voices refuses the field. Better the cloud's own voice than none.
                 response.close()
                 headers.pop(cache.HEADER, None)
@@ -396,6 +500,13 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                     return {"audio": base64.b64encode(cached[1]).decode("ascii")}
                 if response.status != 200:
                     raise await _cloud_audio_failure(response, action)
+                if on_pcm is not None:
+                    media = aiohttp.helpers.parse_mimetype(response.headers.get("Content-Type", ""))
+                    if (media.type, media.subtype) == ("text", "event-stream") and (
+                            media.parameters.getall("profile", []) == [SPEECH_PROFILE]):
+                        return await _read_speech_pcm(response.content, on_pcm)
+                    if response.content_type != "audio/wav":
+                        raise VoiceUpstreamFailure("protocol")
                 data = bytearray()
                 first_audio_at_ns = None
                 streamed = bool(mp3 and on_sound) and response.content_type == speech_stream.CONTENT_TYPE
@@ -611,6 +722,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                        "tts_available": "requires_cloud_capability", "idle_link": True}
         elif action == "open":
             payload = await sessions.open(peer, args, launch=launch, deadline=request.deadline)
+            payload["speech_stream"] = True
         elif action == "idle_connected" and set(args) == {"action", "conversation_id"}:
             await sessions.idle_connected(peer, args["conversation_id"])
             payload = {}
@@ -676,6 +788,28 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         elif action == "speech" and set(args) == {"action", "text"}:
             voice = await run_sync(lambda: sessions.voice(launch))
             payload = await cloud_audio(controller.config, "speech", args["text"], voice=voice)
+        elif action == "speech_stream" and emit and set(args) == {
+                "action", "conversation_id", "request_id", "segment_id"}:
+            text, authorize, overage = await sessions.speech_stream_source(
+                peer, args["conversation_id"], args["request_id"], args["segment_id"])
+            voice = await run_sync(lambda: sessions.voice(launch))
+            seq = 0
+
+            async def on_pcm(pcm):
+                nonlocal seq
+                await authorize(pcm=True)
+                await emit({"event": "speech_pcm", "seq": seq, "pcm_b64": base64.b64encode(pcm).decode("ascii"),
+                            "at_ns": time.monotonic_ns()})
+                seq += 1
+
+            await authorize()
+            try:
+                payload = await cloud_audio(controller.config, "speech", text, voice=voice, on_pcm=on_pcm)
+            except SpeechPCMOverage:
+                await overage()
+                raise
+            # A complete WAV keeps the original pre-playback overage and revision checks.
+            await authorize(current=seq > 0)
         elif action == "device_control" and set(args) == {
                 "action", "conversation_id", "request_id", "text", "output"}:
             payload = await sessions.device_control(

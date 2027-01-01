@@ -81,7 +81,9 @@ async def cloud(device_runtime, monkeypatch):
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", cloud_audio)
     # Replace the inherited fixed runtime stub with the real plaintext resolver.
     monkeypatch.setattr(AudioAsrService, "_runtime_config", _RESOLVE_RUNTIME)
+    # The voice service reads current settings even without a chat dispatch.
     runtime.controller.config.audio_asr.enabled = True
+    runtime.controller.config.save()
     fake.observed = _host_observer(monkeypatch)
     fake.cache = paths.get_state_dir() / "device-prompt-cache/v1"
     assert fake.cache.is_relative_to(runtime.home)
@@ -134,6 +136,7 @@ async def test_fixed_prompt_one_post_per_turn_and_current_voice(cloud, device_ru
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
     cloud.pairing.instance_id = "different-instance"
+    runtime.controller.config.save()
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
     assert all(b"fixture-secret" not in path.read_bytes() for path in cloud.cache.iterdir())
@@ -144,6 +147,7 @@ async def test_same_instance_repair_has_its_own_cache(cloud, device_runtime):
     await speak(cloud, device_runtime)
     await speak(cloud, device_runtime)
     cloud.pairing.instance_secret = "replacement-fixture-secret"
+    device_runtime.controller.config.save()
     await speak(cloud, device_runtime)
     await speak(cloud, device_runtime)
     assert [sent for _, sent in cloud.requests] == [[], [FIRST], [], [FIRST]]
@@ -579,7 +583,10 @@ async def test_change_after_cloud_confirmation_refuses_prepared_audio(cloud, dev
                 with BotService() as bots:
                     bots.update_bot("main", voice="xunanchuan_v3.1")
             else:
-                cloud.pairing.instance_secret = "replacement-fixture-secret"
+                # The controller is still the one that prepared this answer.
+                replacement = V2Config.load()
+                replacement.remote_access.vibe_cloud.instance_secret = "replacement-fixture-secret"
+                replacement.save()
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, "playback", change_before_playback)

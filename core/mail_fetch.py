@@ -214,7 +214,7 @@ class Beside:
         turn.snapshot = identity.read_snapshot(config=turn.config)
         if turn.snapshot.current is None:
             raise RelayError(Failure.UNAVAILABLE)
-        relay = Relay(turn._credentials, turn.check, stop=stop, **more)
+        relay = Relay(turn._credentials, turn.check_dispatch, stop=stop, **more)
         relay.deadline = time.monotonic() + self.seconds
         return relay, turn
 

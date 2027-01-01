@@ -37,6 +37,8 @@ class Prompt:
 
 
 def scope(config, runtime):
+    if binding := getattr(runtime, "prompt_binding", None):
+        return runtime.base_url, runtime.instance_id, *binding
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     pairing = pairing_epoch(config)
     return runtime.base_url, runtime.instance_id, getattr(cloud, "instance_secret_generation", None), pairing

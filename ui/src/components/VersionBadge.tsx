@@ -1423,6 +1423,7 @@ export const VersionBadge: React.FC<{
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
             pythonRequirement: activePythonRequirement,
+            installFailure: 'install_failure' in upgradeResult ? upgradeResult.install_failure ?? null : null,
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,

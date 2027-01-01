@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import threading
 import time
@@ -32,6 +32,7 @@ from vibe.i18n import t
 POLICY = "device_voice_session_v1"
 REPLY_MARGIN_SECONDS = .2
 WRITE_RETRY_SECONDS = 2
+MAX_PENDING_OVERAGES = 2 * device_pending.MAX_PENDING
 MAX_OPEN_FENCES = 128
 IDLE_WAIT_SECONDS = 5
 BADGE_CALIBRATION_SECONDS = 60
@@ -82,6 +83,9 @@ class Envelope:
     outputs: tuple[tuple[str, str], ...]
     parts: tuple[str, ...]
     phase: str = "prepared"
+    speech_stream_started: bool = False
+    stream_pcm: bool = False
+    stream_first_frame_authorized: bool = False
     result: device_pending.Result | None = None
     news: device_pending.Result | None = None
     playback_id: str | None = None
@@ -96,6 +100,12 @@ class Envelope:
     @property
     def segments(self):
         return [f"s{i + 1}" for i in range(len(self.parts))]
+
+
+@dataclass
+class PendingOverage:
+    expires_at: datetime
+    writer: asyncio.Task | None = None
 
 
 @dataclass
@@ -140,6 +150,7 @@ class Conversation:
     loop: asyncio.AbstractEventLoop | None = None
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     live_turns: dict[str, LiveTurn] = field(default_factory=dict)
+    refused_stream_notices: dict[tuple[str, str], None] = field(default_factory=dict)
 
 
 class DeviceSessions:
@@ -148,6 +159,8 @@ class DeviceSessions:
         self.conversations: dict[str, Conversation] = {}
         self._owners_lock = threading.RLock()
         self._acquisitions: dict[tuple, Acquisition] = {}
+        self._pending_overages: dict[tuple[str, int, str, str], PendingOverage] = {}
+        self._overage_version = 0
         self._revoked_opens: dict[tuple, float] = {}
         self._open_fenced_until = 0.0
 
@@ -524,12 +537,13 @@ class DeviceSessions:
     def _copy(self, key, **values):
         return t("device." + key, self._language(), **values)
 
-    def _bound_projector(self, conn, binding, conversation):
+    def _bound_projector(self, conn, binding, conversation=None):
         name = self._display_name(conn, binding)
 
         def project(outputs):
             mail_names = surface_text.mail_names_in(conn, outputs)
-            return self._project(outputs, name, binding.bot, conversation.unavailable_outputs, mail_names=mail_names)
+            unavailable = conversation.unavailable_outputs if conversation is not None else None
+            return self._project(outputs, name, binding.bot, unavailable, mail_names=mail_names)
 
         return project
 
@@ -565,10 +579,26 @@ class DeviceSessions:
             with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
                 return device_pending.awaiting_wake(conn, Store(binding.launch.root), binding,
                     self._bound_projector(conn, binding, conversation), include_news=include_news)
-        results = await asyncio.to_thread(read)
-        if conversation.closed:
-            raise ValueError("device_session_unavailable")
-        return results
+        while True:
+            version = self._overage_version
+            results = await asyncio.to_thread(read)
+            if conversation.closed:
+                raise ValueError("device_session_unavailable")
+            if version == self._overage_version:
+                break
+            # A marker can land while the reader still has an old SQLite
+            # snapshot. Reread before trusting that snapshot to select audio.
+        self._expire_overages()
+        projected = []
+        for item in results:
+            pending = self._pending_overage(conversation.binding, item)
+            if pending is not None:
+                self._queue_overage(peer, conversation.binding, item, pending)
+                if not include_news:
+                    continue
+                item = replace(item, parts=(), over_budget=True)
+            projected.append(item)
+        return tuple(projected)
 
     async def answer(self, peer, cid, rid, text, emit, *, deadline=None):
         conversation = self._conversation(cid)
@@ -703,6 +733,33 @@ class DeviceSessions:
         await self._speak(peer, conversation, envelope, emit)
         return {"request_id": rid, **({"outcome": outcome} if outcome else {})}
 
+    async def speech_stream_source(self, peer, cid, rid, segment):
+        """Bind one synthesis to the already selected, single-part wake envelope."""
+        conversation, envelope = await self._envelope(peer, cid, rid, [segment])
+        if (conversation.epoch is None or envelope.notify or envelope.phase != "prepared"
+                or getattr(envelope, "prompt_ref", None) is not None):
+            raise ValueError("speech_withheld")
+
+        async def authorize(*, current=True, pcm=False):
+            await self.check(peer, conversation)
+            if ((current and not await self._can_start_audio(peer, conversation, envelope, stream=True))
+                    or conversation.closed or conversation.envelope is not envelope
+                    or envelope.phase not in {"prepared", "started"}):
+                raise ValueError("speech_withheld")
+            if pcm:
+                envelope.stream_pcm = True
+
+        async def overage():
+            # This is evidence from an admitted, validated provider stream.
+            # Record it before another owner check or cancellable await.
+            await self._withhold_playback(peer, conversation, envelope, "audio_too_long", deadline=None)
+
+        await authorize(current=False)
+        if envelope.speech_stream_started or envelope.phase != "prepared":
+            raise ValueError("speech_withheld")
+        envelope.speech_stream_started = True
+        return envelope.parts[0], authorize, overage
+
     async def _envelope(self, peer, cid, rid, segments):
         conversation = self._conversation(cid)
         await self.check(peer, conversation)
@@ -720,29 +777,78 @@ class DeviceSessions:
 
     async def playback_unavailable(self, peer, cid, rid, segments, reason, *, deadline=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
+        if reason == "speech_withheld" and envelope.speech_stream_started and envelope.phase in {"prepared", "started"}:
+            self._clear_withheld(conversation, envelope)
+            return
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
-        envelope.phase = "withheld"  # The same prepared envelope cannot now start.
+        await self._withhold_playback(peer, conversation, envelope, reason, deadline=deadline)
+
+    @staticmethod
+    def _overage_key(binding, selected):
+        return binding.binding_id, binding.generation, selected.request_id, selected.rendered_revision
+
+    def _pending_overage(self, binding, selected):
+        if not self._pending_overages or selected is None or selected.over_budget:
+            return None
+        return self._pending_overages.get(self._overage_key(binding, selected))
+
+    def _expire_overages(self):
+        now = device_pending.utc_now()
+        for key, pending in tuple(self._pending_overages.items()):
+            if pending.expires_at <= now:
+                del self._pending_overages[key]
+                self._overage_version += 1
+
+    def _remember_overage(self, binding, selected):
+        self._expire_overages()
+        key = self._overage_key(binding, selected)
+        pending = self._pending_overages.get(key)
+        if pending is None:
+            if len(self._pending_overages) >= MAX_PENDING_OVERAGES:
+                del self._pending_overages[next(iter(self._pending_overages))]
+            self._pending_overages[key] = pending = PendingOverage(selected.expires_at)
+            self._overage_version += 1
+        return pending
+
+    def _queue_overage(self, peer, binding, selected, pending, *, deadline=None):
+        if pending.writer is not None:
+            return pending.writer
+        key = self._overage_key(binding, selected)
+
+        def mark(until):
+            from avibe_device.v2 import Store
+
+            # This content fact survives a connection closing or changing.
+            # The writer still requires the same binding and rendering.
+            with self._bound(peer, binding, write=True, deadline=until) as (conn, current_binding):
+                if time.monotonic() >= until:
+                    raise ValueError("deadline_expired")
+                return device_pending.mark_audio_too_long(conn, Store(binding.launch.root), current_binding,
+                    selected, self._bound_projector(conn, current_binding))
+
+        async def write():
+            try:
+                step, _ = await land_step(asyncio.to_thread(_retry_writer, mark, deadline))
+                if step.result() and self._pending_overages.get(key) is pending:
+                    del self._pending_overages[key]
+                    self._overage_version += 1
+            finally:
+                pending.writer = None
+
+        pending.writer = asyncio.create_task(write())
+        # A failed detached write leaves the content fact available for a
+        # later scan to retry. A caller still waiting gets the same error.
+        pending.writer.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return pending.writer
+
+    async def _withhold_playback(self, peer, conversation, envelope, reason, *, deadline):
+        envelope.phase = "withheld"  # No new playback, even if the write waits.
         try:
             if envelope.result is not None and reason == "audio_too_long":
-                def mark(until):
-                    from avibe_device.v2 import Store
-
-                    with self._bound(peer, conversation.binding, write=True, deadline=until,
-                                     conversation=conversation) as (conn, binding):
-                        if time.monotonic() >= until:
-                            raise ValueError("deadline_expired")
-                        if conversation.envelope is not envelope or envelope.phase != "withheld":
-                            raise ValueError("device_playback_mismatch")
-                        # A valid report may describe an outdated rendering.
-                        # Acknowledge the attempt without marking or settling it.
-                        device_pending.mark_audio_too_long(conn, Store(binding.launch.root), binding,
-                            envelope.result, self._bound_projector(conn, binding, conversation))
-
-                step, cancelled = await land_step(asyncio.to_thread(_retry_writer, mark, deadline))
-                step.result()
-                if cancelled:
-                    raise asyncio.CancelledError
+                pending = self._remember_overage(conversation.binding, envelope.result)
+                writer = self._queue_overage(peer, conversation.binding, envelope.result, pending, deadline=deadline)
+                await asyncio.shield(writer)
             elif envelope.source_request_id and reason == "invalid_speech":
                 conversation.unavailable_outputs.update(dict.fromkeys(envelope.outputs, reason))
         finally:
@@ -753,7 +859,20 @@ class DeviceSessions:
                     self._retire(conversation, envelope.result or envelope.news)
                 conversation.signal.set()
 
-    async def _can_start_audio(self, peer, conversation, envelope):
+    def _clear_withheld(self, conversation, envelope):
+        if conversation.envelope is envelope:
+            if envelope.speech_stream_started and (selected := envelope.result) is not None:
+                with self._owners_lock:
+                    refused = conversation.refused_stream_notices
+                    refused[selected.turn_id, selected.request_id] = None
+                    if len(refused) > device_pending.MAX_PENDING:
+                        refused.pop(next(iter(refused)))
+                    self._retire(conversation, selected)
+            conversation.envelope = None
+            if conversation.idle_link:
+                conversation.signal.set()
+
+    async def _can_start_audio(self, peer, conversation, envelope, *, stream=False):
         if not await self._prompt_current(peer, conversation, envelope):
             return False
         if envelope.notify:
@@ -762,7 +881,9 @@ class DeviceSessions:
             return True
         current = await asyncio.to_thread(self._read_current_result, peer, conversation, envelope.result)
         return (current == envelope.result
-                and (not envelope.requires_recent or current.recent_at(device_pending.utc_now())))
+                and (not stream or current.parts == envelope.parts)
+                and (not envelope.requires_recent or (stream and envelope.stream_first_frame_authorized)
+                     or current.recent_at(device_pending.utc_now())))
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
@@ -771,19 +892,25 @@ class DeviceSessions:
             # This freezes eligibility before wire playback, never a heard receipt.
             if conversation.epoch is not None:
                 playback_id = identifier(playback_id)
-            if not await self._can_start_audio(peer, conversation, envelope):
+            if not await self._can_start_audio(peer, conversation, envelope, stream=envelope.stream_pcm):
                 if envelope.notify:
                     raise ValueError("device_playback_mismatch")
-                if conversation.envelope is envelope:
-                    conversation.envelope = None
-                    if conversation.idle_link:
-                        conversation.signal.set()
+                self._clear_withheld(conversation, envelope)
                 raise ValueError("speech_withheld")
             if conversation.closed or conversation.envelope is not envelope or envelope.phase != "prepared":
                 raise ValueError("device_playback_mismatch")
             envelope.playback_id = playback_id
             envelope.phase = "started"
             return check_first_frame
+        if phase == "stream_frame":
+            if not envelope.stream_pcm or envelope.phase != "started" or envelope.playback_id != playback_id:
+                raise ValueError("device_playback_mismatch")
+            if (not await self._can_start_audio(peer, conversation, envelope, stream=True)
+                    or conversation.closed or conversation.envelope is not envelope or envelope.phase != "started"):
+                raise ValueError("speech_withheld")
+            # Only first-frame wire admission freezes the recentness check.
+            envelope.stream_first_frame_authorized = True
+            return
         if phase == "first_frame":
             if not check_first_frame or envelope.phase != "started" or envelope.playback_id != playback_id:
                 raise ValueError("device_playback_mismatch")
@@ -864,7 +991,8 @@ class DeviceSessions:
             # A recent same-device result may instead qualify in quiet hours.
             if self._daytime(conversation) != window:
                 window = None
-            conversation.live_turns[turn_id] = LiveTurn(window, time.monotonic_ns())
+            refused = {rid for tid, rid in conversation.refused_stream_notices if tid == turn_id}
+            conversation.live_turns[turn_id] = LiveTurn(window, time.monotonic_ns(), attempted=refused)
             if len(conversation.live_turns) > device_pending.MAX_PENDING:
                 conversation.live_turns.pop(next(iter(conversation.live_turns)))
         conversation.loop.call_soon_threadsafe(conversation.signal.set)
@@ -1021,7 +1149,13 @@ class DeviceSessions:
         # Resolve the zone before reading current durable eligibility. A voice
         # off write can commit while that worker is still resolving the zone.
         await self._refresh_quiet_policy(conversation, for_send=True)
-        current = await asyncio.to_thread(self._read_current_result, peer, conversation, selected)
+        while True:
+            version = self._overage_version
+            current = await asyncio.to_thread(self._read_current_result, peer, conversation, selected)
+            if version == self._overage_version:
+                break
+        if self._pending_overage(conversation.binding, current) is not None:
+            current = replace(current, parts=(), over_budget=True)
         if current != selected:
             return None
         with self._owners_lock:

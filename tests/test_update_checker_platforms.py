@@ -1062,7 +1062,7 @@ def test_restartless_auto_update_blocks_same_version_retry_and_notifies(monkeypa
 
 
 @pytest.mark.parametrize("next_offer", ["3.0.5", "3.0.3.post1"])
-def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkeypatch, tmp_path, sqlite_schema_db_factory, next_offer):
+def test_auto_update_backs_off_across_reload_and_retries_daily_for_this_release(monkeypatch, tmp_path, sqlite_schema_db_factory, next_offer):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     SettingsStore.reset_instance()
@@ -1094,25 +1094,40 @@ def test_auto_update_backs_off_across_reload_and_pauses_only_this_release(monkey
                 "available_bytes": 12, "path": "/volume", "cache_hint_eligible": True}
 
     monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
-    for delay in (7200, 14400):
+    for attempt, delay in enumerate((7200, 14400, 86400, 86400), 1):
         asyncio.run(checker._do_check())
+        assert attempts == ["3.0.4"] * attempt
         checker.state = update_checker.UpdateState.load()
         status = checker.state.package_status("3.0.3")
-        assert status["state"] == "blocked_by_free_space" and status["available_bytes"] == 12
-        assert status["next_attempt_at"] == now[0] + delay
+        assert status == {
+            "state": "blocked_by_free_space", "count": min(3, attempt), "reason": "insufficient_free_space",
+            "target_version": "3.0.4", "required_bytes": 1024, "available_bytes": 12,
+            "next_attempt_at": now[0] + delay, "path": "/volume", "cache_hint_eligible": True,
+        }
         now[0] += delay - 1
         asyncio.run(checker._do_check())
+        assert len(attempts) == attempt
         now[0] += 1
-    asyncio.run(checker._do_check())
-    now[0] += 365 * 86400
-    asyncio.run(checker._do_check())
-    assert attempts == ["3.0.4"] * 3
-    assert update_checker.UpdateState.load().package_status("3.0.3") == {
-        "state": "paused", "count": 3, "reason": "insufficient_free_space", "target_version": "3.0.4",
-        "required_bytes": 1024, "available_bytes": 12, "next_attempt_at": None, "path": "/volume", "cache_hint_eligible": True,
-    }
     assert checker.state.package_status("3.0.4") == {"state": "ok"}
-    # A channel change can offer a target below the paused one but above current.
+
+    # An older release saved a permanent pause with no deadline. Resume once,
+    # then persist a real deadline, without a burst after a long offline gap.
+    checker.state.package_failure = update_checker.PackageFailure("3.0.4", 3, "install_failed", None)
+    checker.state.save()
+    checker.state = update_checker.UpdateState.load()
+    now[0] += 365 * 86400
+    checker.config.notify_admins = True
+    async def unexpected_notification(*args):
+        pytest.fail("daily retry must not repeat the update notice")
+
+    monkeypatch.setattr(checker, "_send_update_notification", unexpected_notification)
+    asyncio.run(checker._do_check())
+    checker.state = update_checker.UpdateState.load()
+    assert checker.state.package_failure.next_attempt_at == now[0] + 86400
+    asyncio.run(checker._do_check())
+    assert attempts == ["3.0.4"] * 5
+    checker.config.notify_admins = False
+    # A channel change can offer a target below the backed-off one but above current.
     monkeypatch.setattr(update_checker, "_fetch_pypi_version_sync", lambda: {"has_update": True, "latest": next_offer, "current": "3.0.3"})
     asyncio.run(checker._do_check())
     assert attempts[-1] == next_offer and checker.state.package_failure.count == 1
@@ -1174,18 +1189,19 @@ def test_toggling_auto_update_off_clears_package_failure_and_restarts_fresh(
 
     monkeypatch.setattr(checker, "_perform_update", fake_perform_update)
 
-    # Drive automatic updates to paused (3 failures).
+    # Drive automatic updates to daily retries (3 failures).
     for delay in (7200, 14400):
         asyncio.run(checker._do_check())
         now[0] += delay
     asyncio.run(checker._do_check())
     assert attempts == ["3.0.4"] * 3
-    paused_before = update_checker.UpdateState.load().package_status("3.0.3")
-    assert paused_before["state"] == "paused" and paused_before["count"] == 3 and paused_before["next_attempt_at"] is None
+    daily_before = update_checker.UpdateState.load().package_status("3.0.3")
+    assert daily_before["state"] == "retrying" and daily_before["count"] == 3
+    assert daily_before["next_attempt_at"] == now[0] + 86400
 
     # An unrelated settings save while auto_update stays ON must not clear the stored failure.
     api.save_config({"language": "zh"})
-    assert update_checker.UpdateState.load().package_status("3.0.3") == paused_before
+    assert update_checker.UpdateState.load().package_status("3.0.3") == daily_before
 
     # Turning auto_update ON -> OFF clears package_failure while leaving all other update state intact.
     api.save_config({"update": {"auto_update": False}})
@@ -1201,6 +1217,10 @@ def test_toggling_auto_update_off_clears_package_failure_and_restarts_fresh(
     checker.record_activity()
     assert checker.state.package_failure is None
     assert update_checker.UpdateState.load().package_failure is None
+
+    now[0] += 86400
+    asyncio.run(checker._do_check())
+    assert attempts == ["3.0.4"] * 3
 
     # Turning auto_update OFF -> ON keeps it cleared and lets automatic updates start fresh at count 1.
     api.save_config({"update": {"auto_update": True}})

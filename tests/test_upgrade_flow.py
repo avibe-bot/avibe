@@ -15,6 +15,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1257,7 +1258,19 @@ def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_pa
     assert "hint" not in UpdateState.load().package_status("1.0")  # Only the CLI recommends pruning.
 
 
-def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("diagnostic", "reason"), [
+    ("uv: No space left on device (os error 28)", "enospc"),
+    ("ThreadPoolBuildError { kind: IOError(Os { code: 11, kind: WouldBlock, "
+     'message: "Resource temporarily unavailable" }) }\nFailed to read package.whl', "process_limit"),
+    ("fork: retry: Resource temporarily unavailable", "process_limit"),
+    ("pthread_create failed: EAGAIN", "process_limit"),
+    ("RuntimeError: can't start new thread", "process_limit"),
+    (None, "process_limit"),  # installer itself could not be spawned
+    ("lock: Resource temporarily unavailable (os error 11)", "install_failed"),
+    ("ThreadPoolBuildError: permission denied", "permission_denied"),
+    ("connection reset: Resource temporarily unavailable", "network_unreachable"),
+])
+def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path, diagnostic, reason):
     launcher = tmp_path / "bin" / "vibe"
     old = tmp_path / "old" / "vibe"
     root = tmp_path / "generations"
@@ -1279,15 +1292,17 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     monkeypatch.setattr(api, "build_upgrade_plan", lambda **kwargs: plan)
     monkeypatch.setattr(api, "get_running_vibe_path", lambda: str(launcher))
     monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
-    monkeypatch.setattr(
-        api.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(plan.command, 1, stdout="", stderr="uv: No space left on device (os error 28)"),
-    )
+    def fail_install(*args, **kwargs):
+        if diagnostic is None:
+            import errno
 
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return subprocess.CompletedProcess(plan.command, 1, stdout="", stderr=diagnostic)
+
+    monkeypatch.setattr(api.subprocess, "run", fail_install)
     result = api.do_upgrade(auto_restart=False)
 
-    assert result["install_failure"] == "enospc"
+    assert result["install_failure"] == reason
     assert not candidate.parent.parent.exists()
     assert result["ok"] is False
     assert result["upgrade_result"] == {
@@ -1372,6 +1387,82 @@ def test_cmd_upgrade_prepares_show_runtime_before_activation_notice(monkeypatch,
 
     assert cli.cmd_upgrade() == 0
     assert events == ["activate", "prepare", "notice"]
+
+
+NOT_READY = ["not all of its tools are ready", "no space left", "vibe runtime prepare"]
+
+
+@pytest.mark.parametrize("tools,hints", [
+    ((0, ""), []),
+    ((0, "a warning of some library"), []),
+    # The exit code is that of the Show Runtime and Git alone.
+    ((0, "a warning of some library\naskill not ready: no space left"), NOT_READY),
+    ((1, "git runtime not ready: no space left"), NOT_READY),
+    (subprocess.TimeoutExpired("vibe", 600), ["preparing its tools did not finish", "longer than 10 minutes", "vibe runtime prepare"]),
+    (OSError("no such program"), ["preparing its tools did not finish", "no such program", "vibe runtime prepare"]),
+])
+def test_cmd_upgrade_says_first_that_it_is_done_and_then_what_is_not_ready(monkeypatch, tmp_path, capsys, tools, hints):
+    """Avibe does not run: the update, its tools, and one sentence about the next start. In that order, and each only if it holds."""
+    _upgrade_while_stopped(monkeypatch, tmp_path, tools)
+    assert cli.cmd_upgrade() == 0
+    said = capsys.readouterr().out
+    order = ["This can take a few minutes", "Update successful!", "Preparing the tools", *hints, "Avibe was not running"]
+    assert [said.index(each) for each in order] == sorted(said.index(each) for each in order)
+    assert "failed" not in said and "a warning of some library" not in said and ("Avibe is updated, but" in said) is bool(hints)
+
+
+def _upgrade_while_stopped(monkeypatch, tmp_path, tools):
+    monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
+    plan = UpgradePlan(command=["pip", "install"], env=None, method="pip")
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": "2.2.0"})
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(vibe.upgrade, "build_upgrade_plan", lambda **_kwargs: plan)
+    monkeypatch.setattr(vibe.upgrade, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr("core.install_integrity.verify_python_environment", lambda _python: SimpleNamespace(ok=True, detail=""))
+
+    def run(command, **_kwargs):
+        if "prepare" not in command:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if isinstance(tools, Exception):
+            raise tools
+        return subprocess.CompletedProcess(command, tools[0], stdout="", stderr=tools[1])
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+
+
+def test_cmd_upgrade_never_takes_back_that_it_is_done(monkeypatch, tmp_path, capsys):
+    _upgrade_while_stopped(monkeypatch, tmp_path, (0, ""))
+
+    def breaks(_path):
+        raise UnicodeEncodeError("ascii", "é", 0, 1, "ordinal not in range")
+
+    monkeypatch.setattr(cli, "_prepare_show_runtime_after_install", breaks)
+    assert cli.cmd_upgrade() == 0
+    said = capsys.readouterr()
+    assert "Update successful!" in said.out and "Update failed" not in said.out + said.err
+
+
+def test_cmd_upgrade_does_not_say_that_it_updates_where_it_refuses(monkeypatch, tmp_path, capsys):
+    _upgrade_while_stopped(monkeypatch, tmp_path, (0, ""))
+    monkeypatch.setattr(vibe.upgrade, "restart_is_pending", lambda: True)
+    assert cli.cmd_upgrade() == 1
+    assert "Updating." not in capsys.readouterr().out
+
+
+def test_a_long_wait_says_that_it_goes_on_and_then_falls_silent(capsys):
+    with cli._say_that_it_goes_on("Still updating.", every=0.02):
+        time.sleep(0.15)
+    said = capsys.readouterr().out.splitlines()
+    assert len(said) >= 2 and all(each.startswith("Still updating. ") and each.endswith(" seconds so far.") for each in said)
+    time.sleep(0.06)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_long_wait_ends_with_what_went_wrong_in_it(capsys):
+    with pytest.raises(subprocess.TimeoutExpired), cli._say_that_it_goes_on("Still updating."):
+        raise subprocess.TimeoutExpired("pip", 1)
+    assert capsys.readouterr().out == ""
 
 
 PACKAGE_UNDER_TEST = "2.0.0"

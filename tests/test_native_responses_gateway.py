@@ -31,6 +31,14 @@ from vibe.model_hub_runtime.state import EngineStateStore
 from vibe.model_hub_runtime.supervisor import EngineSupervisor
 
 MODEL = "shared-model"
+
+
+def wire_module():
+    from vibe.model_hub_runtime import native_responses_wire
+
+    return native_responses_wire
+
+
 MANIFEST = "a" * 64
 ENGINE_VERSION = "fixture-engine.1"
 
@@ -399,10 +407,129 @@ async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine
         result = (await exchange(client, hop))[-1]
         if stage == "ready":
             assert_http_handback(result)
-        else:
-            assert result == {"disposition": "unknown"}
+        else:  # The answer is whole and is kept. Nothing may build on it.
+            assert result["disposition"] == "committed" and result["reusable"] is False
+        assert not hub.gateway._native.pool._entries
         assert len(hub.frames) == (0 if stage == "ready" else 1)
         assert hub.service.adapter._transports_idle.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["supervisor", "mutation"])
+@pytest.mark.parametrize("call", [1, 2, 3])
+async def test_two_requests_that_meet_wait_for_each_other(engine, tmp_path, monkeypatch, held, call):
+    """Another chat reads or settles the same for some milliseconds: at the admission, before the connection, before the
+    write. That said "not current", and a conversation of a megabyte went whole, or an answer was asked for twice."""
+    import threading
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        current, calls = hub.supervisor.native_route_current, []
+
+        def another_reads():
+            has_it = threading.Event()
+
+            def read():
+                with hub.supervisor._lock:
+                    has_it.set()
+                    threading.Event().wait(0.05)
+
+            threading.Thread(target=read, daemon=True).start()
+            assert has_it.wait(2)
+
+        async def another_settles(has_it):
+            async with hub.service._mutation_lock:
+                has_it.set()
+                await asyncio.sleep(0.05)
+
+        def met(route):
+            calls.append(route)
+            if len(calls) == call and held == "supervisor":
+                another_reads()
+            return current(route)
+
+        monkeypatch.setattr(hub.supervisor, "native_route_current", met)
+        if held == "mutation":
+            submit = wire_module().submit
+
+            async def busy(*args):
+                has_it = asyncio.Event()
+                task = asyncio.create_task(another_settles(has_it))
+                await has_it.wait()
+                try:
+                    return await submit(*args)
+                finally:
+                    await task
+
+            monkeypatch.setattr(wire_module(), "submit", busy)
+        parent = None
+        for n in (1, 2):  # And the conversation goes on with only what is new.
+            hop = await launch(hub, claim(engine, "ses_met", f"turn_met_{n}"))
+            accept(engine, f"turn_met_{n}")
+            last = (await exchange(client, hop, parent))[-1]
+            assert last["disposition"] == "committed" and "reusable" not in last
+            parent = last["parent"]
+            await settle(engine, hub.controller.model_hub_runtime, f"turn_met_{n}")
+        assert len(hub.frames) == 2 and hub.frames[1]["previous_response_id"] and not hub.gateway._native.resting
+
+
+@pytest.mark.asyncio
+async def test_many_chats_at_once_all_send_only_what_is_new(engine, tmp_path, monkeypatch):
+    """Each call looks its route up three times under one lock, on a disk that takes its time. Of 120 calls 3 went this road."""
+    import time
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        read = hub.supervisor.state_store.get_source
+
+        def slow_disk(source):
+            time.sleep(0.002)
+            return read(source)
+
+        monkeypatch.setattr(hub.supervisor.state_store, "get_source", slow_disk)
+
+        async def chat(n):
+            parent = None
+            for k in range(3):
+                hop = await launch(hub, claim(engine, f"ses_many_{n}", f"turn_many_{n}_{k}"))
+                accept(engine, f"turn_many_{n}_{k}")
+                last = (await exchange(client, hop, parent))[-1]
+                assert last["disposition"] == "committed" and "reusable" not in last
+                parent = last["parent"]
+                await settle(engine, hub.controller.model_hub_runtime, f"turn_many_{n}_{k}")
+
+        await asyncio.gather(*(chat(n) for n in range(10)))
+        assert len(hub.frames) == 30 and sum("previous_response_id" in frame for frame in hub.frames) == 20
+
+
+@pytest.mark.asyncio
+async def test_nobody_stands_behind_an_engine_that_is_being_replaced(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_drain", "turn_drain"))
+        accept(engine, "turn_drain")
+        monkeypatch.setattr(hub.supervisor, "native_route_current", lambda _route: None)
+        (only,) = await asyncio.wait_for(exchange(client, hop), 3)
+        assert_http_handback(only)
+        assert not hub.frames and not hub.gateway._native.resting
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_is_cut_once_is_one_failure(engine, tmp_path, monkeypatch, caplog):
+    """Four chats were answered as the line broke. The rest went from one minute to six hours in the same second."""
+    caplog.set_level("INFO", logger="core.handlers.model_hub.native_gateway")
+    everybody = asyncio.Barrier(4)
+
+    async def cut(sock, event):
+        await asyncio.wait_for(everybody.wait(), 5)
+        await sock.close()
+        return True
+
+    async with fixture_hub(tmp_path, monkeypatch, mode=cut) as hub, aiohttp.ClientSession() as client:
+        hops = []
+        for n in range(4):
+            hops.append(await launch(hub, claim(engine, f"ses_cut_{n}", f"turn_cut_{n}")))
+            accept(engine, f"turn_cut_{n}")
+        await asyncio.gather(*(exchange(client, hop) for hop in hops))
+        assert len(hub.frames) == 4 and [failures for failures, _ in hub.gateway._native.resting.values()] == [1]
+        assert [r.args[0] for r in caplog.records if "whole conversations" in r.message] == [60]
 
 
 @pytest.mark.asyncio

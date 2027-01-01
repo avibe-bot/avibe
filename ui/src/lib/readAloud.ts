@@ -86,6 +86,9 @@ export function loadReadAloud(): Promise<void> {
   return coming;
 }
 
+/** The button for this message has come into sight: what the part that reads can have ready for the press. */
+export const aloudInSight = (room: string, id: string): void => part?.aloudInSight(room, id);
+
 /** A film or a recording of the page begins to sound. (The player itself stands in no document.) */
 export const anotherPlays = (event: Event) => {
   if (event.target instanceof HTMLMediaElement && !event.target.muted) stopAloud();

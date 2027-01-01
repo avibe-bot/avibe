@@ -4,7 +4,7 @@ import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter, useLocation } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
@@ -16,6 +16,7 @@ import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
 import { SearchPage } from '../SearchPage';
+import { LazyKeptList } from './LazyKeptList';
 import { FINGER_HELD_ATTRIBUTE, releaseFingerHold } from '../../../lib/fingerHold';
 import { keepInboxTab } from '../../../lib/inboxFilterMemory';
 import { LONG_PRESS_CLICK_GRACE_MS } from '../topics/longPressGuard';
@@ -155,6 +156,8 @@ const sampleKeep = (overrides: Partial<KeepItem> = {}): KeepItem => ({
   at: new Date().toISOString(),
   ...overrides,
 });
+
+beforeAll(async () => { await LazyKeptList.preload(); });
 
 beforeEach(() => {
   vi.clearAllMocks();
