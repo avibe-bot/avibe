@@ -13,8 +13,8 @@ const fileOf = (from: string, specifier: string): string | undefined => {
   return base && ['', '.ts', '.tsx', '/index.ts', '/index.tsx'].map((end) => base + end).find((file) => /\.tsx?$/.test(file) && existsSync(file));
 };
 
-/** A quote or a semicolon in a comment inside the braces would hide the import. */
-const codeOf = (file: string) => readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+/** Without comments: a quote in one inside the braces would hide the import. In one pass, for a line may say `a/b/*`. */
+const codeOf = (file: string) => readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '$1');
 
 /** How each module the page loads at once is reached. */
 const firstLoad = (root: string) => {
