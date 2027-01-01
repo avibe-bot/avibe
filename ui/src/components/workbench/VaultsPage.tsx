@@ -760,6 +760,15 @@ const SORT_ORDERS = ['recent', 'name', 'added'] as const;
 const DEFAULT_SORT = 'recent';
 const timestamp = (value: string | null) => value ? Date.parse(value) || 0 : 0;
 
+/** A Protected key was asked to sign only a digest, so nobody could see what it was: the history says so for good. */
+function signedUnread(event: VaultAuditEvent): boolean {
+  try {
+    return JSON.parse(event.delivery ?? 'null')?.review_mode === 'digest_only';
+  } catch {
+    return false;
+  }
+}
+
 export const VaultsPage: React.FC = () => {
   const { t, i18n } = useTranslation();
   const api = useApi();
@@ -2076,6 +2085,7 @@ export const VaultsPage: React.FC = () => {
                 <li key={e.id} className="flex items-center gap-2 text-xs">
                   <Badge variant="secondary">{e.event}</Badge>
                   {e.secret_name ? <span className="font-mono">{e.secret_name}</span> : null}
+                  {signedUnread(e) ? <Badge variant="warning">{t('vaults.audit.digestOnly')}</Badge> : null}
                   <span className="ml-auto text-muted">{new Date(e.ts).toLocaleString()}</span>
                 </li>
               ))}

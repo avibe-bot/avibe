@@ -8825,7 +8825,8 @@
     "history": "History",
     "audit": {
       "title": "Recent activity",
-      "empty": "No activity yet."
+      "empty": "No activity yet.",
+      "digestOnly": "Digest only"
     },
     "askOff": {
       "setupFailed": "The Passkey couldn’t be set up. Try again.",
