@@ -29,4 +29,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tls"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=avibe.bot -addext subjectAltName=DNS:avibe.bot -keyout "$RUNNER_TEMP/tls/key.pem" -out "$RUNNER_TEMP/tls/cert.pem"
       - working-directory: browser-extension
-        run: xvfb-run -a node tmp-login/proof.mjs "$RUNNER_TEMP/package/extension" "$RUNNER_TEMP/tls"
+        run: |
+          xvfb-run -a node tmp-login/look.mjs "$RUNNER_TEMP/package/extension"
+          xvfb-run -a node tmp-login/proof.mjs "$RUNNER_TEMP/package/extension" "$RUNNER_TEMP/tls"
