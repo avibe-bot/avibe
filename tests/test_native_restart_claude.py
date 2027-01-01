@@ -11,6 +11,7 @@ from tests.test_backend_failure_retry import _accepted_turn, _notices
 from tests.test_native_restart_codex import _immediate
 from tests.test_native_restart_final import claude_history
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
+from vibe.ui_server import _session_runtime_projection
 
 
 @pytest.mark.asyncio
@@ -98,12 +99,18 @@ def _survivor(tmp_path, monkeypatch):
     manager._active_identity = lambda *_: None
     manager._transport_can_deliver = lambda _: True
     updates = []
-    monkeypatch.setattr(manager, "_publish_queue_update", updates.append)
+
+    def snapshot(session_id):
+        with cut.engine.connect() as conn:
+            updates.append((session_id, store.get_turn(conn, tid)["terminal_outcome"]))
+
+    monkeypatch.setattr(manager, "_publish_queue_update", snapshot)
     with cut.engine.begin() as conn:
         turn = store.get_turn(conn, tid)
         receipt = json.loads(turn["start_receipt_json"])
         receipt["run_route"]["thread_id"] = manager._native_thread(conn, sid, "claude")
         receipt["run_route"]["claude_writer"] = {"pid": 88, "birth": "boot:88"}
+        receipt["run_route"]["claude_written_at"] = 100.0
         assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
                               values={"start_receipt_json": json.dumps(receipt)})
 
@@ -111,7 +118,7 @@ def _survivor(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["cut", "unknown", "alive", "torn", "changed_thread", "input", "uncertain_write",
-                                  "live_tool", "old_server", "unreadable_birth", "repeat"])
+                                  "live_tool", "old_server", "unreadable_birth", "repeat", "slow"])
 def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypatch, case):
     # Exercise startup rather than just the history reader. The same durable
     # input must never be submitted a second time, even across a lost receipt.
@@ -152,8 +159,23 @@ def test_restart_decides_on_the_original_turn(isolated_state, tmp_path, monkeypa
     monkeypatch.setattr(runtime, "process_start_seconds", lambda pid: {"live_tool": 110, "old_server": 90}.get(case))
     if case == "input":
         _immediate(cut)
+    if case == "slow":
+        reads = iter([asyncio.TimeoutError(), "gone", "gone"])
+
+        def delayed(owner):
+            state = next(reads)
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        monkeypatch.setattr(process_isolation, "writer_state", delayed)
+        _restart(cut)
+        assert not cut.starts and not _notices(cut.engine, cut.session_id)
     _restart(cut)
-    if case in ("cut", "uncertain_write", "live_tool", "old_server", "unreadable_birth", "repeat"):
+    if case == "alive":
+        assert not cut.starts and not _notices(cut.engine, cut.session_id)
+        assert asyncio.run(cut.manager.turn_state_async(cut.session_id))["leftover_since"]
+    elif case in ("cut", "slow", "uncertain_write", "live_tool", "old_server", "unreadable_birth", "repeat"):
         assert len(cut.starts) == 1
         assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
         fact = cut.starts[0][1]
@@ -256,3 +278,310 @@ def test_only_a_new_generation_can_replace_the_primary(isolated_state, tmp_path,
                                               runtime_key="new", runtime_turn_id="next", native_turn_id="new-native",
                                               execution=execution)
             assert rotated and store.recorded_execution(rotated) == second
+
+
+@pytest.mark.parametrize("action", ["stop", "cancel", "recover", "reused_parent"])
+def test_current_service_child_is_not_a_leftover(isolated_state, tmp_path, monkeypatch, action):
+    # Losing the in-memory Turn without losing the controller used to allow
+    # stale release. A warm child of this service cannot be stopped as an orphan.
+    import os
+    import subprocess
+    import sys
+
+    from vibe.runtime import process_start_token
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
+    parent_birth = process_start_token(os.getpid())
+    if not parent_birth:
+        pytest.skip("No stable process birth on this platform")
+    with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        with cut.engine.begin() as conn:
+            turn = store.get_turn(conn, tid)
+            receipt = json.loads(turn["start_receipt_json"])
+            receipt["run_route"]["claude_writer"] = dict(
+                pid=child.pid, birth=process_start_token(child.pid), parent_pid=os.getpid(),
+                parent_birth="previous" if action == "reused_parent" else parent_birth,
+            )
+            assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
+                                  values={"start_receipt_json": json.dumps(receipt)})
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+        monkeypatch.setattr(process_isolation, "writer_state", lambda _: "alive" if child.poll() is None else "gone")
+        monkeypatch.setattr(process_isolation, "signal_orphan", lambda *_: False)
+
+        async def exercise():
+            if action in ("stop", "cancel"):
+                result = await manager.cancel(sid, person_stop=action == "stop")
+                assert result.get("status") == "stale_released", result
+            else:
+                await manager.recover_durable_delivery_state(service_restart=True)
+            if sid in manager.in_flight:
+                await asyncio.wait_for(manager.in_flight[sid].task, 2)
+
+        asyncio.run(exercise())
+        assert child.poll() is None
+        with cut.engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            assert bool(store.leftover_since(turn)) == (action == "reused_parent")
+            assert turn["terminal_outcome"] == {"recover": "completed", "reused_parent": None}.get(action, "canceled")
+        assert cut.starts == ([] if action == "reused_parent" else [(sid, "next")])
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_person_stop_must_end_the_writer_before_releasing_next(isolated_state, tmp_path, monkeypatch, confirmed):
+    # A stale-runtime release used to start the next word beside a writer
+    # that the normal in-memory Stop could no longer reach.
+    from modules.agents import claude_process_reaper
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
+    import threading
+
+    from core.inbox_events import bus
+
+    ends = []
+    monkeypatch.setattr(bus, "publish", lambda kind, data: ends.append((data, list(cut.starts)))
+                        if kind == "turn.end" and data.get("turn_id") == tid else None)
+    signals = []
+    state = "alive"
+    entered, release = threading.Event(), threading.Event()
+
+    def stop(owner, commands):
+        nonlocal state
+        with cut.engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            assert turn["state"] == "active" and store.person_stop_origin(turn)
+        assert not cut.starts
+        assert commands == []
+        signals.append(owner)
+        if confirmed:
+            entered.set()
+            assert release.wait(5)
+            state = "gone"
+        return confirmed
+
+    monkeypatch.setattr(process_isolation, "writer_state", lambda owner: state)
+    monkeypatch.setattr(claude_process_reaper, "leftover_commands", lambda *args: [], raising=False)
+    monkeypatch.setattr(claude_process_reaper, "stop_leftover_writer", stop, raising=False)
+
+    async def exercise():
+        await manager.recover_durable_delivery_state(service_restart=True)
+        assert not signals
+        with cut.engine.begin() as conn:
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+        first = asyncio.create_task(manager.cancel(sid, person_stop=True))
+        if confirmed:
+            # A second Stop while this one is in the OS must neither signal
+            # twice nor land on the successor when the first releases FIFO.
+            assert await asyncio.to_thread(entered.wait, 3)
+            second = asyncio.create_task(manager.cancel(sid, person_stop=True))
+            try:
+                await asyncio.sleep(0)  # The second press pins the Turn before waiting on the Stop lock.
+                assert not second.done() and not cut.starts
+            finally:
+                release.set()
+            assert (await second)["status"] == "stale_released"
+        result = await first
+        assert signals == [{"pid": 88, "birth": "boot:88"}]
+        assert result["ok"] is confirmed
+        if not confirmed:
+            await manager.recover_durable_delivery_state(service_restart=True)
+            assert not cut.starts and (await manager.turn_state_async(sid))["leftover_since"]
+        elif sid in manager.in_flight:
+            await asyncio.wait_for(manager.in_flight[sid].task, 1)
+
+    asyncio.run(exercise())
+    with cut.engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        assert turn["terminal_outcome"] == ("canceled" if confirmed else None)
+    assert cut.starts == ([(sid, "next")] if confirmed else [])
+    assert ends == ([({"session_id": sid, "turn_id": tid}, [])] if confirmed else [])
+    assert not _notices(cut.engine, sid)
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_hold_survives_second_loss_before_taking_final(isolated_state, tmp_path, monkeypatch, unreadable):
+    from storage import messages_service
+
+    cut, updates = _survivor(tmp_path, monkeypatch)
+    sid, tid, manager = cut.session_id, cut.turn_id, cut.manager
+    state = "alive"
+    monkeypatch.setattr(process_isolation, "writer_state", lambda owner: state)
+
+    async def restart():
+        await manager.recover_durable_delivery_state(service_restart=True)
+        return await manager.turn_state_async(sid)
+
+    first = asyncio.run(restart())
+    assert first["in_flight"] and first["foreground"] == "running" and first["leftover_since"]
+    assert _session_runtime_projection(first)["leftover_since"] == first["leftover_since"]
+    assert "leftover_since" not in _session_runtime_projection(first, shared_bot=True)
+    assert updates == [(sid, None)]
+    assert asyncio.run(restart())["leftover_since"] == first["leftover_since"]
+    assert updates == [(sid, None)] and not cut.starts and not _notices(cut.engine, sid)
+    state = "unknown" if unreadable else "gone"
+    last = asyncio.run(restart())
+    assert not last["in_flight"] and "leftover_since" not in _session_runtime_projection(last)
+    assert updates[-1] == (sid, "completed")
+    with cut.engine.connect() as conn:
+        assert store.get_turn(conn, tid)["terminal_outcome"] == "completed"
+        rows = messages_service.list_session_messages(conn, session_id=sid)["messages"]
+        assert [r["text"] for r in rows if r["type"] == "result"] == ["the answer"]
+    assert not cut.starts and not _notices(cut.engine, sid)
+
+
+@pytest.mark.parametrize("exit_kind", ["stop", "unknown", "absent"])
+def test_empty_queue_refreshes_after_settlement(isolated_state, tmp_path, monkeypatch, exit_kind):
+    from modules.agents import claude_process_reaper as reaper
+
+    cut, updates = _survivor(tmp_path, monkeypatch)
+    sid, tid, manager = cut.session_id, cut.turn_id, cut.manager
+    state = "alive"
+    monkeypatch.setattr(process_isolation, "writer_state", lambda _: state)
+    monkeypatch.setattr(reaper, "leftover_commands", lambda *_: [])
+    monkeypatch.setattr(reaper, "stop_leftover_writer", lambda *_: True)
+    if exit_kind == "absent":
+        with cut.engine.begin() as conn:
+            turn = store.get_turn(conn, tid)
+            receipt = json.loads(turn["start_receipt_json"])
+            receipt["run_route"]["claude_writer"] = None
+            assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
+                                  values={"start_receipt_json": json.dumps(receipt)})
+        monkeypatch.setattr(process_isolation, "writer_state", lambda _: pytest.fail("no witness to inspect"))
+    elif exit_kind == "unknown":
+        monkeypatch.setattr(manager, "_native_final", lambda _: None)
+
+    async def exercise():
+        nonlocal state
+        await manager.recover_durable_delivery_state(service_restart=True)
+        if exit_kind == "absent":
+            return
+        assert updates == [(sid, None)]
+        if exit_kind == "stop":
+            assert (await manager.cancel(sid, person_stop=True))["ok"]
+        else:
+            state = "unknown"
+            await manager.recover_durable_delivery_state(service_restart=True)
+
+    asyncio.run(exercise())
+    assert updates[-1] == (sid, {"stop": "canceled", "unknown": "failed", "absent": "completed"}[exit_kind])
+    assert not cut.starts and bool(_notices(cut.engine, sid)) == (exit_kind == "unknown")
+
+
+@pytest.mark.parametrize("change", ["archive", "backend", "thread"])
+def test_hold_ends_when_the_session_changes(isolated_state, tmp_path, monkeypatch, change):
+    # A cut before init may have no thread to compare. It must not hold
+    # an archived chat or the replacement backend indefinitely.
+    from storage.models import agent_sessions
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    sid, tid = cut.session_id, cut.turn_id
+    monkeypatch.setattr(process_isolation, "writer_state", lambda _: "alive")
+    with cut.engine.begin() as conn:
+        turn = store.get_turn(conn, tid)
+        receipt = json.loads(turn["start_receipt_json"])
+        if change != "thread":
+            receipt["run_route"].pop("thread_id")
+        assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
+                              values={"start_receipt_json": json.dumps(receipt)})
+    asyncio.run(cut.manager.recover_durable_delivery_state(service_restart=True))
+    with cut.engine.begin() as conn:
+        assert store.leftover_since(store.get_turn(conn, tid))
+        values = {"archive": dict(status="archived"), "backend": dict(agent_backend="codex"),
+                  "thread": dict(native_session_id="replacement")}[change]
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(**values))
+    asyncio.run(cut.manager.recover_durable_delivery_state(service_restart=True))
+    with cut.engine.connect() as conn:
+        assert not store.leftover_since(store.get_turn(conn, tid))
+        assert not cut.starts
+
+
+def test_cancel_queued_run_does_not_stop_the_writer(isolated_state, tmp_path, monkeypatch):
+    from core.session_turns import SCHEDULED_PROVENANCE_KEY
+    from storage.models import agent_runs
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    sid = cut.session_id
+    monkeypatch.setattr(process_isolation, "writer_state", lambda owner: "alive")
+    with cut.engine.begin() as conn:
+        letter = store.enqueue_queued(conn, session_id=sid, scope_id=None, author="agent", source="agent",
+                                      message_type="notify", text="review ready", now="2030-01-01T00:00:00Z")
+        now = "2030-01-01T00:00:01Z"
+        task = store.enqueue_queued(conn, session_id=sid, scope_id=None, text="scheduled check", now=now,
+                                    author="harness", source="harness", message_type="harness",
+                                    metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
+                                        "task_trigger_kind": "scheduled", "task_execution_id": "check"}}})
+        conn.execute(agent_runs.insert().values(id="check", run_type="scheduled", source_kind="scheduler",
+                     status="running", session_id=sid, delivery_id=task["id"], created_at=now, updated_at=now,
+                     cancel_requested=0, metadata_json="{}"))
+    # A Run waiting outside this Turn must be canceled alone, not sent to
+    # the orphan Stop path or left executable behind the writer.
+    asyncio.run(cut.manager.recover_durable_delivery_state(service_restart=True))
+    assert asyncio.run(cut.manager.cancel(sid, agent_run_id="check"))["ok"]
+    with cut.engine.connect() as conn:
+        assert store.get_delivery(conn, task["id"])["state"] == "retired"
+        assert conn.execute(agent_runs.select().where(agent_runs.c.id == "check")).one().status == "canceled"
+        assert store.get_delivery(conn, letter["id"])["state"] == "queued"
+        assert store.leftover_since(store.get_turn(conn, cut.turn_id))
+
+
+@pytest.mark.parametrize("after", ["gone", "unknown"])
+def test_send_at_once_waits_behind_a_writer(isolated_state, tmp_path, monkeypatch, after):
+    # Older clients still send P1. With no runtime to steer it must wait,
+    # then run exactly once without a manual retry even if the probe fails.
+    from core.session_turns import DeliveryRequest
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    manager, sid = cut.manager, cut.session_id
+    state = "alive"
+    monkeypatch.setattr(process_isolation, "writer_state", lambda _: state)
+
+    async def exercise():
+        nonlocal state
+        await manager.recover_durable_delivery_state(service_restart=True)
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p1", content="how far?"), context=cut.context(sid))
+        await manager.recover_durable_delivery_state(service_restart=True)
+        assert not cut.starts and (await manager.turn_state_async(sid))["leftover_since"]
+        state = after
+        await manager.recover_durable_delivery_state(service_restart=True)
+        if sid in manager.in_flight:
+            await asyncio.wait_for(manager.in_flight[sid].task, 2)
+
+    asyncio.run(exercise())
+    assert cut.starts == [(sid, "how far?")]
+
+
+@pytest.mark.parametrize("child_state", ["alive", "unknown"])
+def test_failed_command_stop_cannot_be_released_by_writer_exit(isolated_state, tmp_path, monkeypatch, child_state):
+    # The CLI can die while a captured tool survives. A second pass or a
+    # service loss must not erase that evidence or send a signal on its own.
+    from modules.agents import claude_process_reaper as reaper
+
+    cut, _ = _survivor(tmp_path, monkeypatch)
+    manager, sid = cut.manager, cut.session_id
+    live = {88: "alive", 89: child_state}
+    monkeypatch.setattr(process_isolation, "writer_state", lambda target: live[target["pid"]])
+    monkeypatch.setattr(reaper, "leftover_commands", lambda *args: [{"pid": 89}], raising=False)
+    signals = []
+
+    def failed(owner, children):
+        signals.append(owner["pid"])
+        live[88] = "gone"
+        return False
+
+    monkeypatch.setattr(reaper, "stop_leftover_writer", failed)
+    asyncio.run(manager.recover_durable_delivery_state(service_restart=True))
+    with cut.engine.begin() as conn:
+        store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+    assert not asyncio.run(manager.cancel(sid, person_stop=True))["ok"]
+    asyncio.run(manager.recover_durable_delivery_state(service_restart=True))
+    assert not cut.starts and asyncio.run(manager.turn_state_async(sid))["leftover_since"]
+    live[89] = "gone"
+
+    async def finish():
+        await manager.recover_durable_delivery_state(service_restart=True)
+        if sid in manager.in_flight:
+            await manager.in_flight[sid].task
+
+    asyncio.run(finish())
+    assert signals == [88] and cut.starts == [(sid, "next")]

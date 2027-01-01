@@ -7885,6 +7885,7 @@
       "waitingForModel": "等待接上模型 · {{count}}",
       "waitsForModelHint": "接上模型后自动发送。在那之前，可以撤回或移除。",
       "retryHintNoModel": "接上模型后再发送。",
+      "leftoverHint": "Avibe 重启前的工作还在运行，结束后就处理你的消息。不想等，点上面的 ⋯，选「急停」。",
       "openModels": "去接模型",
       "title": "排队中 · {{count}}",
       "sendNow": "立即发送",

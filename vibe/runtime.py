@@ -1251,7 +1251,10 @@ def _pid_alive_windows(pid: int) -> bool:
         return False
 
 
-def _terminate_process_windows(pid: int, timeout: float = 5, *, process: psutil.Process | None = None) -> bool:
+def _terminate_process_windows(
+    pid: int, timeout: float = 5, *, process: psutil.Process | None = None,
+    verify: Callable[[], bool] | None = None,
+) -> bool:
     if pid <= 0:
         return False
 
@@ -1277,6 +1280,8 @@ def _terminate_process_windows(pid: int, timeout: float = 5, *, process: psutil.
             # selected generation *after* opening it, before terminating it.
             if process is not None and not process.is_running():
                 return True
+            if verify is not None and not verify():
+                return False
             if not kernel32.TerminateProcess(handle, 1):
                 return False
 

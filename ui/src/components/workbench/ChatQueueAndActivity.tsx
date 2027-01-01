@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
@@ -491,11 +491,46 @@ export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: W
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
 
+const LEFTOVER_HINT_DELAY_MS = 40_000;
+
+/** True once 40 s have passed since `leftoverSince` (clamped to 40 s from first observation if the device clock lags),
+ *  and false immediately when `leftoverSince` clears. */
+function useLeftoverHoldReady(leftoverSince: string | null | undefined): boolean {
+  const [readySince, setReadySince] = useState<string | null>(null);
+  const seenRef = useRef<{ since: string; at: number } | null>(null);
+
+  useEffect(() => {
+    if (!leftoverSince) {
+      seenRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    if (seenRef.current?.since !== leftoverSince) {
+      seenRef.current = { since: leftoverSince, at: now };
+    }
+    const parsed = Date.parse(leftoverSince);
+    const start = Number.isFinite(parsed) ? Math.min(parsed, seenRef.current.at) : seenRef.current.at;
+    const showAt = start + LEFTOVER_HINT_DELAY_MS;
+    const markReady = () => setReadySince(leftoverSince);
+    const timer = window.setTimeout(markReady, Math.max(0, showAt - now));
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() >= showAt) markReady();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [leftoverSince]);
+
+  return Boolean(leftoverSince && readySince === leftoverSince);
+}
+
 const isWaitingForModel = (item: WorkbenchMessage) => item.waits_for_model === true;
 // Words whose model has just come wait for another chat that goes first, with no retry of their own.
 const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true || isWaitingForModel(item);
 
-export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue }: {
+export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue, leftoverSince = null, hasWaitingUser = false }: {
   queue: WorkbenchMessage[];
   onRemove: (id: string) => void;
   onRecall: (item: WorkbenchMessage) => void;
@@ -515,16 +550,27 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
    *  whole `queue`: it promotes the real head, which may be a hidden row. A hidden
    *  row that is held is never drawn, but the strip still says why it is stuck. */
   rows?: WorkbenchMessage[];
+  /** UTC ISO time while pre-restart work still holds the Session; absent once released. */
+  leftoverSince?: string | null;
+  hasWaitingUser?: boolean;
 }) {
   const { t } = useTranslation();
-  if (queue.length === 0) return null;
+  const leftoverReady = useLeftoverHoldReady(leftoverSince);
+  if (queue.length === 0 && !hasWaitingUser) return null;
   // The holds that explain what is drawn: the drawn rows' own, or that of a hidden head they all
   // wait behind. A hidden hold further back explains nothing drawn. With no row drawn, every hold counts.
   const head = queue[0];
-  const behindHiddenHold = isHeld(head) && !rows.includes(head);
+  const behindHiddenHold = head !== undefined && isHeld(head) && !rows.includes(head);
   const held = (rows.length === 0 ? queue : behindHiddenHold ? [head] : rows).filter(isHeld);
   const retryRequired = held.length > 0;
-  if (rows.length === 0 && !retryRequired) return null;
+  const userWaiting = hasWaitingUser || rows.some((item) => (item.source ?? item.author) === 'user')
+    || queue.some((item) => (item.source ?? item.author) === 'user' && (item.next_turn === true || item.state === 'reserved' || item.state === 'pending_steer' || item.state === 'steering'));
+  const showLeftoverHint = !retryRequired && leftoverReady && userWaiting;
+  if (rows.length === 0 && !retryRequired) {
+    return showLeftoverHint
+      ? <div className="shrink-0 px-4 md:px-8"><p className="mx-auto w-full max-w-[1080px] px-3 pb-1.5 text-[11px] text-muted">{t('chat.queue.leftoverHint')}</p></div>
+      : null;
+  }
   // An input held because its Agent cannot run, whose notice offers Continue on Vibey
   // (``agent_unavailable``), is continued there rather than by fixing a startup error.
   // Any other hold keeps the general guidance, so the special copy needs every hold to
@@ -537,13 +583,14 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const waitsForModel = retryRequired && held.every(isWaitingForModel);
   const noModel = retryRequired && held.every((item) => isWaitingForModel(item) || NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
   const offerModels = noModel && held.every((item) => isWaitingForModel(item) || item.retry_reason === 'model_supply_refusal');
-  const headFenced = isQueueDeliveryFenced(queue[0]);
+  const headFenced = head !== undefined && isQueueDeliveryFenced(head);
   const busy = sendingNow || headFenced;
   // Rows still being sent are not the server's yet: with nothing else there,
   // there is nothing to send now.
   const nothingQueued = queue.every((item) => pendingIds.has(item.id));
   const buttonBusy = sendingNow || headFenced;
   const waiting = rows.some((item) => !isQueueDeliveryFenced(item));
+  const hideSendNow = waitsForModel || (Boolean(leftoverSince) && !retryRequired);
   const title = retryRequired
     ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
     : botName
@@ -557,10 +604,10 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
             <Clock className="size-3" />
             {title}
           </span>
-          {(offerModels || !waitsForModel) && (
+          {(offerModels || !hideSendNow) && (
             <span className="inline-flex items-center gap-1">
               {offerModels && <QueueOpenModels />}
-              {!waitsForModel && (
+              {!hideSendNow && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -594,9 +641,12 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
                   : 'chat.queue.retryHint')}
           </p>
         )}
+        {showLeftoverHint && (
+          <p className="px-1 pb-1.5 text-[11px] text-muted">{t('chat.queue.leftoverHint')}</p>
+        )}
         {/* Why the user's own message is still here: the Bot's Turn refused it. A
             message from another Bot or Agent waits behind the user's by design. */}
-        {botName && !retryRequired && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
+        {botName && !retryRequired && !showLeftoverHint && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">{t('bots.conversation.notDeliveredHint', { name: botName })}</p>
         )}
         {rows.length > 0 && (

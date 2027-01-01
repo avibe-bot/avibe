@@ -147,6 +147,65 @@ def test_writer_requires_both_stable_birth_and_launch_marker(monkeypatch, birth,
     assert process_isolation.writer_state(dict(payload, birth=None)) == "unknown"
 
 
+@pytest.mark.parametrize("case", ["ok", "reused", "unreadable", "marker", "foreign", "still_owned", "no_parent_birth"])
+@pytest.mark.parametrize("platform", ["linux", "linux-no-pidfd", "darwin", "win32"])
+def test_orphan_signal_checks_after_pinning_pid(monkeypatch, case, platform):
+    # A liveness read before opening a pidfd can't authorize the subsequent
+    # signal. A replacement can even have inherited our launch marker.
+    from dataclasses import replace
+    from vibe import runtime
+
+    events = []
+    payload = dict(process_isolation.serialize_process_identity(_persisted_identity()),
+                   birth="boot:7", parent_pid=56789, parent_birth="boot:1")
+    process = SimpleNamespace(status=lambda: psutil.STATUS_RUNNING, ppid=lambda: 1)
+
+    def token(pid):
+        if pid == 56789:
+            return {"still_owned": "boot:1", "no_parent_birth": None}.get(case, "boot:91")
+        assert pid == 12345
+        events.append("birth")
+        return {"reused": "boot:8", "unreadable": None}.get(case, "boot:7")
+
+    live = replace(_live_identity(), other_home=case == "foreign",
+                   worker_fingerprint=None if case == "marker" else TEST_FINGERPRINT)
+    monkeypatch.setattr(runtime, "process_start_token", token)
+    monkeypatch.setattr(process_isolation, "_open_process_identity", lambda pid: (process, live))
+    monkeypatch.setattr(process_isolation, "probe_process_liveness", lambda pid: "alive")
+    import ctypes
+
+    def send(handle, sig):
+        events.append(("signal", handle, sig))
+        return True
+
+    def pin(pid):
+        events.append(("open", pid))
+        return 81
+
+    def close(handle):
+        events.append(("close", handle))
+
+    kernel = SimpleNamespace(OpenProcess=lambda flags, inherit, pid: pin(pid), TerminateProcess=send,
+                             WaitForSingleObject=lambda *args: 0, CloseHandle=close)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
+    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform=platform.split("-")[0]))
+    ops = SimpleNamespace(close=close, getpid=lambda: 45678, kill=send)
+    signals = SimpleNamespace()
+    if platform == "linux":
+        ops.pidfd_open, signals.pidfd_send_signal = pin, send
+    monkeypatch.setattr(process_isolation, "os", ops)
+    monkeypatch.setattr(process_isolation, "signal", signals)
+    assert process_isolation.signal_orphan(payload, signal.SIGTERM) is (case == "ok")
+    pinned = platform in ("linux", "win32")
+    if pinned:
+        assert events.pop(0) == ("open", 12345) and events.pop() == ("close", 81)
+    if case == "ok":
+        assert events == ["birth", ("signal", 81 if pinned else 12345,
+                                    1 if platform == "win32" else signal.SIGTERM)]
+    else:
+        assert not any(event[0] == "signal" for event in events)
+
+
 def test_probe_tells_an_empty_pid_apart_from_one_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
