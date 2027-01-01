@@ -20,6 +20,7 @@ from storage.models import state_meta
 
 REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
 LINK_SECONDS = 7 * 86400
+_MOVES_SECONDS = 3600  # The pass is good for ten minutes, and the sign-in at avibe.bot takes its time.
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
 EXTENSION = "browser_extension"
 _CAME_IN = (SEEN, "known")
@@ -66,7 +67,7 @@ def still_known(conn, row, now: int) -> bool:
     """Seen within the time, and not signed out by a version that knows nothing of this table: that leaves only its tombstone."""
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 
-    if row["standing"] not in _CAME_IN or row["last_seen"] <= now - REMEMBERED_SECONDS:
+    if row["standing"] not in _CAME_IN or row["last_seen"] <= now - REMEMBERED_SECONDS or (row["waits_until"] or now + 1) <= now:
         return False
     return not row["session_id"] or not conn.scalar(select(exists().where(
         state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + row["session_id"])))
@@ -169,7 +170,7 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
     if held:
         # One the owner signed out stays gone, whatever session an older version gave it since.
         if held.standing in _CAME_IN:
-            conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
+            conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now, waits_until=None))
         return
     conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
                                        recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
@@ -248,12 +249,16 @@ def signed_out_itself(conn, session_id: str) -> None:
     conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None, standing=SEEN))
 
 
-def address_changed(conn, session_ids) -> None:
-    """Every session ended with the address. Nobody removed a device."""
+def address_changed(conn, session_ids, *, binding: str, now: int) -> None:
+    """Every session ended with the address. Nobody removed a device.
+
+    A device that was not open then keeps its cookie at the old name. A cookie belongs to its address, so an hour later it counts for nothing."""
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
+    conn.execute(known.update().where(known.c.binding == binding, known.c.standing.in_(_CAME_IN), known.c.kind != EXTENSION,
+                                      known.c.waits_until.is_(None)).values(waits_until=now + _MOVES_SECONDS))
 
 
-def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> list[Mapping[str, Any]]:
+def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None, now: int) -> list[Mapping[str, Any]]:
     """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone.
 
     What was signed out is the entry in the list, not only a session: a device whose sign-in ran out and which still
@@ -261,7 +266,11 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
 
     An extension that waits goes along, for its link has ended with the others. Returns the extensions as they stood: they
     have no session by which the sign-out could tell of them.
+
+    The same passkey of his account may lie on a device that was let in here: it counts no more (`device_passkeys.stop`).
     """
+    from storage import device_passkeys
+
     chosen = [known.c.binding == binding]
     if subject is not None:
         chosen.append(known.c.subject == subject)
@@ -273,6 +282,9 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
         and_(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen))),
         and_(known.c.standing == "waiting", known.c.kind == EXTENSION, *chosen)))).mappings().all()
     ended = [row["key"] for row in rows]
+    for row in sorted(rows, key=lambda each: each["last_seen"]):
+        if row["kind"] != EXTENSION:
+            device_passkeys.stop(conn, binding=binding, subject=row["subject"], device=row["display_name"] or "", now=now)
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
     return [row for row in rows if row["kind"] == EXTENSION]

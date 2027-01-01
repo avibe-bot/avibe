@@ -213,15 +213,7 @@
     "signedIn": "一台新设备登录了",
     "line": "{device}，{country}，{time}",
     "linePlain": "{device}，{time}",
-    "unknown": "未知设备",
-    "passkey": "新增了一把通行密钥",
-    "key": "通行密钥",
-    "keepers": {
-      "apple_passwords": "苹果「密码」",
-      "google_password_manager": "Google 密码管理工具",
-      "chrome_mac": "Chrome",
-      "security_key": "硬件安全密钥"
-    }
+    "unknown": "未知设备"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
@@ -1269,6 +1261,7 @@
       "timedOut": "{backend} 登录修复已超时，请重新发起 setup 再试一次。",
       "success": "{backend} 已重新登录，可继续使用。",
       "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
+      "loginFinishing": "上一次登录还在收尾，那个文件夹没有回应。请稍后再试。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",

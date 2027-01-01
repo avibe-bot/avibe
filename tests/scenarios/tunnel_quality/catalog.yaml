@@ -260,3 +260,9 @@ scenarios:
     kind: lifecycle
     layer: scenario
     test: tests/test_tunnel_recovery.py::test_ra_tq_041_stop_or_disable_wins_candidate_promotion_race
+  - id: RA-TQ-042
+    name: An original that recovers during availability evaluation stays only with a clear, current RTT advantage
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/test_tunnel_recovery.py::test_ra_tq_042_recovered_original

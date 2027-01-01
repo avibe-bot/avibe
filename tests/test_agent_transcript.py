@@ -681,7 +681,7 @@ async def test_an_audit_row_is_kept_outside_the_context(engine, kind, event_type
     payload = {"version": 1, "usage": {"input_tokens": 9, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}, "error": "rate_limit: busy"}
 
     if kind == "fork_turn":
-        payload.update(cache_attempts=[{"cache": {"model": "side"}}], checkpoint_lengths={"action": "retry"})
+        payload.update(cache_attempts=[{"cache": {"model": "side"}}], checkpoint_lengths={"action": "retry"}, refused=[{"text": "{}", "characters": 2}])
     submitted = {**payload, "messages": [{"role": "assistant", "content": ["side turn"]}]}
     row_id = await store.append_audit("ses_main", kind, submitted, agent_name="vibey")
     assert submitted["messages"]  # The loop owns the in-memory ledger.

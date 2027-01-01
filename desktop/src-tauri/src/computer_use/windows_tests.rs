@@ -612,3 +612,39 @@ async fn rollback_off_quit_and_failed_publication_retire_owned_driver() {
         }
     }
 }
+
+#[test]
+fn stale_marker_or_missing_driver_marks_windows_assets_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    let cu = root.path().join("computer-use");
+    let legacy = cu.join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cua-driver");
+    std::fs::copy(source.join("legacy/policy.yaml"), legacy.join("policy.yaml")).unwrap();
+    std::fs::copy(
+        source.join("legacy/tools-windows-v0.31.0.json"),
+        legacy.join("tools-windows-v0.31.0.json"),
+    )
+    .unwrap();
+    let paths = Paths {
+        state_dir: root.path().join("state"),
+        driver: cu.join("cua-driver.exe"),
+        policy: cu.join("policy.yaml"),
+        snapshot: cu.join("tools-windows-v0.31.0.json"),
+    };
+    assert_eq!(paths.driver_issue(), Some("missing"));
+    assert!(!paths.assets_valid(ToolProfile::Legacy));
+
+    std::fs::write(&paths.driver, b"driver").unwrap();
+    assert_eq!(paths.driver_issue(), None);
+    assert!(paths.assets_valid(ToolProfile::Legacy));
+
+    let stale = cu.join("cua-driver.stale");
+    std::fs::write(&stale, b"blocked\r\n").unwrap();
+    assert_eq!(paths.driver_issue(), Some("stale"));
+    assert!(!paths.assets_valid(ToolProfile::Legacy));
+
+    std::fs::remove_file(&stale).unwrap();
+    assert_eq!(paths.driver_issue(), None);
+    assert!(paths.assets_valid(ToolProfile::Legacy));
+}

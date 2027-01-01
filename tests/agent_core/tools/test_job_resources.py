@@ -129,6 +129,87 @@ def test_one_mac_footprint_not_the_sum_and_only_while_still_a_member(monkeypatch
     assert (usage.processes, usage.memory) == (2, 200)
 
 
+@pytest.mark.parametrize('case', [
+    'dead', 'live', 'wrapper', 'threads', 'missing', 'denied', 'hidden', 'changed', 'late', 'listing-error', 'delayed-exit',
+])
+def test_resource_report_distinguishes_dead_members_within_the_original_budget(monkeypatch, case):
+    # A signal-zero probe can stay positive after all work is dead. The existing
+    # end-to-end stop test doesn't control when the system reaps the children.
+    import contextlib
+    import io
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=0.0)
+    host = object.__new__(jobs.LocalJobHost)
+    monkeypatch.setattr(host, '_identity', lambda job: SimpleNamespace(pid=42))
+    monkeypatch.setattr(jobs, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(jobs, '_WINDOWS', False)
+    monkeypatch.setattr(jobs, 'time', SimpleNamespace(monotonic=lambda: clock.now,
+                        sleep=lambda n: setattr(clock, 'now', clock.now + n)))
+    scans = []
+
+    def scan(path):
+        assert path == '/proc'
+        scans.append(clock.now)
+        if case == 'listing-error':
+            raise OSError('listing unavailable')
+        if case == 'late':
+            clock.now += 0.11
+        return contextlib.nullcontext(SimpleNamespace(name=str(i)) for i in (42, 43, 51))
+
+    def check_group(group, sig):
+        assert group == 42 and sig == 0  # observation only, never retry the stop
+        if case == 'delayed-exit' and clock.now >= 0.4:
+            raise ProcessLookupError
+
+    def read(path, *args, **kwargs):
+        if path == '/proc/self/mountinfo':
+            return io.BytesIO(b'1 2 0:3 / /proc rw - proc proc rw' + (b',hidepid=2' if case == 'hidden' else b''))
+        pid = int(path.split('/')[2])
+        assert pid in (42, 43)
+        if pid == 43 and case == 'denied':
+            raise PermissionError
+        # The stop has been attempted; this member still hasn't exited at 300 ms.
+        live = case == 'live' or (case == 'delayed-exit' and clock.now < 0.4)
+        state = 'S' if (live and pid == 43) or (case == 'wrapper' and pid == 42) else 'Z'
+        threads = 2 if case == 'threads' else 1
+        birth = len(scans) if case == 'changed' else 123
+        return io.BytesIO((f'{pid} (worker) \n) {state} 1 42 42 ' + '0 ' * 13 + f'{threads} 0 {birth} 0').encode())
+
+    monkeypatch.setattr(jobs, 'open', read, raising=False)
+    monkeypatch.setattr(jobs, 'os', SimpleNamespace(killpg=check_group, getpid=lambda: 7, readlink=lambda _: '7',
+                        scandir=scan, getpgid=lambda pid: 51 if pid == 51 or case == 'missing' else 42))
+    reason = 'processes:3:2'
+    uncertain = host.unconfirmed_stop('job_1', reason)
+    assert uncertain is (case != 'dead')
+    assert len(scans) <= 2 and clock.now <= (0.34 if case == 'late' else 0.3)
+    if case in ('delayed-exit', 'listing-error'):
+        assert len(scans) == 1
+        assert 'Some processes may still be running.' in _stopped_line(reason, None, uncertain=uncertain)
+    if case == 'delayed-exit':
+        assert clock.now == pytest.approx(0.3) and jobs._group_exists(42)
+        clock.now = 0.4
+        assert not jobs._group_exists(42)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux procfs')
+@pytest.mark.reap_processes
+def test_unreaped_session_leader_is_dead_despite_positive_group_probe():
+    # Exercise the real stat layout and the interval before the parent reaps.
+    import subprocess
+    import time
+
+    if b'hidepid=' in Path('/proc/self/mountinfo').read_bytes():
+        pytest.skip('Filtered procfs cannot prove group absence')
+    with subprocess.Popen([sys.executable, '-I', '-S', '-c', 'pass'], start_new_session=True) as child:
+        end = time.monotonic() + 5
+        while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        assert jobs._group_exists(child.pid)
+        assert jobs._only_dead_members(child.pid, end)
+
+
 @pytest.mark.skipif(sys.platform not in ('darwin', 'linux'), reason='POSIX group')
 def test_recheck_before_signal_even_after_writing_the_stop(tmp_path, monkeypatch):
     # Host cancellation tests don't reach the wrapper's immediate signal path.

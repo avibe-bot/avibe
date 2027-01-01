@@ -213,15 +213,7 @@
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",
-    "unknown": "Unknown device",
-    "passkey": "A passkey was added",
-    "key": "Passkey",
-    "keepers": {
-      "apple_passwords": "Apple Passwords",
-      "google_password_manager": "Google Password Manager",
-      "chrome_mac": "Chrome",
-      "security_key": "Security key"
-    }
+    "unknown": "Unknown device"
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
@@ -1269,6 +1261,7 @@
       "timedOut": "{backend} setup timed out. Start setup again to retry.",
       "success": "{backend} login is active again.",
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
+      "loginFinishing": "The last sign-in is still finishing. Its folder isn't responding. Try again in a little while.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeMixedSettings": "OpenCode has conflicting settings for this provider. Save the Base URL and API key together.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new Base URL and API key together.",

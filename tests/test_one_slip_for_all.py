@@ -235,7 +235,7 @@ async def test_it_reads_the_same_words_and_only_where_it_is_asked(world):
 
     words = CLOSING_SLIP.format()
     assert words in prompt(speaks_by_send=True, slip=True) and words not in prompt(speaks_by_send=True) and words not in prompt(slip=True)
-    assert 'vibe who set' in prompt(speaks_by_send=True) and 'vibe who set' not in prompt(speaks_by_send=True, slip=True)
+    assert 'vibe who set' not in prompt(speaks_by_send=True) + prompt(speaks_by_send=True, slip=True)
 
 
 async def test_a_turn_it_begins_by_itself_is_asked_as_the_one_before(world):

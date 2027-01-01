@@ -117,7 +117,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         for r in page(stmt, events.c.at, events.c.id, "e", 1000000, lambda t: t // 1000000):
             extra = (
                 {"actor_device_id": r["actor_id"] if owner or r["actor_subject"] == subject else None}
-                if r["kind"] in ("signedOut", "letIn", "keptOut", "guardOn", "guardOff", "passkeyRemoved")
+                if r["kind"] in ("signedOut", "letIn", "keptOut", "guardOn", "guardOff")
                 else {}
             )
             if r["detail"]:

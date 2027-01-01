@@ -645,6 +645,38 @@ def test_the_owner_sees_two_boxes_and_blocks_and_unblocks_a_stranger(homes):  # 
     assert _rows(homes, "Two") == []
 
 
+@pytest.mark.parametrize("role", ["owner", "member"])
+@pytest.mark.parametrize("not_mine", [True, False], ids=["not mine", "blocked"])
+def test_letting_go_one_address_brings_nothing_out_while_its_avibe_is_shut(homes, role, not_mine):  # noqa: F811
+    """A block on alice@one lies there from before, and since then the whole of One was blocked, or the owner has said that it is not his."""
+    from core import mail_friends as grants, mail_own
+    from tests.test_mail_friend_settings import _api
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.mail_friends import request_friends
+
+    _open(homes)
+    _send(homes, "one")
+    _pull(homes)
+    letter, = _rows(homes, "Two")
+    assert _api(homes, "Two", "block", id=letter.id) == {}
+    scope, engine = dict(backend_origin="https://backend.test", local_instance_id="Two"), homes.use("Two").engine
+    with homes.store("Two").store._connection(write=True) as conn:
+        grants._put(conn, scope, "blocked", "alice@One", dict(label="one", address="alice", name=None), mail._now(), uid="the-one-address")
+        if not_mine:
+            grants._put(conn, scope, mail_own.NO, "One", dict(label="one", key_id="k", wary=True), mail._now())
+    context = instance_owner_context() if role == "owner" else AuthorizationContext(
+        instance_role="member", is_remote=True, subject="m1", instance_id="Two", instance_access_source="email")
+    assert request_friends(lambda: engine, context, "unblock", dict(id="the-one-address")) == ({}, 200)
+    w = models.mail_friend_work.c
+    with engine.connect() as conn:
+        assert conn.scalars(select(w.slot).where(w.kind == "blocked")).all() == ["One"]
+    left, = _rows(homes, "Two")
+    assert left.quiet == "blocked" and _wakes(homes, "Two") == [] and _unread_line(homes) == 0
+    if role == "owner":  # The whole of it let go, by him who may: now it is back among the strangers'.
+        assert _api(homes, "Two", "unblock", id=_api(homes, "Two")["blocked"][0]["id"]) == {}
+        assert _boxes(homes)[0]["count"] == 1
+
+
 def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_not(homes, caplog):  # noqa: F811
     from tests.test_mail_friend_settings import _api
 

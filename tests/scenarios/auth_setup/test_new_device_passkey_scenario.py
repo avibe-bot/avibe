@@ -2,18 +2,18 @@
 from storage import device_passkeys as passkeys
 from tests.helpers.passkey import Passkey, raw
 from tests.test_device_guard import his as his, is_in, knock, sign_in, stands
-from tests.test_device_passkeys import NAME, handed, here as here, make_here, post, short_name as short_name
+from tests.test_device_passkeys import NAME, account as account, handed, here as here, post, read, short_name as short_name, touch_here
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
 from tests.test_known_devices import fresh as fresh, new_browser
 
 
-def test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it(install, monkeypatch, his, here):  # noqa: F811
-    """AUTH-SETUP-972: a key made by the person at this computer -> a new device shows this way, and what he touches there
+def test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it(install, monkeypatch, his, here, account):  # noqa: F811
+    """AUTH-SETUP-972: the passkey of his avibe.bot account, touched once at this computer -> a new device shows this way, and what he touches there
     lets it in through the ordinary door -> a stranger's request, touched by him in his own browser: that request ends, and
-    he reads whose it was -> the key taken away: nobody is offered this way. The browsers share nothing but the server."""
+    he reads whose it was -> taken away at avibe.bot: nobody is offered this way. The browsers share nothing but the server."""
     key, laptop = Passkey(), knock(install, monkeypatch)
     assert "passkey" not in stands(laptop)
-    assert make_here(here(), key)[0]["state"] == "made"
+    assert touch_here(here(), account.add(key))[0] == {"state": "counts"}
 
     def touched(asks):
         given = handed(post(asks, "/auth/new-device/passkey/ask").get_json()["go"])
@@ -30,6 +30,6 @@ def test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it(install, monkeyp
     assert stands(stranger)["state"] == "refused" and post(stranger, "/auth/new-device/passkey", answer).get_json() == {"state": "no"}
     assert not is_in(stranger) and not is_in(owner)
 
-    held, = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()["keys"]
-    assert post(his, f"/api/devices/passkeys/{held['id']}", method="delete").get_json() == {"state": "gone"}
-    assert "passkey" not in stands(knock(install, monkeypatch)) and is_in(laptop), "taking a key away signs nobody out"
+    account.held.clear()
+    assert read(his)["state"] == "none"
+    assert "passkey" not in stands(knock(install, monkeypatch)) and is_in(laptop), "that signs nobody out"

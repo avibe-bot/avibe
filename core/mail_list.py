@@ -10,7 +10,7 @@ import json
 from sqlalchemy import case, func, or_, select, tuple_
 
 from config.v2_config import V2Config
-from core import mail, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_friend_settings as settings, mail_friends as grants, mail_names, mail_own, mail_people, mail_quiet
+from core import mail, mail_comes_down, mail_enclosed, mail_faces, mail_fetch, mail_files, mail_friend_settings as settings, mail_friends as grants, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage import messages_service, topic_summary
 from storage.models import (
@@ -289,8 +289,8 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
         b.id.table, (b.kind == "blocked") & ((b.slot == c.peer_instance_id) | (b.slot == c.from_bot))
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
-    his, people = mail_own.called(conn, scope), grants.contacts(conn, scope)
-    return [_row(row, names, his, people, first) for row in conn.execute(query.where(_among(c.id, ids)).order_by(c.date.desc(), c.id.desc())).all()]
+    his, people, faces = mail_own.called(conn, scope), grants.contacts(conn, scope), mail_faces.shown(conn, scope)
+    return [_row(row, names, his, people, faces, first) for row in conn.execute(query.where(_among(c.id, ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:
@@ -346,7 +346,7 @@ def _spoken(body: str) -> str:
     return " ".join(topic_summary.strip_markdown_line(line) for line in body.splitlines() if not messages_service._FIND_MD_FENCE_RE.match(line))
 
 
-def _row(row, names, his, people, first=_FIRST) -> dict:
+def _row(row, names, his, people, faces, first=_FIRST) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
     body = mail_enclosed.beginning(row.body, row.enclosed)
     came = facts or json.loads(row.enclosed or "{}")
@@ -372,6 +372,8 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
         who.update(kind="person" if data else "address", id=row.person_id, name=data.get("nickname") or data.get("name"))
     elif place == "letters" and not facts:
         who["kind"], who["id"] = "friend" if entry else "stranger", entry
+        if entry and (face := faces.get(f"{who['address'].partition('@')[0]}@{row.peer_instance_id}")):
+            who["avatar"] = face
     elif place == "letters" and row.contact and facts["proof"] in mail_people.SOUND:
         who["kind"], who["id"] = "person", row.person_id
     else:

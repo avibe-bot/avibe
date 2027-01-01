@@ -30,30 +30,38 @@ def _cbor(value) -> bytes:
 
 
 class Passkey:
-    """One key. ``count``: a keeper that counts its touches; the ones of Apple and Google do not."""
+    """One key of an avibe.bot account. ``count``: a keeper that counts its touches; the ones of Apple and Google do not."""
 
-    def __init__(self, *, name="confirm.avibe.bot", aaguid="fbfc3007-154e-4ecc-8c0b-6e020557d7bd", count=0):
-        self.name, self.aaguid, self.count = name, bytes.fromhex(aaguid.replace("-", "")), count
-        self.id, self.private, self.user = os.urandom(20), ec.generate_private_key(ec.SECP256R1()), b""
+    def __init__(self, *, name="avibe.bot", count=0):
+        self.name, self.count = name, count
+        self.id, self.private = os.urandom(20), ec.generate_private_key(ec.SECP256R1())
 
-    def _data(self, flags, more=b""):
-        return hashlib.sha256(self.name.encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big") + more
+    @property
+    def public(self) -> bytes:
+        point = self.private.public_key().public_numbers()
+        return _cbor({1: 2, 3: -7, -1: 1, -2: point.x.to_bytes(32, "big"), -3: point.y.to_bytes(32, "big")})
 
-    @staticmethod
-    def _client(kind, challenge, origin, more):
-        return json.dumps({"type": kind, "challenge": text(challenge), "origin": origin, "crossOrigin": False, **more}).encode()
-
-    def made(self, challenge: bytes, user: bytes, *, origin="https://confirm.avibe.bot", flags=0x45, **more):
-        self.user, point = user, self.private.public_key().public_numbers()
-        public = _cbor({1: 2, 3: -7, -1: 1, -2: point.x.to_bytes(32, "big"), -3: point.y.to_bytes(32, "big")})
-        data = self._data(flags, self.aaguid + len(self.id).to_bytes(2, "big") + self.id + public)
-        return {"rawId": text(self.id), "type": "public-key", "response": {
-            "clientDataJSON": text(self._client("webauthn.create", challenge, origin, more)), "transports": ["internal", "hybrid"],
-            "attestationObject": text(_cbor({"fmt": "none", "attStmt": {}, "authData": data}))}}
-
-    def touched(self, challenge: bytes, *, origin="https://confirm.avibe.bot", flags=0x05, user=None, **more):
+    def touched(self, challenge: bytes, *, origin="https://confirm.avibe.bot", flags=0x05, **more):
         self.count += bool(self.count)
-        client, data = self._client("webauthn.get", challenge, origin, more), self._data(flags)
+        client = json.dumps({"type": "webauthn.get", "challenge": text(challenge), "origin": origin, "crossOrigin": False, **more}).encode()
+        data = hashlib.sha256(self.name.encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big")
         signature = self.private.sign(data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
         return {"rawId": text(self.id), "type": "public-key", "response": {
-            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature), "userHandle": text(self.user if user is None else user)}}
+            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature)}}
+
+
+class Account:
+    """What avibe.bot says of an owner's passkeys. ``down``: it does not answer."""
+
+    def __init__(self, owner="owner"):
+        self.owner, self.held, self.down, self.asked = owner, {}, False, 0
+
+    def add(self, *keys, name="1Password"):
+        self.held.update({key.id: {"credential_id": text(key.id), "public_key": text(key.public), "name": name, "created_at": "2026-11-07T04:00:00.000Z"} for key in keys})
+        return keys[0]
+
+    def answer(self):
+        self.asked += 1
+        if self.down:
+            raise RuntimeError("resource_acl_device_unavailable")
+        return {"owner_subject": self.owner, "passkeys": list(self.held.values())}

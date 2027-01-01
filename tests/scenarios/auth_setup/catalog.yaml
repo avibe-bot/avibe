@@ -29,6 +29,13 @@ scenarios:
     layer: scenario
     backend: claude
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_claude_manual_callback_scenario_accepts_plain_reply_and_completes
+  - id: AUTH-SETUP-216
+    name: Only an explicit retry after a silent Claude login directory can complete sign-in
+    status: covered
+    kind: negative_path
+    layer: scenario
+    backend: claude
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_claude_login_retries_after_directory_recovers
   - id: AUTH-SETUP-003
     name: OpenCode direct key happy path
     status: covered

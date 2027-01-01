@@ -2453,25 +2453,24 @@ remote_new_device_mails = Table(
     Column("next_at", Integer, nullable=False, index=True),
 )
 
-# The owner's passkeys for letting in a new device: public halves only, under a name of their own, never the Vault's.
+# The passkeys of the owner's avibe.bot account that let in a new device here, public halves only. One stands here only after a
+# touch this Avibe has checked; what else the account has is asked for and not kept.
 remote_device_passkeys = Table(
     "remote_device_passkeys", metadata,
     Column("key", String, primary_key=True),
     Column("binding", String, nullable=False, index=True),
-    Column("subject", String, nullable=False),  # The owner it was made for: it lets in devices of this account only.
+    Column("subject", String, nullable=False),  # The owner whose it is: it lets in devices of this account only.
     Column("credential_id", String, nullable=False),
     Column("public_key", String, nullable=False),
     Column("alg", Integer, nullable=False),
-    Column("sign_count", Integer, nullable=False),
-    Column("user_handle", String, nullable=False),
-    Column("keeper", String),
-    Column("made_on", String),
-    Column("made_at", Integer, nullable=False),
+    Column("sign_count", Integer, nullable=False),  # As this Avibe saw it; avibe.bot's sign-in counts on with the same passkey.
+    Column("name", String, nullable=False),
+    Column("counts_since", Integer, nullable=False),
     Column("used_at", Integer),
 )
 
-# One question each: a waiting request (its key), or ``make``. ``challenge``: what the touch has to sign, null once answered;
-# then it stands in ``spent``, so that the same answer once more is told the same.
+# One question each: a waiting request (its key), or ``count`` in the settings. ``challenge``: what the touch has to sign, null once
+# answered; then it stands in ``spent``, so that the same answer once more is told the same.
 remote_device_passkey_asks = Table(
     "remote_device_passkey_asks", metadata,
     Column("about", String, primary_key=True),
@@ -2479,7 +2478,6 @@ remote_device_passkey_asks = Table(
     Column("challenge", String),
     Column("spent", String),
     Column("browser", String),
-    Column("user_handle", String),
     Column("until", Integer, nullable=False),
     Column("wrong", Integer, nullable=False),
 )

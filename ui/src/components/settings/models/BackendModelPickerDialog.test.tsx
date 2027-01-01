@@ -391,22 +391,27 @@ describe('BackendModelPickerDialog', () => {
   });
 
   it('AUTH-SETUP-166 offers only supplied models when asked to (setup), with no catalog rows or typed ID', async () => {
-    const user = userEvent.setup();
-    answers({
-      builtin: [candidate('unsupplied-builtin', { origin: 'builtin' })],
-      providers: [candidate('claude-fable-5', { suppliers: [{ source_id: 'src_a', source_name: 'Relay', model_id: 'claude-fable-5' }] })],
-    });
-    const lookup = vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
-    renderPicker({ suppliedOnly: true, onCustom: undefined, choose: 'one' });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      answers({
+        builtin: [candidate('unsupplied-builtin', { origin: 'builtin' })],
+        providers: [candidate('claude-fable-5', { suppliers: [{ source_id: 'src_a', source_name: 'Relay', model_id: 'claude-fable-5' }] })],
+      });
+      const lookup = vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
+      renderPicker({ suppliedOnly: true, onCustom: undefined, choose: 'one' });
 
-    expect(await screen.findByRole('radio', { name: /claude-fable-5/ })).toBeTruthy();
-    expect(screen.queryByRole('radio', { name: /unsupplied-builtin/ })).toBeNull();
-    await user.type(search(), 'not-listed-anywhere');
-    expect(await screen.findByText(/None of your providers lists this model/)).toBeTruthy();
-    // Past the catalog's debounce, so a lookup that was going to be asked would have been.
-    await act(() => new Promise((resolve) => setTimeout(resolve, 400)));
-    expect(screen.queryByRole('button', { name: /as a custom model/ })).toBeNull();
-    expect(lookup).not.toHaveBeenCalled();
+      expect(await screen.findByRole('radio', { name: /claude-fable-5/ })).toBeTruthy();
+      expect(screen.queryByRole('radio', { name: /unsupplied-builtin/ })).toBeNull();
+      await user.type(search(), 'not-listed-anywhere');
+      expect(await screen.findByText(/None of your providers lists this model/)).toBeTruthy();
+      // Past the catalog's debounce, so a lookup that was going to be asked would have been.
+      await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      expect(screen.queryByRole('button', { name: /as a custom model/ })).toBeNull();
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('says no provider supplies a model yet when setup has nothing to offer, before any search', async () => {

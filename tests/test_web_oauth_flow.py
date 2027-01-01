@@ -1842,7 +1842,7 @@ def test_verify_web_login_claude_forces_oauth_env(
     clear_calls: list[str] = []
     observed_backup_after_probe: list[dict[str, str] | None] = []
 
-    async def clear_settings():
+    async def clear_settings(*, reads):
         clear_calls.append("called")
         return {"ANTHROPIC_API_KEY": "sk-restored-by-overlap"}
 

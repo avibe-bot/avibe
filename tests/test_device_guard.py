@@ -118,6 +118,24 @@ def test_who_is_signed_in_when_it_is_turned_on_stays_in(install, monkeypatch):  
     assert sign_in(monkeypatch, install, lapsed).headers["Location"].startswith("/new-device/wait"), "merely having been here is not enough"
 
 
+def test_turning_it_off_lets_nobody_in_whom_an_older_version_signed_in(install, monkeypatch):  # noqa: F811
+    """An older version does not know the switch. Back on this one its session does not hold, and off and on is no yes to it."""
+    his, old = new_browser(), new_browser()
+    sign_in(monkeypatch, install, his)
+    mine = {row["key"] for row in rows(remote_known_devices)}
+    old.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    takes_notices(his, "his")
+    takes_notices(old, "old")
+    turn(his)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.delete().where(remote_known_devices.c.key.not_in(mine)))  # It writes no device down.
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
+    turn(his, False)
+    assert is_in(his) and not is_in(old) and rings() == ["his"], "a notice needs no session"
+    assert turn(his)["known"] == 1
+    assert is_in(his) and not is_in(old) and rings() == ["his"]
+
+
 def test_a_no_wins(install, monkeypatch, his):  # noqa: F811
     refused = knock(install, monkeypatch)
     key = waiting(his)[0]["id"]
@@ -392,6 +410,31 @@ def test_an_address_change_locks_nobody_out(install, monkeypatch, his):  # noqa:
     assert sign_in(monkeypatch, install, new_browser(), carry="&carry=" + pass_here).headers["Location"].startswith("/new-device/wait"), "good once"
     # From there he lets his other devices in.
     assert answer(there, waiting(there)[0]["id"], True).get_json() == {"state": "yes"}
+
+
+@pytest.mark.parametrize("guarded", (True, False))
+def test_a_cookie_left_at_the_old_address_is_nobodys_after_an_hour(install, monkeypatch, his, guarded):  # noqa: F811
+    """A device that was closed at the change keeps its cookie there. It asks again, as it does at the new address."""
+    from storage import device_registry
+
+    closed = knock(install, monkeypatch)
+    answer(his, waiting(his)[0]["id"], True)
+    sign_in(monkeypatch, install, closed)
+    if not guarded:
+        turn(his, False)
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["yes_by"] == "guardOn")
+    pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
+    device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=None, now=int(time.time()),
+                             lifetime=90 * DAY, address_change=True)
+    there = new_browser()
+    assert sign_in(monkeypatch, install, there, carry="&carry=" + pass_here).headers["Location"] == "/inbox"
+    lapse(there)
+    devices, clock = {row["key"] for row in rows(remote_known_devices)}, time.time
+    monkeypatch.setattr(time, "time", lambda: clock() + 3700)
+    assert sign_in(monkeypatch, install, there).headers["Location"] == "/inbox", "the one that took its pass stays itself"
+    assert {row["key"] for row in rows(remote_known_devices)} == devices
+    assert sign_in(monkeypatch, install, closed).headers["Location"].startswith("/new-device/wait" if guarded else "/inbox")
+    assert {row["key"] for row in rows(remote_known_devices)} != devices, "it is a new device, and told as one"
 
 
 def test_a_pass_takes_no_device_away_that_is_signed_in(install, monkeypatch, his):  # noqa: F811

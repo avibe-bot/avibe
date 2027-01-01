@@ -113,17 +113,29 @@ def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject:
     return len({row["device_id"] for row in live}) + links
 
 
-def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: int) -> None:
-    """Whoever waits is not let in by this: their request ends, and they sign in like anybody else."""
+def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: int) -> list:
+    """Whoever waits is not let in by this: their request ends, and they sign in like anybody else.
+
+    Returns what is left to clear in Health after the commit (``device_health_registry.finish_pending``)."""
+    from storage import device_registry
+
     if not conn.execute(state_meta.delete().where(state_meta.c.key == _KEY)).rowcount:
-        return
+        return []
     conn.execute(state_meta.delete().where(state_meta.c.key >= _RUNG, state_meta.c.key < _RUNG + "g"))
     for row in conn.execute(select(known).where(known.c.binding == binding, known.c.standing == WAITING, known.c.kind == EXTENSION)).mappings().all():
         known_devices.end_link(conn, row, now)
     waiting = select(known.c.key).where(known.c.binding == binding, known.c.standing == WAITING)
     conn.execute(mails.delete().where(mails.c.device_key.in_(waiting)))
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing == WAITING).values(waits_until=now))
+    # Nor who signed in under an older version, which does not know the switch. That session has not held here; signed out like
+    # any other, it takes along what needs no session, its notices first.
+    confirmed = exists().where(known.c.session_id == sessions.c.session_id, known.c.standing == KNOWN)
+    pending = []
+    for each in conn.execute(select(sessions.c.session_id, sessions.c.expires_at).where(
+            sessions.c.binding == binding, sessions.c.cookie_exp > now, sessions.c.expires_at > now, ~confirmed)).all():
+        pending += device_registry.revoke_sid(conn, each.session_id, each.expires_at, now, binding=binding)
     device_activity.record(conn, kind="guardOff", binding=binding, subject=None, device="host", now=now, actor=actor, actor_subject=actor_subject)
+    return pending
 
 
 def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: str | None, now: int) -> bool:

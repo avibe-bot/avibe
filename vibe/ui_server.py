@@ -12094,7 +12094,7 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from storage import device_guard
+    from storage import device_guard, device_health_registry
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe.remote_allow import remembered
@@ -12107,7 +12107,7 @@ def devices_guard():
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
     config = _load_remote_access_config()
-    named, known = remembered(config) if config and not viewer[3] else None, None
+    named, known, pending = remembered(config) if config and not viewer[3] else None, None, []
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
@@ -12119,9 +12119,29 @@ def devices_guard():
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
         else:
-            device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+            pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+    device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
-    return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {})})
+    touch = body['on'] and _asks_for_the_touch(config, viewer[0])
+    return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {}), **({'touch': True} if touch else {})})
+
+
+def _asks_for_the_touch(config, binding):
+    """Once, in the press that turns the switch on: his account has a passkey, and one touch makes it the third way in. He may skip it."""
+    from storage import device_guard, device_passkeys as passkeys
+    from storage.db import get_cached_sqlite_engine
+    from vibe import owner_passkeys
+
+    if config is None or passkeys.address(config.remote_access.vibe_cloud.public_url) is None:
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        owner = device_guard.owner_of(conn)
+    # The switch is on by now: this one may not keep him waiting for long.
+    if not (theirs := owner_passkeys.read(config, owner, timeout=4)):
+        return False
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        return device_guard.owner_of(conn) == owner and passkeys.offer(conn, binding, owner, theirs)
 
 
 @app.route('/api/devices/waiting/<key>', methods=['POST'])
@@ -12195,10 +12215,10 @@ def new_device_waits():
 
 
 def _passkey_page(word, name, ask, **more):
-    """The page of the passkeys. Everything stands behind the ``#``: no server and no log sees it."""
+    """The page where a passkey is touched. Everything stands behind the ``#``: no server and no log sees it."""
     from storage.device_passkeys import PAGE
 
-    return f"{PAGE}/#{urlencode({'do': word, 'at': name, 'n': ask.bytes, **more})}"
+    return f"{PAGE}/#{urlencode({'do': word, 'at': name, 'n': ask, **more})}"
 
 
 def _passkey_answer():
@@ -12218,7 +12238,7 @@ def new_device_passkey():
     from storage import device_guard, device_passkeys as passkeys, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from vibe import remote_access
+    from vibe import owner_passkeys, remote_access
 
     if _auth_rate_limited(waits=True):
         return _auth_rate_limit_response()
@@ -12237,7 +12257,10 @@ def new_device_passkey():
         if asks and (not browser or device_guard.of_browser(conn, binding, browser) is None):
             return _new_device_link_answer({'state': 'none'})
         if not asks and not passkeys.answers(conn, binding, credential):
-            return _new_device_link_answer({'state': passkeys.prove(conn, binding=binding, browser=browser, credential=credential, now=now)[0]})
+            return _new_device_link_answer({'state': passkeys.prove(conn, binding=binding, browser=browser, credential=credential, theirs=None, now=now)[0]})
+        owner = device_guard.owner_of(conn)
+    # Only for an answer to a question that stands: avibe.bot may have taken the passkey away meanwhile.
+    theirs = None if asks else owner_passkeys.read(config, owner)
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if asks:
@@ -12246,7 +12269,9 @@ def new_device_passkey():
                 return _new_device_link_answer({'state': 'none'})
             ask = passkeys.ask(conn, binding=binding, about=row['key'], name=name, browser=browser, now=now)
             return _new_device_link_answer({'state': 'ask', 'go': _passkey_page(passkeys.PROVE, name, ask)})
-        state, ended = passkeys.prove(conn, binding=binding, browser=browser, credential=credential, now=now)
+        if device_guard.owner_of(conn) != owner:
+            theirs = None
+        state, ended = passkeys.prove(conn, binding=binding, browser=browser, credential=credential, theirs=theirs, now=now)
     _tell_devices_waiting()
     # The name is a stranger's text on a page that warns: it is printable already (`device_metadata`), and here it is short.
     return _new_device_link_answer({'state': state, **({'device': {
@@ -12257,61 +12282,60 @@ def new_device_passkey():
 @app.route('/api/devices/passkeys', methods=['GET'])
 @app.route('/api/devices/passkeys/ask', methods=['POST'])
 @app.route('/api/devices/passkeys', methods=['POST'])
-@app.route('/api/devices/passkeys/<key>', methods=['DELETE'])
-def devices_passkeys(key=None):
-    """His passkeys for letting in a new device: read and taken away by the owner himself, made only at this computer."""
+def devices_passkeys():
+    """The passkey of the owner's avibe.bot account as the third way in: how it stands, and the touch from which on it counts.
+
+    That touch is asked for by himself, at this computer or where he is in while the switch is on: then he is on a confirmed device."""
     from storage import device_guard, device_passkeys as passkeys
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from vibe import new_device_notices
-    from vibe.device_metadata import describe
+    from vibe import owner_passkeys
 
     viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
-    if not viewer or not viewer[0] or config is None:
+    if not viewer or not viewer[0] or config is None or not reads and not _his_own_answer(viewer):
         return jsonify({'error': 'device_access_forbidden'}), 403
-    name = passkeys.address(config.remote_access.vibe_cloud.public_url)
-    makes = request.method == 'POST'
-    if not reads and not _his_own_answer(viewer) or makes and viewer[3]:
-        return jsonify({'error': 'device_access_forbidden'}), 403
-    if makes and (name is None or config.remote_access.vibe_cloud.instance_kind == 'organization'):
-        return jsonify({'error': 'no_passkeys_here'}), 409
     asks = request.path.endswith('/ask')
-    if makes and not asks and (credential := _passkey_answer()) is None:
+    if not reads and not asks and (credential := _passkey_answer()) is None:
         return jsonify({'error': 'invalid_passkey_answer'}), 400
-    epoch = _device_issuer_scope(viewer) if makes else None
-    if makes and not epoch:  # No key without the word of it, and that is owed under the pairing.
-        return jsonify({'error': 'account_unavailable'}), 503
     ensure_sqlite_state()
     binding, now = viewer[0], int(time.time())
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+    name = passkeys.address(config.remote_access.vibe_cloud.public_url)
+    here = f'session:{viewer[3]}' if viewer[3] else 'host'  # Whoever asks brings the answer.
+
+    def owner(conn):
+        """Whose passkey it would be; None where there is no such way."""
+        if name is None or config.remote_access.vibe_cloud.instance_kind == 'organization' or not device_guard.is_on(conn):
+            return None
+        return device_guard.owner_of(conn)
+
+    with get_cached_sqlite_engine().connect() as conn:
+        conn.exec_driver_sql('BEGIN')
         if not _guard_owner(conn, viewer):
             return jsonify({'error': 'owner_required'}), 403
-        # A key is made for the account that was pinned with the switch, and is worth nothing for another.
-        owner, held = device_guard.owner_of(conn), passkeys.listed(conn, binding, viewer[1])
-        if makes and owner is None:
-            return jsonify({'error': 'no_passkeys_here'}), 409
+        his = owner(conn)
+    if his is None:
+        return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+    theirs = None if asks else owner_passkeys.read(config, his)
+    if not reads and not asks and theirs is None:
+        return jsonify({'error': 'account_unavailable'}), 503
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        if not _guard_owner(conn, viewer) or owner(conn) != his:
+            return jsonify({'error': 'owner_required'}), 403
+        if theirs is not None:
+            passkeys.keep(conn, binding, his, theirs)
         if reads:
-            yours = owner is not None and name is not None and config.remote_access.vibe_cloud.instance_kind != 'organization'
-            answer = {'keys': [{'id': each['key'], 'keeper': each['keeper'], 'made_on': each['made_on'], 'made_at': each['made_at'], 'used_at': each['used_at']}
-                               for each in held],
-                      'offered': bool(held) or yours, 'makes': yours and not viewer[3], 'here': not viewer[3], 'full': len(held) >= passkeys.MOST}
-        elif not makes:
-            gone = any(each['key'] == key for each in held) and passkeys.remove(conn, binding=binding, key=key, actor=_caller_device(conn, viewer)[0], actor_subject=viewer[1], now=now)
-            answer = {'state': 'gone' if gone else 'none'}
-        elif asks:
-            if len(held) >= passkeys.MOST:
-                return jsonify({'error': 'too_many_passkeys'}), 409
-            ask = passkeys.ask(conn, binding=binding, about=passkeys.MAKE, name=name, browser=None, now=now)
-            port = urlsplit(f'//{request.host}').port or 80
-            answer = {'go': _passkey_page(passkeys.MAKE, name, ask, user=ask.user, port=port, **({'have': ','.join(each['credential_id'] for each in held)} if held else {}))}
-        else:
-            state, made = passkeys.make(conn, binding=binding, subject=owner, credential=credential, epoch=epoch, now=now,
-                                        made_on=describe(request.headers)['display_name'])
-            answer = {'state': state, **({'id': made} if made else {})}
-    if answer.get('state') == 'made':
-        new_device_notices.notify_committed()
-    response = jsonify(answer)
+            return _passkeys_said(passkeys.standing(conn, binding, his, theirs))
+        if asks:
+            port = {} if viewer[3] else {'port': urlsplit(f'//{request.host}').port or 80}
+            ask = passkeys.ask(conn, binding=binding, about=passkeys.COUNT, name=name, browser=here, now=now)
+            return _passkeys_said({'go': _passkey_page(passkeys.COUNT, name, ask, **port)})
+        state = passkeys.count(conn, binding=binding, subject=his, browser=here, credential=credential, theirs=theirs, now=now)
+        return _passkeys_said({'state': state})
+
+
+def _passkeys_said(body):
+    response = jsonify(body)
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -16058,6 +16082,27 @@ async def _letter_file_response(token: str):
     if response is None:
         response = jsonify({"error": "not_found"}), 404
     return response
+
+
+@app.get("/api/mail/face", include_in_schema=False)
+async def contact_face(starlette_request: FastAPIRequest):
+    """The picture of a partner on another Avibe, as this one has drawn it anew. Each has an address of its own, so it never changes under it."""
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mail_friends import request_friends
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_person, context)
+            found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "face", dict(starlette_request.query_params))
+        except InstanceAuthorizationError:
+            found = {}
+        if "png" not in found:
+            return jsonify({"error": "not_found"}), 404
+        return FastAPIResponse(base64.b64decode(found["png"]), media_type="image/png", headers={
+            "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 def _serve_letter_file(path: str):
