@@ -16,6 +16,8 @@ def overlay(monkeypatch):
     source = gw._source
     monkeypatch.setattr(gw, '_source', lambda *a, **kw: source(*a, model_id=model, **kw))
     monkeypatch.setattr(gw, 'MODEL', model)
+    # Its own search, pinned to its Source: what a provider gets that keeps what it found (or has nothing else to search).
+    monkeypatch.setattr('core.handlers.model_hub.hosted_tools._forgets_its_search', lambda *_a, **_kw: False)
 
 
 @pytest.mark.asyncio

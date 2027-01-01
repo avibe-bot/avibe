@@ -315,7 +315,15 @@ The evidence store, its record and its owner are the capability model's §3. v2 
 
   `native` is `assumed` when all of these hold, and `unsupported` otherwise:
   - `runs_on` holds for the hop's (Source, model) and the tool (§3.1);
-  - no current negative `call` evidence exists for it (§3.2).
+  - no current negative `call` evidence exists for it (§3.2);
+  - the provider returns what a search brought, or the turn has nothing else to search with. OpenAI returns only the
+    addresses of the pages (the overlay's `results_in_history: false`), so nobody but the answer that searched sees
+    their content. An agent goes on after a search, for it speaks by a tool, and GPT then took back what it had just
+    said rightly, or searched again and again (nine of nine chats on a real relay, 2027-01-02). `web_search` is then
+    the function, and the turn's own Source runs it first while "prefer the model's own search" is on, as an
+    Antigravity Source does (§6), but with the turn's own model where the Source lists it: the light model brought an
+    older version home as the newest in three of six searches, the turn's model in none of six. The same provider and
+    key, and the result stays in the conversation.
 
   `replay` is `assumed` when `native` is, the protocol replays natively (`anthropic`, `openai_responses`), and no
   current negative `replay` evidence exists.
@@ -734,6 +742,11 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   - A model executor's request is a short model request because these vendors expose search only inside a model
     call: Anthropic, OpenAI's public API, xAI and Google. Search APIs that need no model join the `web_search` chain
     as search services ([`web-search-services.md`](web-search-services.md) §4).
+- **OpenAI is asked for the pages' text here** (`include: web_search_call.results`, on API keys; never in a chat's own
+  request, where a provider that refuses the value would refuse every turn). A cited page carries what was said of it
+  and its first 500 characters; the others keep title and address, for an older page beside the right answer has made
+  GPT take the answer back. Where nothing is marked, the answer's own words stay.
+  An address that refuses the value with 400 or 422 before an answer began is asked once more without it.
 - **The result is the canonical record** (v1's rules, unchanged): a `HostedRecord` with `sources[]` in the
   executor's order, a snippet from the answer text each citation covers (Anthropic keeps `cited_text`), X search
   listing the cited posts, and the `ProxyExecution` naming the executor Source, model and billing. Every outcome of

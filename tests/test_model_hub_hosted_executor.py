@@ -15,6 +15,7 @@ import json
 import threading
 from pathlib import Path
 from dataclasses import replace
+from types import SimpleNamespace
 from datetime import timedelta
 
 import aiohttp
@@ -207,7 +208,7 @@ def _hosted_result(tool, answer):
     (
         "web_search", (OPENAI, "gpt-6-astra"), {"query": "CLIProxyAPI latest release"},
         _responses(WEB_CALL, WEB_ANSWER),
-        {"tools": [{"type": "web_search"}], "include": ["web_search_call.action.sources"]},
+        {"tools": [{"type": "web_search"}], "include": ["web_search_call.action.sources", "web_search_call.results"]},
         [{"url": PAGE_B, "snippet": "v8.0.27 is the latest release. It adds a streaming keepalive."}, {"url": PAGE_A}],
     ),
     (
@@ -1097,6 +1098,21 @@ async def test_the_chain_moves_on_only_past_a_source_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["searches", "refuses too"])
+async def test_an_address_that_does_not_give_the_pages_text_still_searches(tmp_path, second):
+    """It searched before we asked it for more. Refused before an answer began, the same is asked once more without."""
+    refused = lambda: InvokeHandle(_refusal(400, "invalid_value", OPENAI, message="Invalid value: 'web_search_call.results'"))  # noqa: E731
+    service = _vibey_service(tmp_path, _sources(), handles=[refused(), _served_by_openai() if second == "searches" else refused()])
+    _chain(service, "web_search", (OPENAI, "gpt-6-astra"))
+    _status, answer = await _call(service, "web_search", {"arguments": {"query": "q"}})
+    asked = [request.get("include") for request in service.adapter.requests]
+    assert asked == [["web_search_call.action.sources", "web_search_call.results"], ["web_search_call.action.sources"]]
+    assert answer["record"]["status"] == ("completed" if second == "searches" else "failed")
+    openai = next(item for item in service.store.config.sources if item.id == OPENAI)
+    assert not service.hosted_evidence().unsupported(openai, "gpt-6-astra", EvidenceFeature.hosted("web_search", "call"))
+
+
+@pytest.mark.asyncio
 async def test_a_call_reports_the_source_as_its_final_admission_saw_it(tmp_path):
     """MH-HOSTED-GATEWAY-005: a Source edited while the engine is prepared runs and is billed as it now stands."""
 
@@ -1612,3 +1628,46 @@ def test_an_excerpt_is_the_answer_text_its_citation_belongs_to(text, markers, sn
 
     spans = _spans(text, markers)
     assert [excerpt(text, start, end, url, spans) for start, end, url in spans] == snippets
+
+
+_PAGE = "\ue200cite\ue202turn1search0\ue201 [wordlim: 200] Published: last week; Crawled: today; Rust 1.101.0 is out.\n\nIt stabilizes   async closures. " + "More. " * 200
+
+
+@pytest.mark.parametrize("kept,tail", [("", "?utm_source=openai"), ("?day=20260122", "&utm_source=openai"), ("", "")])
+@pytest.mark.parametrize("marked,given,answered", [(True, True, True), (True, False, True), (False, True, True), (False, False, True), (False, True, False)])
+def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given, answered, kept, tail):
+    """Seen: an answer without citation marks left one address and the status "completed", and GPT said it had found nothing."""
+    from core.handlers.model_hub.hosted_executor import ResponsesReadout, responses_result
+
+    plain = [f"https://rust.example/{n}" for n in range(8)]
+    urls = [*plain[:6], f"{plain[6]}{kept}", plain[7]]
+    text = "1. The newest stable version is 1.101.0."
+    call = {"type": "web_search_call", "status": "completed", "action": {"type": "search", "sources": [{"type": "url", "url": url} for url in urls]}}
+    if given:
+        call["results"] = [{"type": "text_result", "url": url, "title": f"Page {n}", "snippet": _PAGE} for n, url in enumerate(urls)]
+    notes = [{"type": "url_citation", "url": f"{urls[6]}{tail}", "title": "Page 6", "start_index": len(text) - 1, "end_index": len(text)}] if marked else []
+    message = {"type": "message", "content": [{"type": "output_text", "text": text if answered else "", "annotations": notes}]}
+    record = responses_result("web_search", ResponsesReadout(response={"status": "completed"}, items=[call, message]), lambda key, **_: key).record
+    sources = record["sources"]
+    assert record["status"] == "completed" and sorted(source["url"] for source in sources) == urls
+    told = {source["url"]: source.get("snippet", "") for source in sources}
+    assert "1.101.0" in told[sources[0]["url"]] and not any("\ue200" in each or "wordlim" in each for each in told.values())
+    assert sum(bool(each) for each in told.values()) == (1 if answered else 5)
+    page = "Published: last week; Rust 1.101.0 is out. It stabilizes async closures. More."
+    if marked:  # What was said of the page, and how it begins.
+        assert sources[0]["url"] == urls[6] and told[urls[6]].startswith("The newest stable version is 1.101.0" + (" … " + page if given else ""))
+    if not answered:
+        assert told[urls[0]].startswith(page) and len(told[urls[0]]) == 500
+
+
+@pytest.mark.parametrize("kind,asked", [("api_key", True), ("subscription", False)])
+def test_only_the_short_request_on_a_key_asks_for_what_stood_on_the_pages(kind, asked):
+    """A provider that refuses the value costs one search there, and never a chat."""
+    from core.handlers.model_hub.hosted_executor import ExecutorCall, executor_request
+    from vibe.backend_model_catalog import hosted_tool_spec
+
+    source = SimpleNamespace(protocol="openai_responses", kind=kind)
+    spec = hosted_tool_spec("openai", "openai_responses", "gpt-6-luna", "web_search")
+    assert spec.include == ("web_search_call.action.sources",)  # The declaration of a chat does not ask for it.
+    request = executor_request(ExecutorCall("web_search", {"query": "q"}), source, "gpt-6-luna", spec.declaration, spec.include)
+    assert request["include"] == ["web_search_call.action.sources", *(["web_search_call.results"] if asked else [])]

@@ -122,6 +122,10 @@
             "$ref": "#/definitions/Token"
           },
           "uniqueItems": true
+        },
+        "results_in_history": {
+          "type": "boolean",
+          "description": "False where the provider never returns what a search brought: only the answer that searched saw it. Absent means true."
         }
       }
     },

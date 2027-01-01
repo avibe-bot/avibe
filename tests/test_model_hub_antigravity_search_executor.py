@@ -176,14 +176,12 @@ def test_antigravity_claude_model_keeps_its_protocol_and_gets_the_same_own_searc
         (_source("src_anth00001", kind="subscription", vendor="anthropic", protocol="anthropic",
                  models=("claude-opus-5-5", "claude-haiku-4-5")), "claude-opus-5-5",
          {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}),
-        (_source("src_oai00001", kind="subscription", vendor="openai", protocol="openai_responses",
-                 models=("gpt-6-astra", "gpt-6-luna")), "gpt-6-astra", {"type": "web_search"}),
         (_source("src_gemkey0001", kind="api_key", vendor="gemini", protocol="google",
                  models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", {"type": "google_search"}),
         (_source("src_custom001", kind="api_key", vendor="custom", protocol="google",
                  models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", {"type": "google_search"}),
     ],
-    ids=["anthropic-subscription", "openai-subscription", "gemini-api-key", "custom-google-relay"],
+    ids=["anthropic-subscription", "gemini-api-key", "custom-google-relay"],
 )
 def test_other_native_search_hops_keep_the_saved_executor_order(tmp_path, source, model_id, declaration):
     """MH-HOSTED-001: native search goes on the agent request, not a preferred proxy slot."""
@@ -245,6 +243,48 @@ def test_other_source_turn_keeps_saved_order_and_appends_antigravity_last(tmp_pa
         expected.append((ANTIGRAVITY, "gemini-3.5-flash-lite"))
     assert [(slot.source_id, slot.model_id) for slot in slots] == expected
     assert all(not slot.preferred for slot in slots)
+
+
+@pytest.mark.parametrize("kind,vendor", [("api_key", "openai"), ("api_key", "custom"), ("subscription", "openai")])
+@pytest.mark.parametrize("prefers,own_row,runs", [
+    (True, True, [("src_openai0001", True), (XAI, False)]),
+    (True, False, [(XAI, False)]),
+    (False, True, [(XAI, False), ("src_openai0001", False)]),
+])
+def test_gpt_searches_apart_on_its_own_source_so_that_it_keeps_what_it_found(tmp_path, kind, vendor, prefers, own_row, runs):
+    """Seen in nine of nine chats: the answer was right, and the next step took it back, for OpenAI returns no content."""
+    openai = _source("src_openai0001", kind=kind, vendor=vendor, protocol="openai_responses", models=("gpt-6.3-astra", "gpt-6-luna"))
+    config, evidence = _config_with([openai, _xai()], prefer_native=prefers), _evidence(tmp_path)
+    if not own_row:
+        config.hosted_tools["web_search"] = replace(config.hosted_tools["web_search"], executors={openai.id: ModelHubExecutorSettings(enabled=False)})
+    turn = freeze_turn_tools(config, evidence=evidence, spec_for=hosted_tool_spec, primary_source_id=openai.id, primary_model_id="gpt-6.3-astra")
+    slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID and slot.enabled]
+    assert [(slot.source_id, slot.preferred) for slot in slots] == runs
+    # With the model that would have searched itself; for other chats the Source keeps its light one.
+    assert [slot.model_id for slot in slots if slot.source_id == openai.id] == (["gpt-6.3-astra"] if runs[0][1] else ["gpt-6-luna"] if own_row else [])
+    hop = hop_hosted_tools(turn, openai, "gpt-6.3-astra", evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
+    assert hop == {"native": "unsupported", "replay": "unsupported"}
+    # Others keep their own: what Claude finds comes back with its answer.
+    claude = _source("src_claude0001", kind="api_key", vendor="anthropic", protocol="anthropic", models=("claude-opus-5-6",))
+    other = hop_hosted_tools(turn, claude, "claude-opus-5-6", evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
+    assert other["native"] == ("assumed" if prefers else "unsupported")
+
+
+def test_a_model_the_source_does_not_list_searches_with_the_light_one(tmp_path):
+    """A key serves models it does not list, but an executor runs only on a listed one."""
+    openai = _source("src_openai0001", kind="api_key", vendor="openai", protocol="openai_responses", models=("gpt-6-luna",))
+    turn = freeze_turn_tools(_config_with([openai]), evidence=_evidence(tmp_path), spec_for=hosted_tool_spec, primary_source_id=openai.id, primary_model_id="gpt-6.3-astra")
+    first = turn.executors["web_search"][0]
+    assert (first.source_id, first.model_id, first.preferred) == (openai.id, "gpt-6-luna", True)
+
+
+def test_gpt_keeps_its_own_search_when_nothing_else_can_search(tmp_path):
+    openai = _source("src_openai0001", kind="api_key", vendor="openai", protocol="openai_responses", models=("gpt-6.3-astra",))
+    evidence = _evidence(tmp_path)
+    turn = freeze_turn_tools(_config_with([openai]), evidence=evidence, spec_for=hosted_tool_spec, primary_source_id=openai.id, primary_model_id="gpt-6.3-astra")
+    turn = replace(turn, executors={**turn.executors, "web_search": tuple(replace(slot, enabled=False) for slot in turn.executors["web_search"])})
+    hop = hop_hosted_tools(turn, openai, "gpt-6.3-astra", evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
+    assert hop["native"] == "assumed"
 
 
 def test_turning_off_the_antigravity_tools_row_disables_own_source_preference(tmp_path):
