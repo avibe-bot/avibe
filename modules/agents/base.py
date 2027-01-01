@@ -182,16 +182,13 @@ class BaseAgent(ABC):
         from storage import agent_session_rows as rows
         from storage.db import get_cached_sqlite_engine
 
-        seen = self.__dict__.setdefault("_native_stores_seen", {})
-
-        def bound() -> str:
+        def bound() -> tuple[str, Optional[str]]:
             with get_cached_sqlite_engine().connect() as conn:
-                return rows.native_of(conn, session_id, self.name)
+                return rows.native_and_its_store(conn, session_id, self.name)
 
-        def look(native: str) -> Optional[str]:
+        def look(native: str, known: Optional[str]) -> Optional[str]:
             identity = rows.native_store_identity(store)
-            known = seen.get(session_id) == (native, identity)
-            return None if known or not self.holds_native(native) else identity
+            return None if known == identity or not self.holds_native(native) else identity
 
         def keep(native: str, identity: str) -> None:
             with get_cached_sqlite_engine().begin() as conn:
@@ -199,11 +196,10 @@ class BaseAgent(ABC):
                 rows.keep_native_store(conn, session_id, self.name, native, identity)
 
         try:
-            native = await asyncio.to_thread(bound)
-            identity = await read_folder(store, partial(look, native)) if native else None
+            native, known = await asyncio.to_thread(bound)
+            identity = await read_folder(store, partial(look, native, known)) if native else None
             if identity is not None:
                 await asyncio.to_thread(keep, native, identity)
-                seen[session_id] = (native, identity)
         except Exception:
             logger.debug("Session %s: its %s store is not kept", session_id, self.name, exc_info=True)
 

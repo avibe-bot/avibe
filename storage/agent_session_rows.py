@@ -1467,9 +1467,14 @@ def native_store_identity(folder: str | os.PathLike[str]) -> str:
     return f"{os.path.realpath(folder)}|{os.stat(folder).st_ino}"
 
 
-def native_of(conn: Connection, session_id: str, backend: str) -> str:
-    return str(conn.scalar(select(agent_sessions.c.native_session_id).where(
-        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend)) or "")
+def native_and_its_store(conn: Connection, session_id: str, backend: str) -> tuple[str, str | None]:
+    """The conversation the session is bound to, and the folder kept for that very one."""
+
+    row = conn.execute(select(agent_sessions.c.native_session_id, agent_sessions.c.metadata_json).where(
+        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend)).first()
+    native = str(row[0] or "") if row is not None else ""
+    kept = decode_metadata_object(row[1]).get(NATIVE_STORE_METADATA_KEY) if native else None
+    return native, kept.get("store") if isinstance(kept, dict) and kept.get("native") == native else None
 
 
 def keep_native_store(conn: Connection, session_id: str, backend: str, native_session_id: str, store: str) -> None:
