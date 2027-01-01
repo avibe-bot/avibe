@@ -1036,7 +1036,9 @@ final class WebViewController: UIViewController {
             networkStatus: networkStatus.map { provider in
                 { [weak self] origin in
                     guard let self, !self.isInvalidatedForAccountTransition else { return nil }
-                    return await provider(origin)
+                    let status = await provider(origin)
+                    guard !self.isInvalidatedForAccountTransition else { return nil }
+                    return status
                 }
             },
             directHandover: directHandover,

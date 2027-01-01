@@ -795,9 +795,12 @@ final class AppModel: ObservableObject {
             else {
                 return nil
             }
+            let identity = self.runtimeIdentity
             let status = await self.networkStatusCoordinator.status()
             guard
+                self.runtimeIdentity == identity,
                 let afterRuntime = self.route.runtime,
+                afterRuntime == runtime,
                 self.sessionCoordinator.isSelectedRuntime(afterRuntime),
                 WebOrigin(url: afterRuntime.instance.url)?.serialized == origin.serialized
             else {

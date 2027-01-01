@@ -186,7 +186,8 @@ final class NetworkStatusTests: XCTestCase {
         )
 
         // Background from Wi-Fi (seq 3) -> return -> status() times out before fresh path:
-        // fallback differs from Wi-Fi, so sequence MUST rise to 4 so the page accepts it.
+        // fallback differs from Wi-Fi, so sequence rises to 4 AND broadcasts to subscribed
+        // documents immediately so existing pages also pause prefetch.
         coordinator.stop()
         coordinator.start()
         let pendingAfterWifi = Task { await coordinator.status() }
@@ -194,13 +195,59 @@ final class NetworkStatusTests: XCTestCase {
         timeout.expireAll()
         let conservative = await pendingAfterWifi.value
         XCTAssertEqual(conservative, NetworkStatus(sequence: 4, expensive: true, constrained: false))
+        XCTAssertEqual(
+            emitted.last,
+            NetworkStatus(sequence: 4, expensive: true, constrained: false)
+        )
 
-        // Fresh Wi-Fi arrives -> rises to 5 and emits change back to Wi-Fi.
+        // Fresh Wi-Fi arrives -> differs from pending fallback, so rises to 5 and emits Wi-Fi.
         monitor.send(isExpensive: false, isConstrained: false)
         XCTAssertEqual(
             emitted.last,
             NetworkStatus(sequence: 5, expensive: false, constrained: false)
         )
+
+        // Regression: Wi-Fi (seq 5) -> stop -> start -> status() called while stopped or
+        // interrupted by rapid re-background (fallback without broadcast) -> start -> cellular
+        // arrives -> MUST still emit `network.changed` because `lastPublishedFlags` stayed Wi-Fi!
+        coordinator.stop()
+        let whileStopped = await coordinator.status()
+        XCTAssertEqual(whileStopped, NetworkStatus(sequence: 6, expensive: true, constrained: false))
+        XCTAssertEqual(
+            emitted.last,
+            NetworkStatus(sequence: 5, expensive: false, constrained: false)
+        )
+        coordinator.start()
+        monitor.send(isExpensive: true, isConstrained: false)
+        XCTAssertEqual(
+            emitted.last,
+            NetworkStatus(sequence: 7, expensive: true, constrained: false)
+        )
+    }
+
+    @MainActor
+    func testPreCancelledTaskReturnsImmediatelyWithoutSpawningTimeout() async {
+        let monitor = FakeNetworkPathMonitor()
+        let timeout = ManualTimeoutGate()
+        let coordinator = NetworkStatusCoordinator(
+            monitor: monitor,
+            initialPathTimeout: .seconds(2),
+            waitForTimeout: timeout.wait
+        )
+        coordinator.start()
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await coordinator.status()
+        }
+        let cancelledResult = await task.value
+        XCTAssertEqual(cancelledResult, NetworkStatus(sequence: 0, expensive: true, constrained: false))
+        XCTAssertEqual(timeout.requestedDurations, [])
+
+        // Real baseline still establishes sequence 1 cleanly.
+        monitor.send(isExpensive: false, isConstrained: false)
+        let after = await coordinator.status()
+        XCTAssertEqual(after, NetworkStatus(sequence: 1, expensive: false, constrained: false))
     }
 
     @MainActor

@@ -118,8 +118,8 @@ final class SystemNetworkPathMonitor: NetworkPathMonitoring {
 ///   to what was last exposed, with a strictly rising `sequence`.
 @MainActor
 final class NetworkStatusCoordinator {
-    static let initialPathTimeout: Duration = .seconds(2)
-    static let timeoutFallbackFlags = NetworkPathFlags(
+    nonisolated static let initialPathTimeout: Duration = .seconds(2)
+    nonisolated static let timeoutFallbackFlags = NetworkPathFlags(
         isExpensive: true,
         isConstrained: false
     )
@@ -132,10 +132,16 @@ final class NetworkStatusCoordinator {
     /// Real flags received during the current foreground session, or `nil`
     /// until the first path arrives after `start()`.
     private var currentFlags: NetworkPathFlags?
-    /// Last flags exposed to the page (real path or timeout fallback), kept
-    /// across background/foreground so a return emits a change only if one of
-    /// the two flags actually changed.
-    private var lastReportedFlags: NetworkPathFlags?
+    /// Last real path flags published to subscribed documents, kept across
+    /// background/foreground so a return emits a change whenever the real
+    /// path changed (never overwritten by a per-call timeout/background
+    /// fallback).
+    private var lastPublishedFlags: NetworkPathFlags?
+    /// Non-nil when a conservative timeout/background fallback was served
+    /// since the last real path, so repeated fallbacks keep one sequence and
+    /// a subsequent real path differing from the fallback still advances
+    /// `sequence` and emits `onChange`.
+    private var pendingFallbackFlags: NetworkPathFlags?
     private(set) var isRunning = false
     private var waiters: [UUID: CheckedContinuation<NetworkStatus, Never>] = [:]
     private var waiterTimeoutTasks: [UUID: Task<Void, Never>] = [:]
@@ -143,9 +149,13 @@ final class NetworkStatusCoordinator {
     var onChange: (@MainActor (NetworkStatus) -> Void)?
 
     init(
-        monitor: any NetworkPathMonitoring = SystemNetworkPathMonitor(),
-        initialPathTimeout: Duration = NetworkStatusCoordinator.initialPathTimeout,
-        waitForTimeout: @escaping @MainActor (Duration) async -> Bool = { duration in
+        monitor: (any NetworkPathMonitoring)? = nil,
+        initialPathTimeout: Duration? = nil,
+        waitForTimeout: (@MainActor (Duration) async -> Bool)? = nil
+    ) {
+        self.monitor = monitor ?? SystemNetworkPathMonitor()
+        self.initialPathTimeout = initialPathTimeout ?? Self.initialPathTimeout
+        self.waitForTimeout = waitForTimeout ?? { duration in
             do {
                 try await Task.sleep(for: duration)
                 return true
@@ -153,10 +163,6 @@ final class NetworkStatusCoordinator {
                 return false
             }
         }
-    ) {
-        self.monitor = monitor
-        self.initialPathTimeout = initialPathTimeout
-        self.waitForTimeout = waitForTimeout
     }
 
     func start() {
@@ -172,7 +178,7 @@ final class NetworkStatusCoordinator {
         currentFlags = nil
         monitor.stop()
         if !waiters.isEmpty {
-            let status = fallbackStatus()
+            let status = fallbackStatus(broadcast: false)
             resumeAllWaiters(with: status)
         }
     }
@@ -186,7 +192,7 @@ final class NetworkStatusCoordinator {
             )
         }
         guard isRunning else {
-            return fallbackStatus()
+            return fallbackStatus(broadcast: false)
         }
         let id = UUID()
         return await withTaskCancellationHandler {
@@ -201,8 +207,19 @@ final class NetworkStatusCoordinator {
                     )
                     return
                 }
+                if Task.isCancelled {
+                    let flags = Self.timeoutFallbackFlags
+                    continuation.resume(
+                        returning: NetworkStatus(
+                            sequence: sequence,
+                            expensive: flags.isExpensive,
+                            constrained: flags.isConstrained
+                        )
+                    )
+                    return
+                }
                 guard isRunning else {
-                    continuation.resume(returning: fallbackStatus())
+                    continuation.resume(returning: fallbackStatus(broadcast: false))
                     return
                 }
                 waiters[id] = continuation
@@ -228,51 +245,81 @@ final class NetworkStatusCoordinator {
             return
         }
         currentFlags = flags
-        if let previous = lastReportedFlags {
-            if previous == flags {
+        let fallback = pendingFallbackFlags
+        pendingFallbackFlags = nil
+
+        if let previous = lastPublishedFlags {
+            lastPublishedFlags = flags
+            let changedFromReal = flags != previous
+            let changedFromFallback = fallback != nil && flags != fallback
+            if changedFromReal || changedFromFallback {
+                sequence += 1
                 let status = NetworkStatus(
                     sequence: sequence,
                     expensive: flags.isExpensive,
                     constrained: flags.isConstrained
                 )
                 resumeAllWaiters(with: status)
-                return
+                onChange?(status)
+            } else {
+                let status = NetworkStatus(
+                    sequence: sequence,
+                    expensive: flags.isExpensive,
+                    constrained: flags.isConstrained
+                )
+                resumeAllWaiters(with: status)
             }
-            sequence += 1
-            lastReportedFlags = flags
-            let status = NetworkStatus(
-                sequence: sequence,
-                expensive: flags.isExpensive,
-                constrained: flags.isConstrained
-            )
-            resumeAllWaiters(with: status)
-            onChange?(status)
         } else {
-            // Very first baseline: establish sequence 1 and unblock any
-            // pending `network.status()` calls without emitting a spurious
-            // `network.changed` event.
-            sequence += 1
-            lastReportedFlags = flags
-            let status = NetworkStatus(
-                sequence: sequence,
-                expensive: flags.isExpensive,
-                constrained: flags.isConstrained
-            )
-            resumeAllWaiters(with: status)
+            lastPublishedFlags = flags
+            if let fallback {
+                if flags != fallback {
+                    sequence += 1
+                    let status = NetworkStatus(
+                        sequence: sequence,
+                        expensive: flags.isExpensive,
+                        constrained: flags.isConstrained
+                    )
+                    resumeAllWaiters(with: status)
+                    onChange?(status)
+                } else {
+                    let status = NetworkStatus(
+                        sequence: sequence,
+                        expensive: flags.isExpensive,
+                        constrained: flags.isConstrained
+                    )
+                    resumeAllWaiters(with: status)
+                }
+            } else {
+                // Very first baseline: establish sequence 1 and unblock any
+                // pending `network.status()` calls without emitting a spurious
+                // `network.changed` event.
+                sequence += 1
+                let status = NetworkStatus(
+                    sequence: sequence,
+                    expensive: flags.isExpensive,
+                    constrained: flags.isConstrained
+                )
+                resumeAllWaiters(with: status)
+            }
         }
     }
 
-    private func fallbackStatus() -> NetworkStatus {
+    private func fallbackStatus(broadcast: Bool) -> NetworkStatus {
         let flags = Self.timeoutFallbackFlags
-        if lastReportedFlags != flags {
+        let shouldAdvance = pendingFallbackFlags == nil && lastPublishedFlags != flags
+        if shouldAdvance {
             sequence += 1
-            lastReportedFlags = flags
         }
-        return NetworkStatus(
+        pendingFallbackFlags = flags
+        let status = NetworkStatus(
             sequence: sequence,
             expensive: flags.isExpensive,
             constrained: flags.isConstrained
         )
+        if broadcast, isRunning, lastPublishedFlags != nil, shouldAdvance {
+            onChange?(status)
+        }
+        return status
     }
 
     private func resumeAllWaiters(with status: NetworkStatus) {
@@ -293,7 +340,7 @@ final class NetworkStatusCoordinator {
         guard let continuation = waiters.removeValue(forKey: id) else {
             return
         }
-        continuation.resume(returning: fallbackStatus())
+        continuation.resume(returning: fallbackStatus(broadcast: true))
     }
 
     private func resolveWaiterOnCancel(id: UUID) {
@@ -302,7 +349,7 @@ final class NetworkStatusCoordinator {
             return
         }
         // A cancelled caller never receives the reply, so do not advance
-        // `sequence` or overwrite `lastReportedFlags`.
+        // `sequence` or overwrite `lastPublishedFlags` / `pendingFallbackFlags`.
         let flags = Self.timeoutFallbackFlags
         continuation.resume(
             returning: NetworkStatus(
