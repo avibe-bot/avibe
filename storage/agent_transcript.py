@@ -118,12 +118,13 @@ from storage.models import (
     agent_sessions,
     message_deliveries,
     messages,
+    payload_blobs,
     scopes,
     session_digests,
     session_turns,
     state_meta,
 )
-from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
+from storage.payload_blobs import BLOB_REF_KEY, hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
@@ -1755,9 +1756,30 @@ def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: st
 def has_call_instance_result(
     conn: Connection, owner_session_id: str, response_seq: int, tool_call_id: str
 ) -> bool:
-    """J5 needs a committed result row, not its potentially archived payload."""
-    stmt = _call_result_query(owner_session_id, response_seq, tool_call_id).with_only_columns(literal(1))
-    return conn.execute(stmt).first() is not None
+    """J5 fail-closed check: require a valid version-1 result row and existing archive blob without hydrating data."""
+    stmt = _call_result_query(owner_session_id, response_seq, tool_call_id).with_only_columns(
+        func.json_type(agent_events.c.content_json, "$.version"),
+        func.json_extract(agent_events.c.content_json, "$.version"),
+        func.json_extract(agent_events.c.content_json, "$.message.role"),
+        func.json_type(agent_events.c.content_json, f"$.{BLOB_REF_KEY}"),
+        func.json_extract(agent_events.c.content_json, f"$.{BLOB_REF_KEY}"),
+    )
+    row = conn.execute(stmt).first()
+    if row is None:
+        return False
+    version_type, version, role, ref_type, blob_ref = row
+    if version_type != "integer" or version != 1 or role != "tool_result":
+        return False
+    if ref_type is None:
+        return True
+    if ref_type != "text" or not isinstance(blob_ref, str) or not blob_ref:
+        return False
+    return (
+        conn.execute(
+            select(literal(1)).select_from(payload_blobs).where(payload_blobs.c.sha256 == blob_ref).limit(1)
+        ).first()
+        is not None
+    )
 
 
 def call_instance_result(
