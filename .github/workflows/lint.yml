@@ -2316,16 +2316,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
-      # Keep one dispatch and one gate. Arm's emulated x64 installer tests need
-      # their own time budget even when the separate smoke job is not selected.
+      # Windows PowerShell 5.1 pushed the Arm installer job to 18m33s.
+      # Keep the agent limits unchanged; split the installer if it reaches 25m.
       matrix:
         include:
-          - {os: windows-latest, suite: agent}
-          - {os: windows-11-arm, suite: agent}
-          - {os: windows-11-arm, suite: installer}
+          - {os: windows-latest, suite: agent, minutes: 20}
+          - {os: windows-11-arm, suite: agent, minutes: 20}
+          - {os: windows-11-arm, suite: installer, minutes: 30}
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
