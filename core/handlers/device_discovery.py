@@ -56,13 +56,14 @@ def _signed(db, binding, now, subject):
 _BROWSER_LIVE = 120
 
 
-def _browsers(db, scope, now, auth):
-    """The browsers this caller may ask for a tab: his own, or the owner's for a caller on this computer."""
+def _browsers(db, scope, now, auth, *, personal):
+    """The browsers this caller may ask for a tab, as `_require_offer_account` decides it: his own, or the owner's for a
+    caller on this computer. An organization's Avibe takes a request only from a signed-in person."""
     from storage.device_health_retirement import observed_owner
 
     if not configured_browser_account_channel():
         return []
-    owner = None if auth.is_remote else observed_owner(db, scope)
+    owner = observed_owner(db, scope) if personal and not auth.is_remote else None
     subject = auth.subject if auth.is_remote else owner.subject if owner else None
     if not subject:
         return []
@@ -107,7 +108,7 @@ def list_devices(ctx):
             active = bool(service._local_links(db, instance, binding, pairing, now,
                                                 subject=auth.subject if auth.is_remote else None))
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
-            browsers = _browsers(db, (instance, binding, pairing), now, auth)
+            browsers = _browsers(db, (instance, binding, pairing), now, auth, personal=cloud.instance_kind == 'personal')
     if not bound and auth.is_remote:
         raise MobileError('instance_access_forbidden', 403)
     from vibe.device_storage_state import current_state

@@ -354,9 +354,12 @@ def test_an_agent_finds_the_browser_its_caller_may_ask(world, monkeypatch):
     assert not _browsers_shown(monkeypatch, mine)
 
 
+@pytest.mark.parametrize("paired_config", ["personal", "organization"], indirect=True)
 def test_an_agent_on_this_computer_finds_the_owners_browser(world, monkeypatch):
+    """On an organization's Avibe a request from the computer itself is refused, so nothing is offered there."""
     instance = devices._scope(devices.V2Config.load())[0]
     monkeypatch.setattr(devices, "live_owner", lambda _: {"id": instance, "owner_subject": "linked-account"})
     monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
     device = world.comes(world.link()).admission.link.device_id
-    assert [each["id"] for each in _browsers_shown(monkeypatch, instance_owner_context())] == [device]
+    personal = devices.V2Config.load().remote_access.vibe_cloud.instance_kind == "personal"
+    assert [each["id"] for each in _browsers_shown(monkeypatch, instance_owner_context())] == [device] * personal
