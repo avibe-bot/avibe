@@ -88,8 +88,11 @@ def _make_prompt_dir(
     return total
 
 
-def test_default_finished_job_retention_is_72_hours() -> None:
-    assert FINISHED_JOB_RETENTION_S == 72 * 3600
+def test_default_finished_job_retention_is_24_hours_with_2048_pass_batch() -> None:
+    import inspect
+
+    assert FINISHED_JOB_RETENTION_S == 24 * 3600
+    assert inspect.signature(prune_finished_jobs).parameters["max_entries_per_pass"].default == 2048
 
 
 def test_prune_finished_jobs_deletes_old_terminal_and_preserves_live_recent_and_unsettled(
@@ -809,3 +812,177 @@ def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_error
         assert (jobs_dir / "job_settled01").is_dir()
     if failure_mode == "agent_sessions":
         assert (prompts_dir / "ses_idle_old").is_dir()
+
+
+def test_prune_finished_jobs_drains_sustained_backlog_without_starving_old_items(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Old settled jobs finish draining within one worklist rotation even under continuous arrivals."""
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+
+    now = 1_800_000_000.0
+    old_mtime = now - 25 * 3600
+    recent_mtime = now - 6 * 3600
+    unsettled_id = "job_unsettled00"
+    watched_id = "job_watched00"
+    live_id = "job_live00"
+    unknown_meta_id = "job_unknownmeta00"
+
+    aged_settled_ids = [f"job_old{i:03d}" for i in range(45)]
+    for jid in aged_settled_ids:
+        _make_job_dir(jobs_dir, jid, old_mtime, exited=True)
+    for i in range(15):
+        _make_job_dir(jobs_dir, f"job_recent{i:03d}", recent_mtime, exited=True)
+    _make_job_dir(jobs_dir, unsettled_id, old_mtime, exited=True)
+    _make_job_dir(jobs_dir, watched_id, old_mtime, exited=True)
+    _make_job_dir(jobs_dir, live_id, old_mtime, exited=False, pid=os.getpid())
+    # Corrupted meta.json (unknown state) must be preserved fail-closed.
+    _make_job_dir(jobs_dir, unknown_meta_id, old_mtime, exited=True)
+    (jobs_dir / unknown_meta_id / "meta.json").write_text("{not-json", encoding="utf-8")
+    os.utime(jobs_dir / unknown_meta_id / "meta.json", (old_mtime, old_mtime))
+
+    def settled(meta: dict) -> bool:
+        return meta.get("job_id") != unsettled_id
+
+    # Drain the first worklist in bounded pages while new arrivals keep entering the directory.
+    total_deleted = 0
+    passes = 0
+    arrivals = 0
+    while True:
+        passes += 1
+        # Simulate continuous new arrivals during the rotation (must never reset or starve the worklist).
+        for _ in range(3):
+            arrivals += 1
+            _make_job_dir(jobs_dir, f"job_arrival{arrivals:03d}", now - 60, exited=True)
+        stats = prune_finished_jobs(
+            jobs_dir,
+            settled=settled,
+            max_entries_per_pass=12,
+            unsettled_watches=lambda names: {watched_id}.intersection(names),
+            now=now,
+        )
+        total_deleted += stats.deleted
+        if not stats.has_more:
+            break
+        assert passes < 20, "worklist rotation failed to terminate"
+
+    # Every aged settled job was reclaimed in a single rotation; none starved behind new arrivals.
+    assert total_deleted == len(aged_settled_ids)
+    for jid in aged_settled_ids:
+        assert not (jobs_dir / jid).exists()
+    # Protected jobs and unknown-state entries remain intact.
+    for preserved in (unsettled_id, watched_id, live_id, unknown_meta_id):
+        assert (jobs_dir / preserved).is_dir()
+    for i in range(15):
+        assert (jobs_dir / f"job_recent{i:03d}").is_dir()
+
+    # Advance clock past 24h: arrivals from the previous rotation are now discovered and reclaimed cleanly.
+    later = now + 25 * 3600
+    second_deleted = 0
+    while True:
+        stats = prune_finished_jobs(
+            jobs_dir,
+            settled=settled,
+            max_entries_per_pass=20,
+            unsettled_watches=lambda names: {watched_id}.intersection(names),
+            now=later,
+        )
+        second_deleted += stats.deleted
+        if not stats.has_more:
+            break
+    assert second_deleted == 15 + arrivals
+    for preserved in (unsettled_id, watched_id, live_id, unknown_meta_id):
+        assert (jobs_dir / preserved).is_dir()
+
+
+def test_vibey_job_call_settled_checks_row_without_hydrating_archived_payload(tmp_path: Path, monkeypatch) -> None:
+    """Vibey's J5 settlement check uses has_call_instance_result without reading archived blobs."""
+    from modules.agents.vibey.agent import VibeyAgent
+
+    db_path = tmp_path / "vibe.sqlite"
+    engine = sqlite_db.create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    now_iso = "2027-01-01T00:00:00Z"
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.insert().values(
+                id="ses_vibey",
+                scope_id=None,
+                agent_id=None,
+                agent_name="vibey",
+                agent_backend="vibey",
+                agent_variant="vibey",
+                session_anchor="anchor_ses_vibey",
+                native_session_id="native_ses_vibey",
+                status="active",
+                visibility="foreground",
+                pinned=0,
+                agent_status="idle",
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_resp",
+                session_id="ses_vibey",
+                platform="avibe",
+                context_seq=1,
+                event_type="assistant",
+                visibility="context",
+                content_json="{}",
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        payload = {
+            "version": 1,
+            "message": {
+                "role": "tool_result",
+                "tool_call_id": "call_archived",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "x" * 8192}],
+                "is_error": False,
+            },
+            "details": {},
+        }
+        compacted = compact_tool_result(conn, json.dumps(payload), created_at=now_iso)
+        assert compacted is not None
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_res",
+                session_id="ses_vibey",
+                platform="avibe",
+                context_seq=2,
+                event_type="tool_result",
+                visibility="context",
+                content_json=compacted[0],
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record(_conn, _cursor, sql, _params, *_):
+        statements.append(sql)
+
+    try:
+        agent = object.__new__(VibeyAgent)
+        agent._engine = engine
+        assert agent._job_call_settled(
+            {"session_id": "ses_vibey", "response_id": "resp_1", "response_seq": 1, "tool_call_id": "call_archived"}
+        ) is True
+        assert agent._job_call_settled(
+            {"session_id": "ses_vibey", "response_id": "resp_1", "response_seq": 1, "tool_call_id": "call_missing"}
+        ) is False
+        assert agent._job_call_settled({}) is False
+        assert not any("payload_blobs" in sql for sql in statements)
+    finally:
+        engine.dispose()

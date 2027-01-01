@@ -148,10 +148,10 @@ from storage.agent_transcript import (
     RESPONSE_TYPES,
     SQLiteTranscriptStore,
     TranscriptError,
-    call_instance_result,
     committed_final,
     continuation_prefix,
     continued_display,
+    has_call_instance_result,
     prefix_before_steer,
     join_continuation,
     final_outcome,
@@ -1206,7 +1206,7 @@ class VibeyAgent(BaseAgent):
         if call is None:
             return False
         with self._engine.connect() as conn:
-            return call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id) is not None
+            return has_call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id)
 
     async def prepare_resume_binding(self, *, base_session_id: str, session_key: str, working_path: str) -> None:
         """Nothing to prepare: the transcript is the Session's own rows, read at the next run."""

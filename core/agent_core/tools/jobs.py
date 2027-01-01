@@ -111,7 +111,7 @@ PID_TIMEOUT_S = 10.0
 OUTPUT_HEAD_BYTES = 1024 * 1024
 OUTPUT_TAIL_BYTES = 2 * 1024 * 1024
 OUTPUT_CHUNK_BYTES = 1024 * 1024
-FINISHED_JOB_RETENTION_S = 72 * 3600
+FINISHED_JOB_RETENTION_S = 24 * 3600
 # Discovery pages only names. The worklist then serves many metadata/deletion passes and survives restarts.
 _PRUNE_SCAN_PAGE = 8192
 _PRUNE_SETTLE_PAGE = 64
@@ -1513,7 +1513,7 @@ def prune_finished_jobs(
     *,
     settled: Settled,
     max_age_seconds: float = FINISHED_JOB_RETENTION_S,
-    max_entries_per_pass: int = 500,
+    max_entries_per_pass: int = 2048,
     max_time_s: float = 15.0,
     unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
     now: Optional[float] = None,
