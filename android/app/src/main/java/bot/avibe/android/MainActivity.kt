@@ -117,10 +117,13 @@ open class MainActivity : Activity() {
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
+        // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
+        if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
+            showAccountUnavailable()
+            return
+        }
         if (!directFixture && !isolatedProcess) {
-            // A WebView with profiles is far newer; only the older path has to ask for its version.
-            val tooOld = webFeatures.storage == AccountStorage.PROCESS && webViewCannotSignIn(webViewUserAgent())
-            if (tooOld || !prepareLauncherStorage()) {
+            if (!prepareLauncherStorage()) {
                 showAccountUnavailable()
                 return
             }
