@@ -15,6 +15,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1386,6 +1387,46 @@ def test_cmd_upgrade_prepares_show_runtime_before_activation_notice(monkeypatch,
 
     assert cli.cmd_upgrade() == 0
     assert events == ["activate", "prepare", "notice"]
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_cmd_upgrade_says_first_that_it_is_done_and_then_what_is_not_ready(monkeypatch, tmp_path, capsys, ready):
+    """Avibe does not run: the update, its tools, and one sentence about the next start. In that order, and each only if it holds."""
+    monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
+    plan = UpgradePlan(command=["pip", "install"], env=None, method="pip")
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": "2.2.0"})
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(vibe.upgrade, "build_upgrade_plan", lambda **_kwargs: plan)
+    monkeypatch.setattr(vibe.upgrade, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr("core.install_integrity.verify_python_environment", lambda _python: SimpleNamespace(ok=True, detail=""))
+
+    def run(command, **_kwargs):
+        prepares = "prepare" in command
+        return subprocess.CompletedProcess(command, int(prepares and not ready), stdout="", stderr="" if ready else "git runtime not ready: no space left")
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert cli.cmd_upgrade() == 0
+    said = capsys.readouterr().out
+    order = ["This can take a few minutes", "Update successful!", "Preparing the tools"] + (
+        [] if ready else ["not all of its tools are ready", "git runtime not ready: no space left", "vibe runtime prepare"]) + ["Avibe was not running"]
+    assert [said.index(each) for each in order] == sorted(said.index(each) for each in order)
+    assert "failed" not in said and ("not all of its tools" in said) is not ready
+
+
+def test_a_long_wait_says_that_it_goes_on_and_then_falls_silent(capsys):
+    with cli._say_that_it_goes_on("Still updating.", every=0.02):
+        time.sleep(0.15)
+    said = capsys.readouterr().out.splitlines()
+    assert len(said) >= 2 and all(each.startswith("Still updating. ") and each.endswith(" seconds so far.") for each in said)
+    time.sleep(0.06)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_long_wait_ends_with_what_went_wrong_in_it(capsys):
+    with pytest.raises(subprocess.TimeoutExpired), cli._say_that_it_goes_on("Still updating."):
+        raise subprocess.TimeoutExpired("pip", 1)
+    assert capsys.readouterr().out == ""
 
 
 PACKAGE_UNDER_TEST = "2.0.0"
