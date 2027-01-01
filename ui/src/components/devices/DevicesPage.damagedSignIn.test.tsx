@@ -977,4 +977,96 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
     expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull();
   });
+
+  it('keeps the damaged sign-in card during a pre-bound tab refresh when health is ok but connector is not running yet', async () => {
+    let damaged = true;
+    let running = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => {
+      if (damaged) throw new DevicesApiError(500, 'remote_access_credentials_corrupt', {});
+      return {
+        devices: [macbook],
+        signedOut: [],
+        bulk: 'none',
+        unlinkedHealth: [],
+      } as never;
+    });
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_gap_before_bound', userUrl: USER_URL });
+
+    let resolvePoll!: (attempt: SignInAttempt) => void;
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(
+      () => new Promise<SignInAttempt>((resolve) => { resolvePoll = resolve; }),
+    );
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // User returns from avibe.bot after credentials were saved (health=ok) but before cloudflared started (running=false).
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    damaged = false;
+    running = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // Must keep the active sign-in card and never flash false "Off" before `bound`.
+    expect(screen.getByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+
+    // Now cloudflared starts and the claim poll resolves with `bound` -> transitions cleanly to ON + My devices.
+    running = true;
+    await act(async () => {
+      resolvePoll({ claimId: 'c_gap_before_bound', state: 'bound' });
+    });
+    await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect((screen.getByRole('switch') as HTMLButtonElement).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText(zh.devices.list.mine)).toBeTruthy();
+  });
+
+  it('keeps the damaged card (never false off or My devices Retry) if the post-bound health read still reports damaged', async () => {
+    vi.spyOn(devicesApi, 'devices').mockRejectedValue(new DevicesApiError(500, 'remote_access_credentials_corrupt', {}));
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    // Health continues reporting damaged even after the claim resolves with `bound`.
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_still_damaged', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({ claimId: 'c_still_damaged', state: 'bound' });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // Settle respects the post-bound health read (`damaged=true`): exits finishing spinner back to the damaged card,
+    // never flashing "Off" or the My devices error card.
+    await waitFor(() => expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull());
+    expect(screen.getByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.mine)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+  });
 });

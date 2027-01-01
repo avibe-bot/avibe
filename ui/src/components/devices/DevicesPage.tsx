@@ -121,6 +121,7 @@ export function DevicesPage() {
   const settlingMinRead = useRef(0);
   const settlingTimer = useRef<number | undefined>(undefined);
   const credentialsDamagedRef = useLatestRef(credentialsDamaged);
+  const damagedSignInActiveRef = useRef(false);
   const clearSettlingTimer = useCallback(() => {
     if (settlingTimer.current !== undefined) {
       window.clearTimeout(settlingTimer.current);
@@ -191,6 +192,8 @@ export function DevicesPage() {
     const current = () => alive.current && mine === readCount.current;
     let statusSettled = false;
     let clearDamagedAfterStatus = false;
+    let healthDamagedAnswer: boolean | null = null;
+    let settledStatusAllowsClear = false;
     if (localOwner) {
       const rebindPromise = api.rebind();
       void rebindPromise
@@ -207,11 +210,18 @@ export function DevicesPage() {
       void api.remoteCredentialsDamaged()
         .then((next) => {
           if (!current() || next === null) return;
+          healthDamagedAnswer = next;
           if (!next) {
             // Never drop the damaged card before this load's status read settles (or while a post-bound
             // settle is holding the finishing spinner), else stale `running: false` briefly flashes "off".
             if (settlingDamagedSignInRef.current || (reads && !statusSettled)) {
               clearDamagedAfterStatus = true;
+              return;
+            }
+            // While an active sign-in claim is still being followed, only clear early if this load's
+            // status already confirms the connector is running; otherwise let `bound` settle it so a
+            // refresh caught between saving credentials and starting the connector never flashes "off".
+            if (damagedSignInActiveRef.current && reads && !settledStatusAllowsClear) {
               return;
             }
             setCredentialsDamaged(false);
@@ -253,6 +263,7 @@ export function DevicesPage() {
     ]);
     statusSettled = true;
     const read = remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean' ? remoteRead.value : null;
+    settledStatusAllowsClear = read !== null && (read.running || read.pid_state === 'unknown' || connectorPresenceNotStopped(read));
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
     if (devices.status === 'fulfilled') {
@@ -294,10 +305,13 @@ export function DevicesPage() {
       clearSettlingTimer();
       settlingDamagedSignInRef.current = false;
       setSettlingDamagedSignIn(false);
-      setCredentialsDamaged(false);
-      setDamagedRebind(null);
-      setDamagedOverviewMode('pending');
-    } else if (clearDamagedAfterStatus) {
+      // Respect a post-bound health read that still reports damaged rather than discarding it.
+      if (healthDamagedAnswer !== true) {
+        setCredentialsDamaged(false);
+        setDamagedRebind(null);
+        setDamagedOverviewMode('pending');
+      }
+    } else if (clearDamagedAfterStatus && (!damagedSignInActiveRef.current || !reads || settledStatusAllowsClear)) {
       setCredentialsDamaged(false);
       setDamagedRebind(null);
       setDamagedOverviewMode('pending');
@@ -332,7 +346,7 @@ export function DevicesPage() {
       setUnrecognizedChange((prev) => keepIfEqual(prev, nextUnrecognized));
     }
     return result;
-  }, [language, localOwner, owner, reads, t]);
+  }, [clearSettlingTimer, language, localOwner, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -439,6 +453,9 @@ export function DevicesPage() {
     locale: i18n.language,
     onBound: handleDamagedSignInBound,
   });
+  useEffect(() => {
+    damagedSignInActiveRef.current = damagedSignIn.view.phase !== 'idle';
+  }, [damagedSignIn.view.phase]);
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
   const connecting = !refused && (startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting'));
   // An unbinding the instance carries on with, or a passing unknown connector presence, is followed too.
