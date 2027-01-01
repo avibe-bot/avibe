@@ -947,10 +947,18 @@ class LocalJobHost:
             # Give kernel exit teardown a bounded interval, not a signal grace.
             # The group number is not authority to send another signal.
             end = time.monotonic() + 0.3
+            checked_members = False
             while _group_exists(identity.pid):
-                if time.monotonic() >= end:
+                left = end - time.monotonic()
+                if left <= 0:
                     return True
-                time.sleep(0.02)
+                if sys.platform == "linux" and not checked_members and left <= 0.1:
+                    # Use the tail of the same budget, only for a lingering group.
+                    checked_members = True
+                    if _only_dead_members(identity.pid, end):
+                        return False
+                    continue
+                time.sleep(min(0.02, left))
             return False
         except (OSError, KeyError, ValueError, OverflowError):
             return True
@@ -1384,6 +1392,56 @@ async def _terminate_job(
         return True
     finally:
         windows_job.close_handle(job)
+
+
+def _only_dead_members(pgid: int, end: float) -> bool:
+    """Linux report only: killpg(0) can still find an entirely unreaped group.
+
+    Never infer absence from an empty/filtered list, an unreadable member or
+    a zombie thread leader with other threads. Include the wrapper itself.
+    """
+    try:
+        if os.readlink('/proc/self') != str(os.getpid()):
+            return False
+        with open('/proc/self/mountinfo', 'rb') as mounts:
+            for line in mounts:
+                if time.monotonic() >= end:
+                    return False
+                fields = line.split()
+                if fields[4] == b'/proc':
+                    if fields[3] != b'/' or fields[-3] != b'proc' or b'hidepid=' in line:
+                        return False
+                    break
+            else:
+                return False
+
+        def snapshot() -> set[tuple[int, int]]:
+            dead = set()
+            with os.scandir('/proc') as entries:
+                for entry in entries:
+                    if time.monotonic() >= end:
+                        return set()
+                    if not entry.name.isdecimal():
+                        continue
+                    pid = int(entry.name)
+                    try:
+                        if os.getpgid(pid) != pgid:
+                            continue
+                    except ProcessLookupError:
+                        continue
+                    with open(f'/proc/{pid}/stat', 'rb', buffering=0) as stream:
+                        # comm may contain parentheses and newlines. Fields 3, 5, 6, 20 and 22.
+                        fields = stream.read(4096).rsplit(b') ', 1)[1].split()
+                    if (fields[0] not in (b'Z', b'X') or int(fields[2]) != pgid
+                            or int(fields[3]) != pgid or fields[17] != b'1'):
+                        return set()
+                    dead.add((pid, int(fields[19])))
+            return dead
+
+        members = snapshot()
+        return bool(members) and members == snapshot() and time.monotonic() < end
+    except (OSError, IndexError, ValueError, OverflowError):
+        return False
 
 
 def _group_exists(pgid: int) -> bool:
