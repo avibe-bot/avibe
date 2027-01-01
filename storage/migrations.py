@@ -40,18 +40,18 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError, epoch3_parent_proven,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
-from storage.dev_state_guard import (
+from storage.dev_state_guard import (  # noqa: F401 - the guard's public names stay importable here
     ALLOW_DEV_STATE_MIGRATION_ENV,
     UnsafeDefaultStateMigrationError,
+    guard_source_checkout_default_state_bootstrap,
+    guard_source_checkout_default_state_migration,
 )
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
-from storage.installed_head import HEAD_EPOCH, installed_head
+from storage.installed_head import HEAD_EPOCH, installed_head, versions_fingerprint
 from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
-
-_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
 @lru_cache(maxsize=1)
@@ -474,23 +474,10 @@ def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | No
     return cfg
 
 
-def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
-    entries: list[tuple[str, int, int, int, int, int]] = []
-    with os.scandir(versions_dir) as it:
-        for entry in it:
-            if entry.name.endswith(".py") and entry.is_file():
-                st = entry.stat()
-                entries.append(
-                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
-                )
-    entries.sort()
-    return tuple(entries)
-
-
 @lru_cache(maxsize=8)
 def _installed_script_directory(
     location: str,
-    versions_fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
+    fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
 ) -> ScriptDirectory:
     # An installed binary's graph is immutable. Keying on each version file's
     # stat metadata keeps isolated source/test graphs honest on additions,
@@ -522,7 +509,7 @@ def _script_directory(cfg: Config) -> ScriptDirectory:
     ):
         versions_dir = Path(location) / "versions"
         if versions_dir.is_dir():
-            return _installed_script_directory(location, _versions_fingerprint(versions_dir))
+            return _installed_script_directory(location, versions_fingerprint(versions_dir))
     return sys.modules[__name__].ScriptDirectory.from_config(cfg)
 
 
@@ -542,7 +529,7 @@ def _startup_head() -> str | None:
         return None
     versions = alembic_dir() / 'versions'
     try:
-        return installed_head(versions, _versions_fingerprint(versions))
+        return installed_head(versions, versions_fingerprint(versions))
     except (OSError, SyntaxError, ValueError, RecursionError):
         return None
 
@@ -1439,7 +1426,7 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
             return True
         # Normal readiness uses the installed graph, not a URL for a second DB.
         location = alembic_dir()
-        script = _installed_script_directory(str(location), _versions_fingerprint(location / 'versions'))
+        script = _installed_script_directory(str(location), versions_fingerprint(location / 'versions'))
     boundary = device_boundary(script)
     return boundary is not None and epoch >= cut_epoch(boundary)
 
@@ -1571,56 +1558,6 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             if not _agent_runs_managed_indexes_ready(conn):
                 _ensure_agent_runs_managed_indexes(conn)
             conn.commit()
-
-
-def guard_source_checkout_default_state_migration(
-    db_path: Path | None = None, *, state_dir: Path | None = None
-) -> None:
-    if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
-        return
-    if not _running_from_source_checkout():
-        return
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
-    default_dirs = _default_user_state_dir_candidates()
-    # Resolve the DB and JSON/backup roots independently: vibe.sqlite itself may be a symlink.
-    if any(target_db == (root / "vibe.sqlite").resolve() for root in default_dirs):
-        target = f"DB at {target_db}"
-    elif state_dir is not None:
-        source = state_dir.expanduser().resolve()
-        if not any(source.is_relative_to(root.resolve()) for root in default_dirs):
-            return
-        target = f"directory at {source}"
-    else:
-        return
-
-    raise UnsafeDefaultStateMigrationError(
-        "Refusing to run SQLite migrations from an Avibe source checkout "
-        f"against the default user state {target}. "
-        f"Source root: {_SOURCE_ROOT}. "
-        "Set AVIBE_HOME to an isolated development directory before running "
-        "worktree/source CLI commands. If you intentionally need to migrate the "
-        f"default local state from source, set {ALLOW_DEV_STATE_MIGRATION_ENV}=1."
-    )
-
-
-def guard_source_checkout_default_state_bootstrap() -> None:
-    guard_source_checkout_default_state_migration()
-
-
-def _running_from_source_checkout() -> bool:
-    return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
-
-
-def _default_user_state_dir_candidates() -> tuple[Path, Path]:
-    home = Path.home().expanduser().resolve()
-    return home / paths.AVIBE_HOME_DIRNAME / "state", home / paths.LEGACY_HOME_DIRNAME / "state"
-
-
-def _env_flag_enabled(name: str) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return False
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None = None) -> None:
