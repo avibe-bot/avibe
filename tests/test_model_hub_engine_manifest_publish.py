@@ -112,6 +112,9 @@ def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_pat
         for before in (both, fewer):
             with pytest.raises(publish.Error, match='unlisted'):
                 publish.preflight(tmp_path, before, without, harness=tmp_path)
+    for other in ({}, {B: {**record[B], 'min_avibe_version': '3.3.1'}}):  # Nor in two steps, the list itself untouched.
+        with pytest.raises(publish.Error, match='only together'):
+            publish.preflight(tmp_path, fewer, revision(2, [a], [], unlisted=other), harness=tmp_path)
     monkeypatch.setattr(publish.rehearsal, 'verify', lambda *_, **__: pytest.fail('no rehearsal is named'))
     with pytest.raises(publish.Error, match='rehearsal'):  # The very same engine may return, with its evidence.
         publish.preflight(tmp_path, fewer, revision(6, [a, b], []), harness=tmp_path)

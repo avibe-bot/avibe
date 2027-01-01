@@ -173,6 +173,8 @@ def preflight(repo, base, head, *, harness):
             raise Error('withdraw explicitly; the channel manifest cannot be deleted')
         return
     if previous and previous.raw == desired.raw:
+        if unlisted != recorded:
+            raise Error('"unlisted" changes only together with the list')
         return
     successor(previous, desired, unlisted=unlisted, recorded=recorded)
     for release in desired.releases:
