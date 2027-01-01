@@ -434,10 +434,25 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
 
 
 @pytest.fixture
-def disconnected(live, monkeypatch):
+def disconnected(live, monkeypatch, request):
     """A live child that cannot register. Advance only the monitor's awake clock."""
     offset = 0
-    monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=lambda: 1000 + offset))
+    windows = getattr(request, 'param', False)
+    if windows:
+        import ctypes
+
+        def unbiased(pointer):
+            pointer._obj.value = (1000 + offset) * 10_000_000
+            return 1
+
+        monkeypatch.setattr(renew, 'sys', SimpleNamespace(platform='win32'))
+        kernel = SimpleNamespace(QueryUnbiasedInterruptTime=unbiased)
+        monkeypatch.setattr(ctypes, 'windll', SimpleNamespace(kernel32=kernel), raising=False)
+
+    def monotonic():
+        return 1000 + offset + (7200 if windows and offset else 0)  # includes a suspend on Windows
+
+    monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=monotonic))
     live.lines.write_text('0')
     sample = remote.tunnel_quality.scrape_metrics(live.active['metrics_url'])
     assert not sample.ready and sample.registered_connections == 0
@@ -455,6 +470,7 @@ def disconnected(live, monkeypatch):
     live.monitor.close()
 
 
+@pytest.mark.parametrize('disconnected', [False, True], indirect=True, ids=['monotonic', 'windows-suspend'])
 def test_restored_home_gets_the_existing_notice_without_renewing(live, disconnected, monkeypatch):
     from storage.lock import MigrationFileLock
     before = paths.get_config_path().read_bytes()
@@ -470,7 +486,7 @@ def test_restored_home_gets_the_existing_notice_without_renewing(live, disconnec
     live.responses.append('renewed_elsewhere')
     live.monitor.last_tick -= 7200  # a closed lid is not time spent trying to connect
     disconnected(179)
-    assert not live.requests
+    assert len(live.requests) == 0
     disconnected(180)
     assert renew.status(V2Config.load()) == {'renewal': 'refused', 'renewal_reason': 'renewed_elsewhere'}
     assert free == [True] and len(live.requests) == 1 and live.requests[0]['step'] == 'done'

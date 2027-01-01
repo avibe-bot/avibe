@@ -15,6 +15,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import quote, urlsplit
@@ -215,6 +216,17 @@ async def wait_before_update() -> None:
     end = time.monotonic() + 600
     while time.monotonic() < end and await asyncio.to_thread(_before_token):
         await asyncio.sleep(min(5, max(0, end - time.monotonic())))
+
+
+def _awake_time():
+    if sys.platform != 'win32':
+        return time.monotonic()
+    # Unlike the Windows performance counter, this excludes sleep and hibernation.
+    import ctypes
+    ticks = ctypes.c_ulonglong()
+    if not ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+        raise _Retry
+    return ticks.value / 10_000_000
 
 
 def _confirmed():
@@ -748,7 +760,6 @@ class Monitor:
         if not config or not _sealed(config):
             self.outage = None
             return
-        awake = time.monotonic()
         target, args = self._run, ()
         if not (sample and sample.ready) and not _path().is_file():
             # Only observed zero registrations count. Never infer an outage from missing metrics.
@@ -760,6 +771,7 @@ class Monitor:
             except OSError:
                 self.outage = None
                 return
+            awake = _awake_time()
             if not self.outage or self.outage[0] != request:
                 self.outage = request, awake
             if awake - self.outage[1] < 180 or awake < self.question_due:
@@ -767,7 +779,7 @@ class Monitor:
             target, args = self._question, (config, self.outage)
         else:
             self.outage = None
-            if awake < self.due:
+            if time.monotonic() < self.due:
                 return
         if self.worker and self.worker.is_alive():
             return
@@ -791,7 +803,7 @@ class Monitor:
         try:
             epoch = pairing_epoch(config)
             check()
-            self.question_due = time.monotonic() + _HOUR
+            self.question_due = _awake_time() + _HOUR
             answer, _ = _bounded(_CALL_SECONDS, lambda end: _exchange(
                 config, secrets.token_urlsafe(32), str(uuid4()), end, check))
             if answer == 'renewed_elsewhere':
