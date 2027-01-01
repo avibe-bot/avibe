@@ -1201,6 +1201,17 @@ def test_two_hard_ends_with_good_work_between_them_do_not_lock_the_only_engine(t
         assert supervisor.running == only and not value["interrupted"]
 
 
+def test_a_count_from_an_older_avibe_does_not_lock_an_engine_that_has_worked_since(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    value = owner.journal.load()
+    value["health"], value["interrupted"] = "confirmed", {only["asset_release_tag"]: 1}
+    owner.journal.save(value)
+    value = _cut_off(owner, only, only)
+    assert value["blocked"] is None and not value["quarantine"] and value["active"] == only
+    assert supervisor.running == only
+
+
 @pytest.mark.parametrize("worked_between", [True, False])
 def test_an_engine_that_is_cut_off_twice_in_a_row_is_left_alone(tmp_path, monkeypatch, worked_between):
     owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)

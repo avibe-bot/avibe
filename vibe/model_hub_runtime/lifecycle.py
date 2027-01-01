@@ -561,6 +561,8 @@ class EngineLifecycle:
             if pending and pending["reason"] in {"update", "required", "confirmation", "package"}:
                 candidate = EngineGeneration.read(pending["candidate"], self.manager.runtime_dir)
                 key = self._failure_key(candidate, value)
+                if value["health"] == "confirmed" and value["active"] == pending["candidate"]:
+                    value["interrupted"].pop(key, None)  # It has worked since; older versions kept the count.
                 value["interrupted"][key] = value["interrupted"].get(key, 0) + 1
                 if value["interrupted"][key] > 1:
                     self._quarantine(candidate, value, "activation_interrupted")
