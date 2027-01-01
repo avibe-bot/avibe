@@ -60,10 +60,23 @@ def test_what_opencode_runs_without_saying_for_whom_is_never_taken_for_the_user(
     submit.reset_mock()
     monkeypatch.delenv("AVIBE_SESSION_ID")
     code, said = run(*argv)
-    assert code == 1 and said.startswith("Not sent: OpenCode did not tell this command which chat it runs for.") and "final message" in said
+    assert code == 1 and said.startswith("Not sent: OpenCode did not tell this command which chat it runs for,") and "final message" in said
     submit.assert_not_called()
     monkeypatch.delenv("AVIBE_OPENCODE_CALLER_CONTEXT_PATH")
     assert run("ses_chat")[0] == 0  # His own terminal.
+
+
+def test_what_an_agent_on_opencode_starts_again_does_not_carry_its_mark(monkeypatch):
+    """`vibe restart` in a command of OpenCode: the service, the page and the user's terminal in it are not OpenCode's."""
+    from core import terminal_service
+    from core.caller_context import OPENCODE_CONTEXT_ENV
+    from modules.agents.opencode.caller_context import server_environment
+    from vibe import runtime
+
+    assert list(server_environment()) == [OPENCODE_CONTEXT_ENV]
+    monkeypatch.setenv(OPENCODE_CONTEXT_ENV, "/x/bindings.json")
+    assert OPENCODE_CONTEXT_ENV not in runtime.independent_process_env(None)
+    assert OPENCODE_CONTEXT_ENV not in terminal_service._spawn_env()  # Also where an older Avibe had started the service.
 
 
 def test_json_success_prints_the_followable_run_identity(invoke):

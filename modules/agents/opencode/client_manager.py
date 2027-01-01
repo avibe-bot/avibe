@@ -655,6 +655,8 @@ class OpenCodeRuntime:
             raise RuntimeError("OpenCode server did not exit")
 
     async def _start(self, spec: Any) -> OpenCodeGeneration:
+        if self.on_version is not None:
+            await self.on_version(spec.binary_version)  # Before there is a process that a cancelled wait would leave behind.
         try:
             generation = await start_generation(
                 spec,
@@ -669,8 +671,6 @@ class OpenCodeRuntime:
         self.last_start_failure_pid = None
         if self.on_generation_ready is not None:
             self.on_generation_ready(generation)
-        if self.on_version is not None:
-            await self.on_version(generation.binary_version)
         return generation
 
     async def _stop(self, wrapper: RuntimeGeneration[Any, OpenCodeGeneration], force: bool) -> bool:

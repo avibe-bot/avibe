@@ -1581,13 +1581,17 @@ def test_the_version_that_serves_decides_whether_a_command_knows_its_chat(monkey
     runtime.on_version = agent._note_version
     serving, old = _generation("ocg_now", 61, "spec"), _generation("ocg_before", 62, "other")
     serving.binary_version, old.binary_version = version, "1.0.1"
-    spec = OpenCodeLaunchSpec(digest="spec", binary="opencode")
+    spec = OpenCodeLaunchSpec(digest="spec", binary="opencode", binary_version=version)
     if adopted:
         monkeypatch.setattr(client_manager, "adopt_recorded_generations", AsyncMock(return_value=[old, serving]))
         monkeypatch.setattr(client_manager, "apply_resource_governance", lambda *_: None)
         asyncio.run(runtime.ensure_adopted(spec))
     else:
-        monkeypatch.setattr(client_manager, "start_generation", AsyncMock(return_value=serving))
+        async def start(*_, **__):
+            assert noted  # A Stop while it is noted leaves no process behind, for there is none yet.
+            return serving
+
+        monkeypatch.setattr(client_manager, "start_generation", start)
         asyncio.run(runtime._start(spec))
     assert noted == [("opencode", tells)]
 
