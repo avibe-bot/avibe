@@ -1261,7 +1261,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     token = _JSON_OUTPUT.set(bool(getattr(args, "json", False)))
     try:
         if _nameless():
-            return _error("Not sent: OpenCode did not tell this command which chat it runs for, so no message can go out from here. What the user should hear belongs into your final message.")
+            return _error("Not sent: OpenCode did not tell this command which chat it runs for, so it can write to nobody. Put what you have to say into your final message.")
         if args.done or (args.edit and args.todo is not None):
             return _change_todo(args)
         if args.react is not None or args.edit or args.withdraw:
