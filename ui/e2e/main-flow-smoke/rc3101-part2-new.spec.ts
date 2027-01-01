@@ -677,10 +677,13 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       if (device === 'desktop') {
         await openOrdinaryChatViaSpa(page, device, leftChatId);
       } else {
+        // #7636 (after 3.3.1rc7): the topic he never began is deleted; Back goes past it to the list, and no code is shown.
         await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
-        await page.waitForTimeout(300);
+        await expect.poll(() => new URL(page.url()).pathname, { timeout: 10_000, message: '[B4_7636_NOT_FOUND] Back past a topic never begun' }).toBe('/projects');
+        await page.waitForTimeout(500);
+        expect(await page.locator('body').innerText()).not.toContain('not_found');
       }
-      const gotInLeftUi = await readComposerText(page);
+      const gotInLeftUi = device === 'desktop' ? await readComposerText(page) : '';
       const leftDraftRes = await page.request.get(`${ready.base_url}/api/sessions/${leftChatId}/draft`);
       const leftDraftJson = leftDraftRes.ok() ? ((await leftDraftRes.json()) as { text?: string }) : {};
       const gotInLeftServer = leftDraftJson.text || '';
@@ -1319,6 +1322,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         rec.sentRows = db.count;
         expect(asked, 'the recording part was asked for, and held back or refused').toBeGreaterThan(0);
         expect(db.count, `a take whose part came ${mode}`).toBe(mode === 'late' ? 1 : 0);
+        // #7626 (after 3.3.1rc7): let go before the part is here is said, as when it cannot be fetched.
+        expect(seen.some((s) => s.text.includes('麦克风未能启动')), `[G_7626_SILENT] what he is told when the part came ${mode}`).toBe(mode !== 'late');
         rec.ok = true;
       } catch (err) {
         rec.error = err instanceof Error ? err.message : String(err);
