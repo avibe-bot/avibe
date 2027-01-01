@@ -3012,6 +3012,8 @@ final class DirectIrohTransportTests: XCTestCase {
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
         /// What the public name said of the sign-in, in order: a tag, "none", or "asked".
         private(set) var signIns: [String] = []
+        /// What the returns on a path from memory consisted of.
+        private(set) var returns: [DirectMemoryReturn] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3039,7 +3041,8 @@ final class DirectIrohTransportTests: XCTestCase {
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
                 notHome: { [unowned self] _ in self.events.append("reload") },
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
-                signInAsked: { [unowned self] _ in self.signIns.append("asked") }
+                signInAsked: { [unowned self] _ in self.signIns.append("asked") },
+                returned: { [unowned self] in self.returns.append($0) }
             )
         }
 
@@ -3482,6 +3485,9 @@ final class DirectIrohTransportTests: XCTestCase {
         memory.offer = Memory.remembered
         let harness = memoryHarness(memory)
         _ = try await carryOnTheYes(memory, harness)
+        // What the return consisted of is handed on once, with the word it carried on.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes])
+        XCTAssertGreaterThanOrEqual(memory.returns[0].carriedMs, 0)
         // The request was started while no path stood, and a path was installed before its
         // answer came: by which way the request went cannot be told, so it names no sign-in.
         harness.rendezvous.held[0].resolve(lastingAnswer)

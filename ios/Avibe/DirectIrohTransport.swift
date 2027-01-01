@@ -77,6 +77,8 @@ struct DirectIrohMemory {
     var publicSignIn: @MainActor (DirectIrohSelection, String?) -> Void = { _, _ in }
     /// The public name asked for a sign-in, read from the state the same way.
     var signInAsked: @MainActor (DirectIrohSelection) -> Void = { _ in }
+    /// A path from memory began to carry: what that return consisted of.
+    var returned: @MainActor (DirectMemoryReturn) -> Void = { _ in }
 }
 
 /// The tags one direct stream is opened under.
@@ -1811,6 +1813,10 @@ final class DirectIrohTransport {
             }
             let carried = ms(uptime())
             let word = source == .answer ? "answer" : "yes"
+            memory?.returned(DirectMemoryReturn(
+                askedMs: ms(times.asked), answeredMs: ms(times.answered), dialledMs: ms(times.dialled),
+                carriedMs: carried, word: source == .answer ? .answer : .yes
+            ))
             Self.logger.info(
                 """
                 Direct transport return from memory: asked_ms=\(ms(times.asked), privacy: .public) \
@@ -2425,6 +2431,8 @@ final class DirectRendezvousWebViewSource {
             let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
             // And why dials ended without a link, by one fixed word each.
             let dialFaults = DirectDialFaults.shared.pending
+            // And what the returns on a path from memory consisted of.
+            let memoryReturns = DirectMemoryReturns.shared.pending
             // A lasting admission is asked for with the App's kept key only.
             let lasting = self?.keptKeys?.isKept(
                 clientEndpointID,
@@ -2436,6 +2444,7 @@ final class DirectRendezvousWebViewSource {
                 clientEndpointID: clientEndpointID,
                 lasting: lasting,
                 dialFaults: dialFaults.map(\.json),
+                memoryReturns: memoryReturns.map(\.json),
                 listenerFaults: faults,
                 slowStoreRemovalsMs: removals.map(\.milliseconds),
                 pathUse: use,
@@ -2456,6 +2465,7 @@ final class DirectRendezvousWebViewSource {
             DirectPathUse.shared.answered(handovers)
             DirectPathUse.shared.answered(pathGuard)
             DirectDialFaults.shared.answered(dialFaults)
+            DirectMemoryReturns.shared.answered(memoryReturns)
             return answer
         }
     }
