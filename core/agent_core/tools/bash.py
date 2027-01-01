@@ -145,12 +145,18 @@ async def final_result(output: JobOutput, status: JobStatus, *, note: Optional[s
     if note:
         text = f"{text}\n\n{note}"
     details = {**output.details(truncation), "exit_code": status.exit_code}
-    if status.state == "exited" and status.exit_code == 0:
-        return text_result(text, details=details)
     if status.state == "exited":
-        if "".join(BLOCKED.split()) in "".join(text[:2000].split()):  # Windows PowerShell breaks its errors into lines of the console.
-            details.update(NEVER_RAN)
-        return error_result(_append_status(text, f"Command exited with code {status.exit_code}"), details=details)
+        from core.agent_core.tools.job_survivors import exit_observation
+
+        if status.exit_code != 0:
+            if "".join(BLOCKED.split()) in "".join(text[:2000].split()):  # Windows PowerShell can wrap errors.
+                details.update(NEVER_RAN)
+            text = _append_status(text, f"Command exited with code {status.exit_code}")
+        observation, counts = await exit_observation(os.path.dirname(output.path))
+        details.update(counts)
+        if observation:
+            text = _append_status(text, observation)
+        return text_result(text, details=details, is_error=status.exit_code != 0)
     return error_result(_append_status(text, "Command terminated without an exit code"), details=details)
 
 
