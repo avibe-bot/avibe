@@ -559,6 +559,27 @@ struct DirectIrohTiming: Sendable {
     var relayDialSeconds: TimeInterval = 5
     /// One stream opened and its CONNECT answered.
     var probeSeconds: TimeInterval = 1
+    /// The same while the connection runs through a relay, or has not yet
+    /// said which path it runs on, under an answer that names one: the
+    /// stream and its CONNECT cross two legs, and on a mobile network one
+    /// second threw the link away in the moment it became direct. A link
+    /// that really carries nothing is found three seconds later; the
+    /// public origin carries the page meanwhile.
+    var relayProbeSeconds: TimeInterval = 4
+
+    /// The bound for one probe of `connection`, made under an answer that
+    /// names a relay or not.
+    func probeBound(relayOffered: Bool, selected: DirectPathKind?) -> TimeInterval {
+        guard relayOffered else {
+            return probeSeconds
+        }
+        switch selected {
+        case .ipv4?, .ipv6?:
+            return probeSeconds
+        case .relay?, nil:
+            return max(probeSeconds, relayProbeSeconds)
+        }
+    }
     /// How soon to ask again while the runtime's page is still loading,
     /// and how often before that counts as a failure.
     var pageRetrySeconds: TimeInterval = 0.5

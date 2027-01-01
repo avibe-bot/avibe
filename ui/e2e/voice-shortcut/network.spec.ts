@@ -109,8 +109,8 @@ test('a refused realtime socket costs its token: the next take opens with a fres
   const at = await open(page, { socket: 'refuse' });
   await page.mouse.move(at.x, at.y);
   await page.mouse.down();
-  // No live words: the card says so, and that the take is still transcribed on release.
-  await expect(page.getByRole('dialog').getByText(en.voice.liveUnavailable)).toBeVisible();
+  // The line is refused: the card says so, and that the words come when the take is over.
+  await expect(page.getByRole('dialog').getByText(en.voice.weakConnection)).toBeVisible();
   await page.waitForTimeout(1_500);
   await page.mouse.up();
   await expect.poll(() => sent(page)).toEqual([FINAL_TEXT]);
@@ -118,11 +118,14 @@ test('a refused realtime socket costs its token: the next take opens with a fres
   await page.evaluate(() => { window.voiceNet.socket = 'ok'; });
   await holdFor(page, at, 2_000);
   await expect.poll(() => sent(page)).toEqual([FINAL_TEXT, REALTIME_TEXT]);
-  const sockets = await page.evaluate(() => window.voiceNetLog.sockets);
   // Take 1 tries once with token-1 (refused -> invalidated immediately), retries once with a fresh
-  // token-2 (also refused -> invalidated), then falls back to HTTP; take 2 opens with token-3.
-  expect(sockets).toHaveLength(3);
-  expect(new Set(sockets).size).toBe(3);
+  // token-2 (also refused -> invalidated), then falls back to HTTP. Take 2 gets token-3, on the line
+  // its press opened ahead; once it has landed, the line for the next take is opened with the same one.
+  const sockets = () => page.evaluate(() => window.voiceNetLog.sockets);
+  await expect.poll(sockets).toHaveLength(4);
+  const [first, second, third, next] = await sockets();
+  expect(new Set([first, second, third]).size).toBe(3);
+  expect(next).toBe(third);
 });
 
 test('a take that cannot be transcribed survives a reload, and lands from its pending item once the network is back', async ({ page }) => {

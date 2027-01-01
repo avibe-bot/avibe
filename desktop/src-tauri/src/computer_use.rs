@@ -16,8 +16,8 @@ use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
     StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DESKTOP_PROFILE_MARKER,
-    COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE, COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE,
-    COMPUTER_USE_STATE_FILE,
+    COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_FILE_PICKER_PROFILE_MARKER, COMPUTER_USE_LOCK_FILE,
+    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
 };
 #[cfg(test)]
 use avibe_runtime_host::computer_use::{
@@ -1364,8 +1364,8 @@ async fn start_driver_once(
     if !profile.assets_valid(&policy, &profile.asset_path(&paths.snapshot), false) {
         return HealthResult::Unhealthy("assets_invalid".to_owned());
     }
-    let desktop_policy =
-        (profile == ToolProfile::MacDesktopControlV2).then(|| paths.state_dir.join("desktop-control-policy.json"));
+    let desktop_policy = matches!(profile, ToolProfile::MacDesktopControlV2 | ToolProfile::MacFilePickerV1)
+        .then(|| paths.state_dir.join("desktop-control-policy.json"));
     *daemon = match spawn_daemon(
         &paths.driver,
         &paths.socket,
@@ -1622,7 +1622,15 @@ async fn probe_capabilities(origin: &LoopbackOrigin, version: &UnmarkedVersion) 
             .and_then(Value::as_str)
             == Some(COMPUTER_USE_DESKTOP_PROFILE_MARKER)
     {
-        verdict = CapabilityVerdict::SupportedMacDesktopControlV2;
+        let file_picker = payload
+            .as_ref()
+            .and_then(|value| value.get("computer_use_file_picker_profile"))
+            .and_then(Value::as_str);
+        verdict = if file_picker == Some(COMPUTER_USE_FILE_PICKER_PROFILE_MARKER) {
+            CapabilityVerdict::SupportedMacFilePickerV1
+        } else {
+            CapabilityVerdict::SupportedMacDesktopControlV2
+        };
     }
     if verdict != CapabilityVerdict::Supported {
         return CapabilityProbe { controller_id, verdict };
@@ -4491,6 +4499,30 @@ esac
         for (capability, version, support, profile) in [
             (
                 marked,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::SessionDisplayV1),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1","computer_use_desktop_profile":"mac-desktop-control-v2"}"#,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::MacDesktopControlV2),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1","computer_use_desktop_profile":"mac-desktop-control-v2","computer_use_file_picker_profile":"mac-file-picker-v1"}"#,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::MacFilePickerV1),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1","computer_use_desktop_profile":"mac-desktop-control-v2","computer_use_file_picker_profile":"unknown"}"#,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::MacDesktopControlV2),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1","computer_use_file_picker_profile":"mac-file-picker-v1"}"#,
                 &answered,
                 RuntimeSupport::Supported,
                 Some(ToolProfile::SessionDisplayV1),

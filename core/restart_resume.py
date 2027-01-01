@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 RESTART_RESUME_LIMIT = 3
 #: This process: a restart is counted once, however often its recovery retries.
 PROCESS_TOKEN = secrets.token_hex(8)
+#: Whether the Avibe before this one went away as it started the Model Hub engine. Then no Turn is to blame for it. Such an
+#: engine is soon given up and not started for long stretches, so a Turn that does take Avibe down is still counted.
+engine_took_avibe_down = False
 _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_terminal", "reconciling"})
 
 Plan = Literal["wait", "rerun", "unavailable"]
@@ -141,7 +144,7 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
         response_seq = deliveries.native_response_count(conn, turn)
     if streak and response_mark != response_seq:
         streak = 0
-    return streak + 1, response_seq
+    return streak + (0 if engine_took_avibe_down else 1), response_seq
 
 
 def _turn_runs(conn: Connection, turn_id: str) -> list[tuple[str, bool, bool]]:

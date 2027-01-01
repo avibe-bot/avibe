@@ -50,6 +50,16 @@ const designFrames = frames([
     fixtures: chat([{ ...wait, reason: 'engine_is_replaced', attempt_count: 0, next_eligible_at: null }]),
     render: chatPhone,
   },
+  {
+    name: 'engine-does-not-start-phone',
+    title: '手机 · 引擎没能启动，会自己再试，这条消息在等它',
+    width: 390,
+    height: 844,
+    status: 'shipped' as const,
+    route: chatRoute(),
+    fixtures: chat([{ ...wait, reason: 'engine_does_not_start', attempt_count: 0, next_eligible_at: inSeconds(20 * 60) }]),
+    render: chatPhone,
+  },
 ]);
 
 export default designFrames;

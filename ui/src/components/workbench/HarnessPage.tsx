@@ -990,8 +990,8 @@ export const TaskDetail: React.FC<TaskDetailProps> = memo(function TaskDetail({ 
       {/* Routing, and only where there is something to route. These three label
           helpers all resolve a null to a CONCRETE answer — "Inherited default",
           "Existing", "Session" — which is right for a message task, whose null
-          agent really is the inherited default. A command created with the CLI's
-          default ``--on-failure none`` is bound to nothing at all, so the same
+          agent really is the inherited default. A command created outside a
+          conversation is bound to nothing at all, so the same
           rendering told the user it routes through an Agent it deliberately does
           not have. Shown as soon as anything here is real: an escalation turn
           (``--on-failure agent``), a pinned Agent, or a conversation a failure
@@ -1012,11 +1012,9 @@ export const TaskDetail: React.FC<TaskDetailProps> = memo(function TaskDetail({ 
           // Only an ESCALATING command task is describing a path it does not take on a
           // healthy day. A message task routes every run through these same fields, so
           // grouping them under a failure heading there would be a lie in the other
-          // direction -- and so would grouping them for a command task whose
-          // ``on_failure`` is ``none``. That row is exactly what SCT-043's gate keeps:
-          // no Agent turn, but a real Session or delivery target carrying the failure
-          // notice. Keyed on the same value the field above prints, so the pane cannot
-          // say "Notice only (no Agent)" and "escalation" about one task.
+          // direction -- and so would grouping them for a command task that no Session
+          // looks after. That row is exactly what SCT-043's gate keeps: no Agent turn,
+          // but a real delivery target carrying the failure notice.
           group={escalates ? t('harness.detail.escalation') : undefined}
           messageLabel={escalates ? t('harness.detail.triagePrompt') : t('harness.detail.message')}
           showMessage={Boolean(!isCommand || task.message || task.prompt)}

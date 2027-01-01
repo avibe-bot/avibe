@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Collection, Optional, Sequence
 from uuid import uuid4
 
 from config import paths
@@ -67,6 +67,8 @@ class TaskExecutionStore:
         self.processing_dir = self.root / "processing"
         self.completed_dir = self.root / "completed"
         self._file_enqueue_lock = threading.Lock()
+        #: Sessions whose running Turn only waits for its engine: a Task that waits there leaves out its next ticks.
+        self.resting_sessions: Callable[[], Collection[str]] = tuple
         self._ensure_dirs()
         self._signature = self._state_signature()
 
@@ -646,6 +648,7 @@ class TaskExecutionStore:
                 return self.enqueue(request)
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
+            resting_sessions=self.resting_sessions(),
             cron_due_at=cron_due_at,
             cron_fire=cron_fire,
             paced=paced,

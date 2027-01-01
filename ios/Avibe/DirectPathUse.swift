@@ -143,6 +143,12 @@ struct DirectReturnRecord: Equatable, Sendable {
     let endMs: Int
     let result: Result
     let lack: Lack
+    /// How many connections waited for the remembered path of this return
+    /// (`DirectPathController.planAfterRememberedPath`), and the longest
+    /// wait in milliseconds; 0 and -1 when none did.
+    let waited: Int
+    let waitMs: Int
+    static let maxWaited = 99
 
     static func clampAgeSeconds(_ value: Int) -> Int {
         min(max(value, 0), maxAgeSeconds)
@@ -191,7 +197,9 @@ struct DirectReturnRecord: Equatable, Sendable {
         firstMs: Int = -1,
         endMs: Int = -1,
         result: Result,
-        lack: Lack = .none
+        lack: Lack = .none,
+        waited: Int = 0,
+        waitMs: Int = -1
     ) {
         self.ageSeconds = Self.clampAgeSeconds(ageSeconds)
         self.bg = bg
@@ -210,6 +218,8 @@ struct DirectReturnRecord: Equatable, Sendable {
         self.endMs = Self.clampMs(endMs)
         self.result = result
         self.lack = lack
+        self.waited = min(max(waited, 0), Self.maxWaited)
+        self.waitMs = Self.clampMs(waitMs)
     }
 
     var isValid: Bool {
@@ -228,10 +238,12 @@ struct DirectReturnRecord: Equatable, Sendable {
     }
 
     /// Fixed-order JSON matching `vibe/direct_rendezvous.py` `_return_fields`.
-    /// `lack` is sent only when something was missing.
+    /// `lack` is sent only when something was missing, `waited` and
+    /// `wait_ms` only when a connection waited for the remembered path.
     func json(app: String?) -> String {
         let appField = app.flatMap(Self.acceptedAppVersion).map { ",\"app\":\"\($0)\"" } ?? ""
         let lackField = lack == .none ? "" : ",\"lack\":\"\(lack.rawValue)\""
+        let waitField = waited > 0 ? ",\"waited\":\(waited),\"wait_ms\":\(Self.clampMs(waitMs))" : ""
         return "{\"client\":\"ios\""
             + ",\"age_s\":\(Self.clampAgeSeconds(ageSeconds))"
             + ",\"bg\":\"\(bg.rawValue)\""
@@ -250,6 +262,7 @@ struct DirectReturnRecord: Equatable, Sendable {
             + ",\"end_ms\":\(Self.clampMs(endMs))"
             + ",\"result\":\"\(result.rawValue)\""
             + lackField
+            + waitField
             + appField
             + "}"
     }
@@ -521,6 +534,15 @@ final class DirectPathUse: @unchecked Sendable {
     private struct PendingReturn {
         let scope: Scope
         let record: DirectReturnRecord
+        /// Which row this is, for the request that carried it.
+        let serial: Int
+    }
+
+    /// One completed foreground-return visit as a rendezvous request
+    /// carries it, and the row it stands for.
+    struct ReturnReport: Equatable, Sendable {
+        let serial: Int
+        let json: String
     }
 
     private struct PendingTurnCard: Codable {
@@ -628,6 +650,7 @@ final class DirectPathUse: @unchecked Sendable {
     private var nextHandoverID = 0
     /// Completed foreground-return visits, oldest first, capped at `returnLimit`.
     private var returns: [PendingReturn] = []
+    private var returnSerial = 0
     /// Lock Screen card departure checks, oldest first, capped at `turnCardLimit`.
     private var turnCards: [PendingTurnCard] = []
 
@@ -916,18 +939,47 @@ final class DirectPathUse: @unchecked Sendable {
             return
         }
         lock.withLock {
-            returns.append(PendingReturn(scope: scope, record: record))
+            returnSerial += 1
+            returns.append(PendingReturn(scope: scope, record: record, serial: returnSerial))
             if returns.count > Self.returnLimit {
                 returns.removeFirst(returns.count - Self.returnLimit)
             }
         }
     }
 
+    /// `scope`'s completed foreground-return visits that no answered request
+    /// has carried yet, oldest first, at most `returnLimit`. Asking changes
+    /// nothing: a request that fails, or is broken off by the next
+    /// background, reports them again with the next. A short or restless
+    /// return is exactly where a request is broken off, and its row is the
+    /// one that says why. A request that the instance received and whose
+    /// answer never came back carries its rows twice; one sent twice does
+    /// less harm than one lost.
+    func pendingReturns(for scope: Scope) -> [ReturnReport] {
+        lock.withLock {
+            returns
+                .filter { $0.scope == scope }
+                .suffix(Self.returnLimit)
+                .map { ReturnReport(serial: $0.serial, json: $0.record.json(app: returnApp)) }
+        }
+    }
+
+    /// The instance answered a request that carried these rows: they are done.
+    func answered(returns carried: [ReturnReport]) {
+        guard !carried.isEmpty else {
+            return
+        }
+        let done = Set(carried.map(\.serial))
+        lock.withLock {
+            returns.removeAll { done.contains($0.serial) }
+        }
+    }
+
     /// Atomically claims and removes `scope`'s pending foreground-return
-    /// records (oldest first, capped at `returnLimit`) before a rendezvous
-    /// request suspends. Each record is best effort and attempted at most
-    /// once: an overlapping replacement request cannot take the same rows,
-    /// and a failed or cancelled request never reattaches them.
+    /// records (oldest first, capped at `returnLimit`): whoever takes them
+    /// has them once, and nothing reattaches them. The rendezvous request
+    /// does not take: its rows wait for the answer (`pendingReturns`,
+    /// `answered(returns:)`).
     func takePendingReturns(for scope: Scope) -> [String] {
         lock.withLock {
             let matching = returns.indices.filter { returns[$0].scope == scope }

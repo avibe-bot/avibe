@@ -1024,6 +1024,104 @@ final class DirectIrohTransportTests: XCTestCase {
         )
     }
 
+    /// A probe over the relay has a bound of its own: its stream and CONNECT
+    /// cross two legs. A link that is direct from the start keeps the short
+    /// one, and so does every link under an answer that names no relay.
+    func testAProbeThroughTheRelayHasItsOwnBound() async throws {
+        var timing = Harness.patientTiming
+        timing.probeSeconds = 0.05
+        timing.relayProbeSeconds = 5
+
+        // Through the relay: the CONNECT is answered after the short bound
+        // has long passed, and the link is kept.
+        let relayed = Harness(timing: timing)
+        let kept = relayed.makeConnection(answers: [DirectIrohFakeConnection.established])
+        kept.selectedPath = .relay
+        let slow = kept.holdNextOpen()
+        relayed.engine.prepare().connection.resolve(kept)
+        relayed.rendezvous.answer(
+            DirectIrohFixtures.ready(
+                generation: "boot:1", client: relayed.engine.key.endpointID, addresses: [], relay: Self.relayA
+            )
+        )
+        relayed.select()
+        try await eventually("the probe's stream is asked for") { relayed.log.count(of: "open") == 1 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(relayed.log.count(of: "connection.close"), 0)
+        XCTAssertEqual(relayed.reports, [])
+        slow.resolve(())
+        try await eventually("the relayed path is reported") {
+            relayed.reports == [.usable(generation: "boot:1")]
+        }
+        relayed.transport.deselect()
+
+        // Under an answer with a relay, on a connection that is direct
+        // already: the short bound.
+        let direct = Harness(timing: timing)
+        let lost = direct.makeConnection(answers: [DirectIrohFakeConnection.established])
+        lost.selectedPath = .ipv4
+        _ = lost.holdNextOpen()
+        direct.engine.prepare().connection.resolve(lost)
+        direct.rendezvous.answer(
+            DirectIrohFixtures.ready(generation: "boot:1", client: direct.engine.key.endpointID, relay: Self.relayA)
+        )
+        direct.select()
+        try await eventually("the link is closed at the short bound") {
+            direct.log.count(of: "connection.close") == 1
+        }
+        XCTAssertEqual(direct.reports.filter { $0 == .usable(generation: "boot:1") }, [])
+        direct.transport.deselect()
+
+        // No relay in the answer: the short bound, whatever the connection
+        // says of its path.
+        let plain = Harness(timing: timing)
+        let unanswered = plain.makeConnection(answers: [DirectIrohFakeConnection.established])
+        _ = unanswered.holdNextOpen()
+        plain.engine.prepare().connection.resolve(unanswered)
+        plain.rendezvous.answer(DirectIrohFixtures.ready(generation: "boot:1", client: plain.engine.key.endpointID))
+        plain.select()
+        try await eventually("the link is closed at the short bound") {
+            plain.log.count(of: "connection.close") == 1
+        }
+        plain.transport.deselect()
+    }
+
+    /// A relayed link that never answers ends at the relay's bound, not
+    /// before it, and three of them in a row still start the wait.
+    func testARelayedLinkThatNeverAnswersEndsAtItsBoundAndThreeStartTheWait() async throws {
+        var timing = Harness.patientTiming
+        timing.probeSeconds = 0.05
+        timing.relayProbeSeconds = 0.6
+        let harness = Harness(timing: timing)
+        func dial() {
+            let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+            connection.selectedPath = .relay
+            _ = connection.holdNextOpen()
+            harness.engine.prepare().connection.resolve(connection)
+            harness.rendezvous.answer(
+                DirectIrohFixtures.ready(
+                    generation: "boot:1", client: harness.engine.key.endpointID, addresses: [], relay: Self.relayA
+                )
+            )
+        }
+        dial()
+        harness.select()
+        try await eventually("the probe's stream is asked for") { harness.log.count(of: "open") == 1 }
+        // Past the short bound and still open.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
+        try await eventually("the first is closed at the relay's bound") { harness.scheduler.pending == [0.25] }
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
+        dial()
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("the second is closed") { harness.scheduler.pending == [1] }
+        dial()
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the third is closed, and the next waits a minute") {
+            harness.scheduler.pending == [60]
+        }
+    }
+
     func testEachAttemptIsRecordedByFamilyAndTheLivePathIsRead() async throws {
         let harness = Harness()
         // A failed attempt: the endpoint is bound, its own candidates read
@@ -2522,6 +2620,56 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.scheduler.pending, [90])
     }
 
+    /// While a path stands, a page that is not there yet is asked again
+    /// after the half second, as without a path: nothing was asked of the
+    /// instance, and the wait of a failed refresh is for those that were.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileAPathStands() async throws {
+        let harness = Harness()
+        _ = try await harness.bringUp(generation: "boot:1")
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.contains(0.5)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(15))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+
+        // Any other failure of that next request waits as a failed refresh does.
+        harness.rendezvous.fail(DirectRendezvousFetchError.failed)
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the refresh is tried again soon") {
+            harness.rendezvous.requests.count == 3 && harness.scheduler.pending.contains(15)
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.5))
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+    }
+
+    /// The same while a dial is under way: the dial and its lease stay.
+    func testAPageThatIsNotReadyIsAskedAgainSoonWhileADialIsUnderWay() async throws {
+        let harness = Harness()
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: harness.engine.key.endpointID))
+        harness.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the page is asked again soon") {
+            harness.rendezvous.requests.count == 2 && harness.scheduler.pending.sorted() == [0.5, 300]
+        }
+        XCTAssertEqual(harness.log.count(of: "endpoint.close"), 0)
+        XCTAssertEqual(harness.log.count(of: "bind"), 1)
+
+        endpoint.connection.resolve(
+            harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        )
+        try await eventually("the dial's path comes up") {
+            harness.reports == [.usable(generation: "boot:1")]
+        }
+    }
+
     func testARefreshThatFailsDuringADialLeavesTheDialAndItsLease() async throws {
         let harness = Harness()
         let endpoint = harness.engine.prepare()
@@ -3041,6 +3189,8 @@ final class DirectIrohTransportTests: XCTestCase {
         private(set) var signIns: [String] = []
         /// What the returns on a path from memory consisted of.
         private(set) var returns: [DirectMemoryReturn] = []
+        /// The requests that ended without an accepted answer: word and what stood.
+        private(set) var requestFaults: [String] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3070,7 +3220,13 @@ final class DirectIrohTransportTests: XCTestCase {
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
                 signInAsked: { [unowned self] _ in self.signIns.append("asked") },
                 returned: { [unowned self] in self.returns.append($0) },
-                clean: { [unowned self] _ in self.isClean }
+                clean: { [unowned self] _ in self.isClean },
+                // Weak, unlike its neighbours: every request that ends without
+                // an accepted answer comes here, also one of a transport that
+                // outlives its test and whose request ends at its own bound.
+                requestFault: { [weak self] fault, standing in
+                    self?.requestFaults.append("\(fault.rawValue) \(standing.rawValue)")
+                }
             )
         }
 
@@ -3553,6 +3709,74 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports, [])
     }
 
+    /// Every request that ends without an accepted answer is counted by one
+    /// fixed word and by what stood then: which wait follows depends on both.
+    func testARequestThatEndsWithoutAnAcceptedAnswerIsCountedByWordAndWhatStood() async throws {
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        harness.select()
+        try await eventually("the page is asked again soon") { harness.scheduler.pending == [0.5] }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        // While the dial is under way.
+        harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 503))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the failed refresh is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial"]
+        }
+
+        // While the path stands: an answer for another instance is not accepted.
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        harness.rendezvous.answer(
+            DirectIrohFixtures.ready(client: Memory.kept.endpointID, instanceID: "inst_2")
+        )
+        XCTAssertTrue(harness.scheduler.fire(15))
+        try await eventually("the answer that was not accepted is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial", "rejected path"]
+        }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+    }
+
+    /// A request that is broken off never reaches its own end: it is
+    /// counted where it is broken off, once, and one that was answered is not.
+    func testARequestThatIsBrokenOffIsCountedWhereItIsBrokenOff() async throws {
+        // Nothing stands: the request is under way when the App leaves.
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.select()
+        try await eventually("the rendezvous is asked") { harness.rendezvous.held.count == 1 }
+        XCTAssertEqual(memory.requestFaults, [])
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        try await eventually("the broken-off request is counted") { memory.requestFaults == ["cancelled none"] }
+        // Its late end counts nothing more.
+        harness.rendezvous.held[0].fail(CancellationError())
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(memory.requestFaults, ["cancelled none"])
+
+        // A dial is under way: the refresh is under way when the App leaves.
+        let dialling = Memory()
+        let second = memoryHarness(dialling)
+        let endpoint = second.engine.prepare()
+        second.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        second.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        // The request that was answered is not counted when the App leaves...
+        XCTAssertEqual(dialling.requestFaults, [])
+        XCTAssertTrue(second.scheduler.fire(240))
+        try await eventually("the refresh is under way") { second.rendezvous.held.count == 1 }
+        second.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        // ...and the one under way is, with the dial that stood.
+        try await eventually("the broken-off refresh is counted") { dialling.requestFaults == ["cancelled dial"] }
+    }
+
     func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {
         let other = String(repeating: "2e", count: 16)
         let memory = Memory()
@@ -3666,19 +3890,165 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.rendezvous.requests.count, 1)
         XCTAssertFalse(harness.scheduler.pending.contains(0.3))
         XCTAssertTrue(harness.scheduler.pending.contains(3))
-        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        // The row of this return waits for the yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes])
         // The page's reads go over it.
         let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
         stream.cancel()
 
         memory.asked[1].resolve(.current)
         try await eventually("the yes is taken") { harness.reports.last == .confirmed }
+        // Now it is reported, once, with the time of the yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        XCTAssertNotEqual(memory.returns.last?.answeredMs, -1)
+        XCTAssertNotEqual(memory.returns.last?.carriedMs, -1)
         XCTAssertFalse(harness.transport.readsAhead)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
         XCTAssertFalse(harness.scheduler.pending.contains(3))
         // The request that waited is made now.
         try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
         XCTAssertEqual(memory.events.filter { $0 == "reject" || $0 == "forget" || $0 == "reload" }, [])
+    }
+
+    // MARK: A connection waits for the remembered path
+
+    /// What a connection that waited sees when it is let go: whether it
+    /// goes on, whether the wait still runs, whether the path reads ahead,
+    /// and whether the path had already been reported usable.
+    private func waitingConnection(_ harness: Harness) -> Task<[Bool], Never> {
+        Task { @MainActor () -> [Bool] in
+            let goesOn = await harness.transport.rememberedPathDecided()
+            return [
+                goesOn,
+                harness.transport.waitsForRememberedPath,
+                harness.transport.readsAhead,
+                harness.reports.last == .usable(generation: "boot:1"),
+            ]
+        }
+    }
+
+    /// A stay that carried is over, and the App comes back within the
+    /// window: the return's wait for the remembered path runs.
+    private func comeBackWaiting(
+        _ memory: Memory,
+        _ harness: Harness,
+        pageHoldsItsWrites: Bool
+    ) async throws -> (endpoint: DirectIrohFakeEndpoint, waiting: [Task<[Bool], Never>]) {
+        try await endAStayThatCarried(memory, harness)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        // The stay is over and the App in the background: there is nothing
+        // to wait for, it is decided at once, and nothing is planned there.
+        let inTheBackground = await harness.transport.rememberedPathDecided()
+        XCTAssertFalse(inTheBackground)
+        harness.clock.now += 60
+        if pageHoldsItsWrites {
+            harness.onReport = { [unowned harness] report in
+                if report == .standing {
+                    harness.transport.beginReadingAhead()
+                }
+            }
+        }
+        let endpoint = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        // In the first step after the system's notice, before anything else
+        // has run: the wait stands, so a connection that comes as the port
+        // opens meets it.
+        XCTAssertTrue(harness.transport.waitsForRememberedPath)
+        let waiting = [waitingConnection(harness), waitingConnection(harness)]
+        try await eventually("dialled again on the return") { endpoint.dials.count == 1 }
+        try await eventually("and the public name is asked again") { memory.asked.count == 2 }
+        XCTAssertTrue(harness.transport.waitsForRememberedPath)
+        return (endpoint, waiting)
+    }
+
+    func testConnectionsThatWaitAreLetGoOnceWhenTheRememberedPathCarries() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        _ = try await stand(back.endpoint, harness)
+        // Both are let go, after the path began to carry and was reported.
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, true, true])
+        }
+        // One that comes now finds no wait, and the stay has no second one.
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        let later = await harness.transport.rememberedPathDecided()
+        XCTAssertTrue(later)
+    }
+
+    func testConnectionsThatWaitAreLetGoAtOnceWhenThePathStandsWithoutThePagesWord() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: false)
+
+        _ = try await stand(back.endpoint, harness)
+        // No window: they go on at that moment, not when the 300 ms are over.
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+    }
+
+    func testConnectionsThatWaitAreLetGoWhenTheTimeIsOverAndOneThatComesThenDoesNotWait() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        // The path does not stand in time.
+        XCTAssertTrue(harness.scheduler.fire(0.3))
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        // One that comes at this very moment is decided at once.
+        let onTheEdge = await harness.transport.rememberedPathDecided()
+        XCTAssertTrue(onTheEdge)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        // The path that stands afterwards opens no window and no second wait.
+        _ = try await stand(back.endpoint, harness)
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+    }
+
+    func testAConnectionThatWaitedIsNotPlannedWhenTheAppHasGoneToTheBackground() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertFalse(harness.transport.waitsForRememberedPath)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw.first, false)
+        }
+    }
+
+    func testConnectionsThatWaitAreLetGoAtOnceWhenTheDialFromMemoryFails() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        let back = try await comeBackWaiting(memory, harness, pageHoldsItsWrites: true)
+
+        back.endpoint.connection.fail(DirectIrohError.timedOut)
+        for connection in back.waiting {
+            let saw = await connection.value
+            XCTAssertEqual(saw, [true, false, false, false])
+        }
+        // The App's own request, which waited with them, is made now too.
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+        try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
     }
 
     func testWithoutAYesInThreeSecondsThePathIsClosedAndNothingIsForgotten() async throws {
@@ -3704,6 +4074,9 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports.last, .lost(.superseded))
         XCTAssertFalse(harness.transport.readsAhead)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
+        // The return's row is reported with the path's end, without a yes.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        XCTAssertEqual(memory.returns.last?.answeredMs, -1)
         try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
         await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
         try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
@@ -3714,6 +4087,7 @@ final class DirectIrohTransportTests: XCTestCase {
         memory.asked[1].resolve(.current)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertEqual(memory.returns.count, 2)
     }
 
     func testTheYesAndTheThreeSecondsAtOneMomentEndTheReadingAheadOnce() async throws {

@@ -335,7 +335,12 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": reason,
         }
-    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
+    from core.computer_use import COMPUTER_USE_FILE_PICKER_PROFILE, COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256
+
+    approved = {profile[1]}
+    if host == "macos" and capabilities.get("computer_use_file_picker_profile") == COMPUTER_USE_FILE_PICKER_PROFILE:
+        approved.add(COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256)
+    if status.state is None or status.state.tool_snapshot.sha256 not in approved:
         return {
             "supported": True,
             "available": False,
@@ -12616,6 +12621,7 @@ def _cloud_token_response(result: dict[str, Any]):
 def remote_access_logout():
     from storage import device_proofs
     from vibe import remote_access
+    from vibe.account_session_revoke import credential_scope
 
     config = _load_remote_access_config()
     # Desktop can retire an obsolete path without the user signing out.
@@ -12640,16 +12646,20 @@ def remote_access_logout():
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
+    body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
+        # Asked for by the person in the page: who opens this browser next is not in with one press. An app
+        # that only ends its own session here says nothing of the account.
+        account = not keep and body.get("account") is True
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
-            identity, logout=not keep, proof=proof,
+            identity, logout=not keep, account=account, proof=proof,
+            proof_generation=credential_scope(config)[1] if account else None,
         )
     elif proof:
         device_proofs.forget_cookie(proof)
     if signed_in:
-        body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
         endpoint = body.get("endpoint")
         try:
@@ -14299,12 +14309,13 @@ def _session_runtime_projection(
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
+        from core.handlers.model_hub.retry import ENGINE_DOES_NOT_START, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
 
         # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
         # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
+        ours = {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_DOES_NOT_START}
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED} else None}
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in ours else None}
             for wait in waits if isinstance(wait, dict)
         ]
     return projection
@@ -14380,8 +14391,8 @@ async def sessions_bootstrap(session_id: str):
     # existence and access before dispatching any controller work.
     try:
         session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
-    except LookupError as err:
-        return jsonify({"error": str(err)}), 404
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
 
     async def runtime():
         if (person := await _person_of(session_id)) is None:

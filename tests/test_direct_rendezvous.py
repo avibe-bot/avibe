@@ -902,6 +902,30 @@ def test_a_return_says_what_kept_a_usable_path_from_being_preferred(return_logs)
     assert not return_logs
 
 
+def test_a_return_says_how_many_connections_waited_for_the_remembered_path(return_logs):
+    direct_rendezvous.log_returns([dict(_RETURN_ROW, waited=2, wait_ms=61)])
+    assert return_logs.pop() == f"{_RETURN_LINE} waited=2 wait_ms=61"
+    direct_rendezvous.log_returns([dict(_RETURN_ROW, lack="account", waited=99, wait_ms=0)])
+    assert return_logs.pop() == f"{_RETURN_LINE} lack=account waited=99 wait_ms=0"
+    # Anything but two such numbers is no count: the row is logged as it always was,
+    # and is never dropped for it.
+    for waited, wait_ms in ((0, 61), (100, 61), (2, -1), (2, 600001), (True, 61), (2, True), ("2", 61),
+                            (2, "61\nforged"), (2, None), (None, 61), (2.0, 61)):
+        row = {key: value for key, value in dict(_RETURN_ROW, waited=waited, wait_ms=wait_ms).items() if value is not None}
+        direct_rendezvous.log_returns([row])
+        assert return_logs.pop() == _RETURN_LINE
+    assert not return_logs
+
+
+def test_a_return_row_with_a_field_this_reader_does_not_know_is_still_logged(return_logs):
+    # The reader takes each field by name and passes over the rest: that is why an App
+    # that sends a newer row (as `waited` and `wait_ms` were once) loses no row at an
+    # instance older than itself. Pinned here so that it stays so for the next field.
+    direct_rendezvous.log_returns([dict(_RETURN_ROW, client="ios", a_later_field=7, another="word")])
+    assert return_logs.pop() == _RETURN_LINE
+    assert not return_logs
+
+
 def test_returns_leave_the_offer_and_path_use_unchanged(instance, return_logs, monkeypatch):
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))

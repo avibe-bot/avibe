@@ -671,7 +671,7 @@ describe('TaskDetail command task', () => {
   });
 
   it('renders a command task with no session without a broken chat link', () => {
-    // ``--on-failure none`` stores no session at all. DetailSession already
+    // A command created outside a conversation stores no session at all. DetailSession already
     // owns the four session states, so this must say so rather than link to
     // /chat/null.
     const html = detail(commandTask);
@@ -699,18 +699,17 @@ describe('TaskDetail command task', () => {
 
   it('drops the Agent routing a pure command task deliberately has none of', () => {
     // SCT-043. The label helpers resolve a null to a concrete answer, so a
-    // command created with the CLI's default ``--on-failure none`` — no Agent,
+    // command created outside a conversation — no Agent,
     // no session, no delivery — was described as routing through an "Inherited
     // default" Agent with an "Existing" session policy delivering to "Session".
-    // Every one of those was invented, and the on-failure field right below
-    // already states that no Agent is involved.
+    // Every one of those was invented.
     const html = detail(task({ shell_command: 'make test' }));
 
     expect(html).not.toContain(`>${i18n.t('harness.detail.agent')}<`);
     expect(html).not.toContain(i18n.t('harness.detail.agentInherit'));
     expect(html).not.toContain(`>${i18n.t('harness.detail.sessionPolicy')}<`);
     expect(html).not.toContain(`>${i18n.t('harness.detail.delivery')}<`);
-    expect(html).toContain(`>${i18n.t('harness.onFailure.none')}<`);
+    expect(html).toContain(`>${i18n.t('harness.onFailure.auto')}<`);
   });
 
   it('keeps the routing fields wherever there is something to route', () => {
@@ -864,22 +863,20 @@ describe('TaskDetail command task', () => {
   });
 
   it('calls nothing an escalation on a command task that escalates to no one', () => {
-    // SCT-054. The routing gate is SCT-043's: bindings, not kind. A command task with
-    // ``--on-failure none`` delivered to a real conversation keeps these fields
-    // legitimately — and heading them "On failure → escalation" would have the pane
-    // say "Notice only (no Agent)" and "escalation" about the same task, one field
-    // apart.
+    // SCT-054. The routing gate is SCT-043's: bindings, not kind. A command task that
+    // no Session looks after, delivered to a real conversation, keeps these fields
+    // legitimately — but no Agent hears of its failure, so nothing is an escalation.
     const html = detail(
       task({
         shell_command: 'make test',
-        session_key: 'slack::channel::C123',
+        schedule_type: 'cron',
         post_to: 'thread',
         message: 'Left over from an older edit.',
         metadata: { on_failure: 'none' },
       }),
     );
 
-    expect(html).toContain(`>${i18n.t('harness.onFailure.none')}<`);
+    expect(html).toContain(`>${i18n.t('harness.onFailure.auto')}<`);
     expect(html).toContain(`>${i18n.t('harness.detail.delivery')}<`);
     expect(html).not.toContain(`>${i18n.t('harness.detail.escalation')}<`);
     expect(html).not.toContain(`>${i18n.t('harness.detail.triagePrompt')}<`);
@@ -917,10 +914,10 @@ describe('TaskDetail command task', () => {
     expect(html).not.toContain('0s');
   });
 
-  it('states the quiet default when no failure policy is stored', () => {
+  it('states the default when no failure policy is stored', () => {
     const html = detail(task({ shell_command: 'make test' }));
 
-    expect(html).toContain(`>${i18n.t('harness.onFailure.none')}<`);
+    expect(html).toContain(`>${i18n.t('harness.onFailure.auto')}<`);
   });
 
   it('states the timeout that actually applies when the row stores none', () => {

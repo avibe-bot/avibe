@@ -578,6 +578,19 @@ final class DirectRendezvousTests: XCTestCase {
         )
     }
 
+    func testTheRequestCarriesTheWordsOfRequestsThatEndedWithoutAnAcceptedAnswer() {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let rows = (0..<10).map { "{\"word\":\"page_not_ready\",\"with\":\"path\",\"count\":\($0 + 1)}" }
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, requestFaults: rows, listenerFaults: []),
+            head + ",\"request_faults\":[" + rows.prefix(8).joined(separator: ",") + "]}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
+            head + "}"
+        )
+    }
+
     func testTheRequestCarriesWhatTheReturnsFromMemoryConsistedOf() {
         let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
         let row = DirectMemoryReturn(askedMs: 3, answeredMs: 1180, dialledMs: 95, carriedMs: 1184, word: .yes)

@@ -288,6 +288,30 @@ Human output includes accessibility state and element tokens when available;
 `needs_permission`, `needs_runtime`, `starting`, `error`, `unavailable`,
 `target_busy`, and safety rejections instead of retrying automatically.
 
+## Select a local file on macOS
+
+In an app's Open panel, an active Agent Turn can select one readable regular
+file on the Mac with a compatible Computer Use driver. Use an absolute path.
+File selection also works with full desktop control off. For example, put a
+video in Downloads:
+
+```sh
+vibe computer select-file --arg pid=123 --arg window_id=456 --arg path=/Users/you/Downloads/clip.mp4
+```
+
+Use the original app window's IDs. In a Computer Use script, use
+`await win.activate()` before opening the picker. The CLI returns
+`handoff_unverified` once the picker has closed after handing the file to the app.
+The picker must be in the foreground and in list view when selection starts. In a script,
+`win.selectFile(path, {readBack})` can return `confirmed` if `readBack` sees the
+expected result in a fresh observation of the original window and returns
+`"ready"`. If application readback is unavailable, check the app before trying
+again. If a person will handle an Open panel, use `win.waitForDialog(readBack)`
+to send the notice and check the original window after they finish. A file
+selection can start a draft upload immediately. The user handles sign-in and
+final publication.
+
+
 ## Remote and unattended use
 
 Any Agent Turn can use Computer Use while it is on, including Turns started

@@ -8,6 +8,7 @@ admission/cleanup execute. This does not claim a live provider or installed app.
 
 import http.server
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,8 @@ def account_native(tmp_path, request):
     local_document_release = threading.Event()
     version_document_entered = threading.Event()
     version_document_release = threading.Event()
+    sign_in_entered = threading.Event()
+    sign_in_release = threading.Event()
     policy = {"grant": "ok", "factor": False}
     identity = {"account": {"id": "synthetic-account", "email": "user@example.test"}, "instances": []}
 
@@ -121,12 +124,15 @@ def account_native(tmp_path, request):
                 elif policy.get("mobile_factor"):
                     status, value = 403, {"error": "two_factor_required", "email": "user@example.test",
                                           "gate": "enroll", "methods": ["totp", "passkey"]}
-                elif "account=synthetic" in headers.get("cookie", ""):
+                elif "account=synthetic" in headers.get("cookie", "") and not policy.get("account_ended"):
                     value = identity
                 else:
                     status, value = 401, {"error": "signed_out"}
             elif path == "/auth/login":
                 host = headers["host"]
+                if policy.get("hold_sign_in"):
+                    sign_in_entered.set()
+                    assert sign_in_release.wait(timeout=25), "fixture sign-in not released"
                 status = 302
                 location = "https://avibe.bot/oauth/authorize?state=owned&redirect_uri=" + quote(f"https://{host}/auth/callback", safe="")
             elif path == "/api/desktop/instance-authorization":
@@ -138,7 +144,11 @@ def account_native(tmp_path, request):
                          {"status": "authorized", "redirect_url": callback + "?code=fixture&state=owned"})
             elif path == "/auth/callback":
                 status = 302
-                cookie = "__Host-vibe_remote_session=fixture; Secure; HttpOnly; Path=/"
+                if policy.get("new_device_waits"):
+                    location = "/new-device/wait?next=%2F"
+                else:
+                    session = "again" if policy.get("sign_in_ended") else "fixture"
+                    cookie = f"__Host-vibe_remote_session={session}; Secure; HttpOnly; Path=/"
             elif path == "/api/session":
                 value = {"remote": True, "authenticated": True, "authorization_state": "current",
                          "sub": "synthetic-account", "instance_id": headers["host"].split(".")[0],
@@ -147,6 +157,10 @@ def account_native(tmp_path, request):
                     value.update({"remote": not headers["host"].startswith("127.0.0.1:"),
                                   "instance_kind": "personal", "instance_role": "owner"})
                     value["capabilities"]["can_use_show_pages"] = True
+                if policy.get("unreachable"):
+                    status, value = 530, {}
+                elif policy.get("sign_in_ended") and "__Host-vibe_remote_session=fixture" in headers.get("cookie", ""):
+                    value = {"remote": True, "authenticated": False}
             elif path == "/api/desktop/local-instance":
                 if policy.get("paired"):
                     value = local_descriptor()
@@ -189,7 +203,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
             elif options.get("apps") and path == "/fixture-app-state":
                 value = {"remote_session": "__Host-vibe_remote_session=fixture" in headers.get("cookie", ""),
                          "account_cookie": "account=synthetic" in headers.get("cookie", "")}
-            elif path in ("/", "/settings/general", "/settings/shortcuts", "/settings/notifications"):
+            elif path in ("/", "/sessions/kept", "/settings/general", "/settings/shortcuts", "/settings/notifications"):
                 if policy.get("hold_local_document") and path == "/" and headers["host"] == urlsplit(alternate_origin).netloc:
                     local_document_entered.set()
                     assert local_document_release.wait(timeout=15), "fixture local document not released"
@@ -201,6 +215,11 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                          else "<!doctype html><html><body>Isolated local Workbench</body></html>")
                 if options.get("apps"):
                     value = value.replace("</body>", '<img src="/fixture-load-blocker.gif"></body>')
+                if headers["host"] == "studio.avibe.bot" and policy.pop("ends_once_shown", None):
+                    # Good until this page has loaded, and ended before it is the open one.
+                    policy["sign_in_ended"] = True
+                    value = value.replace("</body>", "<script>addEventListener('load',()=>setTimeout(()=>{"
+                                          "location='/auth/login?next='+encodeURIComponent('/sessions/kept');},0));</script></body>")
                 if policy.get("document_redirect") and headers["host"] == "studio.avibe.bot":
                     status, location = 302, "https://other.avibe.bot/"
             else:
@@ -294,23 +313,38 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         process.stdin.write(json.dumps(command) + "\n")
         process.stdin.flush()
 
-    def wait(kind, predicate=lambda _: True, timeout=20):
+    def wait(kind, predicate=lambda _: True, timeout=20, required=True):
         deadline = time.monotonic() + timeout
         while True:
             try:
                 value = events.get(timeout=max(.01, deadline - time.monotonic()))
             except queue.Empty:
+                if not required:
+                    return None
                 pytest.fail(f"native {kind} timeout; evidence {tmp_path}")
             if value.get("event") == "fixture_guard_limit":
                 pytest.fail(f"native guard loop exceeded {value['limit']} events; evidence {tmp_path}")
             if value.get("event") == kind and predicate(value):
                 return value
 
-    def js(script, label=None):
-        send(action="eval", label=label, script="Promise.resolve().then(async()=>{" + script
-             + "}).then(value=>location='fixture-result://probe?value='+encodeURIComponent(JSON.stringify(value)))"
-             + ".catch(error=>location='fixture-result://probe?value='+encodeURIComponent(JSON.stringify({error:String(error)})))")
-        return wait("javascript")["value"]
+    asked = itertools.count(1)
+
+    def js(script, label=None, reads=False):
+        # The answer is a navigation, which the page can cancel with one of its
+        # own. So the page keeps it and is asked for it again. Only what `reads`
+        # may run anew, where another page has come up meanwhile.
+        number = next(asked)
+        run = (f"(window.fixtureAsked??={{}})[{number}]??=Promise.resolve().then(async()=>{{{script}}})"
+               ".catch(error=>({error:String(error)}));")
+        tell = (f"window.fixtureAsked?.[{number}]?.then(value=>location='fixture-result://probe?value='"
+                f"+encodeURIComponent(JSON.stringify({{asked:{number},value}})));")
+        attempts = 14 if reads else 7
+        for attempt in range(attempts):
+            send(action="eval", label=label, script=(run if reads or not attempt else "") + tell)
+            answer = wait("javascript", lambda event: isinstance(event["value"], dict) and event["value"].get("asked") == number,
+                          timeout=3, required=attempt == attempts - 1)
+            if answer:
+                return answer["value"].get("value")
 
     def state():
         send(action="state")
@@ -349,7 +383,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                   "const poll=setInterval(()=>{if(document.querySelector('h1')){"
                   "clearInterval(poll);clearTimeout(timeout);resolve(true);}},20);"
                   "const timeout=setTimeout(()=>{clearInterval(poll);resolve(false);},8000);"
-                  "});"), "actual AccountApp has not rendered"
+                  "});", reads=True), "actual AccountApp has not rendered"
         if options.get("apps") or options.get("actual_ui"):
             send(action="presentation_snapshot")
             snapshot = wait("presentation_snapshot")
@@ -360,12 +394,14 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                "local_origin": base, "alternate_origin": alternate_origin,
                "local_document_entered": local_document_entered, "local_document_release": local_document_release,
                "version_document_entered": version_document_entered, "version_document_release": version_document_release,
+               "sign_in_entered": sign_in_entered, "sign_in_release": sign_in_release,
                "revocation_received": revocation_received, "revocation_release": revocation_release}
     finally:
         hold.release.set()
         revocation_release.set()
         local_document_release.set()
         version_document_release.set()
+        sign_in_release.set()
         if process.poll() is None:
             process.terminate()
             try:
@@ -609,7 +645,7 @@ def test_receipt_cleanup_failure_is_visible_and_only_explicit_current_action_ret
     # Before the test issues any get_state, the product hook's first request
     # must have rendered the failure. A later manual refresh cannot mask a race.
     deadline = time.monotonic() + 5
-    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):
+    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());", reads=True):
         assert time.monotonic() < deadline, "initial error receiver missed cleanup failure"
     failure = f["request"]({"type": "get_state"})
     assert failure["error"]["code"] == error
@@ -1309,7 +1345,7 @@ def test_terminal_selection_failure_converges_without_success_or_recency(account
         assert json.loads(record_path.read_text())["last_committed"]["kind"] == remembered
     assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
     deadline = time.monotonic() + 5
-    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):
+    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());", reads=True):
         assert time.monotonic() < deadline
     assert "result" not in f["request"]({"type": "get_state"})
     dispatch(f, {"type": "sign_out"})
@@ -2047,7 +2083,7 @@ def w1_body(f, label):
 def w1_dom(f, expression, label=None):
     deadline = time.monotonic() + 20
     while True:
-        value = f["js"]("return Boolean(" + expression + ");", label)
+        value = f["js"]("return Boolean(" + expression + ");", label, reads=True)
         assert not (isinstance(value, dict) and "error" in value), value
         if value is True:
             return value
@@ -2129,6 +2165,155 @@ def test_w1_remote_session_is_projected_to_disposable_app_and_direct_close_compl
     assert f["wait"]("escaped")["ok"]
     assert w1_windows(f) == []
     assert not Path(replacement["directory"]).exists()
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
+@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still", "window_stays_owed", "store_stays_owed"])
+def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_native, outcome):
+    """AUTH-SETUP-176: the instance ended this app's sign-in (signed out from its
+    list of devices, or run out). Its page asks for the sign-in page, as the real
+    one does; the instance's own answer decides what follows, within ten seconds."""
+    f = account_native
+    remote, marker = committed_remote(f)
+    assert w1_launch(f, "terminal", {"cwd": "/tmp/remote"})["status"] == "opened"
+    w1_body(f, w1_windows(f)[0]["label"])
+    typed = '{"text":"typed, \\"not\\" saved yet </script>"}'
+    f["js"]("localStorage.setItem('avibe.session-draft.v1.kept'," + json.dumps(typed) + ");"
+            "localStorage.setItem('avibe.other','this view only');return true;", remote)
+    stored = lambda: f["js"]("return ['avibe.session-draft.v1.kept','avibe.other'].map(key=>localStorage.getItem(key));", reads=True)
+    sign_ins = lambda: len([call for call in f["calls"] if call[1].startswith("/auth/login")])
+    before = sign_ins()
+    f["policy"].update({
+        "again": {"sign_in_ended": True},
+        "account": {"sign_in_ended": True, "account_ended": True},
+        "waits": {"sign_in_ended": True, "new_device_waits": True},
+        "late": {"unreachable": True},
+        "still": {},
+        "window_stays_owed": {"sign_in_ended": True},
+        "store_stays_owed": {"sign_in_ended": True},
+    }[outcome])
+    if outcome == "store_stays_owed":
+        f["send"](action="retire_failure")
+        f["wait"]("control_ready")
+    if outcome == "window_stays_owed":
+        # What its windows still owe (a locked directory on Windows) keeps no ended document.
+        w1_control(f, "fail", phase="destroy-app-windows")
+    f["send"](action="eval", label=remote,
+              script="location='/auth/login?next='+encodeURIComponent('/sessions/kept?tab=files');")
+
+    if outcome in ("late", "still"):
+        # Nobody answers, or the sign-in is good: nothing is left and nothing asked anew.
+        time.sleep(4)
+        assert active(f)["label"] == remote and len(w1_windows(f)) == 1 and sign_ins() == before
+        assert f["js"]("return [window.retainedMarker,location.href,history.length,"
+                       "document.querySelector('#retained-draft').value];", remote) == marker
+        if outcome == "still":
+            return
+        f["policy"].update({"sign_in_ended": True, "unreachable": False})
+
+    started = time.monotonic()
+    gone = lambda state: all(view["label"] != remote for view in state["views"])
+    eventually(f, gone, timeout=10)
+    left = time.monotonic() - started
+    if outcome == "window_stays_owed":
+        assert all(window["retired"] and not window["visible"] for window in w1_windows(f))
+    else:
+        assert w1_windows(f) == [], "a window of the ended sign-in is still there"
+
+    committed = lambda state: state["state"]["connection"]["committed"]["kind"]
+    if outcome == "account":
+        eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
+        eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
+        # The App's own sign-in, which names the ways to sign in.
+        assert w1_dom(f, "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')")
+        assert f["state"]()["credential_count"] == 0 and f["state"]()["instance_stores"] == 0
+    else:
+        if outcome == "waits":
+            waiting = eventually(f, lambda state: (state["state"].get("instance_switch") or {}).get("error_code"))
+            assert waiting["state"]["instance_switch"]["error_code"] == "new_device_waits"
+            assert committed(waiting) == "local" and waiting["state"]["account"]["status"] == "signed_in"
+            assert "view=instances" in active(f)["url"]
+            assert w1_dom(f, "document.querySelector('[data-instance-switch-progress] [role=alert] p + p')")
+            f["policy"]["new_device_waits"] = False
+            # The press ends this page, so nobody waits for its answer.
+            f["send"](action="eval", script="document.querySelector('[data-instance-switch-progress] button').click();")
+        # The same place, and no question on the way.
+        eventually(f, lambda state: committed(state) == "remote")
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept?tab=files")
+        assert sign_ins() == before + (2 if outcome == "waits" else 1)
+        # What was typed is there for the page to save, once: what is sent or
+        # deleted from here on does not come back with a reload.
+        assert stored() == [typed, None]
+        f["js"]("localStorage.removeItem('avibe.session-draft.v1.kept');return true;")
+        f["send"](action="eval", script="location.reload();")
+        f["wait"]("loaded", lambda event: event["url"].endswith("/sessions/kept?tab=files"))
+        assert stored() == [None, None]
+    if outcome == "window_stays_owed":
+        assert w1_windows(f), "what the window owes was forgotten"
+        w1_control(f, "fail", phase="none")
+        f["send"](action="app_control", operation="cleanup")
+        assert all(result == {"Ok": None} for _, result in f["wait"]("app_cleanup")["results"])
+        assert w1_windows(f) == []
+    (f["root"] / "ended-sign-in.json").write_text(json.dumps({
+        "outcome": outcome, "left_after_seconds": round(left, 2),
+        "settled_after_seconds": round(time.monotonic() - started, 2), "shown": active(f)["url"],
+    }))
+    if outcome == "account":
+        # Signed out means gone, also for the same person who signs in again.
+        f["policy"]["account_ended"] = False
+        assert password(f)["ok"]
+        dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+        eventually(f, lambda state: committed(state) == "remote")
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/")
+        assert stored() == [None, None]
+    assert f["state"]()["instance_stores"] == 1
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "lifecycle": True}], indirect=True)
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("escape", ["cancel", "return_local", None])
+def test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer(account_native, moved, escape):
+    """AUTH-SETUP-176: nothing stands behind the list then. Whoever does not want
+    to wait gets this computer's Workbench, never the ended page or an error."""
+    f = account_native
+    remote, _ = committed_remote(f)
+    f["policy"].update(sign_in_ended=True, hold_sign_in=True)
+    f["send"](action="eval", label=remote, script="location='/auth/login?next=%2F';")
+    assert f["sign_in_entered"].wait(10)
+    waiting = f["state"]()
+    assert all(view["label"] != remote for view in waiting["views"])
+    assert "view=instances" in active(f)["url"]
+    here = f["local_origin"]
+    if moved:
+        # This computer's Avibe comes up at another address meanwhile.
+        here = f["alternate_origin"]
+        local_lifecycle(f, "runtime_rebind", here)
+    if escape is None:
+        f["sign_in_release"].set()
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/")
+        return
+    dispatch(f, {"type": escape})
+    eventually(f, lambda _: (active(f)["url"] or "").startswith(here))
+    f["sign_in_release"].set()
+    time.sleep(2)
+    settled = f["state"]()
+    assert (active(f)["url"] or "").startswith(here), "they were taken away again"
+    assert settled["state"]["connection"]["committed"]["kind"] == "local"
+    assert settled["state"]["account"]["status"] == "signed_in" and settled["credential_count"] == 1
+    assert settled["instance_stores"] == 0 and len(settled["views"]) == 1
+
+
+def test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed(account_native):
+    """AUTH-SETUP-176: a page asks for the sign-in only once. It may do so after it
+    has loaded and before the opening is finished."""
+    f = account_native
+    f["identity"]["instances"] = [catalog_entry()]
+    assert password(f)["ok"]
+    f["policy"]["ends_once_shown"] = True
+    dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+    eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept", timeout=20)
+    settled = f["state"]()
+    assert settled["state"]["connection"]["committed"]["kind"] == "remote" and settled["instance_stores"] == 1
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)

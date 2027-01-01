@@ -187,6 +187,35 @@ def test_worker_keeps_damaged_or_stale_intent_fenced(reset_host, damage):
     assert workspace.read_text() == 'keep' and len(calls) == 1
 
 
+def test_worker_says_once_where_an_unbinding_stands(reset_host, monkeypatch, caplog):
+    from vibe import binding_unbind as unbind
+
+    record, _, _ = reset_host
+    operation = '8f0d3a52-6d0f-4c0e-9a57-0f6f5f6c1f11'
+    reset._save({**record, 'schema': 2, 'operation': operation, 'phase': 'cloud',
+                 'accepted': False, 'was_requested': False, 'root': unbind.root_stamp()})
+    monkeypatch.setattr(remote, '_RESET_WAIT_NOTED', None)
+    answers = iter(['pending', 'pending', 'unbound'])
+    monkeypatch.setattr(unbind, 'send_original', lambda *_, **__: next(answers))
+    advance, failures = reset._advance, iter([OSError(f'{operation} at /home/somebody'), ClaimError('reset_in_progress')])
+
+    def stumbling(current, **kwargs):
+        if error := next(failures, None):
+            raise error
+        return advance(current, **kwargs)
+
+    monkeypatch.setattr(reset, '_advance', stumbling)
+    caplog.set_level('INFO', logger=remote.logger.name)
+    for expected in (1, 1, 60, 60, 1):
+        assert remote._drive_pending_pairing() == (True, expected)
+    assert not gate.reset_in_progress()
+    lines = [(r.levelname, r.getMessage().rsplit(': ', 1)[1]) for r in caplog.records
+             if r.getMessage().startswith("Clearing this computer's binding")]
+    assert lines == [('INFO', 'step=cloud reason=waiting'), ('WARNING', 'step=retire reason=OSError'),
+                     ('WARNING', 'step=retire reason=reset_in_progress')]
+    assert operation not in caplog.text and 'somebody' not in caplog.text
+
+
 def test_unbind_protocol_conflict_stays_fenced_across_worker_restart(reset_host):
     from vibe import binding_recovery
     from vibe.binding_unbind import root_stamp

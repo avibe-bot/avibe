@@ -1004,7 +1004,8 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
 ''')
     needle = '    let app = window.app_handle();\n    let label = window.label();'
     assert text.count(needle) == 1
-    text = text.replace(needle, '''    if crate::fixture_apps::failure("destroy") {
+    text = text.replace(needle, '''    if crate::fixture_apps::failure("destroy")
+        || (window.label().starts_with("avibe-app-") && crate::fixture_apps::failing("destroy-app-windows")) {
         println!("{}",serde_json::json!({"event":"window_destroy_failed","label":window.label()}));
         return Err("fixture native window destruction".into());
     }

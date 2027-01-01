@@ -83,6 +83,8 @@ struct DirectIrohMemory {
     /// sign-in the public name last gave: only then may a path carry reads
     /// ahead of the yes (`DirectReadAhead`).
     var clean: @MainActor (DirectIrohSelection) -> Bool = { _ in false }
+    /// A rendezvous request ended without an accepted answer.
+    var requestFault: @MainActor (DirectRequestFault, DirectRequestStanding) -> Void = { _, _ in }
 }
 
 /// The tags one direct stream is opened under.
@@ -445,6 +447,10 @@ final class DirectIrohTransport {
     }
 
     private var returnTimes: ReturnTimes?
+    /// The row of a return that began to carry reads ahead of the yes,
+    /// kept until the yes comes or the path ends: only then is it known
+    /// whether and when the yes came.
+    private var aheadReturn: (began: TimeInterval, askedMs: Int, dialledMs: Int, carriedMs: Int)?
     /// Where the dial under way, or the live path, got its endpoint: from
     /// memory until an accepted answer has named the same endpoint.
     private var dialSource = DirectDialSource.answer
@@ -476,7 +482,31 @@ final class DirectIrohTransport {
     /// from memory that may read ahead: the request is made inside the
     /// page and would travel over that path. `aheadWaited`: it has waited
     /// once in this stay and does not again.
-    private var aheadWait = false
+    ///
+    /// A connection of the page for this instance waits for it too
+    /// (`rememberedPathDecided`): one that is sent by the public name a
+    /// moment before the path stands keeps the page's requests on that way.
+    /// THE ONE END OF THE WAIT is here, whatever ended it: the path stands
+    /// and carries, it stands without the page's word, the dial failed, the
+    /// time is over, another network, the background, another selection.
+    /// Each waiting connection is released exactly once. None of them runs
+    /// before the step that ended the wait has finished: releasing only
+    /// marks them, and nothing below gives the main actor away between the
+    /// end of the wait and the report the controller takes up
+    /// (`beginReadingAhead` to `install` to the report is one call).
+    private var aheadWait = false {
+        didSet {
+            guard oldValue, !aheadWait else {
+                return
+            }
+            let waiting = pathWaiters
+            pathWaiters = []
+            for waiter in waiting {
+                waiter.resume()
+            }
+        }
+    }
+    private var pathWaiters: [CheckedContinuation<Void, Never>] = []
     private var aheadWaited = false
     private var aheadWaitTimer: (any DirectIrohTimer)?
     /// Milliseconds on a clock that goes on while the phone sleeps.
@@ -1186,6 +1216,25 @@ final class DirectIrohTransport {
         return true
     }
 
+    /// Whether a connection for this instance waits now for the remembered
+    /// path of this return: at most `DirectReadAhead.standMs`, once in a stay.
+    var waitsForRememberedPath: Bool {
+        aheadWait
+    }
+
+    /// Returns when that wait is over, at once where none runs: so one
+    /// that arrives as the wait ends never waits for another. False when
+    /// the App is in the background by then: nothing is planned for a
+    /// connection there.
+    func rememberedPathDecided() async -> Bool {
+        if aheadWait {
+            await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+                pathWaiters.append(waiter)
+            }
+        }
+        return !isInBackground
+    }
+
     /// The wait is over without a path that reads ahead: the rendezvous
     /// request is made now, as at every return.
     private func endWaitToReadAhead() {
@@ -1277,6 +1326,25 @@ final class DirectIrohTransport {
         }
         dropLease()
         startFetch()
+    }
+
+    /// Reports, once, the return that read ahead: `answered_ms` is the
+    /// public name's yes for that path, in milliseconds from the dial, or
+    /// -1 when the path ended, or another took its place, without one. So
+    /// the word `ahead` with a time says that the yes came and when.
+    private func reportAheadReturn(yesAt: TimeInterval?) {
+        guard let row = aheadReturn else {
+            return
+        }
+        aheadReturn = nil
+        var answered = -1
+        if let yesAt {
+            answered = Int(((yesAt - row.began) * 1000).rounded())
+        }
+        memory?.returned(DirectMemoryReturn(
+            askedMs: row.askedMs, answeredMs: answered, dialledMs: row.dialledMs,
+            carriedMs: row.carriedMs, word: .ahead
+        ))
     }
 
     /// Whether the usable path carries reads with its yes still owed.
@@ -1469,6 +1537,7 @@ final class DirectIrohTransport {
                 releaseHeld()
             }
             if endedReadingAhead {
+                reportAheadReturn(yesAt: uptime())
                 readingAheadWasConfirmed()
             }
         case .another:
@@ -1695,27 +1764,21 @@ final class DirectIrohTransport {
     }
 
     private func fetchDidFail(_ error: Error, byPublicName: Bool = false) {
+        // A fixed word for every way a request ends without an accepted
+        // answer, and whether a path or a dial stood: which wait follows
+        // depends on both. Counted for the instance's log as well.
+        let word = Self.requestFault(for: error)
+        let standing = requestStanding
         if let rejection = error as? DirectRendezvousRejection {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
             )
         } else {
-            // A fixed word for every other way a request ends without an
-            // answer, and whether a path or a dial stood: which wait follows
-            // depends on it.
-            let word: String
-            if let failure = error as? DirectRendezvousFetchError {
-                word = String(describing: failure)
-            } else if let failure = error as? DirectIrohError {
-                word = String(describing: failure)
-            } else {
-                word = "other"
-            }
-            let standing = session != nil ? "path" : dialStamp != nil ? "dial" : "none"
             Self.logger.info(
-                "Direct transport: rendezvous request failed: \(word, privacy: .public) with \(standing, privacy: .public)"
+                "Direct transport: rendezvous request failed: \(word.rawValue, privacy: .public) with \(standing.rawValue, privacy: .public)"
             )
         }
+        memory?.requestFault(word, standing)
         if case .refused(let status)? = error as? DirectRendezvousFetchError, status == 401, let selection {
             // The instance asks for a sign-in: what was remembered belonged
             // to the one that is over, and so did a path dialled from it or
@@ -1735,6 +1798,19 @@ final class DirectIrohTransport {
                 dropLease()
             }
         }
+        if
+            let fetchError = error as? DirectRendezvousFetchError,
+            fetchError == .pageNotReady,
+            pageRetries < timing.pageRetryLimit
+        {
+            // The page was not there to ask through: nothing was asked of
+            // the instance. That is over in a moment, at a return above
+            // all, so it is tried again at once, also while a path stands
+            // or a dial is under way; it extends and ends nothing there.
+            pageRetries += 1
+            scheduleFetch(after: timing.pageRetrySeconds)
+            return
+        }
         if session != nil || dialStamp != nil {
             // A refresh failed while an accepted answer is in force, for a
             // path or for a dial under way. It extends nothing and ends
@@ -1743,16 +1819,41 @@ final class DirectIrohTransport {
             scheduleFetch(after: timing.refreshRetrySeconds)
             return
         }
-        if
-            let fetchError = error as? DirectRendezvousFetchError,
-            fetchError == .pageNotReady,
-            pageRetries < timing.pageRetryLimit
-        {
-            pageRetries += 1
-            scheduleFetch(after: timing.pageRetrySeconds)
-            return
-        }
         scheduleRetry()
+    }
+
+    /// The fixed word for how a rendezvous request ended without an
+    /// accepted answer.
+    private static func requestFault(for error: Error) -> DirectRequestFault {
+        if error is DirectRendezvousRejection {
+            return .rejected
+        }
+        if error is CancellationError {
+            return .cancelled
+        }
+        if case .refused(let status)? = error as? DirectRendezvousFetchError {
+            return status == 401 ? .refused401 : status == 403 ? .refused403 : .refused
+        }
+        switch error as? DirectRendezvousFetchError {
+        case .pageNotReady:
+            return .pageNotReady
+        case .controlled:
+            return .controlled
+        case .failed:
+            return .failed
+        default:
+            break
+        }
+        switch error as? DirectIrohError {
+        case .timedOut:
+            return .timedOut
+        case .cancelled:
+            return .cancelled
+        case .stale:
+            return .stale
+        default:
+            return .other
+        }
     }
 
     private func scheduleRetry() {
@@ -1827,9 +1928,25 @@ final class DirectIrohTransport {
     }
 
     private func cancelFetch() {
+        if fetchStamp != nil {
+            // A request under way is broken off here: the App left, the
+            // network changed, its path ended, or another request takes
+            // its place. Its task ends without a word of its own, so it is
+            // counted now, with what stands at this moment.
+            let standing = requestStanding
+            Self.logger.info(
+                "Direct transport: rendezvous request failed: cancelled with \(standing.rawValue, privacy: .public)"
+            )
+            memory?.requestFault(.cancelled, standing)
+        }
         fetchTask?.cancel()
         fetchTask = nil
         fetchStamp = nil
+    }
+
+    /// What stands for a rendezvous request at this moment.
+    private var requestStanding: DirectRequestStanding {
+        session != nil ? .path : dialStamp != nil ? .dial : .nothing
     }
 
     // MARK: Dial
@@ -1954,7 +2071,9 @@ final class DirectIrohTransport {
                 try await DirectIrohProbe.run(
                     on: connection,
                     host: host,
-                    within: timing.probeSeconds,
+                    within: timing.probeBound(
+                        relayOffered: offer.relay != nil, selected: connection.selectedPath
+                    ),
                     lease: lease
                 )
             } catch {
@@ -2065,6 +2184,8 @@ final class DirectIrohTransport {
                     // outlives the dial (a question still under way stays).
                     endPublicWord()
                 }
+                // No path will stand: what waited for it waits no longer.
+                endWaitToReadAhead()
                 ensureAsking()
                 return
             }
@@ -2077,6 +2198,8 @@ final class DirectIrohTransport {
 
     /// The path carries from now on: it becomes the live path and is reported usable.
     private func install(_ link: Link, under accepted: Lease, source: DirectDialSource) {
+        // A row that still waits belongs to a path that is over.
+        reportAheadReturn(yesAt: nil)
         installs += 1
         let offer = accepted.offer
         lease = accepted
@@ -2095,10 +2218,17 @@ final class DirectIrohTransport {
             let carried = ms(uptime())
             let said: DirectMemoryReturn.Word = source == .answer ? .answer : readAhead.isOwed ? .ahead : .yes
             let word = said.rawValue
-            memory?.returned(DirectMemoryReturn(
-                askedMs: ms(times.asked), answeredMs: ms(times.answered), dialledMs: ms(times.dialled),
-                carriedMs: carried, word: said
-            ))
+            if said == .ahead {
+                // Its row waits for the yes (`reportAheadReturn`).
+                aheadReturn = (
+                    began: times.began, askedMs: ms(times.asked), dialledMs: ms(times.dialled), carriedMs: carried
+                )
+            } else {
+                memory?.returned(DirectMemoryReturn(
+                    askedMs: ms(times.asked), answeredMs: ms(times.answered), dialledMs: ms(times.dialled),
+                    carriedMs: carried, word: said
+                ))
+            }
             Self.logger.info(
                 """
                 Direct transport return from memory: asked_ms=\(ms(times.asked), privacy: .public) \
@@ -2211,7 +2341,11 @@ final class DirectIrohTransport {
         probeStamp = token
         let connection = session.link.connection
         let host = selection.host
-        let seconds = timing.probeSeconds
+        // Longer while the path is the relay: every probe of a path in use
+        // crosses the same two legs as the dial's.
+        let seconds = timing.probeBound(
+            relayOffered: session.offer.relay != nil, selected: connection.selectedPath
+        )
         // Fixed at the deadline of the lease in force now. It is asked
         // where each of the probe's actions starts, which is after this
         // task was scheduled and after its own awaits. A newer answer does
@@ -2349,7 +2483,9 @@ final class DirectIrohTransport {
         guard let session else {
             return nil
         }
-        // However the path ends, nothing reads ahead on it any more.
+        // However the path ends, nothing reads ahead on it any more, and
+        // a row that waited for the yes is reported without one.
+        reportAheadReturn(yesAt: nil)
         readAhead.ended()
         aheadTimer?.cancel()
         aheadTimer = nil
@@ -2751,14 +2887,15 @@ final class DirectRendezvousWebViewSource {
             // around its listener, by cause.
             let publicFaults = DirectPublicFaults.shared.pending
             let fallbacks = DirectRouteFallbacks.shared.pending
-            // Completed foreground-return visits are best effort and attempted
-            // at most once: atomically claimed before suspension so an
-            // overlapping replacement fetch cannot duplicate them and a failed
-            // or cancelled fetch never reattaches them.
-            let returns = DirectPathUse.shared.takePendingReturns(for: scope)
+            // Completed foreground-return visits wait for the answer like
+            // the rest: a request that fails or is broken off by the next
+            // background reports them again with the next.
+            let returns = DirectPathUse.shared.pendingReturns(for: scope)
             let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
             // And why dials ended without a link, by one fixed word each.
             let dialFaults = DirectDialFaults.shared.pending
+            // And why requests like this one ended without an accepted answer.
+            let requestFaults = DirectRequestFaults.shared.pending
             // And what the returns on a path from memory consisted of.
             let memoryReturns = DirectMemoryReturns.shared.pending
             // A lasting admission is asked for with the App's kept key only.
@@ -2772,6 +2909,7 @@ final class DirectRendezvousWebViewSource {
                 clientEndpointID: clientEndpointID,
                 lasting: lasting,
                 dialFaults: dialFaults.map(\.json),
+                requestFaults: requestFaults.map(\.json),
                 memoryReturns: memoryReturns.map(\.json),
                 listenerFaults: faults,
                 slowStoreRemovalsMs: removals.map(\.milliseconds),
@@ -2781,7 +2919,7 @@ final class DirectRendezvousWebViewSource {
                 publicFaults: publicFaults.map(\.json),
                 routeFallbacks: fallbacks.map(\.json),
                 pathGuard: pathGuard.json,
-                returns: returns,
+                returns: returns.map(\.json),
                 turnCard: turnCard
             )
             self?.faultReport.answered(faults)
@@ -2792,7 +2930,9 @@ final class DirectRendezvousWebViewSource {
             DirectPathUse.shared.answered(use)
             DirectPathUse.shared.answered(handovers)
             DirectPathUse.shared.answered(pathGuard)
+            DirectPathUse.shared.answered(returns: returns)
             DirectDialFaults.shared.answered(dialFaults)
+            DirectRequestFaults.shared.answered(requestFaults)
             DirectMemoryReturns.shared.answered(memoryReturns)
             return answer
         }

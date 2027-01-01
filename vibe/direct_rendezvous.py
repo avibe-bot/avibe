@@ -293,6 +293,14 @@ def _return_fields(row: Any) -> dict[str, int | str] | None:
     fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
     lack = row.get("lack")
     fields["lack"] = f" lack={lack}" if isinstance(lack, str) and lack in _RETURN_LACKS else ""
+    # Optional: how many of the page's connections waited at the App's port for
+    # the remembered path of this return, and the longest wait. A row without
+    # them, or with anything but two such numbers, is logged without them.
+    waited, wait_ms = row.get("waited"), row.get("wait_ms")
+    fields["waited"] = (
+        f" waited={waited} wait_ms={wait_ms}"
+        if type(waited) is int and 1 <= waited <= 99 and type(wait_ms) is int and 0 <= wait_ms <= 600000 else ""
+    )
     return fields
 
 
@@ -312,7 +320,7 @@ def log_returns(entries: Any) -> None:
             "direct return age_s=%(age_s)d bg=%(bg)s off_ms=%(off_ms)d bind_ms=%(bind_ms)d on_ms=%(on_ms)d"
             " select_ms=%(select_ms)d usable_ms=%(usable_ms)d pref_ms=%(pref_ms)d release_ms=%(release_ms)d"
             " reason=%(reason)s old_public=%(old_public)d connect_ms=%(connect_ms)d backend=%(backend)s"
-            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios%(lack)s",
+            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios%(lack)s%(waited)s",
             fields,
         )
     if dropped:

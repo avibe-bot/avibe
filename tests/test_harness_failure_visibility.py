@@ -14432,7 +14432,7 @@ def test_an_ownerless_failed_command_fire_delivers_only_a_workspace_summary(
 def test_a_successful_command_fire_notifies_nowhere(tmp_path: Path, monkeypatch) -> None:
     """SCT-002 — silent success is the contract, not an omission.
 
-    ``--on-failure none`` is cron parity: a command task that succeeds is visible in
+    As with cron a command task that succeeds is visible in
     ``vibe task show`` (``last_exit_code``) and ``vibe runs show`` (stdout) and NOWHERE
     else. So the guard is two-sided — nothing is owed, and the drain sends nothing —
     because a success notification would turn every minute-ly command task into a

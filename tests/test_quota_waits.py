@@ -208,7 +208,10 @@ def test_cron_fence_survives_pid_delivery_and_restart_and_records_due_once(store
         assert [tick["due_at"] for tick in ticks] == ["2026-11-29T12:01:00+00:00", "2026-11-29T12:02:00+00:00"]
         assert all(tick["cron"] == "* * * * *" and tick["generation"] for tick in ticks)
         conn.execute(agent_runs.update().where(agent_runs.c.id == "first").values(delivery_id=inputs[0]["id"]))
-    assert _fire(restarted, "daily", "follower")
+    # Accepted, but it only waits for an engine that does not start: a night of ticks would all run once it does.
+    assert _fire(restarted, "daily", "resting", cron_due_at="2026-11-29T12:03:00Z", resting_sessions=[SID]) is None
+    assert restarted.get_run("first")["metadata"]["quota_skipped_ticks"]["count"] == 3
+    assert _fire(restarted, "daily", "follower", resting_sessions=["another-session"])
     assert _fire(restarted, "daily", "extra") is None
     restarted.engine.dispose()
 
