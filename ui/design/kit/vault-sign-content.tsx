@@ -56,7 +56,7 @@ export function VaultSignContentCard({ name, session, reason, scheme, addresses,
             <span className="text-[13px] text-foreground">{t('vaults.approval.messageBytes', { count: signs.bytes })}</span>
             <Copy className="size-3.5 shrink-0 text-muted" />
             <Badge variant="secondary">{scheme}</Badge>
-            <span className="w-full text-[12px] leading-snug text-muted">{draft('签之前，安全窗口会先告诉你这是什么。', 'Before anything is signed, the secure window tells you what this is.')}</span>
+            <span className="w-full text-[12px] leading-snug text-muted">{draft('点「签名」以后，先在安全窗口里看内容，再决定签不签。', 'After "Sign" you see the content in the secure window first, and decide there.')}</span>
           </DetailRow>
         ) : (
           <DetailRow label={t('vaults.approval.digest')}>
