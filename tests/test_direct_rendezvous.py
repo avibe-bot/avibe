@@ -1412,7 +1412,7 @@ async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_
     await _arrival("POST")
     await _arrival("PUT")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=180 asked_before_open_ms=-1 "
-                       "yes_before_write_ms=80 before_yes=no"]
+                       "word=yes word_before_write_ms=80 before_yes=no"]
 
 
 async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(first_write, instance):
@@ -1437,10 +1437,40 @@ async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(f
     await _arrival("POST")
     assert lines() == [
         "direct first_write client=desktop link=asked after_open_ms=0 asked_before_open_ms=200 "
-        "yes_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na",
         "direct first_write client=web link=memory after_open_ms=5 asked_before_open_ms=30000 "
-        "yes_before_write_ms=-1 before_yes=yes",
+        "word=none word_before_write_ms=-1 before_yes=yes",
     ]
+
+
+@pytest.mark.parametrize(("route", "word"), [
+    ("public", "word=answer word_before_write_ms=20 before_yes=no"),
+    ("direct", "word=none word_before_write_ms=-1 before_yes=yes"),
+    ("yes-first", "word=yes word_before_write_ms=30 before_yes=no"),
+    ("answer-first", "word=answer word_before_write_ms=20 before_yes=no"),
+    ("other-peer", "word=none word_before_write_ms=-1 before_yes=yes"),
+])
+def test_first_write_uses_the_first_public_word_for_the_open_link(first_write, instance, monkeypatch, route, word):
+    from vibe import ui_compat
+
+    config, rv = instance
+    _, clock, lines = first_write
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    clock.now = 10
+    if route == "yes-first":
+        assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 20
+    with monkeypatch.context() as patch:
+        if route == "direct":
+            patch.setattr(ui_compat.CompatRequest, "direct_ingress", property(lambda self: {"peer": CLIENT_ENDPOINT}))
+        peer = "d" * 64 if route == "other-peer" else CLIENT_ENDPOINT
+        assert _post(_signed_in(config), _body(peer)).get_json()["status"] == "ready"
+    clock.now = 30
+    if route == "answer-first":
+        assert _confirm(app.test_client()).get_json() == {"current": True}
+    clock.now = 40
+    rv.note_write(CLIENT_ENDPOINT, "ios")
+    assert lines() == ["direct first_write client=ios link=memory after_open_ms=40 asked_before_open_ms=-1 " + word]
 
 
 def test_first_write_counts_a_yes_before_open_but_not_a_renewal_or_a_later_offer(first_write):
@@ -1460,7 +1490,7 @@ def test_first_write_counts_a_yes_before_open_but_not_a_renewal_or_a_later_offer
     _ask(rv)
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=10 asked_before_open_ms=70 "
-                       "yes_before_write_ms=60 before_yes=no"]
+                       "word=yes word_before_write_ms=60 before_yes=no"]
 
 
 def test_first_write_consumes_ambiguous_links_together_and_forgets_closed_links(first_write):
@@ -1481,9 +1511,9 @@ def test_first_write_consumes_ambiguous_links_together_and_forgets_closed_links(
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == [
         "direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
-        "yes_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na",
         "direct first_write client=ios link=asked after_open_ms=0 asked_before_open_ms=2 "
-        "yes_before_write_ms=-1 before_yes=na",
+        "word=none word_before_write_ms=-1 before_yes=na",
     ]
 
 
@@ -1496,7 +1526,7 @@ def test_first_write_without_a_close_counts_only_a_recent_offer_and_yeses_since_
     rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
     rv.note_write(CLIENT_ENDPOINT, "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=300001 "
-                       "yes_before_write_ms=-1 before_yes=yes"]
+                       "word=none word_before_write_ms=-1 before_yes=yes"]
 
 
 async def test_a_failed_first_write_diagnostic_changes_no_answer(first_write, monkeypatch):
@@ -1521,7 +1551,7 @@ def test_first_write_never_treats_eviction_as_proof_of_memory(first_write):
     assert not lines()
     rv.note_write(f"{1:064x}", "ios")
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=0 asked_before_open_ms=-1 "
-                       "yes_before_write_ms=-1 before_yes=yes"]
+                       "word=none word_before_write_ms=-1 before_yes=yes"]
     rv.clear_paths()
     for i in range(257):
         _offer(rv, f"{i:064x}")
@@ -1529,7 +1559,7 @@ def test_first_write_never_treats_eviction_as_proof_of_memory(first_write):
     rv.observe_path("0" * 64, 1, 100, "open", None)
     rv.note_write("0" * 64, "ios")
     assert lines()[1:] == ["direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 "
-                           "yes_before_write_ms=-1 before_yes=na"]
+                           "word=none word_before_write_ms=-1 before_yes=na"]
 
 
 def test_a_ready_answer_names_the_sign_in_by_an_opaque_tag(instance):

@@ -10178,6 +10178,7 @@ def direct_rendezvous():
             except (OSError, SQLAlchemyError):
                 pass  # Optional diagnostic; don't deny an otherwise valid offer.
         result = rendezvous_state.rendezvous.offer(
+            direct_ingress=_is_direct_ingress_request(),
             session=registered_session, session_kind=session_kind,
             # Asked for by the App that keeps its transport key (the contract's
             # "Lasting admission"). The identity is what its renewal will ask about.
