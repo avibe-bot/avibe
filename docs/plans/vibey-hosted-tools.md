@@ -742,7 +742,8 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
     as search services ([`web-search-services.md`](web-search-services.md) §4).
 - **OpenAI is asked for the pages' text here** (`include: web_search_call.results`, on API keys; never in a chat's own
   request, where a provider that refuses the value would refuse every turn). A cited page carries what was said of it
-  and its first 500 characters, the first five others theirs. With neither marks nor text, the answer's own words stay.
+  and its first 500 characters; the others keep title and address, for an older page beside the right answer has made
+  GPT take the answer back. Where nothing is marked, the answer's own words stay.
 - **The result is the canonical record** (v1's rules, unchanged): a `HostedRecord` with `sources[]` in the
   executor's order, a snippet from the answer text each citation covers (Anthropic keeps `cited_text`), X search
   listing the cited posts, and the `ProxyExecution` naming the executor Source, model and billing. Every outcome of

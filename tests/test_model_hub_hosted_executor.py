@@ -1618,9 +1618,8 @@ def test_an_excerpt_is_the_answer_text_its_citation_belongs_to(text, markers, sn
 _PAGE = "\ue200cite\ue202turn1search0\ue201 [wordlim: 200] Published: last week; Crawled: today; Rust 1.101.0 is out.\n\nIt stabilizes   async closures. " + "More. " * 200
 
 
-@pytest.mark.parametrize("marked", [True, False])
-@pytest.mark.parametrize("given", [True, False])
-def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given):
+@pytest.mark.parametrize("marked,given,answered", [(True, True, True), (True, False, True), (False, True, True), (False, False, True), (False, True, False)])
+def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given, answered):
     """Seen: an answer without citation marks left one address and the status "completed", and GPT said it had found nothing."""
     from core.handlers.model_hub.hosted_executor import ResponsesReadout, responses_result
 
@@ -1630,19 +1629,18 @@ def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given
     if given:
         call["results"] = [{"type": "text_result", "url": url, "title": f"Page {n}", "snippet": _PAGE} for n, url in enumerate(urls)]
     notes = [{"type": "url_citation", "url": urls[6], "title": "Page 6", "start_index": len(text) - 1, "end_index": len(text)}] if marked else []
-    message = {"type": "message", "content": [{"type": "output_text", "text": text, "annotations": notes}]}
+    message = {"type": "message", "content": [{"type": "output_text", "text": text if answered else "", "annotations": notes}]}
     record = responses_result("web_search", ResponsesReadout(response={"status": "completed"}, items=[call, message]), lambda key, **_: key).record
     sources = record["sources"]
     assert record["status"] == "completed" and sorted(source["url"] for source in sources) == urls
     told = {source["url"]: source.get("snippet", "") for source in sources}
     assert "1.101.0" in told[sources[0]["url"]] and not any("\ue200" in each or "wordlim" in each for each in told.values())
-    if given:  # The cited page first, with what was said of it and its own beginning; then five pages with theirs.
-        page = "Published: last week; Rust 1.101.0 is out. It stabilizes async closures. More."
+    assert sum(bool(each) for each in told.values()) == (1 if answered else 5)
+    page = "Published: last week; Rust 1.101.0 is out. It stabilizes async closures. More."
+    if marked:  # What was said of the page, and how it begins.
+        assert sources[0]["url"] == urls[6] and told[urls[6]].startswith("The newest stable version is 1.101.0" + (" … " + page if given else ""))
+    if not answered:
         assert told[urls[0]].startswith(page) and len(told[urls[0]]) == 500
-        assert sum(bool(each) for each in told.values()) == (6 if marked else 5)
-        assert not marked or (sources[0]["url"] == urls[6] and told[urls[6]].startswith("The newest stable version is 1.101.0 … " + page))
-    else:
-        assert sum(bool(each) for each in told.values()) == 1
 
 
 @pytest.mark.parametrize("kind,asked", [("api_key", True), ("subscription", False)])

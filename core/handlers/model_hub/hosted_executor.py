@@ -382,17 +382,19 @@ def _responses_record(tool: str, readout: ResponsesReadout, say: Say, failed: Fa
         sources = _merge_sources(cited)
     else:
         pages = _call_results(calls)
-        texts_of = {page["url"]: page["snippet"] for page in pages if "snippet" in page}
+        begins = {page["url"]: page.pop("snippet") for page in pages if "snippet" in page}
         for source in cited:  # What was said of a page, and how the page itself begins: the next question is often about it.
-            if text := texts_of.get(source["url"]):
+            if text := begins.get(source["url"]):
                 source["snippet"] = f"{source['snippet']} … {text}" if source.get("snippet") else text
-        for page in pages[_PAGES_WITH_TEXT:]:
-            page.pop("snippet", None)
+        # The others keep title and address. An older page beside the right answer has made GPT take the answer back.
         sources = _merge_sources(cited, pages, _call_sources(calls))
-        if sources and not any(source.get("snippet") for source in sources):
-            # Neither marked nor given: without the answer's own words nothing of what was found would be kept.
+        if sources and not any(source.get("snippet") for source in sources):  # Nothing was marked.
             if said := " ".join(" ".join(part["text"] for part in texts).split()):
                 sources[0]["snippet"] = f"(The whole search, not this page alone:) {said[:2 * _SNIPPET_CHARS]}"
+            else:
+                for source in sources[:_PAGES_WITH_TEXT]:
+                    if text := begins.get(source["url"]):
+                        source["snippet"] = text
     if failed is not None:
         return ExecutorResult(failed_record(failed, sources))
     if any(call.get("status") == "failed" for call in calls):
