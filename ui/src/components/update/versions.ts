@@ -164,6 +164,32 @@ export function isProgramLayerOffered({
   return layerBeatsAppOffer(readyVersion, appAvailableVersion);
 }
 
+/** What both readings of a desktop-relayed snapshot (`modelFromDesktopRelay`, `relayAppOfferState`) start from. */
+export function relayRequestFacts(info: UpdateSnapshot) {
+  const latest = info.latest ? normalizeVersion(info.latest) : null;
+  const request = info.remote_request;
+  const settled = remoteRequestSettled(request, appVersionOf(info));
+  const completedTarget = request?.phase === 'completed'
+    && settled
+    && latest === normalizeVersion(request.target);
+  const hasUpdate = info.has_update && Boolean(latest) && !completedTarget;
+  // A settled request stops describing the host once a later check has spoken,
+  // or once the host offers a different release than the one it installed.
+  const superseded = Boolean(request && settled && (
+    (info.checked_at && Date.parse(info.checked_at) > Date.parse(request.updated_at))
+    || (request.phase === 'completed' && hasUpdate && latest !== normalizeVersion(request.target))
+  ));
+  // A check or a setting change asked of the host, until a later check speaks for it.
+  const control = info.control_request;
+  const controlSettled = Boolean(control && control.phase !== 'checking'
+    && !(info.checked_at && Date.parse(info.checked_at) > Date.parse(control.updated_at)));
+  // Turning automatic updates on or off checks nothing; a check, or a channel change, does.
+  const controlChecks = control?.phase === 'checking' && control.action !== 'auto_update';
+  // The relay reports any live request as `checking`; an automatic-updates change is not a check.
+  const hostChecks = info.phase === 'checking' && !(control?.phase === 'checking' && control.action === 'auto_update');
+  return { latest, request, settled, hasUpdate, superseded, control, controlSettled, controlChecks, hostChecks };
+}
+
 /** Summarizes the desktop-relay app-update state so VersionBadge makes the exact same offer decision
  *  as `modelFromDesktopRelay` without eagerly importing `updatePanelModel.ts` on the first screen.
  *  The parity table test in `updatePanelModel.test.ts` holds this helper in lockstep with `modelFromDesktopRelay`. */
@@ -178,26 +204,12 @@ export function relayAppOfferState(
     migrating?: boolean;
   },
 ): { appInstallActive: boolean; appUpdateFailed: boolean; appAvailableVersion: string | null } {
-  const latest = info.latest ? normalizeVersion(info.latest) : null;
-  const appCurrent = appVersionOf(info);
-  const request = info.remote_request;
-  const settled = remoteRequestSettled(request, appCurrent);
-  const completedTarget = request?.phase === 'completed'
-    && settled
-    && latest === normalizeVersion(request.target);
-  const hasUpdate = info.has_update && Boolean(latest) && !completedTarget;
-  const superseded = Boolean(request && settled && (
-    (info.checked_at && Date.parse(info.checked_at) > Date.parse(request.updated_at))
-    || (request.phase === 'completed' && hasUpdate && latest !== normalizeVersion(request.target))
-  ));
-  const control = info.control_request;
-  const controlSettled = control && control.phase !== 'checking'
-    && !(info.checked_at && Date.parse(info.checked_at) > Date.parse(control.updated_at));
-  const controlChecks = control?.phase === 'checking' && control.action !== 'auto_update';
-  const hostChecks = info.phase === 'checking' && !(control?.phase === 'checking' && control.action === 'auto_update');
+  const {
+    latest, request, settled, hasUpdate, superseded, control, controlSettled, controlChecks, hostChecks,
+  } = relayRequestFacts(info);
   const controlKind: 'checking' | 'check-failed' | 'update-failed' | null = controlChecks || hostChecks
     ? 'checking'
-    : controlSettled && (control.phase === 'failed' || control.phase === 'expired')
+    : controlSettled && control && (control.phase === 'failed' || control.phase === 'expired')
       ? control.error_code === 'update_in_progress'
         ? 'update-failed'
         : control.action === 'check' ? 'check-failed' : 'update-failed'
