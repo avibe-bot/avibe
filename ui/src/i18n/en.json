@@ -10215,6 +10215,7 @@
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
         "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If you cannot reach that computer: clear this computer's binding, turn on remote access again here and choose to use an address you already have. The people with access keep it.",
         "bindingChanged": "This computer's binding has just changed. Nothing more was done here.",
+        "agentOpened": "Nothing changed. An Agent opened this window, so Avibe cannot tell that it is you. Quit this browser or app completely, open it yourself and try again. Or open a terminal yourself and run vibe remote login.",
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
@@ -10772,6 +10773,7 @@
       "unbinding": "Unbinding. This continues by itself.",
       "done": "This computer is unbound",
       "notChanged": "Not unbound. Nothing changed. avibe.bot does not allow unbinding this Avibe here; the remote access switch is back as it was before.",
+      "agentOpened": "Not unbound. Nothing changed. An Agent opened this window, so Avibe cannot tell that it is you. Quit this browser or app completely, open it yourself and try again.",
       "thatComputer": "the computer running Avibe"
     },
     "guard": {

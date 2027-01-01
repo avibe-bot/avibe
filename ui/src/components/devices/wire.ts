@@ -411,7 +411,7 @@ export function tunnelFromStatus(status: RemoteAccessStatus | null, now: number 
 const CLAIM_CODES = new Set([
   'link_required', 'expired', 'declined', 'pairing_recovery_required', 'fresh_claim_required', 'name_taken',
   'binding_unavailable', 'paired_installation_loopback_required', 'active_pairing_recent', 'local_binding_changed',
-  'invalid_return',
+  'invalid_return', 'agent_opened_this',
 ]);
 
 /** A claim's local outcome name (never the hosted user code) as what the page says. */
@@ -615,7 +615,7 @@ export function addressFromWire(raw: unknown): AddressState | null {
 const REBIND_CODES = new Set([
   'active_pairing_recent', 'binding_unavailable', 'issuer_replay_refused', 'expired', 'declined',
   'local_binding_changed', 'operation_in_progress', 'claim_in_progress', 'confirmation_expired', 'invalid_return',
-  'other_avibe',
+  'other_avibe', 'agent_opened_this',
 ]);
 
 const SIGN_IN_ENDED = new Set(['bound', 'declined', 'error']);

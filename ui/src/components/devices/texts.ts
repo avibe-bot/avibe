@@ -21,6 +21,7 @@ const problemKeys = {
   paired_installation_loopback_required: 'devices.claim.problem.loopbackRequired',
   active_pairing_recent: 'devices.claim.problem.activeElsewhere',
   local_binding_changed: 'devices.claim.problem.bindingChanged',
+  agent_opened_this: 'devices.claim.problem.agentOpened',
   claim_in_progress: 'devices.claim.problem.inProgress',
 } as const satisfies Record<Exclude<ClaimProblem['code'], 'rate_limited' | 'unknown' | 'other_account'>, TranslationKey>;
 
