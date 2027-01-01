@@ -3091,6 +3091,8 @@ final class DirectIrohTransportTests: XCTestCase {
         private(set) var signIns: [String] = []
         /// What the returns on a path from memory consisted of.
         private(set) var returns: [DirectMemoryReturn] = []
+        /// The requests that ended without an accepted answer: word and what stood.
+        private(set) var requestFaults: [String] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3120,7 +3122,10 @@ final class DirectIrohTransportTests: XCTestCase {
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
                 signInAsked: { [unowned self] _ in self.signIns.append("asked") },
                 returned: { [unowned self] in self.returns.append($0) },
-                clean: { [unowned self] _ in self.isClean }
+                clean: { [unowned self] _ in self.isClean },
+                requestFault: { [unowned self] fault, standing in
+                    self.requestFaults.append("\(fault.rawValue) \(standing.rawValue)")
+                }
             )
         }
 
@@ -3601,6 +3606,42 @@ final class DirectIrohTransportTests: XCTestCase {
         harness.rendezvous.held[0].resolve(lastingAnswer)
         try await eventually("the answer is dialled") { next.dials.count == 1 }
         XCTAssertEqual(harness.reports, [])
+    }
+
+    /// Every request that ends without an accepted answer is counted by one
+    /// fixed word and by what stood then: which wait follows depends on both.
+    func testARequestThatEndsWithoutAnAcceptedAnswerIsCountedByWordAndWhatStood() async throws {
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.rendezvous.fail(DirectRendezvousFetchError.pageNotReady)
+        harness.select()
+        try await eventually("the page is asked again soon") { harness.scheduler.pending == [0.5] }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(0.5))
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        XCTAssertEqual(memory.requestFaults, ["page_not_ready none"])
+
+        // While the dial is under way.
+        harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 503))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the failed refresh is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial"]
+        }
+
+        // While the path stands: an answer for another instance is not accepted.
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        harness.rendezvous.answer(
+            DirectIrohFixtures.ready(client: Memory.kept.endpointID, instanceID: "inst_2")
+        )
+        XCTAssertTrue(harness.scheduler.fire(15))
+        try await eventually("the answer that was not accepted is counted") {
+            memory.requestFaults == ["page_not_ready none", "refused dial", "rejected path"]
+        }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
     }
 
     func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {

@@ -83,6 +83,8 @@ struct DirectIrohMemory {
     /// sign-in the public name last gave: only then may a path carry reads
     /// ahead of the yes (`DirectReadAhead`).
     var clean: @MainActor (DirectIrohSelection) -> Bool = { _ in false }
+    /// A rendezvous request ended without an accepted answer.
+    var requestFault: @MainActor (DirectRequestFault, DirectRequestStanding) -> Void = { _, _ in }
 }
 
 /// The tags one direct stream is opened under.
@@ -1695,27 +1697,21 @@ final class DirectIrohTransport {
     }
 
     private func fetchDidFail(_ error: Error, byPublicName: Bool = false) {
+        // A fixed word for every way a request ends without an accepted
+        // answer, and whether a path or a dial stood: which wait follows
+        // depends on both. Counted for the instance's log as well.
+        let word = Self.requestFault(for: error)
+        let standing: DirectRequestStanding = session != nil ? .path : dialStamp != nil ? .dial : .nothing
         if let rejection = error as? DirectRendezvousRejection {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
             )
         } else {
-            // A fixed word for every other way a request ends without an
-            // answer, and whether a path or a dial stood: which wait follows
-            // depends on it.
-            let word: String
-            if let failure = error as? DirectRendezvousFetchError {
-                word = String(describing: failure)
-            } else if let failure = error as? DirectIrohError {
-                word = String(describing: failure)
-            } else {
-                word = "other"
-            }
-            let standing = session != nil ? "path" : dialStamp != nil ? "dial" : "none"
             Self.logger.info(
-                "Direct transport: rendezvous request failed: \(word, privacy: .public) with \(standing, privacy: .public)"
+                "Direct transport: rendezvous request failed: \(word.rawValue, privacy: .public) with \(standing.rawValue, privacy: .public)"
             )
         }
+        memory?.requestFault(word, standing)
         if case .refused(let status)? = error as? DirectRendezvousFetchError, status == 401, let selection {
             // The instance asks for a sign-in: what was remembered belonged
             // to the one that is over, and so did a path dialled from it or
@@ -1757,6 +1753,40 @@ final class DirectIrohTransport {
             return
         }
         scheduleRetry()
+    }
+
+    /// The fixed word for how a rendezvous request ended without an
+    /// accepted answer.
+    private static func requestFault(for error: Error) -> DirectRequestFault {
+        if error is DirectRendezvousRejection {
+            return .rejected
+        }
+        if error is CancellationError {
+            return .cancelled
+        }
+        if case .refused(let status)? = error as? DirectRendezvousFetchError {
+            return status == 401 ? .refused401 : status == 403 ? .refused403 : .refused
+        }
+        switch error as? DirectRendezvousFetchError {
+        case .pageNotReady:
+            return .pageNotReady
+        case .controlled:
+            return .controlled
+        case .failed:
+            return .failed
+        default:
+            break
+        }
+        switch error as? DirectIrohError {
+        case .timedOut:
+            return .timedOut
+        case .cancelled:
+            return .cancelled
+        case .stale:
+            return .stale
+        default:
+            return .other
+        }
     }
 
     private func scheduleRetry() {
@@ -2762,6 +2792,8 @@ final class DirectRendezvousWebViewSource {
             let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
             // And why dials ended without a link, by one fixed word each.
             let dialFaults = DirectDialFaults.shared.pending
+            // And why requests like this one ended without an accepted answer.
+            let requestFaults = DirectRequestFaults.shared.pending
             // And what the returns on a path from memory consisted of.
             let memoryReturns = DirectMemoryReturns.shared.pending
             // A lasting admission is asked for with the App's kept key only.
@@ -2775,6 +2807,7 @@ final class DirectRendezvousWebViewSource {
                 clientEndpointID: clientEndpointID,
                 lasting: lasting,
                 dialFaults: dialFaults.map(\.json),
+                requestFaults: requestFaults.map(\.json),
                 memoryReturns: memoryReturns.map(\.json),
                 listenerFaults: faults,
                 slowStoreRemovalsMs: removals.map(\.milliseconds),
@@ -2797,6 +2830,7 @@ final class DirectRendezvousWebViewSource {
             DirectPathUse.shared.answered(pathGuard)
             DirectPathUse.shared.answered(returns: returns)
             DirectDialFaults.shared.answered(dialFaults)
+            DirectRequestFaults.shared.answered(requestFaults)
             DirectMemoryReturns.shared.answered(memoryReturns)
             return answer
         }
