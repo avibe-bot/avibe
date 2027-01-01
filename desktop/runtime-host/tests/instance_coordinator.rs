@@ -5578,6 +5578,49 @@ async fn an_end_after_a_failed_opening_and_its_retry_is_followed() {
     assert!(f.http.replies.lock().unwrap().is_empty());
 }
 
+/// This computer's Runtime moving to another address, while the instance is
+/// being opened again, ends that try and not the recovery. Somebody's own
+/// choice in the same moment does end it.
+#[tokio::test(start_paused = true)]
+async fn only_somebodys_choice_ends_the_opening_again() {
+    for chosen in [false, true] {
+        let (f, session) = open_and_ended().await;
+        let (release, held) = oneshot::channel();
+        let entered = Arc::new(Notify::new());
+        f.http.replies.lock().unwrap().extend([
+            ("/api/mobile/session", ok(session.clone())),
+            ("/api/session", ended()),
+            ("/auth/login", Reply::Held(held, entered.clone())),
+        ]);
+        let (client, view) = (f.client.clone(), f.client.committed_view_generation().unwrap());
+        let opening = tokio::spawn(async move { client.open_again(view).await });
+        entered.notified().await;
+        if chosen {
+            assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+        } else {
+            f.http
+                .replies
+                .lock()
+                .unwrap()
+                .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+            f.client.local_origin(Some(
+                avibe_runtime_host::LoopbackOrigin::parse("http://127.0.0.1:1984").unwrap(),
+            ));
+        }
+        drop(release);
+        let result = opening.await.unwrap();
+        let local = f.client.state().connection.committed.is_local();
+        if chosen {
+            assert_eq!(result.unwrap_err().code, "stale_generation");
+            assert!(local && f.client.state().instance_switch.is_none());
+        } else {
+            result.unwrap();
+            assert!(!local);
+        }
+        assert!(f.http.replies.lock().unwrap().is_empty(), "chosen: {chosen}");
+    }
+}
+
 /// The view just opened can be refused before its own opening is finished. It
 /// is then told as such, and not opened once more; and an end that was noticed
 /// in an earlier view never leaves the one opened since.

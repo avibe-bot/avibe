@@ -2264,8 +2264,10 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     assert f["state"]()["instance_stores"] == 1
 
 
-@pytest.mark.parametrize("escape", ["cancel", "return_local"])
-def test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer(account_native, escape):
+@pytest.mark.parametrize("account_native", [{"shell": True, "lifecycle": True}], indirect=True)
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("escape", ["cancel", "return_local", None])
+def test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer(account_native, moved, escape):
     """AUTH-SETUP-176: nothing stands behind the list then. Whoever does not want
     to wait gets this computer's Workbench, never the ended page or an error."""
     f = account_native
@@ -2276,12 +2278,21 @@ def test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer(
     waiting = f["state"]()
     assert all(view["label"] != remote for view in waiting["views"])
     assert "view=instances" in active(f)["url"]
+    here = f["local_origin"]
+    if moved:
+        # This computer's Avibe comes up at another address meanwhile.
+        here = f["alternate_origin"]
+        local_lifecycle(f, "runtime_rebind", here)
+    if escape is None:
+        f["sign_in_release"].set()
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/")
+        return
     dispatch(f, {"type": escape})
-    eventually(f, lambda _: (active(f)["url"] or "").startswith(f["local_origin"]))
+    eventually(f, lambda _: (active(f)["url"] or "").startswith(here))
     f["sign_in_release"].set()
     time.sleep(2)
     settled = f["state"]()
-    assert (active(f)["url"] or "").startswith(f["local_origin"]), "they were taken away again"
+    assert (active(f)["url"] or "").startswith(here), "they were taken away again"
     assert settled["state"]["connection"]["committed"]["kind"] == "local"
     assert settled["state"]["account"]["status"] == "signed_in" and settled["credential_count"] == 1
     assert settled["instance_stores"] == 0 and len(settled["views"]) == 1

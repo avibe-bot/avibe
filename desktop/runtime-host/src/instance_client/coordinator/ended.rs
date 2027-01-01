@@ -91,7 +91,7 @@ impl Coordinator {
         operation.settle(self.view.settle_retired().await.err());
         // What could not be shown or written down on the way is told by the
         // opening that follows, if it stands in its way at all.
-        let (owner, _) = left?;
+        let (mut owner, _) = left?;
         if just_opened {
             self.switch_refused(owner, instance_id, name);
             return self.account_still_signed_in(owner).await;
@@ -107,14 +107,19 @@ impl Coordinator {
                 },
             };
             let error = self.request(request).await.error;
-            // Not admitted, and nobody chose anything else meanwhile: another
-            // step is just ending, or this computer's Runtime moved.
-            let waits = error
-                .as_ref()
-                .is_some_and(|error| matches!(error.code.as_str(), "busy" | "stale_generation"));
-            if waits && self.presentation_epoch(owner).is_ok() {
-                sleep(Duration::from_millis(200)).await;
-                continue;
+            if let Some("busy" | "stale_generation") = error.as_ref().map(|error| error.code.as_str()) {
+                // Not admitted: another step is just ending. Or admitted, which
+                // moves the generation by one, and then only this computer's
+                // Runtime moved. Anything else is somebody's own choice.
+                let admitted = epoch.value + 1;
+                if let Some(still) = [owner, admitted]
+                    .into_iter()
+                    .find(|owner| self.presentation_epoch(*owner).is_ok())
+                {
+                    owner = still;
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
             }
             return match error {
                 Some(error) => Err(error),
@@ -142,6 +147,7 @@ impl Coordinator {
                     return Err(error);
                 }
             }
+            self.presentation_epoch(owner)?;
         }
         Ok(())
     }

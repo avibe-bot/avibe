@@ -3258,6 +3258,12 @@ async fn follow_ended_sign_in(
         None => None,
     };
     let state = client.coordinator.state();
+    // Read after the state: while this view is still the last one opened, the
+    // state names its instance and account, or this computer. What was read
+    // from its page is never kept under another's name.
+    if client.coordinator.committed_view_generation() != Some(view) {
+        return Ok(());
+    }
     if let (ClientTarget::Remote { instance_id, .. }, Some(account)) =
         (state.connection.committed, state.account.identity)
     {
@@ -3292,18 +3298,25 @@ async fn follow_ended_sign_in(
     result
 }
 
+/// The page's own names for text not saved yet and for a message whose sending
+/// was not answered.
+const UNSENT: [&str; 2] = ["avibe.session-draft", "avibe.unacknowledged-send.v"];
+
 /// What the person typed and the instance has not stored yet, as the page keeps
 /// it: a browser still has it after the next sign-in, and the page saves it then
 /// (`ui/src/lib/sessionDraftLocalCache.ts`, `unacknowledgedSends.ts`). This
 /// view's store goes with it, so the next view is given these entries.
 async fn unsent_text(view: &Webview) -> Option<String> {
-    const READ: &str = "(() => { const kept = {}; \
-        for (const [key, value] of Object.entries(localStorage)) \
-            if (key.startsWith('avibe.session-draft') || key.startsWith('avibe.unacknowledged-send.v')) kept[key] = value; \
-        return JSON.stringify(kept); })()";
+    let read = format!(
+        "(() => {{ const kept = {{}}; \
+            for (const [key, value] of Object.entries(localStorage)) \
+                if ({}.some((prefix) => key.startsWith(prefix))) kept[key] = value; \
+            return JSON.stringify(kept); }})()",
+        serde_json::to_string(&UNSENT).ok()?
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Mutex::new(Some(tx));
-    view.eval_with_callback(READ, move |raw| {
+    view.eval_with_callback(read, move |raw| {
         if let Some(tx) = tx.lock().expect("unsent text").take() {
             let _ = tx.send(raw);
         }
@@ -3316,9 +3329,24 @@ async fn unsent_text(view: &Webview) -> Option<String> {
     unsent_entries(&serde_json::from_str::<String>(&raw).ok()?)
 }
 
-/// Strings by name and nothing else: this becomes part of a script.
+/// What was asked for and nothing else, whatever the page answers: this becomes
+/// part of a script that the next view reads at every load. An entry beyond the
+/// limit stays behind, the others go on.
 fn unsent_entries(kept: &str) -> Option<String> {
-    let kept: std::collections::BTreeMap<String, String> = serde_json::from_str(kept).ok()?;
+    const LIMIT: usize = 1024 * 1024;
+    if kept.len() > 8 * LIMIT {
+        return None;
+    }
+    let mut kept: std::collections::BTreeMap<String, String> = serde_json::from_str(kept).ok()?;
+    let mut size = 0;
+    kept.retain(|key, value| {
+        let asked = UNSENT.iter().any(|prefix| key.starts_with(prefix));
+        let fits = asked && size + key.len() + value.len() <= LIMIT;
+        if fits {
+            size += key.len() + value.len();
+        }
+        fits
+    });
     (!kept.is_empty()).then(|| serde_json::to_string(&kept).ok())?
 }
 
@@ -4066,6 +4094,23 @@ impl NativeView {
         } else {
             None
         };
+        // Nothing stood behind the page, as an ended sign-in leaves it: it leads
+        // back to what is built now.
+        let alone = if preserve_account {
+            let views = self.views.lock().expect("views");
+            views
+                .account
+                .as_ref()
+                .filter(|account| {
+                    views.runtime.is_none()
+                        && account.returning.is_none()
+                        && account.window == physical
+                        && account_view(&account.destination, &self.bundle) != Some("claim")
+                })
+                .map(|account| account.label.clone())
+        } else {
+            None
+        };
         loop {
             let epoch = self.presentation_epoch(owner)?;
             let result = async {
@@ -4097,6 +4142,11 @@ impl NativeView {
                             && runtime.window == physical
                             && account.returning.as_ref() == Some(receipt)
                     }) {
+                        account.returning = Some((runtime.label.clone(), runtime.document));
+                    }
+                }
+                if let (Some(label), Some(runtime)) = (&alone, &runtime) {
+                    if let Some(account) = views.account.as_mut().filter(|account| account.label == *label) {
                         account.returning = Some((runtime.label.clone(), runtime.document));
                     }
                 }
@@ -4143,6 +4193,10 @@ impl NativeView {
             }
         }
         if covered {
+            // It leads back to whatever is put behind it next (`replace_local`).
+            if let Some(list) = self.views.lock().expect("views").account.as_mut() {
+                list.returning = None;
+            }
             return Ok(());
         }
         self.list_missing.store(true, Ordering::SeqCst);
@@ -4155,19 +4209,15 @@ impl NativeView {
         let _windows = self.windows.lock().await;
         let client = self.app.state::<Client>();
         let owner = client.coordinator.presentation_owner();
-        {
+        // Never under `views`: a commit takes the coordinator's state first and
+        // `views` second (`committed`).
+        let local = client.coordinator.state().connection.committed.is_local();
+        let alone = {
             let views = self.views.lock().expect("views");
-            if views.runtime.is_some()
-                || views.account.is_none()
-                || !client.coordinator.state().connection.committed.is_local()
-            {
-                return Ok(());
-            }
-        }
-        self.replace_local(owner, true).await?;
-        let views = &mut *self.views.lock().expect("views");
-        if let (Some(account), Some(runtime)) = (views.account.as_mut(), views.runtime.as_ref()) {
-            account.returning = Some((runtime.label.clone(), runtime.document));
+            views.runtime.is_none() && views.account.is_some()
+        };
+        if local && alone {
+            self.replace_local(owner, true).await?;
         }
         Ok(())
     }
@@ -4694,6 +4744,20 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&entries).unwrap(),
             serde_json::from_str::<serde_json::Value>(kept).unwrap()
         );
+        // A page answers what it likes: other names and too much stay behind.
+        let others = r#"{"avibe.session-draft.v1.a":"x","avibe.boot-session":"y","":"z"}"#;
+        assert_eq!(
+            unsent_entries(others).as_deref(),
+            Some(r#"{"avibe.session-draft.v1.a":"x"}"#)
+        );
+        let much = serde_json::json!({
+            "avibe.session-draft.v1.a": "x".repeat(1024 * 1024), "avibe.session-draft.v1.b": "typed"
+        });
+        assert_eq!(
+            unsent_entries(&much.to_string()).as_deref(),
+            Some(r#"{"avibe.session-draft.v1.b":"typed"}"#)
+        );
+        assert_eq!(unsent_entries(&" ".repeat(9 * 1024 * 1024)), None);
         for nothing in ["{}", "", "null", "[]", r#"{"a":1}"#, r#"{"a":{"b":"c"}}"#] {
             assert_eq!(unsent_entries(nothing), None, "{nothing}");
         }
