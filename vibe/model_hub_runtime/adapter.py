@@ -2524,6 +2524,16 @@ class CLIProxyEngineAdapter:
                 changed=bool(install.get("changed")),
             )
 
+    def engine_start_was_cut_off(self) -> bool:
+        """Before the recovery: whether the last Avibe went away while it was starting or testing the engine."""
+        from vibe.model_hub_runtime.journal import JournalError
+
+        try:
+            value = self.lifecycle.journal.load() if self.lifecycle is not None else None
+        except JournalError:
+            return False
+        return value is not None and (value["pending"] is not None or value["preflight"] is not None)
+
     async def engine_locked(self) -> bool:
         """Whether the engine was given up: nothing but a person's Retry starts it again."""
         if self.lifecycle is None:

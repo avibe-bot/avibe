@@ -1303,8 +1303,11 @@ def test_an_engine_that_was_given_up_is_tried_again_ever_more_rarely(tmp_path, m
             }})
         raise _Gone() if down else EngineUnavailableError("models.engine.health_failed")
 
-    def avibe():
+    def avibe(after_a_try=False):
         owner = lifecycle.EngineLifecycle(first.manager, supervisor)
+        adapter = _adapter(tmp_path, monkeypatch, supervisor)
+        assert adapter.engine_start_was_cut_off() is after_a_try
+        supervisor.lifecycle = owner
         monkeypatch.setattr(owner, "_recover_preflight", lambda value: value.update(preflight=None))
         monkeypatch.setattr(owner, "preflight", comes_up if tested else lambda _generation: None)
         owner.recover()
@@ -1339,7 +1342,7 @@ def test_an_engine_that_was_given_up_is_tried_again_ever_more_rarely(tmp_path, m
             owner.activate(generation)
             owner.ensure_running()
         except _Gone:
-            owner = avibe()
+            owner = avibe(after_a_try=True)
         except EngineUnavailableError:
             pass
         assert owner.journal.load()["blocked"] in lifecycle.LOCKED
