@@ -7884,6 +7884,7 @@
       "retryHintAgentUnavailable": "The Agent can't run, so your input is kept. Use Continue on Vibey on the failure notice, or Send now once the Agent is back.",
       "waitingForModel": "Waiting for a model · {{count}}",
       "retryHintNoModel": "Connect a model, then send.",
+      "leftoverHint": "Work from before the restart is still running. Your message is handled when it ends. To not wait, press Stop.",
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",

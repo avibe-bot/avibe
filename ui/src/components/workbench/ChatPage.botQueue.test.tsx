@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
@@ -232,7 +232,7 @@ let mine: WorkbenchMessage;
 let watchResult: WorkbenchMessage;
 let heldInput: WorkbenchMessage;
 
-const mount = (queue: WorkbenchMessage[]) => {
+const mount = (queue: WorkbenchMessage[], turnState: SessionRuntimeState = running) => {
   mocks.api.getSessionBootstrap.mockResolvedValue({
     session: { id: SESSION, title: 'CSO', status: 'active', agent_name: 'cso', agent_backend: 'vibey', ...room.fields } as WorkbenchSession,
     capabilities: { can_chat: true },
@@ -242,11 +242,12 @@ const mount = (queue: WorkbenchMessage[]) => {
     messages: [],
     next_after_id: null,
     next_before_id: null,
-    turn_state: running,
+    turn_state: turnState,
     queued: queue,
     draft: { text: '', updated_at: null },
   });
   mocks.api.listSessionQueue.mockResolvedValue({ queued: queue });
+  mocks.api.getTurnState.mockResolvedValue(turnState);
   return render(
     <MemoryRouter initialEntries={[`/chat/${SESSION}`]}>
       <Routes>
@@ -423,5 +424,76 @@ inBothRooms('a Retry input in the queue strip', () => {
     await screen.findByText('my next step');
     expect(screen.getByText('Retried')).toBeTruthy();
     expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+  });
+});
+
+describe('pre-restart hold hint (leftover_since) in ChatPage', () => {
+  const flushMicrotasks = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(Date.parse('2027-01-01T02:00:00Z'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    enter(testRoom('main', BOT));
+    mine = queued('q1', 'user', 'my next step');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(document, 'visibilityState');
+  });
+
+  it.each([
+    { label: 'ordinary chat', asBot: false },
+    { label: "Bot's own chat", asBot: true },
+  ])('shows at 40 s and clears on queue.updated without reload even while backgrounded ($label)', async ({ asBot }) => {
+    mocks.bot = asBot ? bot(true) : null;
+    const heldTurn: SessionRuntimeState = { ...running, leftover_since: '2027-01-01T02:00:00Z' };
+    mount([mine], heldTurn);
+    await flushMicrotasks();
+
+    expect(screen.getByText('my next step')).toBeTruthy();
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(39_999); });
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByText('chat.queue.leftoverHint')).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+
+    // Background the page while the leftover ends and the same Turn keeps running (no turn.end).
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    mocks.api.getTurnState.mockResolvedValue(running);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [mine] });
+    act(() => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    await flushMicrotasks();
+
+    expect(screen.queryByText('chat.queue.leftoverHint')).toBeNull();
+    expect(screen.getByRole('button', { name: 'chat.queue.sendNow' })).toBeTruthy();
+  });
+
+  it('reveals the hint immediately when returning from background past 40 s', async () => {
+    mocks.bot = null;
+    const heldTurn: SessionRuntimeState = { ...running, leftover_since: '2027-01-01T02:00:00Z' };
+    mount([mine], heldTurn);
+    await flushMicrotasks();
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.setSystemTime(Date.parse('2027-01-01T02:00:45Z'));
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+
+    expect(screen.getByText('chat.queue.leftoverHint')).toBeTruthy();
   });
 });

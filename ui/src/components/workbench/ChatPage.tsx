@@ -3434,6 +3434,7 @@ export const ChatPage: React.FC = () => {
     visitRevisions,
     chatSurfaceVisible,
     canChat,
+    hasLeftoverHold: Boolean(runtimeState.leftover_since),
   });
 
   useEffect(() => {
@@ -3567,7 +3568,7 @@ export const ChatPage: React.FC = () => {
         // reading already in flight can't clear this freshly-started turn.
         if (isOurs(data.session_id)) {
           const cb = workbenchEventsCallbacksRef.current;
-          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [], leftover_since: undefined }));
           // Agent Activity: a new turn begins → bump the generation (fresh empty
           // buffer). Any stale rows from the previous turn become invisible by
           // construction and can never merge with the new turn's rows.
@@ -3584,7 +3585,7 @@ export const ChatPage: React.FC = () => {
           cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
-          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [], leftover_since: undefined }));
           workingSeededRef.current = false;
           turnKnownRef.current = true;
           workingRef.current = false;
@@ -3609,8 +3610,13 @@ export const ChatPage: React.FC = () => {
         }
       },
       onQueueUpdated: (data) => {
-        // The send-while-busy queue changed (enqueue / flush / per-item delete).
-        if (data.session_id === sessionIdRef.current || isOurs(data.session_id)) void workbenchEventsCallbacksRef.current.refreshQueue();
+        // The send-while-busy queue changed (enqueue / flush / per-item delete),
+        // or a pre-restart writer hold (`leftover_since`) changed without a turn.end.
+        if (data.session_id === sessionIdRef.current || isOurs(data.session_id)) {
+          const cb = workbenchEventsCallbacksRef.current;
+          void cb.refreshQueue();
+          if (cb.hasLeftoverHold || workingRef.current) void cb.syncTurnState();
+        }
       },
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
@@ -6908,6 +6914,7 @@ export const ChatPage: React.FC = () => {
             onSendNow={sendQueueNow}
             sendingNow={sendingQueueNow}
             botName={conversationBotName}
+            leftoverSince={runtimeState.leftover_since}
           />
         )}
         {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
