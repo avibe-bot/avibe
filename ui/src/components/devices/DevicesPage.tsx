@@ -35,7 +35,7 @@ import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, remoteDevices, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, GuardState, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute, WaitingAnswer,
+  AddKind, ClaimDone, ClaimProblem, DamagedSignInView, Device, DeviceActivity, DevicesConfirm, FunctionKind, GuardState, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute, WaitingAnswer,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
@@ -49,6 +49,8 @@ const REFRESH_MS = 30_000;
 const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
+/** Bound on holding the finishing spinner after damaged sign-in reaches `bound` while waiting for the first status read. */
+const DAMAGED_SIGN_IN_SETTLE_MS = 10_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
 const MemoDevicesPageView = memo(function MemoDevicesPageView({
   timeDisplayKey: _timeDisplayKey,
@@ -113,6 +115,22 @@ export function DevicesPage() {
   const [damagedResetBusy, setDamagedResetBusy] = useState(false);
   const damagedResetConfirmation = useRef<string | null>(null);
   const damagedResetAbort = useRef<AbortController | null>(null);
+  /** Holds the finishing spinner after damaged sign-in reports `bound` until the first post-bound status read settles. */
+  const [settlingDamagedSignIn, setSettlingDamagedSignIn] = useState(false);
+  const settlingDamagedSignInRef = useRef(false);
+  const settlingMinRead = useRef(0);
+  const settlingTimer = useRef<number | undefined>(undefined);
+  const credentialsDamagedRef = useLatestRef(credentialsDamaged);
+  const clearSettlingTimer = useCallback(() => {
+    if (settlingTimer.current !== undefined) {
+      window.clearTimeout(settlingTimer.current);
+      settlingTimer.current = undefined;
+    }
+  }, []);
+  useEffect(() => () => {
+    clearSettlingTimer();
+    settlingDamagedSignInRef.current = false;
+  }, [clearSettlingTimer]);
   const [healthReconnectNotice, setHealthReconnectNotice] = useState(
     () => (location.state as Record<string, unknown> | null)?.[HEALTH_RECONNECT_AFTER_SIGN_IN] === true,
   );
@@ -171,6 +189,8 @@ export function DevicesPage() {
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
+    let statusSettled = false;
+    let clearDamagedAfterStatus = false;
     if (localOwner) {
       const rebindPromise = api.rebind();
       void rebindPromise
@@ -187,12 +207,19 @@ export function DevicesPage() {
       void api.remoteCredentialsDamaged()
         .then((next) => {
           if (!current() || next === null) return;
-          setCredentialsDamaged(next);
           if (!next) {
+            // Never drop the damaged card before this load's status read settles (or while a post-bound
+            // settle is holding the finishing spinner), else stale `running: false` briefly flashes "off".
+            if (settlingDamagedSignInRef.current || (reads && !statusSettled)) {
+              clearDamagedAfterStatus = true;
+              return;
+            }
+            setCredentialsDamaged(false);
             setDamagedRebind(null);
             setDamagedOverviewMode('pending');
             return;
           }
+          setCredentialsDamaged(true);
           void rebindPromise
             .then((rebindState) => {
               if (!current()) return;
@@ -224,6 +251,7 @@ export function DevicesPage() {
       api.devices(language),
       reads ? api.status() : Promise.resolve(null),
     ]);
+    statusSettled = true;
     const read = remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean' ? remoteRead.value : null;
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
@@ -261,6 +289,18 @@ export function DevicesPage() {
       } else if (!closingFromAfar.current && !restrictingFromAfar.current) {
         setStatusRead('unknown');
       }
+    }
+    if (settlingDamagedSignInRef.current && mine >= settlingMinRead.current) {
+      clearSettlingTimer();
+      settlingDamagedSignInRef.current = false;
+      setSettlingDamagedSignIn(false);
+      setCredentialsDamaged(false);
+      setDamagedRebind(null);
+      setDamagedOverviewMode('pending');
+    } else if (clearDamagedAfterStatus) {
+      setCredentialsDamaged(false);
+      setDamagedRebind(null);
+      setDamagedOverviewMode('pending');
     }
     if (devices.status !== 'fulfilled') return result;
     // A device signed out lately is no longer listed: its sign-out receipt still has its name, so the
@@ -361,22 +401,38 @@ export function DevicesPage() {
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: load });
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
-  const damaged = localOwner && credentialsDamaged;
+  const damaged = localOwner && (credentialsDamaged || settlingDamagedSignIn);
   const connectorStopped = statusRead === 'known' && connectorConfirmedStopped(status);
   const refused = localOwner && bindingRejected && !damaged && connectorStopped;
   const connectorUnconfirmed = statusRead === 'known'
     && status !== null
     && !status.running
     && (connectorPresenceNotStopped(status) || (localOwner && bindingRejected && !damaged && !connectorStopped));
-  const damagedCanSignIn = damaged && damagedOverviewMode === 'signIn';
+  const damagedCanSignIn = damaged && !settlingDamagedSignIn && damagedOverviewMode === 'signIn';
   const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
     reportRemoteAuthorizationState('changed');
-    setCredentialsDamaged(false);
-    setDamagedRebind(null);
-    setDamagedOverviewMode('pending');
     if (healthReconnect) setHealthReconnectNotice(true);
+    if (credentialsDamagedRef.current) {
+      clearSettlingTimer();
+      settlingDamagedSignInRef.current = true;
+      settlingMinRead.current = readCount.current + 1;
+      setSettlingDamagedSignIn(true);
+      settlingTimer.current = window.setTimeout(() => {
+        settlingTimer.current = undefined;
+        if (!alive.current || !settlingDamagedSignInRef.current) return;
+        settlingDamagedSignInRef.current = false;
+        setSettlingDamagedSignIn(false);
+        setCredentialsDamaged(false);
+        setDamagedRebind(null);
+        setDamagedOverviewMode('pending');
+        setStatusRead('unknown');
+      }, DAMAGED_SIGN_IN_SETTLE_MS);
+    } else {
+      setDamagedRebind(null);
+      setDamagedOverviewMode('pending');
+    }
     void load();
-  }, [load]);
+  }, [clearSettlingTimer, credentialsDamagedRef, load]);
   const damagedSignIn = useDamagedSignIn({
     enabled: damagedCanSignIn,
     initialAttempt: damagedRebind?.attempt ?? null,
@@ -556,9 +612,10 @@ export function DevicesPage() {
     // Show the sign-in row only while sign-in is offered or a claim is actively running. If the
     // overview stops offering sign-in after a refusal, fall back to the Connection row with the
     // refusal sentence kept — never leave a ready-looking sign-in button that does nothing.
-    const showDamagedSignIn = damaged && (damagedCanSignIn || damagedSignIn.view.phase !== 'idle');
+    const showDamagedSignIn = damaged && (settlingDamagedSignIn || damagedCanSignIn || damagedSignIn.view.phase !== 'idle');
+    const activeDamagedSignIn: DamagedSignInView = settlingDamagedSignIn ? { phase: 'finishing' } : damagedSignIn.view;
     const damagedSignInProp = showDamagedSignIn
-      ? (damagedResetBusy ? { ...damagedSignIn.view, clearing: true } : damagedSignIn.view)
+      ? (damagedResetBusy ? { ...activeDamagedSignIn, clearing: true } : activeDamagedSignIn)
       : undefined;
     const fallbackRefusal = damaged && !showDamagedSignIn ? damagedSignIn.view.refusal : undefined;
     const damagedFlags = damaged
@@ -604,6 +661,7 @@ export function DevicesPage() {
     owner,
     refused,
     selfAccount,
+    settlingDamagedSignIn,
     startingStill,
     statusDirectOn,
     statusPaired,
