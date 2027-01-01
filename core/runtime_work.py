@@ -818,7 +818,7 @@ class RuntimeWorkSupervisor:
             registration = self._registrations.get(lane)
             if registration is not None and registration.live:
                 if reset_cursor:
-                    registration.rewind_requested = True
+                    self._look_from_the_beginning(registration)
                 if lane in _PAGE_DRIVEN:
                     # An occupied key is invisible to these scans. Retain a
                     # durable hint for it until its owner releases.

@@ -1433,7 +1433,8 @@ async def test_a_held_head_on_the_last_page_leaves_the_next_wake_a_full_scan(tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("waits_for", ["a model", "a provider"])
-async def test_many_waiting_chats_all_go_wherever_the_first_of_them_stands(monkeypatch, waits_for):
+@pytest.mark.parametrize("beside", ["nothing", "the clock", "hints"])
+async def test_many_waiting_chats_all_go_wherever_the_first_of_them_stands(monkeypatch, waits_for, beside):
     """HFR-518: seen with 150 chats: each look at one that could not go yet sent the lane back to its beginning, and so did
     the next deadline. Past about seventy it never reached the chat whose turn it was, and everybody stood still for good."""
     import asyncio
@@ -1448,7 +1449,7 @@ async def test_many_waiting_chats_all_go_wherever_the_first_of_them_stands(monke
     waiting, went, everybody = set(chats), [], asyncio.Event()
 
     class Manager:
-        controller = SimpleNamespace()
+        controller, behind_in_turn = SimpleNamespace(), set()
 
         def scan_runtime_delivery_recovery(self, *, limit, occupied, cursor=None, deferred_outage_ids=frozenset()):
             rows = [
@@ -1473,11 +1474,21 @@ async def test_many_waiting_chats_all_go_wherever_the_first_of_them_stands(monke
         release_to_its_model = recover_outage_head = _look
 
     manager = Manager()
-    supervisor = manager.controller.runtime_work_supervisor = RuntimeWorkSupervisor()
+    supervisor = manager.controller.runtime_work_supervisor = RuntimeWorkSupervisor(
+        **({"reconcile_interval": 0.02} if beside == "the clock" else {}))  # More often than one pass over all of them takes.
     supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(manager))
+
+    async def somebody_goes_on_writing():
+        while True:
+            supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+            await asyncio.sleep(0.02)
+
     await supervisor.activate()
+    hints = asyncio.create_task(somebody_goes_on_writing()) if beside == "hints" else None
     try:
         await asyncio.wait_for(everybody.wait(), 20)
     finally:
+        if hints is not None:
+            hints.cancel()
         await supervisor.stop()
     assert went[0] == chats[-1] and sorted(went) == chats
