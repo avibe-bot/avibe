@@ -2294,6 +2294,15 @@ final class DirectPathController {
             }
             adoptedPathIsUsable(for: target)
             return
+        case .peerBeganAgain:
+            // The link that was lost did not die of its path: the rise it
+            // made is taken back before the next link comes up.
+            probation.peerBeganAgain(
+                DirectProbationDefaultsStore.entry(accountID: target.runtime.account.id, host: target.authority.host),
+                now: probationClock.now(), wall: probationClock.wall()
+            )
+            storeProbation()
+            return
         case .pathChanged(let kind):
             // The connection moved between the relay and a direct address.
             // Nothing is closed; the page is told, so it can move its stream
