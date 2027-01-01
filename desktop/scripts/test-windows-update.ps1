@@ -640,6 +640,55 @@ try {
     Remove-Item -LiteralPath $aclExe -Force
     if (Test-Path -LiteralPath $aclExe) { throw 'ExecuteFile deny unexpectedly prevented deleting the file' }
 
+    # Prove Windows PowerShell 5.1 Authenticode check fails when inheriting PowerShell 7's
+    # PSModulePath (capturing the exact error text) and succeeds once PSModulePath is removed.
+    if ($isDisposableCiRunner) {
+        $pwshExe = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        if ($null -eq $pwshExe) { throw 'Expected pwsh.exe on GitHub-hosted windows-latest runner' }
+        $ps7ModulePath = (& $pwshExe.Source -NoProfile -NonInteractive -Command '$env:PSModulePath' | Out-String).Trim()
+        if ([string]::IsNullOrWhiteSpace($ps7ModulePath)) { throw 'Could not read PSModulePath from PowerShell 7' }
+        $winPs51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $checkScript = "`$ErrorActionPreference='Stop'; `$s=Get-AuthenticodeSignature -LiteralPath `$env:AVIBE_CHECK_PE; if (`$s.Status -ne 'Valid') { exit 2 }; exit 0"
+        $psiBad = [Diagnostics.ProcessStartInfo]::new($winPs51)
+        $psiBad.UseShellExecute = $false
+        $psiBad.RedirectStandardOutput = $true
+        $psiBad.RedirectStandardError = $true
+        $psiBad.Arguments = "-NoProfile -NonInteractive -Command `"$checkScript`""
+        $psiBad.EnvironmentVariables['AVIBE_CHECK_PE'] = $old
+        $psiBad.EnvironmentVariables['PSModulePath'] = $ps7ModulePath
+        $procBad = [Diagnostics.Process]::Start($psiBad)
+        $badOutTask = $procBad.StandardOutput.ReadToEndAsync()
+        $badErrTask = $procBad.StandardError.ReadToEndAsync()
+        $procBad.WaitForExit()
+        $badOut = $badOutTask.GetAwaiter().GetResult()
+        $badErr = $badErrTask.GetAwaiter().GetResult()
+        $badExit = $procBad.ExitCode
+        $procBad.Dispose()
+        Write-Output ("PS5.1-with-PS7-PSModulePath exit={0} stderr={1}" -f $badExit, ($badErr.Trim() -replace '[\r\n]+', ' | '))
+        if ($badExit -eq 0 -or $badExit -eq 2) {
+            throw "Expected PS 5.1 with inherited PS 7 PSModulePath to fail before signature check (got exit=$badExit out=$badOut)"
+        }
+
+        $psiGood = [Diagnostics.ProcessStartInfo]::new($winPs51)
+        $psiGood.UseShellExecute = $false
+        $psiGood.RedirectStandardOutput = $true
+        $psiGood.RedirectStandardError = $true
+        $psiGood.Arguments = "-NoProfile -NonInteractive -Command `"$checkScript`""
+        $psiGood.EnvironmentVariables['AVIBE_CHECK_PE'] = $old
+        $psiGood.EnvironmentVariables.Remove('PSModulePath')
+        $procGood = [Diagnostics.Process]::Start($psiGood)
+        $goodOutTask = $procGood.StandardOutput.ReadToEndAsync()
+        $goodErrTask = $procGood.StandardError.ReadToEndAsync()
+        $procGood.WaitForExit()
+        $null = $goodOutTask.GetAwaiter().GetResult()
+        $goodErr = $goodErrTask.GetAwaiter().GetResult()
+        $goodExit = $procGood.ExitCode
+        $procGood.Dispose()
+        if ($goodExit -ne 0) {
+            throw "Expected PS 5.1 with PSModulePath removed to verify signature (got exit=$goodExit stderr=$goodErr)"
+        }
+    }
+
     # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
     foreach ($liveScript in @(
         (Join-Path $PSScriptRoot 'windows-live-update\run.ps1'),
