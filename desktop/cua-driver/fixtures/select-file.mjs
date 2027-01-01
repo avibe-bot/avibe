@@ -113,13 +113,19 @@ try {
   const file = join(root, '陶陶-é.txt');
   const bytes = 'Synthetic file picker fixture.\n';
   await writeFile(file, bytes, { mode: 0o600 });
+  // A large destination directory must not make proof scan its full rows.
+  await Promise.all(Array.from({length: 256}, (_, index) =>
+    writeFile(join(root, `unselected-${index}.txt`), '', { mode: 0o600 })));
   const html = join(root, 'fixture.html');
   await writeFile(html, '<title>Avibe File Picker Fixture</title><input id="pick" type="file">');
-  const configuration = join(scratch, 'fixture-config.json');
-  await writeFile(configuration, '{}', { mode: 0o600 });
+  // A picker opening in a directory containing only many folders must not
+  // require an initial regular-file row in order to offer selection.
+  const initial = join(root, 'initial-folders');
+  await mkdir(initial);
+  await Promise.all(Array.from({length: 80}, (_, index) => mkdir(join(initial, `folder-${index}`))));
   const profile = join(scratch, 'chrome-profile');
   await mkdir(join(profile, 'Default'), { recursive: true, mode: 0o700 });
-  await writeFile(join(profile, 'Default/Preferences'), JSON.stringify({ selectfile: { last_directory: root } }));
+  await writeFile(join(profile, 'Default/Preferences'), JSON.stringify({ selectfile: { last_directory: initial } }));
   const env = { PATH: process.env.PATH, LANG: 'en_US.UTF-8', HOME: scratch, AVIBE_HOME: scratch,
     TMPDIR: short, CUA_DRIVER_RS_HOME: scratch, CUA_DRIVER_EMBEDDED: '1',
     CUA_DRIVER_EMBEDDED_HOST_PID: String(process.pid), CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
@@ -130,6 +136,12 @@ try {
   assert(inventory.tools.some((tool) => tool.name === 'select_file'), 'Managed file picker tool is missing');
   const session = 'avibe-isolated-picker-fixture';
   const call = (name, fields) => rpc.call('tools/call', { name, arguments: { session, ...fields } });
+  const settlement = (target) => call('get_window_state', { ...target, include_accessibility_tree: false,
+    include_screenshot: false, query: 'avibe:file-picker-settlement:v1' });
+  // The mutex check must not resolve even deliberately nonexistent windows.
+  const idle = await settlement({ pid: 2147483647, window_id: 4294967295 });
+  assert.notEqual(idle.isError, true);
+  assert.deepEqual(idle.structuredContent, { file_selection_check: 'idle' });
   const url = pathToFileURL(html).href;
   const chrome = start(browser, ['--use-mock-keychain', '--password-store=basic', `--user-data-dir=${profile}`,
     '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', url]);
@@ -149,37 +161,47 @@ try {
   const proof = await until(async () => {
     const observation = (await observe()).structuredContent;
     const blocker = observation?.blocked_by_dialog;
-    if (!blocker?.file_picker) return null;
+    const picker = observation?.file_picker ?? blocker?.file_picker;
+    if (!picker) return null;
     assert.equal(observation.pid, target.pid);
     assert.equal(observation.window_id, target.window_id);
-    assert.equal(observation.observation_only, true);
-    assert.deepEqual(observation.elements, []);
-    assert.deepEqual(blocker.identity, {
-      pid: target.pid, window_id: blocker.file_picker.sheet_id, space_id: blocker.file_picker.space_id,
-    });
-    return blocker.file_picker;
+    if (blocker?.file_picker) {
+      assert.equal(observation.observation_only, true);
+      assert.deepEqual(observation.elements, []);
+      assert.deepEqual(blocker.identity, {
+        pid: target.pid, window_id: picker.sheet_id, space_id: picker.space_id,
+      });
+    } else {
+      assert.notEqual(observation.observation_only, true);
+      assert(Array.isArray(observation.elements));
+    }
+    return picker;
   });
-  const config = await stat(configuration, { bigint: true });
   const selected = await stat(file, { bigint: true });
-  const billion = 1000000000n;
-  const stamp = [config.dev, config.ino, config.size, config.mtimeNs / billion, config.mtimeNs % billion,
-    config.ctimeNs / billion, config.ctimeNs % billion].map((value) => {
-    assert(Number.isSafeInteger(Number(value)), 'Fixture configuration stamp exceeds the JSON test encoder');
-    return Number(value);
-  });
-  const revision = randomUUID();
-  const request = { ...target, path: file, picker: proof, policy_revision: revision,
+  const request = { ...target, path: file, picker: proof, policy_revision: randomUUID(),
     file_identity: { device: String(selected.dev), inode: String(selected.ino) } };
   const absent = await call('select_file', request);
   assert.equal(absent.structuredContent?.code, 'select_file_lease_invalid');
   assert.equal(absent.structuredContent?.dispatched, false);
   const staged = join(scratch, 'select-file-policy.new');
-  await writeFile(staged, JSON.stringify({ version: 1, configuration_path: configuration, configuration_stamp: stamp,
-    revision, session, expires_at_unix_ms: Date.now() + 60000, allowed_roots: [root], denied_roots: [] }), { mode: 0o600 });
-  await rename(staged, join(scratch, 'select-file-policy.json'));
-  const stale = await call('select_file', { ...request, picker: { ...proof, host_window_id: proof.host_window_id + 1 } });
+  const leasePath = join(scratch, 'select-file-policy.json');
+  async function publishLease(bound) {
+    const { pid, window_id, picker, file_identity, policy_revision: revision } = bound;
+    await writeFile(staged, JSON.stringify({ version: 1, revision, session, expires_at_unix_ms: Date.now() + 60000,
+      pid, window_id, picker, file_identity }), { mode: 0o600 });
+    await rename(staged, leasePath);
+  }
+  const staleRequest = { ...request, policy_revision: randomUUID(),
+    picker: { ...proof, host_window_id: proof.host_window_id + 1 } };
+  await publishLease(request);
+  const mismatch = await call('select_file', { ...request, picker: staleRequest.picker });
+  assert.equal(mismatch.structuredContent?.code, 'select_file_lease_invalid');
+  assert.equal(mismatch.structuredContent?.dispatched, false);
+  await publishLease(staleRequest);
+  const stale = await call('select_file', staleRequest);
   assert.equal(stale.structuredContent?.code, 'select_file_picker_unverified');
   assert.equal(stale.structuredContent?.dispatched, false);
+  await publishLease(request);
   const result = await call('select_file', request);
   const read = await page.rpc.call('Runtime.evaluate', { returnByValue: true,
     expression: 'Array.from(document.getElementById("pick").files, ({name,size}) => ({name,size}))' });
@@ -188,6 +210,10 @@ try {
   const retired = visible.every((part) => Array.isArray(part.structuredContent?.windows)
     && part.structuredContent.windows.every((win) => !pickerIds.includes(win.window_id)));
   const original = (await observe()).structuredContent;
+  await rm(leasePath);
+  const settled = await settlement(target);
+  assert.notEqual(settled.isError, true);
+  assert.deepEqual(settled.structuredContent, { file_selection_check: 'idle' });
   const appReadback = read.result.value?.length === 1
     && read.result.value[0].name.normalize('NFC') === basename(file).normalize('NFC')
     && read.result.value[0].size === Buffer.byteLength(bytes);
@@ -200,7 +226,7 @@ try {
   assert(appReadback, 'Fixture original input did not confirm the requested file');
   assert(retired, 'An original Open picker window still appears in the inventory');
   assert(original && !original.observation_only && !original.blocked_by_dialog, 'Original observation remained blocked');
-  console.log('Managed wire accepted one non-ASCII file after fresh proof; the HTML input confirmed it. Missing lease and stale picker refused before input.');
+  console.log('Managed wire accepted one non-ASCII file after fresh proof; the HTML input confirmed it. Missing lease, mismatched lease, and stale picker refused before input.');
 } finally {
   await page?.rpc.call('Browser.close').catch(() => {});
   page?.close();

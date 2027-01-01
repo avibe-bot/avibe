@@ -17,8 +17,7 @@ use avibe_runtime_host::computer_use::{
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
     StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DESKTOP_PROFILE_MARKER,
     COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_FILE_PICKER_PROFILE_MARKER, COMPUTER_USE_LOCK_FILE,
-    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE,
-    COMPUTER_USE_STATE_FILE,
+    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
 };
 #[cfg(test)]
 use avibe_runtime_host::computer_use::{

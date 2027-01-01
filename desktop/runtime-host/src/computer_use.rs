@@ -44,7 +44,8 @@ pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v2";
 pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str =
     "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8";
 pub const COMPUTER_USE_FILE_PICKER_PROFILE_MARKER: &str = "mac-file-picker-v1";
-pub const COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256: &str = "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd";
+pub const COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256: &str =
+    "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd";
 pub const COMPUTER_USE_WINDOWS_DESKTOP_PROFILE_MARKER: &str = "win-desktop-control-v1";
 pub const COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256: &str =
     "692c31dc71f6763b88085f4f7ffbc94d10f729ce21874536732f455d8bbb53de";
@@ -97,11 +98,8 @@ impl ToolProfile {
             (Self::MacDesktopControlV2, false) => {
                 Some("025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9")
             }
-            (Self::MacFilePickerV1, false) => {
-                Some("a81c68908404339517e0158c296cd37b5c51585b4af5a93054f0987baa62aea2")
-            }
-            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true)
-            | (Self::WindowsDesktopControlV1, false) => None,
+            (Self::MacFilePickerV1, false) => Some("a81c68908404339517e0158c296cd37b5c51585b4af5a93054f0987baa62aea2"),
+            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true) | (Self::WindowsDesktopControlV1, false) => None,
         }
     }
 
@@ -119,8 +117,7 @@ impl ToolProfile {
             (Self::WindowsDesktopControlV1, true) => Some(COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256),
             (Self::MacDesktopControlV2, false) => Some(COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256),
             (Self::MacFilePickerV1, false) => Some(COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256),
-            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true)
-            | (Self::WindowsDesktopControlV1, false) => None,
+            (Self::MacDesktopControlV2 | Self::MacFilePickerV1, true) | (Self::WindowsDesktopControlV1, false) => None,
         }
     }
 

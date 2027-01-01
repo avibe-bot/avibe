@@ -113,7 +113,7 @@ def test_file_picker_snapshot_preserves_the_standalone_agent_surface() -> None:
     old = surface(_SCRIPT["DESKTOP_CONTROL_SNAPSHOT"], COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256)
     new = surface(_SCRIPT["FILE_PICKER_SNAPSHOT"], COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256)
     assert new.tools == old.tools
-    assert "select_file" not in new.names
+    assert "select_file" not in {tool["name"] for tool in new.tools}
 
 
 def test_windows_documentation_is_utf8_even_under_a_legacy_locale(

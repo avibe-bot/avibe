@@ -12,10 +12,10 @@ index d49f226..b311788 100644
          // External/file side effects or generic compound action surfaces.
          "get_desktop_state"
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
-index 7c678be..c1d7d78 100644
+index 7c678be..89eb2c9 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
-@@ -76,6 +76,13 @@ fn desktop_action_coordinator() -> &'static tokio::sync::Mutex<()> {
+@@ -76,6 +76,33 @@ fn desktop_action_coordinator() -> &'static tokio::sync::Mutex<()> {
      COORDINATOR.get_or_init(|| tokio::sync::Mutex::new(()))
  }
 
@@ -26,10 +26,30 @@ index 7c678be..c1d7d78 100644
 +    desktop_action_coordinator().lock().await
 +}
 +
++/// The host-only, schema-preserving file selection settlement query. Match
++/// the entire private request, not a prefix or an ordinary filtered AX walk.
++pub fn is_file_selection_check(name: &str, args: &Value) -> bool {
++    cfg!(target_os = "macos") && name == "get_window_state"
++        && args.get("query").and_then(Value::as_str) == Some("avibe:file-picker-settlement:v1")
++        && args.get("include_accessibility_tree").and_then(Value::as_bool) == Some(false)
++        && args.get("include_screenshot").and_then(Value::as_bool) == Some(false)
++        && args.get("pid").and_then(Value::as_i64).is_some_and(|v| v > 0 && i32::try_from(v).is_ok())
++        && args.get("window_id").and_then(Value::as_u64).is_some_and(|v| v > 0 && u32::try_from(v).is_ok())
++        && args.get("session").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
++        && args.as_object().is_some_and(|object| object.len() == 6)
++}
++
++fn file_selection_check() -> ToolResult {
++    // The same mutex is owned by the blocking selection worker through
++    // cleanup. Do not wait, inspect AX, or enter the observation pipeline.
++    let state = if desktop_action_coordinator().try_lock().is_ok() { "idle" } else { "busy" };
++    ToolResult::default().with_structured(serde_json::json!({"file_selection_check":state}))
++}
++
  fn active_text_input_pids() -> &'static Mutex<HashSet<i64>> {
      static ACTIVE: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
      ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
-@@ -297,6 +304,8 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
+@@ -297,6 +324,8 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
          #[cfg(target_os = "macos")]
          "get_avibe_desktop_state" => &["screen.capture", "window.list"],
          #[cfg(target_os = "macos")]
@@ -38,7 +58,24 @@ index 7c678be..c1d7d78 100644
          "avibe_desktop_input" => &[
              "input.pointer.click",
              "input.pointer.move",
-@@ -1618,13 +1627,14 @@ impl ToolRegistry {
+@@ -1209,6 +1238,16 @@ impl ToolRegistry {
+             return permission_denied_result(error.to_string());
+         }
+
++        // Only the embedded managed macOS registry registers select_file.
++        // The exact recovery request contains no private observation, so it
++        // stops before observation consent, history and platform dispatch.
++        if self.tools.contains_key("select_file") && is_file_selection_check(resolved_name, &args) {
++            if let Err(error) = context.commit_authorized_dispatch() {
++                return permission_denied_result(error);
++            }
++            return file_selection_check();
++        }
++
+         let mut public_args = args.clone();
+
+         // Public session labels remain part of the stable transport contract,
+@@ -1618,13 +1657,14 @@ impl ToolRegistry {
          };
          let start_ms = now_ms();
          let cursor_event = crate::cursor_events::begin_tool(resolved_name, &args);
@@ -58,7 +95,7 @@ index 7c678be..c1d7d78 100644
              .then(|| self.history.as_ref())
              .flatten()
              .and_then(|history| {
-@@ -1634,7 +1644,7 @@ impl ToolRegistry {
+@@ -1634,7 +1674,7 @@ impl ToolRegistry {
          // Reserve and capture the turn before dispatch so recorded evidence
          // shows the application immediately before the action changed it.
          // Exclude session lifecycle calls, including one-shot CLI teardown.
@@ -67,7 +104,7 @@ index 7c678be..c1d7d78 100644
              && !tool.def().read_only
              && !matches!(
                  resolved_name,
-@@ -1725,7 +1735,7 @@ impl ToolRegistry {
+@@ -1725,7 +1765,7 @@ impl ToolRegistry {
          // pid may now start even while result projection and evidence capture
          // finish for the completed call.
          drop(_text_input_admission);
@@ -76,6 +113,104 @@ index 7c678be..c1d7d78 100644
              if let Some(structured) = result.structured_content.as_ref() {
                  result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
                      resolved_name,
+@@ -5133,6 +5173,47 @@ resources:
+         ));
+     }
+
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn file_selection_check_observes_worker_reservation_after_waiter_abort() {
++        use super::{file_selection_check, is_file_selection_check, reserve_desktop_action};
++        use serde_json::json;
++        let mut query = json!({"session":"fixture","pid":123,"window_id":456,
++            "include_accessibility_tree":false,"include_screenshot":false,
++            "query":"avibe:file-picker-settlement:v1"});
++        assert!(is_file_selection_check("get_window_state", &query));
++        query["include_screenshot"] = json!(true);
++        assert!(!is_file_selection_check("get_window_state", &query));
++        query["include_screenshot"] = json!(false);
++        query["query"] = json!("avibe:file-picker-settlement:v1:extra");
++        assert!(!is_file_selection_check("get_window_state", &query));
++        let reservation = reserve_desktop_action().await;
++        let (started, running) = tokio::sync::oneshot::channel();
++        let (finish, finishing) = std::sync::mpsc::channel();
++        let (retired, retirement) = tokio::sync::oneshot::channel();
++        let waiter = tokio::spawn(async move {
++            tokio::task::spawn_blocking(move || {
++                let guard = reservation;
++                started.send(()).unwrap();
++                finishing.recv().unwrap();
++                drop(guard);
++                retired.send(()).unwrap();
++            }).await.unwrap();
++        });
++        running.await.unwrap();
++        waiter.abort();
++        assert_eq!(file_selection_check().structured_content.unwrap(), json!({"file_selection_check":"busy"}));
++        finish.send(()).unwrap();
++        retirement.await.unwrap();
++        // Other unrelated desktop actions may hold the global coordinator in
++        // a parallel test run; observe eventual idleness without assuming order.
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while file_selection_check().structured_content.unwrap() != json!({"file_selection_check":"idle"}) {
++                tokio::task::yield_now().await;
++            }
++        }).await.unwrap();
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn physical_desktop_actions_are_admitted_one_at_a_time() {
+         let active = Arc::new(AtomicUsize::new(0));
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/proxy.rs b/libs/cua-driver/rust/crates/cua-driver/src/proxy.rs
+index 401a09b..f99b8e2 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/proxy.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/proxy.rs
+@@ -881,6 +881,8 @@ async fn handle_proxy_tool_request(
+                         ),
+                     );
+                 }
++                let file_selection_check = proxy_knows_tool(cached_tools_list, "select_file")
++                    && cua_driver_core::tool::is_file_selection_check(&call.name, &call.args);
+                 forward_tool_call(
+                     id,
+                     call.name.clone(),
+@@ -889,6 +891,7 @@ async fn handle_proxy_tool_request(
+                     session_id,
+                     daemon_observes_tool_calls,
+                     proxy_output_schema(cached_tools_list, &call.name).cloned(),
++                    file_selection_check,
+                 )
+                 .await
+             }
+@@ -921,6 +924,7 @@ async fn forward_tool_call(
+     session_id: &str,
+     daemon_observes_tool_calls: bool,
+     output_schema: Option<serde_json::Value>,
++    file_selection_check: bool,
+ ) -> Response {
+     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
+     let req = DaemonRequest {
+@@ -957,6 +961,20 @@ async fn forward_tool_call(
+         Ok(Ok(r)) => r,
+     };
+
++    // A managed recovery check has its own exact response shape. It is
++    // deliberately not a window snapshot; keep ordinary output validation
++    // intact and only accept this alternative for the matching private call.
++    if file_selection_check && resp.ok {
++        if let Some(result) = resp.result.as_ref() {
++            if result.get("isError").and_then(serde_json::Value::as_bool) != Some(true)
++                && result.get("structuredContent").is_some_and(|value| {
++                    value == &serde_json::json!({"file_selection_check":"idle"})
++                        || value == &serde_json::json!({"file_selection_check":"busy"})
++                }) {
++                return Response::ok(id, result.clone());
++            }
++        }
++    }
+     proxy_tool_result_response(
+         id,
+         daemon_response_to_tool_result(&name, resp, output_schema.as_ref()),
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
 index 2898d55..02e18fd 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
@@ -181,10 +316,10 @@ index 2898d55..02e18fd 100644
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
 new file mode 100644
-index 0000000..68416f2
+index 0000000..15cb143
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,661 @@
 +//! Private managed operation for one positively attributed macOS file picker.
 +
 +use super::file_picker_ax::{self as ax, Picker};
@@ -263,7 +398,14 @@ index 0000000..68416f2
 +    }
 +
 +    fn lease(&self, location: &Path) -> Option<Lease> {
-+        Lease::read(location, &self.session, &self.policy_revision)
++        Lease::read(location).filter(|lease| {
++            lease.session == self.session
++                && lease.revision == self.policy_revision
++                && lease.pid == self.pid
++                && lease.window_id == self.window_id
++                && lease.picker == self.picker
++                && lease.file_identity == self.file_identity
++        })
 +    }
 +
 +    fn picker_windows(&self, goto: Option<[u32; 2]>) -> Vec<u32> {
@@ -295,8 +437,7 @@ index 0000000..68416f2
 +pub(super) fn observe(pid: i32, target: u32, deadline: Instant) -> Option<Value> {
 +    let deadline = deadline.min(Instant::now() + OBSERVE_BUDGET);
 +    let picker = Picker::read(pid, target, deadline)?;
-+    (picker.open_focus(deadline) && picker.visible_regular_item(deadline))
-+        .then(|| picker.blocker(pid))
++    picker.open_focus(deadline).then(|| picker.blocker(pid))
 +}
 +
 +pub(super) struct SelectFileTool {
@@ -392,7 +533,7 @@ index 0000000..68416f2
 +    let Some(lease) = request.lease(path) else {
 +        return rejected("select_file_lease_invalid");
 +    };
-+    let Some(_pinned_file) = lease.open_file(&request.path, &request.file_identity) else {
++    let Some(_pinned_file) = request.file_identity.open_file(&request.path) else {
 +        return rejected("select_file_path_refused");
 +    };
 +    if !crate::permissions::current_status().all_granted() || !can_post() {
@@ -401,7 +542,7 @@ index 0000000..68416f2
 +    let Some(panel) = request.matched(deadline) else {
 +        return rejected("select_file_picker_unverified");
 +    };
-+    if !panel.open_focus(deadline) || !panel.visible_regular_item(deadline) {
++    if !panel.open_focus(deadline) {
 +        return rejected("select_file_picker_unverified");
 +    }
 +    {
@@ -416,18 +557,26 @@ index 0000000..68416f2
 +
 +    let mut dispatched = false;
 +    let mut goto_ids = None;
-+    let current_lease = || request.lease(path).is_some_and(|active| active == lease);
++    let current_lease = || {
++        request.file_identity.open_file(&request.path).is_some()
++            && ax::trusted_console(request.pid, request.window_id, request.picker.space_id)
++            && request.lease(path).is_some_and(|active| active == lease)
++    };
++    let Some(g_key) = go_to_key() else {
++        return rejected("select_file_keyboard_layout_unsupported");
++    };
 +    if !send_keys(
 +        &[
 +            (55, CGEventFlags::CGEventFlagCommand),
 +            (56, CGEventFlags::CGEventFlagShift),
-+            (5, CGEventFlags::empty()),
++            (g_key, CGEventFlags::empty()),
 +        ],
 +        &mut dispatched,
 +        || {
 +            request
 +                .matched(deadline)
 +                .is_some_and(|panel| panel.open_focus(deadline))
++                && go_to_key() == Some(g_key)
 +                && current_lease()
 +        },
 +    ) {
@@ -443,7 +592,9 @@ index 0000000..68416f2
 +        return precommit_failure(request, goto_ids, dispatched, "goto_focus");
 +    };
 +    goto_ids = Some(nested.ids);
-+    if !current_lease() || !nested.set_path(&request.path, deadline) {
++    if !goto(deadline).is_some_and(|current| {
++        current.ids == nested.ids && current_lease() && current.set_path(&request.path, deadline)
++    }) {
 +        return precommit_failure(request, goto_ids, dispatched, "set_path");
 +    }
 +    if !send_keys(&[(36, CGEventFlags::empty())], &mut dispatched, || {
@@ -471,10 +622,7 @@ index 0000000..68416f2
 +    // before committing. The final check cannot lock out same-UID replacement.
 +    let admitted = selected
 +        .to_str()
-+        .is_some_and(|selected| lease.open_file(selected, &request.file_identity).is_some())
-+        && lease
-+            .open_file(&request.path, &request.file_identity)
-+            .is_some()
++        .is_some_and(|selected| request.file_identity.open_file(selected).is_some())
 +        && panel.selected_file(deadline).as_ref() == Some(&selected)
 +        && panel.open_focus(deadline)
 +        && current_lease()
@@ -590,6 +738,81 @@ index 0000000..68416f2
 +    unsafe { CGPreflightPostEventAccess() }
 +}
 +
++// Translate the shortcut under the layout actually used by the current input
++// source (including an input method), including Command
++// and Shift (some layouts change mappings when Command is held). An input
++// method without a usable layout is not safe to drive with this shortcut.
++#[link(name = "Carbon", kind = "framework")]
++extern "C" {
++    static kTISPropertyUnicodeKeyLayoutData: core_foundation::string::CFStringRef;
++    fn TISCopyCurrentKeyboardLayoutInputSource() -> core_foundation::base::CFTypeRef;
++    fn TISGetInputSourceProperty(
++        source: core_foundation::base::CFTypeRef,
++        key: core_foundation::string::CFStringRef,
++    ) -> core_foundation::base::CFTypeRef;
++    fn LMGetKbdType() -> u8;
++    fn UCKeyTranslate(
++        layout: *const u8,
++        key: u16,
++        action: u16,
++        modifiers: u32,
++        keyboard_type: u32,
++        options: u32,
++        dead_key: *mut u32,
++        capacity: libc::c_ulong,
++        length: *mut libc::c_ulong,
++        output: *mut u16,
++    ) -> i32;
++}
++
++fn go_to_key() -> Option<u16> {
++    use core_foundation::{
++        base::{CFType, TCFType},
++        data::CFData,
++    };
++    unsafe {
++        let source = TISCopyCurrentKeyboardLayoutInputSource();
++        if source.is_null() {
++            return None;
++        }
++        let source = CFType::wrap_under_create_rule(source);
++        let property =
++            TISGetInputSourceProperty(source.as_CFTypeRef(), kTISPropertyUnicodeKeyLayoutData);
++        if property.is_null() {
++            return None;
++        }
++        let value = CFType::wrap_under_get_rule(property);
++        let layout = value.downcast::<CFData>()?;
++        if layout.bytes().is_empty() {
++            return None;
++        }
++        let mut matches = (0..128u16).filter(|&code| {
++            let mut output = [0u16; 8];
++            let mut length = 0;
++            let mut dead = 0;
++            // kUCKeyActionDown = 0, (cmdKey | shiftKey) >> 8 = 3,
++            // kUCKeyTranslateNoDeadKeysMask = 1.
++            UCKeyTranslate(
++                layout.bytes().as_ptr(),
++                code,
++                0,
++                3,
++                LMGetKbdType().into(),
++                1,
++                &mut dead,
++                output.len() as libc::c_ulong,
++                &mut length,
++                output.as_mut_ptr(),
++            ) == 0
++                && dead == 0
++                && length == 1
++                && matches!(output[0], 71 | 103)
++        });
++        let code = matches.next()?;
++        matches.next().is_none().then_some(code)
++    }
++}
++
 +// Allocate every down/up before posting. Once a down is emitted its paired
 +// release must run even after revocation or a focus transition.
 +struct Keys {
@@ -608,7 +831,7 @@ index 0000000..68416f2
 +fn send_keys(
 +    keys: &[(u16, CGEventFlags)],
 +    dispatched: &mut bool,
-+    mut admissible: impl FnMut() -> bool,
++    admissible: impl FnOnce() -> bool,
 +) -> bool {
 +    let hid = CGEventSourceStateID::HIDSystemState;
 +    let mods = CGEventFlags::CGEventFlagCommand
@@ -616,12 +839,9 @@ index 0000000..68416f2
 +        | CGEventFlags::CGEventFlagControl
 +        | CGEventFlags::CGEventFlagAlternate
 +        | CGEventFlags::CGEventFlagSecondaryFn;
-+    if !can_post()
-+        || unsafe { CGEventSourceFlagsState(hid as i32) } & mods.bits() != 0
-+        || keys
-+            .iter()
-+            .any(|(code, _)| unsafe { CGEventSourceKeyState(hid as i32, *code) })
-+    {
++    let no_held_keys = || unsafe { CGEventSourceFlagsState(hid as i32) } & mods.bits() == 0
++        && !keys.iter().any(|(code, _)| unsafe { CGEventSourceKeyState(hid as i32, *code) });
++    if !can_post() || !no_held_keys() {
 +        return false;
 +    }
 +    let Ok(source) = CGEventSource::new(hid) else {
@@ -644,14 +864,16 @@ index 0000000..68416f2
 +        down.set_flags(flags);
 +        seq.events.push((down, up));
 +    }
++    // Resolve all cross-process AX, layout and lease checks before posting
++    // any modifier. The chord itself is one short, paired input; never hold
++    // modifiers across IPC. The releases are unconditional.
++    if !admissible() || !no_held_keys() {
++        return false;
++    }
 +    for i in 0..seq.events.len() {
-+        if !admissible() {
-+            return false;
-+        }
 +        *dispatched = true;
 +        seq.events[i].0.post(CGEventTapLocation::HID);
 +        seq.held += 1;
-+        std::thread::sleep(Duration::from_millis(8));
 +    }
 +    true
 +}
@@ -690,6 +912,58 @@ index 0000000..68416f2
 +    }
 +
 +    #[test]
++    fn lease_binds_exact_request_and_expires_or_revokes() {
++        use std::{
++            fs,
++            os::unix::fs::PermissionsExt,
++            time::{SystemTime, UNIX_EPOCH},
++        };
++        let state = tempfile::tempdir().unwrap();
++        let path = state.path().join("lease.json");
++        let request = Request::parse(native_arguments()).unwrap();
++        let now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_millis() as u64;
++        let lease = json!({"version":1,"revision":"fixture-revision","session":"fixture",
++            "expires_at_unix_ms":now + 60_000,"pid":123,"window_id":456,
++            "picker":{"sheet_id":457,"host_pid":789,"host_window_id":458,"space_id":1},
++            "file_identity":{"device":"1234","inode":"5678"}});
++        let write = |value: &Value| {
++            fs::write(&path, value.to_string()).unwrap();
++            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
++        };
++        assert!(request.lease(&path).is_none());
++        write(&lease);
++        assert!(request.lease(&path).is_some());
++        for (pointer, wrong) in [
++            ("/revision", json!("old")),
++            ("/session", json!("other")),
++            ("/pid", json!(124)),
++            ("/window_id", json!(455)),
++            ("/picker/sheet_id", json!(459)),
++            ("/picker/host_pid", json!(788)),
++            ("/picker/host_window_id", json!(460)),
++            ("/picker/space_id", json!(2)),
++            ("/file_identity/device", json!("1235")),
++            ("/file_identity/inode", json!("5679")),
++            ("/expires_at_unix_ms", json!(now)),
++            ("/expires_at_unix_ms", json!(now + 180_000)),
++        ] {
++            let mut wrong_lease = lease.clone();
++            *wrong_lease.pointer_mut(pointer).unwrap() = wrong;
++            write(&wrong_lease);
++            assert!(request.lease(&path).is_none(), "{pointer}");
++        }
++        write(&lease);
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
++        assert!(request.lease(&path).is_none());
++        write(&lease);
++        fs::remove_file(&path).unwrap();
++        assert!(request.lease(&path).is_none());
++    }
++
++    #[test]
 +    fn valid_looking_tool_request_with_no_controller_lease_stops_before_input() {
 +        let state = tempfile::tempdir().unwrap();
 +        let request = Request::parse(native_arguments()).unwrap();
@@ -709,10 +983,10 @@ index 0000000..68416f2
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs
 new file mode 100644
-index 0000000..4c4f826
+index 0000000..12285de
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_ax.rs
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,540 @@
 +//! Correlate the two halves of AppKit's remote Open panel without using titles
 +//! or window geometry as identity. The foreign service's AXWindows may be empty.
 +
@@ -890,10 +1164,18 @@ index 0000000..4c4f826
 +        .flatten()
 +}
 +
-+fn trusted_console(pid: i32, target: u32, space: u64) -> bool {
++fn foreground_agrees(pid: i32, focused: Option<i32>, front: Option<bool>) -> bool {
++    focused == Some(pid) && front == Some(true)
++}
++
++pub(super) fn trusted_console(pid: i32, target: u32, space: u64) -> bool {
 +    on_unlocked_console()
-+        && crate::apps::frontmost_pid() == Some(pid)
 +        && active_window_space(target) == Some(space)
++        && foreground_agrees(
++            pid,
++            focused_application_pid(),
++            crate::input::skylight::front_process_matches(pid, target),
++        )
 +}
 +
 +fn original(app: &Ax, pid: i32, window: u32, deadline: Instant) -> Option<Ax> {
@@ -1068,13 +1350,6 @@ index 0000000..4c4f826
 +                .is_some_and(|ax| ax.same(&self.host_panel))
 +    }
 +
-+    pub(super) fn visible_regular_item(&self, deadline: Instant) -> bool {
-+        self.list
-+            .list("AXVisibleRows", 64, deadline)
-+            .or_else(|| self.list.list("AXRows", 64, deadline))
-+            .is_some_and(|rows| rows.iter().any(|row| self.row_url(row, deadline).is_some()))
-+    }
-+
 +    fn row_url(&self, row: &Ax, deadline: Instant) -> Option<CFURL> {
 +        if !row.has_parent(&self.list, deadline)
 +            || row.window(deadline) != Some(self.identity.host_window_id)
@@ -1234,17 +1509,36 @@ index 0000000..4c4f826
 +    let scene = windows::all_windows_any_layer();
 +    !scene.is_empty() && scene.iter().all(|row| !ids.contains(&row.window_id))
 +}
++
++#[cfg(test)]
++mod foreground_tests {
++    use super::foreground_agrees;
++
++    #[test]
++    fn both_live_focus_sources_must_identify_the_client() {
++        assert!(foreground_agrees(123, Some(123), Some(true)));
++        for (focused, front) in [
++            (Some(456), Some(true)),
++            (Some(123), Some(false)),
++            (None, Some(true)),
++            (Some(123), None),
++        ] {
++            assert!(!foreground_agrees(123, focused, front));
++        }
++    }
++}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs
 new file mode 100644
-index 0000000..ce9faaa
+index 0000000..975d655
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker_policy.rs
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,247 @@
 +//! The Controller's private one-operation authorization and the file it pins.
 +
++use super::file_picker::PickerIdentity;
 +use serde::Deserialize;
 +use std::ffi::CString;
-+use std::fs::{self, File, Metadata, OpenOptions};
++use std::fs::{File, Metadata, OpenOptions};
 +use std::io::{self, Read};
 +use std::os::fd::{AsRawFd, FromRawFd};
 +use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1272,17 +1566,17 @@ index 0000000..ce9faaa
 +#[serde(deny_unknown_fields)]
 +pub(super) struct Lease {
 +    version: u32,
-+    configuration_path: String,
-+    configuration_stamp: [i128; 7],
-+    revision: String,
-+    session: String,
++    pub(super) revision: String,
++    pub(super) session: String,
 +    expires_at_unix_ms: u64,
-+    allowed_roots: Vec<String>,
-+    denied_roots: Vec<String>,
++    pub(super) pid: i32,
++    pub(super) window_id: u32,
++    pub(super) picker: PickerIdentity,
++    pub(super) file_identity: FileIdentity,
 +}
 +
 +impl Lease {
-+    pub(super) fn read(location: &Path, session: &str, revision: &str) -> Option<Self> {
++    pub(super) fn read(location: &Path) -> Option<Self> {
 +        let file = OpenOptions::new()
 +            .read(true)
 +            .custom_flags(NO_FOLLOW)
@@ -1309,72 +1603,35 @@ index 0000000..ce9faaa
 +            .as_millis();
 +        let expires = u128::from(lease.expires_at_unix_ms);
 +        if lease.version != 1
-+            || lease.session != session
-+            || session.is_empty()
-+            || session.len() > 256
-+            || lease.revision != revision
-+            || revision.is_empty()
-+            || revision.len() > 128
++            || lease.session.is_empty()
++            || lease.session.len() > 256
++            || lease.revision.is_empty()
++            || lease.revision.len() > 128
 +            || expires <= now
 +            || expires - now > LEASE_LIMIT_MS
-+            || lease.allowed_roots.is_empty()
-+            || !absolute_path(&lease.configuration_path)
-+            || !lease
-+                .allowed_roots
-+                .iter()
-+                .chain(&lease.denied_roots)
-+                .all(|root| absolute_path(root))
 +        {
 +            return None;
 +        }
-+        let config = fs::symlink_metadata(&lease.configuration_path).ok()?;
-+        (config.is_file() && configuration_stamp(&config) == lease.configuration_stamp)
-+            .then_some(lease)
++        Some(lease)
 +    }
++}
 +
++impl FileIdentity {
 +    /// Pin each ancestor and the regular file without following any symlink.
-+    pub(super) fn open_file(&self, path: &str, expected: &FileIdentity) -> Option<File> {
-+        if !absolute_path(path)
-+            || path == "/"
-+            || !self
-+                .allowed_roots
-+                .iter()
-+                .any(|root| Path::new(path) != Path::new(root) && Path::new(path).starts_with(root))
-+        {
++    pub(super) fn open_file(&self, path: &str) -> Option<File> {
++        if !absolute_path(path) || path == "/" {
 +            return None;
 +        }
-+        let denied = self
-+            .denied_roots
-+            .iter()
-+            .map(|root| root.to_lowercase())
-+            .collect::<Vec<_>>();
-+        let folded = path.to_lowercase();
-+        if denied
-+            .iter()
-+            .any(|root| Path::new(&folded).starts_with(root))
-+        {
++        // Search rights on ancestors are sufficient; listing their contents
++        // is not required to open a known readable file.
++        let root = unsafe { libc::open(c"/".as_ptr(), NO_FOLLOW | libc::O_SEARCH) };
++        if root < 0 {
 +            return None;
 +        }
-+        // Also compare directory identities across case/Unicode aliases and APFS
-+        // mount spellings. The policy path prefix by itself is not an identity.
-+        let denied_ids = self
-+            .denied_roots
-+            .iter()
-+            .filter_map(|root| fs::metadata(root).ok().map(|stat| (stat.dev(), stat.ino())))
-+            .collect::<Vec<_>>();
-+        let mut parent = OpenOptions::new()
-+            .read(true)
-+            .custom_flags(NO_FOLLOW | libc::O_DIRECTORY)
-+            .open("/")
-+            .ok()?;
++        let mut parent = unsafe { File::from_raw_fd(root) };
 +        let mut components = path[1..].split('/').peekable();
 +        while let Some(component) = components.next() {
-+            let parent_stat = parent.metadata().ok()?;
-+            if !trusted_directory(&parent_stat)
-+                || !local(&parent)
-+                || denied_ids.contains(&(parent_stat.dev(), parent_stat.ino()))
-+                || !visible_component(component)
-+            {
++            if !local(&parent) {
 +                return None;
 +            }
 +            let component = CString::new(component).ok()?;
@@ -1396,7 +1653,7 @@ index 0000000..ce9faaa
 +                }
 +                NO_FOLLOW
 +            } else {
-+                NO_FOLLOW | libc::O_DIRECTORY
++                NO_FOLLOW | libc::O_SEARCH
 +            };
 +            let fd = unsafe {
 +                libc::openat(
@@ -1413,8 +1670,7 @@ index 0000000..ce9faaa
 +                let stat = opened.metadata().ok()?;
 +                return (stat.is_file()
 +                    && stat.nlink() == 1
-+                    && expected.matches(&stat)
-+                    && !denied_ids.contains(&(stat.dev(), stat.ino()))
++                    && self.matches(&stat)
 +                    && local(&opened)
 +                    && not_alias(&opened))
 +                .then_some(opened);
@@ -1425,18 +1681,6 @@ index 0000000..ce9faaa
 +    }
 +}
 +
-+fn configuration_stamp(stat: &Metadata) -> [i128; 7] {
-+    [
-+        stat.dev().into(),
-+        stat.ino().into(),
-+        stat.len().into(),
-+        stat.mtime().into(),
-+        stat.mtime_nsec().into(),
-+        stat.ctime().into(),
-+        stat.ctime_nsec().into(),
-+    ]
-+}
-+
 +fn absolute_path(path: &str) -> bool {
 +    path == "/"
 +        || (path.len() < libc::PATH_MAX as usize
@@ -1445,16 +1689,6 @@ index 0000000..ce9faaa
 +            && path[1..]
 +                .split('/')
 +                .all(|part| !matches!(part, "" | "." | "..")))
-+}
-+
-+fn visible_component(name: &str) -> bool {
-+    !name.starts_with('.') && !name.chars().any(char::is_control)
-+}
-+
-+fn trusted_directory(stat: &Metadata) -> bool {
-+    stat.is_dir()
-+        && (stat.uid() == 0 || stat.uid() == unsafe { libc::geteuid() })
-+        && stat.mode() & 0o022 == 0
 +}
 +
 +fn local(file: &File) -> bool {
@@ -1486,111 +1720,115 @@ index 0000000..ce9faaa
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
-+    use serde_json::json;
-+    use std::os::unix::fs::{symlink, PermissionsExt};
++    use std::{
++        fs,
++        os::unix::fs::{symlink, PermissionsExt},
++    };
 +
-+    #[test]
-+    fn lease_is_bound_to_private_revision_session_time_and_live_config() {
-+        let root = tempfile::tempdir().unwrap();
-+        let config = root.path().join("config.json");
-+        let policy = root.path().join("lease.json");
-+        fs::write(&config, "{}").unwrap();
-+        let stamp = configuration_stamp(&fs::symlink_metadata(&config).unwrap());
-+        let now = SystemTime::now()
-+            .duration_since(UNIX_EPOCH)
-+            .unwrap()
-+            .as_millis() as u64;
-+        let mut lease = json!({"version":1, "configuration_path": config, "configuration_stamp":stamp,
-+            "session":"isolated-session", "revision":"one-operation", "expires_at_unix_ms":now + 60_000,
-+            "allowed_roots":[root.path()], "denied_roots":[]});
-+        let write = |value: &serde_json::Value| {
-+            let mut file = OpenOptions::new()
-+                .create(true)
-+                .truncate(true)
-+                .mode(0o600)
-+                .write(true)
-+                .open(&policy)
-+                .unwrap();
-+            serde_json::to_writer(&mut file, value).unwrap();
-+        };
-+        let current = || Lease::read(&policy, "isolated-session", "one-operation");
-+        assert!(current().is_none());
-+        write(&lease);
-+        assert!(current().is_some());
-+        assert!(Lease::read(&policy, "different-session", "one-operation").is_none());
-+        assert!(Lease::read(&policy, "isolated-session", "different-revision").is_none());
-+        let link = root.path().join("link");
-+        symlink(&policy, &link).unwrap();
-+        assert!(Lease::read(&link, "isolated-session", "one-operation").is_none());
-+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap();
-+        assert!(current().is_none());
-+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
-+        for expires in [now, now + 180_000] {
-+            lease["expires_at_unix_ms"] = json!(expires);
-+            write(&lease);
-+            assert!(current().is_none());
++    fn identity(path: &Path) -> FileIdentity {
++        let stat = fs::metadata(path).unwrap();
++        FileIdentity {
++            device: stat.dev().to_string(),
++            inode: stat.ino().to_string(),
 +        }
-+        lease["expires_at_unix_ms"] = json!(now + 60_000);
-+        write(&lease);
-+        assert!(current().is_some());
-+        fs::write(&config, "{\"changed\":true}").unwrap();
-+        assert!(current().is_none());
-+        fs::remove_file(&policy).unwrap();
-+        assert!(current().is_none());
 +    }
 +
 +    #[test]
-+    fn path_components_cannot_hide_traversal_or_an_unadmitted_leaf() {
++    fn readable_hidden_file_and_shared_ancestors_are_allowed_but_links_and_replacement_are_not() {
++        let temporary = tempfile::tempdir().unwrap();
++        let root = fs::canonicalize(temporary.path()).unwrap();
++        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
++        let hidden = root.join(".hidden");
++        fs::create_dir(&hidden).unwrap();
++        let file = hidden.join("陶陶-é.txt");
++        fs::write(&file, "fixture").unwrap();
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
++        let pinned = identity(&file);
++        let open = |path: &Path| pinned.open_file(path.to_str().unwrap());
++        assert!(open(&file).is_some());
++        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o111)).unwrap();
++        assert!(open(&file).is_some());
++        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
++        let symlink_path = root.join("symlink");
++        symlink(&file, &symlink_path).unwrap();
++        assert!(open(&symlink_path).is_none());
++        let ancestor_link = root.join("linked-dir");
++        symlink(&hidden, &ancestor_link).unwrap();
++        assert!(open(&ancestor_link.join(file.file_name().unwrap())).is_none());
++        let hardlink = root.join("hardlink");
++        fs::hard_link(&file, &hardlink).unwrap();
++        assert!(open(&file).is_none());
++        fs::remove_file(&hardlink).unwrap();
++        let old = root.join("old");
++        fs::rename(&file, &old).unwrap();
++        fs::write(&file, "replacement").unwrap();
++        assert!(open(&file).is_none());
++        assert!(open(&hidden).is_none());
++    }
++
++    #[test]
++    fn rejects_nonabsolute_or_ambiguous_components() {
 +        for path in [
 +            "relative.txt",
-+            "/allowed/../outside.txt",
-+            "/allowed//file.txt",
-+            "/allowed/./file.txt",
-+            "/allowed/\0file",
++            "/a/../b.txt",
++            "/a//b.txt",
++            "/a/./b.txt",
++            "/a/\0b",
 +        ] {
 +            assert!(!absolute_path(path));
 +        }
-+        for name in [".ssh", ".hidden-file", "vi\ndeo.mp4"] {
-+            assert!(!visible_component(name));
-+        }
-+        assert!(absolute_path("/file-root/陶陶-é.txt"));
-+        assert!(visible_component("陶陶-é.txt"));
++        assert!(absolute_path("/.hidden/陶陶-é.txt"));
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
-index 45303f8..2419b64 100644
+index 45303f8..b0b6138 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
-@@ -292,6 +292,19 @@ impl Tool for GetWindowStateTool {
-                  screenshot_out_file to force a capture.",
-             );
-         }
-+        if super::file_picker::managed_policy_path(&self.state).is_some() {
-+            // A positive Open picker remains a passive blocker even when the
-+            // original window still has a readable tree. Do this before any
-+            // capture or snapshot publication, including screenshot_out_file.
+@@ -381,10 +381,30 @@ impl Tool for GetWindowStateTool {
+         let tree_empty = tree_result
+             .as_ref()
+             .is_some_and(|tree| tree.nodes.is_empty());
++        // Attach passive picker evidence to the existing observation mode.
++        // A readable original remains readable, with the same publications
++        // and action admission as before the file picker capability existed.
++        let picker = if super::file_picker::managed_policy_path(&self.state).is_some() {
 +            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
-+            let proof = tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(move || {
++            tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(move || {
 +                super::file_picker::observe(pid, window_id, deadline)
-+            })).await;
-+            if let Ok(Ok(Some(blocker))) = proof {
-+                self.state.snapshots.remove(pid, u64::from(window_id));
-+                return blocked_observation(pid, window_id, blocker);
-+            }
-+        }
-         // Optional per-call cap on the returned screenshot's long edge, folded
-         // with the session/global ceiling below (the tighter wins).
-         let max_dimension = args
-@@ -388,7 +401,7 @@ impl Tool for GetWindowStateTool {
++            })).await.ok().and_then(Result::ok).flatten()
++        } else { None };
+         if !publishable || tree_empty {
+-            if let Some(blocker) =
+-                super::dialog_evidence::diagnose(pid, Some(window_id), true).await
+-            {
++            let existing = super::dialog_evidence::diagnose(pid, Some(window_id), true).await
++                .map(|blocker| blocker.wire());
++            let blocker = match (existing, picker.as_ref()) {
++                (Some(mut existing), Some(proven)) => {
++                    if existing.get("identity") == proven.get("identity")
++                        && existing.get("kind") == proven.get("kind") {
++                        existing["file_picker"] = proven["file_picker"].clone();
++                    }
++                    Some(existing)
++                }
++                (None, Some(proven)) => Some(proven.clone()),
++                (existing, _) => existing,
++            };
++            if let Some(blocker) = blocker {
                  if !observation_only {
                      self.state.snapshots.remove(pid, u64::from(window_id));
                  }
--                let mut result = blocked_observation(pid, window_id, blocker);
-+                let mut result = blocked_observation(pid, window_id, blocker.wire());
-                 if let (Some(value), Some(diagnostics)) = (
-                     result.structured_content.as_mut(),
-                     observation_diagnostics.as_ref(),
-@@ -623,13 +636,13 @@ impl Tool for GetWindowStateTool {
+@@ -571,6 +591,9 @@ impl Tool for GetWindowStateTool {
+         let Some(structured) = response.structured_content.as_mut() else {
+             return response;
+         };
++        if let Some(proven) = picker {
++            structured["file_picker"] = proven["file_picker"].clone();
++        }
+         // Additive read-only `background_input` capability section (macOS
+         // background input v1): the same fresh facts that gate every
+         // background mutation, reported per route so an agent can choose
+@@ -623,13 +646,13 @@ impl Tool for GetWindowStateTool {
  fn blocked_observation(
      pid: i32,
      window_id: u32,
