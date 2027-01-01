@@ -98,6 +98,23 @@ class Codec:
             for offset in range(0, len(pcm), FRAME_BYTES)
         ]
 
+    async def output_stream(self, chunks):
+        """Keep both clocks continuous; pad only after verified input exhaustion."""
+        self.encoder.reset_state()
+        state = None
+        tail = bytearray()
+        async for chunk in chunks:
+            if not chunk or len(chunk) % 2:
+                raise ValueError("invalid_audio")
+            pcm, state = audioop.ratecv(chunk, 2, 1, 24000, 16000, state)
+            tail.extend(pcm)
+            complete = len(tail) // FRAME_BYTES * FRAME_BYTES
+            for offset in range(0, complete, FRAME_BYTES):
+                yield self.encode(tail[offset:offset + FRAME_BYTES])
+            del tail[:complete]
+        if tail:
+            yield self.encode(tail.ljust(FRAME_BYTES, b"\0"))
+
 
 FRAME_MS = 60
 ONSET_FRAMES = 2  # Consecutive frames above the start level begin an utterance.
