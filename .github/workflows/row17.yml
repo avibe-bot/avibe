@@ -837,7 +837,7 @@ jobs:
             curl -fsSL -o new.exe "$NEW_URL"; echo "$NEW_SUM *new.exe" | sha256sum -c -
           fi
           cat "$GITHUB_WORKSPACE"/row17/{hands_win,${SCENE:-end_win}}.py > way/leg3win.py
-          cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,real_app.py,config-3214.json,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
+          cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,real_app.py,locked.py,config-3214.json,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
           uv python install 3.12; uv venv --python 3.12 --python-preference only-managed v; uv pip install -q --python v/Scripts/python.exe websocket-client
           echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
       - shell: pwsh

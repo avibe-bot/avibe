@@ -12,6 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "m"), str(HERE)]
 from scripts import run_macos_desktop_live_gate as gate  # noqa: E402
+import locked  # noqa: E402
 import real_app  # noqa: E402
 import scene  # noqa: E402
 
@@ -80,7 +81,7 @@ for words in (["create-keychain", "-p", word, keychain], ["set-keychain-settings
               ["list-keychains", "-d", "user", "-s", keychain], ["default-keychain", "-d", "user", "-s", keychain], ["default-keychain", "-d", "user"]):
     done = subprocess.run(["/usr/bin/security", *map(str, words)], env=env, capture_output=True, text=True, timeout=30)
     must(done.returncode == 0, f"keychain: {words[0]} {done.stdout.strip()[-60:]} {done.stderr.strip()[-160:]}")
-if MODE == "list":
+if MODE in ("list", "locked"):
     real_app.config(avibe_home / "config/config.json", WORK / "cwd")
 else:
     env.update(HTTPS_PROXY=scene.line.open_line(), NO_PROXY="127.0.0.1,localhost")
@@ -97,9 +98,35 @@ def new_machine():
     raise StopIteration
 
 
+def row_h():
+    """The engine of a signed App cannot start, and then it can again (locked.py)."""
+    bundle, port = fetch(NEW_TAG), lambda: scene.Service("http://127.0.0.1:5123")
+
+    def leave(process, name):
+        how = gate._quit_via_dialog(process.pid, "Quit and stop Runtime", name, WORK, process)
+        gate._wait_zero_case_processes(WORK, f"{name}_nothing_left")
+        gate._wait_step(lambda: not gate.intel_smoke.occupied(), 20, f"{name}_port", WORK)
+        print(f"    quit from its menu, nothing left running ({how})", flush=True)
+
+    process = start(NEW_TAG, bundle)
+    locked.provider(port())
+    leave(process, "first")
+    print("    Claude Code on its own way:", locked.own_way(home, avibe_home / "config/config.json", [WORK / "Applications", avibe_home]), flush=True)
+    process = start(NEW_TAG, bundle)
+    made = locked.chats(port(), WORK)
+    leave(process, "second")
+    locked.KILL.set()
+    process = start(NEW_TAG, bundle)
+    locked.locked(port(), made, must, lambda name, chat: look(name))
+    leave(process, "third")
+    raise StopIteration
+
+
 try:
     if MODE == "new":
         new_machine()
+    if MODE == "locked":
+        row_h()
     process = start("v3.2.14", fetch("v3.2.14"))
     service = scene.Service("http://127.0.0.1:5123")
     chat = scene.prepare(service, WORK)
@@ -124,6 +151,7 @@ except (SystemExit, Exception) as error:  # noqa: BLE001
     for path in sorted((avibe_home / "logs").glob("*.log"))[-3:]:
         print(f"--- {path.name}", *path.read_text(errors="replace").splitlines()[-15:], sep="\n", flush=True)
 finally:
+    locked.KILL.clear()
     for path in sorted((avibe_home / "logs").glob("*.log")):  # For the writer of start and stop: why the phone features wait for a restart.
         for each in path.read_text(errors="replace").splitlines():
             if "device_storage_start" in each:
@@ -131,5 +159,5 @@ finally:
             elif any(w in each for w in ("odel_hub_runtime", "odel Hub engine", "model_hub_engine", "managed_runtime")) and "client.py" not in each:
                 print(f"ENGINE {each[:330]}", flush=True)
     gate._cleanup_case(WORK, home, [each["manifest"] for each in bundles], env, pids)
-    print(f"RESULT {'a new machine' if MODE == 'new' else 'the real list, the signed App 3.2.14' if MODE == 'list' else 'row 17a'}, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
+    print(f"RESULT {'a new machine' if MODE == 'new' else 'the real list, the signed App 3.2.14' if MODE == 'list' else f'row h, the signed {NEW_TAG}' if MODE == 'locked' else 'row 17a'}, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
 os._exit(1 if bad else 0)
