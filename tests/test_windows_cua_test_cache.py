@@ -68,6 +68,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
     (patches_dir / "0001-macos-raw-single-click.patch").write_text("patch1\n", encoding="utf-8")
     (patches_dir / "0002-windows-security-boundary.patch").write_text("patch2\n", encoding="utf-8")
     (patches_dir / "0007-windows-desktop-control.patch").write_text("patch7\n", encoding="utf-8")
+    (patches_dir / "0010-windows-window-capture.patch").write_text("patch10\n", encoding="utf-8")
     (patches_dir / "test-literal-report.patch").write_text("fixture patch\n", encoding="utf-8")
     dc_dir = repo / "desktop/cua-driver/desktop-control"
     dc_dir.mkdir(parents=True)
@@ -84,7 +85,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
         "python",
         "import json, os, sys\n"
         "from pathlib import Path\n"
-        "dest = Path(sys.argv[8])\n"
+        "dest = Path(sys.argv[9])\n"
         "source_root = dest / 'cua-fixture'\n"
         "(source_root / 'libs' / 'cua-driver' / 'rust').mkdir(parents=True, exist_ok=True)\n"
         "if os.name != 'nt':\n"
@@ -94,6 +95,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
         "    'patch_0001_sha256': '2' * 64,\n"
         "    'patch_0002_sha256': '3' * 64,\n"
         "    'patch_0007_sha256': '4' * 64,\n"
+        "    'patch_0010_sha256': '5' * 64,\n"
         "    'source_root': str(source_root),\n"
         "}, separators=(',', ':')))\n",
     )
