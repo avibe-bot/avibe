@@ -71,6 +71,7 @@ struct NativeShellMetadata: Equatable {
         "instancePresentation": 1,
         "keyboardResizesViewport": 1,
         "lockScreenProgress": 2,
+        "network": 1,
         "notifications": 1,
         "push": 1,
         "systemSchedule": 1,
@@ -344,6 +345,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case hapticsNotify = "haptics.notify"
     case hapticsSelection = "haptics.selection"
     case navigationHistoryChanged = "navigation.historyChanged"
+    case networkStatus = "network.status"
     case notificationsReconcile = "notifications.reconcile"
     case pageReloadReason = "page.reloadReason"
     case pageStreamReconnect = "page.streamReconnect"
@@ -517,6 +519,7 @@ enum NativeBridgeConfiguration {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -621,6 +624,7 @@ enum NativeBridgeConfiguration {
             deviceDescription: deviceDescription,
             healthBindingTicket: healthBindingTicket,
             directStatus: directStatus,
+            networkStatus: networkStatus,
             directHandover: directHandover,
             directPreference: directPreference,
             directPageDiagnostics: directPageDiagnostics,
@@ -918,6 +922,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let deviceDescription: () -> [String: Any]?
     private let healthBindingTicket: @MainActor () async -> String?
     private let directStatus: DirectStatusProvider?
+    private let networkStatus: NetworkStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
     private let openShowInSafari: (WKWebView, URL) -> Bool
@@ -983,6 +988,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider?,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider?,
         directPreference: DirectPreferenceProvider?,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -1050,6 +1056,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -1817,6 +1824,46 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 return
             }
             reply(replyHandler, result: NSNull())
+        case .networkStatus:
+            guard request.params.isEmpty else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument(
+                        "network.status does not accept parameters."
+                    )
+                )
+                return
+            }
+            guard let networkStatus else {
+                reply(
+                    replyHandler,
+                    error: .failed("The native network status is unavailable.")
+                )
+                return
+            }
+            // The instance this WebView was made for. The answer may wait up
+            // to two seconds for the first path, so re-check the WebView's
+            // origin when it arrives.
+            let instanceOrigin = policy.instanceOrigin
+            Task { @MainActor [weak self, weak sourceWebView] in
+                guard let self else {
+                    replyHandler(nil, nil)
+                    return
+                }
+                let status = await networkStatus(instanceOrigin)
+                guard
+                    let status,
+                    let url = sourceWebView?.url,
+                    WebOrigin(url: url, requiresHTTPS: false) == instanceOrigin
+                else {
+                    self.reply(
+                        replyHandler,
+                        error: .failed("The native network status is no longer current for this page.")
+                    )
+                    return
+                }
+                self.reply(replyHandler, result: status.jsonObject)
+            }
         case .directStatus:
             guard let directStatus else {
                 // No direct transport: no `direct` capability, no status.
