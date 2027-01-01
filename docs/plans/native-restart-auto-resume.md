@@ -116,6 +116,25 @@ already delivered. Do not submit the original prompt on restart.
   Validate the real service with synthetic work on a managed restart and a
   killed controller. Count the effect at the command, not from a tool request.
 
+## Claude Code: continue only after the original writer has exited
+
+A controller loss can leave a Claude writer alive through the next service
+start. It can finish the command, record the result and even write the answer.
+Record its process identity with the primary input. Keep existing final recovery
+and interruption handling for live or unverifiable writers. Do not start a
+continuation, hold the queue or signal the process in those cases.
+
+Take the exact final first. Otherwise only an unambiguous unfinished
+primary chain may authorize a single fenced continuation. Never infer this
+from a missing final: an error, a later input, a possible answer or a damaged
+chain all lack finals too. Preserve the route, queue, speech and restart rules
+above. Older receipts still allow exact final recovery, not continuation.
+
+Test truncated chains separately from final recovery, then exercise live,
+unknown and recycled process identities, route changes, later input, Stop
+and repeated dispatch loss. Check a managed cut with the real CLI.
+Count the command's own effects separately from answers and Run settlement.
+
 ## Remaining seams
 
 1. Reopen only the original conversation with the original Agent, folder, model

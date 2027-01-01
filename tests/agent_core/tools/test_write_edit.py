@@ -107,6 +107,30 @@ async def test_disjoint_edits_apply_against_the_original(tmp_path, make_ctx):
     assert "+1 a = 10" in result.details["diff"]
 
 
+@pytest.mark.parametrize("arguments", [
+    {"edits": [{"old_string": "foo(", "new_string": "baz(", "replace_all": True}]},
+    {"edits": [{"new_text": "baz(", "old_text": "foo(", "replaceAll": True}]},
+    {"edits": '[{"old_string": "foo(", "new_string": "baz(", "replace_all": true}]'},
+    {"edits": {"oldString": "foo(", "newString": "baz(", "replaceAll": True}},
+    {"old_string": "foo(", "new_string": "baz(", "replace_all": True},
+], ids=["string", "text", "as JSON", "one alone", "beside the path"])
+async def test_the_field_names_of_other_edit_tools_are_understood(tmp_path, make_ctx, arguments):
+    (tmp_path / "f.txt").write_text("foo(1)\nfoo(2)\n", encoding="utf-8", newline="")
+
+    result = await EditTool().execute({"path": "f.txt", **arguments}, make_ctx())
+
+    assert not result.is_error, result_text(result)
+    assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "baz(1)\nbaz(2)\n"
+
+
+async def test_the_schemas_own_name_wins_over_another_one(tmp_path, make_ctx):
+    (tmp_path / "f.txt").write_text("one two\n", encoding="utf-8", newline="")
+
+    await _edit(make_ctx, "f.txt", {"old_string": "two", "oldText": "one", "newText": "1"})
+
+    assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "1 two\n"
+
+
 async def test_normalized_match_rewrites_only_the_touched_lines(tmp_path, make_ctx):
     original = "title = “Hello”   \nkeep = ‘as is’  \nlast = 1\n"
     (tmp_path / "f.txt").write_text(original, encoding="utf-8", newline="")

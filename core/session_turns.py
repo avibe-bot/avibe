@@ -8175,7 +8175,7 @@ class SessionTurnManager:
 
     async def _rerun_turn(
         self, turn_id: str, restart_epoch: int, *, defer_status_projection: bool = False,
-        native_steps: tuple[str, ...] | None = None,
+        native_steps: tuple[str, ...] | None = None, running: frozenset[str] | None = frozenset(),
     ) -> bool | None:
         """Rerun an accepted Turn in place without replaying its consumed input.
 
@@ -8232,7 +8232,7 @@ class SessionTurnManager:
             resolved.platform_specific["native_restart"] = {
                 **execution, "backend": turn["backend"], "receipt": receipt, "epoch": restart_epoch,
             }
-            restart_input = restart_line(native_steps, self._restart_ready_at or datetime.now().astimezone())
+            restart_input = restart_line(native_steps, self._restart_ready_at or datetime.now().astimezone(), running)
         if known is not None and agent is None:
             # No other Agent continues this work.
             return False
@@ -11789,6 +11789,16 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
+    async def record_claude_thread(self, turn_id: str, primary: str, thread: str) -> None:
+        await self._join_pending_native_start(turn_id)
+
+        def write():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                delivery_store.record_claude_thread(conn, turn_id, primary, thread)
+
+        await self._run_off_loop(write)
+
     async def record_acp_evidence(self, turn_id: str, native: str, owner: dict | None) -> None:
         """First response opens eligibility; close it before handling a returned prompt."""
         await self._join_pending_native_start(turn_id)
@@ -14056,11 +14066,24 @@ class SessionTurnManager:
         self._dispatching_starts[attempt_id] = session_id
         try:
             steps = None
+            running = frozenset()
             if turn["backend"] == "antigravity":
                 from modules.agents.antigravity.agent import prior_writer_gone
 
                 if not await asyncio.wait_for(asyncio.to_thread(prior_writer_gone, owner), timeout=3):
                     return "unavailable"
+            elif turn["backend"] == "claude":
+                from core.process_isolation import writer_state
+                from modules.agents.claude_process_reaper import surviving_steps
+                from modules.agents.native_sessions.claude import interrupted_steps
+
+                route = delivery_store.recorded_execution(turn)
+                if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
+                    return "unavailable"
+                steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
+                if steps is None:
+                    return "unavailable"
+                running = await asyncio.to_thread(surviving_steps, route, steps)
             elif turn["backend"] == "codex":
                 from modules.agents.codex.search_history import interrupted_steps
 
@@ -14071,7 +14094,7 @@ class SessionTurnManager:
             if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
                 return "wait"
             started = await self._rerun_turn(
-                turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps,
+                turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps, running=running,
             )
         except Exception:
             if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:

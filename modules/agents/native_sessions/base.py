@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -31,6 +33,33 @@ class NativeSessionProvider(Protocol):
         first_user_message: str = "",
     ) -> BackendSessionTitle | None:
         """Return a backfillable title for a native session, if available."""
+
+
+def restart_step_name(name: str, raw: str | None, *, shell: bool) -> str:
+    """Keep paths, option values and command arguments out of a restart fact."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("missing tool name")
+    if not shell:
+        return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("invalid command")
+    if len(raw) > 4096:
+        return name
+    try:
+        lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        command = list(lexer)
+    except ValueError:
+        return name
+    if command[:1] == ["cd"] and command[2:3] in (["&&"], [";"]):
+        command = command[3:]
+    for word in command:
+        if re.match(r"[a-zA-Z_]\w*=", word):
+            continue
+        # Even short, plain-looking positional arguments can be secrets.
+        executable = word.rsplit("/", 1)[-1]
+        return executable if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,23}", executable) else name
+    return name
 
 
 def normalize_preview_text(text: str, *, strip_quick_replies: bool = True) -> str:

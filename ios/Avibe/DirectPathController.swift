@@ -1754,7 +1754,7 @@ final class DirectPathController {
         // before the public name's word: what the App sends by itself (a
         // recording left over, a receipt) waits for it, three seconds and a
         // half at most, rather than be sent where the path is not yet.
-        if transport.awaitsPublicWord {
+        if transport.awaitsPublicWord, selectedTarget?.authority == authority {
             return .unavailable
         }
         return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
