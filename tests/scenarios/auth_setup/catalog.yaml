@@ -665,6 +665,16 @@ scenarios:
     reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer asks once, and Enter changes nothing. Only avibe.bot, the connector and the service start are peers.
     supporting_tests:
       - tests/test_remote_login_cli.py
+  - id: AUTH-SETUP-972
+    name: A fresh server whose address does not answer yet is bound all the same, and its terminal says Ready only once it does
+    status: covered
+    kind: recovery
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_fresh_server_is_bound_although_its_address_does_not_answer_yet
+    reason: The command as typed, through the real parser, claim, publication and the real question to the public address. Cloudflare answers with its error page, for a while or to the end, or Ctrl+C ends the wait; the binding stands, the exit code is 0, and where to sign in is said last. Only avibe.bot, Cloudflare, the connector and the service start are peers.
+    supporting_tests:
+      - tests/test_remote_login_cli.py
   - id: AUTH-SETUP-963
     name: An Agent outside Avibe gets a link at once, only the account it named can bind the server, and the owner is told in his main chat
     status: covered
@@ -706,15 +716,16 @@ scenarios:
     supporting_tests:
       - tests/test_remote_sign_in_again.py
   - id: AUTH-SETUP-968
-    name: A page on the computer binds it into an organisation, and only the browser that began it brings the key
+    name: A page on the computer binds it into an organisation for the person at it, and only the browser that began it brings the key
     status: covered
     kind: authorization
     layer: scenario
     backend: personal-claims
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_page_on_the_computer_binds_it_into_an_organisation
-    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
+    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. A program that Avibe started gets neither a beginning nor the question of taking the binding away. Only avibe.bot is a peer; the choice itself is made there and tested there.
     supporting_tests:
       - tests/test_page_claim.py
+      - tests/test_page_binding_caller.py
   - id: AUTH-SETUP-971
     name: A bound computer signs in again at its terminal for new credentials of the same Avibe, or stays as it is
     status: covered
@@ -1524,6 +1535,9 @@ scenarios:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_remote_update_popup_requires_recovery_acknowledgement_and_fresh_request
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_popup_delayed_native_work_cannot_show_after_source_retirement
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_recovery_finalization_retires_an_approved_loading_remote_popup
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_going_back_while_an_ended_sign_in_is_made_again_lands_on_this_computer
+      - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_a_sign_in_that_ends_while_its_page_is_just_shown_is_not_missed
   - id: AUTH-SETUP-177
     name: Remote and embedded documents gain no Desktop local capability or account credentials
     status: gap
@@ -2152,4 +2166,18 @@ scenarios:
       the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
     supporting_tests:
       - tests/test_known_devices.py
+  - id: AUTH-SETUP-974
+    name: Signing out in the page leads nobody back in, here or with the same sign-in at avibe.bot
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_sign_out_scenario.py::test_signing_out_in_the_page_leads_nobody_back_in
+    reason: >-
+      A browser goes through the real login, callback and logout routes over the real store, with the reference in the
+      claims of the exchange, and the real worker sends what is queued. Only avibe.bot's answers are fixtures.
+    supporting_tests:
+      - tests/test_known_devices.py
+      - tests/test_device_account_signout.py
 next_priority: []

@@ -83,6 +83,7 @@ jobs:
       unit_total: ${{ steps.scope.outputs.unit_total }}
       unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
       unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
+      ui_vitest_guard: ${{ steps.scope.outputs.ui_vitest_guard }}
       ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
       ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
       ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
@@ -453,6 +454,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Verify UI-wide Python contracts when Python shards are skipped
         if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        env:
+          UI_VITEST_GUARD: ${{ needs.changes.outputs.ui_vitest_guard }}
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           mkdir -p ui/dist
@@ -462,7 +465,8 @@ jobs:
             tests/test_backend_registration_contract.py \
             tests/test_show_page_legacy_ui_removed.py \
             tests/test_api_save_config_merge.py \
-            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes
+            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes \
+            ${UI_VITEST_GUARD:+"$UI_VITEST_GUARD"}
 
   ui-tests:
     needs: changes
@@ -2167,6 +2171,9 @@ jobs:
       - name: Verify the native UI listener lifecycle on Windows
         run: python -m pytest -q tests/test_ui_listener_lifecycle.py
 
+      - name: Run the connector-origin tests on Windows
+        run: python -m pytest -q -ra tests/test_ui_connector_origin.py
+
       - name: Verify Windows Computer Use process ownership and kernel pipes
         timeout-minutes: 5
         shell: pwsh
@@ -2177,6 +2184,14 @@ jobs:
 
       - name: Verify Windows Controller control IPC
         run: python -m pytest tests/test_control_ipc.py -q
+
+      # What the desktop app asks before it offers a name. Windows describes a file
+      # by its path and by its open handle in different ways, which no other system does.
+      - name: Verify that this computer's own binding can be read on Windows
+        run: python -m pytest tests/test_desktop_bound_observation.py tests/test_desktop_claim_pipe.py tests/test_desktop_claim_admission.py tests/test_service_claim_binding.py -q -ra
+
+      - name: Verify that the cached model list is read on Windows
+        run: python -m pytest tests/test_models_dev_catalog.py -q -ra -k "cache or cached or replacement"
 
       # Task, Watch, Session and Run changes are applied by the service from the
       # caller's own cwd and inputs, over the Windows descriptor endpoint.
@@ -2305,15 +2320,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   windows-agent:
-    name: windows-agent (${{ matrix.os }})
+    name: windows-${{ matrix.suite }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
+      # Windows PowerShell 5.1 pushed the Arm installer job to 18m33s.
+      # Keep the agent limits unchanged; split the installer if it reaches 25m.
       matrix:
-        os: [windows-latest, windows-11-arm]
+        include:
+          - {os: windows-latest, suite: agent, minutes: 20}
+          - {os: windows-11-arm, suite: agent, minutes: 20}
+          - {os: windows-11-arm, suite: installer, minutes: 30}
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -2398,6 +2418,7 @@ jobs:
       # A volume without ACLs or named streams, where a replace keeps what it
       # can: FAT32 on a small virtual disk.
       - name: Prepare a FAT volume
+        if: matrix.suite == 'agent'
         run: |
           $vhd = Join-Path $env:RUNNER_TEMP "fat.vhdx"
           $script = Join-Path $env:RUNNER_TEMP "fat.diskpart"
@@ -2416,6 +2437,7 @@ jobs:
       # The four CPU-time bounds are set for the Linux shards, which run them;
       # Windows' interpreter is slower, and on Arm it is emulated.
       - name: Verify the file tools
+        if: matrix.suite == 'agent'
         run: >-
           python -m pytest -q -ra
           -k "not without_walking_it and not bounded_by_lines and not stays_linear and not nfkc_expansion"
@@ -2425,14 +2447,17 @@ jobs:
           tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
 
       - name: Verify configured ACP ownership across service lifetimes
+        if: matrix.suite == 'agent'
         run: python -m pytest -q -ra tests/test_configured_child_owner.py
 
       - name: Verify Vibey's tool lines
+        if: matrix.suite == 'agent'
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path
 
       # The job host's Windows backend: a job object instead of a process
       # group, and job files replaced and read in a way that cannot collide.
       - name: Verify the job host
+        if: matrix.suite == 'agent'
         run: >-
           python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
           tests/agent_core/tools/test_jobs_retention.py
@@ -2440,16 +2465,23 @@ jobs:
       # The command tool on Windows, under PowerShell 7 and under Windows
       # PowerShell 5.1, which every Windows has.
       - name: Verify the powershell tool
+        if: matrix.suite == 'agent'
         run: python -m pytest -q -ra tests/agent_core/tools/test_powershell.py
 
-      - name: Verify locked Windows installer failures and upgrade recovery guidance
-        run: >-
-          python -m pytest -q -ra
-          tests/test_windows_install_release.py tests/test_install_network_guidance.py tests/test_install_status.py
+      # Smoke uses --noconftest without project dependencies. The real service
+      # restart cases need this environment. Print the same timings on both CPUs.
+      - name: Verify Windows installer failures and restart prompts
+        if: matrix.os == 'windows-latest' || matrix.suite == 'installer'
+        run: python -m pytest -v -ra --durations=0 --durations-min=0 tests/test_windows_install_release.py
+
+      - name: Verify upgrade recovery guidance
+        if: matrix.suite == 'agent'
+        run: python -m pytest -q -ra tests/test_install_network_guidance.py tests/test_install_status.py
 
       # Its job object is the one the watch worker uses; no other job runs
       # this file on Windows.
       - name: Verify the watch worker's job object
+        if: matrix.suite == 'agent'
         run: python -m pytest -q -ra tests/test_watch_worker.py
 
       # Read by scenario-evidence, which proves each covered scenario row's

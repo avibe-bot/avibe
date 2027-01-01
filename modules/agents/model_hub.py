@@ -541,7 +541,7 @@ _HUB_SUPPLY_REFUSALS = {
 _MODELS_ROUTE_REFUSALS = frozenset(
     {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.route_set_aside",
      "modelHub.launch.route_set_aside_many", "modelHub.launch.model_unlisted",
-     "modelHub.launch.credential_unreadable"}
+     "modelHub.launch.credential_unreadable", "modelHub.launch.engine_locked"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 
@@ -681,7 +681,8 @@ def hold_refused_input(context: Any, *, fixed_in_models: bool = True) -> None:
 
     if context is not None:
         mark_prewrite_recovery_required(
-            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON
+            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON,
+            until_a_model=fixed_in_models,
         )
 
 
@@ -696,7 +697,7 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
 
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
-        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
+        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}", until_a_model=True)
     elif error.supply_state == "interrupted" and said_in_a_topic(context):
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
@@ -749,6 +750,56 @@ async def wait_for_own_sign_in(
             # Another source may come back, or be added, before the deadline.
             await asyncio.sleep(min(max(remaining, 0.05), _OWN_SIGN_IN_RECHECK_SECONDS))
     finally:
+        if router.own_sign_in_waits.pop(turn_id, None) is not None:
+            publish_recovery_changed(controller, turn_id)
+
+
+async def wait_for_the_engine(
+    controller: Any, backend: str, request: Any, *, on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Hold a Turn that would go through the Model Hub while its engine is not here yet or does not start, however long.
+
+    The gateway waits inside the model request, where the program's own clock runs. Here it has not begun. Shown and
+    stopped like the wait above, and over when its way changes: he may have signed the program in meanwhile.
+    """
+
+    router = getattr(controller, "model_hub_runtime", None)
+    if backend not in MODEL_HUB_BACKENDS or backend == "vibey" or not isinstance(router, ModelHubRuntimeRouter):
+        return  # Vibey has no clock for its gateway.
+    subagent = request.subagent_model is not None
+    model = str((request.subagent_model if subagent else request.vibe_agent_model) or "").strip()
+    effort = request.subagent_reasoning_effort if subagent else request.vibe_agent_reasoning_effort
+    from core.model_hub_progress import publish_recovery_changed
+
+    turn_id = str((getattr(request.context, "platform_specific", None) or {}).get("turn_token") or "")
+
+    def observe(wait: dict | None) -> None:
+        if turn_id and wait is not None:
+            router.own_sign_in_waits[turn_id] = {**wait, "request_id": "launch"}
+            publish_recovery_changed(controller, turn_id)
+
+    waiting: asyncio.Future[None] | None = None
+    try:
+        service = router.service
+        if not model or (service.had_an_engine and not await service.has_no_engine()):  # Then it is one small file.
+            return
+        # The way first: until an engine has worked here, asking for it waits for whoever is starting it, and a Stop with it.
+        # His own sign-in needs none.
+        if not await router.goes_through_the_engine(cast(BackendName, backend), model, effort) or not await service.has_no_engine():
+            return
+        if on_wait is not None:
+            await on_wait()
+        waiting = asyncio.ensure_future(router.service.wait_for_an_engine(observe))
+        while not (await asyncio.wait({waiting}, timeout=_OWN_SIGN_IN_RECHECK_SECONDS))[0]:
+            if await router.goes_through_the_engine(cast(BackendName, backend), model, effort) is False:
+                return
+        await waiting
+    except ModelHubError:
+        return  # Switched off meanwhile, for one. The launch says what is wrong.
+    finally:
+        if waiting is not None:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
         if router.own_sign_in_waits.pop(turn_id, None) is not None:
             publish_recovery_changed(controller, turn_id)
 
@@ -1124,6 +1175,20 @@ class ModelHubRuntimeRouter:
         if resolution.channel == "direct" or resolution.source is not None or not cooling:
             return None
         return min(cooling, key=lambda hop: parse_model_hub_timestamp(hop.retry_at))
+
+    async def goes_through_the_engine(
+        self, backend: BackendName, requested_model: str, reasoning_effort: str | None = None,
+    ) -> bool | None:
+        """None: it cannot be told now. A way that is refused does not go there; the launch says what is wrong."""
+        try:
+            config = await asyncio.to_thread(self.service.store.load)
+            _, resolution = await self._resolve_turn(config, backend, requested_model, reasoning_effort=reasoning_effort)
+        except ModelHubError:
+            return False
+        except Exception:
+            logger.warning("Whether %s goes through the Model Hub engine is not known", backend, exc_info=True)
+            return None
+        return resolution.source is not None and resolution.source.supply_channel == "hub"
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:
@@ -1982,7 +2047,8 @@ class ModelHubRuntimeRouter:
                 {
                     "name": provider_spec["name"],
                     "npm": provider_spec["npm"],
-                    "options": {"apiKey": gateway_token, "baseURL": base_url},
+                    # The gateway bounds every wait for a provider itself, and for its engine it may wait for hours.
+                    "options": {"apiKey": gateway_token, "baseURL": base_url, "headerTimeout": False},
                     "models": {},
                 },
             )

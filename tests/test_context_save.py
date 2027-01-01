@@ -272,16 +272,18 @@ async def test_compaction_dependencies_and_fork(ready, engine, session, transcri
     assert 'retired memo' not in str((await _view(transcript, session)).messages)
 
 
-async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session, transcript):
+@pytest.mark.parametrize('mode, skipped', [('normal', 0), ('rolling', 1)])  # The second says that something was left out.
+async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session, transcript, mode, skipped):
     from core.agent_core.harness.context import CarriedSkill, compaction_payload, memo_item, skill_candidates
 
     await _turn(engine, transcript, session, 'tail')
     start = await _view(transcript, session)
     first = start.units[0].lead.row_id
-    payload = compaction_payload(start, 1, mode='normal', reason='threshold', checkpoint='before', state=[],
-                                 earlier_record=None, tokens_before=5000, threshold=1000, window=32000,
+    payload = compaction_payload(start, 1, mode=mode, reason='threshold', checkpoint='before', state=[],
+                                 earlier_record=None, tokens_before=5000, threshold=1000, window=32000, skipped=skipped,
                                  summarizer=None, usage=None, memo=[memo_item(1, 'obsolete words')], turn_inputs=[1],
                                  skills=[CarriedSkill('old-skill', 'r', 1., 'obsolete-skill-body')])
+    assert ('did not fit when this was written' in payload['summary']) == bool(skipped)
     payload.update(files_read=['obsolete-in'], files_modified=['obsolete-out'], files_modified_omitted=True)
     checkpoint = await transcript.append_payload(session, 'compaction', payload)
     await transcript.append_payload(session, 'replay_refusal', {

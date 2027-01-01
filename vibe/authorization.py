@@ -601,7 +601,6 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/home/preferences$",
         r"^/api/media/[^/]+(?:/(?:meta|thumb|preview))?$",
         r"^/api/permissions$",
-        r"^/api/permissions/resources/[^/]+/[^/]+/access$",
         r"^/api/show-pages$",
         r"^/api/show-pages/[^/]+/access$",
         r"^/api/show-pages/[^/]+/icon$",
@@ -679,6 +678,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("DELETE", r"^/api/bots/[^/]+$"),
         ("PUT", r"^/api/bots/[^/]+/avatar$"),
         ("GET", r"^/api/bots/[^/]+/remove-preview$"),
+        # Resource access rules are visible to managers; changes remain owner-only.
+        ("GET", r"^/api/permissions/resources/[^/]+/[^/]+/access$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),
         ("PATCH", r"^/api/agents/[^/]+$"),
@@ -792,8 +793,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/context-rewrite/(?:detail|list|preview-edit|save)$"),
-        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
-        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter)$"),
+        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
+        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|topic-list|source-filter)$"),
         ("DELETE", r"^/api/settings/experimental/source-filter/log(?:/[^/]+)?$"),
         # MCP Hub management; /api/mcp/oauth/callback stays Viewer/public below.
         ("POST", r"^/api/mcp(?:/discover)?$"),

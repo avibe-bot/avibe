@@ -41,9 +41,11 @@ VIBE_CANDIDATE_BIN_PATH=""
 ASTRAL_PYTHON_INSTALL_MIRROR="https://releases.astral.sh/github/python-build-standalone/releases/download"
 UV_INSTALL_PYTHON_MIRROR=""
 LAUNCH_AFTER_INSTALL=""
+RESTART_AFTER_INSTALL=""
 PURGE_USER_DATA=""
 ASSUME_YES=""
 AVIBE_LAUNCHED=""
+AVIBE_PREEXISTING_SERVICE_RUNNING=""
 ORIGINAL_PATH="$PATH"
 if [ -n "${AVIBE_HOME:-}" ]; then
     AVIBE_RUNTIME_HOME="${AVIBE_HOME/#\~/$HOME}"
@@ -449,6 +451,7 @@ uv_tool_install() {
     # durable generation and activate its launcher only after uv exits
     # successfully, so an interrupted copy cannot damage the active install.
     local generation_root="$AVIBE_RUNTIME_HOME/runtime/install-generations/$(date +%s)-$$-${RANDOM}"
+    VIBE_CANDIDATE_BIN_PATH=""
     # 3.0.13 identifies uv-managed installs from the executable's /uv/tools/
     # path. Keep that released contract in every generation so the old binary
     # can hand the first upgrade to uv instead of falling through to pip.
@@ -1080,6 +1083,42 @@ pair_remote_access() {
     info "Starting Avibe service..."
     "$vibe_cmd" start
     success "Avibe service started"
+}
+
+require_existing_home() {
+    # --restart is an upgrade, never a first install. A terminal may belong
+    # to a different account or lack the service's custom AVIBE_HOME.
+    local marker
+    for marker in "$AVIBE_RUNTIME_HOME/config/config.json" "$AVIBE_RUNTIME_HOME/state/vibe.sqlite"; do
+        if [ -f "$marker" ] && [ -s "$marker" ] && [ -r "$marker" ] && [ -O "$marker" ]; then
+            return 0
+        fi
+    done
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+        zh*|ZH*) error "这里没找到 Avibe。请用运行 Avibe 的系统账号执行这条命令。如果改过数据目录，先设好 AVIBE_HOME。" ;;
+        *) error "No Avibe installation found here. Run this command as the user who runs Avibe. If you use a custom Avibe folder, set AVIBE_HOME first." ;;
+    esac
+}
+
+restart_installed_vibe() {
+    # PATH can still name the old pip install. Only the generation activated
+    # by this run may request a restart, never a rediscovered executable.
+    local candidate="$VIBE_CANDIDATE_BIN_PATH" launcher="$VIBE_TOOL_BIN_DIR/vibe" status=0
+    if [ -z "$VIBE_TOOL_BIN_DIR" ] || [ ! -x "$candidate" ] || [ ! "$launcher" -ef "$candidate" ]; then
+        warn "Installation complete. Please restart Avibe."
+        return 0
+    fi
+    # Future upgrades need the stable public path, not the generation that
+    # happens to own it now. Override any old pip launcher inherited here.
+    (
+        cd "$AVIBE_RUNTIME_HOME" || exit 1
+        env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
+            VIBE_CURRENT_EXECUTABLE="$launcher" "$launcher" restart
+    ) || status=$?
+    if [ "$status" -ne 0 ]; then
+        warn "Installation complete. Please restart Avibe."
+        return "$status"
+    fi
 }
 
 launch_vibe() {
@@ -1939,6 +1978,48 @@ uninstall_avibe() {
     return "$failed"
 }
 
+avibe_activated_launcher_matches() {
+    local candidate="${VIBE_CANDIDATE_BIN_PATH:-}"
+    local launcher="${VIBE_TOOL_BIN_DIR:+$VIBE_TOOL_BIN_DIR/vibe}"
+    [ -n "$launcher" ] && [ -x "$candidate" ] && [ -x "$launcher" ] && [ "$launcher" -ef "$candidate" ]
+}
+
+# Narrow, read-only check for whether this home already has a running
+# script-managed service that this launcher can restart.
+# Runs only the Python interpreter inside the generation activated by this run,
+# only when this home's service.lock already exists, and fails closed so errors
+# never block installation or print internal details.
+avibe_service_is_running() {
+    if [ "${RESTART_AFTER_INSTALL:-}" = "1" ]; then
+        return 1
+    fi
+    if ! avibe_activated_launcher_matches; then
+        return 1
+    fi
+    local candidate="${VIBE_CANDIDATE_BIN_PATH:-}"
+    local launcher="${VIBE_TOOL_BIN_DIR}/vibe"
+    if [ -z "${AVIBE_RUNTIME_HOME:-}" ] || [ ! -f "$AVIBE_RUNTIME_HOME/runtime/service.lock" ] || [ -L "$AVIBE_RUNTIME_HOME/runtime/service.lock" ]; then
+        return 1
+    fi
+    local gen_root="" gen_python=""
+    gen_root="$(dirname "$(dirname "$candidate")")"
+    if [ -x "$gen_root/uv/tools/avibe-os/bin/python" ]; then
+        gen_python="$gen_root/uv/tools/avibe-os/bin/python"
+    elif [ -x "$gen_root/uv/tools/avibe-os/bin/python3" ]; then
+        gen_python="$gen_root/uv/tools/avibe-os/bin/python3"
+    else
+        return 1
+    fi
+    (
+        cd "$AVIBE_RUNTIME_HOME" 2>/dev/null || exit 1
+        exec env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
+            AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
+            "$gen_python" -I -B -c \
+            'import sys; from vibe.runtime import verified_service_running; sys.exit(1) if not verified_service_running() else None; from vibe.restart_supervisor import desktop_restart_plan; sys.exit(0 if desktop_restart_plan(sys.argv[1])[1] is None else 1)' \
+            "$launcher"
+    ) >/dev/null 2>&1 </dev/null
+}
+
 # Detect a session without a local desktop browser (SSH or headless Linux).
 is_headless_session() {
     if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_CLIENT:-}" ] || [ -n "${SSH_TTY:-}" ]; then
@@ -1954,12 +2035,33 @@ is_headless_session() {
 print_next_steps() {
     local vibe_dir
     vibe_dir="$(dirname "${VIBE_BIN_PATH:-$HOME/.local/bin/vibe}")"
+    local service_running=0
+    if [ "${AVIBE_PREEXISTING_SERVICE_RUNNING:-}" = "1" ] && avibe_activated_launcher_matches; then
+        service_running=1
+    fi
 
     echo ""
     echo -e "${GREEN}Installation complete!${NC}"
-    echo ""
-    echo -e "${BLUE}Next steps:${NC}"
+    if [ "$service_running" -eq 1 ]; then
+        local restart_cmd="'vibe restart'"
+        local home_prefix=""
+        if [ -n "${AVIBE_HOME:-}" ]; then
+            home_prefix="AVIBE_HOME=$(LC_ALL=C printf '%q' "$AVIBE_RUNTIME_HOME") "
+        fi
+        if ! is_vibe_immediately_available; then
+            restart_cmd="${home_prefix}$(LC_ALL=C printf '%q' "$VIBE_TOOL_BIN_DIR/vibe") restart"
+        elif [ -n "$home_prefix" ]; then
+            restart_cmd="${home_prefix}vibe restart"
+        fi
+        echo ""
+        # Print the message literally so backslashes from printf '%q' are never
+        # interpreted by echo -e.
+        printf '%b%s\n' "${YELLOW}[WARN]${NC} " \
+            "Avibe is still running. Run ${restart_cmd} to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
+    fi
     if [ "${REMOTE_ACCESS_PAIRED:-}" = "1" ]; then
+        echo ""
+        echo -e "${BLUE}Next steps:${NC}"
         if is_vibe_immediately_available; then
             echo "  1. Open your avibe.bot URL"
             echo "  2. Sign in with the same avibe.bot account to continue"
@@ -1992,52 +2094,56 @@ print_next_steps() {
         return
     fi
 
-    if is_headless_session; then
-        if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
-            if is_vibe_immediately_available; then
-                echo "  1. Run 'vibe remote login' to bind this computer and turn on remote access"
+    if [ "$service_running" -eq 0 ]; then
+        echo ""
+        echo -e "${BLUE}Next steps:${NC}"
+        if is_headless_session; then
+            if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+                if is_vibe_immediately_available; then
+                    echo "  1. Run 'vibe remote login' to bind this computer and turn on remote access"
+                    echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                    echo "  3. Open the avibe.bot address it prints to finish setup in the browser"
+                else
+                    echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+                    echo "  2. Run 'vibe remote login' to bind this computer and turn on remote access"
+                    echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                    echo "  4. Open the avibe.bot address it prints to finish setup in the browser"
+                fi
+            elif is_vibe_immediately_available; then
+                echo "  1. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
                 echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
-                echo "  3. Open the avibe.bot address it prints to finish setup in the browser"
+                echo "  3. Open the avibe.bot address it prints to finish the setup wizard"
             else
                 echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
-                echo "  2. Run 'vibe remote login' to bind this computer and turn on remote access"
+                echo "  2. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
                 echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
-                echo "  4. Open the avibe.bot address it prints to finish setup in the browser"
+                echo "  4. Open the avibe.bot address it prints to finish the setup wizard"
+            fi
+        elif [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+            if is_vibe_immediately_available; then
+                echo "  1. Finish setup in the browser"
+                echo "  2. Choose your chat platform and agent backend"
+                echo "  3. Enable a channel or DM and send your first task"
+                echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
+            else
+                echo "  1. Finish setup in the browser"
+                echo "  2. Run 'export PATH=\"${vibe_dir}:\$PATH\"' for future terminal commands"
+                echo "  3. Choose your chat platform and agent backend"
+                echo "  4. Enable a channel or DM and send your first task"
+                echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
             fi
         elif is_vibe_immediately_available; then
-            echo "  1. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
-            echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
-            echo "  3. Open the avibe.bot address it prints to finish the setup wizard"
-        else
-            echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
-            echo "  2. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
-            echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
-            echo "  4. Open the avibe.bot address it prints to finish the setup wizard"
-        fi
-    elif [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
-        if is_vibe_immediately_available; then
-            echo "  1. Finish setup in the browser"
+            echo "  1. Run 'vibe' to open the setup wizard"
             echo "  2. Choose your chat platform and agent backend"
             echo "  3. Enable a channel or DM and send your first task"
             echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
         else
-            echo "  1. Finish setup in the browser"
-            echo "  2. Run 'export PATH=\"${vibe_dir}:\$PATH\"' for future terminal commands"
+            echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+            echo "  2. Run 'vibe' to open the setup wizard"
             echo "  3. Choose your chat platform and agent backend"
             echo "  4. Enable a channel or DM and send your first task"
             echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
         fi
-    elif is_vibe_immediately_available; then
-        echo "  1. Run 'vibe' to open the setup wizard"
-        echo "  2. Choose your chat platform and agent backend"
-        echo "  3. Enable a channel or DM and send your first task"
-        echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
-    else
-        echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
-        echo "  2. Run 'vibe' to open the setup wizard"
-        echo "  3. Choose your chat platform and agent backend"
-        echo "  4. Enable a channel or DM and send your first task"
-        echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
     fi
     echo ""
     echo -e "${BLUE}Quick commands:${NC}"
@@ -2069,6 +2175,7 @@ main() {
     for arg in "$@"; do
         case "$arg" in
             --launch) LAUNCH_AFTER_INSTALL="1" ;;
+            --restart) RESTART_AFTER_INSTALL="1" ;;
             --uninstall) uninstall="1" ;;
             --purge) PURGE_USER_DATA="1" ;;
             --yes) ASSUME_YES="1" ;;
@@ -2076,6 +2183,10 @@ main() {
         esac
     done
     # Each option means one thing, so a purge is never implied by another.
+    if [ "$RESTART_AFTER_INSTALL" = "1" ] &&
+        { [ "$uninstall" = "1" ] || [ "$LAUNCH_AFTER_INSTALL" = "1" ] || [ -n "$REMOTE_ACCESS_PAIRING_KEY" ]; }; then
+        error "--restart cannot be combined with --uninstall, --launch or pairing"
+    fi
     if [ "$uninstall" = "1" ] && [ "$LAUNCH_AFTER_INSTALL" = "1" ]; then
         error "--launch cannot be combined with --uninstall"
     fi
@@ -2088,6 +2199,10 @@ main() {
     if [ "$uninstall" = "1" ]; then
         uninstall_avibe
         exit $?
+    fi
+
+    if [ "$RESTART_AFTER_INSTALL" = "1" ]; then
+        require_existing_home
     fi
 
     local os
@@ -2106,7 +2221,14 @@ main() {
 
     # Install avibe-os
     install_vibe
-    
+
+    # An explicit upgrade is not a fresh launch. Do not search PATH or
+    # start setup when the protected activation did not select our candidate.
+    if [ "$RESTART_AFTER_INSTALL" = "1" ]; then
+        restart_installed_vibe
+        return
+    fi
+
     # Verify
     verify_installation
 
@@ -2114,6 +2236,13 @@ main() {
     # first use when no usable Node.js is installed). Warning-only so network
     # issues never break avibe.
     prepare_show_runtime
+
+    # Sample whether a script-managed service was already running BEFORE pairing
+    # or --launch may start the newly installed version.
+    AVIBE_PREEXISTING_SERVICE_RUNNING=""
+    if avibe_service_is_running; then
+        AVIBE_PREEXISTING_SERVICE_RUNNING="1"
+    fi
 
     # Compatibility for scripts that pass AVIBE_PAIRING_KEY. This runs through
     # the verified absolute vibe path, not PATH, so it works even when the

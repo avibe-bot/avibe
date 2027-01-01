@@ -5,10 +5,10 @@ import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
-import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import bot.avibe.android.direct.WorkbenchRouteReady
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
@@ -38,10 +38,8 @@ internal class NativeBridge(
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
-        if (!compatibility) {
-            put("app", 1).put("badge", 1)
-            if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
-        }
+        if (!compatibility) put("app", 1).put("badge", 1)
+        if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -50,11 +48,11 @@ internal class NativeBridge(
         .put("shellVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         .put("capabilities", capabilities)
         .apply { instanceName?.let { put("instance", JSONObject().put("name", it)) } }
-    private var script: ScriptHandler? = null
     private var installed = false
     private var compatibilitySource: String? = null
     private var compatibilityDocument: String? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
+    private var workbenchRoute: WorkbenchRouteReady? = null
     private var document = 0L
     private var lastHaptic = -100L
 
@@ -77,7 +75,7 @@ internal class NativeBridge(
             return true
         }
         try {
-            script = WebViewCompat.addDocumentStartJavaScript(webView, javascript.replace("__AVIBE_DOCUMENT__", "null"), origins)
+            WebViewCompat.addDocumentStartJavaScript(webView, javascript.replace("__AVIBE_DOCUMENT__", "null"), origins)
         } catch (_: UnsupportedOperationException) {
             WebViewCompat.removeWebMessageListener(webView, PORT)
             return false
@@ -98,16 +96,30 @@ internal class NativeBridge(
         document++
         compatibilityDocument = null
         replyToDocument = null
+        clearWorkbenchRouteReady()
     }
 
     fun emit(event: String, payload: Any = JSONObject.NULL) {
         replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", payload).toString())
     }
 
+    fun workbenchRouteReady(ready: WorkbenchRouteReady) {
+        workbenchRoute = ready
+        emitWorkbenchRouteReady()
+    }
+
+    fun clearWorkbenchRouteReady() {
+        workbenchRoute = null
+    }
+
+    private fun emitWorkbenchRouteReady() {
+        val ready = workbenchRoute ?: return
+        if (!isForegroundInstance() || !ready.isCurrent()) return
+        emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
+    }
+
+    /** The view is destroyed next and takes its script and listener along; see [MobileOnboardingView.close]. */
     fun close() {
-        script?.remove()
-        if (installed) WebViewCompat.removeWebMessageListener(webView, PORT)
-        script = null
         installed = false
         compatibilitySource = null
         clearDocument()
@@ -137,6 +149,7 @@ internal class NativeBridge(
         }
         if (request.length() == 1 && request.opt("subscribe") == true) {
             replyToDocument = reply
+            emitWorkbenchRouteReady()
             return
         }
         val method = request.opt("method") as? String
@@ -175,8 +188,11 @@ internal class NativeBridge(
     }
 
     private fun answer(method: String, params: JSONObject): JSONObject = when (method) {
-        "app.info" -> if (params.length() == 0) success(metadata)
-        else error("invalid_argument", "app.info takes no parameters.")
+        "app.info" -> when {
+            params.length() != 0 -> error("invalid_argument", "app.info takes no parameters.")
+            compatibility && showAccount == null -> unsupported()
+            else -> success(metadata)
+        }
         "app.openExternal" -> {
             val url = params.opt("url") as? String
             when {
@@ -200,7 +216,6 @@ internal class NativeBridge(
             when {
                 showAccount == null -> unsupported()
                 !valid -> error("invalid_argument", "Invalid account presentation parameters.")
-                !isForegroundInstance() -> inactive()
                 showAccount(when {
                     instances -> "sheet-instances"
                     params.opt("start") == "account" -> "sheet-account"
@@ -302,6 +317,7 @@ internal class NativeBridge(
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
         val documentSaveMethods = setOf("documentSave.begin", "documentSave.append", "documentSave.finish", "documentSave.cancel")
         val compatibilityMethods = documentSaveMethods + setOf(
+            "app.info", "app.setAccountActionAvailable", "app.showAccount", "app.showInstances",
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
             "localNotifications.status", "localNotifications.enable",

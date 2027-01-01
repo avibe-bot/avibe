@@ -385,8 +385,19 @@ def _start_fixture_original(monkeypatch, tmp_path, keep_original):
 
 
 class _SamplingClock:
-    # Advance only the optimizer's sampling clock; processes, I/O and locks are real.
+    # Real listeners need the full startup deadline. Compress only the phase
+    # under test, not the entire optimizer (including spawn and readiness).
     now = 0.0
+
+    def during(self, patch, name):
+        original = getattr(remote_access, name)
+
+        def accelerated(*args, **kwargs):
+            with patch.context() as scope:
+                scope.setattr(remote_access, 'time', self)
+                return original(*args, **kwargs)
+
+        patch.setattr(remote_access, name, accelerated)
 
     def monotonic(self):
         return self.now
@@ -432,7 +443,7 @@ def test_ra_tq_042_recovered_original_retires_real_candidate(monkeypatch, tmp_pa
             super().sleep(seconds)
 
     with monkeypatch.context() as patch:
-        patch.setattr(remote_access, 'time', RecoveryClock())
+        RecoveryClock().during(patch, '_candidate_average_snapshot')
         remote_access._run_route_optimization(config, 'availability',
                                              {**_quality(70), 'ha_connections': 0, 'protocol': 'quic'})
     assert candidate is not None
@@ -447,6 +458,39 @@ def test_ra_tq_042_recovered_original_retires_real_candidate(monkeypatch, tmp_pa
         scrape(candidate['metrics_url'], local=True)
     assert scrape(url, local=True).registered_connections == 4
     assert list(map(int, (tmp_path / 'connector-starts').read_text().split())) == [original, candidate['pid']]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
+def test_readiness_timeout_discards_only_the_unregistered_candidate(monkeypatch, tmp_path):
+    import signal
+
+    config, original, url = _start_fixture_original(monkeypatch, tmp_path, False)
+    try:
+        # Force the opposite order from the retirement tests: the deadline
+        # comes first. Only the new child inherits zero registered lines.
+        clock = _SamplingClock()
+        fault = _RetirementSignalFault(None)
+        fault.refuse = False
+        start = remote_access._start_candidate_connector
+
+        def observe_start(*args, **kwargs):
+            fault.loser, metrics = start(*args, **kwargs)
+            assert fault.loser != original
+            return fault.loser, metrics
+
+        with monkeypatch.context() as patch:
+            patch.setenv('TEST_CONNECTOR_LINES', '0')
+            patch.setattr(remote_access, '_start_candidate_connector', observe_start)
+            clock.during(patch, '_wait_candidate_ready')
+            patch.setattr(runtime, 'os', fault)
+            remote_access._run_route_optimization(config, 'availability',
+                                                 {**_quality(70), 'ha_connections': 0, 'protocol': 'quic'})
+        assert clock.now >= remote_access.RECOVERY_READY_TIMEOUT_SECONDS
+        assert fault.calls == [(fault.loser, signal.SIGTERM)] and not runtime.pid_alive(fault.loser)
+        assert remote_access._read_pid() == original and not remote_access._state_connector('candidate')
+        assert remote_access.tunnel_quality.scrape_metrics(url, local=True).registered_connections == 4
+    finally:
+        remote_access.stop(config)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
@@ -479,7 +523,7 @@ def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_
         return pid
 
     with monkeypatch.context() as patch:
-        patch.setattr(remote_access, 'time', _SamplingClock())
+        _SamplingClock().during(patch, '_candidate_average_snapshot')
         patch.setattr(remote_access, '_spawn_connector', observe_spawn)
         patch.setattr(runtime, 'os', fault)
         remote_access._run_route_optimization(config, 'availability',
@@ -1888,14 +1932,18 @@ def test_ra_tq_037_final_trigger_owns_retry_streak(monkeypatch):
     assert remote_access._parse_timestamp(recovery["next_attempt_at"]) == now + 15
 
 
-def test_ra_tq_034_monitor_defers_public_probes_and_recovery_until_binding_returns(monkeypatch, tmp_path):
-    from vibe import binding_health
+@pytest.mark.parametrize('pause', ['rejection', 'ending'])
+def test_ra_tq_034_monitor_defers_public_probes_and_recovery_until_binding_returns(monkeypatch, tmp_path, pause):
+    from vibe import binding_cut, binding_health
 
     config, active_pid, _, _ = _setup_recovery(monkeypatch, tmp_path, _quality(180))
     config.remote_access.vibe_cloud.instance_secret = 'device-secret'
     config.save()
-    binding_health._set(config, rejected=True)
-    assert binding_health.rejected_at(config) is not None
+    if pause == 'rejection':
+        binding_health._set(config, rejected=True)
+        assert binding_health.rejected_at(config) is not None
+    else:
+        monkeypatch.setattr(binding_cut, 'latest', binding_cut.Cut(1, True))
     probes, decisions = [], []
     monkeypatch.setattr(remote_access.tunnel_quality.BackgroundRequestPathProbe, 'poll',
                         lambda self, context, url, **kw: probes.append(url))
@@ -1906,7 +1954,10 @@ def test_ra_tq_034_monitor_defers_public_probes_and_recovery_until_binding_retur
 
     def tick(seconds):
         if len(probes) == 2:
-            binding_health._set(config, rejected=False)
+            if pause == 'ending':
+                binding_cut.latest = None
+            else:
+                binding_health._set(config, rejected=False)
         if len(probes) >= 3:
             raise _StopMonitor
 
@@ -2620,6 +2671,58 @@ def test_ra_tq_024_pinned_protocol_rejects_stale_tail_evidence(
             "/usr/local/bin/cloudflared",
             stale,
         )
+
+
+@pytest.mark.parametrize('case', ['later_pid', 'pid_file_after_reboot', 'pid_file_timeout', 'timeout', 'owned_pin'])
+def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, case):
+    from vibe.connection_settings import journal
+
+    config, winner, candidate, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
+    now = time.time()
+    pid_file = remote_access._candidate_pid_path()
+    pid_file.write_text(str(candidate), encoding='utf-8')
+    os.utime(pid_file, (now - 900, now - 900))
+    if case not in {'pid_file_after_reboot', 'pid_file_timeout'}:
+        record = {'pid': candidate, 'started_at': now - 900, 'metrics_url': 'http://127.0.0.1:29002'}
+        if case == 'owned_pin':
+            record['pin_attempt'] = 'owned-pin'
+        remote_access._replace_state_connector('candidate', record)
+    alive.remove(winner)
+    command = runtime.get_process_command
+    monkeypatch.setattr(runtime, 'get_process_command', lambda pid: '' if pid == candidate else command(pid))
+    birth = {'later_pid': now - 800, 'pid_file_timeout': now - 1000}.get(case)
+    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: birth)
+    monkeypatch.setattr(remote_access.psutil, 'boot_time', lambda: now - (800 if case == 'pid_file_after_reboot' else 1800))
+    clock = [now]
+    monkeypatch.setattr(remote_access, '_wall_clock_now', lambda: clock[0])
+    monkeypatch.setattr(journal, 'owns_pin_replica', lambda *args: True)
+    signals = []
+    monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: signals.append(pid))
+
+    assert not remote_access.status(config)['running']
+    assert not remote_access._connector_can_start_in_monitor(config)
+    if case in {'timeout', 'pid_file_timeout'}:
+        assert remote_access._reconcile_orphan_candidate_when_free() is False
+        if case == 'pid_file_timeout':
+            record = remote_access._state_connector('candidate')
+            assert record['pid'] == candidate and 'metrics_url' not in record
+            assert not remote_access.status(config)['running']
+        clock[0] += 599
+        assert remote_access._reconcile_orphan_candidate_when_free() is False
+        assert pid_file.exists()
+        assert not remote_access._connector_can_start_in_monitor(config)
+        clock[0] += 1
+    assert remote_access._reconcile_orphan_candidate_when_free() is True
+    if case == 'owned_pin':
+        assert remote_access._state_connector('candidate')['pin_attempt'] == 'owned-pin'
+        assert pid_file.exists()
+        assert not remote_access._connector_can_start_in_monitor(config)
+    else:
+        assert remote_access._state_connector('candidate') is None
+        assert not pid_file.exists()
+        assert remote_access._connector_can_start_in_monitor(config)
+    assert candidate in alive
+    assert not signals
 
 
 def test_restart_removes_candidate_recorded_only_in_pid_file(monkeypatch, tmp_path) -> None:

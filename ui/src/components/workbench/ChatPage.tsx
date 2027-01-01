@@ -43,7 +43,8 @@ import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } f
 import { isUnshownInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
-import { RestorePointsPanel } from './RestorePointsPanel';
+import { LazyDialog } from '../ui/lazy-dialog';
+import { LazyRestorePointsPanel } from './LazyRestorePointsPanel';
 import { RestorePointReturnToast } from './RestorePointReturnConfirm';
 import {
   onRestorePointsSettingChanged,
@@ -397,6 +398,28 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 const scheduledEmptyTopicDiscards = new Map<string, number>();
 const emptyTopicDiscardGeneration = new Map<string, number>();
+/** Topics left untouched and so deleted. Their entry is still in the browser's history. */
+const discardedEmptyTopics = new Set<string>();
+
+const passedHistoryEntries = new Set<string>();
+
+/** Back came to a topic that was never begun and is gone: it goes on to the page before it. With none before it the
+ *  Inbox takes its place, or each further Back would end here again. An entry is passed once: who comes to it again
+ *  came by Forward, and finds `children`, from where both ways are open. Key it by the entry: + can have put the same
+ *  topic there twice. */
+function PassOverDiscardedTopic({ entry, children }: { entry: string; children: React.ReactNode }) {
+  const navigate = useNavigate();
+  const [passing] = useState(() => !passedHistoryEntries.has(entry));
+  const passed = useRef(false);
+  useEffect(() => {
+    if (!passing || passed.current) return;
+    passed.current = true;
+    passedHistoryEntries.add(entry);
+    if (hasInAppBackEntry(window.history.state)) navigate(-1);
+    else navigate('/inbox', { replace: true });
+  }, [entry, navigate, passing]);
+  return passing ? null : children;
+}
 
 const noopPendingSubscribe = () => () => {};
 const zeroPendingVersion = () => 0;
@@ -1637,6 +1660,7 @@ export const ChatPage: React.FC = () => {
     () => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)),
     [queue, resendingIds],
   );
+  const userWaitingInTranscript = queue.some((row) => !isUnconfirmedRow(row) && (isWaitingRow(row) || (STEERING_STATES.has(String(row.state ?? '')) && (row.source ?? row.author) === 'user')));
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
   // Each send-now invocation owns its completion state. A request can survive
   // navigation away and back to the same session, so the session id alone is
@@ -3150,7 +3174,8 @@ export const ChatPage: React.FC = () => {
             setWorking(false);
           }
         } else {
-          setError(errorMessage(err) ?? String(err));
+          // Gone: the page says so in its own words, not by the code of the answer.
+          setError((err as { status?: unknown } | null)?.status === 404 ? null : errorMessage(err) ?? String(err));
           setFailedBootstrapSessionId(sessionId);
           setUnavailableSessionId(sessionUnavailable(err) ? sessionId : null);
           chatSnapshotRead.fail();
@@ -3434,6 +3459,7 @@ export const ChatPage: React.FC = () => {
     visitRevisions,
     chatSurfaceVisible,
     canChat,
+    hasLeftoverHold: Boolean(runtimeState.leftover_since),
   });
 
   useEffect(() => {
@@ -3567,7 +3593,7 @@ export const ChatPage: React.FC = () => {
         // reading already in flight can't clear this freshly-started turn.
         if (isOurs(data.session_id)) {
           const cb = workbenchEventsCallbacksRef.current;
-          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [], leftover_since: undefined }));
           // Agent Activity: a new turn begins → bump the generation (fresh empty
           // buffer). Any stale rows from the previous turn become invisible by
           // construction and can never merge with the new turn's rows.
@@ -3584,7 +3610,7 @@ export const ChatPage: React.FC = () => {
           cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
-          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
+          setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [], leftover_since: undefined }));
           workingSeededRef.current = false;
           turnKnownRef.current = true;
           workingRef.current = false;
@@ -3609,8 +3635,13 @@ export const ChatPage: React.FC = () => {
         }
       },
       onQueueUpdated: (data) => {
-        // The send-while-busy queue changed (enqueue / flush / per-item delete).
-        if (data.session_id === sessionIdRef.current || isOurs(data.session_id)) void workbenchEventsCallbacksRef.current.refreshQueue();
+        // The send-while-busy queue changed (enqueue / flush / per-item delete),
+        // or a pre-restart writer hold (`leftover_since`) changed without a turn.end.
+        if (data.session_id === sessionIdRef.current || isOurs(data.session_id)) {
+          const cb = workbenchEventsCallbacksRef.current;
+          void cb.refreshQueue();
+          if (cb.hasLeftoverHold || workingRef.current) void cb.syncTurnState();
+        }
       },
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
@@ -6237,7 +6268,9 @@ export const ChatPage: React.FC = () => {
               return;
             }
             emptyTopicDiscardGeneration.delete(targetId);
-            void api.discardEmptySession(targetId, { keepalive: true, token });
+            void api.discardEmptySession(targetId, { keepalive: true, token }).then(({ deleted }) => {
+              if (deleted) discardedEmptyTopics.add(targetId);
+            });
           })
           .catch(() => {
             // Fail safe: if kept voice takes cannot be read, leave the empty chat intact
@@ -6562,7 +6595,7 @@ export const ChatPage: React.FC = () => {
     if (viewState === 'failed' && openedFromNotification && unavailableSessionId === sessionId) {
       return <Navigate to="/inbox" replace />;
     }
-    return (
+    const failed = (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 py-8">
         <button
           type="button"
@@ -6581,8 +6614,13 @@ export const ChatPage: React.FC = () => {
         )}
       </div>
     );
+    return unavailableSessionId === sessionId && discardedEmptyTopics.has(sessionId)
+      ? <PassOverDiscardedTopic key={location.key} entry={location.key}>{failed}</PassOverDiscardedTopic>
+      : failed;
   }
 
+  // Loaded, and a later read answered that it is gone.
+  const goneWhileOpen = failedBootstrapSessionId === sessionId && unavailableSessionId === sessionId;
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
   const canUseRestorePoints = Boolean(
@@ -6781,10 +6819,10 @@ export const ChatPage: React.FC = () => {
             </button>
           </div>
         )}
-        {(error || pendingTopic?.error) && !serviceMigrating && (
+        {(error || pendingTopic?.error || goneWhileOpen) && !serviceMigrating && (
           <div role="alert" className="motion-appear mx-auto mt-3 flex w-full max-w-[1080px] items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             <div className="min-w-0 flex-1">
-              {error ?? pendingTopic?.error}
+              {error ?? pendingTopic?.error ?? t('chat.notFound')}
               {!error && pendingTopic?.legacyUncertain ? (
                 <Link
                   className="ml-2 underline underline-offset-2"
@@ -6908,6 +6946,8 @@ export const ChatPage: React.FC = () => {
             onSendNow={sendQueueNow}
             sendingNow={sendingQueueNow}
             botName={conversationBotName}
+            leftoverSince={runtimeState.leftover_since}
+            hasWaitingUser={userWaitingInTranscript}
           />
         )}
         {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
@@ -6974,16 +7014,18 @@ export const ChatPage: React.FC = () => {
       )}
       </div>
       {restorePointsOpen && (
-        <RestorePointsPanel
-          variant={isDesktop ? 'desktop' : 'phone'}
-          sessionId={session.id}
-          sessionTitle={restorePointsTitle}
-          isBot={isBotTarget}
-          running={working}
-          returnAvailable={restorePointsStatus.return_available}
-          onClose={closeRestorePoints}
-          onReturned={handleRestorePointReturned}
-        />
+        <LazyDialog onFailed={closeRestorePoints}>
+          <LazyRestorePointsPanel
+            variant={isDesktop ? 'desktop' : 'phone'}
+            sessionId={session.id}
+            sessionTitle={restorePointsTitle}
+            isBot={isBotTarget}
+            running={working}
+            returnAvailable={restorePointsStatus.return_available}
+            onClose={closeRestorePoints}
+            onReturned={handleRestorePointReturned}
+          />
+        </LazyDialog>
       )}
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}

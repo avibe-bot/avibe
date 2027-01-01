@@ -42,10 +42,18 @@ The voice's maker stalls now and then in the middle of a piece (2 of 152 calls i
 
 An iPhone has only the managed source, and has it under Apple's Lockdown Mode too (iOS 27.2, simulator). Where a browser has
 none, the sound is WAV, or the player refuses before anything has sounded, the page
-reads in whole pieces as described above, in the same tap and for as long as the page stands.
+reads in whole pieces as described above, in the same tap and for as long as the page stands. A first piece
+that has come whole by then is played, not asked for again, and the next ones are cut as it was (`"stream": true`, each
+waited for whole).
 
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
 under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
+
+**The line is opened before the press** (`core/cloud_line.py`). A new one to avibe.bot takes 0.45 s, about a third of the wait
+for the first sound (test-app, 2027-01-01). When the button for a message comes into sight, in the bar or beside the
+bubble, the page says so to the same route with `{"soon": true}`, at most once in half a minute and not before voice is
+allowed. The host looks who may as for a piece, then fetches one file from avibe.bot, with no credential and no word of the
+message, and keeps that line for a minute. A press within about 0.7 s of the bar opens its own, as does anything that fails.
 
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
@@ -53,7 +61,10 @@ the rest stays for the voice box. The answer names the first day of the next mon
 
 ## The page
 
-`ui/src/lib/readAloud.ts` holds the one reading of the page. The tap opens one player: on a source that the pieces go into one
+`ui/src/lib/readAloud.ts` holds the one reading of the page: what is drawn, the player and the stop. How it is read,
+`readAloudPart.ts`, is not in the first load; an open chat fetches it when it is idle. A press before that opens the player
+in the tap all the same, on silence, and shows the waiting; if the part cannot be loaded, the corner says that it failed and
+the next press tries again. The tap opens one player: on a source that the pieces go into one
 after the other as they come (`soundFlow.ts`), so nothing stands between two; or on silence, and every whole piece is given to
 that player, because a phone lets a sound out a second later only from a player the tap has opened. Should it refuse all the
 same, the piece is kept and the next tap plays it. One sound at a time (`oneSound.ts`): the microphone, a voice's sample, a

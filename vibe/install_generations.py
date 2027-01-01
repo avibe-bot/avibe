@@ -26,6 +26,7 @@ except ImportError:  # Python 3.10; already a project dependency.
 
 from config import paths
 from config.atomic_io import read_snapshot, write_atomic
+from storage.lock import MigrationLockTimeout
 
 logger = logging.getLogger(__name__)
 # On Windows we skip open_files() and scan exe, cwd and cmdline (~1-2s per pass).
@@ -671,8 +672,12 @@ def collect_install_generations(
             if removed:
                 logger.info("Collected %d retired install generations", len(removed))
             return removed
+    except MigrationLockTimeout:
+        # Ordinary while an update runs, and no news for whoever types `vibe start` beside it.
+        logger.info("Install generation collection deferred: an installation is under way")
+        return []
     except Exception:
-        # This includes nonblocking lock acquisition and inspection failures.
+        # This includes inspection failures.
         # It must never escape to activation callers that discard a failed target.
         logger.warning("Install generation collection deferred", exc_info=True)
         return []

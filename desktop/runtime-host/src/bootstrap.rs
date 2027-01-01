@@ -216,12 +216,24 @@ fn parse_timeout(raw: &str) -> Option<Duration> {
 pub enum BootstrapTrigger {
     Launch,
     Retry,
+    /// First automatic recovery after readiness loss: asks `vibe start` to keep
+    /// a live unresponsive UI process instead of replacing it during a brief
+    /// outage, and never hands over from a foreign desktop Runtime.
     Recovery,
+    /// Escalated automatic recovery after a prolonged outage (or after a
+    /// handover pause): still never hands over from a foreign desktop Runtime,
+    /// but omits the keep-unresponsive-UI hint so a permanently hung UI server
+    /// is stopped and replaced while the healthy service keeps its PID.
+    RecoveryReplace,
 }
 
 impl BootstrapTrigger {
     fn allows_handover(self) -> bool {
         matches!(self, Self::Launch | Self::Retry)
+    }
+
+    fn keep_unresponsive_ui(self) -> bool {
+        matches!(self, Self::Recovery)
     }
 }
 
@@ -374,6 +386,15 @@ struct LaunchState {
     /// this app session. Survives `begin_run()` and `forget()`; cleared only
     /// when `adopt()` adopts `Presence::Mine`.
     adopted_external: Option<ExternalAdoption>,
+    /// Last validated loopback origin observed or adopted by this host. Used by
+    /// the passive recovery reconnect watcher when a failed recovery could not
+    /// re-resolve the endpoint (for example during a disk stall). Cleared on
+    /// explicit stop/removal (`forget()`).
+    last_origin: Option<LoopbackOrigin>,
+    /// Last resolved launcher's expected desktop runtime identity so passive
+    /// recovery probes can verify identity without resolving private files on
+    /// every tick.
+    last_expected_runtime_id: Option<String>,
     /// The shell has evidence that a Runtime may still be alive, whether or not
     /// it is this shell's.
     runtime_may_be_running: bool,
@@ -433,6 +454,7 @@ impl LaunchState {
         self.retire_claim();
         *self = LaunchState {
             adopted_external: self.adopted_external.clone(),
+            last_expected_runtime_id: self.last_expected_runtime_id.clone(),
             stopping: self.stopping,
             epoch: self.epoch,
             ..LaunchState::default()
@@ -1036,15 +1058,181 @@ impl RuntimeHost {
         .unwrap_or(crate::migration::DatabaseRevisionCheck::Unavailable)
     }
 
+    /// Last validated loopback origin this host resolved or adopted, if any.
+    pub fn last_known_origin(&self) -> Option<LoopbackOrigin> {
+        self.launched_runtime().last_origin.clone()
+    }
+
+    /// Passively checks whether `origin` now serves a ready Runtime that this
+    /// host may adopt without launching or replacing anything (no subprocess
+    /// spawns, no launch preparation, no state mutation).
+    pub async fn is_recovery_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
+        let (stopping, cached_id, external_at_origin) = {
+            let state = self.launched_runtime();
+            (
+                state.stopping,
+                state.last_expected_runtime_id.clone(),
+                state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin),
+            )
+        };
+        if stopping {
+            return false;
+        }
+        if external_at_origin {
+            return self.is_external_origin_ready(origin).await;
+        }
+        let (expected_id, identified) = if self.settings.origin_override.is_some() {
+            (None, false)
+        } else if let Some(id) = cached_id {
+            (Some(id), true)
+        } else if self.has_bundled_runtime() {
+            let Some(id) = self.expected_bundled_runtime_id().await else {
+                return false;
+            };
+            self.launched_runtime().last_expected_runtime_id = Some(id.clone());
+            (Some(id), true)
+        } else {
+            (None, false)
+        };
+        let presence = match tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.probe.presence(origin, expected_id.as_deref()),
+        )
+        .await
+        {
+            Ok(presence) => presence,
+            Err(_) => return false,
+        };
+        let (stopping, external_at_origin) = {
+            let state = self.launched_runtime();
+            (
+                state.stopping,
+                state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin),
+            )
+        };
+        if stopping {
+            return false;
+        }
+        if external_at_origin {
+            return presence == Presence::Unmanaged;
+        }
+        match presence {
+            Presence::Mine { ready: true } | Presence::Unmanaged => true,
+            Presence::Foreign { ready: true, .. } => !identified,
+            _ => false,
+        }
+    }
+
+    /// Passively reattaches to a ready Runtime at `origin` without preparing or
+    /// spawning any launch helper and without handing over from a foreign
+    /// predecessor. Returns `Some(status)` only when adoption reaches
+    /// `BootstrapPhase::Ready`; otherwise publishes nothing and returns `None`.
+    pub async fn reattach_ready(&self, sink: &dyn StatusSink, origin: &LoopbackOrigin) -> Option<BootstrapStatus> {
+        let (run, external_at_origin) = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                return None;
+            }
+            if state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin) {
+                (0, true)
+            } else {
+                (state.begin_run(), false)
+            }
+        };
+        if external_at_origin {
+            return self.reattach_external(sink, origin).await;
+        }
+        let (resolved, home) = if self.settings.origin_override.is_some() {
+            (None, None)
+        } else {
+            let launcher_factory = self.launcher.clone();
+            let resolved = tokio::task::spawn_blocking(move || launcher_factory.resolve().ok())
+                .await
+                .ok()
+                .flatten();
+            if self.has_bundled_runtime() && resolved.is_none() {
+                return None;
+            }
+            let home = resolved.as_ref().and_then(|r| r.runtime_home());
+            if let Some(id) = resolved
+                .as_ref()
+                .and_then(|r| r.expected_runtime_id())
+                .map(str::to_owned)
+            {
+                self.launched_runtime().last_expected_runtime_id = Some(id);
+            }
+            (resolved, home)
+        };
+        let identified =
+            self.has_bundled_runtime() || resolved.as_ref().is_some_and(|r| r.expected_runtime_id().is_some());
+        let presence = tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.observe_presence(run, origin, resolved.as_ref()),
+        )
+        .await
+        .ok()?;
+        if !self.receipt_run_current(run) {
+            return None;
+        }
+        let external_at_origin = self
+            .launched_runtime()
+            .adopted_external
+            .as_ref()
+            .is_some_and(|e| e.origin == *origin);
+        let adoptable = if external_at_origin {
+            presence == Presence::Unmanaged
+        } else {
+            match presence {
+                Presence::Mine { ready: true } | Presence::Unmanaged => true,
+                Presence::Foreign { ready: true, .. } => !identified,
+                _ => false,
+            }
+        };
+        if !adoptable {
+            return None;
+        }
+        let status = self
+            .adopt(
+                sink,
+                origin,
+                (run, 1),
+                presence,
+                resolved.as_ref(),
+                home.as_deref(),
+                BootstrapNoticeCode::Adopted,
+            )
+            .await;
+        if status.phase == BootstrapPhase::Ready {
+            // Reattach may succeed after a previous timed-out helper already
+            // exited; drop a finished helper slot while preserving liveness.
+            let mut state = self.launched_runtime();
+            if state.attempt.as_ref().is_some_and(|attempt| !attempt.watch.pending()) {
+                state.retain_completed_attempt_liveness();
+                state.attempt = None;
+            }
+            Some(status)
+        } else {
+            None
+        }
+    }
+
     /// Passively probes whether an externally managed Runtime
     /// (`Presence::Unmanaged`) is serving `origin` again while this host holds
     /// an external-adoption fence, without starting a bootstrap run, mutating
     /// ownership state, or spawning anything.
     pub async fn is_external_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
-        if !self.has_external_adoption() {
-            return false;
-        }
-        self.probe.presence(origin, None).await == Presence::Unmanaged && self.has_external_adoption()
+        let expected = {
+            let state = self.launched_runtime();
+            let Some(external) = state.adopted_external.as_ref() else {
+                return false;
+            };
+            external
+                .launcher
+                .as_ref()
+                .and_then(|launcher| launcher.expected_runtime_id())
+                .map(str::to_owned)
+        };
+        self.probe.presence(origin, expected.as_deref()).await == Presence::Unmanaged && self.has_external_adoption()
     }
 
     /// Reattaches directly to an externally managed Runtime
@@ -1064,7 +1252,11 @@ impl RuntimeHost {
             let run = state.begin_run();
             (run, external.launcher, external.home)
         };
-        let presence = self.observe_presence(run, origin, launcher.as_ref()).await;
+        let expected = launcher.as_ref().and_then(|launcher| launcher.expected_runtime_id());
+        // Probe directly without `observe_presence`: seeing `Presence::Mine`
+        // while holding an external-adoption fence must not grant owned-runtime
+        // stop authority.
+        let presence = self.probe.presence(origin, expected).await;
         if presence != Presence::Unmanaged || !self.receipt_run_current(run) {
             return None;
         }
@@ -1429,7 +1621,7 @@ impl RuntimeHost {
         sink: &dyn StatusSink,
         checked_origin: &LoopbackOrigin,
     ) -> Option<BootstrapStatus> {
-        self.bootstrap_inner(sink, BootstrapTrigger::Recovery, Some(checked_origin))
+        self.bootstrap_inner(sink, BootstrapTrigger::RecoveryReplace, Some(checked_origin))
             .await
     }
 
@@ -1444,9 +1636,12 @@ impl RuntimeHost {
             let run = state.begin_run();
             (run, state.adopted_external.clone())
         };
-        let external_fence = matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::Retry)
-            .then_some(adopted_external)
-            .flatten();
+        let external_fence = matches!(
+            trigger,
+            BootstrapTrigger::Recovery | BootstrapTrigger::RecoveryReplace | BootstrapTrigger::Retry
+        )
+        .then_some(adopted_external)
+        .flatten();
         if checked_absent_origin.is_none() {
             publish(
                 sink,
@@ -1488,6 +1683,19 @@ impl RuntimeHost {
         let same_external_origin = external_fence
             .as_ref()
             .is_some_and(|external| external.origin == origin);
+        {
+            let mut state = self.launched_runtime();
+            if !state.stopping && state.epoch == run {
+                state.last_origin = Some(origin.clone());
+                if let Some(id) = resolved_launcher
+                    .as_ref()
+                    .and_then(|launcher| launcher.expected_runtime_id())
+                    .map(str::to_owned)
+                {
+                    state.last_expected_runtime_id = Some(id);
+                }
+            }
+        }
         if let Some(expected_origin) = checked_absent_origin {
             if &origin != expected_origin || same_external_origin || forbid_launch_external_home {
                 return None;
@@ -1642,8 +1850,23 @@ impl RuntimeHost {
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
+        // For an escalated replacement recovery (`RecoveryReplace`), a stale
+        // transient failure from the earlier recovery (such as `RuntimeNotReady`
+        // emitted just after the 120s observation budget expired) is superseded
+        // by the decision to replace a hung UI: clear the finished slot and
+        // proceed to launch, while still surfacing non-recoverable refusals
+        // (e.g. disk full or ownership lost).
         if let Some(notice) = self.retained_exit_failure(&origin).await {
-            return Some(publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true)));
+            let superseded_by_replace = trigger == BootstrapTrigger::RecoveryReplace
+                && matches!(
+                    notice.code,
+                    BootstrapNoticeCode::RuntimeDiscoveryFailed
+                        | BootstrapNoticeCode::ReadyTimeout
+                        | BootstrapNoticeCode::LauncherExited
+                );
+            if !superseded_by_replace {
+                return Some(publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true)));
+            }
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
@@ -1674,7 +1897,12 @@ impl RuntimeHost {
         }
         // The lock makes the decision and launch atomic, so concurrent runs
         // cannot both start the Runtime.
-        let launched = self.launch_if_needed(launcher.clone(), trigger.allows_handover(), prepared);
+        let launched = self.launch_if_needed(
+            launcher.clone(),
+            trigger.allows_handover(),
+            trigger.keep_unresponsive_ui(),
+            prepared,
+        );
         drop(reservation);
         if let Err(error) = launched {
             return Some(publish(
@@ -2253,6 +2481,13 @@ impl RuntimeHost {
                 presence,
                 launcher: launcher.cloned(),
             });
+            state.last_origin = Some(origin.clone());
+            if let Some(id) = launcher
+                .and_then(|launcher| launcher.expected_runtime_id())
+                .map(str::to_owned)
+            {
+                state.last_expected_runtime_id = Some(id);
+            }
         }
         let status = publish(sink, BootstrapStatus::ready(origin, attempt, notice));
         // Only this app's own Runtime proves which bundle is current. Run
@@ -2369,6 +2604,7 @@ impl RuntimeHost {
         &self,
         launcher: Arc<dyn ResolvedRuntimeLauncher>,
         hand_over: bool,
+        keep_unresponsive_ui: bool,
         prepared: bool,
     ) -> Result<(), LaunchError> {
         let mut state = self.launched_runtime();
@@ -2383,7 +2619,8 @@ impl RuntimeHost {
             // Spawning the helper is evidence that a Runtime may exist even
             // when the helper later reports failure. Keep that fact separate
             // from retry deduplication and stop authority.
-            state.attempt = Some(launcher.launch_with_ready_timeout(hand_over, self.settings.ready_timeout)?);
+            state.attempt =
+                Some(launcher.launch_with_options(hand_over, self.settings.ready_timeout, keep_unresponsive_ui)?);
             state.runtime_may_be_running = true;
         }
         Ok(())
@@ -2693,7 +2930,7 @@ mod tests {
         }
 
         assert!(matches!(
-            host.launch_if_needed(resolved.clone(), false, true),
+            host.launch_if_needed(resolved.clone(), false, false, true),
             Err(LaunchError::RuntimeStop)
         ));
         assert_eq!(counting.launches.load(Ordering::SeqCst), 0);
@@ -3336,12 +3573,12 @@ mod tests {
             watch: LaunchWatch::exited(LaunchExit::Started),
         });
 
-        host.launch_if_needed(resolved.clone(), false, false)
+        host.launch_if_needed(resolved.clone(), false, false, false)
             .expect("an unprepared run waits instead");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 0);
         assert_eq!(counting.prepares.load(Ordering::SeqCst), 0);
 
-        host.launch_if_needed(resolved, false, true)
+        host.launch_if_needed(resolved, false, false, true)
             .expect("a prepared run launches");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 1);
     }
@@ -4430,7 +4667,7 @@ mod tests {
                 _: &Path,
                 _: &str,
                 _: Option<&str>,
-            ) -> Option<crate::migration::DatabaseRevisionCheck> {
+            ) -> crate::update_rollback::BackupCheckOutcome {
                 panic!("must not enter rollback exchange")
             }
             fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
@@ -4590,6 +4827,163 @@ mod tests {
             );
             assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn escalated_recovery_replace_clears_stale_not_ready_receipt_and_launches_replacement() {
+        use crate::receipt::{ReceiptEvent, StartupReceipt, StartupReceiptOutcome, StartupReceiptReason};
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone)]
+        struct OptionReceiptLauncher {
+            watches: Arc<Mutex<Vec<LaunchWatch>>>,
+            keep_ui_calls: Arc<Mutex<Vec<bool>>>,
+            on_launch_ready: Option<Arc<AtomicBool>>,
+        }
+        impl RuntimeLauncher for OptionReceiptLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        impl ResolvedRuntimeLauncher for OptionReceiptLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("origin"))
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some("own-runtime")
+            }
+            fn launch(&self, hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                self.launch_with_options(hand_over, Duration::from_secs(1), false)
+            }
+            fn launch_with_options(
+                &self,
+                _hand_over: bool,
+                _ready_timeout: Duration,
+                keep_unresponsive_ui: bool,
+            ) -> Result<LaunchedRuntime, LaunchError> {
+                let mut calls = self.keep_ui_calls.lock().unwrap();
+                let idx = calls.len();
+                calls.push(keep_unresponsive_ui);
+                if let Some(ready) = &self.on_launch_ready {
+                    ready.store(true, Ordering::SeqCst);
+                }
+                let watch = self.watches.lock().unwrap()[idx].clone();
+                Ok(LaunchedRuntime {
+                    pid: 1000 + idx as u32,
+                    watch,
+                })
+            }
+        }
+
+        struct ToggleProbe(Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl HealthProbe for ToggleProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                if self.0.load(Ordering::SeqCst) {
+                    Presence::Mine { ready: true }
+                } else {
+                    Presence::Unknown
+                }
+            }
+        }
+
+        let make_failed_receipt = |reason: StartupReceiptReason| {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                origin: ORIGIN.to_owned(),
+                outcome: StartupReceiptOutcome::Failed,
+                reason: Some(reason),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+        let make_ready_receipt = || {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 1,
+                origin: ORIGIN.to_owned(),
+                outcome: StartupReceiptOutcome::Ready,
+                reason: None,
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+
+        // Case 1: Earlier Recovery timed out at 120s before its helper emitted
+        // `Failed (RuntimeNotReady)` and exited. Escalated RecoveryReplace must
+        // clear the stale slot, launch a replacement with keep_ui=false, and
+        // reach Ready once the replacement answers.
+        let ready = Arc::new(AtomicBool::new(false));
+        let stale_not_ready = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_failed_receipt(StartupReceiptReason::RuntimeNotReady)]),
+            LaunchExit::Failed,
+        );
+        let replacement_ready = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_ready_receipt()]),
+            LaunchExit::Started,
+        );
+        let keep_ui_calls = Arc::new(Mutex::new(Vec::new()));
+        let launcher = OptionReceiptLauncher {
+            watches: Arc::new(Mutex::new(vec![replacement_ready])),
+            keep_ui_calls: keep_ui_calls.clone(),
+            on_launch_ready: Some(ready.clone()),
+        };
+        let host = RuntimeHost::new(
+            Arc::new(ToggleProbe(ready.clone())),
+            Arc::new(launcher),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(5),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        // Simulate an unpresented stale Failed(RuntimeNotReady) helper retained
+        // from the earlier timed-out Recovery.
+        host.launched_runtime().attempt = Some(LaunchedRuntime {
+            pid: 999,
+            watch: stale_not_ready,
+        });
+        let escalated = host.bootstrap(&DiscardStatus, BootstrapTrigger::RecoveryReplace).await;
+        assert_eq!(escalated.phase, BootstrapPhase::Ready);
+        assert_eq!(*keep_ui_calls.lock().unwrap(), vec![false]);
+
+        // Case 2: Non-recoverable DatabaseDiskFull from the retained helper is
+        // NOT superseded by RecoveryReplace and launches no replacement.
+        let disk_full_calls = Arc::new(Mutex::new(Vec::new()));
+        let disk_full_watch = LaunchWatch::with_receipt_and_exit(
+            StartupReceiptStream::from_events([make_failed_receipt(StartupReceiptReason::DatabaseDiskFull)]),
+            LaunchExit::Failed,
+        );
+        let disk_full_host = RuntimeHost::new(
+            Arc::new(ToggleProbe(Arc::new(AtomicBool::new(false)))),
+            Arc::new(OptionReceiptLauncher {
+                watches: Arc::new(Mutex::new(Vec::new())),
+                keep_ui_calls: disk_full_calls.clone(),
+                on_launch_ready: None,
+            }),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(5),
+                ready_timeout: Duration::from_secs(1),
+                probe_timeout: Duration::from_millis(50),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        disk_full_host.launched_runtime().attempt = Some(LaunchedRuntime {
+            pid: 998,
+            watch: disk_full_watch,
+        });
+        let refused = disk_full_host
+            .bootstrap(&DiscardStatus, BootstrapTrigger::RecoveryReplace)
+            .await;
+        assert_eq!(refused.phase, BootstrapPhase::Failed);
+        assert_eq!(refused.notice.code, BootstrapNoticeCode::DatabaseDiskFull);
+        assert!(disk_full_calls.lock().unwrap().is_empty());
     }
 }
 

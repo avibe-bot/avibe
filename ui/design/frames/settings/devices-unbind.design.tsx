@@ -89,6 +89,7 @@ const designFrames = frames([
 
   // 5. Nothing changed: the reason, and remote access is as it was before.
   frame('not-changed', '什么都没变 · avibe.bot 说不合资格：远程访问的开关恢复到按下之前，不再给「解除绑定」（钥匙失效走已有的「绑定被拒」那一屏）', PAGE, { unbind: { state: 'notChanged' } }),
+  frame('agent-opened', '什么都没变 · 这个窗口是 Agent 打开的：「解除绑定」还在，自己重新打开再按', PAGE, { unbind: { state: 'failed', agentOpened: true } }),
   frame('ineligible', '实例说不能在这里解除绑定：没有入口，和「更改域名」一样', PAGE, { unbind: { state: 'ineligible' } }),
 
   // 6. Only this computer can sort it out: the page's existing sentence, no new one.

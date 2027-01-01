@@ -30,6 +30,10 @@ $PUBLIC_INSTALL_SCRIPT_URL = "https://avibe.bot/install.ps1"
 # uv's configured tool bin. Keep in step with INSTALLER_LAUNCHER_DIRS in
 # vibe/upgrade.py; entries without a drive do not apply on Windows.
 $INSTALLER_LAUNCHER_DIRS = @("~/.local/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin")
+$script:ActivatedLauncher = $null
+$script:ActivatedCandidate = $null
+# Capture command resolution before the installer prepends its own directory.
+$script:OriginalVibe = Get-Command vibe -ListImported -ErrorAction SilentlyContinue | Select-Object -First 1
 
 function Write-Banner {
     Write-Host @"
@@ -458,6 +462,8 @@ function Invoke-UvToolInstallAttempt {
     param([string[]]$Arguments, [string]$PythonInstallMirror)
 
     $runtimeHome = Get-RuntimeHome
+    $script:ActivatedLauncher = $null
+    $script:ActivatedCandidate = $null
     $generationRoot = Join-Path (Join-Path $runtimeHome "runtime\install-generations") ([Guid]::NewGuid().ToString("N"))
     # 3.0.13 identifies uv-managed installs from the executable's /uv/tools/
     # path. Keep that released contract in every generation so the old binary
@@ -619,6 +625,8 @@ function Invoke-UvToolInstallAttempt {
                 }
             }
         }
+        $script:ActivatedLauncher = $stableLauncher
+        $script:ActivatedCandidate = $candidate
         if ($activation.Output) {
             # Retention may defer safely while activation succeeds. Do not hide
             # its ownership/visibility diagnostics in captured native output.
@@ -1440,19 +1448,108 @@ function Prepare-ShowRuntime {
     Write-Warning "Run 'vibe runtime prepare'"
 }
 
+# Narrow, read-only check for whether this home already has a running service.
+# Runs only the Python interpreter inside the generation activated by this run,
+# only when this home's service.lock already exists, and fails closed so errors
+# never block installation or print internal details.
+function Test-AvibeServiceRunning {
+    try {
+        $launcher = $script:ActivatedLauncher
+        $candidate = $script:ActivatedCandidate
+        if (-not $launcher -or -not $candidate -or
+            -not (Test-Path -LiteralPath $launcher -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $false
+        }
+        $resolvedLauncher = Resolve-LinkChain $launcher
+        $resolvedCandidate = Resolve-LinkChain $candidate
+        if (-not $resolvedLauncher.Equals($resolvedCandidate, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $launcherHash = Get-ContentHash $launcher
+            $candidateHash = Get-ContentHash $candidate
+            if (-not $launcherHash -or $launcherHash -ne $candidateHash) {
+                return $false
+            }
+        }
+
+        $runtimeHome = Get-RuntimeHome
+        $lockEntry = Get-DirectoryEntry (Join-Path $runtimeHome "runtime\service.lock")
+        if (-not $lockEntry -or $lockEntry.PSIsContainer -or
+            ($lockEntry.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            return $false
+        }
+
+        $generationRoot = Split-Path -Parent (Split-Path -Parent $resolvedCandidate)
+        $python = $null
+        foreach ($name in @("python.exe", "python3.exe")) {
+            $candidatePython = Join-Path $generationRoot "uv\tools\avibe-os\Scripts\$name"
+            if (Test-Path -LiteralPath $candidatePython -PathType Leaf) {
+                $python = $candidatePython
+                break
+            }
+        }
+        if (-not $python) {
+            return $false
+        }
+
+        $previousPythonPath = $env:PYTHONPATH
+        $previousPythonHome = $env:PYTHONHOME
+        $previousVirtualEnv = $env:VIRTUAL_ENV
+        $previousAvibeHome = $env:AVIBE_HOME
+        $previousLastExitCode = $global:LASTEXITCODE
+        Push-Location -LiteralPath $runtimeHome -ErrorAction Stop
+        try {
+            Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+            Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:AVIBE_HOME = $runtimeHome
+            $probe = Invoke-NativeCommand -FilePath $python -Arguments @(
+                "-I", "-B", "-c",
+                "import sys; from vibe.runtime import verified_service_running; sys.exit(1) if not verified_service_running() else None; from vibe.restart_supervisor import desktop_restart_plan; sys.exit(0 if desktop_restart_plan(sys.argv[1])[1] is None else 1)",
+                $launcher
+            )
+            return [bool]$probe.Success
+        } finally {
+            Pop-Location
+            if ($null -eq $previousPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue } else { $env:PYTHONPATH = $previousPythonPath }
+            if ($null -eq $previousPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue } else { $env:PYTHONHOME = $previousPythonHome }
+            if ($null -eq $previousVirtualEnv) { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue } else { $env:VIRTUAL_ENV = $previousVirtualEnv }
+            if ($null -eq $previousAvibeHome) { Remove-Item Env:AVIBE_HOME -ErrorAction SilentlyContinue } else { $env:AVIBE_HOME = $previousAvibeHome }
+            $global:LASTEXITCODE = $previousLastExitCode
+        }
+    } catch {
+        return $false
+    }
+}
+
 function Write-NextSteps {
     $vibeCommand = if ($script:InstalledVibeCommand) { $script:InstalledVibeCommand } else { "vibe" }
     if ($vibeCommand -ne "vibe") {
-        $vibeCommand = "& '$($vibeCommand.Replace("'", "''"))'"
+        $vibeCommand = "& '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($vibeCommand))'"
     }
     $firstStepCommand = if ($vibeCommand -eq "vibe") { "'vibe'" } else { $vibeCommand }
+    $serviceRunning = Test-AvibeServiceRunning
     Write-Host ""
     Write-Host "Installation complete!" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "Next steps:" -ForegroundColor Blue
-    Write-Host "  1. Run $firstStepCommand to start the setup wizard"
-    Write-Host "  2. Configure your Slack app tokens in the web UI"
-    Write-Host "  3. Enable channels and start chatting with AI agents"
+    if ($serviceRunning) {
+        Write-Host ""
+        $restart = "'vibe restart'"
+        if ($vibeCommand -ne "vibe" -or $env:AVIBE_HOME -or -not $script:OriginalVibe -or $script:OriginalVibe.CommandType -ne 'Application' -or
+            $script:OriginalVibe.Path -ne $script:ActivatedLauncher) {
+            $launcher = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($script:ActivatedLauncher)
+            $restart = "& '$launcher' restart"
+            if ($env:AVIBE_HOME) {
+                $selectedHome = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent((Get-RuntimeHome))
+                $restart = "`$env:AVIBE_HOME = '$selectedHome'; $restart"
+            }
+        }
+        Write-Warning "Avibe is still running. Run $restart to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
+    } else {
+        Write-Host ""
+        Write-Host "Next steps:" -ForegroundColor Blue
+        Write-Host "  1. Run $firstStepCommand to start the setup wizard"
+        Write-Host "  2. Configure your Slack app tokens in the web UI"
+        Write-Host "  3. Enable channels and start chatting with AI agents"
+    }
     Write-Host ""
     Write-Host "Quick commands:" -ForegroundColor Blue
     Write-Host "  $vibeCommand          - Start Avibe (service + web UI)"

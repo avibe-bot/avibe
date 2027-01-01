@@ -120,10 +120,6 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
             tid = f'turn_search_replay{i}'
             hop = await gw.launch(hub, gw.claim(engine, sid, tid))
             gw.accept(engine, tid)
-            if i == 2 and evidence == 'call_item':
-                # An independently staged qualifying context (e.g. after compaction). Do not remove items in
-                # the transport to manufacture eligibility; the previous full HTTP request really saw them.
-                history = ()
             history += (UserMessage((TextBlock(f'question {i}'),)),)
             obs = ThreadObservation(sid)
             ep = selection_from_hop(hop).endpoint
@@ -144,9 +140,7 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
                     assert not blocks and result.message.hosted_summary is None and not result.message.hosted_call_unretained
                 assert sid not in hub.gateway._native.pool._entries
             elif i == 1:
-                assert obs.attempts[0]['eligibility_refusals'] == (
-                    ['hosted_history', 'unreusable_parent', 'unproven_input'] if evidence == 'call_item' else ['unreusable_parent']
-                )
+                assert obs.attempts[0]['eligibility_refusals'] == ['unreusable_parent']
                 assert len(calls) == 1 and calls[0][0] == ep.source_id
                 assert [x for x in calls[0][1]['input'] if x.get('type') == 'web_search_call'] == (
                     [item] if evidence == 'call_item' else []
@@ -156,6 +150,9 @@ async def test_search_output_is_delivered_once_then_one_full_http_then_fresh_see
             await gw.settle(engine, hub.controller.model_hub_runtime, tid)
         assert len(calls) == 1
         assert [f.get('previous_response_id') for f in hub.frames] == [None, None, 'resp_2']
+        # The search goes along once, as it was, and then only what is new.
+        searches = [[x for x in f['input'] if x.get('type') == 'web_search_call'] for f in hub.frames]
+        assert searches == ([[], [item], []] if evidence == 'call_item' else [[], [], []])
 
 
 @pytest.mark.parametrize('stage', ['before_write', 'before_commit', 'prior_identity'])
@@ -198,7 +195,7 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
             last = json.loads((await r.read()).splitlines()[-1])
         assert 'ses_recheck' not in hub.gateway._native.pool._entries
         if stage == 'before_commit':
-            assert len(hub.frames) == 1 and last == {'disposition': 'unknown'}
+            assert len(hub.frames) == 1 and last['disposition'] == 'committed' and last['reusable'] is False
             return
         assert not hub.frames
         marker = gw.assert_http_handback(last)
@@ -209,11 +206,50 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
             calls.append(source_id)
             return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), ())
         monkeypatch.setattr(hub.service.adapter, 'invoke', ordinary)
-        for pin, status in [(None, 400), (other.id, 400), (source.id, 409), (source.id, 400)]:
+        for pin, known in [(None, False), (other.id, False), (source.id, True), (source.id, False)]:
             h = {k: v for k, v in headers.items() if k != 'x-avibe-pin-source'}
             if pin:
                 h['x-avibe-pin-source'] = pin
             async with client.post(hop['base_url'] + '/responses', json=body,
                                    headers={**h, 'x-avibe-responses-handback': marker}) as r:
-                assert r.status == status
+                assert r.status == 409 and ((await r.json())['error']['code'] != 'resend_not_admitted') is known
         assert not calls  # Ordinary pinned admission also saw the refusal. It must not try the alternate.
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_refuses_a_search_here_rests_only_for_chats_with_one(engine, tmp_path, monkeypatch, overlay):
+    """A relay may know the road and not this item. Everybody else's chat must not go back to sending the whole."""
+    searched = {'type': 'web_search_call', 'id': 'ws_1', 'status': 'completed', 'action': {'type': 'search', 'query': 'q'}}
+    asks = {'role': 'user', 'content': [{'type': 'input_text', 'text': 'hello'}]}
+
+    async def peer(sock, event):
+        if not any(item.get('type') == 'web_search_call' for item in hub.frames[-1]['input']):
+            return False
+        await sock.send(json.dumps({'type': 'native.rejected', 'disposition': 'not_begun', 'event_id': event}))
+        return True
+
+    async with gw.fixture_hub(tmp_path, monkeypatch, mode=peer) as hub, aiohttp.ClientSession() as client:
+        now, source = [1000.0], hub.service.store.config.sources[0]
+        monkeypatch.setattr(hub.service.recovery, 'monotonic', lambda: now[0])
+
+        async def ask(n, *items):
+            hop = await gw.launch(hub, gw.claim(engine, f'ses_{n}', f'turn_{n}'))
+            gw.accept(engine, f'turn_{n}')
+            headers = {'Authorization': 'Bearer ' + hop['token'], **hop['request_headers'],
+                       'x-avibe-pin-source': source.id, 'x-avibe-responses-grant': hop['native_responses_grant']}
+            body = dict(model=gw.MODEL, stream=True, store=False, tools=[{'type': 'web_search'}], input=list(items))
+            async with client.post(hop['base_url'] + '/responses/native', json={'request': body, 'parent': None}, headers=headers) as r:
+                last = json.loads((await r.read()).splitlines()[-1])
+            await gw.settle(engine, hub.controller.model_hub_runtime, f'turn_{n}')
+            return last
+
+        gw.assert_http_handback(await ask(0, asks, searched, asks), 'not_begun')
+        assert (await ask(1, asks))['disposition'] == 'committed'  # Another chat, in the same minute.
+        gw.assert_http_handback(await ask(2, asks, searched, asks))
+        assert len(hub.frames) == 2  # Not asked again before its time, and its answer comes over HTTP.
+        now[0] += 60
+        gw.assert_http_handback(await ask(3, asks, searched, asks), 'not_begun')
+        assert list(hub.gateway._native.resting.values()) == [(2, now[0] + 600)]
+        # A search that did not finish, or one whose tool is gone, stays on the long way.
+        assert (await ask(4, asks, {**searched, 'status': 'in_progress'}, asks))['disposition'] == 'not_sent'
+        assert len(hub.frames) == 3

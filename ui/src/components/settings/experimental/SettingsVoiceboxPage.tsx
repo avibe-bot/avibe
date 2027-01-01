@@ -677,7 +677,8 @@ const VoiceboxOwnerPage: React.FC = () => {
       const code = error instanceof VoiceboxApiError ? error.code : '';
       if (code === 'wrong_or_expired' || code === 'too_many_attempts') throw error;
       if (live.current) setActionError(errorKey(error));
-      if (RELOAD_CODES.has(code)) void load();
+      // No second press before it is read: a late answer would cover the newer one.
+      if (live.current && RELOAD_CODES.has(code)) await load();
       return false;
     } finally {
       if (live.current) setBusy(false);

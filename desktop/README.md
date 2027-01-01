@@ -126,7 +126,24 @@ product logic.
    attempt without displaying that old failure a second time.
 6. After navigation, probes the same exact origin every two seconds. Three
    consecutive failures return the WebView to the bundled bootstrap and rerun
-   adoption/startup; a transient miss does not replace the Workbench.
+   adoption/startup; a transient miss does not replace the Workbench. That
+   first automatic recovery opts into keeping an unresponsive live UI process
+   (`AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI=1`) so a brief service/disk stall does
+   not kill open pages, while Launch, Retry, terminal `vibe start`, and later
+   escalated recoveries omit it so a permanently hung UI is stopped and
+   replaced. If that first recovery times out or fails, the shell keeps polling
+   `/ready` every 30 seconds in the background and reattaches automatically
+   (restoring notifications, updater control, tray state, and the Workbench
+   without spawning a second service or bringing any window forward) as soon as
+   Avibe answers again. If the outage stays unanswered past 5 minutes, the
+   passive loop escalates to a replacement recovery with growing backoff pauses
+   (5m, 10m, 20m, 40m, capped at 60m) while continuing 30-second passive polls
+   between attempts. An explicit user Stop never auto-reconnects. While
+   detached and reconnecting, the shell records a live `shell-connection.json`
+   marker beside `update-status.json` (retrying marker removal on monitor ticks
+   if a clear fails while attached) and refuses detached Workbench IPC with
+   `desktop_shell_reconnecting` so pages show a one-line reconnecting notice
+   instead of silent inaction.
 
 The Runtime outlives the shell. Closing the window never stops a Runtime,
 whether the shell adopted it or started it.
@@ -540,6 +557,23 @@ remain real. Parented popup construction is excluded before parent attachment.
 The fixture can verify native admission, metadata, projection and retirement,
 but does not prove production default-store isolation, installed acceptance,
 popup presentation, window visibility, minimization or OS foreground behavior.
+
+When a remote instance ends the app's sign-in (signed out from its list of
+devices, or run out), its page asks for the instance's `/auth/login`. That leads
+to avibe.bot, which the Workbench view never shows, so the shell refuses it and
+asks the instance itself. Only its refusal counts; while it gives no answer it is
+asked again. Then the windows opened from that Workbench close, the instance list
+covers it and it is destroyed, and the instance is opened again as if chosen from
+the list, at the page it was on. Nothing stands behind the list meanwhile; going
+back, or a failed opening, puts this computer's Workbench there. Text typed in the
+old page and not saved yet is handed from its store to the new one's, for the same
+instance and account only. The new sign-in shows the instance the old session's
+cookie, as a browser would, so that an owner's sign-out of it can still end the
+account's sign-in. Only avibe.bot's own answer signs the account out here; that
+leads to the app's sign-in, and the typed text goes too. An instance that refuses
+the new sign-in within a minute is not opened a second time by itself; the list
+offers Retry.
+
 ## Product packages
 
 The consumer DMG/NSIS build is self-contained. It embeds target-specific
@@ -575,6 +609,14 @@ Settings → Diagnostics and `vibe doctor` show the same command when the
 Desktop launcher exists and its directory is missing from PATH. If an older
 Desktop uninstall leaves a stale launcher, run `rm ~/.local/bin/vibe` or
 reinstall Desktop.
+
+On Windows, once the bundled Runtime is ready, Desktop creates
+`%LOCALAPPDATA%\Microsoft\WindowsApps\vibe.cmd` by the same rules. Windows keeps that
+folder for every user and has it on his PATH, so a new PowerShell or cmd window finds
+`vibe`, and Desktop never writes a PATH. Nothing is created if the folder is missing, or if
+a terminal already finds another `vibe`. Uninstalling removes the file only if Desktop
+wrote it. If Desktop was deleted without its uninstaller, the command says so and names
+both ways on: reinstall, or delete the file.
 
 **Agent login-shell limitation:** a user profile that prepends a new global CLI
 directory or replaces PATH can override the bundled `vibe`. Profiles that

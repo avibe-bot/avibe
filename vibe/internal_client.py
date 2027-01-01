@@ -1274,10 +1274,6 @@ def wake_mail_exchange() -> None:
         pass  # Normal polling is independent of the hint.
 
 
-async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request("/internal/session-digest", data, socket_path, timeout=30)
-
-
 async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(
@@ -1693,7 +1689,8 @@ async def desktop_capabilities(
             # Absence (including an older Controller) or an unknown profile
             # preserves the legacy pair; never pass through filesystem selectors.
             from core.computer_use import (
-                COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE,
+                COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_FILE_PICKER_PROFILE,
+                COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE,
             )
 
             if payload.get("computer_use_tool_profile") == COMPUTER_USE_TOOL_PROFILE:
@@ -1701,6 +1698,12 @@ async def desktop_capabilities(
                 desktop = payload.get("computer_use_desktop_profile")
                 if desktop in (COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE):
                     result["computer_use_desktop_profile"] = desktop
+                if (
+                    desktop == COMPUTER_USE_DESKTOP_PROFILE
+                    and payload.get("computer_use_file_picker_profile") == COMPUTER_USE_FILE_PICKER_PROFILE
+                    and "computer_use_windows_schema" not in payload
+                ):
+                    result["computer_use_file_picker_profile"] = COMPUTER_USE_FILE_PICKER_PROFILE
             if "computer_use_windows_schema" in payload:
                 windows_schema = payload["computer_use_windows_schema"]
                 if isinstance(windows_schema, bool) or not isinstance(windows_schema, int) or windows_schema < 0:

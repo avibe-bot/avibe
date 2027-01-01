@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { noteAppVoice } from './appVoice';
 import { DESKTOP_VOICE_EVENT } from './desktopVoiceCapture';
+import { nativeCaptureEndedError, nativeCaptureEndReason } from './nativeCaptureEnd';
 import {
   adoptedCaptureFactory,
   desktopAdoptedCaptureFactory,
@@ -12,8 +13,6 @@ import {
   isNativeHoldGone,
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
-  nativeCaptureEndedError,
-  nativeCaptureEndReason,
   NativePcmCapture,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';

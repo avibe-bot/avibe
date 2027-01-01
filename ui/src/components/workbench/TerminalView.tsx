@@ -27,7 +27,7 @@ import {
   subscribeNativeDirectBaseline,
 } from '@/lib/native';
 import { useLatestRef } from '@/lib/useLatestRef';
-import { trackPageSocket } from '@/lib/pageConnections';
+import { pageSocketsBlocked, pageSocketsUnblocked, trackPageSocket } from '@/lib/pageConnections';
 import {
   REMOTE_AUTH_STATE_EVENT,
   reportRemoteAuthorizationState,
@@ -397,10 +397,8 @@ export const TerminalView: React.FC<{
     setStatus('connecting');
     setExitCode(null);
     setMatches({ index: -1, count: 0 }); // a reconnect rebuilds the SearchAddon; drop the stale count
-    const ws = new WebSocket(buildWsUrl(sessionId, cwd));
-    trackPageSocket(ws);
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
+    let disposed = false;
+    let ws: WebSocket | null = null;
     if (persistentSessionIdRef.current !== sessionId) {
       persistentSessionIdRef.current = sessionId;
       persistentSessionRef.current = false;
@@ -465,7 +463,7 @@ export const TerminalView: React.FC<{
         offset += chunk.byteLength;
       }
       clearPendingInput();
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(merged);
       }
     };
@@ -478,7 +476,7 @@ export const TerminalView: React.FC<{
 
     const isInputReady = (): boolean => {
       if (inputPhase !== 'ready') return false;
-      if (ws.readyState === WebSocket.OPEN) return true;
+      if (ws && ws.readyState === WebSocket.OPEN) return true;
       endInput();
       return false;
     };
@@ -486,7 +484,7 @@ export const TerminalView: React.FC<{
     const canAcceptInput = (): boolean => {
       if (inputPhase === 'ready') return isInputReady();
       if (inputPhase === 'buffering') {
-        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) return true;
+        if (!ws || ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) return true;
         endInput();
         return false;
       }
@@ -496,7 +494,7 @@ export const TerminalView: React.FC<{
     const sendInput = (data: string) => {
       if (!data || !canAcceptInput()) return;
       if (inputPhase === 'ready') {
-        ws.send(ENC.encode(data));
+        ws?.send(ENC.encode(data));
         return;
       }
       appendPendingInput(data);
@@ -526,109 +524,128 @@ export const TerminalView: React.FC<{
       }
       sendInput(out);
     });
-    ws.onopen = () => {
-      try {
-        refit();
-      } catch {
-        /* noop */
-      }
-    };
-    ws.onmessage = (ev: MessageEvent) => {
-      if (typeof ev.data === 'string') {
+
+    const openSocket = () => {
+      if (disposed) return;
+      const socket = new WebSocket(buildWsUrl(sessionId, cwd));
+      trackPageSocket(socket);
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+      wsRef.current = socket;
+      socket.onopen = () => {
         try {
-          const msg = JSON.parse(ev.data) as { type?: string; persistent?: boolean; code?: number };
-          if (msg.type === 'ready') {
-            if (inputPhase === 'ended') return;
-            busyRetriesRef.current = 0; // a successful attach resets the transient-retry budget
-            persistentSessionRef.current = !!msg.persistent;
-            inputPhase = 'ready';
-            flushPendingInput();
-            setStatus('ready');
-            onPersistentRef.current?.(!!msg.persistent);
-            // The shell is live and about to paint its first content — settle the fit again so a
-            // late cell-metric correction doesn't leave the terminal a few rows tall.
-            settle();
-          } else if (msg.type === 'exit') {
-            endInput();
-            settledRef.current = true;
-            persistentSessionRef.current = false;
-            setExitCode(typeof msg.code === 'number' ? msg.code : null);
-            setStatus('closed');
-          }
+          refit();
         } catch {
-          /* ignore malformed control frame */
+          /* noop */
         }
-        return;
-      }
-      term.write(new Uint8Array(ev.data as ArrayBuffer));
-    };
-    ws.onerror = () => {
-      endInput();
-    };
-    ws.onclose = (ev: CloseEvent) => {
-      endInput();
-      // An authorization or disabled close ends this session's eligibility for a closure
-      // reattach. Whatever reopens it afterwards (recovery, Reconnect, a re-created terminal),
-      // its socket must confirm persistence with its own 'ready'.
-      if (ev.code === AUTHORIZATION_LOGIN_REQUIRED_CLOSE_CODE) {
-        persistentSessionRef.current = false;
-        settledRef.current = true;
-        authorizationRecoveryPendingRef.current = true;
-        setStatus('error');
-        reportRemoteAuthorizationState('login_required');
-        return;
-      }
-      if (ev.code === AUTHORIZATION_REVOKED_CLOSE_CODE) {
-        persistentSessionRef.current = false;
-        settledRef.current = true;
-        authorizationRecoveryPendingRef.current = false;
-        setStatus('disabled');
-        reportRemoteAuthorizationState('revoked');
-        return;
-      }
-      if (ev.code === AUTHORIZATION_UNAVAILABLE_CLOSE_CODE) {
-        persistentSessionRef.current = false;
-        settledRef.current = true;
-        authorizationRecoveryPendingRef.current = true;
-        setStatus('error');
-        reportRemoteAuthorizationState('unavailable');
-        return;
-      }
-      if (ev.code === AUTHORIZATION_CHANGED_CLOSE_CODE) {
-        setStatus('connecting');
-        reportRemoteAuthorizationState('changed');
-        retryTimerRef.current = window.setTimeout(
-          () => setReconnectKey((key) => key + 1),
-          250,
+      };
+      socket.onmessage = (ev: MessageEvent) => {
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data) as { type?: string; persistent?: boolean; code?: number };
+            if (msg.type === 'ready') {
+              if (inputPhase === 'ended') return;
+              busyRetriesRef.current = 0; // a successful attach resets the transient-retry budget
+              persistentSessionRef.current = !!msg.persistent;
+              inputPhase = 'ready';
+              flushPendingInput();
+              setStatus('ready');
+              onPersistentRef.current?.(!!msg.persistent);
+              // The shell is live and about to paint its first content — settle the fit again so a
+              // late cell-metric correction doesn't leave the terminal a few rows tall.
+              settle();
+            } else if (msg.type === 'exit') {
+              endInput();
+              settledRef.current = true;
+              persistentSessionRef.current = false;
+              setExitCode(typeof msg.code === 'number' ? msg.code : null);
+              setStatus('closed');
+            }
+          } catch {
+            /* ignore malformed control frame */
+          }
+          return;
+        }
+        term.write(new Uint8Array(ev.data as ArrayBuffer));
+      };
+      socket.onerror = () => {
+        endInput();
+      };
+      socket.onclose = (ev: CloseEvent) => {
+        endInput();
+        // An authorization or disabled close ends this session's eligibility for a closure
+        // reattach. Whatever reopens it afterwards (recovery, Reconnect, a re-created terminal),
+        // its socket must confirm persistence with its own 'ready'.
+        if (ev.code === AUTHORIZATION_LOGIN_REQUIRED_CLOSE_CODE) {
+          persistentSessionRef.current = false;
+          settledRef.current = true;
+          authorizationRecoveryPendingRef.current = true;
+          setStatus('error');
+          reportRemoteAuthorizationState('login_required');
+          return;
+        }
+        if (ev.code === AUTHORIZATION_REVOKED_CLOSE_CODE) {
+          persistentSessionRef.current = false;
+          settledRef.current = true;
+          authorizationRecoveryPendingRef.current = false;
+          setStatus('disabled');
+          reportRemoteAuthorizationState('revoked');
+          return;
+        }
+        if (ev.code === AUTHORIZATION_UNAVAILABLE_CLOSE_CODE) {
+          persistentSessionRef.current = false;
+          settledRef.current = true;
+          authorizationRecoveryPendingRef.current = true;
+          setStatus('error');
+          reportRemoteAuthorizationState('unavailable');
+          return;
+        }
+        if (ev.code === AUTHORIZATION_CHANGED_CLOSE_CODE) {
+          setStatus('connecting');
+          reportRemoteAuthorizationState('changed');
+          retryTimerRef.current = window.setTimeout(
+            () => setReconnectKey((key) => key + 1),
+            250,
+          );
+          return;
+        }
+        // 1013 = transient "try again shortly" (the session id is mid-open/teardown, or the cap
+        // is momentarily full). Auto-retry a few times with a short backoff before surfacing an
+        // error, so a reconnect that races a CLOSING teardown recovers on its own.
+        if (ev.code === 1013 && busyRetriesRef.current < MAX_BUSY_RETRIES) {
+          busyRetriesRef.current += 1;
+          setStatus('connecting');
+          retryTimerRef.current = window.setTimeout(
+            () => setReconnectKey((k) => k + 1),
+            250 * busyRetriesRef.current,
+          );
+          return;
+        }
+        // 1008: the terminal is disabled on this instance, which no reconnect changes.
+        if (ev.code === 1008) {
+          persistentSessionRef.current = false;
+          settledRef.current = true;
+        }
+        setStatus((prev) =>
+          prev === 'closed' ? prev : ev.code === 1008 ? 'disabled' : prev === 'ready' ? 'closed' : 'error',
         );
-        return;
-      }
-      // 1013 = transient "try again shortly" (the session id is mid-open/teardown, or the cap
-      // is momentarily full). Auto-retry a few times with a short backoff before surfacing an
-      // error, so a reconnect that races a CLOSING teardown recovers on its own.
-      if (ev.code === 1013 && busyRetriesRef.current < MAX_BUSY_RETRIES) {
-        busyRetriesRef.current += 1;
-        setStatus('connecting');
-        retryTimerRef.current = window.setTimeout(
-          () => setReconnectKey((k) => k + 1),
-          250 * busyRetriesRef.current,
-        );
-        return;
-      }
-      // 1008: the terminal is disabled on this instance, which no reconnect changes.
-      if (ev.code === 1008) {
-        persistentSessionRef.current = false;
-        settledRef.current = true;
-      }
-      setStatus((prev) =>
-        prev === 'closed' ? prev : ev.code === 1008 ? 'disabled' : prev === 'ready' ? 'closed' : 'error',
-      );
+      };
     };
+
+    if (pageSocketsBlocked()) {
+      void (async () => {
+        await pageSocketsUnblocked();
+        openSocket();
+      })();
+    } else {
+      openSocket();
+    }
 
     const ro = new ResizeObserver(() => refit());
     if (containerRef.current) ro.observe(containerRef.current);
 
     return () => {
+      disposed = true;
       inputPhase = 'ended';
       clearPendingInput();
       pasteContainer?.removeEventListener('paste', onContainerPaste, true);
@@ -647,14 +664,16 @@ export const TerminalView: React.FC<{
       // left attached, the stale onclose would mark the live terminal 'closed' or schedule a
       // spurious 1013 reconnect. The torn-down terminal is being disposed, so its remaining
       // frames are moot — dropping them at this single chokepoint is the root fix.
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      try {
-        ws.close();
-      } catch {
-        /* noop */
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close();
+        } catch {
+          /* noop */
+        }
       }
       term.dispose();
       wsRef.current = null;

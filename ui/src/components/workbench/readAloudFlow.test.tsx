@@ -129,6 +129,7 @@ beforeEach(async () => {
   // Fresh each time: whether the player can is kept as long as the page stands.
   vi.resetModules();
   aloud = await import('../../lib/readAloud');
+  await aloud.loadReadAloud();
   (await import('../../lib/voiceConsent')).noteVoiceStatus({ available: true, consent: 'granted', read_aloud: true });
   const { renderHook } = await import('@testing-library/react');
   const { result } = renderHook(() => aloud.useAloud('m'));
@@ -290,8 +291,6 @@ describe('from the first bit of sound on', () => {
 
 describe('back to whole pieces, before anything has sounded', () => {
   it.each<[string, () => void]>([
-    ['the sound is WAV', () => { answers = [whole('audio/wav', 1, 1)]; }],
-    ['the player takes nothing', () => { Source.refuses = true; answers = [whole('audio/mpeg', 1, 1)]; }],
     ['the phone does not let it begin', () => { Player.locked = true; answers = [flowing().answer]; }],
   ])('%s: in the same tap, and from then on', async (_why, given) => {
     given();
@@ -304,6 +303,26 @@ describe('back to whole pieces, before anything has sounded', () => {
     const before = Source.all.length;
     await press();
     expect([phase(), asked.at(-1), Source.all.length]).toEqual(['speaking', { piece: 0 }, before]);
+  });
+
+  it.each<[string, () => void]>([
+    ['the sound is WAV', () => { answers = [whole('audio/wav', 2, 1)]; }],
+    ['the player takes nothing', () => { Source.refuses = true; answers = [whole('audio/mpeg', 2, 1)]; }],
+  ])('%s: the piece that has come is played, not asked for again, and the next is cut as it was', async (_why, given) => {
+    given();
+    answers.push(whole('audio/wav', 2, 1), whole('audio/wav', 1, 1));
+    await press();
+    const [first, next] = [{ piece: 0, stream: true }, { piece: 1, stream: true }];
+    expect([phase(), asked]).toEqual(['speaking', [first, next]]);
+    player().onended?.();
+    await settle();
+    expect(phase()).toBe('speaking');
+    player().onended?.();
+    await settle();
+    expect([phase(), asked.length]).toEqual([null, 2]);
+    // From then on in small pieces from the start, which are here sooner.
+    await press();
+    expect([phase(), asked.at(-1)]).toEqual(['speaking', { piece: 0 }]);
   });
 
   it.each<[string, number[], () => void]>([

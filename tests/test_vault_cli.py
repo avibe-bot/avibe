@@ -359,7 +359,7 @@ def test_vault_sign_help_names_the_accepted_protected_contexts_and_hd_only_type(
     ecdsa = f"bitcoin-p2wpkh-v1/bitcoin-p2pkh-v1 with {vault_bitcoin.ECDSA_SCHEME}"
     assert taproot in help_text and ecdsa in help_text
     assert "--signing-context-file" in help_text
-    assert "--address-type {p2pkh,p2wpkh,p2tr} HD only" in help_text
+    assert "--address-type {p2pkh,p2wpkh,p2tr} HD (default p2tr), or --as bip322|bip137" in help_text
 
 
 def test_vault_sign_command_flag_does_not_shadow_root_command():

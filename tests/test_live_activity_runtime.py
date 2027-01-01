@@ -473,6 +473,37 @@ async def test_personal_activity_after_revision_change(state, role, source, upda
 
 
 @pytest.mark.asyncio
+async def test_member_activity_cut_after_preparation_defers_until_release(state, monkeypatch):
+    from storage import web_push_cutover
+    from tests.test_web_push_notifications import _paired_revision_config, _remote_authorization_record
+    from vibe import binding_cut, binding_health
+
+    config = _paired_revision_config(41, instance_kind='personal')
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    service, _, sent = service_for(state)
+    key = 'remote:reader'
+    record = _remote_authorization_record(key, instance_kind='personal', instance_role='member',
+                                          instance_access_source='email', authorization_revision=41)
+    with state.begin() as conn:
+        conn.execute(web_push_subscriptions.update().values(user_key=key))
+    await service.handle('put', key, 'activity-1', BODY, authorization=record)
+    service.pending_question = lambda _: True
+    dispatch = web_push_cutover.may_dispatch
+
+    def during_dispatch(*args):
+        binding_health.observe_answer(config, binding_health.before_question(), ending=True)
+        return dispatch(*args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(web_push_cutover, 'may_dispatch', during_dispatch)
+        await service.tick()
+    assert binding_health.member_push_held(config) and not sent
+    binding_health.observe_answer(config, binding_health.before_question(), ending=False)
+    await service.tick()
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_current_project_and_remote_authority_are_rechecked_before_sending(state, monkeypatch):
     from core import web_push_notifications
     from storage import project_access_service

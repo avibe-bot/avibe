@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from vibe import release_dependencies as release
-from vibe.upgrade import UpgradePlan, execute_upgrade_plan
+from vibe.upgrade import UpgradePlan, UpgradePythonError, _check_pip_python, execute_upgrade_plan
 
 pytestmark = pytest.mark.usefixtures("package_install_disk_capacity")
 
@@ -20,10 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = "example==1.2.3 \\\n    --hash=sha256:" + "a" * 64 + "\n"
 
 
-def wheel(tmp_path, version="3.2.6", constraints=PINS):
+def wheel(tmp_path, version="3.2.6", constraints=PINS, headers=""):
     target = tmp_path / f"avibe_os-{version}-py3-none-any.whl"
     with zipfile.ZipFile(target, "w") as archive:
-        archive.writestr(f"avibe_os-{version}.dist-info/METADATA", f"Name: avibe-os\nVersion: {version}\n")
+        archive.writestr(f"avibe_os-{version}.dist-info/METADATA", f"Name: avibe-os\nVersion: {version}\n{headers}")
         archive.writestr("vibe/__init__.py", "raise RuntimeError('must never import downloaded code')")
         if constraints is not None:
             archive.writestr(release.CONSTRAINT_MEMBER, constraints)
@@ -185,6 +185,48 @@ def test_pip_constraints_do_not_accidentally_enable_partial_hash_mode(tmp_path):
 
     plan = UpgradePlan([sys.executable, "-m", "pip", "install", str(target)], {}, "pip", release_spec_index=4)
     assert execute_upgrade_plan(plan, run=run).returncode == 0
+
+
+@pytest.mark.parametrize("current", [(3, 10), (3, 11)])
+@pytest.mark.parametrize("version,requested,stable", [
+    ("3.3.1", "avibe-os==3.3.1", True),
+    ("3.3.1", "avibe-os", True),
+    ("3.3.1.post2", "avibe-os==3.3.1.post2", True),
+    ("3.3.1rc1", "avibe-os", False),
+    ("3.3.1rc1.post1", "avibe-os==3.3.1rc1.post1", False),
+    ("3.3.1rc1", "avibe-os @ https://example.org/rc.whl", False),
+    ("3.3.1", "custom.whl", False),
+])
+def test_pip_interpreter_floor_comes_from_the_target(tmp_path, current, version, requested, stable):
+    target = wheel(tmp_path, version=version, headers="Requires-Python: >=3.12\n")
+    with pytest.raises(UpgradePythonError) as caught:
+        _check_pip_python(target, requested, current)
+    assert caught.value.current == f"3.{current[1]}"
+    assert caught.value.minimum == "3.12"
+    assert caught.value.stable is stable
+
+
+@pytest.mark.parametrize("requirement", [">=3.10", ">=3.9", "<3.10", "!=3.10.*", ">=3.10.1", "not-a-spec",
+                                         ">=3.12\nRequires-Python: >=3.13"])
+def test_pip_does_not_infer_a_higher_minor_from_other_constraints(tmp_path, requirement):
+    target = wheel(tmp_path, headers=f"Requires-Python: {requirement}\n")
+    _check_pip_python(target, "avibe-os==3.2.6", (3, 10))
+
+
+def test_only_the_running_pip_is_stopped_before_install(tmp_path):
+    target = str(wheel(tmp_path, headers="Requires-Python: >=4.0\n"))
+    plan = UpgradePlan([sys.executable, "-m", "pip", "install", target], {}, "pip", release_spec_index=4)
+    with pytest.raises(UpgradePythonError):
+        execute_upgrade_plan(plan, run=lambda *_args, **_kwargs: pytest.fail("incompatible pip ran"))
+
+    def install(command, **kwargs):
+        assert target in command
+        return subprocess.CompletedProcess(command, 0)
+
+    uv = UpgradePlan(["uv", "tool", "install", target], {}, "uv", release_spec_index=3)
+    other = UpgradePlan(["other-python", "-m", "pip", "install", target], {}, "pip", release_spec_index=4)
+    for candidate in (uv, other):
+        assert execute_upgrade_plan(candidate, run=install).returncode == 0
 
 
 def test_artifact_cdn_failure_retries_same_version_not_latest(monkeypatch, tmp_path):

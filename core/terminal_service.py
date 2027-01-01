@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 
 from config import paths
+from core.caller_context import OPENCODE_CONTEXT_ENV
 from core.folder_health import FolderTimeout, read_folder
 
 try:  # POSIX-only; the PTY + tmux terminal is not supported on native Windows.
@@ -522,12 +523,14 @@ class TerminalService:
         _signal_winch(connection.process.pid)
         connection.touch()
 
-    async def _write_all(self, fd: int, data: bytes) -> None:
+    async def _write_all(self, fd: int, data: bytes, check_binding=None) -> None:
         # master_fd is non-blocking, so a single os.write can
         # accept only part of a large frame or raise EAGAIN (easy to hit by pasting
         # a long command). Loop until every byte is written.
         view = memoryview(data)
         while view:
+            if check_binding:
+                check_binding()  # Admission can end while a paste is blocked on PTY capacity.
             try:
                 written = os.write(fd, view)
             except BlockingIOError:
@@ -536,6 +539,7 @@ class TerminalService:
             view = view[written:]
 
     async def _pump_input(self, websocket: WebSocket, state: _TerminalInput, check_access=None) -> None:
+        check_binding = getattr(websocket, 'scope', {}).get('vibe_check_binding')
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -545,11 +549,13 @@ class TerminalService:
                 assert state.connection is not None
                 if check_access:
                     await check_access()  # After first paint, even for a key received before open().
-                await self._write_all(state.connection.master_fd, bytes_payload)
+                await self._write_all(state.connection.master_fd, bytes_payload, check_binding)
                 state.connection.touch()
             elif size := _resize_dimensions(message.get("text")):
                 if check_access:
                     await check_access()
+                if check_binding:
+                    check_binding()
                 if state.connection is None:
                     state.size = size
                 else:
@@ -761,6 +767,8 @@ def _spawn_env() -> dict[str, str]:
     # TMUX/TMUX_PANE itself inside the persistent panes it creates.
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
+    # A service an Agent on OpenCode has started again can have it from there: this terminal is the user's.
+    env.pop(OPENCODE_CONTEXT_ENV, None)
     # macOS lacks a C.UTF-8 locale; fall back to one that exists there so inner
     # programs don't warn on startup. Only override a missing/C/POSIX locale — a
     # real UTF-8 locale inherited from the user is kept as-is.

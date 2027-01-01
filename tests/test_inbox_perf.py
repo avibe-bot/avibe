@@ -483,7 +483,11 @@ def test_unread_counts_by_session_filters_excluded_sessions_per_group_and_keeps_
         # and filters excluded sessions via covering index seeks (no table scan).
         catalog_sql, catalog_steps = unscoped_plans[0]
         assert "HAVING " in catalog_sql and "NOT IN (" in catalog_sql.split("HAVING ", 1)[1], catalog_sql
-        assert "WHERE" in catalog_sql and "agent_sessions" not in catalog_sql.split("GROUP BY")[0], catalog_sql
+        # The admission CTE checks archived history once. Only the outer message
+        # query must avoid a per-message session check before grouping.
+        prefix, outer = catalog_sql.split("SELECT messages.session_id,", 1)
+        assert prefix.count("FROM agent_sessions AS ") == 1, catalog_sql
+        assert "WHERE" in outer and "agent_sessions" not in outer.split("GROUP BY")[0], catalog_sql
         assert not any(
             "B-TREE FOR GROUP BY" in s or s.startswith("SCAN messages") or "SCAN agent_sessions" in s
             for s in catalog_steps
@@ -506,6 +510,29 @@ def test_unread_counts_by_session_filters_excluded_sessions_per_group_and_keeps_
             "SCAN messages" in s or "SCAN agent_sessions" in s or "TEMP B-TREE" in s
             for s in scoped_steps
         ), scoped_steps
+    finally:
+        engine.dispose()
+
+
+def test_badge_reads_bot_identities_without_profiles_or_promoted_projects(isolated_state):
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            for name, fields in (
+                ("ordinary", {}), ("blank", {"handle": " "}), ("kept", {"session_id": " chat ", "from_chat": {"project_id": "p"}}),
+                ("gone", {"removed_at": "then"}), ("disabled", {}), ("archived", {}),
+            ):
+                conn.execute(agents.insert().values(
+                    id=name, name=name, normalized_name=name, backend="vibey", source="user", enabled=int(name != "disabled"),
+                    archived_at="then" if name == "archived" else None, created_at="then", updated_at="then",
+                    metadata_json=json.dumps({"bot": {"handle": name, **fields}}), system_prompt="not a badge field",
+                ))
+        ids, plans = _capture_plans(engine, current_bot_session_ids)
+        assert ids == {"ses_ordinary", "chat"}
+        assert len(plans) == 1 and "system_prompt" not in plans[0][0], plans
+        with engine.begin() as conn:
+            conn.execute(agents.update().where(agents.c.id == "kept").values(enabled=0))
+            assert current_bot_session_ids(conn) == {"ses_ordinary"}
     finally:
         engine.dispose()
 

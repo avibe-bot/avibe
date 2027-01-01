@@ -1,13 +1,10 @@
 from datetime import datetime, timedelta, timezone
-import json
 import sqlite3
-from types import SimpleNamespace
 
 from alembic import command
 import pytest
 from sqlalchemy import create_engine
 
-from core.handlers.session_digest import handle
 from storage import migrations, session_digest as store
 from storage.models import agent_sessions, metadata, session_digest_runs
 
@@ -24,50 +21,6 @@ def engine(tmp_path, monkeypatch):
                 created_at='now', updated_at='now'))
     yield engine
     engine.dispose()
-
-
-def test_older_settings_writer_preserves_future_sections_and_enforces_integer_period(engine):
-    # Keeping the digest knob in a separate write would erase future feature sections on rollback.
-    with engine.begin() as conn:
-        assert store.settings(conn) == {'enabled': False, 'digest': {'digest_cooldown_minutes': 10},
-                                        'rooms': {'enabled': False}}
-        future = {'enabled': True, 'digest': {'threshold': 42}, 'wake': {'enabled': False}}
-        conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
-                             ('experimental.session-whiteboard', json.dumps(future), 'now'))
-        for invalid in (0, -2, 241, False, '10', 1.1):
-            with pytest.raises(ValueError):
-                store.update_settings(conn, {'digest': {'digest_cooldown_minutes': invalid}})
-        assert store.settings(conn)['rooms'] == {'enabled': False}
-        store.update_settings(conn, {'rooms': {'enabled': True}})
-        store.update_settings(conn, {'digest': {'digest_cooldown_minutes': 1}})
-        assert store.settings(conn) == {**future, 'digest': {'threshold': 42, 'digest_cooldown_minutes': 1},
-                                        'rooms': {'enabled': True}}
-
-
-@pytest.mark.parametrize('role', ['owner', 'member', 'viewer'])
-def test_whiteboard_api_only_owner_can_patch_rooms_without_changing_other_sections(engine, tmp_path, monkeypatch, role):
-    # The storage tests cannot catch a settings route filtering out new sections, or
-    # accidentally letting a Viewer cross the read or write boundary.
-    from tests.test_source_filter_log import _client
-    from vibe import internal_client, ui_server
-
-    controller = SimpleNamespace(agent_service=SimpleNamespace(agents={'vibey': SimpleNamespace(_engine=engine)}))
-    client, options = _client(tmp_path, role)
-    monkeypatch.setattr(ui_server, '_projects_engine', lambda: engine)
-    monkeypatch.setattr(internal_client, 'session_digest', lambda data: handle(controller, data))
-    path = '/api/settings/experimental/session-whiteboard'
-    if role == 'viewer':
-        assert client.get(path, **options).status_code == 403
-        assert client.put(path, json={'rooms': {'enabled': True}}, **options).status_code == 403
-        return
-    before = client.get(path, **options).get_json()
-    assert before == {'enabled': False, 'digest': {'digest_cooldown_minutes': 10}, 'rooms': {'enabled': False}}
-    for invalid in (None, [], {'enabled': 1}, {'enabled': 'true'}, {'enabled': None}, {'other': False}):
-        assert client.put(path, json={'enabled': True, 'rooms': invalid}, **options).status_code == 400
-    assert client.get(path, **options).get_json() == before
-    patch = {'rooms': {'enabled': True}}
-    assert client.put(path, json=patch, **options).get_json() == {**before, **patch}
-    assert client.get(path, **options).get_json() == {**before, **patch}
 
 
 def test_additive_upgrade_replay_and_downgrade_leave_the_parent_intact(tmp_path):
@@ -133,19 +86,3 @@ def test_session_reclamation_deletes_the_ledger(engine):
         assert _delete_agent_session_rows(conn, target, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None) == 1
         assert not conn.exec_driver_sql('SELECT 1 FROM session_digest_runs').first()
         assert not conn.exec_driver_sql('SELECT 1 FROM session_status').first()
-
-
-@pytest.mark.asyncio
-async def test_controller_rechecks_ipc_role_for_settings(engine):
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
-    _pair_instance()
-    controller = SimpleNamespace(agent_service=SimpleNamespace(agents={'vibey': SimpleNamespace(_engine=engine)}))
-    local = {'kind': 'local'}
-    member = {'kind': 'remote', 'resource_user_context': _snapshot('member')}
-    viewer = {'kind': 'remote', 'resource_user_context': _snapshot('viewer')}
-    for authority in [None, {}, viewer]:
-        assert (await handle(controller, {'authority': authority, 'settings': {'enabled': True}}))['code'] == 'not_owner'
-    assert (await handle(controller, {'authority': member, 'settings': {'enabled': True}}))['enabled']
-    assert (await handle(controller, dict(authority=local, session_id='parent')))['code'] == 'invalid_payload'
-    assert (await handle(controller, {'authority': local, 'settings': {'enabled': True}}))['enabled']
-    assert (await handle(None, dict(authority=local, settings={})))['code'] == 'unavailable'

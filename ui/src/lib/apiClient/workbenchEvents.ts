@@ -9,7 +9,7 @@ import {
 } from '../deviceLinkState';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
-import { setLiveStreamVia } from '../liveStreamVia';
+import { liveStreamVia, setLiveStreamVia } from '../liveStreamVia';
 import { clearLocalSnapshots, forgetLocalSnapshots } from '../localSnapshots';
 import {
   applyLocalStoreSessionActivity,
@@ -21,6 +21,7 @@ import {
   hasNativeDeviceLinkV1,
   nativeDirectBaselineState,
   nativeDirectPageHidden,
+  onAndroidWorkbenchRouteReady,
   onNativeDirectClosure,
   reportNativeStreamReconnect,
   subscribeNativeDirectBaseline,
@@ -737,6 +738,10 @@ export function createWorkbenchEventsController(
     document.addEventListener('visibilitychange', clearWakeProofOnHide);
     window.addEventListener('online', wakeFromNetwork);
     window.addEventListener('offline', resetWakeCoalesce);
+    const stopAndroidRouteReady = onAndroidWorkbenchRouteReady((direct) => {
+      if (!eventSource || document.visibilityState !== 'visible' || liveStreamVia() === (direct ? 'direct' : 'other')) return;
+      rebuildWorkbenchEventsAfterClosure('other');
+    });
     const stopDirectClosures = onNativeDirectClosure(() => rebuildWorkbenchEventsAfterClosure('link_ended'));
     const stopDirectHandover = directHandover.mount();
     const stopDirectBaseline = subscribeNativeDirectBaseline(() => {
@@ -747,6 +752,7 @@ export function createWorkbenchEventsController(
     return () => {
       window.removeEventListener('storage', onStorageAccessDigest);
       stopReactivation();
+      stopAndroidRouteReady();
       stopDirectClosures();
       stopDirectHandover();
       stopDirectBaseline();

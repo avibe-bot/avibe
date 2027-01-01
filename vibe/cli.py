@@ -1643,7 +1643,6 @@ def _task_add_examples_text() -> str:
         By default, a recurring command reports the second matching failure once; a one-shot
           reports its first failure. Reports go to --session-id or the creating Session.
           Only if that Session is absent or cannot accept the report does the user get a notice.
-          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -2387,8 +2386,8 @@ def _remote_pair_examples_text() -> str:
           Without a key, the CLI resumes a recoverable local pairing if one is pending.
           To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.
           Pairing saves the binding and starts the tunnel. On a computer that was already
-          bound it replaces that binding. If the address stays the same, devices that are
-          signed in reconnect by themselves; if it changes, open the new address on them.
+          bound it replaces that binding; phones and browsers may then have to sign in once
+          more. If the address changes, open the new one on them.
           If remote access was off there, it stays off.
           A pairing key works once. If it fails, a new one is needed.
 
@@ -2418,11 +2417,10 @@ def _remote_rebind_help_text() -> str:
           your own computer and open it there (5123 unless you changed the port):
               ssh -L 5123:127.0.0.1:5123 <user>@<this-server>
               http://127.0.0.1:5123
-          After binding again, devices that are signed in reconnect by themselves.
-          Pages open on this computer are not affected. It does not change the
-          tunnel credential.
-          If someone may have copied this computer's Avibe data as a whole, delete this
-          Avibe at avibe.bot, bind it again, then take your name back.
+          After binding again, phones and browsers may have to sign in once more.
+          Pages open on this computer are not affected.
+          If someone may have copied this computer's Avibe data as a whole, binding again
+          stops that copy's remote access.
 
         Bind as a new computer (this command)
           Deletes this computer's Avibe on avibe.bot first; its name stays with the
@@ -3053,10 +3051,12 @@ def _task_kind(task) -> str:
     return "command" if (shell_command or command) else "message"
 
 
-def _task_on_failure(task) -> str:
-    _shell_command, _command, metadata = _task_command_fields(task)
-    value = str(metadata.get("on_failure") or "none").strip().lower()
-    return value or "none"
+def _task_on_failure(task) -> Optional[str]:
+    """A message task has no such policy."""
+    from storage.background import command_failure_policy
+
+    shell_command, command, metadata = _task_command_fields(task)
+    return command_failure_policy(metadata) if shell_command or command else None
 
 
 def _task_command_preview(task) -> str:
@@ -6217,6 +6217,18 @@ def _session_reset(args, invocation: _ServiceInvocation):
     return _impl(args, invocation)
 
 
+def cmd_session_condense(args):
+    from vibe.cli_session import cmd_session_condense as _impl
+
+    return _impl(args)
+
+
+def _session_condense(args, invocation: _ServiceInvocation):
+    from vibe.cli_session import _session_condense as _impl
+
+    return _impl(args, invocation)
+
+
 def cmd_session_queue_list(args):
     from vibe.cli_session import cmd_session_queue_list as _impl
 
@@ -6453,9 +6465,8 @@ def _vault_cli_delivery(args, **fields) -> dict:
     return delivery
 
 
-def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
-    from vibe import api
-    from storage import vault_bitcoin, vault_signing_input
+def _read_vault_cli_signing_context(args, *, help_command: str) -> Any:
+    from storage import vault_signing_input
 
     raw = getattr(args, "signing_context_json", None)
     path = getattr(args, "signing_context_file", None)
@@ -6466,9 +6477,18 @@ def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | N
         # before this function or any storage/file access can run.
         raise TaskCliError("signing-context input flags are mutually exclusive", code="invalid_signing_context", help_command=help_command)
     try:
-        context = vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
+        return vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
     except vault_signing_input.SigningInputError as exc:
         raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+
+
+def _vault_cli_signing_context(args, context: Any, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
+    from vibe import api
+    from storage import vault_bitcoin
+
+    path = getattr(args, "signing_context_file", None)
+    if getattr(args, "signing_context_json", None) is None and path is None:
+        return None
     try:
         return api._verifiable_signing_context_from_payload(
             {"signing_context": context}, digest=digest, message_hex=message_hex, required=True,
@@ -9446,7 +9466,7 @@ def cmd_vault_request(args):
 
 def cmd_vault_sign(args):
     from vibe import api
-    from storage import vault_crypto, vault_service
+    from storage import vault_arbitrary, vault_crypto, vault_protected_hd, vault_service, vault_solana
 
     help_command = "vibe vault sign --help"
     name = getattr(args, "name", "")
@@ -9457,17 +9477,45 @@ def cmd_vault_sign(args):
             key: value for key in ("chain", "account", "address_type")
             if (value := getattr(args, key, None)) is not None
         }
+        if "chain" not in selection and getattr(args, "form", None) in ("bip322", "bip137"):
+            # An ordinary key has every address; here it says which one the message is signed for.
+            selection.pop("address_type", None)
         derivation = api._sign_derivation_from_payload(selection)
+
+        def compressed_public_key() -> str:
+            with _open_vault_engine().connect() as conn:
+                chosen = derivation
+                if chosen is not None and vault_service.get_secret_meta(conn, name).get("protection") == "protected":
+                    chosen = vault_protected_hd.selection(chosen, intake=True)
+                return vault_service.require_compressed_signing_public_key(
+                    vault_service.get_signing_public_key(conn, name, derivation=chosen))
+
+        def is_solana_key() -> bool:
+            with _open_vault_engine().connect() as conn:
+                return vault_solana.is_ed25519_key(vault_service.get_signing_public_key(conn, name))
+
+        try:
+            digest, message_hex, given = vault_arbitrary.build_cli_signing_inputs(
+                args, selection=selection, get_compressed_public_key=compressed_public_key, is_solana_key=is_solana_key,
+            )
+        except vault_arbitrary.ArbitrarySigningError as exc:
+            raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+        built = given is not None
+        if not built:
+            digest, message_hex = getattr(args, "digest", None), getattr(args, "message_hex", None)
+            given = _read_vault_cli_signing_context(args, help_command=help_command)
         scheme, digest, message_hex = api._sign_input_from_payload(
             {
                 **selection,
                 "scheme": getattr(args, "scheme", None),
-                "digest": getattr(args, "digest", None),
-                "message_hex": getattr(args, "message_hex", None),
+                "digest": digest,
+                "message_hex": message_hex,
+                # Content decides which schemes may sign it; the other kinds keep their order of checks.
+                **({"signing_context": given} if vault_arbitrary.is_arbitrary_or_message_context(given) else {}),
             }
         )
-        signing_context = _vault_cli_signing_context(
-            args, digest=digest, message_hex=message_hex, help_command=help_command,
+        signing_context = given if built else _vault_cli_signing_context(
+            args, given, digest=digest, message_hex=message_hex, help_command=help_command,
         )
         engine = _open_vault_engine()
         derivation = api._preflight_hd_signing(engine, name, derivation, scheme, signing_context=signing_context)
@@ -9484,7 +9532,8 @@ def cmd_vault_sign(args):
             needs_approval = vault_service.sign_needs_approval(conn, name, derivation=derivation)
             if meta.get("protection") == "protected" and signing_context is None:
                 raise TaskCliError(
-                    "protected signing requires --signing-context-json or --signing-context-file",
+                    "A Protected key signs the content, not its digest: pass it with --content-text or --content-file (see help), or --signing-context-file "
+                    "for a transaction. Only if the content cannot be had: --blind-digest; the user then sees the heaviest warning.",
                     code="missing_signing_context",
                     help_command=help_command,
                 )
@@ -12438,10 +12487,15 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
-    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+    if sys.platform in ("darwin", "win32") and private_desktop_runtime_root() is not None:
         # Both the service and the terminal trampoline prepend the private bin.
         # Only the remaining entries describe what a terminal can resolve.
-        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        in_terminal = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if in_terminal and is_desktop_trampoline(in_terminal[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=in_terminal[0]))
+            return items
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        vibe_paths = in_terminal
         if not vibe_paths and is_desktop_trampoline(preferred_vibe):
             _add_doctor_item(
                 items,
@@ -12450,9 +12504,6 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
                 i18n_t("doctor.action.desktopTerminalPath", language),
                 copy_action=True,
             )
-            return items
-        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
-            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
             return items
 
     active_vibe_path: Path | None = None
@@ -13623,7 +13674,10 @@ def cmd_start(
 ):
     from core import device_channel_release
     from vibe import runtime
+    from vibe.restart_supervisor import wait_for_a_change_of_program
 
+    if wait_for_a_change_of_program(lambda: desktop_receipt or print("Avibe is being updated. Waiting until that is done.", flush=True)):
+        _start_as_the_program_that_came_out()
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
@@ -14161,6 +14215,20 @@ def cmd_desktop_notifications(limit: int) -> int:
 
     print(json.dumps(notification_diagnostics(limit), separators=(",", ":"), ensure_ascii=False))
     return 0
+
+
+def _start_as_the_program_that_came_out() -> None:
+    """Begin this `vibe start` again after a change of program.
+
+    The loader chose this process's program before the change had ended. Should
+    the new service be gone again by now, the old one would be started for the
+    new pages. A command that only starts Avibe on its way goes on as it is.
+    """
+
+    command = list(sys.orig_argv)
+    for index in range(1, len(command) - 1):
+        if command[index : index + 2] == ["-m", "vibe"] and command[index + 2 : index + 3] in ([], ["start"]):
+            os.execv(sys.executable, [sys.executable, *command[1:]])
 
 
 def _start_from_cli(**kwargs) -> int:
@@ -14950,7 +15018,8 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
     closed = remote_rebind.what_keeps_it_closed()
     connected = closed is None
     if connected:
-        print("Step 3: Remote access is ready")
+        if remote_rebind.until_it_opens():
+            print("Step 3: Remote access is ready")
     else:
         if not binding_reported:
             print("Step 3: Binding saved")
@@ -15856,12 +15925,35 @@ def _wait_for_upgrade_restart(job_id: str, timeout: float = 8.0) -> dict | None:
         time.sleep(min(0.2, remaining))
 
 
+@contextlib.contextmanager
+def _say_that_it_goes_on(doing: str, every: float = 30.0):
+    """Minutes without a word look like a hang: say from time to time that it still goes on, and for how long."""
+    over = threading.Event()
+    begun = time.monotonic()
+
+    def tell() -> None:
+        while not over.wait(every):
+            try:
+                print(f"{doing} {round(time.monotonic() - begun)} seconds so far.", flush=True)
+            except (OSError, ValueError):
+                return  # Nobody reads it any more.
+
+    teller = threading.Thread(target=tell, name="upgrade-progress", daemon=True)
+    teller.start()
+    try:
+        yield
+    finally:
+        over.set()
+        teller.join(timeout=1)
+
+
 def cmd_upgrade():
     """Upgrade avibe-os to the latest version."""
     from core.install_integrity import verify_python_environment
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradePythonError,
         UpgradeSpaceError,
         package_space_detail,
         _candidate_python,
@@ -15923,7 +16015,6 @@ def cmd_upgrade():
         return 1
     if info["error"]:
         print("Attempting update anyway...")
-    print("\nUpdating...")
     if plan.preflight_error:
         print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
@@ -15957,14 +16048,16 @@ def cmd_upgrade():
                 print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
             plan = record_install_locked(info.get("latest"), plan, safe_cwd)
-            result = execute_upgrade_plan(
-                plan,
-                run=subprocess.run,
-                capture_output=True,
-                text=True,
-                cwd=safe_cwd,
-                timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
-            )
+            print("\nUpdating. This can take a few minutes.", flush=True)
+            with _say_that_it_goes_on("Still updating."):
+                result = execute_upgrade_plan(
+                    plan,
+                    run=subprocess.run,
+                    capture_output=True,
+                    text=True,
+                    cwd=safe_cwd,
+                    timeout=UPGRADE_INSTALL_TIMEOUT_SECONDS,
+                )
             if result.returncode == 0 and plan.activation is not None:
                 verified_for_deferred_launch = False
                 try:
@@ -16030,9 +16123,10 @@ def cmd_upgrade():
                     logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
+                # What matters first. What follows is about single tools, and none of it undoes the update, nor does an error in it.
+                activation_committed = True
+                print("\033[32mUpdate successful!\033[0m", flush=True)
                 _prepare_show_runtime_after_install(current_vibe_path)
-            if restart is None and restart_error is None and not deferred_activation:
-                print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
                     f"Update activated the new version, but post-activation cleanup reported: "
@@ -16073,6 +16167,17 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradePythonError as exc:
+        print(str(exc))
+        if exc.stable:
+            print("Your current version still works. To update, leave any virtual environment first.")
+            if os.name == "nt":
+                print("In PowerShell, run:")
+                print("irm https://avibe.bot/install.ps1 | iex")
+            else:
+                print("Avibe will restart once, briefly interrupting work in progress. Run:")
+                print("bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'")
+        return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
         if exc.cache_hint_eligible:
@@ -16403,37 +16508,43 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
     )
 
     if should_skip_show_runtime_prepare():
-        print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
+        print("\033[33mSkipping the tools that come with Avibe, because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
         return
     executable = vibe_path or shutil.which("vibe")
     if not executable:
-        print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
+        print("\033[33mThe tools that come with Avibe were not prepared, because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
     env = os.environ.copy()
     env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
+    print("Preparing the tools that come with Avibe.", flush=True)
     try:
-        result = subprocess.run(
-            [executable, "runtime", "prepare", "--strict"],
-            capture_output=True,
-            text=True,
-            cwd=safe_cwd,
-            env=env,
-            # 600s (not 300s): prepare now refreshes both the Show Runtime AND
-            # askill, so budget for two installers nested in this one call.
-            timeout=600,
-            check=False,
-        )
+        with _say_that_it_goes_on("Still preparing the tools."):
+            result = subprocess.run(
+                [executable, "runtime", "prepare", "--strict"],
+                capture_output=True,
+                text=True,
+                cwd=safe_cwd,
+                env=env,
+                # 600s (not 300s): prepare now refreshes both the Show Runtime AND
+                # askill, so budget for two installers nested in this one call.
+                timeout=600,
+                check=False,
+            )
     except Exception as exc:
-        print(f"\033[33mShow Runtime preparation skipped: {exc}\033[0m")
-        return
-    if result.returncode == 0:
-        print("Show Runtime prepared.")
-        return
-    detail = (result.stderr or result.stdout).strip()
-    print("\033[33mShow Runtime preparation failed; Avibe upgrade is still installed.\033[0m")
+        said = "preparing its tools did not finish"
+        detail = "It took longer than 10 minutes." if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+    else:
+        said = "not all of its tools are ready"
+        # Only the Show Runtime and Git decide the exit code. The others say on a line of their own that they are missing.
+        detail = ((result.stderr or result.stdout).strip() if result.returncode else
+                  "\n".join(line for line in (result.stderr or "").splitlines() if " not ready: " in line))
+        if not result.returncode and not detail:
+            return
+    print(f"\033[33mAvibe is updated, but {said}:\033[0m")
     if detail:
         print(detail)
+    print("To try again: vibe runtime prepare")
 
 
 def _ensure_askill_during_prepare(offline: bool = False, force: bool = False) -> dict:
@@ -17177,6 +17288,7 @@ def build_parser(*, account_browser: bool = False):
         ("drag", "Drag an observed target"),
         ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
+        ("select-file", "Select one local file in an open macOS file picker"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
     ):
@@ -18138,7 +18250,7 @@ def build_parser(*, account_browser: bool = False):
     )
     session_subparsers = session_parser.add_subparsers(
         dest="session_command",
-        metavar="{list,get,queue,send-now,update}",
+        metavar="{list,get,queue,send-now,update,condense}",
     )
     session_subparsers.required = True
     session_list_parser = session_subparsers.add_parser(
@@ -18215,6 +18327,16 @@ def build_parser(*, account_browser: bool = False):
     session_reset_parser.add_argument("--session-id", required=True, help="Bot Session ID")
     session_reset_parser.add_argument("--yes", action="store_true", help="Confirm the context reset")
     _add_json_noop(session_reset_parser)
+    session_condense_parser = session_subparsers.add_parser(
+        "condense",
+        help="Turn your own conversation into memory once its work is finished",
+        description=(
+            "Turn this conversation into your own memory now, as happens by itself when it gets long. "
+            "Worth it when the work behind you is finished and something unrelated begins."
+        ),
+        error_help_command="vibe session condense --help",
+    )
+    _add_json_noop(session_condense_parser)
     session_queue_parser = session_subparsers.add_parser(
         "queue",
         help="Inspect or remove queued Session messages",
@@ -18551,16 +18673,20 @@ def build_parser(*, account_browser: bool = False):
 
     vault_sign_parser = vault_subparsers.add_parser(
         "sign",
-        help="Sign a digest or a Solana message (protected and ask-first standard keys need approval)",
+        help="Sign a transaction, message, file or digest (protected and ask-first standard keys need approval)",
+        usage="vibe vault sign [options] name",
         description=(
-            "HD needs --chain. secp256k1 takes --digest; Solana takes exact --message-hex. "
-            "Protected/ask-first keys need approval (Solana: use a durable nonce; the caller creates and funds the nonce account). "
+            "Protected keys sign what the user can read: --content-* for messages, sign-ins and files, "
+            "a context for transactions and EIP-712. Standard keys take --digest, Solana the exact --message-hex. "
+            "HD needs --chain. Protected/ask-first keys need approval "
+            "(Solana: use a durable nonce; the caller creates and funds the nonce account). "
             'Contexts: {"kind":"solana-transaction-v1","messageHex":"HEX"}; '
             "bitcoin-taproot-keypath-v1 with schnorr-secp256k1-bip341-keypath; "
             "bitcoin-p2wpkh-v1/bitcoin-p2pkh-v1 with ecdsa-secp256k1-der (p2pkh: --signing-context-file)."
         ),
         epilog=(
-            "Example:\n"
+            "Examples:\n"
+            '  vibe vault sign ETH_KEY --content-text "$SIGN_IN" --as eip191 --reason "Sign in"\n'
             '  vibe vault sign SOLANA_KEY --scheme ed25519 --message-hex "$MESSAGE_HEX"'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -18569,7 +18695,7 @@ def build_parser(*, account_browser: bool = False):
     vault_sign_parser.add_argument("name", help="Keypair secret name")
     vault_sign_parser.add_argument("--chain", choices=["evm", "bitcoin", "solana"], help="HD chain")
     vault_sign_parser.add_argument("--account", type=int, metavar="N", help="HD index 0..19 (default 0)")
-    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD only, default p2tr")
+    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD (default p2tr), or --as bip322|bip137")
     vault_sign_parser.add_argument("--digest", metavar="HEX", help="32-byte digest hex (secp256k1)")
     vault_sign_parser.add_argument(
         "--message-hex",
@@ -18602,6 +18728,17 @@ def build_parser(*, account_browser: bool = False):
         "--signing-context-file", metavar="PATH",
         help="Context UTF-8 file (<=2 MiB)",
     )
+    vault_sign_parser.add_argument("--content-text", metavar="TEXT", help="Content to sign (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-file", metavar="PATH", help="... from a file")
+    vault_sign_parser.add_argument("--content-hex", metavar="HEX", help="... as hex")
+    vault_sign_parser.add_argument(
+        "--as", dest="form", metavar="FORM",
+        choices=["eip191", "bip322", "bip137", "solana", "sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519"],
+        help="%(choices)s (default sha256; Solana raw-ed25519)",
+    )
+    vault_sign_parser.add_argument("--hash-tag", metavar="TAG", help="Tag for bip340-tagged")
+    vault_sign_parser.add_argument("--previous-keys-file", metavar="PATH", help="Signed program key list before this one")
+    vault_sign_parser.add_argument("--blind-digest", action="store_true", help="Protected: sign only --digest (heaviest warning)")
     vault_sign_parser.add_argument(
         "--no-callback",
         action="store_true",
@@ -19175,9 +19312,10 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
-        help="Override the default: only record the failure (none), or report every failure (agent)",
+        help="Report every failure, not only a repeated one",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -19224,7 +19362,8 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -19806,6 +19945,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Desktop mode also requires the instance switch at Controller dispatch.
     ("computer", "observe", "desktop"): "member",
     ("computer", "desktop-input"): "member",
+    ("computer", "select-file"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",
@@ -19939,6 +20079,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "update"): "member",
     ("session", "send-now"): "member",
     ("session", "reset"): "member",
+    ("session", "condense"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -20211,6 +20352,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "session.update": lambda args, invocation: _session_update(args, invocation),
     "session.send-now": lambda args, invocation: _session_send_now(args, invocation),
     "session.reset": lambda args, invocation: _session_reset(args, invocation),
+    "session.condense": lambda args, invocation: _session_condense(args, invocation),
     "session.queue.remove": lambda args, invocation: _session_queue_remove(args, invocation),
     "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
@@ -20631,6 +20773,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_session_send_now(args))
         if args.session_command == "reset":
             sys.exit(cmd_session_reset(args))
+        if args.session_command == "condense":
+            sys.exit(cmd_session_condense(args))
         if args.session_command == "update":
             sys.exit(cmd_session_update(args))
         if args.session_command == "models":

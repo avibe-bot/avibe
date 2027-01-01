@@ -19,9 +19,10 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import threading
-from typing import Any, Awaitable, Callable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Mapping, Protocol, TypeVar
 
 # Managed MCP launches this file as an absolute script with Python isolated
 # mode. Put the installed/source package root ahead of the caller's cwd before
@@ -34,6 +35,7 @@ if __package__ in {None, ""}:
 
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import (
+    FILE_SELECTION_SETTLEMENT_QUERY,
     dialog_identity,
     session_cli_arguments_allowed,
     translate_computer_error,
@@ -45,6 +47,18 @@ from core.computer_desktop import (
     desktop_control_enabled,
     publish_desktop_policy,
     republish_desktop_policy_revision,
+)
+from core.computer_file_selection import (
+    SELECT_FILE,
+    FileSelection,
+    FileSelectionAudit,
+    FileSelectionRefused,
+    file_selection_supported,
+    open_selection,
+    picker_fields,
+    picker_proof,
+    safe_result_label,
+    selection_path_parts,
 )
 from core.computer_use import (
     COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
@@ -67,6 +81,7 @@ from core.computer_script_handles import (
     parse_handle_descriptor,
     validate_handle_is_current,
 )
+from core.daemon_pool import DaemonPool
 
 _TARGET_LOCK_WAIT_SECONDS = 5.0
 _LEGACY_LEASE_FILE = "computer-lease.json"
@@ -76,10 +91,13 @@ _UPSTREAM_RESPONSE_LIMIT = 128 * 1024 * 1024
 # transport deadline above that documented bound while still preventing a dead
 # reader from holding a target lock forever.
 _UPSTREAM_REQUEST_TIMEOUT_SECONDS = 180.0
+_FILE_ADMISSION_IO_SECONDS = 5.0
+_FILE_SETTLEMENT_PROBE_SECONDS = 2.0
 _UPSTREAM_DETAIL_LIMIT = 2048
 _UPSTREAM_DIAGNOSTIC_SCAN_LIMIT = 8192
 _UPSTREAM_DIAGNOSTIC_LOG_LIMIT = 20
 _ADMISSION_RETRY_LIMIT = 1
+_NAME_RELEASE_SECONDS = 1.0
 # Cua retires a named session after five idle minutes and then refuses every
 # ordinary call for that label before dispatching it; only ``start_session``
 # revives the name. The daemon gate reports it as ``tool_invocation_failed``
@@ -304,6 +322,7 @@ class JsonRpcUpstream:
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._write_lock = asyncio.Lock()
+        self._private_diagnostics = False
         self._reader_task = asyncio.create_task(
             self._reader_loop(),
             name=f"computer-use-upstream-reader-{self.serial}",
@@ -395,6 +414,10 @@ class JsonRpcUpstream:
     async def request(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         if not self.alive:
             raise UpstreamUnavailable("computer-use upstream reader is not running")
+        if method == "tools/call" and params.get("name") == SELECT_FILE:
+            # Unstructured proxy output cannot be attributed to a request, and
+            # a native worker can emit it after the caller has stopped waiting.
+            self._private_diagnostics = True
         self._request_id += 1
         request_id = self._request_id
         future = asyncio.get_running_loop().create_future()
@@ -460,7 +483,7 @@ class JsonRpcUpstream:
                 try:
                     message = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    detail = _bounded_diagnostic(line)
+                    detail = None if self._private_diagnostics else _bounded_diagnostic(line)
                     malformed_lines += 1
                     if malformed_lines <= _UPSTREAM_DIAGNOSTIC_LOG_LIMIT:
                         logger.warning(
@@ -481,7 +504,7 @@ class JsonRpcUpstream:
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            detail = _bounded_diagnostic(str(exc))
+            detail = None if self._private_diagnostics else _bounded_diagnostic(str(exc))
             logger.warning(
                 "computer-use upstream reader failed (%s): %s",
                 type(exc).__name__,
@@ -505,6 +528,8 @@ class JsonRpcUpstream:
                 line = await stderr.readline()
                 if not line:
                     return
+                if self._private_diagnostics:
+                    continue
                 detail = _bounded_diagnostic(line)
                 if detail and logged_lines < _UPSTREAM_DIAGNOSTIC_LOG_LIMIT:
                     logger.warning("computer-use upstream stderr: %s", detail)
@@ -518,7 +543,7 @@ class JsonRpcUpstream:
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            detail = _bounded_diagnostic(str(exc))
+            detail = None if self._private_diagnostics else _bounded_diagnostic(str(exc))
             logger.warning(
                 "computer-use upstream stderr reader failed: %s",
                 detail or type(exc).__name__,
@@ -546,6 +571,9 @@ class JsonRpcUpstream:
 class _SessionState:
     active_proxy_serial: int | None = None
     active_daemon_key: tuple[str, int] | None = None
+    # What the driver calls this Session: its id, unless an earlier proxy took
+    # that name with it. Locks, Stop and results stay on the Avibe id.
+    driver_name: str | None = None
     observed_windows: set[tuple[int | None, int]] = field(default_factory=set)
     element_token_windows: dict[str, tuple[int, int]] = field(default_factory=dict)
 
@@ -594,6 +622,15 @@ def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
             raise RuntimeError("computer-use tool snapshot contains a non-object tool")
         tool = deepcopy(source)
         name = str(tool["name"])
+        if name == SELECT_FILE:
+            # Keep the private native capability without retaining a public
+            # schema that contains Controller-generated proof fields.
+            schema = tool.get("inputSchema")
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            if not isinstance(properties, dict) or "session" not in properties:
+                raise RuntimeError("file selection tool has no session binding")
+            accepted_session.add(name)
+            continue
         if name in COMPUTER_USE_AGENT_FORBIDDEN_TOOLS:
             # The driver may still ship a user-owned control, such as cursor
             # visibility. An Agent reaches this server only, so it is never
@@ -628,7 +665,7 @@ def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
         (state.daemon_key, state.tool_snapshot),
         advertised,
         frozenset(accepted_session),
-        frozenset(tool["name"] for tool in advertised),
+        frozenset(tool["name"] for tool in advertised) | ({SELECT_FILE} & accepted_session),
     )
 
 
@@ -699,7 +736,9 @@ def _driver_diagnostic_value(value: Any) -> Any:
     return value
 
 
-def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
+def _passive_dialog_evidence(
+    value: Any, *, picker_mode: str | None = None,
+) -> dict[str, Any] | None:
     """Keep only the driver's safe notice evidence and read-only correlation."""
     if not isinstance(value, Mapping) or value.get("next_action") != "human_action_required":
         return None
@@ -728,6 +767,11 @@ def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
     if (identity := dialog_identity(value)) is not None:
         pid, window_id, space_id = identity
         evidence["identity"] = {"pid": pid, "window_id": window_id, "space_id": space_id}
+        if picker_mode and (proof := picker_proof({**value, "identity": evidence["identity"]})):
+            if picker_mode == "private":
+                evidence["file_picker"] = proof
+            else:
+                evidence["selectable_file_picker"] = True
     return evidence
 
 
@@ -744,8 +788,38 @@ def _blocked_observation_payload(value: Mapping[str, Any], evidence: dict[str, A
     }
 
 
+def _readable_picker_evidence(proof: dict[str, int], pid: int) -> dict[str, Any]:
+    return {
+        "kind": "app_dialog", "owner": "Application", "next_action": "human_action_required",
+        "identity": {"pid": pid, "window_id": proof["sheet_id"], "space_id": proof["space_id"]},
+    }
+
+
+def _selection_picker_observation(
+    observation: Mapping[str, Any], target: Mapping[str, Any],
+) -> tuple[dict[str, int] | None, dict[str, Any] | None]:
+    payload = observation.get("structuredContent") or {}
+    if observation.get("isError"):
+        return None, (payload.get("params") or {}).get("blocked_by_dialog")
+    evidence = payload.get("blocked_by_dialog")
+    if payload.get("pid") != target.get("pid") or payload.get("window_id") != target.get("window_id"):
+        return None, None
+    proof = None
+    if isinstance(evidence, dict):
+        identity = dialog_identity(evidence)
+        if identity and identity[0] == target["pid"]:
+            proof = picker_proof(evidence)
+    elif payload.get("observation_only") is not True and not payload.get("degraded"):
+        proof = picker_fields(payload.get("file_picker"))
+        if proof is not None:
+            evidence = _readable_picker_evidence(proof, target["pid"])
+    if proof is not None and proof["sheet_id"] == target["window_id"]:
+        return None, None
+    return proof, evidence
+
+
 def _driver_error_params(
-    value: Mapping[str, Any], *, tool_name: str | None = None,
+    value: Mapping[str, Any], *, tool_name: str | None = None, picker_mode: str | None = None,
 ) -> dict[str, Any]:
     structured_params = value.get("params")
     params = dict(structured_params) if isinstance(structured_params, dict) else {}
@@ -775,12 +849,12 @@ def _driver_error_params(
             if key in value:
                 params[key] = _driver_diagnostic_value(value[key])
     refusal = value.get("refusal")
-    evidence = _passive_dialog_evidence(value.get("blocked_by_dialog"))
+    evidence = _passive_dialog_evidence(value.get("blocked_by_dialog"), picker_mode=picker_mode)
     if isinstance(refusal, Mapping):
         if isinstance(params.get("refusal"), dict):
             params["refusal"].pop("blocked_by_dialog", None)
         if evidence is None:
-            evidence = _passive_dialog_evidence(refusal.get("blocked_by_dialog"))
+            evidence = _passive_dialog_evidence(refusal.get("blocked_by_dialog"), picker_mode=picker_mode)
     if evidence is not None:
         params["blocked_by_dialog"] = evidence
     exit_code = value.get("exit_code")
@@ -840,11 +914,74 @@ def _not_dispatched_error_result(result: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+def _fold_file_selection_result(
+    message: Mapping[str, Any], *, manual_blocker: Any = None,
+) -> dict[str, Any]:
+    # Never forward arbitrary native text. Only the documented transaction facts
+    # can cross into CLI, SDK or logs, including after malformed driver output.
+    result = message.get("result") if "error" not in message else None
+    if not isinstance(result, Mapping) or not isinstance(payload := result.get("structuredContent"), Mapping):
+        return _file_selection_error("file_selection_outcome_unknown", stage="transport")
+    if (
+        (result.get("isError") is None or result.get("isError") is False)
+        and payload.get("status") == "handoff_unverified"
+        and payload.get("effect") == "unverifiable"
+        and payload.get("committed") is True
+        and payload.get("panel_closed") is True
+    ):
+        return {"structuredContent": {
+            "status": "handoff_unverified", "effect": "unverifiable", "committed": True, "panel_closed": True,
+        }}
+    nested = payload.get("refusal")
+    facts = {**payload, **nested} if isinstance(nested, Mapping) else payload
+    stage, code = (safe_result_label(facts.get(key), "") for key in ("stage", "code"))
+    if (
+        result.get("isError") is not True or not stage or not code
+        or any(key not in facts or (type(facts[key]) is not bool and facts[key] is not None)
+               for key in ("committed", "panel_closed"))
+        or (facts.get("dispatched") is False and facts["committed"] is not False)
+    ):
+        return _file_selection_error("file_selection_outcome_unknown", stage="transport")
+    committed, panel_closed = facts["committed"], facts["panel_closed"]
+    blocker = None
+    if facts.get("dispatched") is False and committed is False and panel_closed is not True:
+        blocker = facts.get("blocked_by_dialog")
+        if stage == "admission" and code in {
+            "select_file_keyboard_layout_unsupported", "select_file_path_refused", "select_file_permissions_required",
+        }:
+            blocker = blocker or manual_blocker
+    return _file_selection_error(
+        code, stage=stage, committed=committed, panel_closed=panel_closed,
+        dispatched=False if facts.get("dispatched") is False else None,
+        blocker=blocker,
+    )
+
+
+def _file_selection_error(
+    code: str, *, stage: str = "admission", dispatched: bool | None = None,
+    committed: bool | None = None, panel_closed: bool | None = None, blocker: Any = None,
+) -> dict[str, Any]:
+    if dispatched is False and committed is None:
+        committed = False
+    params = {"stage": stage, "committed": committed, "panel_closed": panel_closed}
+    if evidence := _passive_dialog_evidence(blocker):
+        # Use the original handle's app name or the localized generic label.
+        # Native file selection should never surface file names as diagnostics.
+        for key in ("owner", "title", "buttons", "screenshot", "selectable_file_picker"):
+            evidence.pop(key, None)
+        params["blocked_by_dialog"] = evidence
+    detail = translate_computer_error({"code": code}, translate=i18n_t, fallback="")
+    return _error_result(code, dispatched=dispatched, result_params=params, detail=detail)
+
+
 def _fold_tool_result(
     message: dict[str, Any],
     *,
     tool_name: str | None = None,
+    picker_mode: str | None = None,
 ) -> dict[str, Any]:
+    if tool_name == SELECT_FILE:
+        return _fold_file_selection_result(message)
     if "error" in message:
         upstream_error = message.get("error")
         detail = _diagnostic_from_mapping(upstream_error)
@@ -875,7 +1012,7 @@ def _fold_tool_result(
                 or _diagnostic_from_mapping(structured.get("params"))
                 or _diagnostic_from_content(result.get("content"))
             )
-            params = _driver_error_params(structured, tool_name=tool_name)
+            params = _driver_error_params(structured, tool_name=tool_name, picker_mode=picker_mode)
             if code == "app_dialog_unresolved" or (
                 tool_name == "invoke_menu"
                 and code in {"system_menu_unsupported", "menu_source_unproven", "menu_context_changed"}
@@ -897,13 +1034,30 @@ def _fold_tool_result(
         )
     if structured is not None:
         if isinstance(structured, dict):
-            evidence = _passive_dialog_evidence(structured.pop("blocked_by_dialog", None))
+            evidence = _passive_dialog_evidence(structured.pop("blocked_by_dialog", None), picker_mode=picker_mode)
+            untrusted_picker = structured.pop("file_picker", None)
+            structured.pop("selectable_file_picker", None)
             if evidence is not None:
                 if tool_name == "get_window_state":
                     structured = _blocked_observation_payload(structured, evidence)
                     result["content"] = []
                 else:
                     structured["blocked_by_dialog"] = evidence
+            elif (
+                tool_name == "get_window_state" and structured.get("observation_only") is not True
+                and not structured.get("degraded")
+            ):
+                if picker_mode and (proof := picker_fields(untrusted_picker)) is not None:
+                    if picker_mode == "private":
+                        structured["file_picker"] = proof
+                    else:
+                        structured["selectable_file_picker"] = True
+            if untrusted_picker is not None and isinstance(result.get("content"), list):
+                # Do not return an upstream textual copy of the private field.
+                result["content"] = [
+                    item for item in result["content"]
+                    if isinstance(item, dict) and item.get("type") == "image"
+                ]
             result["structuredContent"] = structured
         content = result.get("content")
         if not isinstance(content, list):
@@ -949,7 +1103,7 @@ def _target_lock_keys(
 ) -> tuple[tuple[str, str], ...]:
     if tool_name in DESKTOP_TOOLS:
         return (("desktop", "global"),)
-    if tool_name in _WINDOW_MUTATION_TOOLS:
+    if tool_name in _WINDOW_MUTATION_TOOLS or tool_name == SELECT_FILE:
         key = _window_key(arguments)
         if key is None or key[0] is None:
             element_token = arguments.get("element_token")
@@ -965,7 +1119,8 @@ def _target_lock_keys(
                 "The operation must target an exact window with pid and window_id.",
             )
         pid, window_id = key
-        return (("window", f"{pid}:{window_id}"),)
+        window = ("window", f"{pid}:{window_id}")
+        return (window, ("file_selection", "global")) if tool_name == SELECT_FILE else (window,)
     if tool_name == "launch_app":
         if _windows_host():
             if launch_path is None:
@@ -1000,14 +1155,67 @@ class _TargetLockLease:
         self._manager = manager
         self._keys = keys
         self._released = False
+        self.retained = False
 
     async def __aenter__(self) -> "_TargetLockLease":
         return self
 
     async def __aexit__(self, *_exc_info: Any) -> None:
+        if not self.retained:
+            await self.release()
+
+    async def release(self) -> None:
         if not self._released:
             self._released = True
             await self._manager.release(self._keys)
+
+
+@dataclass
+class _UnsettledFileSelection:
+    daemon: tuple[str, int] | None
+    lease: _TargetLockLease
+    operation: FileSelection
+    target: dict[str, Any]
+
+
+_WorkerResult = TypeVar("_WorkerResult")
+
+
+async def _file_admission_io(
+    operation: FileSelection, run: Callable[[], _WorkerResult], *, discard: Callable[[], Any] | None = None,
+) -> _WorkerResult:
+    """Bound pre-dispatch I/O without losing ownership of a late-opened file."""
+    if not operation.live():
+        raise FileSelectionRefused("file_selection_interrupted")
+
+    def checked() -> _WorkerResult:
+        operation.require_not_revoked()
+        return run()
+
+    worker = operation.run_io(checked)
+    stop = asyncio.create_task(operation.wait_stopped())
+    accepted = False
+    try:
+        await asyncio.wait((worker, stop), timeout=_FILE_ADMISSION_IO_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+        if not operation.live():
+            raise FileSelectionRefused("file_selection_interrupted")
+        if not worker.done():
+            raise FileSelectionRefused("file_selection_admission_timeout")
+        accepted = True
+        return worker.result()
+    finally:
+        stop.cancel()
+        if not accepted:
+            async def dispose_late_result() -> None:
+                try:
+                    await worker
+                    if discard is not None:
+                        await operation.run_io(discard)
+                except Exception:
+                    # The worker's result is no longer usable even if it succeeded.
+                    pass
+
+            operation.track_io(asyncio.create_task(dispose_late_result()))
 
 
 class _TargetLockManager:
@@ -1259,15 +1467,31 @@ class ComputerUseServer:
         self._upstream: Upstream | None = None
         self._upstream_key: _SurfaceKey | None = None
         self._upstream_lock = asyncio.Lock()
+        self._closing_upstreams = 0
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._in_flight_desktop_inputs: dict[str, int] = {}
         self._desktop_interrupts: set[asyncio.Task[None]] = set()
+        self._selection_tasks: set[asyncio.Task[Any]] = set()
+        self._active_selection: FileSelection | None = None
+        self._unsettled_selection: _UnsettledFileSelection | None = None
+        self._file_settlement_lock = asyncio.Lock()
+        self._file_settlement_task: asyncio.Task[bool] | None = None
+        # A stalled file open must not hold up interpreter shutdown on restart.
+        self._file_io_executor = DaemonPool(1, thread_name_prefix="computer-use-file")
+        self._file_io_owner: FileSelection | None = None
+        self._file_io_closing = False
+        self._file_audit_failed = threading.Event()
 
     def interrupt_desktop_input(self, session_id: str) -> bool:
         """Request native interruption without waiting for policy I/O on Stop."""
-        if self._in_flight_desktop_inputs.get(session_id.strip(), 0) <= 0:
-            return False
+        session_id = session_id.strip()
+        active = self._active_selection
+        interrupted_selection = active is not None and active.session == session_id
+        if interrupted_selection:
+            active.revoke()
+        if self._in_flight_desktop_inputs.get(session_id, 0) <= 0:
+            return interrupted_selection
         # The global desktop lease permits one dispatch. Stop and its Turn's
         # finally block can request the same interrupt before the write finishes.
         if self._desktop_interrupts:
@@ -1281,6 +1505,257 @@ class ComputerUseServer:
             self._desktop_interrupts.add(task)
             task.add_done_callback(self._desktop_interrupts.discard)
         return True
+
+    def interrupt_file_selection_for_script(self, token: str) -> None:
+        active = self._active_selection
+        if active is not None and active.script_token == token:
+            active.revoke()
+
+    async def select_file(
+        self, arguments: dict[str, Any], operation: FileSelection, *, handle_descriptor: Any = _NO_SCRIPT_HANDLE,
+    ) -> dict[str, Any]:
+        """Keep the leases and file descriptor in a task that can settle after cancellation."""
+        if self._file_io_closing:
+            return _file_selection_error("file_selection_unavailable", dispatched=False)
+        if self._file_io_owner is not None:
+            # Refuse before submitting any worker or audit append. Filesystem
+            # calls cannot be cancelled in Python, even after the request ends.
+            return _file_selection_error("file_selection_admission_busy", dispatched=False)
+        self._file_io_owner = operation
+        operation.bind_loop(self._file_io_executor)
+        task = asyncio.create_task(self._select_file_attempt(arguments, operation, handle_descriptor))
+        self._selection_tasks.add(task)
+
+        def release_owner() -> None:
+            if self._file_io_owner is operation:
+                self._file_io_owner = None
+            if self._file_io_closing:
+                self._file_io_executor.shutdown(wait=False)
+
+        async def drain_then_release() -> None:
+            await operation.drain_io()
+            release_owner()
+
+        def attempt_finished(completed: asyncio.Task[Any]) -> None:
+            self._selection_tasks.discard(completed)
+            if operation.io_pending():
+                drain = asyncio.create_task(drain_then_release())
+                self._selection_tasks.add(drain)
+                drain.add_done_callback(self._selection_tasks.discard)
+            else:
+                release_owner()
+
+        task.add_done_callback(attempt_finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            operation.revoke()
+            raise
+
+    async def _select_file_attempt(
+        self, arguments: dict[str, Any], operation: FileSelection, handle_descriptor: Any,
+    ) -> dict[str, Any]:
+        if not file_selection_supported():
+            return _file_selection_error("file_selection_unavailable", dispatched=False)
+        audit = FileSelectionAudit(self._state_path)
+        result = await self.call_tool(
+            SELECT_FILE, arguments, selection=operation, handle_descriptor=handle_descriptor,
+        )
+
+        def record() -> None:
+            try:
+                audit.record(operation, arguments, result)
+            except OSError:
+                self._file_audit_failed.set()
+                logger.warning("Computer Use could not write a file selection audit record")
+            else:
+                self._file_audit_failed.clear()
+
+        already_busy = operation.io_pending()
+        writing = operation.run_io(record)
+        if not already_busy:
+            try:
+                await asyncio.wait_for(asyncio.shield(writing), _FILE_ADMISSION_IO_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("Computer Use file selection audit write is delayed")
+        return result
+
+    async def _dispatch_file_selection(
+        self, upstream: Upstream, arguments: dict[str, Any], operation: FileSelection,
+        surface: _ToolSurface, state: ComputerUseState, session_state: _SessionState, lease: _TargetLockLease,
+        *, may_revive: bool,
+    ) -> dict[str, Any]:
+        self._active_selection = operation
+        evidence = None
+        stage = "picker_observation"
+        publishing = False
+        published = False
+        retained = False
+        target = {key: arguments[key] for key in ("session", "pid", "window_id")}
+
+        def retain() -> None:
+            nonlocal retained
+            retained = lease.retained = True
+            self._unsettled_selection = _UnsettledFileSelection(state.daemon_key, lease, operation, target)
+
+        try:
+            if not operation.live():
+                return _file_selection_error("file_selection_interrupted", dispatched=False)
+            observation = await self._upstream_call(
+                upstream, "get_window_state", {**target, "include_screenshot": False}, picker_mode="private",
+            )
+            # Stop can land during the read. Do not touch the filesystem or
+            # present this stale blocker as a manual fallback after revocation.
+            if not operation.live():
+                raise FileSelectionRefused("file_selection_interrupted")
+            if may_revive and _driver_session_ended(observation):
+                raise _DriverSessionEnded("get_window_state")
+            self._retire_blocked_observation(target, observation, session_state)
+            proof, evidence = _selection_picker_observation(observation, target)
+            if proof is None:
+                return _file_selection_error("file_picker_unavailable", dispatched=False, stage=stage, blocker=evidence)
+            for current in self._sessions.values():
+                self._retire_window_observation(target, current)
+            stage = "path_admission"
+            parts = selection_path_parts(arguments["path"])
+            if self._file_audit_failed.is_set():
+                raise FileSelectionRefused("file_selection_audit_unavailable")
+            try:
+                await _file_admission_io(operation, FileSelectionAudit(self._state_path).check_available)
+            except OSError as exc:
+                raise FileSelectionRefused("file_selection_audit_unavailable") from exc
+            opened = open_selection(parts)
+            identity = await _file_admission_io(
+                operation, opened.__enter__, discard=lambda: opened.__exit__(None, None, None),
+            )
+            try:
+                stage = "policy_publication"
+                await _file_admission_io(operation, lambda: self._revalidate_daemon_key(surface.key))
+                if self._upstream is not upstream or self.dialog_generation(operation.session) != upstream.serial:
+                    raise _DaemonGenerationChanged()
+                publishing = True
+                operation.begin_publication()
+                revision = await _file_admission_io(
+                    operation, lambda: operation.publish(self._state_path, target, proof, identity),
+                )
+                published = True
+                # Recheck the live daemon and Turn after the worker has written
+                # and flushed the short-lived policy. Never send a revoked nonce.
+                await _file_admission_io(operation, lambda: self._revalidate_daemon_key(surface.key))
+                if self._upstream is not upstream or self.dialog_generation(operation.session) != upstream.serial:
+                    raise _DaemonGenerationChanged()
+                if not operation.live():
+                    raise FileSelectionRefused("file_selection_interrupted")
+                operation.generation = upstream.serial
+                try:
+                    response = await upstream.request("tools/call", {"name": SELECT_FILE, "arguments": {
+                        **arguments, "picker": proof, "file_identity": identity, "policy_revision": revision,
+                    }})
+                    result = _fold_file_selection_result(response, manual_blocker=evidence if operation.live() else None)
+                    if result.get("isError") and result["structuredContent"]["params"]["committed"] is None:
+                        retain()
+                    return result
+                except (Exception, asyncio.CancelledError):
+                    retain()
+                    raise
+                finally:
+                    for current in self._sessions.values():
+                        self._retire_window_observation(target, current)
+            finally:
+                already_busy = operation.io_pending() and not published
+                if publishing:
+                    operation.retire_policy()
+                closing = operation.run_io(lambda: opened.__exit__(None, None, None))
+                if not already_busy:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(closing), _FILE_ADMISSION_IO_SECONDS)
+                    except asyncio.TimeoutError:
+                        logger.warning("Computer Use file descriptor cleanup is delayed")
+        except FileSelectionRefused as exc:
+            return _file_selection_error(
+                str(exc), dispatched=False, stage=stage,
+                blocker=evidence if stage in {"path_admission", "policy_publication"} and operation.live() else None,
+            )
+        finally:
+            try:
+                if published:
+                    try:
+                        revoked = await asyncio.wait_for(operation.settle_policy(), _FILE_SETTLEMENT_PROBE_SECONDS)
+                    except asyncio.TimeoutError:
+                        revoked = False
+                    if not revoked and operation.generation is not None and not retained:
+                        retain()
+            finally:
+                if self._active_selection is operation:
+                    self._active_selection = None
+
+    async def _retire_unsettled_file_selection(
+        self, upstream: Upstream, surface: _ToolSurface,
+    ) -> bool:
+        """Release only after generation retirement or same-daemon native proof."""
+        if self._unsettled_selection is None:
+            return True
+        if self._file_io_closing or (self._file_settlement_task is not None and not self._file_settlement_task.done()):
+            return False
+
+        async def prove_idle(pending: _UnsettledFileSelection) -> bool:
+            if not await pending.operation.settle_policy():
+                return False
+            response = await upstream.request("tools/call", {"name": "get_window_state", "arguments": {
+                **pending.target, "include_accessibility_tree": False, "include_screenshot": False,
+                "query": FILE_SELECTION_SETTLEMENT_QUERY,
+            }})
+            result = response.get("result") if isinstance(response, Mapping) and "error" not in response else None
+            return (
+                isinstance(result, Mapping)
+                and (result.get("isError") is None or result.get("isError") is False)
+                and result.get("structuredContent") == {"file_selection_check": "idle"}
+            )
+
+        async def is_current(pending: _UnsettledFileSelection) -> bool:
+            await asyncio.to_thread(self._revalidate_daemon_key, surface.key)
+            return (
+                not self._file_io_closing
+                and self._unsettled_selection is pending
+                and self._active_selection is not pending.operation
+                and self._upstream is upstream
+                and self._upstream_key == surface.key
+                and upstream.alive
+            )
+
+        async def settle() -> bool:
+            async with self._file_settlement_lock:
+                pending = self._unsettled_selection
+                if pending is None:
+                    return True
+                if self._active_selection is pending.operation:
+                    return False
+                try:
+                    # A call admitted by a formerly live daemon cannot retire a
+                    # newer call's reservation, even if their keys differ.
+                    if not await is_current(pending):
+                        return False
+                    if pending.daemon == surface.key[0]:
+                        if SELECT_FILE not in surface.names:
+                            return False
+                        if not await asyncio.wait_for(prove_idle(pending), _FILE_SETTLEMENT_PROBE_SECONDS):
+                            return False
+                        if not await is_current(pending):
+                            return False
+                except (asyncio.TimeoutError, _DaemonGenerationChanged, UpstreamUnavailable, OSError):
+                    return False
+                await asyncio.shield(pending.lease.release())
+                if self._unsettled_selection is pending:
+                    self._unsettled_selection = None
+                return True
+
+        # Keep the lock owner alive until the state read is actually finished.
+        # A caller leaving cannot build a queue of abandoned rechecks.
+        self._file_settlement_task = task = asyncio.create_task(settle())
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), _FILE_SETTLEMENT_PROBE_SECONDS)
+        except asyncio.TimeoutError:
+            return False
 
     def _write_desktop_interrupt(self) -> None:
         try:
@@ -1364,7 +1839,7 @@ class ComputerUseServer:
             self._upstream = None
             self._upstream_key = None
             if previous is not None:
-                await previous.close()
+                await self._close_upstream(previous)
             upstream = await self._upstream_factory(state)
             self._upstream = upstream
             self._upstream_key = key
@@ -1391,19 +1866,28 @@ class ComputerUseServer:
         # Close even when another transport has already replaced the shared
         # slot. The failed process still belongs to this request and must not
         # remain alive merely because it lost the race to replacement.
-        await upstream.close()
+        await self._close_upstream(upstream)
+
+    async def _close_upstream(self, upstream: Upstream) -> None:
+        self._closing_upstreams += 1
+        try:
+            await upstream.close()
+        finally:
+            self._closing_upstreams -= 1
 
     async def _upstream_call(
         self,
         upstream: Upstream,
         name: str,
         arguments: Mapping[str, Any],
+        *,
+        picker_mode: str | None = None,
     ) -> dict[str, Any]:
         response = await upstream.request(
             "tools/call",
             {"name": name, "arguments": dict(arguments)},
         )
-        return _fold_tool_result(response, tool_name=name)
+        return _fold_tool_result(response, tool_name=name, picker_mode=picker_mode)
 
     @staticmethod
     def _commit_session_ended(session_state: _SessionState) -> None:
@@ -1429,27 +1913,60 @@ class ComputerUseServer:
         session_state: _SessionState,
         *,
         explicit_start: bool,
-    ) -> None:
+        may_rename: bool,
+    ) -> bool:
+        """Begin this Session at the driver; True if that took a fresh name."""
+
         active = (
             session_state.active_proxy_serial == upstream.serial
             and session_state.active_daemon_key == state.daemon_key
         )
-        if not active and not explicit_start:
-            result = await self._upstream_call(
-                upstream,
-                "start_session",
-                {"session": session},
+        if active or explicit_start:
+            return False
+        name = session_state.driver_name or session
+        result = await self._upstream_call(upstream, "start_session", {"session": name})
+        renamed = bool(result.get("isError")) and may_rename and await self._name_has_ended(upstream, name)
+        if renamed:
+            # The id stays in front, for the driver's audit log names it.
+            name = f"{session}-{secrets.token_hex(4)}"
+            result = await self._upstream_call(upstream, "start_session", {"session": name})
+        if result.get("isError"):
+            logger.warning(
+                "computer-use driver refused to begin session %s: %s",
+                session,
+                _bounded_diagnostic(json.dumps(result.get("structuredContent"), default=str)),
             )
-            if result.get("isError"):
-                raise ComputerServerError(
-                    "session_unavailable",
-                    "The driver could not create the named computer-use session.",
-                )
-            self._commit_session_started(
-                session_state,
-                upstream,
-                state,
+            raise ComputerServerError(
+                "session_unavailable",
+                "The driver could not create the named computer-use session.",
             )
+        session_state.driver_name = name
+        self._commit_session_started(
+            session_state,
+            upstream,
+            state,
+        )
+        return renamed
+
+    async def _name_has_ended(self, upstream: Upstream, name: str) -> bool:
+        """Whether the driver itself says that this name is over.
+
+        A name belongs to the proxy that began it and ends with it; no later
+        proxy may begin it again. ``start_session`` refuses alike whether its
+        owner still lives or is gone, so ask with a read that touches nothing:
+        only an ended name is refused there as ended. The driver learns of a
+        proxy's end a moment after it, hence the short wait.
+        """
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _NAME_RELEASE_SECONDS
+        while True:
+            answer = await self._upstream_call(upstream, "get_screen_size", {"session": name})
+            if _driver_session_ended(answer) and not self._closing_upstreams:
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
 
     def _require_observation(
         self,
@@ -1510,6 +2027,11 @@ class ComputerUseServer:
                 return False
         if _passive_dialog_evidence(payload.get("blocked_by_dialog")) is None:
             return False
+        ComputerUseServer._retire_window_observation(arguments, session_state)
+        return True
+
+    @staticmethod
+    def _retire_window_observation(arguments: Mapping[str, Any], session_state: _SessionState) -> None:
         key = _window_key(arguments)
         if key is None or key[0] is None:
             token = arguments.get("element_token")
@@ -1521,7 +2043,6 @@ class ComputerUseServer:
             for token, target in list(session_state.element_token_windows.items()):
                 if target == key or (key[0] is None and target[1] == key[1]):
                     del session_state.element_token_windows[token]
-        return True
 
     def _record_observation(
         self,
@@ -1560,6 +2081,8 @@ class ComputerUseServer:
         *,
         handle_descriptor: Any = _NO_SCRIPT_HANDLE,
         dialog_generation: int | None = None,
+        selection: FileSelection | None = None,
+        picker_dialog_only: bool = False,
     ) -> dict[str, Any]:
         session = arguments.get("session")
         if not isinstance(session, str) or not session.strip():
@@ -1569,6 +2092,8 @@ class ComputerUseServer:
                 dispatched=False,
             )
         session = session.strip()
+        if name == SELECT_FILE and (selection is None or selection.session != session):
+            return _error_result("unknown_tool", dispatched=False, tool=name)
         # Snapshot membership is checked per admission attempt below.
         if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
@@ -1586,7 +2111,8 @@ class ComputerUseServer:
         # applies to legacy tools, and the trusted session proved above is not
         # one of its fields.
         if not session_cli_arguments_allowed(name, arguments):
-            return _error_result("invalid_arguments", dispatched=False)
+            failure = _file_selection_error if name == SELECT_FILE else _error_result
+            return failure("invalid_arguments", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:
@@ -1610,9 +2136,14 @@ class ComputerUseServer:
         if (
             name == "get_window_state"
             and isinstance(query, str)
-            and query.startswith(_DIALOG_PROBE_PREFIX)
-            and arguments.get("include_accessibility_tree") is False
-            and arguments.get("include_screenshot") is False
+            and (
+                query == "avibe:file-picker-settlement:v1"
+                or (
+                    query.startswith(_DIALOG_PROBE_PREFIX)
+                    and arguments.get("include_accessibility_tree") is False
+                    and arguments.get("include_screenshot") is False
+                )
+            )
         ):
             return _error_result("invalid_arguments", dispatched=False)
         lock = self._session_locks.setdefault(session, asyncio.Lock())
@@ -1626,6 +2157,7 @@ class ComputerUseServer:
             # Revive a driver-retired session at most once per call. A second
             # refusal right after a successful start is returned as-is.
             revival_available = dialog_generation is None and name not in _SESSION_LIFECYCLE_TOOLS
+            renamed = False
             while True:
                 upstream: Upstream | None = None
                 session_state: _SessionState | None = None
@@ -1654,6 +2186,8 @@ class ComputerUseServer:
                             reason="snapshot_invalid",
                         )
                     if name not in surface.names:
+                        if selection is not None:
+                            return _file_selection_error("file_selection_unavailable", dispatched=False)
                         service_snapshot_sha256 = (
                             COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
                             if _windows_host()
@@ -1688,17 +2222,26 @@ class ComputerUseServer:
                         self._revalidate_daemon_key,
                         surface.key,
                     )
+                    earlier_selection_settled = await self._retire_unsettled_file_selection(upstream, surface)
+                    if selection is not None and not earlier_selection_settled:
+                        return _file_selection_error(
+                            "file_selection_settlement_pending", dispatched=False, stage="previous_dispatch",
+                        )
+                    if picker_dialog_only and (not earlier_selection_settled or self._active_selection is not None):
+                        return _file_selection_error("file_selection_settlement_pending", dispatched=False)
                     session_state = self._sessions.setdefault(
                         session,
                         _SessionState(),
                     )
-                    await self._prepare_session(
+                    renamed |= await self._prepare_session(
                         upstream,
                         session,
                         state,
                         session_state,
                         explicit_start=name == "start_session",
+                        may_rename=not renamed,
                     )
+                    driver_name = session_state.driver_name or session
                     if handle_descriptor is not _NO_SCRIPT_HANDLE:
                         async def discover(
                             discovery_tool: str,
@@ -1706,7 +2249,7 @@ class ComputerUseServer:
                         ) -> dict[str, Any]:
                             forwarded_discovery = {
                                 **discovery_arguments,
-                                "session": session,
+                                "session": driver_name,
                             }
                             if discovery_tool not in surface.accepts_session:
                                 forwarded_discovery.pop("session", None)
@@ -1757,7 +2300,7 @@ class ComputerUseServer:
                         )
                     if launch_path is not None:
                         forwarded["path"] = launch_path
-                    forwarded["session"] = session
+                    forwarded["session"] = driver_name
                     if name not in surface.accepts_session:
                         forwarded.pop("session", None)
 
@@ -1777,11 +2320,20 @@ class ComputerUseServer:
                             await self._drain_desktop_interrupts()
                             if not await asyncio.to_thread(publish_desktop_policy, self._state_path):
                                 return _error_result("desktop_mode_disabled", dispatched=False)
+                        if selection is not None:
+                            await self._drain_desktop_interrupts()
+                            return await self._dispatch_file_selection(
+                                upstream, forwarded, selection, surface, state, session_state, target_lock,
+                                may_revive=revival_available,
+                            )
                         pre_forward = False
                         if name == DESKTOP_INPUT:
                             result = await self._dispatch_desktop_input(upstream, session, forwarded)
                         else:
-                            result = await self._upstream_call(upstream, name, forwarded)
+                            result = await self._upstream_call(
+                                upstream, name, forwarded,
+                                picker_mode=("private" if picker_dialog_only else "public") if SELECT_FILE in surface.names else None,
+                            )
                         if _driver_session_ended(result):
                             if revival_available:
                                 raise _DriverSessionEnded(name)
@@ -1790,6 +2342,13 @@ class ComputerUseServer:
                             # outcome ambiguous.
                             return _not_dispatched_error_result(result)
 
+                    if picker_dialog_only:
+                        proof, evidence = _selection_picker_observation(result, arguments)
+                        if proof is not None and self._active_selection is None and self._unsettled_selection is None:
+                            if safe := _passive_dialog_evidence(evidence):
+                                safe.pop("owner", None)
+                                return {"structuredContent": {"blocked_by_dialog": safe}}
+                        return _file_selection_error("file_picker_unavailable", dispatched=False)
                     if dialog_probe:
                         # Read-only clearance has no observation or input authority.
                         if result.get("isError"):
@@ -1844,7 +2403,7 @@ class ComputerUseServer:
                 except _DaemonGenerationChanged:
                     if upstream is not None:
                         await self._discard_upstream(upstream)
-                    if dialog_generation is None and admission_attempt < _ADMISSION_RETRY_LIMIT:
+                    if dialog_generation is None and selection is None and admission_attempt < _ADMISSION_RETRY_LIMIT:
                         admission_attempt += 1
                         continue
                     return _error_result(
@@ -1865,6 +2424,11 @@ class ComputerUseServer:
                 except UpstreamUnavailable as exc:
                     if upstream is not None:
                         await self._discard_upstream(upstream)
+                    if selection is not None:
+                        return _file_selection_error(
+                            "file_selection_outcome_unknown" if selection.generation is not None else "upstream_unavailable",
+                            dispatched=False if selection.generation is None else None, stage="transport",
+                        )
                     detail = _bounded_diagnostic(str(exc))
                     logger.warning(
                         "computer-use upstream unavailable during %s: %s",
@@ -1878,6 +2442,11 @@ class ComputerUseServer:
                         dispatched=False if pre_forward else None,
                     )
                 except Exception as exc:
+                    if selection is not None:
+                        return _file_selection_error(
+                            "file_selection_outcome_unknown" if selection.generation is not None else "computer_use_error",
+                            dispatched=False if selection.generation is None else None, stage="transport",
+                        )
                     detail = _bounded_diagnostic(str(exc))
                     logger.warning(
                         "computer-use call failed during %s (%s): %s",
@@ -1901,6 +2470,16 @@ class ComputerUseServer:
             if state.active_proxy_serial == upstream.serial:
                 return upstream.serial
         return None
+
+    async def dialog_generation_is_current(self, session: str, generation: int) -> bool:
+        surface = self._upstream_key
+        if surface is None or self.dialog_generation(session) != generation:
+            return False
+        try:
+            await asyncio.to_thread(self._revalidate_daemon_key, surface)
+        except _DaemonGenerationChanged:
+            return False
+        return self._upstream_key == surface and self.dialog_generation(session) == generation
 
     async def admit_dialog_observation(
         self,
@@ -2042,6 +2621,11 @@ class ComputerUseServer:
         }
 
     async def close(self) -> None:
+        self._file_io_closing = True
+        if self._active_selection is not None:
+            self._active_selection.revoke()
+        if self._file_settlement_task is not None:
+            self._file_settlement_task.cancel()
         await self._drain_desktop_interrupts()
         async with self._upstream_lock:
             upstream = self._upstream
@@ -2049,6 +2633,11 @@ class ComputerUseServer:
             self._upstream_key = None
         if upstream is not None:
             await upstream.close()
+        if self._unsettled_selection is not None:
+            await self._unsettled_selection.lease.release()
+            self._unsettled_selection = None
+        if self._file_io_owner is None:
+            self._file_io_executor.shutdown(wait=False)
 
 
 async def _serve_stdio() -> None:

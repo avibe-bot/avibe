@@ -21,7 +21,7 @@ from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_manager,
 )
 from vibe.binding_admission import reset_in_progress
-from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import remote_config_lock as config_file_lock, request_credentials, resolve_remote_access
 
 
 _mail_read_admitted_var: ContextVar[bool | None] = ContextVar("avibe_mail_read_admitted", default=None)
@@ -156,7 +156,7 @@ def _offered(engine, context) -> None:
 
     with owner_access(engine, context, history=True) as (_, config):
         cloud, status = resolve_remote_access(config)
-        credentials = None if status.error else cloud.runtime_credentials()
+        credentials = None if status.error else request_credentials(cloud)
     if not credentials:
         return  # The opening itself says why.
     try:

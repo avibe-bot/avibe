@@ -38,19 +38,19 @@ def lapse(browser):
     browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="alex.avibe.bot")
 
 
-def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry=""):
+def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry="", status=302, claims=None):
     """The whole way through /auth/login and /auth/callback; only avibe.bot's answer is made up.
 
     ``holding``: a session this browser got in another tab meanwhile, and proves at the callback."""
     lapse(browser)
     start = httpx.URL(browser.get("/auth/login?next=/inbox" + carry, base_url=ORIGIN).headers["Location"])
     monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
-        "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"]},
+        "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"], **(claims or {})},
         "session_claims": _session_claims(config, role=role)})
     if holding:
         browser.set_cookie(remote_access.SESSION_COOKIE_NAME, holding, domain="alex.avibe.bot")
     answer = browser.get(f"/auth/callback?code=ok&state={start.params['state']}", base_url=ORIGIN, headers={**SAFARI, **headers})
-    assert answer.status_code == 302, answer.status_code
+    assert answer.status_code == status, answer.status_code
     return answer
 
 
@@ -540,3 +540,75 @@ def test_the_migration_runs_over_tables_that_an_early_start_already_made(tmp_pat
             conn.execute(sa.text("ALTER TABLE device_activity_events ADD COLUMN detail TEXT"))
             step.upgrade()
         assert {index["name"] for name in ("remote_known_devices", "remote_new_device_mails") for index in sa.inspect(conn).get_indexes(name)} == made
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+def test_signing_out_in_the_page_ends_this_browsers_sign_in_at_avibe_bot_too(install, monkeypatch, switch):
+    """Who opens this browser next is not in with one press. An app that retires its own session here ends nothing but that."""
+    from storage.models import remote_account_revocations as asked_to_end
+
+    account = ["a"]
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{account[0] * 43}")
+    browser = new_browser()
+
+    def out(headers=None, **body):
+        said = browser.post("/auth/logout", base_url=ORIGIN, headers={**csrf_headers(browser, ORIGIN), **(headers or {})}, json=body)
+        assert said.status_code == 200 and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+
+    for each in ({}, {"account": "yes"}, {"account": True, "headers": {"X-Avibe-Device-Proof": "keep"}}):
+        sign_in(monkeypatch, install, browser)
+        out(**each)
+        assert not rows(asked_to_end)
+    sign_in(monkeypatch, install, browser)
+    if switch == "on":
+        assert browser.put("/api/devices/guard", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"on": True}).status_code == 200
+    out(account=True)
+    job, = rows(asked_to_end)
+    assert job["status"] == "pending" and job["reference"] == f"asr1_{'a' * 43}"
+    # Until avibe.bot has heard: refused here, and nobody is asked about it.
+    sign_in(monkeypatch, install, browser, status=403)
+    assert not [row for row in rows(remote_known_devices) if row["standing"] == "waiting"]
+    account[0] = "b"
+    assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait" if switch == "on" else "/inbox")
+
+
+@pytest.mark.parametrize(("proof", "asked"), [(None, "nothing"), ("renewed", "pending")])
+def test_a_refusal_of_this_computers_old_proof_does_not_keep_the_sign_in_at_avibe_bot(install, monkeypatch, proof, asked):
+    """Out here in any case. avibe.bot is asked with the proof this computer has now, whatever it said to the one before."""
+    from storage.models import remote_account_pairings as gates, remote_account_revocations as asked_to_end
+    from vibe import account_session_revoke
+
+    epoch, _ = account_session_revoke.credential_scope(install)
+    monkeypatch.setattr(account_session_revoke, "verified_reference", lambda _claims: f"asr1_{'a' * 43}")
+    monkeypatch.setattr(account_session_revoke, "credential_scope", lambda *_, **__: (epoch, proof))
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(gates.insert().values(epoch=epoch, refused=1, blocked_until=0))
+    left = browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True})
+    assert left.get_json()["ok"] is True and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    assert ([row["status"] for row in rows(asked_to_end)] or ["nothing"]) == [asked]
+
+
+@pytest.mark.parametrize(("ended", "again"), [("accepted", False), ("refused", False), ("unconfirmed", True)])
+def test_a_second_browser_with_the_same_sign_in_leaves_no_work_that_never_ends(install, monkeypatch, ended, again):
+    """Once avibe.bot has ended the sign-in, the other session made with it knows nothing more to ask for."""
+    from sqlalchemy import update
+    from storage.models import remote_account_revocations as asked_to_end
+    from vibe.account_signout_worker import _finish
+
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{'a' * 43}")
+    first, second = new_browser(), new_browser()
+    for browser in (first, second):
+        sign_in(monkeypatch, install, browser)
+
+    def out(browser):
+        assert browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True}).status_code == 200
+        job, = rows(asked_to_end)
+        return job["status"], job["reference"], job["next_at"] is not None
+
+    reference = f"asr1_{'a' * 43}"
+    assert out(first) == ("pending", reference, True)
+    with get_cached_sqlite_engine().begin() as conn:
+        _finish(conn, asked_to_end.c.digest.is_not(None), ended, None, int(time.time()))
+    assert out(second) == (("pending", reference, True) if again else (ended, None, False))

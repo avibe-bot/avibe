@@ -4,6 +4,7 @@ import { CircleAlert, Info, LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Switch } from '@/components/ui/switch';
+import { isDesktopShellReconnectingError } from '@/lib/desktopShell';
 
 /** How long a change may take to show up in the status before the switch gives it up. */
 export const COMPUTER_USE_SWITCH_SETTLE_MS = 15_000;
@@ -46,7 +47,7 @@ export function useWindowsComputerUseSwitch({
 }): { control: ReactNode; notice: ReactNode; canTurnOn: boolean; changing: boolean } {
   const { t } = useTranslation();
   const [change_, setPending] = useState<Pending | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<'failed' | 'reconnecting' | null>(null);
   const mounted = useRef(true);
   // The change whose native call may still settle it; an older call's answer is ignored.
   const active = useRef<number | null>(null);
@@ -71,7 +72,7 @@ export function useWindowsComputerUseSwitch({
       if (!mounted.current) return;
       active.current = null;
       setPending(null);
-      setFailed(true);
+      setFailed('failed');
     }, Math.max(0, left));
     return () => window.clearTimeout(timer);
   }, [pending]);
@@ -81,7 +82,7 @@ export function useWindowsComputerUseSwitch({
     if (!action || pending) return;
     const id = ++changes.current;
     active.current = id;
-    setFailed(false);
+    setFailed(null);
     setPending({ id, target: next, startedAt: Date.now(), confirmFrom: null });
     void action().then(
       () => {
@@ -91,11 +92,11 @@ export function useWindowsComputerUseSwitch({
         setPending((current) => (current?.id === id ? { ...current, confirmFrom } : current));
         refresh();
       },
-      () => {
+      (error: unknown) => {
         if (!mounted.current || active.current !== id) return;
         active.current = null;
         setPending(null);
-        setFailed(true);
+        setFailed(isDesktopShellReconnectingError(error) ? 'reconnecting' : 'failed');
         refresh();
       },
     );
@@ -132,9 +133,15 @@ export function useWindowsComputerUseSwitch({
   );
 
   const notice = failed ? (
-    <p role="alert" data-testid="computer-use-switch-failed" className={`${noteClass} text-destructive-ink`}>
-      <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-      <span>{t('settings.computerUse.windows.switch.failed')}</span>
+    <p
+      role="alert"
+      data-testid="computer-use-switch-failed"
+      className={`${noteClass} ${failed === 'reconnecting' ? 'text-muted' : 'text-destructive-ink'}`}
+    >
+      {failed === 'reconnecting'
+        ? <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+        : <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />}
+      <span>{t(failed === 'reconnecting' ? 'common.desktopShellReconnecting' : 'settings.computerUse.windows.switch.failed')}</span>
     </p>
   ) : !known && !pending ? (
     <p data-testid="computer-use-switch-state-unknown" className={`${noteClass} text-muted`}>

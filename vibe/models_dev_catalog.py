@@ -210,8 +210,10 @@ def _read_cache(*, projected: bool = False) -> dict[str, Any]:
                 raw = handle.read()
                 count_logical("model_catalog_read", read_bytes=len(raw))
             current = path.stat()
+            # On Windows a path and an open handle do not agree about st_ctime: see desktop_bound_observation._file_stamp.
             if (not os.path.samestat(before, current) or before.st_size != current.st_size
-                    or before.st_mtime_ns != current.st_mtime_ns or before.st_ctime_ns != current.st_ctime_ns):
+                    or before.st_mtime_ns != current.st_mtime_ns
+                    or (os.name != "nt" and before.st_ctime_ns != current.st_ctime_ns)):
                 continue  # Atomic replacement during the read; retry once.
             payload = json.loads(raw.decode("utf-8"))
             if not isinstance(payload, dict):

@@ -12,7 +12,7 @@ type RecoveryProgress = {
   phase: 'waiting' | 'attempting';
   startedAt: number;
   nextEligibleAt: number | null;
-  engine: 'missing' | 'no room' | null;
+  engine: 'missing' | 'no room' | 'replaced' | 'does not start' | null;
 };
 
 function utcTimestamp(value: unknown): number | null {
@@ -37,7 +37,7 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
     if (startedAt === null || windowEnd === null || windowEnd < startedAt) continue;
     // One label follows the oldest pending request, independent of array order.
     // Source and reason are diagnostic fields and never participate in display text,
-    // but for the one thing no provider has to do with: the engine still being fetched, or finding no room.
+    // but for the one thing no provider has to do with: the engine still being fetched or replaced, or finding no room.
     if (!selected || startedAt < selected.startedAt
       || (startedAt === selected.startedAt && entry.request_id < selected.requestId)) {
       selected = {
@@ -45,7 +45,8 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
         phase: entry.phase,
         startedAt,
         nextEligibleAt: utcTimestamp(entry.next_eligible_at),
-        engine: entry.reason === 'engine_missing' ? 'missing' : entry.reason === 'engine_has_no_room' ? 'no room' : null,
+        engine: entry.reason === 'engine_missing' ? 'missing' : entry.reason === 'engine_has_no_room' ? 'no room'
+          : entry.reason === 'engine_is_replaced' ? 'replaced' : entry.reason === 'engine_does_not_start' ? 'does not start' : null,
       };
     }
   }
@@ -56,6 +57,8 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
 export function useModelHubRecovery(snapshot: unknown, working: boolean): {
   active: boolean;
   label: string | null;
+  /** The engine was given up and is tried again by itself: who does not want to wait can press Retry. */
+  engineDoesNotStart?: true;
 } {
   const { t } = useTranslation();
   const recovery = useMemo(() => working ? selectRecovery(snapshot) : null, [snapshot, working]);
@@ -80,12 +83,22 @@ export function useModelHubRecovery(snapshot: unknown, working: boolean): {
   if (recovery.engine === 'no room') {
     return { active: true, label: t('chat.modelRecovery.engineHasNoRoom') };
   }
+  if (recovery.engine === 'does not start') {
+    const minutes = recovery.nextEligibleAt === null ? 0 : Math.ceil((recovery.nextEligibleAt - now) / 60_000);
+    return {
+      active: true,
+      engineDoesNotStart: true,
+      label: minutes <= 0 ? t('chat.modelRecovery.engineDoesNotStart')
+        : minutes <= 60 ? t('chat.modelRecovery.engineDoesNotStartMinutes', { minutes })
+          : t('chat.modelRecovery.engineDoesNotStartHours', { hours: Math.ceil(minutes / 60) }),
+    };
+  }
   if (recovery.engine) {
     return {
       active: true,
       label: now - recovery.startedAt >= ENGINE_MISSING_LONG_WAIT_MS
         ? t('chat.modelRecovery.engineMissingLong')
-        : t('chat.modelRecovery.engineMissing'),
+        : t(recovery.engine === 'replaced' ? 'chat.modelRecovery.engineIsReplaced' : 'chat.modelRecovery.engineMissing'),
     };
   }
   if (recovery.phase === 'attempting') {

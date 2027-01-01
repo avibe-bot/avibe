@@ -1136,6 +1136,45 @@ def test_runtime_start_is_explicit_and_returns_v4_status(tmp_path):
     _assert_valid("runtime-dependency.schema.json", runtime)
 
 
+def test_a_persons_start_gives_a_locked_engine_one_more_try_before_it_starts(tmp_path):
+    service, _store, adapter = _service(tmp_path)
+    order, start = [], adapter.start
+
+    async def retry():
+        order.append("retry")
+
+    async def started():
+        order.append("start")
+        return await start()
+
+    adapter.retry_locked_engine, adapter.start = retry, started
+    asyncio.run(service.runtime_start())
+    assert order == ["retry", "start"]
+    service._runtime_resume_stopped = False
+    asyncio.run(service._resume_runtime_intent())  # Avibe's own start after a restart: it may not.
+    assert order.count("retry") == 1
+
+
+@pytest.mark.parametrize("cut_off,due_in,when_quiet,tried", [
+    (False, 600, False, True), (True, 600, False, False), (True, -1, False, True), (True, -1, True, False),
+])
+def test_a_page_that_starts_the_engine_by_itself_never_takes_avibe_down_again(tmp_path, cut_off, due_in, when_quiet, tried):
+    """The setup does it each time it opens, also when it comes back with an Avibe that had just gone down."""
+    from unittest.mock import AsyncMock
+
+    from vibe.model_hub_runtime.lifecycle import NextTry
+
+    service, _store, adapter = _service(tmp_path)
+    adapter.next_engine_try = AsyncMock(return_value=NextTry(service.now().timestamp() + due_in, cut_off, when_quiet))
+    adapter.retry_locked_engine = AsyncMock()
+    asyncio.run(service.runtime_start(automatic=True))
+    assert adapter.retry_locked_engine.await_count == tried
+    asyncio.run(service.runtime_start(automatic=True))  # A second tab opens, or he comes back to the page.
+    assert adapter.retry_locked_engine.await_count == tried
+    asyncio.run(service.runtime_start())  # He presses.
+    assert adapter.retry_locked_engine.await_count == tried + 1
+
+
 def test_runtime_stop_requires_native_backends_to_be_direct(tmp_path):
     service, _store, adapter = _service(tmp_path)
 
@@ -1809,7 +1848,7 @@ def test_runtime_start_crosses_the_controller_rpc_boundary(monkeypatch):
     runtime = asyncio.run(ModelHubRemoteService().runtime_start())
 
     assert runtime["status"]["health"] == "ok"
-    assert calls == [("runtime_start", None)]
+    assert calls == [("runtime_start", {"automatic": False})]
 
 
 def test_runtime_stop_crosses_the_controller_rpc_boundary(monkeypatch):
@@ -12565,7 +12604,8 @@ def test_base_url_change_preserves_missing_inventory_exact_hops(
     assert old_credential_ref in adapter.revoked
     assert committed_retarget[4] not in adapter.revoked
     assert committed["removed_hops"] == refusal["would_remove_hops"]
-    assert all(hop["menu_model"] != "claude-opus-4-6" for hop in committed["removed_hops"])
+    # The exact route of Claude Code stays. Vibey had started on that model of the old address by itself.
+    assert all(hop["backend"] == "vibey" for hop in committed["removed_hops"] if hop["menu_model"] == "claude-opus-4-6")
     assert committed["interrupted"] == refusal["would_interrupt"]
     assert store.config.sources[0].base_url == replacement_url
     assert store.config.agents["claude"].to_payload()["routes"] == before_routes

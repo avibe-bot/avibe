@@ -37,6 +37,11 @@ DESKTOP_BACKENDS_ROOT_ENV = "AVIBE_DESKTOP_BACKENDS_ROOT"
 DESKTOP_APP_BUNDLE_DIR_ENV = "AVIBE_DESKTOP_APP_BUNDLE_DIR"
 # Set by the desktop launcher on every Runtime it starts; no code branches on it.
 DESKTOP_SHELL_ENV = "AVIBE_DESKTOP_SHELL"
+# Set ONLY on the desktop shell's first automatic recovery start after readiness
+# loss so a momentarily frozen UI process is not killed and replaced during a
+# brief service/disk stall. Launch, Retry, terminal `vibe start`, and escalating
+# replacement recoveries omit it so a permanently hung UI is replaced normally.
+DESKTOP_KEEP_UNRESPONSIVE_UI_ENV = "AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI"
 # Every process a backend install starts carries this, so a process scan tells
 # an installer tree from the other programs that carry the Runtime id.
 DESKTOP_ROLE_ENV = "AVIBE_DESKTOP_ROLE"

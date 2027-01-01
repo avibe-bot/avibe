@@ -2,7 +2,7 @@
 // ui/design: update/instance-and-app. The owner updated this computer's desktop app while meaning to update
 // the instance it showed: one panel, one "Update", nothing saying whose. With two subjects in the panel,
 // each version, state and button must say whose it is.
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -305,7 +305,7 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     state: 'paused' as const,
     target_version: '3.2.8rc4',
     count: 3,
-    reason: 'insufficient_free_space',
+    reason: 'install_failed',
     next_attempt_at: null,
     required_bytes: 1024 * 1024 * 1024,
     available_bytes: 128 * 1024 * 1024,
@@ -345,12 +345,11 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     cleanup();
   }
 
-  // Hidden when status is ok, retrying, blocked_by_free_space, absent, or a newer release is offered.
+  // Hidden when status is ok, retrying for the first times, absent, or a newer release is offered.
   for (const extra of [
     {},
     { auto_update_status: { state: 'ok' as const } },
     { auto_update_status: { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 } },
-    { auto_update_status: { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' } },
     { latest: '3.2.9', auto_update_status: paused },
   ]) {
     render(<I18nextProvider i18n={i18n}>
@@ -411,6 +410,57 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   expect(offSubjects.alex.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
   expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
   expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
+});
+
+it('says that too many programs are running, in the same words after a pressed and an automatic update, with Update to press', async () => {
+  const words = {
+    en: ['Too many programs are running to update', "This computer limits how many programs can run at once, and the limit is reached, so the update can't start. Close some you don't need, such as browsers left in the background, then select “Update” again."],
+    zh: ['同时运行的程序太多，更新没有成功', '这台电脑能同时运行的程序有上限，现在已经用满，更新程序启动不了。关掉一些不用的，比如留在后台的浏览器，再点「更新」。'],
+  };
+  const pressed = instance({}, { result: { ok: false, target: '3.2.8rc4', installFailure: 'process_limit' } });
+  const automatic = instance({
+    auto_update_status: { state: 'retrying', target_version: '3.2.8rc4', count: 3, reason: 'process_limit', next_attempt_at: 1800000000 },
+  }, { autoUpdate: true });
+  try {
+    for (const [lang, catalog] of [['en', en], ['zh', zh]] as const) {
+      await i18n.changeLanguage(lang);
+      for (const model of [pressed, automatic]) {
+        const update = vi.fn();
+        render(<I18nextProvider i18n={i18n}>
+          <UpdatePanel model={model} actions={{ update: { run: update }, check: { run: () => {} } }} />
+        </I18nextProvider>);
+        expect([...screen.getByRole('alert').querySelectorAll('p')].map((p) => p.textContent)).toEqual(words[lang]);
+        expect(screen.queryByRole('button', { name: catalog.update.action.retry })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: catalog.update.action.update }));
+        expect(update).toHaveBeenCalledOnce();
+        cleanup();
+      }
+    }
+  } finally {
+    await i18n.changeLanguage('en');
+  }
+
+  // Beside another subject the button names the instance it updates.
+  const named = mount({ model: automatic, actions: { update: { run: () => {} } } }, { model: app('current'), actions: {} });
+  expect(named.alex.getByRole('alert').textContent).toBe(words.en.join(''));
+  expect(named.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
+  cleanup();
+
+  // A viewer who may not install reads the reason, and is not offered a retry that would only check again.
+  render(<I18nextProvider i18n={i18n}><UpdatePanel model={automatic} actions={{ check: { run: () => {} } }} /></I18nextProvider>);
+  expect(screen.getByText(words.en[0])).toBeTruthy();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+});
+
+it('asks for free space without the database sentence, which is true of program layers only', () => {
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={instance({}, { result: { ok: false, target: '3.2.8rc4', installFailure: 'insufficient_free_space' } })}
+      actions={{ update: { run: () => {} } }}
+    />
+  </I18nextProvider>);
+  expect(screen.getByRole('alert').textContent).toBe('Not enough free space to updateFree up some space, then press Update.');
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
 });
 
 it('shows neutral starting state and the exact shared database_migrating sentence in en and zh', async () => {
@@ -640,6 +690,192 @@ it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offl
   } finally {
     await i18n.changeLanguage('en');
     cleanup();
+  }
+});
+
+it('renders Python version requirement guidance with static copyable commands for posix/powershell and reason-only for RC/unverified', async () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+  const execCommand = vi.fn<(commandId: string) => boolean>().mockReturnValue(true);
+  // Isolate both native and fallback clipboard paths so tests never touch host clipboard.
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  Object.defineProperty(document, 'execCommand', { configurable: true, writable: true, value: execCommand });
+
+  const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
+  const update = vi.fn();
+  const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
+  const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'";
+  const powershellCommand = 'irm https://avibe.bot/install.ps1 | iex';
+  const zhPosixRestartWarning = '运行后 Avibe 会重启一次，正在做的事会断一下。';
+  const enPosixRestartWarning = 'This restarts Avibe once and briefly interrupts your tasks.';
+
+  try {
+    // Chinese POSIX: exact approved copy, copyable POSIX --restart command, POSIX-only restart warning, small venv hint, no Retry/Update or data promise.
+    await i18n.changeLanguage('zh');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhPosix = screen.getByRole('alert');
+    expect(zhPosix.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.12 或以上，这里的 Avibe 用的是 3.10，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：',
+    );
+    expect(zhPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(zhPosix).getByText(zhPosixRestartWarning)).toBeTruthy();
+    expect(within(zhPosix).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
+    expect(screen.queryByText(zh.update.failure.install.title)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+    expect(zhPosix.textContent).not.toMatch(/设置|数据|保留/);
+
+    fireEvent.click(within(zhPosix).getByRole('button', { name: zh.common.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(posixCommand));
+    expect(await within(zhPosix).findByRole('button', { name: zh.common.copied })).toBeTruthy();
+    cleanup();
+
+    // Chinese PowerShell: explicitly names PowerShell, dynamic versions, official PowerShell command, no restart warning.
+    writeText.mockClear();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.9', minimum: '3.13', installer: 'powershell' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhPs = screen.getByRole('alert');
+    expect(zhPs.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.13 或以上，这里的 Avibe 用的是 3.9，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：',
+    );
+    expect(zhPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(zhPs).queryByText(zhPosixRestartWarning)).toBeNull();
+    expect(zhPs.textContent).not.toContain('重启');
+    expect(within(zhPs).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
+    fireEvent.click(within(zhPs).getByRole('button', { name: zh.common.copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(powershellCommand));
+    cleanup();
+
+    // Chinese RC/custom/unverified (installer: null): reason and still-usable sentence only; no command, restart warning, Copy, or venv hint.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: null },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const zhRc = screen.getByRole('alert');
+    expect(zhRc.querySelector('p')?.textContent).toBe(
+      '新版本要用 Python 3.12 或以上，这里的 Avibe 用的是 3.10，所以没有更新。现在这一版照常能用。',
+    );
+    expect(zhRc.querySelector('code')).toBeNull();
+    expect(within(zhRc).queryByRole('button', { name: zh.common.copy })).toBeNull();
+    expect(within(zhRc).queryByText(zhPosixRestartWarning)).toBeNull();
+    expect(within(zhRc).queryByText('如果你在虚拟环境里，先退出它。')).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
+    cleanup();
+
+    // English POSIX, PowerShell (explicitly named, no restart claim), RC (reason only), and inline copy-failed fallback.
+    await i18n.changeLanguage('en');
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enPosix = screen.getByRole('alert');
+    expect(enPosix.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
+    );
+    expect(enPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(enPosix).getByText(enPosixRestartWarning)).toBeTruthy();
+    expect(within(enPosix).getByText("If you're in a virtual environment, deactivate it first.")).toBeTruthy();
+    expect(enPosix.textContent).not.toMatch(/settings|data|kept|preserved/i);
+
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    execCommand.mockReturnValueOnce(false);
+    fireEvent.click(within(enPosix).getByRole('button', { name: en.common.copy }));
+    expect(await within(enPosix).findByText(en.common.copyFailed)).toBeTruthy();
+    cleanup();
+
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: 'powershell' },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enPs = screen.getByRole('alert');
+    expect(enPs.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
+    );
+    expect(enPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(enPs).queryByText(enPosixRestartWarning)).toBeNull();
+    expect(enPs.textContent).not.toMatch(/restart/i);
+    cleanup();
+
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, {
+          result: {
+            ok: false,
+            target: '3.2.8rc4',
+            outcome: failed,
+            pythonRequirement: { current: '3.10', minimum: '3.12', installer: null },
+          },
+        })}
+        actions={actions}
+      />
+    </I18nextProvider>);
+    const enRc = screen.getByRole('alert');
+    expect(enRc.querySelector('p')?.textContent).toBe(
+      "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works.",
+    );
+    expect(enRc.querySelector('code')).toBeNull();
+    expect(within(enRc).queryByRole('button', { name: en.common.copy })).toBeNull();
+    expect(within(enRc).queryByText(enPosixRestartWarning)).toBeNull();
+    expect(within(enRc).queryByText("If you're in a virtual environment, deactivate it first.")).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+    if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+    else delete (document as { execCommand?: unknown }).execCommand;
   }
 });
 

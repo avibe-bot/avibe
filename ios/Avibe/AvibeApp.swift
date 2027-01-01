@@ -224,6 +224,15 @@ struct AvibeApp: App {
             memory.notHome = { [weak source] selection in
                 source?.appModel?.reloadPageAfterFormerEndpoint(for: selection)
             }
+            memory.publicSignIn = { [weak source] selection, tag in
+                source?.appModel?.publicNameNamedSignIn(tag, for: selection)
+            }
+            memory.signInAsked = { [weak source] selection in
+                source?.appModel?.publicNameAskedSignIn(for: selection)
+            }
+            memory.clean = { [weak source] selection in
+                source?.appModel?.pageStoresAreClean(for: selection) ?? false
+            }
             let transport = DirectIrohTransport(
                 engine: DirectIrohBinding(),
                 fetchRendezvous: source.fetch,

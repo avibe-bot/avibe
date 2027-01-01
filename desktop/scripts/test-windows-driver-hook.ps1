@@ -186,6 +186,8 @@ try {
     @'
 Unicode true
 !include MUI2.nsh
+!include FileFunc.nsh
+!include LogicLib.nsh
 !if "${USE_HOOKS}" == "1"
   !include "${HOOKS_NSH}"
 !endif
@@ -221,6 +223,20 @@ Section Install
     SetErrorLevel 1
     Abort
   !endif
+  ReadEnvStr $0 "AVIBE_TEST_RELEASE_LOCK_DIR"
+  StrCmp $0 "" release_lock_done
+    FileOpen $1 "$0\preinstall-done" w
+    FileWrite $1 "done"
+    FileClose $1
+    StrCpy $2 0
+  release_lock_wait:
+    IfFileExists "$0\lock-released" release_lock_done
+    IntCmp $2 50 release_lock_done 0 release_lock_done
+    Sleep 100
+    IntOp $2 $2 + 1
+    Goto release_lock_wait
+  release_lock_done:
+    ClearErrors
   File "/oname=${MAINBINARYNAME}.exe" "${SHELL_NEW}"
   CreateDirectory "$INSTDIR\computer-use"
   !if "${INCLUDE_DRIVER}" == "1"
@@ -231,6 +247,13 @@ Section Install
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 SectionEnd
+; As Tauri's own template tells its uninstaller that it is part of an update.
+Function un.onInit
+  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+  ${EndIf}
+FunctionEnd
 Section Uninstall
   ReadEnvStr $0 "AVIBE_TEST_ABORT_UNINSTALL"
   StrCmp $0 "1" 0 +3
@@ -383,6 +406,57 @@ SectionEnd
     Assert-Hook ((Get-FileHash -LiteralPath (Join-Path $case3Dir 'computer-use\cua-driver.exe') -Algorithm SHA256).Hash -eq $hashDriverV2) 'Case 3 recovery did not install new driver'
     Assert-Hook ((Get-Content -LiteralPath $prepLog3b -Raw).Trim() -eq 'ok') 'Case 3 recovery prepare-runtime saw unexpected driver state'
 
+    # --- 3c. GREEN (with hooks.nsh): lock released right after 15s wait -> copy succeeds -> GetFileTime sees replacement and does NOT mark stale ---
+    $case3cDir = Join-Path $hookRoot 'case3c-late-release'
+    $case3cSync = Join-Path $hookRoot 'case3c-sync'
+    foreach ($d in @((Join-Path $case3cDir 'computer-use'), $case3cSync)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+    Copy-Item -LiteralPath $Old -Destination (Join-Path $case3cDir 'avibe-desktop.exe')
+    $case3cDriver = Join-Path $case3cDir 'computer-use\cua-driver.exe'
+    Copy-Item -LiteralPath $driverV1 -Destination $case3cDriver
+    ([IO.FileInfo]$case3cDriver).LastWriteTimeUtc = [DateTime]::SpecifyKind([DateTime]'2025-01-01T00:00:00', 'Utc')
+    [IO.File]::WriteAllText((Join-Path $case3cDir 'computer-use\cua-driver.stale'), "blocked`r`n")
+    $case3cReady = Join-Path $case3cSync 'holder-ready'
+    $case3cPreDone = Join-Path $case3cSync 'preinstall-done'
+    $case3cReleased = Join-Path $case3cSync 'lock-released'
+    $holderCmd = @"
+`$s = [IO.File]::Open('$case3cDriver', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    [IO.File]::WriteAllText('$case3cReady', 'held')
+    `$deadline = (Get-Date).AddSeconds(40)
+    while (-not (Test-Path -LiteralPath '$case3cPreDone')) {
+        if ((Get-Date) -gt `$deadline) { break }
+        Start-Sleep -Milliseconds 50
+    }
+} finally {
+    `$s.Dispose()
+    [IO.File]::WriteAllText('$case3cReleased', 'released')
+}
+"@
+    $holderProc = Microsoft.PowerShell.Management\Start-Process `
+        -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $holderCmd) `
+        -PassThru
+    $hookProcs.Add($holderProc)
+    $readyDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $case3cReady)) {
+        if ([DateTime]::UtcNow -gt $readyDeadline) { throw 'Case 3c lock holder did not acquire handle' }
+        Start-Sleep -Milliseconds 50
+    }
+    $prepLog3c = Join-Path $hookRoot 'prep3c.txt'
+    $env:AVIBE_TEST_RELEASE_LOCK_DIR = $case3cSync
+    $env:AVIBE_TEST_PREPARE_LOG = $prepLog3c
+    try {
+        $exit3c = Invoke-Nsis $fixedInstaller $case3cDir
+        $null = $holderProc.WaitForExit(10000)
+    } finally {
+        Remove-Item Env:AVIBE_TEST_RELEASE_LOCK_DIR -ErrorAction SilentlyContinue
+        Remove-Item Env:AVIBE_TEST_PREPARE_LOG -ErrorAction SilentlyContinue
+    }
+    Assert-Hook ($exit3c -eq 0) "Case 3c late-release install exited $exit3c"
+    Assert-Hook ((Get-FileHash -LiteralPath $case3cDriver -Algorithm SHA256).Hash -eq $hashDriverV2) 'Case 3c late-release copy did not replace driver'
+    Assert-Hook (-not (Test-Path -LiteralPath (Join-Path $case3cDir 'computer-use\cua-driver.stale'))) 'Case 3c GetFileTime falsely kept/wrote cua-driver.stale after successful replacement'
+    Assert-Hook ((Get-Content -LiteralPath $prepLog3c -Raw).Trim() -eq 'ok') 'Case 3c prepare-runtime saw unexpected driver state'
+
     # --- 4. GREEN (with hooks.nsh): abort before copy (e.g. CheckIfAppIsRunning Cancel) restores renamed driver ---
     $case4Dir = Join-Path $hookRoot 'case4-abort'
     [IO.Directory]::CreateDirectory((Join-Path $case4Dir 'computer-use')) | Out-Null
@@ -422,6 +496,45 @@ SectionEnd
     while (Test-Path -LiteralPath $case4uDir) {
         if ([DateTime]::UtcNow -gt $unDeadline) { throw 'Case 4c completed uninstall left cua-driver.stale, cua-driver.old.*.exe, or install dir behind' }
         Start-Sleep -Milliseconds 100
+    }
+
+    # --- 4d. UNINSTALL takes the terminal's vibe.cmd that the app has written, and never another one of that name ---
+    if ($IsDisposableCiRunner) {
+        $commands = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\WindowsApps'
+        [IO.Directory]::CreateDirectory($commands) | Out-Null
+        $command = Join-Path $commands 'vibe.cmd'
+        Assert-Hook (-not (Test-Path -LiteralPath $command)) 'Case 4d expects a runner without vibe.cmd'
+        $ours = "@echo off`r`nrem AVIBE_DESKTOP_TRAMPOLINE_V1`r`nrem Avibe Desktop standalone launcher`r`nexit /b 0`r`n"
+        $foreign = @{
+            'another command' = "@echo off`r`nrem mine`r`nrem mine too`r`nexit /b 0`r`n"
+            'a launcher of a take-over' = "@echo off`r`nrem AVIBE_DESKTOP_TRAMPOLINE_V1`r`nrem Managed by Avibe Desktop. Do not edit by hand.`r`n"
+            'only the third line is the same' = "@echo off`r`nrem mine`r`nrem Avibe Desktop standalone launcher`r`n"
+            'one line' = 'vibe'
+        }
+        try {
+            foreach ($name in @('ours', 'ours, in an update') + @($foreign.Keys)) {
+                $content = if ($name -like 'ours*') { $ours } else { $foreign[$name] }
+                $unArguments = if ($name -eq 'ours, in an update') { @('/S', '/UPDATE') } else { @('/S') }
+                [IO.File]::WriteAllText($command, $content)
+                $case4dDir = Join-Path $hookRoot 'case4d-uninstall'
+                $exit4d = Invoke-Nsis $fixedInstaller $case4dDir
+                Assert-Hook ($exit4d -eq 0) "Case 4d install exited $exit4d"
+                Assert-Hook ([IO.File]::ReadAllText($command) -ceq $content) "Case 4d installing changed vibe.cmd ($name)"
+                $un4d = Microsoft.PowerShell.Management\Start-Process -FilePath (Join-Path $case4dDir 'uninstall.exe') -ArgumentList $unArguments -Wait -PassThru
+                $hookProcs.Add($un4d)
+                $deadline4d = [DateTime]::UtcNow.AddSeconds(15)
+                while ((Test-Path -LiteralPath $case4dDir) -or ($name -eq 'ours' -and (Test-Path -LiteralPath $command))) {
+                    if ([DateTime]::UtcNow -gt $deadline4d) { throw "Case 4d uninstall left something behind ($name)" }
+                    Start-Sleep -Milliseconds 100
+                }
+                if ($name -ne 'ours') {
+                    Start-Sleep -Milliseconds 500
+                    Assert-Hook ((Test-Path -LiteralPath $command) -and [IO.File]::ReadAllText($command) -ceq $content) "Case 4d uninstall touched a vibe.cmd that has to stay ($name)"
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $command -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # --- 5. ROLLBACK with cua-driver.exe running for 3s + leftover renamed/stale files ---

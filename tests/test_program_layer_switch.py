@@ -192,17 +192,136 @@ def test_a_change_whose_last_step_fails_goes_back(switch, monkeypatch):
     assert change.go_back() is True
 
 
+@pytest.mark.parametrize(("pages", "kept"), [(NEW, True), (None, True), (OLD, False), ("", False)])
+def test_pages_that_somebody_else_put_up_are_not_accepted_beside_the_new_service(switch, monkeypatch, pages, kept):
+    from vibe import runtime
+
+    change, layers = switch()
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, NEW)
+    monkeypatch.setattr(runtime, "recorded_ui_started_for", lambda: pages)  # None: it cannot be read and says nothing.
+    refusal = change.ready()
+    assert (refusal is None) is kept and [record[0] for record in layers.records] == (["commit"] if kept else [])
+    if not kept:
+        assert "the pages run" in refusal and change.go_back() is True
+
+
 @pytest.mark.parametrize(
-    ("started_for", "starting", "active", "foreign"),
+    ("record", "who", "waits"),
     [
-        (NEW, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
-        (NEW, None, None, True),
-        (NEW, None, NEW, False),
-        (NEW, NEW, OLD, False),  # The job itself, starting NEW.
-        (None, None, OLD, False),
+        ({"program": NEW, "state": "running"}, "job", True),
+        ({"program": NEW, "state": "failed"}, "job", True),  # Said for a moment, before the same job goes back.
+        ({"program": NEW, "state": "running"}, "gone", False),
+        ({"program": NEW, "state": "failed"}, "ended, not collected", False),
+        ({"program": NEW, "state": "running"}, "a later process with that number", False),
+        ({"program": NEW, "state": "failed"}, "parent", False),  # The job's own last way back is a `vibe start`.
+        ({"state": "running"}, "job", False),  # An ordinary restart: both are the same program.
+        ({}, "job", False),
     ],
 )
-def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypatch, started_for, starting, active, foreign):
+def test_a_start_that_meets_a_change_of_program_waits_for_its_end(monkeypatch, tmp_path, record, who, waits):
+    """The desktop app starts Avibe by itself after six seconds without an answer; the change may take longer."""
+
+    import subprocess
+    from time import sleep as real_sleep
+
+    from vibe import runtime
+
+    path = tmp_path / "restart_status.json"
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(restart_supervisor, "_CHANGE_POLL_SECONDS", 0.01)
+    job = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    try:
+        token = "another" if who.startswith("a later") else runtime.process_start_token(job.pid)
+        path.write_text(json.dumps({**record, "supervisor_pid": job.pid, "supervisor_start_token": token}))
+        if who == "parent":
+            monkeypatch.setattr(restart_supervisor.os, "getppid", lambda: job.pid)
+        if who == "gone":
+            job.communicate(b"\n")
+        if who.startswith("ended"):
+            job.stdin.close()
+            while runtime.pid_alive(job.pid):
+                real_sleep(0.01)
+        looks = []
+
+        def sleep(_seconds):  # The job ends while the start waits.
+            looks.append(job.poll())
+            job.communicate(b"\n")
+
+        monkeypatch.setattr(restart_supervisor.time, "sleep", sleep)
+        told = []
+        assert restart_supervisor.wait_for_a_change_of_program(lambda: told.append("waiting")) is waits
+        assert looks == ([None] if waits else []) and told == (["waiting"] if waits else [])
+    finally:
+        job.kill()
+        job.wait()
+
+
+def test_a_job_that_hangs_does_not_keep_avibe_from_being_started(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(restart_supervisor, "_change_of_program_under_way", lambda: True)
+    monkeypatch.setattr(restart_supervisor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(restart_supervisor.time, "sleep", lambda _seconds: now.__setitem__(0, now[0] + 60))
+    # Not over: a start that began again would only wait once more.
+    assert restart_supervisor.wait_for_a_change_of_program() is False
+    assert now[0] == restart_supervisor._CHANGE_LIMIT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("command", "again"),
+    [
+        (["-I", "-B", "-m", "vibe", "start", "--no-open-browser", "--desktop-receipt"], True),
+        (["-I", "-B", "-m", "vibe"], True),
+        (["-I", "-B", "-m", "vibe", "remote", "login"], False),  # It starts Avibe on its way, and would do all of it twice.
+        (["/elsewhere/bin/vibe", "start"], False),
+    ],
+)
+def test_a_start_that_has_waited_begins_again_as_the_program_that_came_out(monkeypatch, command, again):
+    from vibe import cli
+
+    begun = []
+    monkeypatch.setattr(cli.sys, "orig_argv", ["python", *command])
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: begun.append((path, argv)))
+    cli._start_as_the_program_that_came_out()
+    assert begun == ([(sys.executable, [sys.executable, *command])] if again else [])
+
+
+@pytest.mark.parametrize("by_the_app", [True, False])
+def test_a_start_asks_for_a_change_of_program_before_it_touches_anything(monkeypatch, capsys, by_the_app):
+    from vibe import cli, runtime
+
+    class Waits(Exception):
+        pass
+
+    def wait(tell):
+        tell()
+        raise Waits
+
+    monkeypatch.setattr(restart_supervisor, "wait_for_a_change_of_program", wait)
+    for name in ("start_service", "start_ui", "write_status", "claim_desktop_runtime_start"):
+        monkeypatch.setattr(runtime, name, lambda *_a, **_k: pytest.fail("touched before the change had ended"))
+    with pytest.raises(Waits):
+        cli.cmd_start(open_browser=False, desktop_receipt=by_the_app)
+    # In a terminal somebody would look at nothing; what the app starts answers with its receipt alone.
+    assert ("Avibe is being updated" in capsys.readouterr().out) is not by_the_app
+
+
+@pytest.mark.parametrize(
+    ("started_for", "service", "starting", "active", "foreign"),
+    [
+        (NEW, OLD, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
+        (NEW, SEALED, None, None, True),
+        (NEW, NEW, None, OLD, False),  # A start of OLD that finds a whole NEW leaves it alone.
+        (NEW, NEW, None, None, False),
+        (OLD, NEW, None, NEW, True),
+        (NEW, None, None, OLD, True),  # No service to compare with: the program that asks.
+        (NEW, None, None, NEW, False),
+        (NEW, None, NEW, OLD, False),  # The job itself, starting NEW.
+        (None, NEW, None, OLD, False),
+    ],
+)
+def test_pages_are_taken_over_only_when_they_are_the_program_of_the_service(monkeypatch, started_for, service, starting, active, foreign):
     from core import program_layer
     from vibe import runtime
 
@@ -210,6 +329,7 @@ def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypa
     monkeypatch.setattr(program_layer, "sealed_loader", lambda: SimpleNamespace(TRY_ENV=name, active=active))
     environ = {name: started_for} if started_for else {}
     monkeypatch.setattr(runtime.psutil, "Process", lambda pid: SimpleNamespace(environ=lambda: environ))
+    monkeypatch.setattr(runtime, "_program_of_the_service", lambda: service)
     monkeypatch.delenv(name, raising=False)
     if starting:
         monkeypatch.setenv(name, starting)
@@ -484,3 +604,24 @@ def test_a_page_is_told_whether_a_change_is_under_way_or_failed(monkeypatch, tmp
     assert api.program_layer_status() == {"active": NEW, "change": says}
     monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), None))
     assert api.program_layer_status() is None
+
+
+@pytest.mark.parametrize(("on_trial", "says"), [(False, "failed"), (True, "changing")])
+def test_a_change_whose_job_was_killed_is_over_once_the_program_of_before_runs(monkeypatch, tmp_path, on_trial, says):
+    """Killed half way, everything runs again within seconds, and no page may say "restarting" for minutes."""
+
+    import subprocess
+    import sys
+
+    from core import program_layer
+    from vibe import api, runtime
+
+    job = subprocess.Popen([sys.executable, "-c", "pass"])
+    job.wait()
+    path = tmp_path / "restart_status.json"
+    path.write_text(json.dumps({"program": NEW, "state": "running", "supervisor_pid": job.pid, "supervisor_start_token": "gone"}))
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), {"active": None}))
+    # On trial with nobody left to accept it, the new program leaves by itself: that is not over yet.
+    monkeypatch.setattr(program_layer.ProgramLayers, "unaccepted", lambda self: on_trial)
+    assert api.program_layer_status() == {"active": None, "change": says}

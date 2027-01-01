@@ -83,6 +83,16 @@ describe('quiet Model Hub recovery label', () => {
     });
   });
 
+  it('says that the engine is being replaced, and that it takes longer once it does', async () => {
+    const { result } = mount([progress({ reason: 'engine_is_replaced', next_eligible_at: null })]);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current.label).toBe('Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.');
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(result.current.label).toBe('正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。');
+    act(() => vi.advanceTimersByTime(10 * 60 * 1000));
+    expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
+  });
+
   it('names a full disk from the first word on, and the download again once there is room', async () => {
     const { result, rerender } = mount([progress({ reason: 'engine_has_no_room', next_eligible_at: null })]);
     act(() => vi.advanceTimersByTime(5000));
@@ -92,6 +102,20 @@ describe('quiet Model Hub recovery label', () => {
     expect(result.current.label).toBe('这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。');
     rerender({ snapshot: [progress({ reason: 'engine_missing', next_eligible_at: null })], working: true });
     expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
+  });
+
+  it('says when an engine that does not start is tried again, and that the message goes by itself', () => {
+    const { result, rerender } = mount([progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start + 20 * 60_000).toISOString() })]);
+    expect(result.current).toEqual({ active: true, label: null });
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current).toEqual({
+      active: true, engineDoesNotStart: true,
+      label: 'Model Hub did not start. It is tried again in 20 min, and this message is answered by itself once it runs.',
+    });
+    rerender({ snapshot: [progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start + 24 * 3600_000).toISOString() })], working: true });
+    expect(result.current.label).toContain('within 24 hours');
+    rerender({ snapshot: [progress({ reason: 'engine_does_not_start', next_eligible_at: new Date(start).toISOString() })], working: true });
+    expect(result.current.label).toContain('tried again soon');
   });
 
   it('reveals at server start + 5s when a reload lands between display ticks', () => {

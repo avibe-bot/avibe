@@ -2,7 +2,7 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import type { VersionInfo } from '@/context/ApiContext';
+import type { UpgradeResult, VersionInfo } from '@/context/ApiContext';
 import type { ProgramLayerStatus } from '@/components/update/types';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdatePanelActions } from '@/components/update/UpdatePanel';
@@ -13,6 +13,7 @@ import {
   withProgramLayer,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
+import { pythonRequirementFromUpgradeResult } from '@/components/update/versions';
 import { instanceSection } from '@/desktop/instanceUpdateModel';
 
 import { useDraft } from '../../kit/draft';
@@ -217,7 +218,7 @@ export function SelfUpdateBlockedFrame({
   );
 }
 
-/** Standalone Runtime whose unattended automatic update paused after repeated failures: quiet neutral note with Update button. */
+/** Standalone Runtime whose unattended automatic update failed repeatedly: its known cause, or else the quiet paused note. */
 export function AutoUpdatePausedFrame({
   info,
   checkedAt,
@@ -287,6 +288,60 @@ export function DatabaseMigratingFrame({
     setPrereleases: () => {},
     setAutoUpdate: () => {},
     settingsBusy: true,
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
+/** Standalone pip Runtime whose target release needs a newer Python: why it was not updated and, for a stable release,
+ *  the one command to copy. The answer to the Update click goes through the shipped parser, as in `VersionBadge`. */
+export function PythonVersionRequiredFrame({
+  info,
+  result,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  result: UpgradeResult;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: {
+      ok: result.ok,
+      target: info.latest,
+      outcome: 'upgrade_result' in result ? result.upgrade_result ?? null : null,
+      pythonRequirement: pythonRequirementFromUpgradeResult(result),
+    },
+    prereleases: info.prereleases ?? false,
+    autoUpdate: info.auto_update ?? true,
+    checkedAt,
+  });
+  // The container still offers Update here; the panel is what draws no button for this state.
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    update: { run: () => {} },
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
     close: () => {},
   };
   if (phone) {

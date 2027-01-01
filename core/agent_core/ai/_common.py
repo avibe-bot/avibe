@@ -37,7 +37,7 @@ from core.agent_core.ai.request_artifacts import (
     stage_attempt,
 )
 from core.agent_core.ai.sse import SSEEvent, SSEParseError, SSEParser
-from core.agent_core.ai.wire_json import build_request
+from core.agent_core.ai.wire_json import build_request_from
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import (
     AssistantContent,
@@ -2065,10 +2065,9 @@ async def drive_sse_stream(
                 # A Stop during the encode ends the wait (``None``): nothing is recorded or sent.
                 request = await _await_network(
                     asyncio.to_thread(
-                        build_request, client.build_request,
+                        build_request_from, [json_body], client.build_request,
                         method,
                         url,
-                        json=json_body,
                         headers=headers,
                         timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_S),
                     ),

@@ -41,6 +41,11 @@ pub const UV_TOOL_BIN_DIR_ENV: &str = "UV_TOOL_BIN_DIR";
 /// Marks the spawned Runtime as started by the desktop shell.
 pub const DESKTOP_SHELL_ENV: &str = "AVIBE_DESKTOP_SHELL";
 
+/// Opts a single automatic recovery `vibe start` into keeping a live
+/// unresponsive UI server instead of killing and replacing it during a brief
+/// outage. Omitted on Launch, Retry, terminal starts, and escalated recoveries.
+pub const DESKTOP_KEEP_UNRESPONSIVE_UI_ENV: &str = "AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI";
+
 /// Prevents the embedded Python environment from trying to update itself.
 pub const DESKTOP_MANAGED_RUNTIME_ENV: &str = "AVIBE_DESKTOP_MANAGED_RUNTIME";
 
@@ -292,6 +297,17 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         _ready_timeout: Duration,
     ) -> Result<LaunchedRuntime, LaunchError> {
         self.launch(hand_over)
+    }
+
+    /// Launches this Runtime with an optional first-recovery hint asking
+    /// `vibe start` not to kill a live unresponsive UI server on probe timeout.
+    fn launch_with_options(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        _keep_unresponsive_ui: bool,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_with_ready_timeout(hand_over, ready_timeout)
     }
 
     /// Launches this Runtime explicitly bound to `avibe_home` (`AVIBE_HOME`)
@@ -741,6 +757,7 @@ impl ResolvedVibeExecutable {
         hand_over: bool,
         ready_timeout: Duration,
         avibe_home_override: Option<&Path>,
+        keep_unresponsive_ui: bool,
     ) -> Result<LaunchedRuntime, LaunchError> {
         // Only this shell's own Runtime is started by a CLI of its version,
         // which knows the flag and exits by the handover contract.
@@ -755,9 +772,16 @@ impl ResolvedVibeExecutable {
                 login_path,
                 Some(ready_timeout),
                 avibe_home_override,
+                keep_unresponsive_ui,
             )
         } else {
-            spawn_detached(&self.command, hand_over, login_path, avibe_home_override)
+            spawn_detached(
+                &self.command,
+                hand_over,
+                login_path,
+                avibe_home_override,
+                keep_unresponsive_ui,
+            )
         }
         .map_err(LaunchError::Spawn)?;
         let pid = child.id();
@@ -865,7 +889,16 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         hand_over: bool,
         ready_timeout: Duration,
     ) -> Result<LaunchedRuntime, LaunchError> {
-        self.launch_inner(hand_over, ready_timeout, None)
+        self.launch_inner(hand_over, ready_timeout, None, false)
+    }
+
+    fn launch_with_options(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        keep_unresponsive_ui: bool,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_inner(hand_over, ready_timeout, None, keep_unresponsive_ui)
     }
 
     fn launch_with_ready_timeout_for_home(
@@ -874,7 +907,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         ready_timeout: Duration,
         avibe_home: &Path,
     ) -> Result<LaunchedRuntime, LaunchError> {
-        self.launch_inner(hand_over, ready_timeout, Some(avibe_home))
+        self.launch_inner(hand_over, ready_timeout, Some(avibe_home), false)
     }
 
     fn expected_runtime_id(&self) -> Option<&str> {
@@ -1014,6 +1047,8 @@ impl ResolvedVibeExecutable {
         let extra_keep = if self.publish_current_runtime_pointer() {
             #[cfg(target_os = "macos")]
             crate::terminal::install(bundle.install_root(), || self.login_path());
+            #[cfg(windows)]
+            crate::terminal::install(bundle.install_root());
             None
         } else {
             // Pointer publish failed (e.g. future schema_version 2 after downgrade,
@@ -2317,8 +2352,16 @@ fn spawn_detached(
     hand_over: bool,
     login_path: &LoginPath,
     avibe_home_override: Option<&Path>,
+    keep_unresponsive_ui: bool,
 ) -> std::io::Result<std::process::Child> {
-    spawn_detached_with_receipt(runtime, hand_over, login_path, None, avibe_home_override)
+    spawn_detached_with_receipt(
+        runtime,
+        hand_over,
+        login_path,
+        None,
+        avibe_home_override,
+        keep_unresponsive_ui,
+    )
 }
 
 fn spawn_detached_with_receipt(
@@ -2327,6 +2370,7 @@ fn spawn_detached_with_receipt(
     login_path: &LoginPath,
     receipt_timeout: Option<Duration>,
     avibe_home_override: Option<&Path>,
+    keep_unresponsive_ui: bool,
 ) -> std::io::Result<std::process::Child> {
     let inherited_path = match login_path {
         LoginPath::Resolved(path) => Some(path.as_os_str()),
@@ -2339,6 +2383,11 @@ fn spawn_detached_with_receipt(
     let mut command = lifecycle_command(runtime, &args, inherited_path);
     if let Some(home) = avibe_home_override {
         command.env(AVIBE_HOME_ENV, home);
+    }
+    if keep_unresponsive_ui {
+        command.env(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1");
+    } else {
+        command.env_remove(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV);
     }
     if receipt_timeout.is_some() {
         command.stdout(Stdio::piped());
@@ -3343,7 +3392,6 @@ mod tests {
     }
 
     /// A launcher of this shell's own Runtime, whose CLI is of the shell's version.
-    #[cfg(unix)]
     fn identified(executable: PathBuf) -> ResolvedVibeExecutable {
         ResolvedVibeExecutable {
             command: RuntimeCommand::installed(executable),
@@ -3453,6 +3501,29 @@ mod tests {
             // onto the Workbench, in the system browser.
             assert_eq!(recorded.lines().collect::<Vec<_>>(), expected);
 
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_unresponsive_ui_env_is_stamped_only_when_opted_in() {
+        for (keep_ui, expected) in [(true, "keep=1"), (false, "keep=")] {
+            let dir = scratch_dir("keep-ui");
+            let recording = dir.join("env");
+            let executable = write_fake_runtime(
+                &dir,
+                &format!(
+                    "#!/bin/sh\nprintf 'keep=%s\\n' \"${{AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI:-}}\" > \"{}\"\n",
+                    recording.display()
+                ),
+            );
+            let resolved: Arc<dyn ResolvedRuntimeLauncher> = Arc::new(identified(executable));
+            let launched = resolved
+                .launch_with_options(false, Duration::from_secs(37), keep_ui)
+                .expect("launch with options");
+            assert!(launched.pid > 0);
+            assert_eq!(wait_for_file(&recording).trim(), expected);
             std::fs::remove_dir_all(&dir).ok();
         }
     }
@@ -4162,7 +4233,8 @@ mod tests {
         let runtime = RuntimeCommand::installed(executable);
         let login_path = env::join_paths(["/login/nvm/bin", "/usr/bin", "/bin"]).expect("PATH");
 
-        let mut child = spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone()), None).expect("start");
+        let mut child =
+            spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone()), None, false).expect("start");
         child.wait().expect("fake start exits");
 
         assert_eq!(wait_for_file(&recording), login_path.to_string_lossy());
@@ -5039,6 +5111,144 @@ mod tests {
             .success());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    // The same boundary on Windows, with the two shells people open there.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_windows_terminal_finds_vibe_and_nothing_of_the_user_is_touched() {
+        use std::fs;
+
+        let Some(home) = env::var_os("AVIBE_TEST_DESKTOP_TERMINAL_HOME").map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("张 伟");
+            let windows = PathBuf::from(env::var_os("SystemRoot").unwrap());
+            let system = windows.join("System32");
+            let path = env::join_paths([
+                system.clone(),
+                system.join("WindowsPowerShell").join("v1.0"),
+                home.join("tools"),
+                home.join(r"AppData\Local\Microsoft\WindowsApps"),
+            ])
+            .unwrap();
+            fs::create_dir_all(home.join("tools")).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher::tests::a_new_windows_terminal_finds_vibe_and_nothing_of_the_user_is_touched",
+                ])
+                .env("AVIBE_TEST_DESKTOP_TERMINAL_HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("LOCALAPPDATA", home.join(r"AppData\Local"))
+                .env("PATH", path)
+                .env_remove("UV_TOOL_BIN_DIR")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+        let local = home.join(r"AppData\Local");
+        let app = local.join("bot.avibe.desktop");
+        let commands = local.join(r"Microsoft\WindowsApps");
+        let entry = commands.join("vibe.cmd");
+        let bundle = || PrivateRuntimeBundle::new(app.join("bundle"), app.join("runtime"));
+        let ready = |version: &str| {
+            let bundle = bundle();
+            let tree = bundle.trees_root().join(version).join("0123456789abcdef");
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join(".avibe-runtime.json"), "{}").unwrap();
+            let python = tree.join("python.cmd");
+            fs::write(&python, format!("@echo off\r\necho {version} %*\r\nexit /b 7\r\n")).unwrap();
+            let mut resolved = identified(python.clone());
+            resolved.cleanup = Some((bundle, tree.clone()));
+            resolved.pointer = Some(crate::trampoline::CurrentRuntimePointer::new(
+                version.into(),
+                "a".repeat(64),
+                tree.clone(),
+                python,
+                tree.join("node.exe"),
+                tree.join("npm-cli.js"),
+                app.join("backends"),
+            ));
+            resolved.prune_superseded_with_check(|_, _| Ok(Default::default()));
+        };
+        let shells = || {
+            [
+                ("cmd.exe", vec!["/D", "/C", "vibe remote login"]),
+                (
+                    "powershell.exe",
+                    vec![
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "vibe remote login; exit $LASTEXITCODE",
+                    ],
+                ),
+            ]
+            .map(|(shell, arguments)| Command::new(shell).args(arguments).current_dir(&home).output().unwrap())
+        };
+        let answers = |version: &str| {
+            for out in shells() {
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    format!("{version} -I -B -m vibe remote login"),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.status.code(), Some(7), "the command's own exit code comes through");
+            }
+        };
+
+        // Windows makes the folder. Where it is missing it is not on the PATH either.
+        ready("3.3.1");
+        assert!(!commands.exists());
+
+        fs::create_dir_all(&commands).unwrap();
+        ready("3.3.1");
+        answers("3.3.1");
+        let launcher = fs::read(&entry).unwrap();
+        ready("3.3.2");
+        assert_eq!(fs::read(&entry).unwrap(), launcher);
+        answers("3.3.2");
+
+        // The app's folder is gone without its uninstaller: one plain sentence with the ways on.
+        fs::remove_file(app.join("current-runtime.json")).unwrap();
+        for out in shells() {
+            let message = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(
+                message.contains("reinstall Avibe Desktop") && message.contains(r"WindowsApps\vibe.cmd"),
+                "{message}"
+            );
+        }
+        ready("3.3.2");
+        answers("3.3.2");
+        bundle().remove_all().unwrap();
+        assert!(!entry.exists());
+
+        // Somebody else's file of that name stays, byte for byte, whatever Avibe does.
+        let foreign = b"@echo off\r\nrem mine\r\nexit /b 0\r\n";
+        fs::write(&entry, foreign).unwrap();
+        ready("3.3.2");
+        bundle().remove_all().unwrap();
+        assert_eq!(fs::read(&entry).unwrap(), foreign);
+        fs::remove_file(&entry).unwrap();
+
+        // Another vibe that a terminal finds, or that the install script has put into its own folder, goes first.
+        for other in [
+            home.join("tools").join("vibe.exe"),
+            home.join("tools").join("vibe.ps1"),
+            home.join(r".local\bin").join("vibe.exe"),
+        ] {
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, b"his own").unwrap();
+            ready("3.3.2");
+            assert!(!entry.exists(), "{}", other.display());
+            fs::remove_file(&other).unwrap();
+        }
+        ready("3.3.2");
+        answers("3.3.2");
     }
 
     // The bundled launcher already publishes the pointer at readiness. Exercise

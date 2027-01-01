@@ -46,7 +46,7 @@ def master(tmp_path, monkeypatch):
     ).stdout.strip()
     git("init", "-q", "-b", "master")
     comments: dict[str, list[dict]] = {}
-    state = SimpleNamespace(full_run="success", released=True)
+    state = SimpleNamespace(full_run="success", released=True, unpublished=None)
 
     def merge(**files):
         for name, text in files.items():
@@ -79,8 +79,11 @@ def master(tmp_path, monkeypatch):
             raise AssertionError(path)
 
         def get_optional(self, path, *, query=None):
-            assert path == f"releases/tags/{BASE}"
-            name = "avibe_os-3.3.0rc11-py3-none-any.whl"
+            version = path.removeprefix("releases/tags/gh-v")
+            assert version.startswith("3.3.0rc")
+            if version == state.unpublished:
+                return None
+            name = f"avibe_os-{version}-py3-none-any.whl"
             return {"draft": not state.released, "assets": [{"name": name, "state": "uploaded"}]}
 
     def full_run(_api, sha):
@@ -94,7 +97,8 @@ def master(tmp_path, monkeypatch):
 
     def consent(sha, **changes):
         comments["7"] = [{
-            "body": f"program-layer consent {sha[::-1]} steward 2", "author_association": "OWNER",
+            "body": f"program-layer consent {sha[::-1]} steward 2", "user": {"id": 5381613},
+            "author_association": "COLLABORATOR",  # As the workflow reads it: the membership is private.
             "created_at": MERGED, "updated_at": MERGED, **changes,
         }]
 
@@ -185,7 +189,8 @@ def test_what_needs_a_persons_yes_waits_for_it(master, path, text, kind):
         {"body": f"program-layer consent {touching[::-1]}"},
         {"updated_at": late},
         {"created_at": late, "updated_at": late},
-        {"author_association": "NONE"},
+        {"user": {"id": 1}, "author_association": "MEMBER"},
+        {"user": None},
     ):
         master.consent(touching, **wrong)
         refused(master, later, "carries no consent")
@@ -204,6 +209,23 @@ def test_a_yes_is_asked_for_once_and_the_layer_after_still_says_what_is_in_it(ma
     later = master.merge(**{"core/a.py": "1"})
     plan = master.admit(later, place=2)  # The layer before this one was signed with that yes.
     assert (plan.touched, touching != later) == ({"sign-in": 2}, True)
+
+
+def test_what_an_app_brought_without_a_yes_reaches_no_older_app_by_a_layer(master):
+    master.merge(**{"storage/vault_service.py": "1"})
+    master.git("tag", "gh-v3.3.0rc12")
+    later = master.merge(**{"core/a.py": "1"})
+    plan = master.admit(later)
+    assert (plan.version, plan.over, plan.base_tag) == ("3.3.0rc12.post3", {"3.3.0rc12": 2}, "gh-v3.3.0rc12")
+    assert (plan.touched, plan.consents) == ({}, [])
+    # Until the new app is out the layer would lie over the one before, and there the yes is missing.
+    master.state.unpublished = "3.3.0rc12"
+    refused(master, later, "touches vault and carries no consent")
+    # What closes the road over the newest app is not led around it over an older one.
+    master.state.unpublished = None
+    master.merge(**{"storage/models.py": "1"})
+    master.git("tag", "gh-v3.3.0rc13")
+    refused(master, master.merge(**{"storage/models.py": "# empty\n"}), "no released app can carry")
 
 
 def test_the_kinds_by_path():
@@ -510,12 +532,18 @@ def test_an_older_word_of_the_root_never_replaces_a_newer_one(master, tmp_path):
         publisher.publish(tmp_path, mirror=bucket, keys_raw=Key("root-2026").seal("keys", {"version": 3, "keys": []}))
 
 
-def test_the_root_signs_a_digest_and_the_statement_is_checked_before_it_is_written(master, tmp_path, monkeypatch, capsys):
+def test_the_root_signs_the_list_itself_and_the_statement_is_checked_before_it_is_written(master, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(publisher, "SEAL", tmp_path)
     key = Key("layer-2").entry()
     words = ["keys", "--version", "2", "--key", f"layer-2={key['public_key']}", "--root", "root-2026"]
-    assert publisher.main(words) == 0
+    with pytest.raises(SystemExit):
+        publisher.main(words)
+    capsys.readouterr()
+    assert publisher.main([*words, "--to-sign", str(tmp_path / "list")]) == 0
+    content = (tmp_path / "list").read_bytes()
+    assert content.startswith(b"avibe:program-layer:keys:v1\n") and key["public_key"].encode() in content
     digest = bytes.fromhex(capsys.readouterr().out.strip())
+    assert digest == hashlib.sha256(content).digest()
     with pytest.raises(publisher.LayerError):
         publisher.main([*words, "--signature", Key("root-2026").sign(digest).hex()])
     assert not (tmp_path / "keys.json").exists()
@@ -551,3 +579,11 @@ def test_the_workflow_takes_what_a_job_made_by_its_id_and_gives_the_key_to_the_s
     assert {jobs[name]["environment"] for name in holders} == {"program-layer-signer"}
     assert not any("secrets." in json.dumps(jobs[name]) for name in ("admit", "check"))
     assert "program_layer_check" not in json.dumps([jobs[name] for name in holders])  # What runs the layer.
+
+
+def test_the_root_key_of_this_checkout_signed_its_list_of_layer_keys():
+    assert publisher.layer_keys()[1]
+    envelope = json.loads((publisher.SEAL / "keys.json").read_bytes())
+    envelope["signature"] = envelope["signature"][:-2] + ("01" if envelope["signature"].endswith("00") else "00")
+    with pytest.raises(publisher.LayerError):
+        publisher.layer_keys(json.dumps(envelope).encode())

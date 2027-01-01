@@ -117,6 +117,56 @@ describe('page connections', () => {
     stop();
   });
 
+  it('notes the first answer the instance makes to a request sent after a return\'s hold', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const pending: Array<(word: string | null) => void> = [];
+      window.fetch = vi.fn(() => new Promise<Response>((resolve) => {
+        pending.push((word) => resolve(
+          new Response(null, { status: 204, headers: word ? { 'X-Avibe-Via': word } : {} }),
+        ));
+      })) as typeof window.fetch;
+      const connections = await import('./pageConnections');
+      const report = await import('./pageReport');
+      connections.installPageFetchCounting();
+      const stop = report.setPageWhyReader(() => 'no_path');
+      expect(report.takePageReport()).toBe('no_path');
+
+      // Sent before the return: its answer is not the return's first.
+      const before = window.fetch('/api/inbox');
+      await vi.advanceTimersByTimeAsync(0);
+      // The return began at 10 000 and held its requests for 300 ms.
+      vi.setSystemTime(10_300);
+      connections.expectReturnAnswer(10_000, 300);
+      const unsaid = window.fetch('/assets/app.js');
+      const first = window.fetch('/api/session');
+      const second = window.fetch('/api/topic-list');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(4);
+
+      vi.setSystemTime(10_500);
+      pending[0]('other');
+      await before;
+      // An answer the instance did not make for this session says nothing.
+      pending[1](null);
+      await unsaid;
+      expect(report.takePageReport()).toBeNull();
+
+      vi.setSystemTime(10_742);
+      pending[2]('direct');
+      await first;
+      vi.setSystemTime(10_900);
+      pending[3]('other');
+      await second;
+      expect(report.takePageReport()).toBe('no_path;first=742;via=direct;held=300');
+      expect(report.takePageReport()).toBeNull();
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('forgets a socket when it closes', async () => {
     window.fetch = vi.fn(async () => new Response(null, { status: 204 })) as typeof window.fetch;
     const connections = await import('./pageConnections');
@@ -158,5 +208,141 @@ describe('page connections', () => {
     connections.installPageFetchCounting();
     await window.fetch('https://elsewhere.example/api/session');
     expect(page.latestRequestVia()).toBeNull();
+  });
+
+  it('holds only same-origin non-reads during a write hold, including Request objects', async () => {
+    const original = vi.fn(async () => new Response(null, { status: 204 }));
+    window.fetch = original as typeof window.fetch;
+    const connections = await import('./pageConnections');
+    connections.installPageFetchCounting();
+    const flush = async () => {
+      for (let n = 0; n < 6; n += 1) await Promise.resolve();
+    };
+
+    const endWrites = connections.holdPageWrites();
+    expect(connections.pageWritesHeld()).toBe(true);
+
+    const getReq = window.fetch('/api/inbox');
+    const headReq = window.fetch('/api/inbox', { method: 'head' });
+    const crossOriginPost = window.fetch('https://elsewhere.example/api/items', { method: 'POST' });
+    const postReq = window.fetch('/api/items', { method: 'POST' });
+    const putReq = window.fetch('/api/items/1', { method: 'put' });
+    const deleteReq = window.fetch('/api/items/1', { method: 'DELETE' });
+    const patchReq = window.fetch('/api/items/1', { method: 'PATCH' });
+    const requestPost = window.fetch(new Request(new URL('/api/items', window.location.href), { method: 'POST' }));
+    const requestOverridePost = window.fetch(
+      new Request(new URL('/api/items', window.location.href), { method: 'GET' }),
+      { method: 'POST' },
+    );
+
+    await flush();
+    expect(original).toHaveBeenCalledTimes(3);
+    await Promise.all([getReq, headReq, crossOriginPost]);
+
+    endWrites();
+    expect(connections.pageWritesHeld()).toBe(false);
+    await Promise.all([postReq, putReq, deleteReq, patchReq, requestPost, requestOverridePost]);
+    expect(original).toHaveBeenCalledTimes(9);
+  });
+
+  it('composes overlapping request holds and write holds in either release order', async () => {
+    const original = vi.fn(async () => new Response(null, { status: 204 }));
+    window.fetch = original as typeof window.fetch;
+    const connections = await import('./pageConnections');
+    connections.installPageFetchCounting();
+    const sent = async () => {
+      for (let n = 0; n < 6; n += 1) await Promise.resolve();
+      return original.mock.calls.length;
+    };
+
+    // Hand-over / return hold ends while write hold is still open: GET goes, POST waits.
+    const endRequests = connections.holdPageRequests();
+    const endWrites = connections.holdPageWrites();
+    const read = window.fetch('/api/read');
+    const write = window.fetch('/api/write', { method: 'POST' });
+    expect(await sent()).toBe(0);
+    endRequests();
+    expect(await sent()).toBe(1);
+    await read;
+    endWrites();
+    expect(await sent()).toBe(2);
+    await write;
+
+    // Write hold ends while hand-over hold is still open: both wait for hand-over hold.
+    const endHandover = connections.holdPageRequests();
+    const endWrites2 = connections.holdPageWrites();
+    const read2 = window.fetch('/api/read-2');
+    const write2 = window.fetch('/api/write-2', { method: 'POST' });
+    expect(await sent()).toBe(2);
+    endWrites2();
+    expect(await sent()).toBe(2);
+    endHandover();
+    expect(await sent()).toBe(4);
+    await Promise.all([read2, write2]);
+
+    // A new all-request hold opens while a POST waits on a write hold: ending
+    // the write hold must not let the POST pass before the all-request hold ends.
+    const endWrites3 = connections.holdPageWrites();
+    const write3 = window.fetch('/api/write-3', { method: 'POST' });
+    expect(await sent()).toBe(4);
+    const endReturn = connections.holdPageRequests();
+    endWrites3();
+    expect(await sent()).toBe(4);
+    endReturn();
+    expect(await sent()).toBe(5);
+    await write3;
+  });
+
+  it('reports pageCanHoldWrites accurately for wrapper, socket, frame, and service worker', async () => {
+    window.fetch = vi.fn(async () => new Response(null, { status: 204 })) as typeof window.fetch;
+    const connections = await import('./pageConnections');
+    expect(connections.pageCanHoldWrites()).toBe(false);
+
+    connections.installPageFetchCounting();
+    expect(connections.pageCanHoldWrites()).toBe(true);
+
+    // Tracked open socket prevents claiming writes held; closing restores it.
+    let onClose: () => void = () => {};
+    const socket = {
+      readyState: 1,
+      addEventListener: (_type: string, listener: () => void) => { onClose = listener; },
+    } as unknown as WebSocket;
+    connections.trackPageSocket(socket);
+    expect(connections.pageCanHoldWrites()).toBe(false);
+    (socket as { readyState: number }).readyState = 3;
+    onClose();
+    expect(connections.pageCanHoldWrites()).toBe(true);
+
+    // Cross-origin frame does not block; same-origin frame does.
+    const foreignFrame = document.createElement('iframe');
+    foreignFrame.setAttribute('src', 'https://sandbox.avibe.bot/frame');
+    document.body.appendChild(foreignFrame);
+    expect(connections.pageCanHoldWrites()).toBe(true);
+    foreignFrame.remove();
+
+    const sameOriginFrame = document.createElement('iframe');
+    sameOriginFrame.setAttribute('src', '/show/s1/');
+    document.body.appendChild(sameOriginFrame);
+    expect(connections.pageCanHoldWrites()).toBe(false);
+    sameOriginFrame.remove();
+    expect(connections.pageCanHoldWrites()).toBe(true);
+
+    // Active service worker controller prevents claiming writes held.
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { controller: {} },
+    });
+    try {
+      expect(connections.pageCanHoldWrites()).toBe(false);
+      Object.defineProperty(navigator, 'serviceWorker', {
+        configurable: true,
+        value: { controller: null },
+      });
+      expect(connections.pageCanHoldWrites()).toBe(true);
+    } finally {
+      if (originalSw) Object.defineProperty(navigator, 'serviceWorker', originalSw);
+      else Reflect.deleteProperty(navigator, 'serviceWorker');
+    }
   });
 });

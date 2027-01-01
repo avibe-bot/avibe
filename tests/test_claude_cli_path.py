@@ -1113,10 +1113,17 @@ def test_session_handler_preserves_explicit_limits_and_passes_alias_planning_met
     controller = _Controller(tmp_path)
     controller.model_hub_runtime = Runtime()
     controller.settings_manager.get_channel_routing = lambda _: RoutingSettings(model="planning-alias")
-    _run_session(SessionHandler(controller), MessageContext(user_id="U123", channel_id="C123"))
+    context = MessageContext(user_id="U123", channel_id="C123")
+    client = _run_session(SessionHandler(controller), context)
 
     options = captured["options"]
     assert options.extra_args["model"] == "custom-upstream"
+    # The caller may know only the channel alias. Reopening needs that
+    # selection and the resolved runtime model, even on the first cold write.
+    from modules.agents.claude_agent import ClaudeAgent
+
+    route = ClaudeAgent._primary_route(SimpleNamespace(context=context, working_path=str(tmp_path)), client)
+    assert (route["selection"], route["model"]) == ("planning-alias", "custom-upstream")
     for key, fallback in zip(keys, ("128000", "32000")):
         expected = explicit if explicit is not None else fallback if has_metadata else None
         assert options.env.get(key) == expected
@@ -1857,6 +1864,11 @@ def test_session_handler_marks_claude_sdk_session_process_owner(monkeypatch, tmp
 
     assert captured["connected"] is True
     assert captured["options"].env["AVIBE_CLAUDE_PROCESS_OWNER"] == "session"
+    # The shared owner label alone cannot identify this client's surviving writer.
+    from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker
+
+    marker = captured["options"].env[PROCESS_IDENTITY_ENV]
+    assert client._vibe_writer_fingerprint == fingerprint_process_marker(marker)
     assert registered == [{"client": client, "native_session_id": None, "owner": "session"}]
 
 
@@ -4502,6 +4514,6 @@ def test_claude_launch_on_an_unlisted_model_holds_the_input(tmp_path) -> None:
 
     assert str(refused.value) == unlisted_model_copy("claude")
     assert prewrite_failure_evidence(context) == {
-        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
+        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True, "until_a_model": True,
     }
     assert controller.claude_sessions == {}

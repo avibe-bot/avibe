@@ -625,24 +625,20 @@ export function taskTimeout(row: HarnessDefinitionFacts): {
   return { seconds: COMMAND_TASK_DEFAULT_TIMEOUT_SECONDS, isDefault: true };
 }
 
-export const TASK_ON_FAILURE_VALUES = ['none', 'agent', 'auto'] as const;
+export const TASK_ON_FAILURE_VALUES = ['agent', 'auto'] as const;
 export type TaskOnFailure = (typeof TASK_ON_FAILURE_VALUES)[number];
-export const TASK_ON_FAILURE_LABEL_KEYS = ['none', 'agent', 'auto', 'autoOneShot'] as const;
+export const TASK_ON_FAILURE_LABEL_KEYS = ['agent', 'auto', 'autoOneShot'] as const;
 export type TaskOnFailureLabelKey = (typeof TASK_ON_FAILURE_LABEL_KEYS)[number];
 
 // What a failed command run does. MIRROR of ``ScheduledTask.on_failure``: the
 // policy lives in ``metadata`` rather than a column, so absence, a non-object
-// metadata blob, and a value this client has no word for all resolve to
-// ``none`` — the quiet default. Never invent ``agent`` from a value we cannot
-// read: that would promise an Agent turn nobody configured.
+// metadata blob, ``none`` from before 3.3.2, and a value this client has no
+// word for all resolve to ``auto``, the default. Never invent ``agent`` from a
+// value we cannot read: that would promise a report of every failure.
 export function taskOnFailure(row: HarnessDefinitionFacts): TaskOnFailure {
   const metadata = row.metadata;
-  if (!metadata || typeof metadata !== 'object') return 'none';
-  const raw = (metadata as Record<string, unknown>).on_failure;
-  if (typeof raw !== 'string') return 'none';
-  const value = raw.trim().toLowerCase();
-  if (value === 'auto') return 'auto';
-  return value === 'agent' ? 'agent' : 'none';
+  const raw = metadata && typeof metadata === 'object' ? (metadata as Record<string, unknown>).on_failure : null;
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'agent' ? 'agent' : 'auto';
 }
 
 export function taskOnFailureLabelKey(row: HarnessDefinitionFacts): TaskOnFailureLabelKey {

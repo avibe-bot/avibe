@@ -41,6 +41,7 @@ _HELP_COMMANDS = {
     "session.update": "vibe session update --help",
     "session.send-now": "vibe session send-now --help",
     "session.reset": "vibe session reset --help",
+    "session.condense": "vibe session condense --help",
     "session.queue.remove": "vibe session queue remove --help",
 }
 _NON_FINITE = {"inf", "-inf", "nan"}

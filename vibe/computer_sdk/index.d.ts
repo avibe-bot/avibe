@@ -112,6 +112,11 @@ export interface ElementHandle {
   scroll(direction: string, options?: ActionOptions): Promise<Effect>;
 }
 
+export type FileSelectionResult = (
+  | { status: "handoff_unverified"; effect: "unverifiable" }
+  | { status: "confirmed"; effect: "confirmed" }
+) & { committed: true; panel_closed: true };
+
 export interface WindowHandle {
   readonly pid: number;
   readonly windowId: number;
@@ -134,6 +139,14 @@ export interface WindowHandle {
     readBack: (observation: Record<string, unknown>) =>
       "ready" | "denied" | "unknown" | Promise<"ready" | "denied" | "unknown">,
   ): Promise<Record<string, unknown>>;
+  /** Select one existing file in this window's open macOS picker. */
+  selectFile(
+    absolutePath: string,
+    options?: {
+      readBack?: (observation: Record<string, unknown>) =>
+        "ready" | "denied" | "unknown" | Promise<"ready" | "denied" | "unknown">;
+    },
+  ): Promise<FileSelectionResult>;
   /** Bring this exact window to the front and leave it there. */
   activate(): Promise<Effect>;
   /** macOS only; requires a driver that exposes invoke_menu. */

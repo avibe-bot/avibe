@@ -72,22 +72,59 @@ _PAGE_WORDS = frozenset({
     "no_path", "on_path", "not_ready", "verdict", "spacing", "cap", "quiet_request",
     "quiet_socket", "quiet_frame", "not_ours", "asked", "idle",
 })
-_MAX_PAGE_LENGTH = max(map(len, _PAGE_WORDS)) + len(";hold=1000")
+_PAGE_FIRST_MAX_MS = 60000
+_MAX_PAGE_LENGTH = max(map(len, _PAGE_WORDS)) + len(";hold=1000;first=60000;via=direct;held=1000")
+
+
+def _bounded(text: str, most: int) -> int | None:
+    """A plain decimal from 0 to ``most``, written as Python writes it."""
+    if not (1 <= len(text) <= len(str(most)) and text.isascii() and text.isdecimal()):
+        return None
+    value = int(text)
+    return value if value <= most and str(value) == text else None
+
+
+def _page_fields(fields: list[str]) -> tuple[str, int | None, tuple[int, str, int] | None] | None:
+    """Decode exactly one X-Avibe-Page field: ``word[;hold=ms][;first=ms;via=way;held=ms]``."""
+    if len(fields) != 1 or len(fields[0]) > _MAX_PAGE_LENGTH:
+        return None
+    head, has_first, tail = fields[0].partition(";first=")
+    first = None
+    if has_first:
+        parts = tail.split(";")
+        if len(parts) != 3 or not parts[1].startswith("via=") or not parts[2].startswith("held="):
+            return None
+        ms, via, held = _bounded(parts[0], _PAGE_FIRST_MAX_MS), parts[1][4:], _bounded(parts[2][5:], 1000)
+        if ms is None or held is None or via not in ("direct", "other"):
+            return None
+        first = (ms, via, held)
+    word, has_hold, ms_text = head.partition(";hold=")
+    if word not in _PAGE_WORDS:
+        return None
+    if not has_hold:
+        return word, None, first
+    hold = _bounded(ms_text, 1000)
+    return None if hold is None else (word, hold, first)
 
 
 def page_sample(fields: list[str]) -> tuple[str, int | None] | None:
-    """Decode exactly one X-Avibe-Page field; a bad hold invalidates its word too."""
-    if len(fields) != 1 or len(fields[0]) > _MAX_PAGE_LENGTH:
-        return None
-    word, sep, ms = fields[0].partition(";hold=")
-    if word not in _PAGE_WORDS:
-        return None
-    if not sep:
-        return word, None
-    if not (1 <= len(ms) <= 4 and ms.isascii() and ms.isdecimal()):
-        return None
-    hold = int(ms)
-    return (word, hold) if hold <= 1000 and str(hold) == ms else None
+    """The word and the optional hold of one X-Avibe-Page field; any bad part invalidates all of it."""
+    decoded = _page_fields(fields)
+    return None if decoded is None else decoded[:2]
+
+
+def page_first(fields: list[str]) -> tuple[int, str, int] | None:
+    """A return's first answer, where the field says it: milliseconds, the way, the hold before it."""
+    decoded = _page_fields(fields)
+    return None if decoded is None else decoded[2]
+
+
+def log_page_first(first: tuple[int, str, int]) -> None:
+    """One line for a return's first answer of any kind, as the page measured it.
+
+    Only a page that holds its requests on a return says it: the phone App's.
+    """
+    logger.info("direct page return first_ms=%d via=%s held_ms=%d", *first)
 
 
 @dataclass(slots=True)

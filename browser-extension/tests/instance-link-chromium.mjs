@@ -102,6 +102,14 @@ async function verifyLink() {
     return popup;
   }
   let popup = await openPopup();
+  // "Done" closes its own window, sometimes before the click has reported back. What counts is that the window closes.
+  async function finish() {
+    const closed = popup.waitForEvent('close');
+    const clicked = popup.getByRole('button', { name: 'Done', exact: true }).click().catch((error) => error);
+    await closed.catch(async (error) => { throw await clicked ?? error; });
+    await clicked;
+    popup = await openPopup();
+  }
   await popup.getByRole('button', { name: 'Sign in to Avibe' }).click();
   await expect(popup.getByText('Local café')).toBeVisible();
   assert.equal((await control()).gets, 0, 'Directory browsing must not connect without confirmation');
@@ -119,10 +127,14 @@ async function verifyLink() {
         (target) => target.type === 'service_worker' && target.url === worker.url(),
       );
       assert.ok(active, 'The extension service worker was not running');
-      assert.equal((await session.send('Target.closeTarget', { targetId: active.targetId })).success, true);
-      await expect.poll(async () => (await session.send('Target.getTargets')).targetInfos.some(
+      const running = async () => (await session.send('Target.getTargets')).targetInfos.some(
         ({ targetId }) => targetId === active.targetId,
-      )).toBe(false);
+      );
+      // An event that is already on its way can start it again at once under the same id. Then it is stopped again, until it is seen gone.
+      await expect(async () => {
+        if (await running()) await session.send('Target.closeTarget', { targetId: active.targetId });
+        await expect.poll(running, { timeout: 1_500 }).toBe(false);
+      }).toPass({ timeout: 15_000 });
     } finally { await session.detach(); }
   }
   async function duringRestore(action) {
@@ -154,10 +166,7 @@ async function verifyLink() {
     assert.equal((await control()).active.length, 0);
     if (clearsFailure) await expect(actionFailed()).toHaveCount(0);
     await capture?.();
-    const closed = popup.waitForEvent('close');
-    await popup.getByRole('button', { name: 'Done', exact: true }).click();
-    await closed;
-    popup = await openPopup();
+    await finish();
   }
   async function snapshot(hold) {
     return control({ snapshot: hold });
@@ -308,10 +317,7 @@ async function verifyLink() {
   await popup.reload();
   await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
   assert.equal((await control()).local_gets, startupStream, 'Service worker suspension must keep the existing instance stream');
-  const endedPopup = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Done', exact: true }).click();
-  await endedPopup;
-  popup = await openPopup();
+  await finish();
   const firstHold = await accept();
   if (evidence) await popup.screenshot({ path: join(evidence, 'encrypted-handover.png') });
   if (snapshotMode === '1') {
@@ -442,10 +448,7 @@ async function verifyLink() {
   const archivedHold = await accept(false);
   const replacementOffer = await control({ archive_and_offer: true });
   await expect(popup.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
-  const closedAfterArchive = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Done', exact: true }).click();
-  await closedAfterArchive;
-  popup = await openPopup();
+  await finish();
   const replacementHold = await accept(false);
   assert.notEqual(replacementHold, archivedHold);
   const afterArchive = await control();

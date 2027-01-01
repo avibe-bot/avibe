@@ -205,7 +205,7 @@ describe("a standalone Runtime's own report of an install", () => {
       state: 'paused' as const,
       target_version: '3.2.8-rc.4',
       count: 3,
-      reason: 'insufficient_free_space',
+      reason: 'install_failed',
       next_attempt_at: null,
       required_bytes: 1024 * 1024 * 1024,
       available_bytes: 128 * 1024 * 1024,
@@ -228,13 +228,13 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, idle).status)
       .toEqual({ kind: 'available', version: '3.2.8rc4' });
 
-    // Non-paused states and missing status stay on the ordinary available offer.
+    // A first failure without a known cause, and missing status, stay on the ordinary available offer.
     for (const auto_update_status of [
       undefined,
       null,
       { state: 'ok' as const },
       { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 },
-      { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' },
+      { state: 'retrying' as const, target_version: '3.2.8rc4', count: 2, reason: 'timeout', next_attempt_at: 1800000000 },
     ]) {
       expect(modelFromRuntime({ ...runtime(null), auto_update_status }, idleOn).status)
         .toEqual({ kind: 'available', version: '3.2.8rc4' });
@@ -256,6 +256,74 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, checking: true }).status)
       .toEqual({ kind: 'checking' });
     expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, result: { ok: false, target: '3.2.8rc4' } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+  });
+
+  it.each([
+    ['process_limit', 'process-limit'],
+    ['enospc', 'disk-space'],
+    ['insufficient_free_space', 'disk-space'],
+    ['permission_denied', 'requires-host'],
+    ['network_unreachable', 'network'],
+  ] as const)('names a known cause (%s) after a pressed install, an automatic one, a daily retry and an old pause', (code, reason) => {
+    const on = { ...idle, autoUpdate: true };
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.8rc4', installFailure: code } }).status)
+      .toEqual({ kind: 'update-failed', reason, retry: true });
+
+    const state = code === 'insufficient_free_space' ? 'blocked_by_free_space' as const : 'retrying' as const;
+    const known = { kind: 'update-failed', reason, retry: true, automatic: true };
+    for (const auto_update_status of [
+      { state, target_version: '3.2.8rc4', count: 1, reason: code, next_attempt_at: 1800000000 },
+      { state, target_version: '3.2.8rc4', count: 3, reason: code, next_attempt_at: 1800000000 },
+      { state: 'paused' as const, target_version: '3.2.8rc4', count: 3, reason: code, next_attempt_at: null },
+    ]) {
+      const info = { ...runtime(null), auto_update_status };
+      expect(modelFromRuntime(info, on).status).toEqual(known);
+      // Off, or for a release no longer on offer, it is not this offer's state.
+      expect(modelFromRuntime(info, { ...on, autoUpdate: false }).status).toEqual({ kind: 'available', version: '3.2.8rc4' });
+      expect(modelFromRuntime({ ...info, latest: '3.2.9' }, on).status).toEqual({ kind: 'available', version: '3.2.9' });
+    }
+  });
+
+  it('calls no update paused that is tried again daily, and guesses no cause for an unknown code', () => {
+    const daily = { state: 'retrying' as const, target_version: '3.2.8rc4', count: 3, next_attempt_at: 1800000000 };
+    for (const reason of ['install_failed', 'timeout', 'a_future_code', undefined]) {
+      expect(modelFromRuntime({ ...runtime(null), auto_update_status: { ...daily, reason } }, { ...idle, autoUpdate: true }).status)
+        .toEqual({ kind: 'update-failed', reason: 'install', retry: true, automatic: true });
+    }
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.8rc4', installFailure: 'a_future_code' } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+  });
+
+  it('maps pythonRequirement instead of generic install failure and clears stale state when the target or running version changes', () => {
+    const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
+    const requirement = { current: '3.10', minimum: '3.12', installer: 'posix' as const };
+    const result = { ok: false, target: '3.2.8-rc.4', outcome: failed, pythonRequirement: requirement };
+
+    // Matches the offered target across PEP 440 / SemVer normalization.
+    expect(modelFromRuntime(runtime(null), { ...idle, result }).status)
+      .toEqual({ kind: 'python-version-required', requirement });
+
+    // Yields to checking instead of flashing generic install failure.
+    expect(modelFromRuntime(runtime(null), { ...idle, checking: true, result }).status)
+      .toEqual({ kind: 'checking' });
+
+    // Target change clears the stale requirement cleanly back to available (never falling back to generic Retry).
+    expect(modelFromRuntime({ ...runtime(null), latest: '3.2.9' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.9' });
+
+    // Becoming up to date clears the stale requirement cleanly back to current.
+    expect(modelFromRuntime(
+      { current: '3.2.8rc4', latest: '3.2.8rc4', has_update: false, error: null, install: null },
+      { ...idle, result },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+
+    // Running version changing clears the stale requirement back to available for the new runtime.
+    expect(modelFromRuntime({ ...runtime(null), current: '3.2.8rc3' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+
+    // Absent/null pythonRequirement keeps the unchanged generic install failure with Retry.
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.8rc4', outcome: failed, pythonRequirement: null } }).status)
       .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
   });
 });
@@ -303,6 +371,29 @@ describe('a host-started install on a desktop-managed host', () => {
     }), { ...quiet, installTimedOut: true });
     expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
     expect(model.latest).toBe('3.2.7');
+  });
+
+  it('maps desktop_shell_reconnecting to the dedicated one-line reconnecting reason', () => {
+    const checkReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-1', action: 'check', enabled: null, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(checkReconnecting.status).toEqual({ kind: 'check-failed', reason: 'reconnecting' });
+
+    const settingReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-2', action: 'auto_update', enabled: true, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(settingReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting' });
+
+    const installReconnecting = modelFromDesktopRelay(relay({
+      phase: 'available', latest: '3.2.7', has_update: true,
+    }), { ...quiet, error: 'desktop_shell_reconnecting' });
+    expect(installReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting', retry: true });
   });
 });
 

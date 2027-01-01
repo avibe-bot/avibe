@@ -173,7 +173,7 @@ class PackageFailure:
     target_version: str
     count: int
     reason: str
-    next_attempt_at: int | None  # Unix UTC seconds; None after the last try.
+    next_attempt_at: int | None  # Unix UTC seconds; None only in a legacy pause (due on the next eligible check).
     required_bytes: int | None = None
     available_bytes: int | None = None
     path: str | None = None
@@ -189,8 +189,7 @@ class PackageFailure:
             return None
         if (not isinstance(item.target_version, str) or not isinstance(item.reason, str)
                 or type(item.count) is not int or not 1 <= item.count <= 3
-                or (item.count < 3 and type(item.next_attempt_at) is not int)
-                or (item.count == 3 and item.next_attempt_at is not None)
+                or (type(item.next_attempt_at) is not int and not (item.count == 3 and item.next_attempt_at is None))
                 or (item.path is not None and not isinstance(item.path, str))
                 or any(x is not None and (type(x) is not int or x < 0) for x in (item.required_bytes, item.available_bytes))):
             return None
@@ -555,7 +554,9 @@ class UpdateChecker:
             latest = version_info["latest"]
             current = version_info["current"]
             logger.info(f"Update available: {current} -> {latest}")
-            notify = self.config.notify_admins and self.state.notified_version != latest
+            # Daily retries are silent, even if the original notice was undeliverable.
+            daily = self.state.package_failure is not None and self.state.package_failure.count == 3
+            notify = self.config.notify_admins and self.state.notified_version != latest and not daily
             if not (notify or self.config.auto_update):
                 return
             # A silent release is neither announced nor installed automatically.
@@ -616,8 +617,12 @@ class UpdateChecker:
                 else:
                     failure = self.state.package_failure
                     if failure and failure.target_version == latest and (
-                        failure.next_attempt_at is None or time.time() < failure.next_attempt_at
+                        failure.next_attempt_at is not None and time.time() < failure.next_attempt_at
                     ):
+                        return
+                    # Settings may have changed while checking the release or notifying admins.
+                    self._reload_config()
+                    if not self.config.auto_update or self.config.check_interval_minutes <= 0:
                         return
                     logger.info("System is idle, performing auto-update...")
                     result = await self._perform_update(latest)
@@ -628,14 +633,14 @@ class UpdateChecker:
                         self._reload_config()
                         if not self.config.auto_update:
                             return
-                        count = failure.count + 1 if failure and failure.target_version == latest else 1
+                        count = min(3, failure.count + 1) if failure and failure.target_version == latest else 1
                         reason = result.get("install_failure") or "install_failed"
-                        next_at = int(time.time()) + (2 ** count) * 3600 if count < 3 else None
+                        next_at = int(time.time()) + (2, 4, 24)[count - 1] * 3600
                         self.state.package_failure = PackageFailure(latest, count, reason, next_at,
                                                                     result.get("required_bytes"), result.get("available_bytes"),
                                                                     result.get("path"), cache_hint_eligible=result.get("cache_hint_eligible") is True)
                         await asyncio.to_thread(self.state.save)
-                        logger.warning("Automatic update to %s failed (%d/3): %s; next automatic attempt: %s",
+                        logger.warning("Automatic update to %s failed (backoff stage %d): %s; next automatic attempt: %s",
                                        latest, count, reason, next_at)
                     elif not result.get("restarting"):
                         await self._send_post_update_failure_notification(
@@ -830,11 +835,17 @@ class UpdateChecker:
     def _is_idle(self) -> bool:
         """Check if the system is idle (no active sessions and no recent activity)."""
         # Check for active agent sessions
-        if self._has_active_sessions():
+        if self._has_active_sessions() and not self._waits_for_the_engine():
             logger.debug("Not idle: has active sessions")
             return False
 
         return self._quiet_for_idle_window()
+
+    def _waits_for_the_engine(self) -> bool:
+        """Whether all that runs waits for a Model Hub engine that does not start. A new version may bring one that does."""
+        from core.model_hub_progress import only_waits_for_the_engine, waits_for_the_engine
+
+        return bool(waits_for_the_engine(self.controller)) and only_waits_for_the_engine(self.controller)
 
     def _quiet_for_idle_window(self) -> bool:
         """Check that no message has arrived within ``idle_minutes``."""
@@ -1396,7 +1407,12 @@ class UpdateChecker:
                     logger.warning("Upgrade completed without restart; manual restart required")
                 return result
             else:
-                logger.error("Upgrade failed: %s", result.get("install_failure") or result["message"])
+                reason = result.get("install_failure")
+                # This diagnostic contains just the required and current Python
+                # versions. Other installer details may include private paths.
+                if reason == "python_version":
+                    reason = result["message"]
+                logger.error("Upgrade failed: %s", reason or result["message"])
                 if result.get("output"):
                     logger.error(f"Output: {result['output']}")
                 self._remove_update_marker()

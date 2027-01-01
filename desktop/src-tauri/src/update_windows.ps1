@@ -2,6 +2,14 @@
 # Only the app installation directory is copied/swapped; user/Runtime data is outside it.
 param([string]$Request)
 $ErrorActionPreference = 'Stop'
+# Preload Windows PowerShell's own core modules by $PSHOME path to avoid slow
+# command-discovery scans on machines with many modules. A failed preload is
+# non-fatal so updates and rollbacks still fall back to normal module resolution.
+foreach ($avibePsModule in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security')) {
+    try {
+        Import-Module -Name "$PSHOME\Modules\$avibePsModule\$avibePsModule.psd1"
+    } catch { }
+}
 
 function ConvertFrom-AvibeVerbatimPath([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return $Path }
@@ -167,8 +175,7 @@ function Test-AvibeRollbackTree(
     [string]$TreeDir,
     [string]$ExeName,
     [string]$ExpectedVersion,
-    [string]$ExpectedRuntimeId,
-    [bool]$RequireDriver
+    [string]$ExpectedRuntimeId
 ) {
     if (-not (Test-AvibeRealDirectory $TreeDir)) { throw 'Rollback tree is not a real directory' }
     if ($ExpectedRuntimeId -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid expected runtime identity' }
@@ -184,7 +191,27 @@ function Test-AvibeRollbackTree(
     if ([IO.Directory]::Exists($cuDir) -or [IO.File]::Exists($cuDir)) {
         if (-not (Test-AvibeRealDirectory $cuDir)) { throw 'Rollback computer-use directory is not real' }
     }
-    if ($RequireDriver -or [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)) {
+    # Computer Use is optional (e.g. antivirus removed it before update): absence
+    # never blocks rollback, while any entry present at cua-driver.exe must be signed.
+    $cuDriverPresent = [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)
+    if (-not $cuDriverPresent) {
+        try {
+            $null = [IO.File]::GetAttributes($cuDriver)
+            $cuDriverPresent = $true
+        } catch {
+            $ex = $_.Exception
+            $notFound = $false
+            while ($null -ne $ex) {
+                if ($ex -is [IO.FileNotFoundException] -or $ex -is [IO.DirectoryNotFoundException]) {
+                    $notFound = $true
+                    break
+                }
+                $ex = $ex.InnerException
+            }
+            if (-not $notFound) { throw }
+        }
+    }
+    if ($cuDriverPresent) {
         Test-AvibeAuthenticode $cuDriver
     }
     $rtDir = Join-Path $TreeDir 'runtime'
@@ -768,10 +795,9 @@ function Invoke-AvibeRollback($requestData) {
         if ([IO.Path]::GetDirectoryName($backup).TrimEnd('\') -ine $parent.TrimEnd('\')) {
             throw 'Rollback backup must reside beside the installation directory'
         }
-        $requireDriver = [IO.File]::Exists((Join-Path $requestData.directory 'computer-use\cua-driver.exe'))
         # Check 1 (before ready): verify running binary + backup tree fail-closed.
         Test-AvibeAuthenticode $requestData.executable
-        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId
         $probe = Join-Path $parent ('.avibe-rb-' + [Guid]::NewGuid().ToString() + '.probe')
         [IO.File]::WriteAllText($probe, '')
         Remove-Item -LiteralPath $probe
@@ -782,12 +808,12 @@ function Invoke-AvibeRollback($requestData) {
         if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory changed before swap' }
         if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory changed before swap' }
         Test-AvibeAuthenticode $requestData.executable
-        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId
         $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
         Invoke-AvibeSwapDirectory $requestData.directory $backup $displacedDir
         $swapped = $true
         # Check 3 (after swap, immediately before start): verify the installed restored tree before launching it.
-        Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId $requireDriver
+        Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId
         Start-Process -FilePath $requestData.executable
     } catch {
         $failure = $_

@@ -265,6 +265,9 @@ async def _silent(*_: Any, **__: Any) -> None:
     """A side turn's emit: it shows nothing (C-10 section 7)."""
 
 
+#: Below this much read for one request a model's own ``condense`` changes nothing: the system prompt, a checkpoint and the
+#: kept tail come to about as much.
+CONDENSE_FLOOR = 60_000
 #: The fresh hops a run resolves to answer refusals before any output (``vibey-hosted-tools.md`` §3.5).
 MAX_REFUSAL_RESOLVES = 2
 
@@ -397,6 +400,10 @@ class _Ladder:
     compacted: bool = False
     summary_failed: bool = False
     rolls: int = 0
+    #: Whether the checkpoint that skips the older part was tried. It is the last before a drop, once per request.
+    trimmed: bool = False
+    #: Our count of a roll the provider refused as too long: the trimmed checkpoint reads at most half its history.
+    refused_roll: int | None = None
     batch_halvings: int = 0
     #: The provider refused the request as overflow: the next stage takes a ladder step whatever it measures.
     refused: bool = False
@@ -531,6 +538,7 @@ class Agent:
         #: The last row of the last request the model began to answer. Later inputs it has not read.
         self.read_through: int | None = None
         self._check_for_work = False
+        self._condense = False
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -613,6 +621,17 @@ class Agent:
             self._steers.clear()
             self._follow_ups.clear()
             return pending
+
+    def condense(self) -> bool:
+        """The model itself asks for a checkpoint: before its next request in this run, as at the threshold.
+        False while there is too little behind it for a checkpoint to make anything smaller."""
+        used = next((a.message.usage for a in reversed(self._attempts) if a.purpose == "conversation" and a.message and a.message.usage), None)
+        if not self._running or used is None:
+            return False
+        if used.input_tokens + used.cache_read_tokens + used.cache_write_tokens < CONDENSE_FLOOR:
+            return False
+        self._condense = True
+        return True
 
     def abort(self, reason: str = "aborted") -> None:
         if self._running:
@@ -970,6 +989,7 @@ class Agent:
                 self._carry_projection = runtime.carry_projection
                 self._checkpoint_lengths = runtime.checkpoint_lengths
                 self._check_for_work = bool(self.context and self.context.checkpoint_store)
+                self._condense = False
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)
                 if self.context is not None:
@@ -2479,7 +2499,7 @@ class Agent:
             return "clear_tool_results"
         if self._cooling:
             return None if plan.can_fit else "context_relief"
-        if (plan.est >= plan.threshold or plan.over_image_guardrail) and not ladder.compacted and not self._stopped:
+        if (plan.est >= plan.threshold or plan.over_image_guardrail or self._condense) and not ladder.compacted and not self._stopped:
             if self._normal_cut(view, plan, image_sizes=image_sizes) is not None:
                 return "checkpoint"
         if plan.fits or ((ladder.summary_failed or self._stopped) and plan.can_fit):
@@ -2548,12 +2568,25 @@ class Agent:
             self._check_for_work = False
             pending = await self._pending_checkpoint(system, request, selected, view, plan)
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
+        wished = self._condense and transition == "checkpoint" and plan.est < plan.threshold and not plan.over_image_guardrail
+        if transition != "clear_tool_results":
+            self._condense = False  # Asked for once.
         if transition is None and pending is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
         # the live effect path. Dry preparation stops at the decision above.
         if transition != "clear_tool_results":
             await self._prefetch_typed(view)
+        if wished:
+            # Nothing is full, so if it fails the request goes out as it is: no smaller try, no drop. And nothing of it
+            # counts against the checkpoint that comes when something is: not this run's bound, not the length of a
+            # reply, no work saved for a later run to take up.
+            ladder.compacted = True
+            turn = self._checkpoint_turn(request, selected, view, plan, self._normal_cut(view, plan), mode="normal", reason="threshold")
+            turn, before = replace(turn, length_key=None, freeze=None), self._unproductive
+            done = self.side_turn_fits(turn, selected, system=system) and (await self._checkpoint(system, selected, turn, emit)).ok
+            self._unproductive = before
+            return done
         if not plan.can_fit:
             _, minimal = await self._minimal(system, selected, request, view, plan, carry=False)
             if not minimal.can_fit:
@@ -2585,12 +2618,15 @@ class Agent:
                 return True  # recompose, with the resume check already spent and the ladder untouched
             ladder.compacted = True
             if not normal:
-                ladder.rolls = MAX_ROLLS if pending.skip_units else 1
+                # A roll refused for its size is followed by the trimmed checkpoint alone, as in ``_shrink``.
+                ladder.rolls, ladder.trimmed = MAX_ROLLS if pending.skip_units or outcome.overflow else 1, bool(pending.skip_units)
+                if outcome.overflow:
+                    ladder.refused_roll = self._roll_size(system, selected, pending, view)
             if outcome.ok:
                 return True
             if probing and not outcome.overflow and plan.can_fit and not refused:
                 return False  # an optional output probe says nothing about a smaller summary
-            ladder.summary_failed = not (normal and outcome.overflow)
+            ladder.summary_failed = not outcome.overflow or ladder.trimmed
             if ladder.summary_failed and plan.can_fit and not refused:
                 return False
             return await self._shrink(
@@ -2768,17 +2804,6 @@ class Agent:
                 if not ladder.summary_failed:
                     retry_cut = cut
                 continue
-            if not stopped and retry_cut is not None and not ladder.rolls:
-                # The provider may count far more than we estimated. Retry once on recent whole
-                # units, keeping the normal verbatim tail and all the Turn's inputs in the fold.
-                recent = self._recent_checkpoint(system, selected, request, view, plan, retry_cut)
-                if recent is not None:
-                    ladder.rolls = MAX_ROLLS
-                    outcome = await self._checkpoint(system, selected, recent, emit)
-                    if outcome.ok:
-                        return True
-                    ladder.summary_failed = True
-                    continue
             if not stopped and not ladder.summary_failed and ladder.rolls < MAX_ROLLS:
                 def rolling(cut: int) -> SideTurn:
                     return self._checkpoint_turn(request, selected, view, plan, cut, mode="rolling", reason="overflow")
@@ -2793,10 +2818,29 @@ class Agent:
                     ladder.rolls = MAX_ROLLS
                     continue
                 ladder.rolls += 1
-                outcome = await self._checkpoint(system, selected, rolling(cut), emit)
+                turn = rolling(cut)
+                outcome = await self._checkpoint(system, selected, turn, emit)
                 if outcome.ok:
                     return True
-                ladder.summary_failed = True
+                if outcome.overflow:  # the provider counts more than twice what we do
+                    ladder.rolls, ladder.refused_roll = MAX_ROLLS, self._roll_size(system, selected, turn, view)
+                else:
+                    ladder.summary_failed = True
+                continue
+            if not ladder.trimmed and not ladder.summary_failed and (not stopped or ladder.refused_roll is not None):
+                # Only now a checkpoint that leaves messages out, and says which: a roll loses nothing, a drop more.
+                if not refused and retry_cut is None and plan.can_fit:
+                    return False
+                ladder.trimmed = True
+                cut = self._normal_cut(view, plan, image_sizes=image_sizes)
+                recent = None if cut is None else self._recent_checkpoint(
+                    system, selected, request, view, plan, cut, refused_roll=ladder.refused_roll,
+                )
+                if recent is not None:
+                    outcome = await self._checkpoint(system, selected, recent, emit)
+                    if outcome.ok:
+                        return True
+                    ladder.summary_failed = True
                 continue
             if await self._reduce_context(
                 system, selected, request, view, plan, emit, refused=ladder if refused else None,
@@ -3009,13 +3053,17 @@ class Agent:
         )
         return _Outcome(True)
 
+    def _roll_size(self, system: str, selected: ModelSelection, turn: SideTurn, view: ContextView) -> int:
+        """Our count of the first request of ``turn``, with no usage anchor."""
+        return self._side_request(system, selected, turn, view, (), None)[2].est
+
     def _recent_checkpoint(
-        self, system: str, selected: ModelSelection, request: ModelRequest, view: ContextView, plan: Budget, cut: int
+        self, system: str, selected: ModelSelection, request: ModelRequest, view: ContextView, plan: Budget, cut: int,
+        *, refused_roll: int | None = None,
     ) -> Optional[SideTurn]:
         """Keep at most the recent half. Measure fixed costs first, without an anchor from the omitted prefix."""
         skip = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned)
-        # If nothing between the omission and the verbatim tail could be summarized, use the
-        # prefix roll instead: it can still preserve those earlier messages without loss.
+        # Nothing between the omission and the verbatim tail could be summarized.
         if skip is None or skip >= cut:
             return None
         turn = self._checkpoint_turn(request, selected, view, plan, cut, mode="rolling", reason="overflow", skip_units=skip)
@@ -3023,6 +3071,8 @@ class Agent:
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
         # Select history against the ordinary reserve, not the bonus space an empty view would offer.
         room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
+        if refused_roll is not None:
+            room = min(room, (refused_roll - fixed.est) // 2)
         # Keep the earliest whole batch that fits, even mid-Turn. Only a response without a
         # preceding checkpoint needs room for a user message before it.
         reserve = message_tokens(_TRIM_NOTICE, extra=fixed.extra)
@@ -3036,7 +3086,7 @@ class Agent:
                 start = i
         if start >= cut:
             return None
-        return replace(turn, skip_units=start, freeze=replace(turn.freeze, skip=start) if turn.freeze else None)
+        return self._checkpoint_turn(request, selected, view, plan, cut, mode="rolling", reason="overflow", skip_units=start)
 
     def _return_boundary(self) -> str | None:
         return next((row.row_id for row in reversed(self._rows) if row.kind == "context_return"), None)
@@ -3182,6 +3232,7 @@ class Agent:
                 mind_shown=shown,
                 memo=fit_memo(memo.select(checked), memo_budget(window)),
                 skills=skills,
+                skipped=skip_units,
             )
             (row,) = await self._commit_context([("compaction", payload)])
             return Folded(row)
@@ -3902,6 +3953,7 @@ class Agent:
         memo: Sequence[MemoItem] = (),
         turn_inputs: set[int] | None = None,
         skills: Sequence[CarriedSkill] = (),
+        skipped: int = 0,
     ) -> tuple[dict[str, Any], ContextView]:
         """The checkpoint row for ``cut`` (section 7), uncommitted, and the context it would leave.
 
@@ -3928,6 +3980,7 @@ class Agent:
             mind_shown=mind_shown,
             memo=memo,
             skills=skills,
+            skipped=skipped,
         )
         seq = max((row.context_seq for row in self._rows), default=0) + 1
         if self._carry_projection:

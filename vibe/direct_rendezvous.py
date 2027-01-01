@@ -20,7 +20,9 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
@@ -265,6 +267,9 @@ _RETURN_WORDS = {
     "backend": ("public", "direct", "none"),
     "result": ("direct", "other_only", "idle", "unknown"),
 }
+# Optional: what kept a path that had become usable from being preferred at
+# that moment. A row without it, or with another word, is logged without it.
+_RETURN_LACKS = ("probation", "account", "listener", "route", "other")
 
 
 def _return_fields(row: Any) -> dict[str, int | str] | None:
@@ -286,6 +291,8 @@ def _return_fields(row: Any) -> dict[str, int | str] | None:
         fields[key] = max(-1, min(value, 600000))
     app = row.get("app")
     fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
+    lack = row.get("lack")
+    fields["lack"] = f" lack={lack}" if isinstance(lack, str) and lack in _RETURN_LACKS else ""
     return fields
 
 
@@ -305,7 +312,7 @@ def log_returns(entries: Any) -> None:
             "direct return age_s=%(age_s)d bg=%(bg)s off_ms=%(off_ms)d bind_ms=%(bind_ms)d on_ms=%(on_ms)d"
             " select_ms=%(select_ms)d usable_ms=%(usable_ms)d pref_ms=%(pref_ms)d release_ms=%(release_ms)d"
             " reason=%(reason)s old_public=%(old_public)d connect_ms=%(connect_ms)d backend=%(backend)s"
-            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios",
+            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios%(lack)s",
             fields,
         )
     if dropped:
@@ -453,6 +460,78 @@ def log_dial_faults(entries: Any) -> None:
         seen.add((word, source))
     for row in entries:
         logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
+
+
+# Why a rendezvous request of the iPhone App ended without an accepted answer,
+# by one fixed word each, and what stood at that moment: which wait follows on
+# the phone depends on both.
+_REQUEST_FAULT_WORDS = (
+    "page_not_ready",  # the page was not there to ask through: nothing was asked
+    "refused_401",     # the instance asked for a sign-in
+    "refused_403",
+    "refused",         # any other answer that was not 200
+    "controlled",      # a service worker controlled the page
+    "failed",          # the network, the page's deadline, a redirect, an answer too large
+    "timed_out",       # the App's own bound passed
+    "cancelled",       # broken off: the App left, or another request replaced it
+    "stale",
+    "rejected",        # an answer came and the App did not accept it
+    "other",
+)
+_REQUEST_FAULT_STANDING = ("path", "dial", "none")
+
+
+def log_request_faults(entries: Any) -> None:
+    """Log the App's count of rendezvous requests that ended without an accepted answer.
+
+    ``request_faults`` is 1 to 8 rows of exactly ``word``, ``with`` and
+    ``count``; a pair of word and what stood may appear once. No address, key
+    or time. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    seen: set[tuple[str, str]] = set()
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {"word", "with", "count"}:
+            return
+        word, standing, count = row["word"], row["with"], row["count"]
+        if (not isinstance(word, str) or word not in _REQUEST_FAULT_WORDS
+                or not isinstance(standing, str) or standing not in _REQUEST_FAULT_STANDING
+                or type(count) is not int or not 1 <= count < 2**31 or (word, standing) in seen):
+            return
+        seen.add((word, standing))
+    for row in entries:
+        logger.info("direct rendezvous request_fault word=%s with=%s count=%d client=ios", row["word"], row["with"], row["count"])
+
+
+_MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
+# `ahead`: the path began to carry reads before the yes of that stay had come.
+_MEMORY_RETURN_WORDS = ("yes", "answer", "ahead")
+
+
+def log_memory_returns(entries: Any) -> None:
+    """Log what the iPhone App's returns on a path from memory consisted of.
+
+    ``memory_returns`` is 1 to 8 rows of exactly ``asked_ms``, ``answered_ms``,
+    ``dialled_ms``, ``carried_ms`` and ``word``: milliseconds from the dial to
+    the public name's question asked and answered, the dial through and the
+    first carrying (-1 where that did not happen), and on whose word the path
+    began to carry. Numbers and one fixed word; no address, key or time of
+    day. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {*_MEMORY_RETURN_MS, "word"}:
+            return
+        if (not isinstance(row["word"], str) or row["word"] not in _MEMORY_RETURN_WORDS
+                or any(type(row[key]) is not int or not -1 <= row[key] <= 600000 for key in _MEMORY_RETURN_MS)):
+            return
+    for row in entries:
+        logger.info(
+            "direct rendezvous return_from_memory asked_ms=%(asked_ms)d answered_ms=%(answered_ms)d"
+            " dialled_ms=%(dialled_ms)d carried_ms=%(carried_ms)d word=%(word)s client=ios", row,
+        )
 
 
 def log_path_guard(entries: Any) -> None:
@@ -606,6 +685,16 @@ PUBLIC_TRIAL = "public-trial-v1"
 PUBLIC_TRIAL_RELAYS = frozenset(f"https://{region}-1.relay.n0.iroh.link./" for region in ("use1", "usw1", "euc1", "aps1"))
 
 AdmissionListener = Callable[[str, int, int], None]
+# A route's template as the code declares it (``/api/sessions/{session_id}/read``), or one fixed word.
+_ROUTE_NAME = re.compile(r"[A-Za-z0-9_/{}.:\-]{1,120}")
+# The App's own request, made from inside its WebView: the page's hold does not hold it.
+RENDEZVOUS_ROUTE = "/api/direct/rendezvous"
+
+
+def log_first_write_answer(named: str, status: Any, after_ms: int) -> None:
+    """One line for how the instance answered a link's first write: the status and nothing of the answer."""
+    code = status if type(status) is int and 100 <= status <= 599 else 0
+    logger.info("direct first_write answered status=%d after_ms=%d%s", code, max(0, min(after_ms, 600000)), named)
 # V2 observers refresh unchanged paths at least every five seconds.
 _PATH_MAX_AGE = 10.0
 
@@ -650,6 +739,106 @@ def key_limited_ttl(retire_at: float | None, ttl: int) -> int:
     return ttl if retire_at is None else max(0, min(ttl, int(retire_at - suspend_elapsed())))
 
 
+@dataclass
+class _PeerHistory:
+    offered: int | None = None
+    closed: int | None = None
+    yes: int | None = None
+    forgotten_links: int = 0
+
+
+@dataclass
+class _Link:
+    opened: int
+    kind: str
+    asked_ms: int
+    word: tuple[str, int] | None
+    written: bool = False
+
+
+class _FirstWrites:
+    """Web-process observations only, under the rendezvous lock. Times are monotonic ns."""
+
+    def __init__(self) -> None:
+        self.history: OrderedDict[str, _PeerHistory] = OrderedDict()
+        self.links: OrderedDict[tuple[str, int], _Link] = OrderedDict()
+        self.last_lost_offer: int | None = None
+
+    def peer(self, peer: str) -> _PeerHistory:
+        history = self.history.setdefault(peer, _PeerHistory())
+        self.history.move_to_end(peer)
+        if len(self.history) > _MAX_ADMISSIONS:
+            _, lost = self.history.popitem(last=False)
+            if lost.offered is not None:
+                self.last_lost_offer = max(self.last_lost_offer or 0, lost.offered)
+        return history
+
+    def path(self, peer: str, ordinal: int, phase: str) -> None:
+        key = (peer, ordinal)
+        if phase == "close":
+            history = self.peer(peer)
+            if self.links.pop(key, None) is None and history.forgotten_links:
+                history.forgotten_links -= 1
+            history.closed, history.yes = monotonic_ns(), None
+        elif phase == "open" and key not in self.links:
+            history = self.peer(peer)
+            now = monotonic_ns()
+            # Without a previous close, use the ordinary offer lifetime. Never
+            # turn an evicted, possibly recent offer into evidence of memory.
+            since = history.closed if history.closed is not None else now - RENDEZVOUS_TTL_SECONDS * 1_000_000_000
+            offered = history.offered
+            kind = "asked" if offered is not None and offered >= since else "memory"
+            if offered is None and self.last_lost_offer is not None and self.last_lost_offer >= since:
+                kind = "unknown"
+            asked_ms = -1 if offered is None else (now - offered) // 1_000_000
+            word = ("yes", history.yes) if history.yes is not None else None
+            self.links[key] = _Link(now, kind, asked_ms, word)
+            if len(self.links) > 64:  # sidecar connection limit
+                (old_peer, _), _ = self.links.popitem(last=False)
+                self.peer(old_peer).forgotten_links += 1
+
+    def clear_paths(self) -> None:
+        self.links.clear()
+        for history in self.history.values():
+            history.closed = history.yes = None
+            history.forgotten_links = 0
+
+    def offered(self, peer: str, *, direct_ingress: bool) -> None:
+        now = monotonic_ns()
+        self.peer(peer).offered = now
+        if not direct_ingress:
+            for (owner, _), link in self.links.items():
+                if owner == peer and link.word is None:
+                    link.word = ("answer", now)
+
+    def confirmed(self) -> None:
+        now = monotonic_ns()
+        for history in self.history.values():
+            if history.closed is not None and history.yes is None:
+                history.yes = now
+        for link in self.links.values():
+            if link.word is None:
+                link.word = ("yes", now)
+
+    def take(self, peer: str) -> tuple[str, int, int, str, int, str] | None:
+        # The stream names a peer, not an ordinal. Consume all candidates
+        # together so no later write can be mistaken for their first.
+        links = [link for (owner, _), link in self.links.items() if owner == peer]
+        if not links or all(link.written for link in links):
+            return None
+        for link in links:
+            link.written = True
+        history = self.history.get(peer)
+        if len(links) != 1 or (history and history.forgotten_links) or links[0].kind == "unknown":
+            return "unknown", -1, -1, "none", -1, "na"
+        link = links[0]
+        now = monotonic_ns()
+        word, at = link.word or ("none", None)
+        word_ms = -1 if at is None else (now - at) // 1_000_000
+        before = "na" if link.kind == "asked" else "yes" if at is None else "no"
+        return link.kind, (now - link.opened) // 1_000_000, link.asked_ms, word, word_ms, before
+
+
 class DirectRendezvous:
     """The published endpoint and the client endpoints admitted to dial it.
 
@@ -673,6 +862,7 @@ class DirectRendezvous:
         self._retire_at: float | None = None
         self._candidates: tuple[dict[str, str], ...] = ()
         self._unavailable_reason = "not_running"
+        self._first_writes = _FirstWrites()
         # client endpoint ID -> (subject, admitted_until), oldest first.
         self._admissions: dict[str, _Admission] = {}
         # client endpoint ID -> the session that keeps it admitted, oldest first.
@@ -740,6 +930,7 @@ class DirectRendezvous:
                     for key in self._admissions:
                         self._admission_listener(key, 0, 0)
                 self._admissions.clear()
+                self._first_writes = _FirstWrites()
                 self._lasting.clear()
                 self._asked.clear()
                 # Never renew a route across a break in admission authority.
@@ -766,6 +957,7 @@ class DirectRendezvous:
         session: tuple[str, str] | None = None,
         session_kind: str | None = None,
         lasting: Mapping[str, Any] | None = None,
+        direct_ingress: bool = False,
     ) -> dict[str, Any]:
         """Describe the endpoint to one authenticated session and admit its client.
 
@@ -778,6 +970,8 @@ class DirectRendezvous:
         with self._lock:
             response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
             if response["status"] == "ready":
+                with suppress(Exception):  # Observations must not cost a ready answer.
+                    self._first_writes.offered(client_endpoint_id, direct_ingress=direct_ingress)
                 if self._name_lasting(client_endpoint_id, subject, session, session_kind, lasting):
                     response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
@@ -923,6 +1117,10 @@ class DirectRendezvous:
             while len(self._lasting) >= _MAX_LASTING:
                 del self._lasting[next(iter(self._lasting))]
             self._lasting[peer] = asked
+            total = len(self._lasting)
+        # Until now only the end of a lasting admission left a line, so a log
+        # could not say whether one had ever been given. A count, no key.
+        logger.info("direct lasting admissions given=1 total=%d", total)
 
     def allow_lasting(self, allowed: bool, *, publisher: object | None = None) -> None:
         """The server's word on lasting admission as a whole; off ends every one of them."""
@@ -1024,10 +1222,43 @@ class DirectRendezvous:
         with self._lock:
             return key_limited_ttl(self._retire_at, ttl) if self._endpoint and publisher is self._publisher else 0
 
+    def note_public_yes(self) -> None:
+        with self._lock:
+            self._first_writes.confirmed()
+
+    def note_write(self, peer: str, client: str, route: Callable[[], str] | None = None) -> str | None:
+        """Log a link's first write. ``route`` names the request, asked only for that one.
+
+        It is called after the lock is given back: under the lock nothing but memory.
+        Its answer is logged only as a route's own fixed template, never an address or a value,
+        and with it whether the request was the App's own rendezvous request. Returns what was
+        logged behind the line (for the line of its answer), or None when this was no first write.
+        """
+        with self._lock:
+            sample = self._first_writes.take(peer)
+        if sample is None:
+            return None
+        name = ""
+        if route is not None:
+            try:
+                found = route()
+            except Exception:
+                found = "other"
+            if not isinstance(found, str) or not _ROUTE_NAME.fullmatch(found):
+                found = "other"
+            name = f" route={found} rendezvous={'yes' if found == RENDEZVOUS_ROUTE else 'no'}"
+        logger.info(
+            "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
+            "word=%s word_before_write_ms=%d before_yes=%s%s",
+            client if client in ("ios", "desktop") else "web", *sample, name,
+        )
+        return name
+
     def clear_paths(self, *, publisher: object | None = None) -> None:
         with self._lock:
             if publisher is not self._publisher:
                 return
+            self._first_writes.clear_paths()
             for admission in self._admissions.values():
                 admission.connections.clear()
 
@@ -1037,6 +1268,9 @@ class DirectRendezvous:
         with self._lock:
             if publisher is not self._publisher:
                 return "unknown"
+            # The transport peer and ordinal do not require a session label.
+            with suppress(Exception):
+                self._first_writes.path(peer, ordinal, phase)
             admission = self._admissions.get(peer)
             if (not admission or not admission.session or not epoch or admission.epoch != epoch
                     or admission.until <= self._clock() or not key_limited_ttl(self._retire_at, 1)):

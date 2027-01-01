@@ -446,6 +446,14 @@ def _has_caller() -> bool:
     return caller_context_from_env() is not None
 
 
+def _nameless() -> bool:
+    """OpenCode runs this for Avibe and did not say for which chat: one before 1.1.50 cannot, and it does not for a helper of its
+    own. Taken for a terminal, the words would stand in the chat as the user's, and come back to the Agent as an order of his."""
+    from core.caller_context import OPENCODE_CONTEXT_ENV
+
+    return bool(os.environ.get(OPENCODE_CONTEXT_ENV)) and not _has_caller()
+
+
 def _nobody_there() -> int:
     """The command of an Agent runs on while Avibe stops and starts. In a terminal the service is simply not running."""
     from core.words_of_a_command import NOBODY_THERE
@@ -1252,6 +1260,8 @@ def cmd_retired_room(args: argparse.Namespace) -> int:
 def cmd_send(args: argparse.Namespace) -> int:
     token = _JSON_OUTPUT.set(bool(getattr(args, "json", False)))
     try:
+        if _nameless():
+            return _error("Not sent: OpenCode did not tell this command which chat it runs for, so it can write to nobody. Put what you have to say into your final message.")
         if args.done or (args.edit and args.todo is not None):
             return _change_todo(args)
         if args.react is not None or args.edit or args.withdraw:

@@ -3145,6 +3145,9 @@ private final class Harness {
     let websiteDataStore: AccountWebsiteDataStore
     let account = StandInAccountTransport()
     let transport = StandInDirectTransport()
+    /// The page gives its word with every `direct.status` call that it
+    /// holds its writes (`direct` version 4).
+    var saysWritesHeld = false
     let publicOrigin = StandInPublicOrigin()
     private let stores = InMemoryAccountStores()
     private let notifications = NotificationCenter()
@@ -3279,6 +3282,10 @@ private final class Harness {
     /// when it is held.
     func requestStatus(_ instanceID: String) -> Recorder<DirectPathStatus?> {
         let replies = Recorder<DirectPathStatus?>()
+        if saysWritesHeld {
+            // As the bridge does: the word is noted before the call.
+            controller.pageWrites(held: true, for: origin(instanceID))
+        }
         controller.status(for: origin(instanceID)) { replies.record($0) }
         return replies
     }
@@ -3738,6 +3745,32 @@ final class StandInDirectTransport: DirectTransporting, @unchecked Sendable {
     @MainActor
     func pathDidFail(for tag: DirectStreamTag) {
         failedTags.append(tag)
+    }
+
+    /// Whether the stand-in says its usable path reads ahead of the yes,
+    /// how often the controller began and ended that, and what the stand-in
+    /// does when it is begun (the transport reports the path usable there).
+    @MainActor var readsAheadNow = false
+    @MainActor private(set) var readAheadBegun = 0
+    @MainActor private(set) var readAheadEnded = 0
+    @MainActor var onBeginReadingAhead: (@MainActor () -> Void)?
+
+    @MainActor
+    var readsAhead: Bool {
+        readsAheadNow
+    }
+
+    @MainActor
+    func beginReadingAhead() {
+        readAheadBegun += 1
+        readsAheadNow = true
+        onBeginReadingAhead?()
+    }
+
+    @MainActor
+    func endReadingAhead() {
+        readAheadEnded += 1
+        readsAheadNow = false
     }
 
     /// How often the controller asked for a probe of a waiting path.
@@ -5953,5 +5986,142 @@ extension DirectPathControllerTests {
         XCTAssertEqual(bindRec["reason"] as? String, "bind")
         XCTAssertEqual(bindRec["release_ms"] as? Int, 60)
         XCTAssertEqual(bindRec["on_ms"] as? Int, -1, "strict host never writes failover ON")
+    }
+}
+
+extension DirectPathControllerTests {
+    // MARK: Reading ahead of the yes
+
+    /// A warm automatic return whose `direct.status` read is held past the
+    /// re-bind, 200 ms into its second. `holding`: the page said with its
+    /// calls that it holds its writes.
+    @MainActor
+    private func returnWithAHeldRead(
+        holding: Bool
+    ) async throws -> (harness: Harness, held: Recorder<DirectPathStatus?>, target: DirectTarget) {
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        // A word of the stay before says nothing of this return: it is
+        // given again with the return's own read, or not at all.
+        harness.controller.pageWrites(held: true, for: harness.origin("instance-1"))
+        harness.saysWritesHeld = holding
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let (held, target) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 200)
+        XCTAssertEqual(held.values, [])
+        let transport = harness.transport
+        transport.onBeginReadingAhead = { [unowned transport] in
+            transport.currentPath = .ipv4
+            transport.report(.usable(generation: "g2"), for: target)
+        }
+        return (harness, held, target)
+    }
+
+    /// A path from memory that stands carries reads ahead of the yes only
+    /// for a page that holds its writes: the held read is answered `direct`
+    /// with `yes: owed`, no load is started meanwhile, and the yes advances
+    /// the sequence.
+    @MainActor
+    func testAStandingPathReadsAheadForAPageThatHoldsItsWritesAndTheStatusSaysTheYesIsOwed() async throws {
+        let (harness, held, target) = try await returnWithAHeldRead(holding: true)
+        let url = harness.origin("instance-1").url
+
+        harness.transport.report(.standing, for: target)
+        XCTAssertEqual(harness.transport.readAheadBegun, 1)
+        XCTAssertEqual(held.values.count, 1)
+        XCTAssertEqual(held.values.first??.preferred, .direct)
+        XCTAssertEqual(held.values.first??.yesOwed, true)
+        XCTAssertEqual(held.values.first??.eventObject["yes"] as? String, "owed")
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .held)
+        let owed = harness.status("instance-1")
+        XCTAssertTrue(owed.yesOwed)
+
+        // The yes: the page is told by a newer status without the word.
+        harness.transport.readsAheadNow = false
+        harness.transport.report(.confirmed, for: target)
+        let after = harness.status("instance-1")
+        XCTAssertEqual(after.preferred, .direct)
+        XCTAssertFalse(after.yesOwed)
+        XCTAssertNil(after.eventObject["yes"])
+        XCTAssertEqual(after.sequence, owed.sequence + 1)
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .open)
+        XCTAssertEqual(harness.transport.readAheadEnded, 0)
+        XCTAssertEqual(held.values.count, 1)
+    }
+
+    /// Without the page's word, or with too little of the return's hold
+    /// left for the answer to reach the page inside it, nothing is begun.
+    @MainActor
+    func testAStandingPathIsNotBegunWithoutThePagesWordOrLateInTheHold() async throws {
+        let silent = try await returnWithAHeldRead(holding: false)
+        silent.harness.transport.report(.standing, for: silent.target)
+        XCTAssertEqual(silent.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(silent.held.values, [])
+
+        // 750 ms into the second: less than the margin is left.
+        let late = try await returnWithAHeldRead(holding: true)
+        late.harness.probationTime.advance(550)
+        await Task.yield()
+        XCTAssertEqual(late.held.values, [])
+        late.harness.transport.report(.standing, for: late.target)
+        XCTAssertEqual(late.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(late.held.values, [])
+
+        // The word was given with the held read and taken back before the
+        // path stood: another call of the page without it, a full load, or
+        // a window the page opened.
+        let revoked = try await returnWithAHeldRead(holding: true)
+        revoked.harness.controller.pageWrites(held: false, for: revoked.harness.origin("instance-1"))
+        revoked.harness.transport.report(.standing, for: revoked.target)
+        XCTAssertEqual(revoked.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(revoked.harness.transport.readAheadEnded, 0)
+
+        // The page asked again, with its word, after the port was open: that call is answered
+        // at once with the tunnel, so the page has heard a status since the held read. Nothing
+        // is begun on the older call.
+        let asked = try await returnWithAHeldRead(holding: true)
+        let newer = asked.harness.requestStatus("instance-1")
+        XCTAssertEqual(newer.values.count, 1)
+        XCTAssertEqual(newer.values.first??.preferred, .tunnel)
+        XCTAssertEqual(newer.values.first??.yesOwed, false)
+        asked.harness.transport.report(.standing, for: asked.target)
+        XCTAssertEqual(asked.harness.transport.readAheadBegun, 0)
+        XCTAssertEqual(asked.held.values, [])
+    }
+
+    /// A page that calls again without the word while the yes is owed no
+    /// longer holds its writes: the reading ahead is ended at once.
+    @MainActor
+    func testAPageThatNoLongerHoldsItsWritesEndsTheReadingAhead() async throws {
+        let (harness, _, target) = try await returnWithAHeldRead(holding: true)
+        harness.transport.report(.standing, for: target)
+        XCTAssertEqual(harness.transport.readAheadBegun, 1)
+        XCTAssertTrue(harness.status("instance-1").yesOwed)
+
+        let url = harness.origin("instance-1").url
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .held)
+        harness.controller.pageWrites(held: false, for: harness.origin("instance-1"))
+        XCTAssertEqual(harness.transport.readAheadEnded, 1)
+        // The transport reports the path it closed as lost.
+        harness.transport.currentPath = nil
+        harness.transport.report(.lost(.superseded), for: target)
+        let after = harness.status("instance-1")
+        XCTAssertEqual(after.preferred, .tunnel)
+        XCTAssertFalse(after.yesOwed)
+        // A load that waited at the gate goes on.
+        XCTAssertEqual(harness.controller.loadGate(forInstanceURL: url), .open)
+        // And a second call without the word finds nothing more to end.
+        harness.controller.pageWrites(held: false, for: harness.origin("instance-1"))
+        XCTAssertEqual(harness.transport.readAheadEnded, 1)
     }
 }

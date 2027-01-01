@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config
-from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, request_credentials, resolve_remote_access
 from core import mail, mail_asks, mail_files, mail_goes_up, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
@@ -41,7 +41,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
 from core.mail_names import letters_released, open_generation
 from vibe import mail_custody as custody, mail_identity as identity, runtime
-from vibe.account_session_revoke import pairing_epoch
+from vibe.account_session_revoke import credential_scope, pairing_epoch
 from vibe.binding_admission import reset_in_progress
 from vibe.connection_settings import suspend_elapsed
 from vibe.remote_access import connector_requested, device_binding
@@ -253,7 +253,7 @@ class _Round:
         self.config = V2Config.load(recover=False)
         cloud, status = resolve_remote_access(self.config)
         _check_custody(status.error)
-        credentials = cloud.runtime_credentials()
+        credentials = request_credentials(cloud)
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
         if not credentials or reset_in_progress():
@@ -262,6 +262,7 @@ class _Round:
         if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
             raise _Pause(State.UNPAIRED)
         self._credentials = credentials
+        self._identity = cloud.runtime_credentials()
         self._session_secret = cloud.session_secret
         self._public_url = cloud.public_url
         try:
@@ -278,7 +279,8 @@ class _Round:
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
         self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop, takes_files=mail_goes_up.can(self.engine, self.config))
+        self.relay = Relay(credentials, self.check_dispatch, limits=exchange.limits, stop=exchange.stop,
+                           takes_files=mail_goes_up.can(self.engine, self.config))
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
@@ -300,7 +302,10 @@ class _Round:
             self.enabled = self.generation is not None
         self.check()
 
-    def check(self) -> None:
+    def check_dispatch(self) -> None:
+        self.check(dispatch=True)
+
+    def check(self, *, dispatch=False) -> None:
         service = self.exchange
         if self.relay.deadline is not None and time.monotonic() >= self.relay.deadline:
             raise _Pause(State.RETRY)
@@ -313,10 +318,13 @@ class _Round:
                 raise _Pause(State.UNPAIRED)
             live, current = resolve_remote_access(V2Config.read_network(recover=False))
             _check_custody(current.error)
-            if (live.runtime_credentials() != self._credentials
+            if (live.runtime_credentials() != self._identity
                     or live.session_secret != self._session_secret
                     or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)
+            # A response still belongs to this mailbox. Only a new send needs a fresh round.
+            if dispatch and request_credentials(live) != self._credentials:
+                raise _Pause(State.RETRY)
             if self.generation != open_generation(conn):
                 raise _Pause(State.RETRY)
             if self.snapshot:
@@ -1014,6 +1022,7 @@ class MailExchange:
         self.shown: str | None = None  # And the page, of what lasts.
         self.lane_busy = False
         self._scope = None
+        self._refused = None
 
     def friends_dirty(self) -> bool:
         # Only a changed grant may shorten a network deadline. The owner
@@ -1068,6 +1077,10 @@ class MailExchange:
             self.limits.clear()
             self.misses.clear()
             self.own_rests.clear()
+        if self._refused is not None and self._refused != credential_scope(round_.config):
+            if self.state == State.AUTH:
+                self.retry_at = 0
+            self._refused = None
         if links_back:
             # Only a newly usable local link can shorten a network-only
             # retry. Preserve server, custody and admission deadlines.
@@ -1090,6 +1103,17 @@ class MailExchange:
             state = {Failure.REBIND: State.REBIND, Failure.ABSENT: State.ABSENT,
                      Failure.UNAUTHORIZED: State.AUTH, Failure.FORBIDDEN: State.AUTH,
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
+            if exc.code == Failure.UNAUTHORIZED:
+                self._refused = credential_scope(round_.config)
+                try:
+                    current = credential_scope(V2Config.read_network(recover=False))
+                except Exception:
+                    current = None  # Uncertainty must not lose a committed submission.
+                if self._refused != current:
+                    # A late refusal is not a reason to ask the owner to pair again.
+                    self.retry_at = 0
+                    self.state = State.RETRY
+                    return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
             if exc.code == Failure.ABSENT:
                 round_.marker.absent_until = _now() + 3600
                 try:
@@ -1104,7 +1128,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why or exc.code.value)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:

@@ -8,6 +8,7 @@ import android.os.SystemClock
 import bot.avibe.android.InstanceSelection
 import bot.avibe.android.InstanceWebView
 import bot.avibe.android.direct.network.androidNetworkMonitor
+import bot.avibe.android.direct.proxy.AppliedProxyRoute
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.SystemProxyStatus
 import bot.avibe.android.direct.proxy.webViewProxyRoute
@@ -49,13 +50,15 @@ internal class AndroidLanDirect private constructor(
                 hostname: String,
                 dialer: DirectCandidateDialer,
                 systemProxy: () -> SystemProxyStatus,
+                applied: (AppliedProxyRoute) -> Unit,
                 load: () -> Unit,
-            ) = webViewProxyRoute.open(hostname, dialer, systemProxy, proxyOwner, load)
+            ) = webViewProxyRoute.open(hostname, dialer, systemProxy, proxyOwner, applied, load)
 
             override fun openDefault(
                 systemProxy: () -> SystemProxyStatus,
+                applied: (AppliedProxyRoute) -> Unit,
                 load: () -> Unit,
-            ) = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, systemProxy, proxyOwner, load)
+            ) = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, systemProxy, proxyOwner, applied, load)
         },
         systemProxy,
         DirectWork { task ->
@@ -72,6 +75,7 @@ internal class AndroidLanDirect private constructor(
             Closeable { main.removeCallbacks(pending) }
         },
         SystemClock::elapsedRealtime,
+        browser::captureWorkbenchHandover,
     )
     private val monitor = androidNetworkMonitor(manager, controller::reprobe)
     private var disabled = false

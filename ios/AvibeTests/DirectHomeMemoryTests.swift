@@ -310,4 +310,300 @@ final class DirectHomeMemoryTests: XCTestCase {
         }
         XCTAssertEqual(faults.pending.count, DirectDialFaults.limit)
     }
+
+    // MARK: Words for a rendezvous request that ended without an accepted answer
+
+    func testRequestFaultsAreCountedByWordAndWhatStoodAndCarriedOnce() {
+        let faults = DirectRequestFaults()
+        XCTAssertEqual(faults.pending, [])
+        for _ in 0..<3 {
+            faults.record(.pageNotReady, with: .path)
+        }
+        faults.record(.failed, with: .nothing)
+        faults.record(.refused401, with: .dial)
+        let rows = faults.pending
+        XCTAssertEqual(rows.map(\.json), [
+            #"{"word":"page_not_ready","with":"path","count":3}"#,
+            #"{"word":"refused_401","with":"dial","count":1}"#,
+            #"{"word":"failed","with":"none","count":1}"#,
+        ])
+        // Counted while the request was on its way: carried by the next one.
+        faults.record(.pageNotReady, with: .path)
+        faults.answered(rows)
+        XCTAssertEqual(faults.pending.map(\.json), [#"{"word":"page_not_ready","with":"path","count":1}"#])
+        faults.answered(rows)
+        XCTAssertEqual(faults.pending.count, 1)
+        // Never more rows than the instance takes.
+        for fault in DirectRequestFault.allCases {
+            for standing in DirectRequestStanding.allCases {
+                faults.record(fault, with: standing)
+            }
+        }
+        XCTAssertEqual(faults.pending.count, DirectRequestFaults.limit)
+    }
+
+    // MARK: The page's stores are clean under one sign-in
+
+    private let page = PageSignIns.name(account: "acct_1", instance: "inst_1")
+
+    /// The page in front, no take under way: whether it is opened anew now.
+    private func opens(_ signIns: inout PageSignIns, _ name: String) -> Bool {
+        signIns.opensAnew(name, inFront: true, taking: false)
+    }
+
+    func testTheHomesOwnKeyChangeUnderTheSameSignInCleansNothing() {
+        var signIns = PageSignIns(defaults: defaults)
+        // The first tag the public name gives is taken as it comes.
+        signIns.named("a", for: page)
+        XCTAssertEqual(signIns.kept(page), "a")
+        // Every later stay's first answer: the same sign-in, whatever endpoint key the home has now.
+        signIns.named("a", for: page)
+        // No tag is no other tag: an instance of before sends none.
+        signIns.named(nil, for: page)
+        XCTAssertEqual(signIns.kept(page), "a")
+        XCTAssertFalse(signIns.isNotClean(page))
+        XCTAssertFalse(opens(&signIns, page))
+    }
+
+    func testAnotherSignInAtThePublicNameIsNotCleanUntilTheRemovalIsConfirmed() {
+        var signIns = PageSignIns(defaults: defaults)
+        signIns.named("a", for: page)
+        signIns.named("b", for: page)
+        // Written at once, before anything is removed.
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        // The page is opened anew for it, once; the same answer again opens nothing more.
+        XCTAssertTrue(opens(&signIns, page))
+        signIns.named("b", for: page)
+        XCTAssertFalse(opens(&signIns, page))
+        // WebKit confirmed the removal while no view of the instance was open: clean under "b".
+        signIns.cleaned(page)
+        XCTAssertEqual(signIns.kept(page), "b")
+        signIns.named("b", for: page)
+        XCTAssertFalse(signIns.isNotClean(page))
+        // The last tag named while it was not clean is the one kept.
+        signIns.named("c", for: page)
+        signIns.named("d", for: page)
+        signIns.cleaned(page)
+        XCTAssertEqual(signIns.kept(page), "d")
+    }
+
+    func testWhereWebKitDoesNotConfirmThePageIsOpenedAnewOnceAndNeverAgainForIt() {
+        var signIns = PageSignIns(defaults: defaults)
+        signIns.named("a", for: page)
+        signIns.named("b", for: page)
+        XCTAssertTrue(opens(&signIns, page))
+        // No confirmation: it stays not clean. Whatever comes now (the same answer, another
+        // sign-in, a sign-in asked for, the page coming back to the front) opens nothing again.
+        for _ in 0..<3 {
+            signIns.named("b", for: page)
+            XCTAssertFalse(opens(&signIns, page))
+            signIns.named("c", for: page)
+            XCTAssertFalse(opens(&signIns, page))
+            signIns.asked(for: page)
+            XCTAssertFalse(opens(&signIns, page))
+        }
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        // The next ordinary open tries again, and when WebKit confirms, it is clean.
+        signIns.cleaned(page)
+        XCTAssertNil(signIns.kept(page))
+    }
+
+    func testACleaningThatWasCutIsDoneAtTheNextOpenAndOpenedAnewOnceInALife() {
+        var signIns = PageSignIns(defaults: defaults)
+        signIns.named("a", for: page)
+        signIns.named("b", for: page)
+        XCTAssertTrue(opens(&signIns, page))
+        // The App ends in the middle of the removal. The next launch finds it not clean; its
+        // first open removes before anything is loaded, and needs no opening anew.
+        var next = PageSignIns(defaults: defaults)
+        XCTAssertTrue(next.isNotClean(page))
+        next.cleaned(page)
+        XCTAssertNil(next.kept(page))
+        next.named("b", for: page)
+        XCTAssertEqual(next.kept(page), "b")
+        // Cut again, and this launch's first open is not confirmed: the first answer opens the
+        // page anew once in this life, then nothing more.
+        next.named("c", for: page)
+        var later = PageSignIns(defaults: defaults)
+        later.named("c", for: page)
+        XCTAssertTrue(opens(&later, page))
+        later.named("c", for: page)
+        XCTAssertFalse(opens(&later, page))
+        later.cleaned(page)
+        XCTAssertEqual(later.kept(page), "c")
+    }
+
+    func testASignInThatIsAskedForCleansOnceForOneLapse() {
+        var signIns = PageSignIns(defaults: defaults)
+        // Where no tag was held there is nothing of a sign-in to clean.
+        signIns.asked(for: page)
+        XCTAssertNil(signIns.kept(page))
+        XCTAssertFalse(opens(&signIns, page))
+        signIns.named("a", for: page)
+        signIns.asked(for: page)
+        XCTAssertTrue(opens(&signIns, page))
+        // The page that was opened anew is asked to sign in again, and again while he waits
+        // for a code: nothing more, whether or not WebKit has confirmed.
+        signIns.asked(for: page)
+        XCTAssertFalse(opens(&signIns, page))
+        signIns.cleaned(page)
+        XCTAssertNil(signIns.kept(page))
+        signIns.asked(for: page)
+        XCTAssertFalse(signIns.isNotClean(page))
+        XCTAssertFalse(opens(&signIns, page))
+        // Signed in: the tag that follows is taken without a second cleaning.
+        signIns.named("c", for: page)
+        XCTAssertEqual(signIns.kept(page), "c")
+        XCTAssertFalse(opens(&signIns, page))
+    }
+
+    func testANoOnAPathThatCarriedCleansWhetherOrNotATagWasHeldAndKeepsNone() {
+        var signIns = PageSignIns(defaults: defaults)
+        // No tag held yet (an instance of before, or the first seconds after a sign-in).
+        signIns.no(for: page)
+        XCTAssertTrue(signIns.isNotClean(page))
+        XCTAssertTrue(opens(&signIns, page))
+        signIns.cleaned(page)
+        XCTAssertNil(signIns.kept(page))
+        // A tag was waiting to be kept: after a no none is.
+        signIns.named("a", for: page)
+        signIns.named("b", for: page)
+        XCTAssertTrue(opens(&signIns, page))
+        signIns.no(for: page)
+        // Every no is a cause of its own: the page that talked to that endpoint is opened anew.
+        XCTAssertTrue(opens(&signIns, page))
+        XCTAssertFalse(opens(&signIns, page))
+        signIns.cleaned(page)
+        XCTAssertNil(signIns.kept(page))
+        signIns.named("y", for: page)
+        XCTAssertEqual(signIns.kept(page), "y")
+    }
+
+    func testTheOpeningAnewWaitsForAVoiceTakeAndForThePageToBeInFront() {
+        var signIns = PageSignIns(defaults: defaults)
+        signIns.named("a", for: page)
+        signIns.named("b", for: page)
+        // He is speaking: the page is not closed under his sentence, and the opening is still owed.
+        XCTAssertFalse(signIns.opensAnew(page, inFront: true, taking: true))
+        XCTAssertFalse(signIns.opensAnew(page, inFront: true, taking: true))
+        XCTAssertTrue(signIns.isNotClean(page))
+        // The App in the back, another instance or another screen in front: owed as well.
+        XCTAssertFalse(signIns.opensAnew(page, inFront: false, taking: false))
+        // The take is written down and the page is in front: now, once.
+        XCTAssertTrue(signIns.opensAnew(page, inFront: true, taking: false))
+        XCTAssertFalse(signIns.opensAnew(page, inFront: true, taking: false))
+    }
+
+    func testTwoAccountsOnOnePhoneKeepTheirOwnSignIns() {
+        var signIns = PageSignIns(defaults: defaults)
+        let other = PageSignIns.name(account: "acct_2", instance: "inst_1")
+        signIns.named("a", for: page)
+        signIns.named("z", for: other)
+        // A no for a path of the other account's instance: its stores, and nobody else's.
+        signIns.no(for: other)
+        XCTAssertEqual(signIns.kept(page), "a")
+        XCTAssertFalse(opens(&signIns, page))
+        XCTAssertTrue(opens(&signIns, other))
+        signIns.cleaned(page)
+        XCTAssertEqual(signIns.kept(other), PageSignIns.notClean)
+        signIns.cleaned(other)
+        XCTAssertNil(signIns.kept(other))
+        XCTAssertEqual(signIns.kept(page), "a")
+    }
+    // MARK: Reading ahead of the yes
+
+    private func endpoint(_ byte: UInt8) -> DirectEndpointID {
+        DirectEndpointID(bytes: Data(repeating: byte, count: 32))!
+    }
+
+    func testReadingAheadNeedsAPathThatCarriedOnAYesWhenTheStayBeforeEnded() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        // A fresh App: nothing carried before, and a yes alone opens nothing.
+        XCTAssertFalse(rule.mayBegin(home, now: 1_000, sinceReturn: 100))
+        XCTAssertFalse(rule.yes(home, now: 1_000))
+        XCTAssertFalse(rule.mayBegin(home, now: 2_000, sinceReturn: 100))
+        // The stay ends with a path to it carrying: the next return may.
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 60_000, sinceReturn: 100))
+        // Only to that very endpoint.
+        XCTAssertFalse(rule.mayBegin(endpoint(0xB2), now: 60_000, sinceReturn: 100))
+        // A stay in which nothing carried breaks the chain.
+        rule.stayEnded(carrying: nil)
+        XCTAssertFalse(rule.mayBegin(home, now: 61_000, sinceReturn: 100))
+    }
+
+    func testReadingAheadNeedsAYesYoungerThanTenMinutesAndAPathThatStandsAtOnce() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 10_000 + DirectReadAhead.windowMs - 1, sinceReturn: 0))
+        XCTAssertFalse(rule.mayBegin(home, now: 10_000 + DirectReadAhead.windowMs, sinceReturn: 0))
+        // A clock that went back opens nothing.
+        XCTAssertFalse(rule.mayBegin(home, now: 9_999, sinceReturn: 0))
+        // The path must stand while the page still holds its first requests.
+        XCTAssertTrue(rule.mayBegin(home, now: 20_000, sinceReturn: DirectReadAhead.standMs))
+        XCTAssertFalse(rule.mayBegin(home, now: 20_000, sinceReturn: DirectReadAhead.standMs + 1))
+        XCTAssertFalse(rule.mayBegin(home, now: 20_000, sinceReturn: -1))
+        // The yes of another endpoint is not this one's.
+        _ = rule.yes(endpoint(0xB2), now: 20_000)
+        XCTAssertFalse(rule.mayBegin(home, now: 21_000, sinceReturn: 0))
+    }
+
+    func testReadingAheadEndsAtTheYesOrAfterThreeSecondsAndOnceInAStay() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.isOwed)
+        rule.began(home, now: 50_000)
+        XCTAssertTrue(rule.isOwed)
+        // Not a second time while it lasts.
+        XCTAssertFalse(rule.mayBegin(home, now: 50_001, sinceReturn: 1))
+        XCTAssertFalse(rule.isOver(now: 50_000 + DirectReadAhead.owedMs - 1))
+        XCTAssertTrue(rule.isOver(now: 50_000 + DirectReadAhead.owedMs))
+        XCTAssertTrue(rule.isOver(now: 49_999))
+        // The yes of another endpoint ends nothing; its own does, once.
+        XCTAssertFalse(rule.yes(endpoint(0xB2), now: 50_500))
+        XCTAssertTrue(rule.isOwed)
+        XCTAssertTrue(rule.yes(home, now: 51_200))
+        XCTAssertFalse(rule.isOwed)
+        XCTAssertFalse(rule.isOver(now: 99_000))
+        XCTAssertFalse(rule.yes(home, now: 51_300))
+        // The answer and the three seconds at one moment: whichever is told
+        // first decides, and the other finds nothing to end.
+        rule.stayEnded(carrying: home)
+        rule.began(home, now: 60_000)
+        let at = 60_000 + DirectReadAhead.owedMs
+        XCTAssertTrue(rule.isOver(now: at))
+        rule.ended()
+        XCTAssertFalse(rule.yes(home, now: at))
+        XCTAssertFalse(rule.isOwed)
+        // Closed without a yes: the next return has no window, although the
+        // yes came afterwards, until a path has carried on a yes again.
+        rule.stayEnded(carrying: nil)
+        XCTAssertFalse(rule.mayBegin(home, now: at + 1_000, sinceReturn: 0))
+    }
+
+    func testAStayThatEndsWhileTheYesIsOwedOpensNoWindowAndForgettingOpensNone() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        rule.began(home, now: 20_000)
+        // He leaves again inside the three seconds: the path carried reads,
+        // but on no yes of that stay.
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.isOwed)
+        XCTAssertFalse(rule.mayBegin(home, now: 21_000, sinceReturn: 0))
+        // A no, a sign-out, stores that are not clean.
+        _ = rule.yes(home, now: 30_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 31_000, sinceReturn: 0))
+        rule.forget()
+        XCTAssertFalse(rule.mayBegin(home, now: 31_000, sinceReturn: 0))
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.mayBegin(home, now: 32_000, sinceReturn: 0))
+    }
 }

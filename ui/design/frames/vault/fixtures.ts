@@ -181,17 +181,19 @@ export const vaultRequests = [provisionRequest, accessRequest, signRequest];
 
 const auditEvents: VaultAuditEvent[] = [
   ['grant.created', 'AWS_DEPLOY', 3],
+  ['signed', 'MAIN_WALLET', 45, 'digest_only'],
   ['secret.used', 'OPENAI_API_KEY', 120],
   ['secret.used', 'AWS_DEPLOY', 300],
   ['sign.approved', 'ETH_HOT_KEY', 60 * 24 * 5],
   ['secret.created', 'STRIPE_LIVE_KEY', 60 * 24 * 9],
-].map(([event, name, minutes], index) => ({
+].map(([event, name, minutes, reviewMode], index) => ({
   id: `vae_${index}`,
   ts: ago(minutes as number),
   event: event as string,
   secret_name: name as string,
   request_id: null,
   grant_id: null,
+  ...(reviewMode ? { delivery: JSON.stringify({ review_mode: reviewMode }) } : {}),
 }));
 
 const policy = { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true };

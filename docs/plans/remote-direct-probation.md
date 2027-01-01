@@ -48,6 +48,15 @@ All bounds are inclusive: a wait is over at exactly `wait`, a death at exactly 6
 
 A loss also counts only for a link that came up in the present foreground stretch, while in the foreground: a computer that slept and woke to a dead link is not put on probation.
 
+**An instance that began again is no bad path** (iOS lead, 2027-01-01; the iPhone first, the Desktop by its own lead). A computer at home that is updated or restarted ends its links without a word, so the loss looks like a path that died: on 1 January the owner's own Mac took an update and began again twice within seven minutes, and for the half hour after it every return waited its 30 s before the page went home. The shell therefore tells the rule when, after a loss, the instance's next accepted answer names **another endpoint ID** than the lost link's (`peer_began_again`): the thing the link went to no longer exists by the instance's own doing (a restart, its daily change of key), and the rise that loss made is taken back, before the next link comes up. Not the generation: that also moves when the instance's addresses change under the same process, which can be a path that really comes and goes.
+
+- Only the rise of a link that had been **adopted** is taken back. A link that died while it waited took nothing from the user and proved nothing.
+- Only while **no link has come up since**: the answer arrives before the link it leads to.
+- **At most three times within the 1800 s**; the fourth counts. A sidecar that falls and starts again in a loop has a new endpoint each time and must not escape the rule; three in half an hour is the bound section 3 accepts already (six falls an hour at the worst).
+- What was taken back and when is kept for one life of the App only; the stored form is unchanged.
+
+Cases: `the_instance_began_again`, `an_instance_that_begins_again_over_and_over`, `what_is_not_taken_back`.
+
 **With the tunnel ruled out by the user** (「仅直连和中继」) there is nothing to wait on: a link is used at once, whatever the level. Its deaths still count, so the level is right when the choice changes.
 
 **When that choice changes while a link is up**, the link's turn ends and it begins another: the shell gives `link_down` with `choice` and then `link_up` under the new choice, with a new link number, whether or not it dials again. So a link that was waiting is used at once when the tunnel is ruled out, and a link that was used at once waits the level's time, from the change, when the tunnel is allowed again (unless it has held 600 s by then, which sets the level to 0 first). A timer armed for the old number adopts nothing: its number is no longer the current one.
@@ -84,6 +93,7 @@ The same names in Swift and in Rust, so that the runner of the cases is a small 
 | `adopt(key, link, now) -> bool` | The shell's check. True once, for the current link, in the foreground, in the stretch it came up in, with `now - up >= wait`. The shell calls it at once when the wait is 0, and from its own timer otherwise |
 | `link_down(key, link, cause, now, wall)` | Ends the link. A link that is not the current one changes nothing |
 | `foreground()`, `background()` | The stretch the device is in |
+| `peer_began_again(key, now, wall)` | After a loss, the instance's next accepted answer named another endpoint ID: the rise is taken back (section 2) |
 | `level(key, now, wall)`, `rose(key)` | For the report: 0, 30 or 600, and `none`, `adopted` or `probation` |
 | the stored form | level, why it last rose, and the wall time of the last early death |
 

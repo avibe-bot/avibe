@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -109,6 +111,13 @@ async def test_oldest_held_input_is_the_trial_on_an_idle_route(monkeypatch, tmp_
 async def test_only_the_oldest_session_can_trial_a_shared_route(monkeypatch, tmp_path):
     """HFR-493: Session workers contend for one route slot, not one trial each."""
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True)
+
+
+@pytest.mark.asyncio
+async def test_the_rest_of_a_chat_goes_although_the_end_of_its_turn_was_written_late(monkeypatch, tmp_path):
+    """HFR-493: another writer held the database as the Turn ended. The lane looked while it still counted as running, and no
+    alarm of another chat was left. The rest of this chat stood until the clock that looks every half minute."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, late_end=True)
 
 
 @pytest.mark.asyncio
@@ -458,7 +467,7 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
 async def _exercise_outage(
     monkeypatch, tmp_path, *, idle_trial, trial_fails=False, peer=False,
     lose_receipt=False, prior_action=False, fresh_while_held=False, live_exit=None, blocked=None, caller_cooling=None,
-    separate_caller=False, before_fence=False, verified_release=False, remote_summary=False, blocked_peer=None,
+    separate_caller=False, before_fence=False, verified_release=False, remote_summary=False, blocked_peer=None, late_end=False,
 ):
     sender, recipient = [
         _make_avibe_session(monkeypatch, tmp_path, scope_native_id=name,
@@ -594,6 +603,8 @@ async def _exercise_outage(
                 evidence_kind="terminal_result", resume_successors=False,
                 evidence=evidence,
             )
+            if not late_end:
+                await gate._join_session_terminal(sid)  # A busy database writes the end later; the steps below count on it.
 
     first = requests.enqueue_agent_run(session_id=recipient, message="original event", callback_session_id=sender)
     await dispatch_pending()
@@ -996,6 +1007,23 @@ async def _exercise_outage(
                 assert deliveries.run_waits_for_outage_recovery(conn, collateral.id)
             await line.recover()
             assert not route_state().get("closed"), "verification is not delivery"
+            if late_end:
+                await until(lambda: has_started(peer_recipient, "peer event"), "the peer", drive_wakes=True)
+                end = gate._terminalize_durable_turn
+                with closing(sqlite3.connect(sqlite.engine.url.database, isolation_level=None)) as writer:
+                    def late(*args, **kwargs):
+                        writer.execute("BEGIN IMMEDIATE")
+                        return end(*args, **{**kwargs, "resume_successors": True})
+
+                    monkeypatch.setattr(gate, "_terminalize_durable_turn", late)
+                    await finish_new_turns(skip_peer=True)
+                    monkeypatch.setattr(gate, "_terminalize_durable_turn", end)
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                    await asyncio.sleep(0.1)
+                    supervisor.wakes.clear()
+                    assert not has_started(recipient, "steered event")
+                await until(lambda: has_started(recipient, "steered event"), "the rest of the chat")
+                return
             with sqlite.engine.connect() as conn:
                 assert not deliveries.run_waits_for_outage_recovery(conn, collateral.id), "verified before claim"
             await finish_new_turns(skip_peer=True)

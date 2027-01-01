@@ -6,7 +6,7 @@ import asyncio
 import logging
 import mimetypes
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urljoin
@@ -132,7 +132,8 @@ class AudioTranscript:
 class AudioAsrRuntimeConfig:
     base_url: str
     instance_id: str
-    device_secret: str
+    device_secret: str = field(repr=False)
+    prompt_binding: tuple[str | None, str] | None = field(default=None, repr=False)
 
 
 class AudioAsrTimeoutError(TimeoutError):
@@ -165,15 +166,30 @@ class AudioAsrService:
         return getattr(self.config, "audio_asr", None) or AudioAsrConfig()
 
     def _runtime_config(self) -> AudioAsrRuntimeConfig | None:
-        # Readiness is decided by ``VibeCloudRemoteAccessConfig`` so this
-        # service and the config projections that gate the ASR controls can
-        # never disagree about whether the pairing is usable.
+        # Device voice can be the first request after pairing, before a chat
+        # refreshes the controller. Only a previously bound target constrains it.
         cloud = getattr(getattr(self.config, "remote_access", None), "vibe_cloud", None)
-        credentials = cloud.runtime_credentials() if cloud is not None else None
-        if credentials is None:
+        if cloud is None:
             return None
-        base_url, instance_id, device_secret = credentials
-        return AudioAsrRuntimeConfig(base_url=base_url, instance_id=instance_id, device_secret=device_secret)
+        try:
+            live = V2Config.read_network(recover=False).remote_access.vibe_cloud
+        except (OSError, ValueError):
+            return None
+        if not live.is_runtime_paired():
+            return None
+        if cloud.instance_id and (
+            not cloud.is_runtime_paired() or (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id)
+        ):
+            return None
+        from vibe.account_session_revoke import pairing_epoch
+        from vibe.system_secrets import request_credentials, resolve_remote_access
+
+        # Keep fixed prompts and their playback checks on the very same binding
+        # as the request, not the controller's possibly collected generation.
+        resolved, status = resolve_remote_access(live)
+        if status.error or not (credentials := request_credentials(resolved)):
+            return None
+        return AudioAsrRuntimeConfig(*credentials, prompt_binding=(live.instance_secret_generation, pairing_epoch(resolved)))
 
     async def runtime_config(self, *, require_asr: bool = True) -> AudioAsrRuntimeConfig | None:
         """Resolve cold pairing credentials off-loop, including for non-ASR voice clients."""

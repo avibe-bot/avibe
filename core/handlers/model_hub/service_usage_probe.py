@@ -75,7 +75,7 @@ from .resolver import (
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
 )
-from .retry import ENGINE_MISSING_RETRY_SECONDS, source_identity
+from .retry import ENGINE_MISSING_RETRY_SECONDS, ENGINE_TRIES_APART_SECONDS, source_identity
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .usage import ServiceCatalogEntry, SourceIdentity
@@ -1446,7 +1446,9 @@ class _ModelHubUsageAndProbeMixin:
             for record in sorted(refused, key=lambda item: (item.observed_at, item.feature.name))
         ]
 
-    async def _managed_recovery_route(self, backend: str, model_id: str | None) -> ModelHubTurnResolution | None:
+    async def _managed_recovery_route(
+        self, backend: str, model_id: str | None, *, effort: str | None = None,
+    ) -> ModelHubTurnResolution | None:
         if backend not in MODEL_HUB_BACKENDS or not model_id:
             return None
         config = await asyncio.to_thread(self.store.load)
@@ -1458,7 +1460,7 @@ class _ModelHubUsageAndProbeMixin:
         unavailable_source_ids = await self._read_unavailable_native_sources(config, resolved_backend)
         return resolve_model_hub_turn(
             config, resolved_backend, requested_model, now=self.now(), unavailable_source_ids=unavailable_source_ids,
-            live_recovery=self.recovery_annotations(config),
+            live_recovery=self.recovery_annotations(config), reasoning_effort=effort,
         )
 
     async def held_notice_route(self, backend: str, model_id: str | None) -> tuple[str, str] | None:
@@ -1481,12 +1483,30 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
+    async def route_that_serves(self, backend: str, model_id: str, *, effort: str | None = None) -> tuple[str, str] | None:
+        """The route a chat with this model would take now, by the name the Hub knows it under, if it can serve."""
+        from config.v2_config import is_model_hub_enabled
+
+        # An engine that is switched off in Models starts again for the next message. The operator's switch lets nothing through.
+        if not is_model_hub_enabled():
+            return None
+        try:
+            route = await self._managed_recovery_route(backend, model_id, effort=effort)
+        except Exception:
+            return None
+        return (route.backend, route.requested_model) if route and any(hop.runnable for hop in route.inspected_hops) else None
+
+    async def supplies_itself(self, backend: str) -> bool:
+        """Whether the backend runs on its own sign-in, past the Model Hub."""
+        config = await asyncio.to_thread(self.store.load)
+        return backend in MODEL_HUB_BACKENDS and self._agent(config, cast(BackendName, backend)).mode == "direct"
+
     async def route_eligible_for_held_trial(
-        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None, effort: str | None = None,
     ) -> bool | Callable[[dict | None], bool]:
         """True for an open route; on a terminal route only due quota cuts share its FIFO."""
         try:
-            route = await self._managed_recovery_route(backend, model_id)
+            route = await self._managed_recovery_route(backend, model_id, effort=effort)
             if not route or not route.inspected_hops:
                 return False
             if any(hop.runnable for hop in route.inspected_hops):
@@ -2342,7 +2362,20 @@ class _ModelHubUsageAndProbeMixin:
                 enabled=enabled,
             )
 
-    async def runtime_start(self) -> dict:
+    async def engine_locked(self) -> bool:
+        """Whether the engine was given up, so that no request is answered before a person presses Retry."""
+        locked = getattr(self.adapter, "engine_locked", None)
+        return callable(locked) and await locked()
+
+    async def retry_locked_engine(self) -> None:
+        """Only for a person's press, in Models or under a failed message."""
+        retry = getattr(self.adapter, "retry_locked_engine", None)
+        if callable(retry):
+            await self._engine_call(retry())
+
+    async def runtime_start(self, *, automatic: bool = False) -> dict:
+        """``automatic``: a page asks for it by itself. It brings a try of a given-up engine forward as a message does, and
+        never one that could take Avibe down: the page would come back with Avibe and do it again."""
         async with self._runtime_lifecycle_lock:
             await self.reconcile_runtime_installation()
             async with self._mutation_lock:
@@ -2355,8 +2388,19 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            await self._prepare_engine_for_demand(wait_for_resume=False)
-            status = await self._engine_call(self.adapter.start())
+            try:
+                due, clock = await self._next_engine_try(), self.recovery.monotonic
+                if not automatic or due is None or (
+                    (not due.cut_off or due.at <= self.now().timestamp() and not due.when_quiet)
+                    and (self._engine_tried is None or clock() - self._engine_tried >= ENGINE_TRIES_APART_SECONDS)
+                ):
+                    if due is not None:
+                        self._engine_tried = clock()
+                    await self.retry_locked_engine()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
+                status = await self._engine_call(self.adapter.start())
+            finally:
+                self.recovery.notify()  # Who waits for the engine goes on, or says when it is tried next.
             self._runtime_resume_failed = False
             self._runtime_resume_deferred = (
                 getattr(status, "health", None) is EngineHealth.INSTALLING

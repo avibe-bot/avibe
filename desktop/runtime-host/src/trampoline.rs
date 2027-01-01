@@ -41,6 +41,8 @@ pub const TRAMPOLINE_MARKER: &str = "AVIBE_DESKTOP_TRAMPOLINE_V1";
 
 const UNIX_TRAMPOLINE_MARKER_LINE: &str = "# AVIBE_DESKTOP_TRAMPOLINE_V1";
 const STANDALONE_MARKER_LINE: &str = "# Avibe Desktop standalone launcher";
+/// The uninstaller looks for this line too (`windows/hooks.nsh`).
+const WINDOWS_STANDALONE_MARKER_LINE: &str = "rem Avibe Desktop standalone launcher";
 const WINDOWS_TRAMPOLINE_MARKER_LINE: &str = "rem AVIBE_DESKTOP_TRAMPOLINE_V1";
 const BACKUP_METADATA_FILE: &str = "backup.json";
 const BACKUP_BINARY_FILE: &str = "backup.bin";
@@ -522,8 +524,16 @@ pub(crate) fn render_standalone_launcher(pointer_path: &Path) -> Result<String, 
     render_unix_launcher(pointer_path, true)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn has_standalone_marker(path: &Path) -> bool {
+    #[cfg(windows)]
+    let expected = [
+        "@echo off",
+        WINDOWS_TRAMPOLINE_MARKER_LINE,
+        WINDOWS_STANDALONE_MARKER_LINE,
+    ];
+    #[cfg(not(windows))]
+    let expected = ["#!/bin/sh", UNIX_TRAMPOLINE_MARKER_LINE, STANDALONE_MARKER_LINE];
     let Ok(file) = crate::selection::ordinary_open(path) else {
         return false;
     };
@@ -531,10 +541,10 @@ pub(crate) fn has_standalone_marker(path: &Path) -> bool {
     if file.take(MAX_MARKER_READ_BYTES).read_to_end(&mut bytes).is_err() {
         return false;
     }
-    let mut lines = bytes.split(|byte| *byte == b'\n');
-    lines.next() == Some(b"#!/bin/sh".as_slice())
-        && lines.next() == Some(UNIX_TRAMPOLINE_MARKER_LINE.as_bytes())
-        && lines.next() == Some(STANDALONE_MARKER_LINE.as_bytes())
+    let mut lines = bytes
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    expected.iter().all(|line| lines.next() == Some(line.as_bytes()))
 }
 
 fn render_unix_launcher(pointer_path: &Path, standalone: bool) -> Result<String, TrampolineError> {
@@ -649,7 +659,7 @@ _avibe_python_vars() {{
 for _avibe_pyvar in $(_avibe_python_vars); do
   unset "$_avibe_pyvar"
 done
-unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
+unset _avibe_pyvar AVIBE_DESKTOP_SHELL AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
 export AVIBE_DESKTOP_MANAGED_RUNTIME=1
 export AVIBE_DESKTOP_RUNTIME_ROOT="$RUNTIME_ROOT"
 export AVIBE_DESKTOP_RUNTIME_ID="$RUNTIME_ID"
@@ -740,6 +750,22 @@ pub(crate) fn render_windows_trampoline_with_local_app_data(
     pointer_path: &Path,
     local_app_data: Option<&Path>,
 ) -> Result<String, TrampolineError> {
+    render_windows_launcher(pointer_path, local_app_data, false)
+}
+
+/// The command the Desktop app puts within reach of a terminal by itself (`terminal.rs`).
+/// Nobody had another one here, so its errors name the only ways on: remove it, or reinstall.
+#[cfg(windows)]
+pub(crate) fn render_standalone_launcher(pointer_path: &Path) -> Result<String, TrampolineError> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    render_windows_launcher(pointer_path, local_app_data.as_deref(), true)
+}
+
+fn render_windows_launcher(
+    pointer_path: &Path,
+    local_app_data: Option<&Path>,
+    standalone: bool,
+) -> Result<String, TrampolineError> {
     let raw_full = pointer_path.to_str().ok_or(TrampolineError::InvalidPointer)?;
     if raw_full.is_empty() || has_windows_batch_metachar(raw_full) {
         return Err(TrampolineError::InvalidPointer);
@@ -754,10 +780,21 @@ if defined _AVIBE_ORIG_CP chcp 65001 >nul 2>nul\r\n"
     } else {
         "set \"_AVIBE_ORIG_CP=\"\r\n"
     };
+    let (ownership, recovery) = if standalone {
+        (
+            WINDOWS_STANDALONE_MARKER_LINE,
+            ", so reinstall Avibe Desktop, or delete \"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\vibe.cmd\".",
+        )
+    } else {
+        (
+            "rem Managed by Avibe Desktop. Do not edit by hand.",
+            ". Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).",
+        )
+    };
     Ok(format!(
         "@echo off\r\n\
 {marker}\r\n\
-rem Managed by Avibe Desktop. Do not edit by hand.\r\n\
+{ownership}\r\n\
 setlocal EnableExtensions DisableDelayedExpansion\r\n\
 {cp_prelude}\
 set \"AVIBE_APP_DATA={app_data_expr}\"\r\n\
@@ -819,6 +856,7 @@ set \"PYTHONIOENCODING=\"\r\n\
 set \"PYTHONHASHSEED=\"\r\n\
 set \"PYTHONWARNINGS=\"\r\n\
 set \"AVIBE_DESKTOP_SHELL=\"\r\n\
+set \"AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI=\"\r\n\
 set \"VIBE_CURRENT_EXECUTABLE=\"\r\n\
 set \"AVIBE_DESKTOP_MANAGED_RUNTIME=1\"\r\n\
 set \"AVIBE_DESKTOP_RUNTIME_ROOT=%RUNTIME_ROOT%\"\r\n\
@@ -837,11 +875,11 @@ set \"_AVIBE_EC=%ERRORLEVEL%\"\r\n\
 if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
 exit /b %_AVIBE_EC%\r\n\
 :missing_pointer\r\n\
-echo Avibe Desktop runtime pointer is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).>&2\r\n\
+echo Avibe Desktop runtime pointer is missing{recovery}>&2\r\n\
 if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
 exit /b 1\r\n\
 :invalid_pointer\r\n\
-echo Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).>&2\r\n\
+echo Avibe Desktop runtime pointer is invalid{recovery}>&2\r\n\
 if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
 exit /b 1\r\n\
 :check_rel\r\n\
@@ -877,6 +915,8 @@ if /i \"%K%\"==\"npm_cli_rel\" set \"NPM_CLI_REL=%V%\"\r\n\
 if /i \"%K%\"==\"backends_root_rel\" set \"BACKENDS_ROOT_REL=%V%\"\r\n\
 goto :eof\r\n",
         marker = WINDOWS_TRAMPOLINE_MARKER_LINE,
+        ownership = ownership,
+        recovery = recovery,
         cp_prelude = cp_prelude,
         app_data_expr = app_data_expr,
         pointer_name = pointer_name,
@@ -1045,7 +1085,11 @@ fn smoke_test_windows_trampoline(cmd_path: &Path) -> bool {
         .creation_flags(CREATE_NO_WINDOW);
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("PYTHON") || upper == "AVIBE_DESKTOP_SHELL" || upper == "VIBE_CURRENT_EXECUTABLE" {
+        if upper.starts_with("PYTHON")
+            || upper == "AVIBE_DESKTOP_SHELL"
+            || upper == "AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI"
+            || upper == "VIBE_CURRENT_EXECUTABLE"
+        {
             cmd.env_remove(&key);
         }
     }
@@ -1702,11 +1746,11 @@ pub(crate) fn reconcile_trampolines_on_uninstall(install_root: &Path) {
     }
 
     let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let _guard = pointer_write_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     crate::terminal::remove(&pointer_path);
     if let Ok(meta) = fs::symlink_metadata(&pointer_path) {
         if meta.is_file() && !meta.file_type().is_symlink() {

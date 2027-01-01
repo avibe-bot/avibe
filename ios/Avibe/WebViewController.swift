@@ -342,6 +342,7 @@ final class WebViewFactory {
     private let deviceDescription: () -> [String: Any]?
     private let healthBindingTicket: @MainActor () async -> String?
     private let directStatus: DirectStatusProvider?
+    private let networkStatus: NetworkStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
     private let directPageDiagnostics: DirectPageDiagnosticsProvider?
@@ -391,6 +392,7 @@ final class WebViewFactory {
         deviceDescription: deviceDescription,
         healthBindingTicket: healthBindingTicket,
         directStatus: directStatus,
+        networkStatus: networkStatus,
         directHandover: directHandover,
         directPreference: directPreference,
         directPageDiagnostics: directPageDiagnostics,
@@ -471,6 +473,7 @@ final class WebViewFactory {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -514,6 +517,7 @@ final class WebViewFactory {
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -551,6 +555,11 @@ final class WebViewFactory {
         FormAccessoryBar.hide(in: webView)
         // A configuration is given for a window a page opens, and only then.
         DirectWebViewRegistry.shared.register(webView, as: configuration == nil ? .runtime : .child)
+        if configuration != nil {
+            // Another document of the instance: nothing reads ahead of the
+            // yes beside one that has given no word.
+            directPreference?.writesHeld?(instanceOrigin, false)
+        }
         return webView
     }
 
@@ -896,6 +905,7 @@ final class WebViewController: UIViewController {
     private let deviceDescription: () -> [String: Any]?
     private let healthBindingTicket: @MainActor () async -> String?
     private let directStatus: DirectStatusProvider?
+    private let networkStatus: NetworkStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
     private let directPageDiagnostics: DirectPageDiagnosticsProvider?
@@ -1028,6 +1038,14 @@ final class WebViewController: UIViewController {
                 return await self.healthBindingTicket()
             },
             directStatus: directStatus,
+            networkStatus: networkStatus.map { provider in
+                { [weak self] origin in
+                    guard let self, !self.isInvalidatedForAccountTransition else { return nil }
+                    let status = await provider(origin)
+                    guard !self.isInvalidatedForAccountTransition else { return nil }
+                    return status
+                }
+            },
             directHandover: directHandover,
             directPreference: directPreference,
             directPageDiagnostics: directPageDiagnostics,
@@ -1223,6 +1241,7 @@ final class WebViewController: UIViewController {
         deviceDescription: @escaping () -> [String: Any]? = { nil },
         healthBindingTicket: @escaping @MainActor () async -> String? = { nil },
         directStatus: DirectStatusProvider? = nil,
+        networkStatus: NetworkStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
@@ -1274,6 +1293,7 @@ final class WebViewController: UIViewController {
         self.deviceDescription = deviceDescription
         self.healthBindingTicket = healthBindingTicket
         self.directStatus = directStatus
+        self.networkStatus = networkStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
         self.directPageDiagnostics = directPageDiagnostics
@@ -1921,6 +1941,26 @@ final class WebViewController: UIViewController {
         )
     }
 
+    /// `network.changed` to this instance's documents: `expensive` or
+    /// `constrained` changed while the App is in front or on returning to the
+    /// front.
+    func deliverNetworkChanged(_ status: NetworkStatus) {
+        guard
+            !isInvalidatedForAccountTransition,
+            let script = status.eventScript(for: instanceOrigin)
+        else {
+            return
+        }
+        let webViews = [retainedWebView].compactMap { $0 }
+            + popupRecords.values.map(\.webView)
+        for webView in webViews
+        where webView.url.flatMap({
+            WebOrigin(url: $0, requiresHTTPS: false)
+        }) == instanceOrigin {
+            webView.evaluateJavaScript(script)
+        }
+    }
+
     /// `direct.preferenceChanged` to this instance's documents: the App
     /// changed this device's path choice itself.
     func deliverDirectPreferenceChanged(_ preference: DirectPathPreference) {
@@ -2450,7 +2490,9 @@ final class WebViewController: UIViewController {
         didFinishLoading()
     }
 
-    private func reportLoadFailure(_ error: Error, in webView: WKWebView, navigation: WKNavigation?) {
+    private func reportLoadFailure(
+        _ error: Error, in webView: WKWebView, navigation: WKNavigation?, beforeCommit: Bool
+    ) {
         let error = error as NSError
         guard error.domain != NSURLErrorDomain || error.code != NSURLErrorCancelled else {
             return
@@ -2461,7 +2503,8 @@ final class WebViewController: UIViewController {
         finishPrimaryLoadFailure(
             in: webView,
             destination: runtimeDestination(in: webView),
-            isStaleReplacement: navigation != nil && navigation === staleReplacementNavigation
+            isStaleReplacement: navigation != nil && navigation === staleReplacementNavigation,
+            beforeCommit: beforeCommit
         )
     }
 
@@ -2469,6 +2512,7 @@ final class WebViewController: UIViewController {
         in webView: WKWebView,
         destination: NavigationDestination?,
         isStaleReplacement: Bool,
+        beforeCommit: Bool,
         receivedHTTPResponse: Bool = false
     ) {
         if isPrimaryWebView(webView) {
@@ -2488,6 +2532,19 @@ final class WebViewController: UIViewController {
             // The cached page stays: its account fallback comes back as
             // after any load of it.
             scheduleAccountFallbackIfNeeded()
+            return
+        }
+        // The page for a new device's passkey did not come. The one that sent
+        // there was not replaced: it stands with the person's other ways in,
+        // and says itself that this one did not open. `webView.url` names it
+        // again, so where the load was going is read from the policy's note.
+        if beforeCommit, primaryNavigationDestination == .deviceConfirmation {
+            primaryNavigationDestination = nil
+            scheduleAccountFallbackIfNeeded()
+            runtimeNavigationChanged(
+                RuntimeNavigationEvent(stage: .cancelled, destination: .deviceConfirmation)
+            )
+            didFinishLoading()
             return
         }
         // A live navigation from an uncovered cached page that failed before
@@ -3222,6 +3279,7 @@ extension WebViewController: WKNavigationDelegate {
                         in: webView,
                         destination: destination,
                         isStaleReplacement: isStale,
+                        beforeCommit: true,
                         receivedHTTPResponse: true
                     )
                 } else if let record = popupRecords[ObjectIdentifier(webView)] {
@@ -3372,6 +3430,11 @@ extension WebViewController: WKNavigationDelegate {
                 )
             )
             didStartLoading()
+        } else {
+            // A window the page opened begins a load: wherever it leads, it
+            // may come to show the instance, and it has given no word.
+            // Nothing reads ahead of the yes beside it.
+            directPreference?.writesHeld?(instanceOrigin, false)
         }
     }
 
@@ -3530,7 +3593,7 @@ extension WebViewController: WKNavigationDelegate {
                 popupRecords[ObjectIdentifier(webView)]?.controller.handleRetryFailureIfNeeded()
             }
         }
-        reportLoadFailure(error, in: webView, navigation: navigation)
+        reportLoadFailure(error, in: webView, navigation: navigation, beforeCommit: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
@@ -3546,7 +3609,7 @@ extension WebViewController: WKNavigationDelegate {
             }
             primaryNavigationInProgress = false
         }
-        reportLoadFailure(error, in: webView, navigation: navigation)
+        reportLoadFailure(error, in: webView, navigation: navigation, beforeCommit: false)
     }
 
     func webView(

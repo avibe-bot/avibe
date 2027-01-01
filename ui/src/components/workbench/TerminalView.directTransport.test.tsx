@@ -491,4 +491,146 @@ describe('TerminalView when the native shell closes connections on a lost path',
     closeLostPath();
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
+
+  it('waits for an active write hold before opening its WebSocket', async () => {
+    vi.resetModules();
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endWrites = connections.holdPageWrites();
+
+    render(<TerminalView sessionId="term-held" />);
+    await act(async () => {
+      statusAnswers[0]({ preferred: 'direct', sequence, closure });
+    });
+    // Baseline is ready, yet the write hold keeps the terminal socket from opening.
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    await act(async () => {
+      endWrites();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-held');
+  });
+
+  it('does not open a WebSocket if unmounted while waiting on a write hold', async () => {
+    vi.resetModules();
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endWrites = connections.holdPageWrites();
+
+    const view = render(<TerminalView sessionId="term-unmounted" />);
+    await act(async () => {
+      statusAnswers[0]({ preferred: 'direct', sequence, closure });
+    });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    view.unmount();
+    await act(async () => {
+      endWrites();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it('keeps a terminal socket gated across a pending v4 return read and subsequent yes: owed window', async () => {
+    vi.resetModules();
+    const originalFetch = window.fetch;
+    const answers: Array<(value: unknown) => void> = [];
+    let emit: (payload: unknown) => void = () => {};
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      value: {
+        contract: 1,
+        platform: 'ios',
+        shellVersion: '1.0 (1)',
+        capabilities: { direct: 4 },
+        call: vi.fn(
+          (method: string) =>
+            new Promise((resolve) => {
+              if (method === 'direct.status') answers.push(resolve);
+              else resolve(null);
+            }),
+        ),
+        on: (event: string, handler: (payload: unknown) => void) => {
+          if (event === 'direct.transportChanged') emit = handler;
+          return () => undefined;
+        },
+      },
+    });
+    const connections = await import('@/lib/pageConnections');
+    connections.installPageFetchCounting();
+    const native = await import('@/lib/native');
+    // The page ships without its word; this is what the word stands on.
+    native.directWriteHold.ships = true;
+    const { TerminalView } = await import('./TerminalView');
+
+    // Start the baseline read and settle it.
+    expect(native.nativeDirectBaselineState()).toBe('pending');
+    expect(answers).toHaveLength(1);
+    await act(async () => {
+      answers[0]({ preferred: 'tunnel', sequence: 1, closure: 0 });
+    });
+
+    // Simulate a return: direct.status({ writes: 'held' }) is pending and
+    // holdRequestsForReturn has opened an all-request hold.
+    let visibility: DocumentVisibilityState = 'hidden';
+    const originalVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      visibility = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(answers).toHaveLength(2);
+
+      // A terminal mounts while the return status read is still pending:
+      // must NOT open a socket yet.
+      render(<TerminalView sessionId="term-return" />);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Return answers with yes: 'owed': write hold opens before the return
+      // hold releases, so the terminal STILL stays gated.
+      await act(async () => {
+        answers[1]({ preferred: 'direct', sequence: 2, closure: 0, yes: 'owed' });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Confirmation arrives (higher sequence without yes: 'owed'): socket opens once.
+      await act(async () => {
+        emit({ preferred: 'direct', sequence: 3, closure: 0 });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-return');
+    } finally {
+      window.fetch = originalFetch;
+      if (originalVis) Object.defineProperty(document, 'visibilityState', originalVis);
+      else Reflect.deleteProperty(document, 'visibilityState');
+    }
+  });
+
+  it('opens immediately during holdPageRequests() below direct v4 and on desktop', async () => {
+    vi.resetModules();
+    installShell({ direct: 3 });
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endHandover = connections.holdPageRequests();
+    try {
+      render(<TerminalView sessionId="term-v3-handover" />);
+      await act(async () => {
+        statusAnswers[0]({ preferred: 'direct', sequence: 1, closure: 0 });
+      });
+      // A non-socket-gating hold (hand-over or v2/v3 return) must not block sockets.
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-v3-handover');
+    } finally {
+      endHandover();
+    }
+  });
 });

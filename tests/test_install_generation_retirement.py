@@ -89,6 +89,31 @@ def collect(launcher):
     return retention.collect_install_generations(launcher)
 
 
+def test_a_start_beside_an_update_collects_nothing_and_shows_no_traceback(installation, caplog):
+    root, launcher = installation
+    for name in ("old", "new"):
+        activate(root, launcher, name)
+    (root / "left").mkdir()
+    held, done = threading.Event(), threading.Event()
+
+    def update():
+        with upgrade.atomic_upgrade_lock():
+            held.set()
+            done.wait(30)
+
+    updating = threading.Thread(target=update)
+    updating.start()
+    try:
+        assert held.wait(30)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=retention.logger.name):
+            assert collect(launcher) == []
+    finally:
+        done.set()
+        updating.join()
+    assert [(line.levelname, line.exc_info) for line in caplog.records] == [("INFO", None)]
+
+
 @pytest.mark.parametrize("link", ["symlink", "hardlink", "copy"])
 @pytest.mark.parametrize("layout", ["tools", "uv/tools"])
 def test_repeated_installations_leave_only_selected_generation(

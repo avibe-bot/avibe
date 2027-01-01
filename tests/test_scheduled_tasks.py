@@ -1047,7 +1047,7 @@ def test_store_round_trip_persists_argv_command_task(tmp_path: Path) -> None:
     assert saved.shell_command is None
     assert saved.timeout_seconds is None
     assert saved.has_command is True
-    assert saved.on_failure == "none"
+    assert saved.on_failure == "auto"
 
 
 def test_message_task_keeps_command_columns_null(tmp_path: Path) -> None:
@@ -1091,7 +1091,6 @@ def test_from_dict_defaults_command_fields_for_legacy_payloads() -> None:
     assert task.timeout_seconds is None
     assert task.last_exit_code is None
     assert task.has_command is False
-    assert task.on_failure == "none"
     assert task.to_dict()["shell_command"] is None
 
 
@@ -10098,9 +10097,11 @@ def test_restart_settles_terminal_activity_without_inventing_visible_text(
     assert activity_store.list_activities() == []
 
 
-def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
+@pytest.mark.parametrize('stopped', [False, True])
+def test_restart_reports_disconnected_activity_without_a_turn(
     tmp_path: Path,
     monkeypatch,
+    stopped,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     from storage.importer import ensure_sqlite_state
@@ -10126,6 +10127,8 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
         run_id=request.id,
     )
 
+    if stopped:
+        assert request_store.cancel_run(request.id)
     recovered_registry = SessionActivityRegistry(activity_store)
     controller = SimpleNamespace(
         agent_service=SimpleNamespace(activities=recovered_registry),
@@ -10138,8 +10141,8 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
 
     terminal = request_store.get_run(request.id)
     assert terminal is not None
-    assert terminal["status"] == "canceled"
-    assert terminal["error"] == "Background Activity task-live disconnected"
+    assert terminal["status"] == ('canceled' if stopped else 'failed')
+    assert terminal['metadata']['interrupt_reason'] == ('stopped' if stopped else 'restarted')
     assert activity_store.list_activities() == []
 
 
@@ -18651,6 +18654,29 @@ def _add_command_task(
     )
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_running_command_counts_as_work(tmp_path: Path, monkeypatch, fails: bool) -> None:
+    """A backup has no Turn. An engine that may take Avibe down is not tried while it runs."""
+
+    _command_task_env(tmp_path, monkeypatch)
+    store = ScheduledTaskStore()
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    execute, seen = service._execute_command_task, []
+
+    async def watched(*args, **kwargs):
+        seen.append(service.commands_running)
+        if fails:
+            raise RuntimeError("cut short")
+        return await execute(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_execute_command_task", watched)
+    try:
+        _fire_command_task(service, _add_command_task(store, shell_command="exit 0", cwd=str(tmp_path)))
+    except RuntimeError:
+        assert fails
+    assert seen == [1] and service.commands_running == 0
+
+
 def test_command_task_fire_records_a_successful_run_and_exit_code(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -19326,8 +19352,7 @@ def _escalation_command_task(
 
 
 @pytest.mark.parametrize("policy,schedule,explicit,creator,report", [
-    ("none", "cron", False, True, "silent"),
-    ("none", "at", True, True, "silent"),
+    ("none", "at", True, True, "explicit"),
     ("auto", "at", False, True, "creator"),
     ("auto", "at", False, False, "fallback"),
     ("agent", "cron", False, True, "creator"),
@@ -19360,13 +19385,14 @@ def test_command_failure_report_uses_only_its_existing_owner(
             assert not turns and not run["metadata"].get("escalation_run_id")
 
 
-def test_repeat_failure_reports_second_match_once_then_rearms(tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy", ["auto", "none"])  # Until 3.3.1 a row could say none, and its Session heard nothing.
+def test_repeat_failure_reports_second_match_once_then_rearms(tmp_path, monkeypatch, policy):
     """SCT-063: two matching failures open one incident, independent of previous service processes."""
     _command_task_env(tmp_path, monkeypatch)
     store = ScheduledTaskStore()
     task = _escalation_command_task(
         store, tmp_path, shell_command='read reason < reason; [ "$reason" = ok ] || { echo "$reason" >&2; exit 7; }',
-        session_id=_bare_session_row(workdir=tmp_path, anchor="repeat_report"), on_failure="auto",
+        session_id=_bare_session_row(workdir=tmp_path, anchor="repeat_report"), on_failure=policy,
     )
     report_count = 0
     for reason, should_report in [
@@ -19459,10 +19485,12 @@ def test_repeat_failure_only_a_settled_success_clears_the_incident(tmp_path, mon
         assert len(_escalation_runs(store)) == expected_reports, (code, stop)
 
 
-def test_repeat_failure_without_maintainer_owes_one_user_notice(tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy", ["auto", "none"])
+def test_repeat_failure_without_maintainer_owes_one_user_notice(tmp_path, monkeypatch, policy):
+    """With none this was a Task that had failed 620 times in two days while nobody knew (2027-01-01)."""
     _command_task_env(tmp_path, monkeypatch)
     store = ScheduledTaskStore()
-    task = _escalation_command_task(store, tmp_path, shell_command="exit 8", on_failure="auto")
+    task = _escalation_command_task(store, tmp_path, shell_command="exit 8", on_failure=policy)
     service = _scheduled_service_with_ledger(tmp_path, store, [])
     for owes_notice in (False, True, False):
         run = _fire_command_task(service, store.get_task(task.id))
@@ -21765,7 +21793,7 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
         executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited", "cron": "*/5 * * * *",
-                                            "metadata": {**task.metadata, "on_failure": "none", "words": {"by": "ses_product", "at": "x"}}})
+                                            "metadata": {**task.metadata, "on_failure": "agent", "words": {"by": "ses_product", "at": "x"}}})
         assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
         assert (
@@ -21775,9 +21803,8 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
 
         settled = store.get_run(queued.id)
         assert settled is not None, f"{label}: the settled run is unreadable"
-        assert settled["metadata"]["on_failure"] == "none"
+        assert settled["metadata"]["on_failure"] == "agent"
         assert settled["metadata"]["words"]["by"] == "ses_product"  # Whose words it brings (``whose_note``).
-        assert "owed_failure_notice" not in settled["metadata"]
         assert settled["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo edited",
             "argv": [],

@@ -66,6 +66,43 @@ Keep the normal script-readable result and the existing Stop boundary.
 Do not infer an Antigravity final from ACP session metadata or an OpenCode
 final from an idle server. OpenCode's existing live poll owner remains responsible.
 
+### OpenCode: from a lost poll to the same Turn
+
+A saved conversation alone doesn't establish that its writer stopped. Keep
+[owner mismatch handling](opencode-restart-owner-wait.md) and live poll recovery
+first. Server death is not command death: a detached shell outlived its server
+in a simulated crash. Require a managed stop that observed the exact wire
+attempt on a descendant before signalling and confirmed the observed tree
+exited. Keep only attempt IDs in the existing stop receipt. Missing evidence,
+a surviving command, and older receipts do not qualify. Prepare a replacement's
+cold directory outside startup and Session admission, then restore afresh
+through the same transport and ownership gates. Only the exact accepted poll
+can hand off to the shared restart receipt. Check native history in the
+same directory, reject another writer, queued input or ambiguous answer, and
+check again before writing. Carry the accepted selection and original Turn,
+Delivery and Run. Give the cut fact its own native attempt. Never resubmit the
+original request, create or fork a conversation, or run an old command. Stop,
+a newer immediate input and the restart streak keep their usual priority.
+When the evidence doesn't suffice use today's interruption path, not a new UI.
+
+On macOS system shells can hide their environment. An active session alone
+cannot identify an unmarked command: language servers and older helpers can
+belong to the same generation. While polling a single active session, bind
+only the exact running Bash call to a unique matching direct shell with its
+own process group. Keep the wire attempt, call identity, PID and birth, not
+its arguments. A managed tree stop must see the same live shell and confirm
+exit. Check the call again against native history. Missing, stale or ambiguous
+evidence keeps the old behavior. Test a hidden environment, stale helpers,
+PID reuse, amended calls and surviving children; compare a real managed
+restart before and after with the system shell in a disposable Mac guest.
+
+Verify with a real poll and SQLite: a dead writer with a uniquely attributable
+unfinished command must no longer fail immediately; the existing live and
+mismatch tests never exercise this handoff. Change each proof independently,
+including a second loss during dispatch. Compare installed managed restart
+with controller-only loss mid-command; count effects and answers on the original
+Run independently of native message count.
+
 ## Codex: continue the interrupted Turn
 
 A stored final wins. Otherwise require the exact bound thread, latest native
@@ -115,6 +152,48 @@ already delivered. Do not submit the original prompt on restart.
   test the ACP wire separately for wrong binding, a blocked write and refusal.
   Validate the real service with synthetic work on a managed restart and a
   killed controller. Count the effect at the command, not from a tool request.
+
+## Claude Code: continue only after the original writer has exited
+
+A controller loss can leave a Claude writer alive through the next service
+start. It can finish the command, record the result and even write the answer.
+Record its process identity with the primary input. A warm child of this
+same service is not a leftover; keep the usual stale-runtime release. While
+a previous service's writer is verified alive, keep the Turn open across
+restarts. Recheck without signaling.
+Expose the time the hold began in the running Session's turn state, not as a
+chat message. Notify the queue on each transition, including a continuation
+that does not end the Turn. Retry timed-out reads after 5, 30 and 120 seconds.
+An unverifiable writer takes the existing path: look for the exact final,
+otherwise interrupt and release queued work. Never continue that Turn.
+
+A command can also own an Activity. When the service disconnects, its Activity
+can end in the old service or be recovered by the next one. Neither path may
+cancel a Run still owned by that accepted Claude Turn. The Turn delivers the
+saved answer, continues, or fails the Run so its usual interruption notice
+can appear. This does not change deliberate Stop or forced runtime refresh.
+
+A deliberate Stop pins the original Turn and attempt. Verify the writer's
+birth, launch marker and old controller's absence before signaling. Capture
+only marked commands under this writer since this input, excluding earlier
+servers and their children. Check inside a pidfd on Linux or an opened handle
+on Windows. On macOS and on Linux when Python lacks either pidfd function or
+either syscall returns ENOSYS, recheck immediately before the PID signal;
+the check and signal are not atomic. No other pidfd error permits fallback.
+Save command identities first; until all have exited,
+a failed Stop cannot authorize a second writer. Test reuse on all
+three paths, the writer exiting during Stop, and two concurrent presses.
+
+Take the exact final first. Otherwise only an unambiguous unfinished
+primary chain may authorize a single fenced continuation. Never infer this
+from a missing final: an error, a later input, a possible answer or a damaged
+chain all lack finals too. Preserve the route, queue, speech and restart rules
+above. Older receipts still allow exact final recovery, not continuation.
+
+Test truncated chains separately from final recovery, then exercise live,
+unknown and recycled process identities, route changes, later input, Stop
+and repeated dispatch loss. Check a managed cut with the real CLI.
+Count the command's own effects separately from answers and Run settlement.
 
 ## Remaining seams
 

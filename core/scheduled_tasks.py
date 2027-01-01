@@ -688,6 +688,9 @@ class ScheduledTaskService:
     #: run from being held ``running`` for the life of the install.
     _MAX_COMMAND_WORKER_REAP_ATTEMPTS = 3
 
+    #: Commands of Tasks that run now. They have no Turn, and are work all the same.
+    commands_running = 0
+
     def __init__(
         self,
         controller,
@@ -3015,6 +3018,17 @@ class ScheduledTaskService:
         model, _, _ = session_model_settings(selection, fallback_model=agent.model)
         return agent.backend, model
 
+    def _chat_effort(self, session_id: str) -> str | None:
+        """The effort a chat's next Turn asks for. A relay can offer each one as a model of its own, with a state of its own."""
+        target = resolve_session_id_target(session_id)
+        selection = {"reasoning_effort": target.reasoning_effort, "metadata": target.metadata}
+        _, effort, explicit = session_model_settings(selection)
+        agents = getattr(self.controller, "vibe_agent_store", None)
+        if effort or "reasoning_effort" in explicit or agents is None or not (target.agent_id or target.agent_name):
+            return effort
+        agent = agents.require_reference_by_id(target.agent_id) if target.agent_id else agents.require_reference(target.agent_name)
+        return agent.reasoning_effort
+
     def _defer_request(self, run_id: str, delay: float = _FAILURE_NOTICE_RECHECK_SECONDS) -> None:
         now = time.monotonic()
         self._failure_notice_rechecks = {
@@ -5046,8 +5060,9 @@ class ScheduledTaskService:
         terminal and the Run waits on that Activity. One that ends while the
         Turn still runs, such as a background task the Agent stops or sees fail,
         is a step the Agent answers in that Turn, so the Turn's terminal decides
-        the Run. A ``recovered`` terminal comes from before a restart: its Turn
-        is gone and cannot answer it, so the Activity's outcome settles the Run.
+        the Run. A recovered Activity normally has no live Turn. A disconnected
+        Claude step, though, may still belong to a Turn that startup must resume
+        or interrupt. Losing that connection is not a Stop.
 
         An Activity whose metadata names an ``interrupt_reason`` was ended by
         the service itself, as a forced runtime refresh does. Its Runs then
@@ -5061,6 +5076,12 @@ class ScheduledTaskService:
             # that Message owns Run settlement so output and callback stay aligned.
             return []
         interrupt_reason = str((getattr(activity, "metadata", None) or {}).get("interrupt_reason") or "") or None
+        from_claude = getattr(activity, "backend", None) == "claude"
+        disconnect = activity_status == "disconnected" and from_claude and (
+            recovered or getattr(self.controller, "shutdown_requested", False) is True
+        )
+        if interrupt_reason is None and disconnect:
+            interrupt_reason = SETTLED_BY_RESTARTED
         if interrupt_reason:
             terminal_status = SETTLEMENT_TERMINAL_STATUS.get(interrupt_reason, "failed")
         else:
@@ -5096,6 +5117,22 @@ class ScheduledTaskService:
             and not interrupt_reason
             and activity_status in {"failed", "stopped", "killed"}
         )
+        # Both teardown and startup can see this disconnect before Turn recovery.
+        # Do not manufacture a cancellation that would forbid continuation AND
+        # suppress the Run's own failure notice. Keep explicit interruptions and
+        # Runs already waiting for a terminal Activity on their normal path.
+        if (run_ids and from_claude and (recovered or disconnect)
+                and interrupt_reason in (None, SETTLED_BY_RESTARTED)
+                and (turn_id := getattr(activity, "turn_id", None))
+                and (sqlite := getattr(self.request_store, "sqlite_backend", None)) is not None):
+            from storage import message_deliveries
+
+            with sqlite.engine.connect() as conn:
+                turn = message_deliveries.get_turn(conn, turn_id)
+                if (turn and turn["backend"] == "claude" and turn["state"] == "active"
+                        and turn["start_receipt_outcome"] == "accepted"):
+                    owned = set(message_deliveries.accepted_agent_run_ids_for_turn(conn, turn_id))
+                    run_ids = [rid for rid in run_ids if rid not in owned]
         for run_id in run_ids:
             self.request_store.defer_run_terminal(
                 run_id,
@@ -7053,12 +7090,16 @@ class ScheduledTaskService:
             # ``on_failure == "agent"`` definition queues its escalation turn from in
             # there, in the same transaction as its result stamp -- it does not dispatch
             # one from here.
-            return await self._execute_command_task(
-                task,
-                execution_id=execution_id,
-                disable_one_shot=disable_one_shot,
-                schedule_generation=schedule_generation,
-            )
+            self.commands_running += 1
+            try:
+                return await self._execute_command_task(
+                    task,
+                    execution_id=execution_id,
+                    disable_one_shot=disable_one_shot,
+                    schedule_generation=schedule_generation,
+                )
+            finally:
+                self.commands_running -= 1
         try:
             if task.session_policy == "create_per_run":
                 session_id = await self._store_step(

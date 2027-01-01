@@ -319,11 +319,33 @@ ordinary targets. Both endpoints are audited without window titles; a bare
 destination retains its position with null window identity.
 
 Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
-security tests plus 13 Windows desktop-control native tests (26 total) under
-the disposable ordinary-user account and verifies the hosted `mcp-wire` exact
-tool contract against `desktop-control/tools-windows-v0.31.0.json`. Interactive
-multi-monitor capture, live browser UIA URL reading, and live drag delivery
-remain Phase 2 interactive GUI acceptance items.
+security tests, 13 Windows desktop-control native tests, and 7 Windows
+window-capture isolation tests (33 total) under the disposable ordinary-user
+account and verifies the hosted `mcp-wire` exact tool contract against
+`desktop-control/tools-windows-v0.31.0.json`. Interactive multi-monitor
+capture, live browser UIA URL reading, and live drag delivery remain Phase 2
+interactive GUI acceptance items.
+
+## Windows window-only capture
+
+Patch: `patches/0010-windows-window-capture.patch`, applied after `0001`,
+`0002`, and `0007` on Windows only. The Windows manifest and build provenance
+record all four patches and their digests in order (`0001` → `0002` → `0007` →
+`0010`). Neither Windows tool snapshot, neither managed policy, nor the macOS
+patch chain changes.
+
+A Windows window screenshot (`get_window_state` and `zoom`) shows that window
+only or returns no picture with an explicit unavailable reason. Window-scoped
+capture uses only window-owned backends (`Windows.Graphics.Capture` and
+`PrintWindow` with `PW_RENDERFULLCONTENT` and DWM extended-frame cropping) and
+refuses screen-region capture. When neither backend can produce a usable frame
+for the requested window, `get_window_state` omits the image and sets
+`screenshot_error` while keeping any accessibility tree elements, and `zoom`
+returns an error. The unavailable reason names whole-desktop observation and
+its display pixel coordinates only when live Full Desktop Control admission is
+enabled; when disabled or unavailable, it states that window-isolated capture
+is unavailable and screen-region capture is refused, and that any returned
+accessibility elements remain usable.
 
 ## Windows security and literal-launch supplement (not yet packaged)
 
@@ -419,3 +441,55 @@ Expected Windows tool-metadata differences from 0001 are `hotkey.description`,
 `idempotent=false`. Packaging must derive its snapshot from actual patched MCP
 `tools/list`; `dump-docs` alone is insufficient. Refresh packaging provenance and
 perform native/signed acceptance in the separate integration before activation.
+
+## macOS managed file picker
+
+`0011-macos-select-file.patch` adds the private `select_file` tool to the
+macOS `mac-file-picker-v1` profile. The macOS desktop v2 policy and snapshot
+stay frozen so old shells and Runtimes can still negotiate that pair. The
+Controller alone publishes the short-lived selection lease next to the
+full-desktop policy. The nonce binds the driver-visible session, original
+PID/window, exact picker, file identity and expiration. It does not store a
+pathname or a folder list. The full-desktop toggle does not grant file selection.
+
+The supported automated path is an AppKit remote Open panel whose client AX
+sheet leads to an Apple-signed service and whose selected AX file reference
+matches the admitted regular file identity. Missing ancestry, unusable AX
+rows, and unsupported picker views keep the manual continuation. A script
+should activate the original window before opening the picker; the driver
+checks live system AX focus and WindowServer foreground ownership and never
+activates an unknown input target. It resolves the Go To chord in the current
+keyboard layout on the AppKit main queue, using a bounded read before posting
+the paired events. The picker must be in the supported list view. The opening directory need
+not contain a regular file; the exact single selection and enabled Open are
+proved at commit. Readable original observations keep their ordinary elements,
+screenshot and action admission, with separate passive picker evidence. The driver's
+successful result verifies the handoff and clearance. App-specific readback
+confirms receipt separately. An ambiguous `AXPress` is never repeated. After
+revoking a lost-reply lease, the Controller may check the same daemon's actual
+desktop mutex via its private, output-free settlement query, even if the
+original driver session has retired. This does not revive the session; a
+cancelled waiter cannot release a still-running worker or its cleanup.
+
+The patch also fixes the shared #5844 clearance check to read the dictionary
+value of `kCGSessionOnConsoleKey` from `CGSession.h`. The macro expands to
+`kCGSSessionOnConsoleKey`, and the dictionary must explicitly identify the
+active console and a completed login. The native gate includes tests for
+missing, malformed, and locked session flags.
+
+For a non-GUI contract check against a local helper, run
+`node desktop/cua-driver/fixtures/select-file.mjs --settlement-only DRIVER SCRATCH_PARENT`.
+It exercises real daemon and proxy settlement for a retired session and verifies
+that ordinary calls, near matches and the older profile remain refused.
+
+For an already authorized isolated macOS GUI session, run
+`node desktop/cua-driver/fixtures/select-file.mjs --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT`.
+The parents are test-owned workspace locations on a local filesystem. The
+fixture creates and removes its own files, daemon state, and Chrome for Testing
+profile, enables both mock keychain flags, starts with a directory containing
+only subfolders, checks lease and picker identity refusals before input, and
+reads back the original HTML input after the genuine native picker closes.
+The driver accepts readable regular local files with no-follow component
+traversal and matching inode/device; hardlinks, network volumes and Finder aliases
+are refused. File visibility, names and shared directory modes impose no
+additional authorization rules.

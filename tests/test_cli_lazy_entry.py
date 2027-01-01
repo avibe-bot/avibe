@@ -25,7 +25,7 @@ _MISSING_SUBCOMMANDS = [
      "usage: vibe models [-h] {list,image,sources,routes,tools,quota,usage,status} ...", None),
     (["model-requests"], "{list,show,export}", "usage: vibe model-requests [-h] {list,show,export} ...", None),
     (["harness"], "{status}", "usage: vibe harness [-h] {status} ...", None),
-    (["session"], "{list,get,queue,send-now,update}", "usage: vibe session [-h] {list,get,queue,send-now,update} ...",
+    (["session"], "{list,get,queue,send-now,update,condense}", "usage: vibe session [-h] {list,get,queue,send-now,update,condense} ...",
      "Run one of the session subcommands below. Start with: vibe session list"),
     (["session", "queue"], "{list,remove}", "usage: vibe session queue [-h] {list,remove} ...", None),
     (["vault"], "{list,find,tags,edit,remove,run,fetch,access,sign,await,request,release,export,inject,key}",

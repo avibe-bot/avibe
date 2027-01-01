@@ -1,10 +1,12 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MobileBrandHeader } from './MobileChrome';
+import { useNativeAccountActionRegistration } from '../lib/useNativeAccountActionRegistration';
+import { useNativePresentationCapability } from '../lib/useNativePresentationCapability';
 
 const auth = vi.hoisted(() => ({
   email: 'max@example.com' as string | null,
@@ -45,6 +47,8 @@ afterEach(() => {
   auth.signingOut = false;
   auth.signOut.mockClear();
   Reflect.deleteProperty(window, 'avibeNative');
+  Reflect.deleteProperty(window, 'avibeAndroidVoice');
+  vi.restoreAllMocks();
 });
 
 describe('MobileBrandHeader native account action', () => {
@@ -69,18 +73,41 @@ describe('MobileBrandHeader native account action', () => {
     expect(auth.signOut).not.toHaveBeenCalled();
   });
 
-  it('uses the existing Web sign-out path when native presentation rejects', async () => {
-    installBridge(vi.fn(async () => {
-      throw new Error('unsupported');
-    }));
+  it('does not sign out when a second tap is refused because the account already covers the page', async () => {
+    const call = vi.fn<() => Promise<null>>().mockResolvedValueOnce(null)
+      .mockRejectedValueOnce({ code: 'forbidden', message: 'The selected instance is not visible.' });
+    installBridge(call);
     render(
       <MemoryRouter>
         <MobileBrandHeader nativeAccountAction />
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'appShell.accountMenuLabel' }));
-    await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
+    const button = screen.getByRole('button', { name: 'appShell.accountMenuLabel' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(auth.signOut).not.toHaveBeenCalled();
+  });
+
+  it('does not sign out if a second compatibility tap arrives after the account sheet opens', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const call = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('not foreground'));
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { accountPresentation: 2 }, call, on: vi.fn() },
+    });
+    render(<MemoryRouter><MobileBrandHeader nativeAccountAction /></MemoryRouter>);
+
+    const button = screen.getByRole('button', { name: 'appShell.accountMenuLabel' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    expect(call.mock.calls).toEqual([['app.showAccount', {}], ['app.showAccount', {}]]);
+    expect(auth.signOut).not.toHaveBeenCalled();
   });
 
   it('keeps ordinary browser headers unchanged', () => {
@@ -133,7 +160,7 @@ describe('MobileBrandHeader instance name (ui/design: mobile-app/switcher/b-home
     expect(call.mock.calls.filter(([method]) => method === 'app.info')).toHaveLength(1);
   });
 
-  it('signs out on the Web when the shell refuses to open its Account page', async () => {
+  it('does not sign out when the shell refuses to open its Account page', async () => {
     const refusing = vi.fn(async (method: string) => {
       if (method === 'app.showAccount') throw { code: 'invalid_params', message: 'start' };
       return shell('Studio')(method);
@@ -141,8 +168,38 @@ describe('MobileBrandHeader instance name (ui/design: mobile-app/switcher/b-home
     installBridge(refusing, B);
     header();
     fireEvent.click(screen.getByRole('button', { name: 'appShell.accountMenuLabel' }));
-    await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
-    expect(refusing).toHaveBeenCalledWith('app.showAccount', { start: 'account' });
+    await waitFor(() => expect(refusing).toHaveBeenCalledWith('app.showAccount', { start: 'account' }));
+    await act(async () => undefined);
+    expect(auth.signOut).not.toHaveBeenCalled();
+  });
+
+  it('takes over the header only when the Android compatibility bridge arrives', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const HeaderWithRegistration = () => {
+      const available = useNativePresentationCapability('accountPresentation', 2);
+      useNativeAccountActionRegistration(available);
+      return <Header nativeAccountAction={available} />;
+    };
+    render(<MemoryRouter><HeaderWithRegistration /></MemoryRouter>);
+    expect(screen.getByText('appShell.title')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'appShell.accountMenuLabel' })).toBeNull();
+
+    const call = shell('Studio');
+    act(() => {
+      Object.defineProperty(window, 'avibeAndroidVoice', {
+        configurable: true,
+        value: { contract: 1, platform: 'android', capabilities: { accountPresentation: 2, instancePresentation: 1 }, call, on: vi.fn() },
+      });
+      window.dispatchEvent(new Event('avibe:android-compat-bridge-ready'));
+    });
+    const name = await screen.findByRole('button', { name: 'appShell.switchInstanceLabel' });
+    expect(name.textContent).toBe('Studio');
+    expect(screen.queryByText('appShell.title')).toBeNull();
+    expect(call.mock.calls.filter(([method]) => method === 'app.setAccountActionAvailable')).toEqual([
+      ['app.setAccountActionAvailable', { available: true }],
+    ]);
+    fireEvent.click(name);
+    await waitFor(() => expect(call).toHaveBeenCalledWith('app.showInstances', {}));
   });
 
   it('keeps "Avibe" without the capability', async () => {

@@ -766,45 +766,85 @@ def test_desktop_readiness_waits_out_a_database_update(monkeypatch, migrating_fo
         assert time.monotonic() - started >= migrating_for
 
 
+@pytest.mark.parametrize("answers_ready", [True, False])
 @pytest.mark.parametrize(
-    ("initially_migrating", "setup_seconds", "expected"),
-    [(True, 60, 1234), (False, 60, None), (True, runtime.SERVICE_MIGRATION_TIMEOUT_SECONDS + 1, None)],
+    ("initially_migrating", "setup_seconds", "budget_left"),
+    [(True, 60, True), (False, 60, False), (True, runtime.SERVICE_MIGRATION_TIMEOUT_SECONDS + 1, False)],
 )
-def test_desktop_readiness_accounts_for_client_setup(monkeypatch, initially_migrating, setup_seconds, expected):
-    """The update can finish while the HTTP client is opening, before its first poll."""
+def test_desktop_readiness_accounts_for_client_setup(
+    monkeypatch, initially_migrating, setup_seconds, budget_left, answers_ready
+):
+    """The update can finish while the HTTP client is opening, before its first poll.
+
+    Where opening it took the whole budget, one question is still asked: a
+    service that answers is not ended, one that is not ready gets no more time.
+    """
     import httpx
     import time
 
-    offset = 0
+    offset = [0]
     requests = []
 
     def ready(request):
         requests.append(request.url.path)
-        return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":true}'))
+        if answers_ready:
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":true}'))
+        offset[0] += 4  # so that a budget of 10 s ends by itself
+        return httpx.Response(503, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":false}'))
 
     class Client(httpx.AsyncClient):
         async def __aenter__(self):
-            nonlocal offset
-            offset = setup_seconds
+            offset[0] = setup_seconds
             return await super().__aenter__()
 
     # Advance only the startup wait's clock, not asyncio's request deadline.
-    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0]))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: Client(transport=httpx.MockTransport(ready), **kw))
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kw: 1234)
-    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: initially_migrating and offset == 0)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: initially_migrating and offset[0] == 0)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: True)
     result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=10)
-    assert result == expected
-    assert requests == (["/ready"] if expected is not None else [])
+    assert result == (1234 if answers_ready else None)
+    if answers_ready or not budget_left:
+        assert requests == ["/ready"]
+    else:
+        assert len(requests) == 3
+
+
+def test_desktop_readiness_asks_once_more_when_time_was_lost_after_a_question(monkeypatch):
+    """The disk stalled, or the computer slept, between two questions: the answer from before says nothing."""
+    import httpx
+    import time
+
+    offset = [0.0]
+    asked = []
+
+    def reply(request):
+        asked.append(request.url.path)
+        ready = b"true" if len(asked) > 1 else b"false"
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":' + ready + b"}"))
+
+    def look_up(**_kwargs):
+        if len(asked) == 1:
+            offset[0] = 300.0  # far beyond the budget, in the middle of a look-up
+        return 1234
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0]))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw))
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", look_up)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: False)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: True)
+    assert runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=10) == 1234
+    assert asked == ["/ready", "/ready"]
 
 
 @pytest.mark.parametrize(
-    ("import_seconds", "budget_seconds", "expect_probes"),
-    [(1.2, 1.0, False), (0.6, 1.0, True)],
+    ("import_seconds", "budget_seconds", "most_probes"),
+    [(1.2, 1.0, 1), (0.6, 1.0, 2)],
 )
 def test_desktop_readiness_charges_import_time_against_budget(
-    monkeypatch, import_seconds, budget_seconds, expect_probes
+    monkeypatch, import_seconds, budget_seconds, most_probes
 ):
     """Lazy imports inside wait_for_desktop_startup_ready must not extend timeout."""
     import builtins
@@ -839,12 +879,9 @@ def test_desktop_readiness_charges_import_time_against_budget(
 
     result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=budget_seconds)
     assert result is None
-    if expect_probes:
-        # 0.6 s spent importing leaves only 0.4 s of the 1.0 s budget (2 probes at +0.25 s each),
-        # not a fresh 1.0 s (which would allow 4+ probes).
-        assert 1 <= len(observations) <= 2
-    else:
-        assert observations == []
+    # 0.6 s spent importing leaves only 0.4 s of the 1.0 s budget (2 probes at +0.25 s each),
+    # not a fresh 1.0 s (which would allow 4+ probes). Nothing left still allows one.
+    assert 1 <= len(observations) <= most_probes
 
 
 @pytest.mark.parametrize(
@@ -2420,3 +2457,133 @@ def test_fast_desktop_endpoint_origin_fields_matches_effective_ui_bind_host(
     )
     expected_bind_host = runtime.effective_ui_bind_host(fake_config)
     assert desktop_origin(bind_host, port) == desktop_origin(expected_bind_host, 6123)
+
+
+@pytest.mark.parametrize("timeout_stage", ["health", "ready", "ready_body", "ready_http_error_body"])
+@pytest.mark.parametrize("exc_kind", ["timeout", "url_timeout"])
+@pytest.mark.parametrize("argv_style", ["modern", "legacy"])
+def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
+    tmp_path, monkeypatch, timeout_stage, exc_kind, argv_style
+):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
+    runtime.ensure_dirs()
+    paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
+
+    class OkResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class StalledBodyResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            raise TimeoutError("timed out reading body")
+
+    class StalledErrorBody(urllib.error.HTTPError):
+        def __init__(self, url: str):
+            super().__init__(url, 503, "Service Unavailable", hdrs=None, fp=None)
+
+        def read(self, *_args, **_kwargs):
+            raise TimeoutError("timed out reading error body")
+
+    def raise_timeout():
+        if exc_kind == "timeout":
+            raise TimeoutError("timed out")
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    def fake_urlopen(url, timeout):
+        del timeout
+        if timeout_stage == "health" and url.endswith("/health"):
+            raise_timeout()
+        if timeout_stage == "ready" and url.endswith("/ready"):
+            raise_timeout()
+        if timeout_stage == "ready_body" and url.endswith("/ready"):
+            return StalledBodyResponse()
+        if timeout_stage == "ready_http_error_body" and url.endswith("/ready"):
+            raise StalledErrorBody(url)
+        return OkResponse()
+
+    if argv_style == "modern":
+        cmdline = runtime.ui_server_argv(sys.executable, "127.0.0.1", 5123)
+        cmd_str = " ".join(cmdline)
+    else:
+        cmdline = None
+        cmd_str = "from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', 5123)"
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, "get_process_command", lambda pid: cmd_str if pid == 12345 else None)
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(cmdline=lambda: cmdline) if (pid == 12345 and cmdline is not None) else (_ for _ in ()).throw(runtime.psutil.NoSuchProcess(pid)),
+    )
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda *a, **kw: pytest.fail("timed-out live UI must not be stopped"))
+    monkeypatch.setattr(runtime, "spawn_background", lambda *a, **kw: pytest.fail("timed-out live UI must not be replaced"))
+
+    info = runtime.ProcessStartInfo()
+    assert runtime.start_ui("127.0.0.1", 5123, start_info=info) == 12345
+    assert info.pid == 12345
+    assert info.reused is True
+
+
+@pytest.mark.parametrize("case", ["default_without_opt_in", "different_port", "different_host", "connection_refused"])
+def test_start_ui_still_replaces_when_not_opted_in_target_differs_or_connection_refused(tmp_path, monkeypatch, case):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+    from vibe.login_path import runtime_environment
+
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    if case == "default_without_opt_in":
+        monkeypatch.delenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
+    runtime.ensure_dirs()
+    paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
+    stopped = []
+    spawned_envs = []
+
+    def fake_urlopen(url, timeout):
+        del url, timeout
+        if case == "connection_refused":
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        raise TimeoutError("timed out")
+
+    old_host = "0.0.0.0" if case == "different_host" else "127.0.0.1"
+    old_port = 5124 if case == "different_port" else 5123
+    cmdline = runtime.ui_server_argv(sys.executable, old_host, old_port)
+
+    def fake_spawn(_args, pid_path, _stdout_name, _stderr_name, env=None):
+        spawned_envs.append(env or {})
+        pid_path.write_text("67890", encoding="utf-8")
+        return 67890
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, "get_process_command", lambda pid: " ".join(cmdline) if pid == 12345 else None)
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(cmdline=lambda: cmdline) if pid == 12345 else (_ for _ in ()).throw(runtime.psutil.NoSuchProcess(pid)),
+    )
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
+    monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
+
+    assert runtime.start_ui("127.0.0.1", 5123) == 67890
+    assert stopped == [12345]
+    assert spawned_envs and DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in spawned_envs[0]
+    assert DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in runtime_environment({DESKTOP_KEEP_UNRESPONSIVE_UI_ENV: "1"})

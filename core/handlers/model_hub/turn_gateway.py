@@ -38,6 +38,7 @@ from .classification import ResolutionDecision
 from .provenance import (
     BoundedProvenanceStore,
     ENGINE_DOWN_TURN_OUTCOME,
+    ENGINE_LOCKED_TURN_OUTCOME,
     GatewayTurnTerminalizer,
     HopOrigin,
     PROVENANCE_WRITE_COALESCE_SECONDS,
@@ -1027,7 +1028,7 @@ class ModelHubTurnGateway:
         if HANDBACK_HEADER in request.headers:
             if (backend != "vibey" or request.match_info.get("endpoint") != "responses"
                     or self._native.handback_for(request, token) is None):
-                return self._error_response(status=400, code="invalid_request_error")
+                return self._handback_refused()
         elif scope is not None:
             self._native.ordinary(scope)
         if (scope or "").startswith(HOOK_SCOPE_PREFIX):
@@ -1362,7 +1363,7 @@ class ModelHubTurnGateway:
                         request, self._authorized_token(request, backend), terminalizer.turn_id, model_id, resolution_model
                     )):
                 terminalizer.hand_back()
-                return self._error_response(status=400, code="invalid_request_error")
+                return self._handback_refused()
         if resolution_model is None:
             terminalizer.fail("protocol_error")
             return self._terminal_error_response(
@@ -1519,8 +1520,12 @@ class ModelHubTurnGateway:
             elif turn_outcome is None and exc.code == "model_unavailable":
                 # A typed refusal with no attempt identity: never borrow the launch Source.
                 turn_outcome = produce_turn_outcome("turn.model_unavailable", unavailable_model=resolution_model)
+            locked = False
             if turn_outcome is not None and turn_outcome.discriminator == "engine_down":
-                turn_outcome = replace(turn_outcome, local_error_detail=exc.local_error_detail)
+                locked = await self.service.engine_locked()
+                turn_outcome = replace(
+                    ENGINE_LOCKED_TURN_OUTCOME if locked else turn_outcome, local_error_detail=exc.local_error_detail,
+                )
                 terminalizer.engine_down(local_error_detail=exc.local_error_detail)
             elif turn_outcome is not None and turn_outcome.outcome == "no_candidate" and exc.supply_state is not None:
                 terminalizer.mark_no_candidate(exc.supply_state, exc.blockers)
@@ -1528,10 +1533,10 @@ class ModelHubTurnGateway:
                 # The resolver's local refusal (every Google hop skipped before
                 # admission) is classified like this gateway's own refusals above.
                 terminalizer.fail("protocol_error")
-            if exc.code == RECOVERY_EXHAUSTED_CODE:
+            if exc.code == RECOVERY_EXHAUSTED_CODE or locked:  # Asking again changes nothing, and every client would.
                 rendered = self._commit_and_render_turn_outcome(execution, terminalizer, turn_outcome)
                 message = RECOVERY_EXHAUSTED_MESSAGE
-                if turn_outcome is not None and turn_outcome.quota_notice is not None and rendered.message:
+                if turn_outcome is not None and (locked or turn_outcome.quota_notice is not None) and rendered.message:
                     message = rendered.message
                 # Native compatibility is keyed by the caller backend. Keep its
                 # transport result separate from actual upstream provenance.
@@ -2359,6 +2364,14 @@ class ModelHubTurnGateway:
             thread_fields=dict(outcome.thread_error_fields) if thread_receipt else None,
             rendered=rendered,
         )
+
+    def _handback_refused(self) -> web.Response:
+        """Avibe's own doubt whether this resend is still the Turn's. No provider was asked, so it is not called a refused
+        request: the run asks again with a new right."""
+        logger.warning("Model Hub did not admit a full resend of its own; the run asks again")
+        return self._error_response(
+            status=409, code="resend_not_admitted",
+            rendered=_RenderedTurnOutcome("resend_not_admitted", "Avibe did not recognize its own resend."))
 
     def _error_response(
         self,

@@ -76,11 +76,12 @@ pages have no place in Git: they are the ones that run tested. The version is
 that release, whose packages and Show Runtime the layer runs with. Native code,
 a file outside Avibe's packages, or one that Git does not hold ends the run.
 
-**Which apps can carry it.** A released app is named in the signed list only if
-it knows the root key and has the same `uv.lock`, dependencies, Runtime sources
-and Show Runtime; if the database has the same form in both; and if no merge
-since then changed the native shell and the program together. When no released
-app is left, layers pause until the next release candidate.
+**Which app can carry it.** A layer lies over the newest released app alone, and
+only if that app knows the root key and has the same `uv.lock`, dependencies,
+Runtime sources and Show Runtime; if the database has the same form in both; and
+if no merge since then changed the native shell and the program together. Else
+layers pause until the next release candidate. Whoever runs an older app installs
+the newest first: what came into it without a yes must not reach him by a layer.
 
 The form of the database is `storage/alembic`, the three files that run it,
 `storage/models.py`, and every statement elsewhere in the program that creates,
@@ -123,8 +124,12 @@ withdrawal is written. The first layer ever also waits for `resume`.
    half goes into `roots.json`, and an app with it is released.
 2. `scripts/model_hub_engine_signing_key.py --for program-layer` makes the layer
    key into the `program-layer-signer` environment, which only `master` may use.
-3. `scripts/program_layer.py keys` prints a digest, the root key signs it, and
-   the same command with that signature writes `desktop/program-layer/keys.json`.
+3. `scripts/program_layer.py keys --to-sign FILE` writes the list as the root key
+   signs it. `vibe vault sign ROOT_KEY --content-file FILE` shows a person that
+   list before the key signs; from the second list on, add
+   `--previous-keys-file desktop/program-layer/keys.json`, and the window also
+   shows what is new and what is gone. The same `keys` command with `--signature`
+   instead of `--to-sign` writes `desktop/program-layer/keys.json`.
 4. After its merge, a person presses `rehearse`. The next green commit is signed.
    Its files are put into the `program` directory of that released app on a
    hosted Mac, as if downloaded, and tried there: change to it, back, stop, and
@@ -143,7 +148,8 @@ layer key; what stops them is the reading of CODEOWNERS files, the steward's
 comparison of every signature with its pull request, and the root key. The key
 that writes to the mirror covers the whole bucket, the installers too, and not
 only `program/`; the same reading stands against its misuse. The consent
-comments can be written by anyone who can merge. A file on the mirror
+comments count from the owner's GitHub account alone, and everybody who
+merges uses it. A file on the mirror
 can be deleted by whoever holds the mirror's key; then nothing new comes.
 
 ## The loader
@@ -224,9 +230,9 @@ program being left (`vibe/program_layer_switch.py`):
 
 1. It makes sure of the day's copy of the database while the old program still
    runs, and takes one more once nothing writes any more.
-2. It starts the other program, waits until it is ready and says it is that
-   program and, where the public address worked before, until the look from
-   outside has passed ("Going back").
+2. It starts the other program, waits until the service and the pages are ready
+   and are that program and, where the public address worked before, until the
+   look from outside has passed ("Going back").
 3. Only then does it move the pointer. If anything before that fails, it starts
    the program it left, and that layer is not offered on this computer again.
 
@@ -236,6 +242,13 @@ accept it gives way to the accepted one in one to two minutes. A pointer to a
 layer that no longer may run is dropped when the
 service starts, so every `vibe` command runs the program the service runs.
 `history.jsonl` keeps one line for every change, with its reason.
+
+The desktop app starts Avibe by itself once nothing has answered for six
+seconds, and a change can take longer. Until the pointer moves, that start is
+the program being left. So every `vibe start` that meets a change of program
+waits until its job has ended, ten minutes at most, and then begins again, so
+that the loader chooses its program anew. It takes over or replaces pages by what
+the running service is, never by what the start itself is.
 
 ## Going back
 

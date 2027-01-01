@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastContext } from '../../context/ToastContext';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { takeSound } from '../../lib/oneSound';
-import { readAloud, stopAloud } from '../../lib/readAloud';
+import { aloudInSight, loadReadAloud, readAloud, stopAloud } from '../../lib/readAloud';
 import { claimVoiceCapture } from '../../lib/voiceRuntimeCore';
 import { closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
 import { VoiceConsentHost } from '../voice/VoiceConsent';
@@ -62,12 +62,16 @@ const pieceEnds = async () => {
 const WORDS = { id: 'm', session_id: 's', author: 'agent', type: 'result', platform: 'avibe', text: '你好。' } as WorkbenchMessage;
 /** Which pieces were asked for, and how each is answered. */
 let asked: number[];
+/** The messages whose button came into sight, as the host was told. */
+let soon: string[];
 let cut: number;
 let answer: (piece: number) => { status: number; body?: object; count?: number } | Promise<never>;
 let statusConsent: string | null;
 
-beforeEach(() => {
+beforeEach(async () => {
+  await loadReadAloud();
   asked = [];
+  soon = [];
   cut = 0;
   answer = () => ({ status: 200, count: 3 });
   statusConsent = 'granted';
@@ -84,6 +88,11 @@ beforeEach(() => {
     if (path === '/api/asr/consent') return { ok: true, json: async () => ({ ok: true }) };
     expect(path).toMatch(/^\/api\/sessions\/s\/messages\/(m|other)\/aloud$/);
     const { piece, ...more } = JSON.parse(init!.body as string);
+    if ('soon' in more) {
+      expect([piece, more]).toEqual([undefined, { soon: true }]);
+      soon.push(path.split('/')[5]!);
+      return { ok: true };
+    }
     // The page names a message and a number, never a text.
     expect(more).toEqual({});
     init!.signal!.addEventListener('abort', () => { cut += 1; });
@@ -161,6 +170,66 @@ describe('the button', () => {
     render(<Chat />);
     openBar();
     expect(button()).toBeNull();
+  });
+});
+
+describe('the button comes into sight', () => {
+  it('and the host is told, once in half a minute, until a press has used what it made ready', async () => {
+    const now = vi.spyOn(performance, 'now');
+    const look = async (at: number) => {
+      now.mockReturnValue(at);
+      cleanup();
+      render(<Chat />);
+      expect(soon).toHaveLength(before);
+      openBar();
+      await settle();
+      const more = soon.length - before;
+      before = soon.length;
+      return more;
+    };
+    let before = 0;
+    expect([await look(1e9), await look(1e9 + 29_999), await look(1e9 + 30_001)]).toEqual([1, 0, 1]);
+    expect([new Set(soon), asked]).toEqual([new Set(['m']), []]);
+    await act(async () => fireEvent.click(button()!));
+    act(() => stopAloud());
+    before = soon.length;
+    expect(await look(1e9 + 30_002)).toBe(1);
+  });
+
+  it('but not while a press waits for its answer: that would take the open line from it', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(3e9);
+    let come!: () => void;
+    answer = async () => {
+      await new Promise<void>((resolve) => { come = resolve; });
+      return { status: 200, count: 1 };
+    };
+    render(<Chat />);
+    await press();
+    expect([soon, asked]).toEqual([['m'], [0]]);
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m']);
+    come();
+    await settle();
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m', 'other']);
+    // Nor does a stop before the answer leave it shut.
+    act(() => stopAloud());
+    await press();
+    expect(asked).toEqual([0, 0]);
+    act(() => stopAloud());
+    come();
+    await settle();
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m', 'other', 'other']);
+  });
+
+  it('but not before he has allowed voice', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(2e9);
+    noteVoiceStatus({ available: true, consent: null, read_aloud: true });
+    render(<Chat />);
+    openBar();
+    await settle();
+    expect([button() !== null, soon]).toEqual([true, []]);
   });
 });
 

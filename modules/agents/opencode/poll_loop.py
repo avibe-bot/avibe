@@ -699,6 +699,8 @@ class OpenCodePollLoop:
         context = request.context
         poll_iter = 0
         poll_failures = 0
+        refused: set[str] = set()
+        refuse = getattr(server, "refuse_pending_permissions", None)
         # Taken over from an Avibe that is gone, and asking for its model there: no answer can come any more.
         gateway_lost = restored and bool(logical_turn_id(poll_info)) and gateway_left_behind(
             self._agent.controller, launch_for_context(context))
@@ -733,6 +735,20 @@ class OpenCodePollLoop:
                         if projected is not None
                         else ""
                     )
+                    # Pending and running share a progress mark. The process
+                    # may first be visible on a later poll of the same call.
+                    if projected and messages and projected["observed_started_effect_count"]:
+                        try:
+                            observe = getattr(server, "observe_running_shell", None)
+                            if (callable(observe) and projected["native_session_id"] == session_id
+                                    and projected["native_generation_id"] == server.generation_id):
+                                indicator = checkpoint_owner.processing_indicator or {}
+                                wire = indicator.get("opencode_attempt") or projected["start_attempt_id"]
+                                if wire:
+                                    await observe(session_id, wire, messages[-1])
+                        except Exception:
+                            # Missing process evidence only rules out a later restart.
+                            logger.debug("No OpenCode shell witness for session %s", session_id)
                     if projected is not None and progress_mark != last_resume_progress_mark:
                         writer = getattr(
                             getattr(self._agent.controller, "session_turns", None),
@@ -896,6 +912,30 @@ class OpenCodePollLoop:
                         await self._settle_lost_gateway(request, server, session_id, working_path, poll_info)
                         return None, []
                     return last_message, messages
+
+            # A permission can arrive after tool activity has already been emitted,
+            # including before the service restarted. Never key this on seen_tool_calls.
+            if callable(refuse):
+                try:
+                    failed = await refuse(session_id, working_path, refused)
+                except Exception:
+                    # An unavailable list is not evidence of a pending permission.
+                    failed = None
+                if failed:
+                    try:
+                        await asyncio.wait_for(
+                            server.abort_session(session_id, working_path), timeout=_TIMEOUT_ABORT_GRACE_SECONDS,
+                        )
+                    except Exception:
+                        logger.warning("Failed to abort OpenCode after a permission failure")
+                    diagnostic = f"permission: {failed}" if failed != "permission" else failed
+                    await emit_backend_failure(
+                        self._agent.controller, context, "opencode", diagnostic,
+                        display_text=self._t("error.opencodeBackendError", error=diagnostic), request=request,
+                    )
+                    if restored:
+                        await self.remove_restored_ack(poll_info)
+                    return None, []
 
             if gateway_lost and await self._waits_for_its_model(
                 server, session_id, working_path,

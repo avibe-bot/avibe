@@ -48,7 +48,7 @@ export function FailureNextStep({
 }
 
 /** Opens Models on the Source the failure names, when it names one; Models itself otherwise. */
-function OpenModelsStep({ sourceId }: { sourceId: string | null }) {
+export function OpenModelsStep({ sourceId }: { sourceId: string | null }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();

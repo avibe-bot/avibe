@@ -16,6 +16,7 @@ import {
 } from '../../lib/settingsMenuPlacement';
 import type { SettingsMenuPlacement } from '../../lib/settingsMenuPlacement';
 import type { TranslationKey } from '../../i18n/types';
+import { isDesktopShellReconnectingError } from '../../lib/desktopShell';
 import { useDesktopPetSettings } from '../../lib/useDesktopPetSettings';
 import { AppLockSetting } from './AppLockSetting';
 import { DesktopRemoteUpdateSetting } from './DesktopRemoteUpdateSetting';
@@ -333,8 +334,8 @@ export const SettingsGeneralPage: React.FC = () => {
             )}
           >
             {pet.error && (
-              <p role="alert" className="text-xs text-destructive-ink">
-                {t('settings.general.desktopMini.saveFailed')}
+              <p role="alert" className={clsx('text-xs', isDesktopShellReconnectingError(pet.error) ? 'text-muted' : 'text-destructive-ink')}>
+                {t(isDesktopShellReconnectingError(pet.error) ? 'common.desktopShellReconnecting' : 'settings.general.desktopMini.saveFailed')}
               </p>
             )}
           </SettingsPanel>

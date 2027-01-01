@@ -214,7 +214,8 @@ export type ModelsApi = {
   getRuntimeStatus(): Promise<RuntimeDependency>;
   /** Start the contract-owned client installation transaction. */
   installRuntime(): Promise<RuntimeDependency>;
-  startRuntime(): Promise<RuntimeDependency>;
+  /** `automatic`: the page does it by itself. Only a person's press tries an engine again that took Avibe down. */
+  startRuntime(options?: { automatic?: boolean }): Promise<RuntimeDependency>;
   startOAuth(vendor: string, channel: SupplyChannel, clientNonce?: string): Promise<OAuthFlow>;
   getOAuthStatus(flowId: string): Promise<OAuthResult>;
   submitOAuth(flowId: string, value: string): Promise<OAuthResult>;
@@ -812,7 +813,7 @@ export const modelsApi: ModelsApi = {
   ).then((r) => r.source),
   getRuntimeStatus: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/status').then((r) => (r.runtime ?? r) as RuntimeDependency),
   installRuntime: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/install', jsonInit('POST')).then((r) => (r.runtime ?? r) as RuntimeDependency),
-  startRuntime: () => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/start', jsonInit('POST')).then((r) => (r.runtime ?? r) as RuntimeDependency),
+  startRuntime: (options) => call<{ runtime?: RuntimeDependency } & RuntimeDependency>('/api/models/runtime/start', jsonInit('POST', options)).then((r) => (r.runtime ?? r) as RuntimeDependency),
   startOAuth: (vendor, channel, clientNonce) =>
     call<{ flow?: OAuthFlow } & OAuthFlow>(
       '/api/models/oauth/start',

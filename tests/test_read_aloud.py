@@ -575,3 +575,82 @@ async def test_a_page_that_hangs_up_while_a_sound_is_on_its_way_to_it_ends_the_c
         never.set()
         await asyncio.gather(reading, return_exceptions=True)
     assert cloud.left == 1
+
+
+@pytest.fixture
+async def lines():
+    """avibe.bot as a wire: every line that is opened to it, and what came over which."""
+    seen = SimpleNamespace(opened=0, asked=[], url="", stop=None)
+
+    async def answer(request):
+        seen.asked.append((request.method, request.path, id(request.transport), dict(request.headers)))
+        return web.Response(text="ok")
+
+    class Counted(web.Server):
+        def connection_made(self, handler, transport):
+            seen.opened += 1
+            super().connection_made(handler, transport)
+
+    server = await asyncio.get_running_loop().create_server(Counted(answer), "127.0.0.1", 0)
+    seen.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    yield seen
+    server.close()
+
+
+async def _call(line, url):
+    import aiohttp
+
+    async with line.use() as connector, aiohttp.ClientSession(connector=connector, connector_owner=False) as client:
+        async with client.post(url) as answer:
+            await answer.read()
+
+
+async def test_the_line_opened_beforehand_is_the_one_the_press_takes(lines, monkeypatch):
+    from core import cloud_line
+
+    line, now = cloud_line.CloudLine(), time.time()
+    monkeypatch.setattr(cloud_line.time, "time", lambda: now)
+    await _call(line, lines.url)
+    await line.close()
+    assert lines.opened == 1
+    await line.open(lines.url + "/")
+    await _call(line, lines.url)
+    assert lines.opened == 2 and lines.asked[1][2] == lines.asked[2][2]
+    assert lines.asked[1][:2] == ("GET", "/robots.txt") and not any("vibe" in name.lower() for name in lines.asked[1][3])
+    # Unused for too long, or while the computer slept, or its clock was set back: a new one, never one that may be dead.
+    for later in (61, -5):
+        now += later
+        await _call(line, lines.url)
+    assert lines.opened == 4
+    # What another call is using is not taken from it.
+    async with line.use():
+        now += 61
+        await _call(line, lines.url)
+    assert lines.opened == 4
+    await line.close()
+
+
+async def test_no_line_beforehand_is_no_failure():
+    from core.cloud_line import CloudLine
+
+    await CloudLine().open("http://127.0.0.1:1")
+
+
+async def test_soon_opens_the_line_and_sends_nothing_over_it(talk, here, published, cloud, monkeypatch):  # noqa: F811
+    from vibe import ui_server
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    opened = []
+
+    async def note(url):
+        opened.append(url)
+
+    monkeypatch.setattr(ui_server.app.cloud_line, "open", note)
+    route = f"/api/sessions/{here}/messages/{said['id']}/aloud"
+    assert (await asyncio.to_thread(owner, "POST", route, payload={"soon": True})).status_code == 204
+    assert len(opened) == 1 and cloud.asked == []
+    # Who may not have it read, or has not allowed voice, opens nothing either.
+    monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user: None)
+    assert (await asyncio.to_thread(owner, "POST", route, payload={"soon": True})).status_code == 403
+    assert len(opened) == 1

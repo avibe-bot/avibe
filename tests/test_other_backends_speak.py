@@ -96,6 +96,28 @@ def test_only_with_its_own_key(chat):
     assert send_room(None, asks(chat.sid, speech_call=None)) is None  # As before: a letter to itself.
 
 
+def test_a_program_that_cannot_say_who_calls_keeps_its_final_message_until_it_is_a_newer_one(chat):
+    def speaks():
+        with chat.engine.connect() as conn:
+            return turn_speech.speaks(conn, chat.sid)
+
+    def kept():
+        with chat.engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT count(*) FROM state_meta WHERE key LIKE 'speaks_by_send.tells%'").scalar()
+
+    turn_speech.note_program(chat.engine, chat.backend, True)
+    assert speaks() and not kept()  # As with everybody: nothing to write.
+    running = begin(chat)
+    turn_speech.note_program(chat.engine, chat.backend, False)
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, running)  # A running Turn goes on as it began.
+        others = [each for each in turn_speech.OTHER_BACKENDS if each != chat.backend]
+        assert all(turn_speech.backend_speaks(conn, each) for each in ('vibey', *others))
+    assert not speaks()
+    turn_speech.note_program(chat.engine, chat.backend, True)
+    assert speaks()
+
+
 def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
     from core.caller_context import AVIBE_SPEECH_CALL_ENV, caller_env_for_platform_payload
     from core.system_prompt_injection import build_system_prompt_injection

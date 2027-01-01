@@ -44,6 +44,7 @@ from storage import vault_crypto, vault_webauthn
 from storage import (
     messages_service,
     rooms,
+    vault_arbitrary,
     vault_bitcoin,
     vault_hd,
     vault_passkey_change as rotation,
@@ -362,6 +363,10 @@ class InvalidSigningKeyError(InvalidRequestError):
 
 class ProtectedBitcoinUnsupportedError(InvalidSigningKeyError):
     code = "protected_bitcoin_unsupported"
+
+
+class ProtectedArbitraryUnsupportedError(InvalidSigningKeyError):
+    code = "protected_arbitrary_unsupported"
 
 
 class ProtectedBitcoinTypeMismatchError(InvalidSigningKeyError):
@@ -3413,13 +3418,17 @@ def _hd_public_accounts(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _row_signing_public_key(
     row: dict[str, Any], *, derivation: dict[str, Any] | None = None, scheme: str | None = None,
+    signing_context: Any = None,
 ) -> dict[str, Any] | None:
     meta = _public_meta(row.get("public_meta"))
     if row.get("signer_kind") == vault_hd.SIGNER_KIND:
         try:
             _hd_stored_accounts(row)
             selection = vault_hd.validate_derivation(derivation)
-            if scheme is not None and scheme != vault_hd.signing_scheme(selection):
+            # Only the secure window signs these contexts; a Standard wallet keeps the one scheme avault knows for its chain.
+            allowed = (vault_protected_hd.allowed_schemes(selection, signing_context)
+                       if row.get("protection") == "protected" else (vault_hd.signing_scheme(selection),))
+            if scheme is not None and scheme not in allowed:
                 raise ValueError("signature scheme does not match the HD chain")
             if row.get("protection") == "protected":
                 return vault_protected_hd.signing_public_key(row["name"], _row_sealed(row), meta, selection)
@@ -3503,8 +3512,11 @@ def validate_signing_pairing(
         )
     context_kind = signing_context.get("kind") if isinstance(signing_context, dict) else None
     if not exact_message:
-        if context_kind == vault_solana.CONTEXT_KIND:
-            raise InvalidSigningContextError(f"a {vault_solana.CONTEXT_KIND} signing_context requires scheme ed25519")
+        if (
+            context_kind in (vault_solana.CONTEXT_KIND, vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND)
+            or (context_kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and signing_context.get("hashAlgorithm") == "raw-ed25519")
+        ):
+            raise InvalidSigningContextError(f"a {context_kind} signing_context requires scheme ed25519")
         return
     try:
         vault_solana.require_public_key(signing_key)
@@ -3513,10 +3525,47 @@ def validate_signing_pairing(
     if protected and signing_context is None:
         raise InvalidSigningContextError("protected Solana signing requires a verifiable signing_context")
     if signing_context is not None:
+        if vault_arbitrary.is_arbitrary_or_message_context(signing_context):
+            if context_kind == vault_arbitrary.RAW_DIGEST_CONTEXT_KIND:
+                raise InvalidSigningContextError("ed25519 signs exact raw message bytes and does not support raw-digest-v1")
+            if context_kind not in (vault_arbitrary.SOLANA_OFFCHAIN_CONTEXT_KIND, vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND):
+                raise InvalidSigningContextError(f"{context_kind} cannot be used with scheme ed25519")
+            if context_kind == vault_arbitrary.ARBITRARY_CONTENT_CONTEXT_KIND and signing_context.get("hashAlgorithm") != "raw-ed25519":
+                raise InvalidSigningContextError("ed25519 arbitrary content requires hashAlgorithm 'raw-ed25519'")
+            return
         try:
             vault_solana.validate_context(signing_context, message_hex=message_hex or "")
         except vault_solana.SolanaSigningError as exc:
             raise InvalidSigningContextError(str(exc)) from exc
+
+
+def validate_arbitrary_signing_context(
+    signing_context: Any,
+    *,
+    scheme: str,
+    digest: str | None,
+    message_hex: str | None,
+    signing_key: Any,
+    protected: bool = False,
+) -> None:
+    """Validate any of the 5 A/B/C contexts and verify pinned sandbox support when protected."""
+    if not vault_arbitrary.is_arbitrary_or_message_context(signing_context):
+        return
+    if protected:
+        try:
+            vault_arbitrary.require_sandbox_support()
+        except vault_arbitrary.ArbitrarySigningError as exc:
+            raise ProtectedArbitraryUnsupportedError(str(exc)) from exc
+    try:
+        vault_arbitrary.validate_context(
+            signing_context,
+            scheme=scheme,
+            digest=digest,
+            message_hex=message_hex,
+            signing_key=signing_key,
+        )
+    except vault_arbitrary.ArbitrarySigningError as exc:
+        raise InvalidSigningContextError(str(exc)) from exc
 
 
 def sign_audit_delivery(scheme: str, *, digest: str | None, message_hex: str | None) -> dict[str, Any]:
@@ -3575,6 +3624,8 @@ def validate_bitcoin_signing_context(
             raise InvalidSigningContextError(str(exc)) from exc
         return
     if not isinstance(signing_context, dict) or signing_context.get("kind") != vault_bitcoin.BITCOIN_CONTEXT_KIND:
+        if vault_arbitrary.is_arbitrary_or_message_context(signing_context):
+            return
         if protected and scheme == vault_bitcoin.BITCOIN_SCHEME:
             raise InvalidSigningContextError(
                 "protected Bitcoin signing requires a verifiable signing_context"
@@ -3720,7 +3771,7 @@ def _validate_persisted_signing_context(conn: Connection, name: str, delivery: d
     scheme = delivery.get("scheme")
     row = _require_row(conn, name)
     selection = delivery.get("derivation")
-    signing_key = _row_signing_public_key(row, derivation=selection, scheme=scheme)
+    signing_key = _row_signing_public_key(row, derivation=selection, scheme=scheme, signing_context=context)
     protected = row.get("protection") == "protected"
     if row.get("signer_kind") == vault_hd.SIGNER_KIND:
         if delivery.get("signing_key") != hd_signing_binding(row, selection):
@@ -3744,6 +3795,10 @@ def _validate_persisted_signing_context(conn: Connection, name: str, delivery: d
                     raise InvalidRequestError("protected HD signed snapshot does not match the sign request")
     validate_signing_pairing(
         context, scheme=scheme, message_hex=delivery.get("message_hex"), signing_key=signing_key, protected=protected,
+    )
+    validate_arbitrary_signing_context(
+        context, scheme=scheme, digest=delivery.get("digest"), message_hex=delivery.get("message_hex"),
+        signing_key=signing_key, protected=protected,
     )
     if scheme == vault_solana.SCHEME and row.get("signer_kind") != vault_hd.SIGNER_KIND and (protected or "signing_key" in delivery):
         pinned = delivery.get("signing_key")
@@ -9065,11 +9120,12 @@ def get_secret_resource_metadata(conn: Connection, resource_id: str) -> dict[str
 
 def get_signing_public_key(
     conn: Connection, name: str, *, derivation: dict[str, Any] | None = None,
-    scheme: str | None = None, user_context: Any = None,
+    scheme: str | None = None, signing_context: Any = None, user_context: Any = None,
 ) -> dict[str, Any] | None:
     """Read the selected pinned public key; never fall back for an HD wallet."""
     return _row_signing_public_key(
-        require_secret_access(conn, name, user_context=user_context), derivation=derivation, scheme=scheme,
+        require_secret_access(conn, name, user_context=user_context),
+        derivation=derivation, scheme=scheme, signing_context=signing_context,
     )
 
 
@@ -10936,7 +10992,7 @@ def _create_sign_request(
             vault_protected_hd.validate_context(derivation, signing_context, digest=digest, message_hex=message_hex)
         except ValueError as exc:
             raise InvalidSigningContextError(str(exc)) from exc
-    signing_key = _row_signing_public_key(row, derivation=derivation, scheme=scheme)
+    signing_key = _row_signing_public_key(row, derivation=derivation, scheme=scheme, signing_context=signing_context)
     # Before the generic refusals below, so a Solana key gets the reason that applies to it.
     validate_signing_pairing(
         signing_context, scheme=scheme, message_hex=message_hex, signing_key=signing_key,
@@ -10947,14 +11003,23 @@ def _create_sign_request(
         require_compressed_signing_public_key(signing_key)
     if signing_context is not None and not isinstance(signing_context, dict):
         raise InvalidSigningContextError("signing_context must be an object")
+    validate_arbitrary_signing_context(
+        signing_context, scheme=scheme, digest=digest, message_hex=message_hex,
+        signing_key=signing_key, protected=row.get("protection") == "protected",
+    )
     validate_bitcoin_signing_context(
         signing_context, digest=digest, scheme=scheme, signing_key=signing_key,
         protected=row.get("protection") == "protected",
         return_scripts=protected_hd_bitcoin_return_scripts(row, derivation) if vault_bitcoin.needs_ecdsa_preflight(signing_context) else None,
     )
-    if isinstance(signing_context, dict) and signing_context.get("kind") not in {
-        vault_bitcoin.BITCOIN_CONTEXT_KIND, vault_solana.CONTEXT_KIND, "avault-agent-operation",
-    } and scheme not in {"ecdsa-secp256k1-recoverable", "ecdsa-secp256k1-der"}:
+    if (
+        isinstance(signing_context, dict)
+        and not vault_arbitrary.is_arbitrary_or_message_context(signing_context)
+        and signing_context.get("kind") not in {
+            vault_bitcoin.BITCOIN_CONTEXT_KIND, vault_solana.CONTEXT_KIND, "avault-agent-operation",
+        }
+        and scheme not in {"ecdsa-secp256k1-recoverable", "ecdsa-secp256k1-der"}
+    ):
         raise InvalidSigningContextError("EVM signing contexts require an ECDSA scheme")
     payload_audience = _request_audience_from_requester(requester)
     request_id = _id("vrq")
@@ -11007,6 +11072,8 @@ def _create_sign_request(
         delivery_payload["digest"] = digest
     else:
         delivery_payload["message_hex"] = message_hex
+    # The checked context is the only copy: a caller's second spelling would reach the card and the history unread.
+    delivery_payload.pop("signingContext", None)
     if signing_context is not None:
         delivery_payload["signing_context"] = signing_context
     stored_requester = _requester_with_authorization(conn, requester, context)
@@ -11034,6 +11101,10 @@ def _create_sign_request(
         del audit_delivery["message_hex"]
         audit_delivery.pop("signing_context", None)
         audit_delivery.update(sign_audit_delivery(scheme, digest=None, message_hex=message_hex))
+    elif vault_arbitrary.is_arbitrary_or_message_context(signing_context):
+        # Never copy raw arbitrary/message content bytes into the audit trail.
+        audit_delivery.pop("signing_context", None)
+    audit_delivery.update(vault_arbitrary.audit_fields_for_context(signing_context, protected=row.get("protection") == "protected"))
     audit(
         conn,
         "sign_requested",
@@ -11307,8 +11378,14 @@ def _complete_sign_request(
         if operation.get("requestId") != request_id:
             raise InvalidRequestError("protected HD signed snapshot targets a different request")
         try:
-            vault_protected_hd.verify_signature(_row_signing_public_key(secret, derivation=derivation, scheme=scheme), derivation,
-                digest=delivery_payload.get("digest"), message_hex=delivery_payload.get("message_hex"), signature=signature)
+            vault_protected_hd.verify_signature(
+                _row_signing_public_key(secret, derivation=derivation, scheme=scheme, signing_context=delivery_payload.get("signing_context")),
+                derivation,
+                digest=delivery_payload.get("digest"),
+                message_hex=delivery_payload.get("message_hex"),
+                signature=signature,
+                scheme=scheme,
+            )
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc
     if secret.get("protection") == "protected" and scheme == vault_solana.SCHEME and not protected_hd:
@@ -11335,6 +11412,8 @@ def _complete_sign_request(
         requester=_request_json_payloads(row_dict)[0] if new_bitcoin or derivation is not None else requester,
         delivery={
             **sign_audit_delivery(scheme, digest=digest, message_hex=message_hex),
+            **vault_arbitrary.audit_fields_for_context(
+                delivery_payload.get("signing_context"), protected=secret.get("protection") == "protected"),
             "browser_signed": bool(browser_signed),
         },
         request_id=request_id,
@@ -11806,6 +11885,7 @@ def _request_list(conn, query, context, session, limit, destination=None):
             payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"], user_context=context)
             if '_raised_by_session_id' in row:
                 payload['raised_by_session_id'] = row['_raised_by_session_id']
+                payload['from_elsewhere'] = True
             requests.append(payload)
     return requests
 

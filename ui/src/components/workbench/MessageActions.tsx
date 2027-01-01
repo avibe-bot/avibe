@@ -12,10 +12,11 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
 import { BAR_GAP, barRoom, barTop } from '../../lib/barRoom';
+import { whenIdle } from '../../lib/chatPrefetch';
 import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
-import { canReadAloud, readAloud, stopAloud, useAloud } from '../../lib/readAloud';
+import { aloudInSight, canReadAloud, loadReadAloud, readAloud, stopAloud, useAloud } from '../../lib/readAloud';
 import { keyOf, myReaction } from '../../lib/reactions';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { cn, copyTextToClipboard } from '../../lib/utils';
@@ -129,6 +130,8 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   const here = useRouteSurfaceActive();
   useEffect(() => (here ? stopAloud : undefined), [here, room]);
   const canRead = useReadAloudOffered() && aloud && room !== undefined;
+  // So that the press finds the part that reads here already, and the sound begins in the tap.
+  useEffect(() => (canRead ? whenIdle(() => void loadReadAloud().catch(() => undefined)) : undefined), [canRead]);
   const besideAloud = useAloud(near?.id);
   const read = (message: WorkbenchMessage) => readAloud(room!, message);
   const close = useCallback(() => setOpen(null), []);
@@ -138,6 +141,10 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   }, []);
   const message = open ? messageById.get(open.id) : undefined;
   const beside = near ? messageById.get(near.id) : undefined;
+  const inSight = canRead ? [message, beside].find(canReadAloud)?.id : undefined;
+  useEffect(() => {
+    if (inSight) aloudInSight(room!, inSight);
+  }, [inSight, room]);
   const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
   return (
     <>

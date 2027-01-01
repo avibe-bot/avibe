@@ -21,7 +21,7 @@ use url::Url;
 /// Required to recognise the jar; the WebView store is consulted only when this
 /// one has stopped working, and only for the exact committed origin.
 const INSTANCE_COOKIES: [&str; 3] = [
-    "__Host-vibe_remote_session",
+    crate::instance_client::selection::SESSION_COOKIE,
     "__Host-vibe_oauth_device",
     "vibe_csrf_token",
 ];
@@ -50,7 +50,7 @@ impl CommittedUpdate {
             sending: Default::default(),
         }
     }
-    fn origin(&self) -> Url {
+    pub(super) fn origin(&self) -> Url {
         self.jar.lock().expect("instance jar").1.origin.clone()
     }
     /// The jar as it is now, for a new opening of its instance to check.
@@ -450,6 +450,7 @@ impl Coordinator {
                 updated_at: instance_update::now(),
                 following: true,
                 installed_from: installed_from.clone(),
+                install_failure: None,
             });
             Ok(())
         })?;
@@ -524,6 +525,12 @@ impl Coordinator {
                 Phase::Failed
             };
             receipt.error_code = failure.clone();
+            receipt.install_failure = match &outcome {
+                Ok(Outcome::Ok(reply)) if failure.is_some() && path == "/api/upgrade" => {
+                    instance_update::install_failure(reply)
+                }
+                _ => None,
+            };
             receipt.updated_at = instance_update::now();
             if let Some((snapshot, can_manage)) = &recovered_read {
                 update.status = Status::Ready;

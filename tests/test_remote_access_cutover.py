@@ -55,12 +55,12 @@ def _cookie(cloud, secret):
         'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
 
 
-def test_the_credentials_move_on_macos_and_linux():
-    assert system._remote_access_moves_on('darwin') and system._remote_access_moves_on('linux')
+def test_remote_access_sealing_is_enabled_on_every_platform():
+    assert system.REMOTE_ACCESS_SEALING_ENABLED is True
 
 
-def test_on_windows_nothing_moves_and_nothing_is_written(ready, monkeypatch):
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', system._remote_access_moves_on('win32'))
+def test_switched_off_nothing_moves_and_nothing_is_written(ready, monkeypatch):
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     path, before = paths.get_config_path(), identities(ready)
     V2Config.load().save()
     content = path.read_bytes()

@@ -32,7 +32,7 @@ from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.agent_core.ai.wire_json import utf8
-from core.read_attribution import track_read_op
+from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
@@ -315,6 +315,7 @@ def _one(conn: Connection, query: Select[Any]) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+@outside_read_family("turn_get")
 def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
 
@@ -338,10 +339,12 @@ def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence:
     return saved
 
 
+@outside_read_family("delivery_get")
 def get_delivery(conn: Connection, delivery_id: str) -> dict[str, Any] | None:
     return _one(conn, select(message_deliveries).where(message_deliveries.c.id == delivery_id))
 
 
+@outside_read_family("delivery_get")
 def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] | None:
     return _one(
         conn,
@@ -559,7 +562,7 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
     """Read the durable hold, never caller-supplied Message metadata."""
     completed_no_write = False
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
-        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
+        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND or event.get("model_arrived"):
             return None
         if event.get("kind") == "start":
             receipt = event.get("receipt") or {}
@@ -582,6 +585,17 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
 def requires_explicit_start_retry(delivery: dict[str, Any]) -> bool:
     """An unwritten permanent failure stays queued until its owner retries it."""
     return explicit_start_retry_receipt(delivery) is not None
+
+
+def waits_for_a_model(delivery: dict[str, Any]) -> bool:
+    """Words refused only because their chat had no model. Those of an older Avibe lack the mark and wait for Send now."""
+    receipt = explicit_start_retry_receipt(delivery)
+    return receipt is not None and receipt.get("until_a_model") is True
+
+
+def model_had_arrived(delivery: dict[str, Any]) -> bool:
+    """Whether it has gone by itself for a model before. Refused again, it only goes on waiting: its sender has been told."""
+    return any(event.get("model_arrived") for event in _history(delivery.get("delivery_history_json"))["events"])
 
 
 def consecutive_prewrite_start_failures(delivery: dict[str, Any]) -> int:
@@ -621,15 +635,20 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+def _active_turn_query(session_id: str, *columns) -> Select[Any]:
+    # Match the unique partial index: there cannot be two owners to sort.
+    return select(*columns).where(session_turns.c.session_id == session_id, live_turn_predicate()).limit(1)
+
+
+@outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(session_turns)
-        .where(session_turns.c.session_id == session_id)
-        # Match the unique partial index: there cannot be two owners to sort.
-        .where(live_turn_predicate())
-        .limit(1),
-    )
+    return _one(conn, _active_turn_query(session_id, session_turns))
+
+
+@outside_read_family("turn_get")
+def active_turn_created_at(conn: Connection, session_id: str) -> str | None:
+    """The live owner's creation time without dispatch text and receipts."""
+    return conn.scalar(_active_turn_query(session_id, session_turns.c.created_at))
 
 
 #: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.
@@ -826,6 +845,8 @@ def _fifo_candidates(
                 return
             continue
         if waiting_for_external_input(row):
+            if automatic and current_parked_carry(row).get("model_arrived"):
+                break  # Words that waited for a model are about to go. Nothing written after them goes first.
             # Ordinary parked carries still need fresh work to release them.
             # A route hold instead has its own recovery owner and keeps its place.
             if automatic and not behind_outage and outage_route(conn, row) is not None:
@@ -954,6 +975,7 @@ def for_the_agent_alone(row: Mapping[str, Any]) -> bool:
     return str(row["dedupe_key"] or "").startswith("closing_net:")
 
 
+@outside_read_family("queue_list")
 def count_queued(conn: Connection, session_id: str) -> int:
     """Count the operational queue without sorting or loading Delivery snapshots."""
     # delivery_payload always returns a dict, even for missing or invalid JSON.
@@ -1000,6 +1022,7 @@ def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
     return False
 
 
+@outside_read_family("queue_list")
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -1078,6 +1101,10 @@ def _delivery_payload_from_snapshot(
         "state": row.get("state"),
         "requires_explicit_retry": retry_receipt is not None,
         "retry_reason": retry_receipt.get("reason") if retry_receipt is not None else None,
+        # It goes by itself once its chat has a model, and until it has gone: another chat may be first, and be refused.
+        **({"waits_for_model": True} if row.get("state") == "queued" and (
+            (current_parked_carry(row) or {}).get("model_arrived") if retry_receipt is None else retry_receipt.get("until_a_model")
+        ) else {}),
         "created_at": row.get("submitted_at"),
         "submitted_at": row.get("submitted_at"),
         "updated_at": row.get("updated_at"),
@@ -2031,6 +2058,11 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
+        elif (turn["backend"] in ("claude", "opencode") and receipt.get("restart_streak")
+              and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
+            # The first bind after rotation owns a new wire input and writer.
+            # A duplicate bind within that generation may not change either.
+            receipt["run_route"] = dict(execution)
         else:
             receipt.setdefault("run_route", dict(execution))
     bound = cas_turn(
@@ -2057,17 +2089,45 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude", "opencode"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
 def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
-    try:
-        receipt = json.loads(str(turn.get("start_receipt_json") or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+    return _json_object(turn.get("start_receipt_json"))
+
+
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    if turn.get("backend") != "claude" or turn["state"] != "active":
+        return None
+    since = _start_receipt(turn).get("leftover_since")
+    return since if isinstance(since, str) and since else None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt["leftover_since"] = leftover_since(turn) or utc_now_iso()
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
+
+
+def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
+    """The first input of a new conversation learns its thread at SDK init."""
+    turn = get_turn(conn, turn_id)
+    if not turn or turn["backend"] != "claude" or turn["state"] != "active":
+        return
+    receipt = _start_receipt(turn)
+    route = receipt.get("run_route")
+    if (not primary or not thread or not isinstance(route, dict) or route.get("claude_input") != primary
+            or route.get("thread_id") or not route.get("claude_writer")):
+        return
+    route["thread_id"] = thread
+    cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+             values={"start_receipt_json": _canonical_json(receipt)})
 
 
 def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:
@@ -2113,7 +2173,8 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    keys = (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since")
+    return {key: receipt[key] for key in keys if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2141,6 +2202,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,
@@ -2370,6 +2432,15 @@ def _insert_message(
     immutable = tuple(key for key in values if key not in {"updated_at", "delivered_at"})
     if any(existing[key] != values[key] for key in immutable):
         raise RuntimeError("Delivery Message identity collided with different content")
+
+
+def initial_as_written(conn: Connection, turn_id: str) -> dict[str, Any]:
+    """A claimed Turn's input as its Message will have it. Acceptance merges some lines and says others in the system's name."""
+    return _merged_initial_snapshot([dict(row) for row in conn.execute(
+        select(message_deliveries)
+        .where(message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "initial")
+        .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)
+    ).mappings()])
 
 
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3267,6 +3338,8 @@ def current_parked_carry(delivery: dict[str, Any]) -> dict[str, Any] | None:
         if event.get("kind") == TURN_CARRY_RELEASE_KIND:
             return None
         if event.get("kind") == TURN_CARRY_HISTORY_KIND:
+            if event.get("model_arrived") and requires_explicit_start_retry(delivery):
+                return None  # It went for that model, and its start was refused since. That hold owns it now.
             return event if event.get("wait_for_input") else None
     return None
 
@@ -3363,8 +3436,21 @@ def no_automatic_unknown_start_replay(delivery: dict[str, Any], turn_id: str) ->
     return is_outage_trial(delivery, turn_id) or is_outage_action_delivery(delivery)
 
 
-def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved") -> None:
-    """Transfer a new caller notice to the very same held-input lane."""
+def release_to_a_model(conn: Connection, delivery: dict[str, Any], route: tuple[str, str] | None) -> None:
+    """Its chat has a model now. Behind the Model Hub it joins what is held for that route; else it is an ordinary input."""
+    if route is not None:
+        park_outage_action_delivery(conn, delivery["id"], route, state="queued", model_arrived=True)
+    elif cas_delivery(
+        conn, delivery["id"], expected_version=int(delivery["version"]), expected_states=("queued",),
+        values={}, history_event={"kind": "queue", "reason": "model_arrived", "model_arrived": True},
+    ) is None:
+        raise RuntimeError("Waiting input lost its place")
+
+
+def park_outage_action_delivery(
+    conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved", model_arrived: bool = False,
+) -> None:
+    """Transfer a new caller notice, or words whose model has arrived, to the very same held-input lane."""
     row = get_delivery(conn, delivery_id)
     episode = mark_outage_route_waiting(conn, route)
     updated = cas_delivery(
@@ -3373,6 +3459,7 @@ def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple
             "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
             "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route), "outage_episode": episode,
             **({"quota_wait": True} if row.get("dedupe_key") == f"quota:{row['session_id']}" else {}),
+            **({"model_arrived": True} if model_arrived else {}),
         },
     )
     if updated is None:
@@ -3759,15 +3846,50 @@ def _continuation_snapshot(snapshot):
                             text=TURN_CARRY_LINES['continue'], metadata=kept)
 
 
-def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str, Any]]:
-    """Only the actual FIFO head may collect the same failed Turn's still waiting letters."""
+def continuation_batch(
+    conn: Connection, head: dict[str, Any], *, held_for: tuple[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Only the actual FIFO head may collect the same failed Turn's still waiting letters. ``held_for``: a route that was
+    out. What waits for it is no part of the FIFO, and its owner starts it."""
     origin = turn_carry(head) or {}
     if not origin.get('context_input') or head['state'] != 'queued':
         return []
     sid = head['session_id']
-    prefix = claimable_fifo_prefix(conn, sid)
+    prefix = claimable_fifo_prefix(conn, sid) if held_for is None else [
+        delivery_payload(row) for row in outage_holds(conn, held_for) if row['session_id'] == sid]
     if not prefix or prefix[0]['id'] != head['id']:
         return []
+    return _continuation_group(conn, head, prefix)
+
+
+def answered_steer_boundaries(
+    conn: Connection, rows: list[dict[str, Any]],
+) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """A same-sender replay must not take a later continuation into its text.
+
+    Preview only: the actual claim still has to reach the FIFO head and prove it again.
+    """
+    prefix = None
+    checked = set()
+    for index, row in enumerate(rows):
+        carry = turn_carry(row) or {}
+        if not carry.get('answered_steer') or carry['source_turn_id'] in checked:
+            continue
+        checked.add(carry['source_turn_id'])
+        if not index:
+            continue
+        if prefix is None:
+            prefix = claimable_fifo_prefix(conn, row['session_id'])
+            if [p['id'] for p in prefix[:len(rows)]] != [r['id'] for r in rows]:
+                return
+        group = _continuation_group(conn, row, prefix[index:])
+        if group:
+            yield index, group
+
+
+def _continuation_group(conn, head, prefix):
+    sid = head['session_id']
+    origin = turn_carry(head)
     group = []
     authority = _delegated_authority_merge_identity(prefix[0]['metadata'])
     # A rewind or compaction after the input may have replaced it. Don't read
@@ -3805,9 +3927,7 @@ def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str,
     return group
 
 
-def _carry_context(conn, turn, row, prior, snapshot, metadata):
-    if continues_context(row):
-        return prior.get('context_input')
+def _carry_context(conn, turn, row, snapshot, metadata):
     spec = _json_object(metadata.get('scheduled_provenance')).get('platform_specific') or {}
     if (turn['backend'] != 'vibey' or snapshot.get('platform') != 'avibe' or not row.get('message_id')
             or not isinstance(spec, dict) or spec.get('im_origin') or spec.get('source_kind') == 'harness_failure_report'
@@ -3933,7 +4053,7 @@ def carry_accepted_inputs(
             user_started = conn.execute(select(messages.c.author).where(messages.c.id == initial["message_id"])).scalar() == "user"
             if user_started:
                 reason = "failed_user"
-    ordinary = (provider_failed and not owns_outage_failure and not quota_owned
+    ordinary = (reason in ('failed', 'failed_user') and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
     last_response = None
@@ -4003,6 +4123,7 @@ def carry_accepted_inputs(
                 "snapshot_json": envelope[0],
                 "dispatch_text": str(envelope[1] or ""),
                 "run_ids": list(run_ids),
+                "callback_only": bool(prior.get('answered_steer') and continues_context(row)),
             })
             exhausted_runs.update({
                 run_id: {"input": original_id, "authority": admitted_authority(envelope[0])}
@@ -4012,13 +4133,16 @@ def carry_accepted_inputs(
             # Consecutive provider failures only: a Stop or other carry starts no count.
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             metadata = _json_object(snapshot.get("metadata_json"))
-            retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
-                        if ordinary and run_ids and depth <= 3 else None)
+            # What went on once as "go on" has been worked on. Whatever fails next, and however often, its text is not sent again.
+            continuing = continues_context(row)
+            retained = prior.get('context_input') if continuing else (
+                _carry_context(conn, turn, row, snapshot, metadata)
+                if ordinary and run_ids and depth <= 3 and (provider_failed or row['turn_role'] == 'steer') else None)
             # Keep the request with the response it preceded, even on a real
             # replay. A shared continuation fact is never the original request.
             keep_request = False
             if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
-                    and row['message_id'] and not continues_context(row)):
+                    and row['message_id'] and not continuing):
                 if last_response is None:
                     last_response = _last_carry_response(conn, turn)
                 if last_response:
@@ -4026,6 +4150,11 @@ def carry_accepted_inputs(
                         messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],
                     ))
                     keep_request = seq is not None and seq < last_response
+            # A refusal may be about the last letter itself. Only continue earlier work.
+            if not provider_failed and not keep_request:
+                retained = None
+            # Carry this distinction through passing errors, not through a real replay after a checkpoint.
+            answered_steer = retained and (not provider_failed or (continuing and prior.get('answered_steer')))
             if own_words:
                 # They stand in the chat already. The copy is read, not shown.
                 snapshot["type"] = "agent_initiated"
@@ -4061,6 +4190,7 @@ def carry_accepted_inputs(
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
+                    **({'answered_steer': True} if answered_steer else {}),
                     **({'keep_request': True} if keep_request else {}),
                     **({'unread': True} if stopped else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,

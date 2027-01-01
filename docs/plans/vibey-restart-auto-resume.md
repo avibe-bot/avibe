@@ -164,6 +164,8 @@ for the handoff before admission and the treatment of later missed times.
    often its recovery is retried (a failure setting the rerun up keeps the Turn
    open for a retry). The third restart in a row falls back to item 1's
    notice, which keeps Retry.
+   A restart that came while the last Avibe was starting the Model Hub engine is not
+   counted: the engine is to blame, and it is soon given up.
 7. **Presentation.** No notice, no ⚠️ reaction, no interruption copy, and no
    second Harness prompt echo (the rerun dispatches no prompt). The session
    shows the rerunning Turn as running.

@@ -24,6 +24,14 @@ from tests.test_message_handler_typing import MessageHandler, _StubController
 
 
 class AudioAsrServiceTests(unittest.TestCase):
+    def setUp(self):
+        # These transport cases supply a standalone controller rather than a saved home.
+        published = RemoteAccessConfig(vibe_cloud=VibeCloudRemoteAccessConfig(
+            enabled=True, backend_url="https://avibe.bot", instance_id="instance", instance_secret="secret"))
+        network = patch("core.audio_asr.V2Config.read_network", return_value=SimpleNamespace(remote_access=published))
+        network.start()
+        self.addCleanup(network.stop)
+
     def test_audio_detection_skips_wechat_silk(self):
         service = AudioAsrService(SimpleNamespace(audio_asr=AudioAsrConfig()))
 

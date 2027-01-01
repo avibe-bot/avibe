@@ -6,7 +6,7 @@ import asyncio
 import copy
 import errno
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -28,10 +28,11 @@ from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_inference_wait import WIRE as INFERENCE_WIRE
 from tests.test_model_hub_l3 import (
-    NOW, _assert_valid, _canonicalize_fixed_test_routes, _outcome, _service, _source,
+    NOW, InvokeHandle, _assert_valid, _canonicalize_fixed_test_routes, _outcome, _service, _source,
 )
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
+from vibe.model_hub_runtime.lifecycle import NextTry
 from vibe.model_hub_runtime.state import EngineStateStore
 from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
@@ -881,6 +882,35 @@ def test_messages_on_a_new_machine_wait_for_one_engine_however_long_the_net_is_a
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("taken_back", [True, False])
+def test_a_message_says_when_it_waits_for_an_engine_that_is_taken_back(tmp_path, at_once, taken_back):
+    """Seen on an installed service: for five minutes the page said only that the Agent was at work."""
+
+    async def run():
+        service, _clock, _attempts, ask = _new_machine(tmp_path, arrives_after=0)
+        service._engine_was_ready, service.adapter.withdrawn = True, asyncio.Event()
+        there, asked = asyncio.Event(), asyncio.Event()
+
+        async def ensure_installed(**_kwargs):
+            asked.set()
+            await there.wait()
+
+        service.adapter.ensure_installed = ensure_installed
+        if taken_back:
+            service.adapter.withdrawn.set()
+        seen = []
+        waiting = ask(seen)
+        await asked.wait()
+        await asyncio.sleep(0.1)
+        said = [(each["phase"], each["reason"], each["source_id"]) for each in seen]
+        assert said == ([("waiting", "engine_is_replaced", None)] if taken_back else [])
+        there.set()
+        assert (await waiting).source_id == "src_recovery01"
+        assert not taken_back or seen[1] is None
+
+    asyncio.run(run())
+
+
 def test_a_message_on_a_new_machine_says_when_the_disk_is_full_and_goes_on_once_there_is_room(tmp_path, at_once):
     """The line is down, then the engine is here and does not fit unpacked, then it is fetched once more and fits."""
 
@@ -953,6 +983,423 @@ def test_a_wait_for_the_first_engine_ends_at_once(tmp_path, at_once, ends):
                 with pytest.raises(ModelHubError, match="engine_down"):
                     await waiting
         assert service.adapter.invocations == [] and len(attempts) <= 2 and seen[-1] is None
+
+    asyncio.run(run())
+
+
+class _GivenUp:
+    """An engine that was given up, as the service meets it. It comes up at the try ``comes_up``."""
+
+    def __init__(self, tmp_path, *, cut_off, comes_up):
+        self.service, self.clock = clock_service(tmp_path, outcomes=[
+            _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01") for _ in range(4)
+        ])
+        self.cut_off, self.comes_up, self.tries, self.starting = cut_off, comes_up, [], False
+        self.due, self.quiet_only, self.withdrawn = self.clock.now().timestamp() + 300, False, False
+        self.began = self.clock.now()
+        adapter = self.service.adapter
+        adapter.next_engine_try, adapter.retry_locked_engine = self.next_engine_try, self.retry_locked_engine
+        adapter.ensure_installed, adapter.start = self.ensure_installed, AsyncMock()
+        self.service._engine_was_ready = True
+        self.service.recovery.sleep = self.sleep
+
+    async def sleep(self, seconds):
+        self.clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    @property
+    def up(self):
+        return len(self.tries) >= self.comes_up
+
+    async def next_engine_try(self):
+        return None if self.up or self.withdrawn else NextTry(self.due, self.cut_off, self.quiet_only)
+
+    async def retry_locked_engine(self):
+        self.starting = True
+
+    async def ensure_installed(self, **_kwargs):
+        if self.starting:
+            self.starting = False
+            self.tries.append(round((self.clock.now() - self.began).total_seconds()))
+            self.due = self.clock.now().timestamp() + 600
+        if not self.up:
+            raise EngineUnavailableError("models.engine.install_failed", reason="engine_quarantined")
+
+    def ask(self, seen, backend="codex"):
+        return asyncio.create_task(self.service.resolve_with_recovery(
+            backend=backend, model_id="shared-model", request={}, recovery_observer=seen.append,
+        ))
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+def test_work_inside_claude_code_ends_before_it_asks_anew(tmp_path, at_once, backend):
+    """It drops a request after nine minutes and makes another, where a limit would begin again. Seen after three of them:
+    "API Error: Stream idle timeout - no chunks received", with no word of the engine."""
+
+    async def run():
+        engine, seen = _GivenUp(tmp_path, cut_off=True, comes_up=3), []
+
+        async def sleep(seconds):
+            await asyncio.sleep(0.02)  # So that the one who waits looks at the clock in between.
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        asked = engine.ask(seen, backend)
+        if backend == "codex":  # It has no such limit.
+            assert (await asyncio.wait_for(asked, 20)).source_id == "src_recovery01"
+            return
+        with pytest.raises(ModelHubError, match="engine_down"):
+            await asyncio.wait_for(asked, 20)
+        assert 480 <= (engine.clock.now() - engine.began).total_seconds() < 540
+        assert engine.service.adapter.invocations == [] and engine.service._engine_waiters == 0
+        assert not seen or seen[-1] is None
+
+    asyncio.run(run())
+
+
+def _by_its_own_sign_in(service):
+    service.store.config.sources = [_source("src_native001", "Own sign-in", channel="native_cli", vendor="anthropic", protocol="anthropic")]
+    return _canonicalize_fixed_test_routes(service)["claude"]
+
+
+def _before_claude_code(service, *, native_ready):
+    """A message of Claude Code that has not been handed over yet: its router, the waiting, and the one sign of it."""
+    from modules.agents.base import AgentRequest
+    from modules.agents.model_hub import wait_for_the_engine
+
+    router = ModelHubRuntimeRouter(service=service, turn_gateway=ModelHubTurnGateway(service), native_cli_ready=native_ready)
+    controller, bubble = SimpleNamespace(model_hub_runtime=router, session_turns=SimpleNamespace(in_flight={})), AsyncMock()
+
+    def wait(model):
+        request = AgentRequest(
+            context=SimpleNamespace(platform_specific={"turn_token": "turn-1"}), message="", user_message="", working_path="",
+            base_session_id="", composite_session_id="", session_key="", vibe_agent_model=model,
+        )
+        return asyncio.create_task(wait_for_the_engine(controller, "claude", request, on_wait=bubble))
+    return router, wait, bubble
+
+
+@pytest.mark.parametrize("goes", ["through the Hub", "by its own sign-in"])
+@pytest.mark.parametrize("engine", ["given up", "not here yet"])
+def test_a_message_waits_for_the_engine_before_it_is_handed_to_claude_code(tmp_path, at_once, engine, goes):
+    """There the clock of the program has not begun, so it may take a night."""
+
+    async def run():
+        shown, hub = [], goes == "through the Hub"
+        if engine == "given up":
+            held = _GivenUp(tmp_path, cut_off=True, comes_up=6)
+            service, clock = held.service, held.clock
+        else:
+            service, clock, _attempts, _ask = _new_machine(tmp_path, arrives_after=80)
+        model = _canonicalize_fixed_test_routes(service)["claude"] if hub else _by_its_own_sign_in(service)
+        router, wait, bubble = _before_claude_code(service, native_ready=lambda _backend: not hub)
+
+        async def look(seconds):
+            await asyncio.sleep(0.02)
+            shown.extend(each["reason"] for each in router.own_sign_in_waits.values())
+            clock.advance(seconds)
+
+        service.recovery.sleep, began = look, clock.now()
+        await asyncio.wait_for(wait(model), 20)
+        waited = (clock.now() - began).total_seconds()
+        reason = "engine_does_not_start" if engine == "given up" else "engine_missing"
+        assert (waited > 1800, set(shown), bubble.await_count) == (hub, {reason} if hub else set(), int(hub))
+        assert router.own_sign_in_waits == {} and service.adapter.invocations == []
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
+def test_a_message_by_its_own_sign_in_does_not_wait_for_who_starts_the_engine(tmp_path, at_once):
+    """Just after a start the engine's state is known only to whoever holds its lock."""
+
+    async def run():
+        service = _new_machine(tmp_path, arrives_after=10**6)[0]
+        model = _by_its_own_sign_in(service)
+        router, wait, bubble = _before_claude_code(service, native_ready=lambda _backend: True)
+        service.adapter.status = AsyncMock(side_effect=asyncio.Event().wait)
+        await asyncio.wait_for(wait(model), 5)
+        assert bubble.await_count == 0 and router.own_sign_in_waits == {}
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["given up", "not here yet"])
+@pytest.mark.parametrize("meanwhile", ["he signs it in", "the settings cannot be read for a moment", "he stops it"])
+def test_a_message_that_waits_for_the_engine_asks_its_way_anew(tmp_path, at_once, monkeypatch, engine, meanwhile):
+    """He signed Claude Code in with his own subscription meanwhile: this message needs no engine any more."""
+    monkeypatch.setattr("modules.agents.model_hub._OWN_SIGN_IN_RECHECK_SECONDS", 0.01)
+
+    async def run():
+        service = _GivenUp(tmp_path, cut_off=True, comes_up=10**6).service if engine == "given up" else _new_machine(tmp_path, arrives_after=10**6)[0]
+
+        async def for_ever(_seconds):
+            await asyncio.Event().wait()
+
+        service.recovery.sleep = for_ever
+        model, signed_in = _canonicalize_fixed_test_routes(service)["claude"], []
+        router, wait, _bubble = _before_claude_code(service, native_ready=lambda _backend: bool(signed_in))
+        waiting = wait(model)
+        async with timeout(5):
+            while not router.own_sign_in_waits:
+                await asyncio.sleep(0.01)
+        if meanwhile == "the settings cannot be read for a moment":
+            read, asked = service.store.load, []
+
+            def load():
+                asked.append(1)
+                if len(asked) < 4:
+                    raise OSError("busy")
+                return read()
+
+            service.store.load = load
+            async with timeout(5):
+                while len(asked) < 6:
+                    await asyncio.sleep(0.01)
+            assert not waiting.done() and router.own_sign_in_waits
+        if meanwhile == "he signs it in":
+            signed_in.append(1)
+            assert _by_its_own_sign_in(service) == model
+            await asyncio.wait_for(waiting, 5)
+        else:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        assert router.own_sign_in_waits == {} and service._engine_waiters == 0 and service.adapter.invocations == []
+        for task in (service._engine_again_task, service._first_engine_task):
+            if task is not None:
+                assert not task.done()  # The next message finds it going on.
+                task.cancel()
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cut_off,tries", [(False, [0, 600, 1200]), (True, [300, 900, 1500])])
+def test_messages_wait_for_an_engine_that_does_not_start_and_go_by_themselves(tmp_path, at_once, cut_off, tries):
+    """A message brings a try forward, but never one that could take Avibe down with it."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=cut_off, comes_up=3)
+        first, second = [], []
+        for resolved in await asyncio.wait_for(asyncio.gather(engine.ask(first), engine.ask(second)), 20):
+            assert resolved.source_id == "src_recovery01"
+        assert engine.tries == tries and len(engine.service.adapter.invocations) == 2
+        assert engine.service._engine_waiters == 0 and engine.service.recovery.annotations(engine.service.store.load()) == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("second", ["comes up", "is given up"])
+def test_the_first_failure_of_an_engine_that_worked_is_not_told(tmp_path, at_once, second):
+    """Codex asks only once. The message it was asked for must not fail for an engine that is tried again anyway."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=1)
+        asked, due, tried = [], engine.next_engine_try, engine.ensure_installed
+
+        async def next_engine_try():
+            return None if len(asked) < 2 or second == "comes up" else await due()
+
+        async def ensure_installed(**kwargs):
+            asked.append(1)
+            if second == "comes up" and len(asked) == 2:
+                return
+            await tried(**kwargs)
+
+        engine.service.adapter.next_engine_try, engine.service.adapter.ensure_installed = next_engine_try, ensure_installed
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert len(asked) == (2 if second == "comes up" else 4) and len(engine.service.adapter.invocations) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("then", ["it runs", "it is given up", "it never ends"])
+def test_a_message_waits_while_another_one_starts_the_engine(tmp_path, at_once, then):
+    """Seen with four chats at once: the start of one held the lock, and Claude Code's message failed for it."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0 if then != "it is given up" else 1)
+        busy, due, ready = [], engine.next_engine_try, engine.ensure_installed
+
+        async def next_engine_try():
+            return None if len(busy) < 3 else await due()
+
+        async def ensure_installed(**kwargs):
+            if len(busy) < 3 or then == "it never ends":
+                busy.append(engine.clock.now())
+                raise EngineUnavailableError("models.engine.install_failed", reason="model_hub_engine_install_already_running")
+            await ready(**kwargs)
+
+        engine.service.adapter.next_engine_try, engine.service.adapter.ensure_installed = next_engine_try, ensure_installed
+        if then == "it never ends":
+            with pytest.raises(ModelHubError, match="engine_down"):
+                await asyncio.wait_for(engine.ask([]), 20)
+            assert 30 <= (busy[-1] - busy[0]).total_seconds() <= 120  # An engine has thirty seconds to start.
+        else:
+            assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+            assert len(engine.service.adapter.invocations) == 1
+
+    asyncio.run(run())
+
+
+def test_the_time_without_an_engine_does_not_count_against_the_wait_for_a_provider(tmp_path, at_once):
+    """The provider stumbles, then the engine is given up for twenty minutes. Two minutes are all a provider gets."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0)
+        service = engine.service
+        service.adapter.outcomes.appendleft(_outcome(RawOutcomeKind.HTTP_ERROR, status=503, code="server_error", source_id="src_recovery01"))
+        invoke = service.adapter.invoke
+
+        async def then_the_engine_goes(*args, **kwargs):
+            service.adapter.invoke, engine.comes_up = invoke, 3
+            return await invoke(*args, **kwargs)
+
+        service.adapter.invoke = then_the_engine_goes
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert engine.tries[-1] >= 1200 and len(service.adapter.invocations) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fails", ["as it starts", "once it was asked", "as it answers"])
+def test_only_what_never_left_is_asked_again(tmp_path, at_once, fails):
+    """What the engine was handed may have run, whatever became of it. Sent again, it would cost twice."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0)
+        adapter, calls = engine.service.adapter, []
+        invoke = adapter.invoke
+
+        async def once(*args, on_admitted=None):
+            calls.append(1)
+            if len(calls) > 1:
+                return await invoke(*args, on_admitted=on_admitted)
+            if fails == "as it starts":  # As the adapter tells it: an outcome, and nothing was admitted.
+                return InvokeHandle(_outcome(RawOutcomeKind.NETWORK_ERROR, source_id="src_recovery01", code="engine_down"))
+            if fails == "once it was asked":
+                on_admitted()
+                raise RuntimeError("the connection to the engine broke")
+            handle = await invoke(*args, on_admitted=on_admitted)
+            handle.outcome = AsyncMock(side_effect=RuntimeError("its answer was lost"))
+            return handle
+
+        adapter.invoke = once
+        if fails == "as it starts":
+            assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+            assert len(calls) == 2
+        else:
+            with pytest.raises(ModelHubError, match="engine_down"):
+                await asyncio.wait_for(engine.ask([]), 20)
+            assert len(calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cut_off", [False, True])
+def test_what_a_waiting_message_says_and_what_the_next_one_brings(tmp_path, at_once, cut_off):
+    async def run():
+        engine, night = _GivenUp(tmp_path, cut_off=cut_off, comes_up=2 if not cut_off else 1), asyncio.Event()
+
+        async def sleep(_seconds):
+            await night.wait()
+
+        engine.service.recovery.sleep = sleep
+        seen = []
+        first = engine.ask(seen)
+        async with timeout(5):
+            while not seen:
+                await asyncio.sleep(0.01)
+        due = datetime.fromtimestamp(engine.due, timezone.utc).isoformat()
+        assert (seen[0]["reason"], seen[0]["next_eligible_at"], seen[0]["source_id"]) == ("engine_does_not_start", due, None)
+        begun = list(engine.tries)
+        assert begun == ([] if cut_off else [0])
+        soon = engine.ask([])
+        await asyncio.sleep(0.05)
+        assert engine.tries == begun  # However many come within a minute.
+        engine.clock.advance(61)
+        late = engine.ask([])
+        await asyncio.sleep(0.05)
+        assert engine.tries == ([] if cut_off else [0, 61])
+        if cut_off:
+            engine.comes_up = 0  # He pressed Retry in Settings.
+            night.set()
+        await asyncio.wait_for(asyncio.gather(first, soon, late), 5)
+        assert seen[-1] is None
+
+    asyncio.run(run())
+
+
+def test_a_message_within_the_minute_after_a_try_brings_the_next_one_when_it_is_over(tmp_path, at_once):
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=2)
+        on, sleeping = asyncio.Event(), asyncio.Event()
+
+        async def sleep(seconds):
+            sleeping.set()
+            await on.wait()
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        first = engine.ask([])
+        await asyncio.wait_for(sleeping.wait(), 5)
+        engine.clock.advance(30)
+        second = engine.ask([])
+        await asyncio.sleep(0.05)
+        on.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        assert engine.tries == [0, 60]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ends", ["he stops it", "the Model Hub is switched off", "Avibe stops", "the engine is taken back"])
+def test_nobody_waits_and_no_engine_is_tried(tmp_path, at_once, ends):
+    async def run():
+        engine, night = _GivenUp(tmp_path, cut_off=True, comes_up=9), asyncio.Event()
+
+        async def sleep(seconds):
+            await night.wait()
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        seen = []
+        waiting = engine.ask(seen)
+        async with timeout(5):
+            while not seen:
+                await asyncio.sleep(0.01)
+            if ends == "he stops it":
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+            else:
+                if ends == "Avibe stops":
+                    engine.service.adapter.stop = AsyncMock()
+                    await engine.service.stop()
+                elif ends == "the engine is taken back":
+                    engine.withdrawn = True
+                else:
+                    engine.service.store.load().enabled = False
+                engine.service.recovery.notify()
+                with pytest.raises(ModelHubError):
+                    await waiting
+            night.set()
+            while (task := engine.service._engine_again_task) is not None and not task.done():
+                await asyncio.sleep(0.01)
+        assert engine.tries == [] and seen[-1] is None
+
+    asyncio.run(run())
+
+
+def test_an_engine_that_always_took_avibe_down_waits_for_a_quiet_moment(tmp_path, at_once):
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=True, comes_up=1)
+        engine.quiet_only, quiet_at = True, engine.began + timedelta(hours=2)
+        engine.service.only_waits_for_the_engine = lambda: engine.clock.now() >= quiet_at
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert engine.tries == [7200]
 
     asyncio.run(run())
 

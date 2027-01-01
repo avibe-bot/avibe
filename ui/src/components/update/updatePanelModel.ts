@@ -4,9 +4,11 @@
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
 import type {
+  AutoUpdateStatus,
   ProgramLayerReady,
   ProgramLayerStatus,
   ProgramLayerTouch,
+  PythonRequirement,
   UpdateSnapshot as VersionInfo,
   UpgradeOutcome,
 } from './types';
@@ -28,7 +30,8 @@ export type UpdateSubject = 'this-desktop' | 'host-desktop' | 'runtime';
 
 export type UpdateFailure =
   | 'failed' | 'install' | 'requires-host' | 'declined' | 'expired' | 'timeout'
-  | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting' | 'disk-full';
+  | 'reconnecting' | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting' | 'disk-full'
+  | 'disk-space' | 'process-limit' | 'network';
 
 export type UpdatePanelStatus =
   | { kind: 'checking' }
@@ -44,8 +47,8 @@ export type UpdatePanelStatus =
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
   | { kind: 'unknown' }
   | { kind: 'disabled' }
-  /** `unreachable`: the host's desktop app did not answer the request at all. */
-  | { kind: 'check-failed'; reason?: 'unreachable' }
+  /** `unreachable`: the host's desktop app did not answer; `reconnecting`: detached and reconnecting. */
+  | { kind: 'check-failed'; reason?: 'unreachable' | 'reconnecting' }
   | { kind: 'requesting' }
   /** An older desktop app that still asks someone at the host before installing. */
   | { kind: 'awaiting-host' }
@@ -55,12 +58,14 @@ export type UpdatePanelStatus =
   | { kind: 'database-migrating' }
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
+  | { kind: 'python-version-required'; requirement: PythonRequirement }
   | { kind: 'verifying' }
   | { kind: 'rolled-back'; version: string }
   | { kind: 'layer-failed'; version: string | null }
   | { kind: 'withdrawn'; version: string | null }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
-  | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
+  /** `automatic`: nobody pressed Update here, so a viewer who may not install is offered no retry. */
+  | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean; automatic?: boolean };
 
 export type UpdatePanelModel = {
   subject: UpdateSubject;
@@ -171,6 +176,7 @@ export type RemoteRequestView = {
 };
 
 const REQUEST_ERRORS: Record<string, UpdateFailure> = {
+  desktop_shell_reconnecting: 'reconnecting',
   desktop_shell_unavailable: 'unreachable',
   no_update_available: 'gone',
   not_desktop_managed: 'not-managed',
@@ -179,9 +185,9 @@ const REQUEST_ERRORS: Record<string, UpdateFailure> = {
 
 function remoteStatus(info: VersionInfo, view: RemoteRequestView): UpdatePanelStatus | null {
   if (view.requesting) return { kind: 'requesting' };
-  if (view.error) {
+    if (view.error) {
     const reason = REQUEST_ERRORS[view.error] ?? 'rejected';
-    return { kind: 'update-failed', reason, retry: reason === 'unreachable' || reason === 'rejected' };
+    return { kind: 'update-failed', reason, retry: reason === 'reconnecting' || reason === 'unreachable' || reason === 'rejected' };
   }
   const request = info.remote_request;
   if (!request) return null;
@@ -240,8 +246,14 @@ export function modelFromDesktopRelay(
     : controlSettled && (control.phase === 'failed' || control.phase === 'expired')
       ? control.error_code === 'update_in_progress' ? { kind: 'update-failed', reason: 'busy' }
         : control.action === 'check'
-          ? control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' } : { kind: 'check-failed' }
-          : { kind: 'update-failed', reason: control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting' }
+          ? control.error_code === 'desktop_shell_reconnecting' ? { kind: 'check-failed', reason: 'reconnecting' }
+            : control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' }
+              : { kind: 'check-failed' }
+          : {
+            kind: 'update-failed',
+            reason: control.error_code === 'desktop_shell_reconnecting' ? 'reconnecting'
+              : control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting',
+          }
       : null;
   // A host-started install (`install`) beats an old offer, terminal receipt, control error, or prior remote timeout.
   const liveInstall = info.install ?? null;
@@ -296,6 +308,34 @@ export function modelFromDesktopRelay(
   };
 }
 
+/** Why a standalone install failed, where the Runtime knows a cause someone can act on: `install_failure` of
+ *  `POST /api/upgrade`, and `reason` of `auto_update_status`. Any other code has no words of its own. */
+function installFailureReason(code: string | null | undefined): UpdateFailure | null {
+  switch (code) {
+    case 'process_limit': return 'process-limit';
+    case 'enospc':
+    case 'insufficient_free_space': return 'disk-space';
+    case 'permission_denied': return 'requires-host';
+    case 'network_unreachable': return 'network';
+    default: return null;
+  }
+}
+
+/** Automatic installs that failed this often used to stop; now they go on once a day. */
+const REPEATED_AUTO_FAILURES = 3;
+
+/** What an unattended install of the offered version left behind, once there is something to say about it. */
+function autoUpdateFailure(status: AutoUpdateStatus, version: string): UpdatePanelStatus | null {
+  if (status.state === 'ok') return null;
+  const reason = installFailureReason(status.reason);
+  if (reason) return { kind: 'update-failed', reason, retry: true, automatic: true };
+  if (status.state === 'paused') return { kind: 'auto-update-paused', version };
+  // Still trying, so not "paused"; the first tries stay quiet.
+  return (status.count ?? 0) >= REPEATED_AUTO_FAILURES
+    ? { kind: 'update-failed', reason: 'install', retry: true, automatic: true }
+    : null;
+}
+
 /** A standalone Runtime's own package check. */
 export function modelFromRuntime(info: VersionInfo, {
   checking, installing, restarting, migrating = false, disconnected = false, installStartedAt = null, result, prereleases, autoUpdate = null, checkedAt,
@@ -306,7 +346,13 @@ export function modelFromRuntime(info: VersionInfo, {
   migrating?: boolean;
   disconnected?: boolean;
   installStartedAt?: string | null;
-  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
+  result: {
+    ok: boolean;
+    target: string | null;
+    outcome?: UpgradeOutcome | null;
+    pythonRequirement?: PythonRequirement | null;
+    installFailure?: string | null;
+  } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -318,15 +364,25 @@ export function modelFromRuntime(info: VersionInfo, {
   const reportedTarget = reported?.target ? normalizeVersion(reported.target) : latest;
   const serverOutcome = info.upgrade_result ?? null;
   const localOutcome = result?.outcome ?? null;
+  const localPythonRequirement = result && !result.ok ? result.pythonRequirement ?? null : null;
   const localBlockedSuperseded = localOutcome?.state === 'installed_restart_blocked' && (
     serverOutcome?.state === 'installed_and_running'
     || (localOutcome.installed_version !== null
       && normalizeVersion(info.current) === normalizeVersion(localOutcome.installed_version))
   );
-  const activeResult = localBlockedSuperseded ? null : result;
+  const localPythonSuperseded = Boolean(localPythonRequirement) && (
+    !info.has_update
+    || !latest
+    || (result?.target !== null && result?.target !== undefined && normalizeVersion(result.target) !== latest)
+    || (localOutcome?.running_version !== null && localOutcome?.running_version !== undefined
+      && normalizeVersion(info.current) !== normalizeVersion(localOutcome.running_version))
+  );
+  const localSuperseded = localBlockedSuperseded || localPythonSuperseded;
+  const activeResult = localSuperseded ? null : result;
+  const activePythonRequirement = localPythonSuperseded ? null : localPythonRequirement;
   const outcome = serverOutcome?.state === 'installed_and_running'
     ? serverOutcome
-    : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+    : (localSuperseded ? null : localOutcome) ?? serverOutcome;
   const activeBlock = activeSelfUpdateBlock(info);
   // The self-update block replaces the Update button when an offer is on screen; up-to-date and
   // failed-check states keep their ordinary status instead of showing the block note.
@@ -335,14 +391,10 @@ export function modelFromRuntime(info: VersionInfo, {
     : null;
   const autoUpdateStatus = info.auto_update_status;
   const autoUpdateEnabled = autoUpdate ?? info.auto_update;
-  const autoUpdatePaused = Boolean(
-    autoUpdateEnabled === true
-    && info.has_update
-    && latest
-    && autoUpdateStatus?.state === 'paused'
-    && (!autoUpdateStatus.target_version?.trim()
-      || normalizeVersion(autoUpdateStatus.target_version) === latest),
-  );
+  const autoUpdateFailed = autoUpdateEnabled === true && info.has_update && latest && autoUpdateStatus
+    && (!autoUpdateStatus.target_version?.trim() || normalizeVersion(autoUpdateStatus.target_version) === latest)
+    ? autoUpdateFailure(autoUpdateStatus, latest)
+    : null;
   const status: UpdatePanelStatus = migrating
     ? { kind: 'database-migrating' }
     : restarting
@@ -354,10 +406,11 @@ export function modelFromRuntime(info: VersionInfo, {
       : reported ? { kind: 'installing' }
       : blockStatus && !checking ? blockStatus
       : outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
-      : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
+      : activePythonRequirement ? (checking ? { kind: 'checking' } : { kind: 'python-version-required', requirement: activePythonRequirement })
+      : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: installFailureReason(activeResult?.installFailure) ?? 'install', retry: true }
         : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
-            : autoUpdatePaused && latest ? { kind: 'auto-update-paused', version: latest }
+            : autoUpdateFailed ? autoUpdateFailed
               : info.has_update && latest ? { kind: 'available', version: latest }
                 : info.error ? { kind: 'check-failed' }
                   : { kind: 'current', awaitingStable: stable };

@@ -30,7 +30,7 @@ from vibe.authorization import (
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 from vibe.system_secrets import (
-    RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access,
+    RemoteCredentialUnavailable, remote_config_lock as config_file_lock, request_credentials, resolve_remote_access,
 )
 
 
@@ -141,6 +141,10 @@ def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | Non
         return None
 
 
+class _ProofChanged(Exception):
+    """A pre-send check or directory read saw a new proof of the very same binding."""
+
+
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_manager(context)
     is_owner = context.is_instance_owner
@@ -160,10 +164,28 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             epoch = pairing_epoch(config)
             if not epoch:
                 raise MailError("later")
-            scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
-            if expected is not None and expected != scope:
+            scope = (request_credentials(cloud), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn), epoch)
+            if expected is not None and expected[1:] != scope[1:]:
                 raise MailError("changed")
             yield conn, book, scope, epoch
+
+    def send(scope, verify, call):
+        credentials = scope[0]
+
+        def fence():
+            nonlocal credentials
+            with admitted(expected=scope) as (conn, book, live, _):
+                verify(conn, book)
+                if live[0] != credentials:
+                    credentials = live[0]
+                    raise _ProofChanged
+
+        # Keep the original target and admission. Only a pre-write fence or a
+        # directory read can ask for this retry, never an uncertain mutation.
+        try:
+            return call(credentials, fence)
+        except _ProofChanged:
+            return call(credentials, fence)
 
     def fetch():
         with admitted(write=True) as (conn, book, _, _):
@@ -188,15 +210,14 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             settings.validate(action, data)
             letter = mail_quiet.reported(conn, book, data["id"])
 
-        def fence():
-            with admitted(expected=scope) as (conn, book, _, _):
-                if mail_quiet.reported(conn, book, data["id"]) != letter:
-                    raise MailError("changed")
+        def verify(conn, book):
+            if mail_quiet.reported(conn, book, data["id"]) != letter:
+                raise MailError("changed")
 
         if not _reports.acquire(blocking=False):
             raise MailError("later")
         try:
-            Relay(scope[0], fence, dial_slots=_dials).report(letter)
+            send(scope, verify, lambda creds, fence: Relay(creds, fence, dial_slots=_dials).report(letter))
         finally:
             _reports.release()
         return dict(reported=True)
@@ -248,14 +269,14 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                     raise MailError("no_own_mailbox")
             identity = book.binding, epoch, book.label, scope[3]
 
-        def fence():
-            with admitted(expected=scope) as (conn, book, _, _):
-                if settings.target(conn, book, action, data) != target:
-                    raise MailError("changed")
+        def verify(conn, book):
+            if settings.target(conn, book, action, data) != target:
+                raise MailError("changed")
 
         peer = same_owner = None
         if target:
-            peer, same_owner = _directory(book.store.engine, identity, action, target, scope[0], fence)
+            peer, same_owner = send(scope, verify, lambda creds, fence: _directory(
+                book.store.engine, identity, action, target, creds, fence))
             if peer.label == book.label or peer.instance_id == book.binding.local_instance_id:
                 raise MailError("self")
             if action == "find":
@@ -278,6 +299,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     try:
         return run(), 200
+    except _ProofChanged:
+        return refused('later', 503)
     except mail_names.Refused as exc:
         return refused(exc.body["error"], exc.status)
     except RelayError as exc:

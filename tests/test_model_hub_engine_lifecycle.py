@@ -621,7 +621,7 @@ def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_w
     monkeypatch.setattr(
         owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.ADOPT, "newer", target=listed, offered=listed),
     )
-    decision = owner.check(refresh=False)
+    decision = owner.check()
     assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
 
 
@@ -646,7 +646,7 @@ def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, pa
     owner.recover()
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and not owner.packaged_engine_is_due()
-    assert owner.check(refresh=False).target is fix
+    assert owner.check().target is fix
 
 
 @pytest.mark.parametrize("inspection_failure", ["provenance_unavailable", "binary_changed"])
@@ -956,7 +956,7 @@ def signed_candidate(owner, tmp_path, *, build=2, version="v8.0.63"):
         owner.manager, roots=signer.roots(), verifier=LocalVerifier(), fetch=lambda: envelope,
         avibe_version="3.2.6",
     )
-    decision = owner.check()
+    decision = owner.check(listed=owner.read_list())
     assert decision.action.value == "adopt"
     generation = owner.stage_decision(decision)
     return generation, signer, manifest, envelope
@@ -1078,7 +1078,7 @@ def test_failed_real_config_candidate_is_quarantined_before_healthy_rollback(tmp
     assert value["launch"]["generation"] == baseline["generation"]
     assert owner.running_release == baseline["generation"]["asset_release_tag"]
     assert owner.status()["state"] == "rolled_back"
-    assert owner.check(refresh=False).target is None
+    assert owner.check().target is None
 
 
 def test_explicit_disable_clears_pending_withdrawal_run_intent(tmp_path, monkeypatch):
@@ -1180,6 +1180,282 @@ def test_interrupted_activation_recovery_restores_explicit_run_intent_only(tmp_p
     assert value["interrupted"][candidate.asset_release_tag] == 1
     assert supervisor.running == (baseline["generation"] if run_intent else None)
     assert value["health"] == ("confirmed" if run_intent else "preflight_only")
+
+
+def _cut_off(owner, old, candidate, reason="package"):
+    """The machine went while this engine was being started after an update. Then Avibe starts again."""
+    value = owner.journal.load()
+    value["pending"] = {"id": "b" * 32, "old": old, "candidate": candidate, "run_intent": True, "reason": reason}
+    owner.journal.save(value)
+    owner.supervisor.running = None
+    owner.recover()
+    return owner.journal.load()
+
+
+def test_two_hard_ends_with_good_work_between_them_do_not_lock_the_only_engine(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    for _ in range(3):
+        value = _cut_off(owner, only, only)
+        assert value["active"] == only and value["blocked"] is None and not value["quarantine"]
+        assert supervisor.running == only and not value["interrupted"]
+
+
+def test_a_count_from_an_older_avibe_does_not_lock_an_engine_that_has_worked_since(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    value = owner.journal.load()
+    value["health"], value["interrupted"] = "confirmed", {only["asset_release_tag"]: 1}
+    owner.journal.save(value)
+    value = _cut_off(owner, only, only)
+    assert value["blocked"] is None and not value["quarantine"] and value["active"] == only
+    assert supervisor.running == only
+
+
+@pytest.mark.parametrize("worked_between", [True, False])
+def test_an_engine_that_is_cut_off_twice_in_a_row_is_left_alone(tmp_path, monkeypatch, worked_between):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, _signer, _manifest, _envelope = signed_candidate(owner, tmp_path)
+    before, new = baseline["generation"], candidate.document()
+    assert _cut_off(owner, before, new, "update")["interrupted"] == {candidate.asset_release_tag: 1}
+    if worked_between:
+        owner.activate(candidate)
+        assert not owner.journal.load()["interrupted"]
+    value = _cut_off(owner, before, new, "update")
+    assert (candidate.asset_release_tag in value["quarantine"]) is not worked_between
+    assert supervisor.running == before and value["blocked"] is None
+
+
+def _locked(tmp_path, monkeypatch, settled):
+    """Cut off twice in a row, with no healthy start between. ``settled``: an engine had been chosen before."""
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    only = baseline["generation"]
+    value = owner.journal.load()
+    value.update(active=only if settled else None, health=None, interrupted={only["asset_release_tag"]: 1})
+    owner.journal.save(value)
+    assert _cut_off(owner, only if settled else None, only)["quarantine"]
+    return owner, supervisor, _adapter(tmp_path, monkeypatch, supervisor), only
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("pressed", ["Retry under Models", "Retry under Dependencies"])
+def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch, settled, pressed):
+    """The page said "Ready", its Retry did nothing, and every chat through the Hub stayed without an answer."""
+    import asyncio
+
+    owner, supervisor, adapter, only = _locked(tmp_path, monkeypatch, settled)
+
+    def still_locked():
+        return owner.status()["state"] == "blocked" and owner.journal.load()["quarantine"] and supervisor.running is None
+
+    async def under_dependencies(update):
+        await adapter.request_engine_operation(update=update)
+        await asyncio.wait_for(adapter._engine_operation_task, 20)
+
+    async def main():
+        for by_itself in (lambda: adapter._reconcile_engine(explicit=False), adapter.ensure_installed, adapter.start):
+            with pytest.raises((JournalError, EngineUnavailableError)):
+                await asyncio.wait_for(by_itself(), 20)
+            assert still_locked()
+        supervisor.reload_config_if_running = lambda _previous: None
+        await asyncio.wait_for(adapter.sync_sources(()), 20)  # He adds a provider meanwhile, or changes one.
+        assert still_locked()
+        await under_dependencies(update=False)  # A check only looks. That is why the page offers "Retry" there.
+        assert still_locked() and await adapter.engine_locked()
+        await (adapter.retry_locked_engine() if pressed == "Retry under Models" else under_dependencies(update=True))
+        await asyncio.wait_for(adapter.ensure_installed(), 20)  # As every start and every request does.
+        await asyncio.wait_for(adapter.start(), 20)
+        assert not await adapter.engine_locked()
+
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    asyncio.run(main())
+    value = owner.journal.load()
+    assert supervisor.running == value["active"] == only and value["blocked"] is None
+    assert not value["quarantine"] and not value["interrupted"] and owner.status()["state"] != "blocked"
+
+
+class _Gone(BaseException):
+    """Avibe itself is gone. Nobody lives to write anything down."""
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("harm", ["takes Avibe down", "takes Avibe down in its test", "does not come up", "fails its test"])
+def test_an_engine_that_was_given_up_is_tried_again_ever_more_rarely(tmp_path, monkeypatch, settled, harm):
+    """One that only fails is tried every hour without an end. One that stops everybody's work gets three more, then one a day."""
+    from types import SimpleNamespace
+
+    from core.process_isolation import fingerprint_process_marker, new_process_identity_marker
+    from vibe.model_hub_runtime import lifecycle
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    first, supervisor, _adapter_, only = _locked(tmp_path, monkeypatch, settled)
+    down, tested = "down" in harm, "test" in harm
+
+    def comes_up(generation=None):
+        if tested and down:  # What the real test writes down before it starts one.
+            first.journal.save({**first.journal.load(), "preflight": {
+                "root": str(first.manager.runtime_dir.resolve() / "engine-preflight-1"), "generation": generation.document(),
+                "fingerprint": fingerprint_process_marker(new_process_identity_marker()),
+            }})
+        raise _Gone() if down else EngineUnavailableError("models.engine.health_failed")
+
+    def avibe(after_a_try=False):
+        owner = lifecycle.EngineLifecycle(first.manager, supervisor)
+        adapter = _adapter(tmp_path, monkeypatch, supervisor)
+        assert adapter.engine_start_was_cut_off() is after_a_try
+        supervisor.lifecycle = owner
+        monkeypatch.setattr(owner, "_recover_preflight", lambda value: value.update(preflight=None))
+        monkeypatch.setattr(owner, "preflight", comes_up if tested else lambda _generation: None)
+        owner.recover()
+        return owner
+
+    if not tested:
+        start = supervisor.ensure_running
+
+        def ensure_running():
+            if not supervisor.lifecycle.starting:
+                return start()
+            return comes_up()
+
+        monkeypatch.setattr(supervisor, "ensure_running", ensure_running)
+    owner, waits = avibe(), []
+    if not down:  # It was given up for a start that was cut off. Here it only ever failed by itself.
+        value = owner.journal.load()
+        value["quarantine"] = {only["asset_release_tag"]: "EngineUnavailableError"}
+        value["interrupted"] = {}
+        owner.journal.save(value)
+        owner = avibe()
+    for _ in range(7):
+        due = owner.next_try()
+        assert due.cut_off is down and due.when_quiet is (down and len(waits) >= 3)
+        waits.append(round(due.at - clock[0]))
+        owner = avibe()  # He restarts Avibe meanwhile. It brings nothing nearer.
+        assert owner.next_try() == due
+        clock[0] = due.at
+        owner.retry_required()
+        try:
+            generation = lifecycle.EngineGeneration.read(only, owner.manager.runtime_dir)
+            owner.activate(generation)
+            owner.ensure_running()
+        except _Gone:
+            owner = avibe(after_a_try=True)
+        except EngineUnavailableError:
+            pass
+        assert owner.journal.load()["blocked"] in lifecycle.LOCKED
+        assert supervisor.running is None
+    assert waits == ([300, 1200, 3600] + [86400] * 4 if down else [300, 600, 1200, 2400] + [3600] * 3)
+
+
+@pytest.mark.parametrize("asked", ["first start", "restart"])
+def test_an_engine_that_takes_avibe_down_while_it_recovers_is_given_up_too(tmp_path, monkeypatch, asked):
+    """It had been asked to run, so each new Avibe started it again at once, was taken down with it, and nothing counted that."""
+    from vibe.model_hub_runtime import lifecycle
+
+    first, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    start, downs = supervisor.ensure_running, []
+    if asked == "restart":
+        first.ensure_running()  # It has worked until now.
+
+    def ensure_running():
+        if not supervisor.lifecycle.starting:
+            return start()
+        downs.append(1)
+        raise _Gone()
+
+    monkeypatch.setattr(supervisor, "ensure_running", ensure_running)
+    with pytest.raises(_Gone):
+        first.ensure_running() if asked == "first start" else first.restart_running()
+    for _ in range(6):  # Somebody, or something, brings Avibe back each time.
+        owner = lifecycle.EngineLifecycle(first.manager, supervisor)
+        monkeypatch.setattr(owner, "preflight", lambda _generation: None)
+        try:
+            owner.recover()
+        except _Gone:
+            continue
+        break
+    assert len(downs) == (2 if asked == "first start" else 3) and owner.journal.load()["blocked"] in lifecycle.LOCKED
+    assert owner.next_try().cut_off and supervisor.running is None
+
+
+def test_an_engine_that_had_worked_and_fails_twice_in_a_row_is_given_up(tmp_path, monkeypatch):
+    """Seen on an installed service: started 101 times in 150 seconds, and every message failed."""
+    from vibe.model_hub_runtime import lifecycle
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    for worked_between in (True, False):
+        owner.ensure_running()
+        assert owner.journal.load()["health"] == "confirmed"
+        supervisor.running, supervisor.fail_tag = None, baseline["generation"]["asset_release_tag"]
+        with pytest.raises(EngineUnavailableError):
+            owner.ensure_running()
+        assert owner.next_try() is None
+        if worked_between:
+            supervisor.fail_tag = None
+    with pytest.raises(EngineUnavailableError):
+        owner.ensure_running()
+    assert owner.journal.load()["blocked"] in lifecycle.LOCKED and not owner.next_try().cut_off
+
+
+def test_a_clock_that_is_set_back_does_not_keep_the_next_try_one_step_away_for_ever(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vibe.model_hub_runtime import lifecycle
+
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    owner, *_ = _locked(tmp_path, monkeypatch, True)
+    assert owner.next_try().at == clock[0] + 300
+    clock[0] -= 365 * 86400
+    due = owner.next_try().at
+    assert due == clock[0] + 300
+    clock[0] += 200
+    assert owner.next_try().at == due  # It comes nearer.
+
+
+@pytest.mark.parametrize("record", ["not locked", "unreadable"])
+def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
+    """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""
+    import asyncio
+
+    owner, _supervisor, adapter, _only = _locked(tmp_path, monkeypatch, True)
+    if record == "unreadable":
+        owner.journal.path.write_text("{")
+    else:
+        owner.journal.save({**owner.journal.load(), "blocked": None})
+    monkeypatch.setattr(adapter, "recover_lifecycle", lambda: asyncio.sleep(60))  # Avibe has just started.
+    asyncio.run(asyncio.wait_for(adapter.retry_locked_engine(), 5))
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("why", ["fails again", "is withdrawn"])
+def test_a_retry_does_not_bring_an_engine_that_still_fails_or_was_taken_back(tmp_path, monkeypatch, settled, why):
+    import asyncio
+
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, adapter, only = _locked(tmp_path, monkeypatch, settled)
+    if why == "is withdrawn":
+        monkeypatch.setattr(owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.BLOCKED, "engine_withdrawn"))
+    else:
+        supervisor.fail_tag = only["asset_release_tag"]
+
+    async def pressed():
+        with pytest.raises((JournalError, EngineUnavailableError)):
+            await asyncio.wait_for(adapter.retry_locked_engine(), 20)
+            await asyncio.wait_for(adapter.ensure_installed(), 20)
+            await asyncio.wait_for(adapter.start(), 20)
+
+    asyncio.run(pressed())
+    assert supervisor.running is None and not adapter.lifecycle.supervisor.is_running()
+    supervisor.fail_tag = None
+    owner.recover()  # Avibe starts anew. It does not try by itself what has failed or was taken back.
+    assert supervisor.running is None and owner.status()["state"] == "blocked"
 
 
 @pytest.mark.parametrize("boundary", ["intent", "launch", "commit"])
@@ -1350,7 +1626,7 @@ def test_explicit_required_retry_cannot_clear_current_withdrawal_authority(tmp_p
     with pytest.raises(journal.JournalError, match="withdrawn"):
         owner.retry_required()
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
-    owner.check(refresh=False, retry=True)
+    owner.check(retry=True)
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
 
 
@@ -1455,7 +1731,7 @@ def test_settled_and_superseded_stage_roles_retire_and_content_addressed_archive
     # not a user authorization to ever execute this unqualified fixture.
     assert owner.manager.clean(keep_previous=0)["ok"]
     assert Path(obsolete["path"]).exists()
-    owner.check(refresh=False)
+    owner.check()
     assert owner.journal.load()["staged"] == []
     # First pass removes the unused install, but a young archive retains its
     # provenance so the later pass can reclaim its content-addressed filename.
@@ -1784,3 +2060,39 @@ async def test_a_key_is_taken_while_the_first_engine_is_still_being_fetched(tmp_
         let_go.set()
         await asyncio.gather(demand, return_exceptions=True)
         await runner.cleanup()
+
+
+def test_a_newer_engine_is_fetched_first_and_taken_without_a_net(tmp_path, monkeypatch):
+    """Taking it happens under the lock every request needs, so nothing there may ask the net."""
+    import shutil
+
+    from core import managed_runtime
+
+    owner, _supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, *_ = signed_candidate(owner, tmp_path)
+    shutil.rmtree(candidate.install_dir)
+    [cached] = (owner.manager.runtime_dir / "downloads").glob(f"{candidate.archive_sha256}-*")
+    archive = cached.read_bytes()
+    cached.unlink()
+    asked = []
+
+    def arrives(url, path, **_kwargs):
+        asked.append(url)
+        path.write_bytes(archive)
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", arrives)
+    decision = owner.check()
+    owner.fetch(decision)
+    assert len(asked) == 1 and cached.is_file()
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", lambda *_args, **_kwargs: pytest.fail("the net was asked"))
+    assert owner.stage_decision(decision).asset_release_tag == candidate.asset_release_tag
+    cached.unlink()
+    owner.fetch(decision)  # It is installed already.
+
+    def no_net(*_args, **_kwargs):
+        raise OSError("no net")
+
+    shutil.rmtree(candidate.install_dir)
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", no_net)
+    with pytest.raises(JournalError, match="archive_download_failed"):
+        owner.fetch(decision)

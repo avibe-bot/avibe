@@ -309,6 +309,24 @@ def test_what_ends_a_yes(install, monkeypatch, his):  # noqa: F811
     assert sign_in(monkeypatch, install, gone).headers["Location"].startswith("/new-device/wait"), "not here for 400 days"
 
 
+def test_who_was_signed_out_here_does_not_knock_with_the_same_sign_in(install, monkeypatch, his):  # noqa: F811
+    """Until avibe.bot has heard of it, its own sign-in goes on there, and the page or the App comes back with it at once."""
+    account = iter(["a", "a", "a", "b"])
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{next(account) * 43}")
+    laptop = knock(install, monkeypatch)
+    row, = waiting(his)
+    answer(his, row["id"], True)
+    sign_in(monkeypatch, install, laptop)
+    assert is_in(laptop)
+    sign_out(his, next(each for each in listing(his)["mine"] if each["kind"] != "host" and not each["current"])["id"] + "/sign-out")
+    asked, mails = kinds().count("asked"), rows(remote_new_device_mails)
+    sign_in(monkeypatch, install, laptop, status=403)
+    assert waiting(his) == [] and kinds().count("asked") == asked and rows(remote_new_device_mails) == mails, "nobody is rung up about it"
+    # Signed in anew at avibe.bot it is a new device like any other.
+    assert sign_in(monkeypatch, install, laptop).headers["Location"].startswith("/new-device/wait")
+    assert len(waiting(his)) == 1
+
+
 def test_signing_out_the_others_ends_every_yes_and_answers_nobody_who_waits(install, monkeypatch, his):  # noqa: F811
     laptop, stranger = knock(install, monkeypatch), knock(install, monkeypatch)
     answer(his, waiting(his)[0]["id"], True)
