@@ -643,11 +643,8 @@ export async function openNativeExternal(url: string): Promise<boolean> {
  * Every in-App account entry (the header avatar, More's account, the account menu). Where the
  * header names the instance (`instancePresentation`), the shell's sheet opens on the Account page
  * (`#sheet-account`) and the name opens the instances; older shells open their account sheet as
- * before. False where the shell lacks account presentation or the call fails.
- */
-/**
- * Opens the shell's account over this page. False says only that it did not open, for instance
- * because a second tap came while it already covers the page: never take that for a wish to sign out.
+ * before. False where the shell lacks account presentation or the call fails, for instance on a
+ * second tap while the account already covers the page: never take that for a wish to sign out.
  */
 export async function nativeShowAccount(): Promise<boolean> {
   try {
