@@ -2373,7 +2373,9 @@ class _ModelHubUsageAndProbeMixin:
         if callable(retry):
             await self._engine_call(retry())
 
-    async def runtime_start(self) -> dict:
+    async def runtime_start(self, *, automatic: bool = False) -> dict:
+        """``automatic``: a page asks for it by itself. It brings a try of a given-up engine forward as a message does, and
+        never one that could take Avibe down: the page would come back with Avibe and do it again."""
         async with self._runtime_lifecycle_lock:
             await self.reconcile_runtime_installation()
             async with self._mutation_lock:
@@ -2387,7 +2389,9 @@ class _ModelHubUsageAndProbeMixin:
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
             try:
-                await self.retry_locked_engine()
+                due = await self._next_engine_try() if automatic else None
+                if due is None or not due.cut_off or due.at <= self.now().timestamp() and not due.when_quiet:
+                    await self.retry_locked_engine()
                 await self._prepare_engine_for_demand(wait_for_resume=False)
                 status = await self._engine_call(self.adapter.start())
             finally:

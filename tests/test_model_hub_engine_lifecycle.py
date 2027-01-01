@@ -1258,6 +1258,9 @@ def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch
             with pytest.raises((JournalError, EngineUnavailableError)):
                 await asyncio.wait_for(by_itself(), 20)
             assert still_locked()
+        supervisor.reload_config_if_running = lambda _previous: None
+        await asyncio.wait_for(adapter.sync_sources(()), 20)  # He adds a provider meanwhile, or changes one.
+        assert still_locked()
         await under_dependencies(update=False)  # A check only looks. That is why the page offers "Retry" there.
         assert still_locked() and await adapter.engine_locked()
         await (adapter.retry_locked_engine() if pressed == "Retry under Models" else under_dependencies(update=True))

@@ -291,6 +291,8 @@ class EngineLifecycle:
         self.predecessor: dict[str, Any] | None = None
         self._selected_release: str | None = None  # As the journal has it, without a read for each request.
         self._ready = False
+        #: Nothing may run, yet all that needs no running engine goes on: his providers can be added and changed.
+        self.given_up = False
         self._start_context = threading.local()
         self._status: dict[str, Any] = {"state": "recovering", "legacy": None}
         # Recover observations only. A cached execution/availability decision
@@ -647,6 +649,7 @@ class EngineLifecycle:
             self._save(value)
             self.recovered = True
             self._ready = not value["blocked"]
+            self.given_up = value["blocked"] in LOCKED
             if self._ready:
                 self.withdrawn_current = False
             self._status["state"] = "blocked" if value["blocked"] else "idle"
@@ -949,7 +952,7 @@ class EngineLifecycle:
             "run_intent": run_intent, "reason": reason,
         }
         # If this does not return, do not signal the old process.
-        self._ready = False
+        self._ready = self.given_up = False
         self._status.update(state="activating", last_result=None, reason=None)
         self._save(value)
         try:
@@ -1028,6 +1031,7 @@ class EngineLifecycle:
                 value.update(pending=None, launch=None, blocked="engine_rollback_failed")
                 self._give_up(value, cut_off=False)
                 self._save(value)
+                self.given_up = True
                 self._status["state"] = "blocked"
             raise failure
         value = self._load()

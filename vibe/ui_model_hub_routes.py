@@ -952,7 +952,9 @@ async def model_hub_runtime_start():
     from core.handlers.model_hub import ModelHubError
 
     try:
-        return _model_hub_success(runtime=await _ui_server()._model_hub_service().runtime_start())
+        payload = request.json
+        automatic = isinstance(payload, dict) and payload.get("automatic") is True
+        return _model_hub_success(runtime=await _ui_server()._model_hub_service().runtime_start(automatic=automatic))
     except ModelHubError as exc:
         return _model_hub_error(exc)
 

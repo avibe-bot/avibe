@@ -1155,6 +1155,24 @@ def test_a_persons_start_gives_a_locked_engine_one_more_try_before_it_starts(tmp
     assert order.count("retry") == 1
 
 
+@pytest.mark.parametrize("cut_off,due_in,when_quiet,tried", [
+    (False, 600, False, True), (True, 600, False, False), (True, -1, False, True), (True, -1, True, False),
+])
+def test_a_page_that_starts_the_engine_by_itself_never_takes_avibe_down_again(tmp_path, cut_off, due_in, when_quiet, tried):
+    """The setup does it each time it opens, also when it comes back with an Avibe that had just gone down."""
+    from unittest.mock import AsyncMock
+
+    from vibe.model_hub_runtime.lifecycle import NextTry
+
+    service, _store, adapter = _service(tmp_path)
+    adapter.next_engine_try = AsyncMock(return_value=NextTry(service.now().timestamp() + due_in, cut_off, when_quiet))
+    adapter.retry_locked_engine = AsyncMock()
+    asyncio.run(service.runtime_start(automatic=True))
+    assert adapter.retry_locked_engine.await_count == tried
+    asyncio.run(service.runtime_start())  # He presses.
+    assert adapter.retry_locked_engine.await_count == tried + 1
+
+
 def test_runtime_stop_requires_native_backends_to_be_direct(tmp_path):
     service, _store, adapter = _service(tmp_path)
 
@@ -1828,7 +1846,7 @@ def test_runtime_start_crosses_the_controller_rpc_boundary(monkeypatch):
     runtime = asyncio.run(ModelHubRemoteService().runtime_start())
 
     assert runtime["status"]["health"] == "ok"
-    assert calls == [("runtime_start", None)]
+    assert calls == [("runtime_start", {"automatic": False})]
 
 
 def test_runtime_stop_crosses_the_controller_rpc_boundary(monkeypatch):

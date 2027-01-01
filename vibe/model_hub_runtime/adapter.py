@@ -1821,7 +1821,7 @@ class CLIProxyEngineAdapter:
         if (
             self.lifecycle is None
             or not self.lifecycle.recovered
-            or not self.lifecycle._ready
+            or not (self.lifecycle._ready or self.lifecycle.given_up)
             or self.lifecycle.withdrawn_current
             or self._withdrawal_deadline is not None
             or self._engine_admission.reason == "engine_withdrawn"
@@ -1843,7 +1843,7 @@ class CLIProxyEngineAdapter:
                     if not await self._drain_engine():
                         raise EngineUnavailableError("models.engine.install_failed", reason="engine_recovery_waiting_for_idle")
                     await run_owned_in_thread(self.lifecycle.recover)
-                    if self.lifecycle._ready and self._withdrawal_deadline is None:
+                    if (self.lifecycle._ready or self.lifecycle.given_up) and self._withdrawal_deadline is None:
                         self._engine_admission.reopen()
                         self._withdrawal_deadline = None
             except EngineCredentialHelperUnavailableError:
