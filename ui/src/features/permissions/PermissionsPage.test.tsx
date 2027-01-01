@@ -1957,4 +1957,55 @@ describe('PermissionsPage conflict handling', () => {
       { principal_kind: 'email', principal_value: 'new@example.com', access_role: 'viewer' },
     ]);
   });
+
+  it('displays redacted Viewer access and restricted projects without misleading owner-only empty states', async () => {
+    const viewerResp = response();
+    viewerResp.projection.access = {
+      owner: { email: null, role: 'owner' },
+      entries: [],
+      entries_redacted: true,
+    };
+    viewerResp.projection.directory = { members: [], groups: [] };
+    viewerResp.projection.projects = [
+      {
+        ...viewerResp.projection.projects[0]!,
+        access: { mode: 'restricted', revision: 2, bindings: [], bindings_redacted: true },
+      },
+    ];
+    api.getPermissions.mockResolvedValueOnce(viewerResp);
+    const user = userEvent.setup();
+    renderPage({ canManageAccessMembers: false, canManageProjectAccess: false });
+
+    await screen.findByText('permissions.access.protectedOwner');
+    expect(screen.queryByText('permissions.access.emptyTitle')).toBeNull();
+    expect(screen.queryByText('permissions.access.emptyBody')).toBeNull();
+
+    await user.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
+    expect(screen.getByText('permissions.projects.modes.restricted')).toBeTruthy();
+    expect(screen.queryByText('permissions.projects.modes.owner_only')).toBeNull();
+    expect(screen.queryByText('permissions.projects.bindingCount')).toBeNull();
+  });
+
+  it('omits public no-assignments copy when a Viewer opens a public instance with redacted entries', async () => {
+    const viewerPublic = response();
+    viewerPublic.projection.instance.access_mode = 'public';
+    viewerPublic.projection.access = {
+      owner: { email: null, role: 'owner' },
+      entries: [],
+      entries_redacted: true,
+    };
+    viewerPublic.projection.directory = { members: [], groups: [] };
+    viewerPublic.projection.projects = [];
+    api.getPermissions.mockResolvedValueOnce(viewerPublic);
+    const user = userEvent.setup();
+    renderPage({ canManageAccessMembers: false, canManageProjectAccess: false });
+
+    await screen.findByText('permissions.access.publicTitle');
+    expect(screen.queryByText('permissions.access.publicBody')).toBeNull();
+    expect(screen.queryByText('permissions.access.emptyBody')).toBeNull();
+
+    await user.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
+    expect(screen.getByText('permissions.projects.emptyTitle')).toBeTruthy();
+    expect(screen.queryByText('permissions.projects.emptyBody')).toBeNull();
+  });
 });

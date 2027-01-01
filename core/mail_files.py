@@ -242,8 +242,14 @@ def _halves(engine) -> None:
     if not found:
         return
     with engine.connect() as conn:
-        waits = {f"{row.slot}/.coming-{n}" for row in conn.execute(select(work.c.slot, work.c.payload_json).where(
-            work.c.backend_origin == "", work.c.local_instance_id == "", work.c.kind.in_((ORDINARY.kind, AVIBES.kind)))) for n in json.loads(row.payload_json)["want"]}
+        rows = conn.execute(select(work.c.slot, work.c.payload_json).where(
+            work.c.backend_origin == "", work.c.local_instance_id == "", work.c.kind.in_((ORDINARY.kind, AVIBES.kind)))).all()
+    waits = set()
+    for row in rows:
+        try:
+            waits.update(f"{row.slot}/.coming-{n}" for n in json.loads(row.payload_json)["want"])
+        except (ValueError, KeyError, TypeError):  # Of one that cannot be read nothing is known, so what lies there of it stays.
+            waits.update(f"{path.parent.name}/{path.name}" for path in found if path.parent.name == row.slot)
     for path in found:
         if f"{path.parent.name}/{path.name}" not in waits:
             try:

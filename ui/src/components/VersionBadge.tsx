@@ -19,6 +19,7 @@ import {
   DESKTOP_OPEN_UPDATES_EVENT,
   desktopUpdateShellActions,
   isDesktopShell,
+  isDesktopShellReconnectingError,
   listenDesktopUpdateState,
   type DesktopUpdateShellActions,
   type DesktopUpdateState,
@@ -41,6 +42,7 @@ import {
   isProgramLayerOffered,
   keepCheckedOffer,
   normalizeVersion,
+  pythonRequirementFromUpgradeResult,
   relayAppOfferState,
   remoteRequestSettled,
   selfUpdateBlockFromUpgradeResult,
@@ -130,7 +132,8 @@ export const VersionBadge: React.FC<{
   const { t } = useTranslation();
   const api = useApi();
   const statusContext = React.useContext(StatusContext);
-  const { migrating: serviceMigrating } = useServiceReadiness();
+  const { state: serviceReadinessState, migrating: serviceMigrating } = useServiceReadiness();
+  const prevReadinessStateRef = React.useRef(serviceReadinessState);
   const serviceMigratingRef = React.useRef(serviceMigrating);
   const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
   const programReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
@@ -155,6 +158,10 @@ export const VersionBadge: React.FC<{
   const [versionRead, setVersionInfo] = React.useState<VersionInfo | null>(null);
   // A standalone Runtime's offer from the user's own check, which may be a silent release unprompted reads leave out.
   const [checkedOffer, setCheckedOffer] = React.useState<VersionInfo | null>(null);
+  const checkedOfferRef = React.useRef<VersionInfo | null>(null);
+  React.useEffect(() => {
+    checkedOfferRef.current = checkedOffer;
+  }, [checkedOffer]);
   const versionInfo = React.useMemo(
     () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
     [versionRead, checkedOffer],
@@ -169,6 +176,7 @@ export const VersionBadge: React.FC<{
   const standalone = Boolean(versionInfo) && !isDesktopManaged && !isRemoteInDesktopClient;
   const standaloneManager = standalone && capabilities.can_manage_instance;
   const [desktopUpdateState, setDesktopUpdateState] = React.useState<DesktopUpdateState | null>(null);
+  const [desktopShellReconnecting, setDesktopShellReconnecting] = React.useState(false);
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
   const [checkedDuringRollbackNotice, setCheckedDuringRollbackNotice] = React.useState(false);
   const autoOpenedRollbackRef = React.useRef<string | null>(null);
@@ -189,6 +197,7 @@ export const VersionBadge: React.FC<{
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
   // The version an install was asked for, so its result never names a later offer.
   const [upgradeTarget, setUpgradeTarget] = React.useState<string | null>(null);
+  const upgradeTargetRef = React.useRef<string | null>(null);
   const [versionLoadFailed, setVersionLoadFailed] = React.useState(false);
   const [remoteRequesting, setRemoteRequesting] = React.useState(false);
   const [remoteRequestError, setRemoteRequestError] = React.useState<string | null>(null);
@@ -238,6 +247,7 @@ export const VersionBadge: React.FC<{
     try {
       if (desktopShellOwnsUpdater && desktopActions) {
         await desktopActions.setAutoUpdate(enabled);
+        setDesktopShellReconnecting(false);
         setDesktopUpdateState((previous) => previous && { ...previous, autoUpdate: enabled });
         return;
       }
@@ -255,6 +265,9 @@ export const VersionBadge: React.FC<{
         ...(enabled ? {} : { auto_update_status: { state: 'ok' } }),
       });
     } catch (e) {
+      if (isDesktopShellReconnectingError(e)) {
+        setDesktopShellReconnecting(true);
+      }
       console.error('Failed to save auto-update setting:', e);
     } finally {
       setSavingAutoUpdate(false);
@@ -269,6 +282,7 @@ export const VersionBadge: React.FC<{
       if (desktopShellOwnsUpdater && desktopActions) {
         // The shell rechecks on its new channel and publishes the result.
         await desktopActions.setPrereleases(enabled);
+        setDesktopShellReconnecting(false);
         setDesktopUpdateState((previous) => previous && { ...previous, prereleases: enabled });
       } else if (standaloneManager) {
         await api.mutateConfig([setConfigField(['update', 'prereleases'], enabled)]);
@@ -277,6 +291,9 @@ export const VersionBadge: React.FC<{
         void checkVersion(true);
       }
     } catch (e) {
+      if (isDesktopShellReconnectingError(e)) {
+        setDesktopShellReconnecting(true);
+      }
       console.error('Failed to save the pre-release update setting:', e);
     } finally {
       setSavingPrereleases(false);
@@ -320,12 +337,22 @@ export const VersionBadge: React.FC<{
       owner.followup = false;
       setDesktopActions(null);
       setDesktopUpdateState(null);
+      setDesktopShellReconnecting(false);
       setDesktopUpdaterStatus('unavailable');
       setRemoteDisconnected(false);
       setCutStoppedId((prev) => (prev === 'outage' || !installRunning(info)
         || (prev && prev !== (info.install?.started_at ?? 'install')) ? null : prev));
     }
-    setVersionInfo(info);
+    setVersionInfo((previous) => {
+      const keepReconnectingNotice = Boolean(
+        previous?.control_request?.request_id.startsWith('local-')
+        && previous.control_request.error_code === 'desktop_shell_reconnecting'
+        && !info.control_request
+        && !info.install
+        && info.checked_at === previous.checked_at,
+      );
+      return keepReconnectingNotice && previous ? { ...info, control_request: previous.control_request } : info;
+    });
     setVersionLoadFailed(false);
     reconcileInstall(info);
     if (info.install) {
@@ -342,7 +369,25 @@ export const VersionBadge: React.FC<{
     });
     setUpgradeResult((previous) => {
       if (activeSelfUpdateBlock(info)) return null;
-      if (!previous || !('upgrade_result' in previous)) return previous;
+      if (!previous) return previous;
+      if (pythonRequirementFromUpgradeResult(previous)) {
+        const effective = keepCheckedOffer(info, checkedOfferRef.current);
+        const nextLatest = effective.latest ? normalizeVersion(effective.latest) : null;
+        const prevTarget = upgradeTargetRef.current ? normalizeVersion(upgradeTargetRef.current) : null;
+        const prevRunning = 'upgrade_result' in previous && previous.upgrade_result?.running_version
+          ? normalizeVersion(previous.upgrade_result.running_version)
+          : null;
+        if (
+          !effective.has_update
+          || !nextLatest
+          || (prevTarget !== null && nextLatest !== prevTarget)
+          || (prevRunning !== null && normalizeVersion(effective.current) !== prevRunning)
+        ) {
+          return null;
+        }
+        return previous;
+      }
+      if (!('upgrade_result' in previous)) return previous;
       const local = previous.upgrade_result;
       if (local?.state !== 'installed_restart_blocked') return previous;
       if (info.upgrade_result?.state === 'installed_and_running') return null;
@@ -467,6 +512,7 @@ export const VersionBadge: React.FC<{
         owner.admitted = true;
         setDesktopActions(shellActions);
         setDesktopUpdateState(state);
+        setDesktopShellReconnecting(false);
         if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
         if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom && isBadgeVisible(popupRef.current)) {
           autoOpenedRollbackRef.current = state.rolledBackFrom;
@@ -480,6 +526,7 @@ export const VersionBadge: React.FC<{
         // recover on a later local completion without remounting or polling.
         owner.admitted = false;
         setDesktopActions(null);
+        setDesktopShellReconnecting(isDesktopShellReconnectingError(error));
         setDesktopUpdaterStatus('unavailable');
         setDesktopUpdateState(null);
         throw error;
@@ -561,8 +608,12 @@ export const VersionBadge: React.FC<{
       if (nativeActions) {
         try {
           await nativeActions.check();
+          setDesktopShellReconnecting(false);
           await waitForDesktopUpdate();
         } catch (e) {
+          if (isDesktopShellReconnectingError(e)) {
+            setDesktopShellReconnecting(true);
+          }
           console.error('Failed to check desktop update state:', e);
         }
       }
@@ -570,7 +621,10 @@ export const VersionBadge: React.FC<{
       const checked = fresh && !nativeActions && standaloneManager
         ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
         : undefined;
-      if (checked) setCheckedOffer(checked);
+      if (checked) {
+        checkedOfferRef.current = checked;
+        setCheckedOffer(checked);
+      }
       const rereadVersion = fresh || Boolean(shellActions);
       const info = checked ?? await api.getVersion(rereadVersion ? { cache: false } : undefined);
       applyVersionRead(info);
@@ -578,10 +632,16 @@ export const VersionBadge: React.FC<{
       if (info.managed_by === 'desktop' && shellActions && !nativeActions) {
         try {
           const state = await readDesktopUpdateState();
-          if (state && ['checking', 'downloading', 'installing'].includes(state.phase)) {
+          if (fresh && state) {
+            await shellActions.check();
+            await waitForDesktopUpdate();
+          } else if (state && ['checking', 'downloading', 'installing'].includes(state.phase)) {
             await waitForDesktopUpdate();
           }
         } catch (e) {
+          if (isDesktopShellReconnectingError(e)) {
+            setDesktopShellReconnecting(true);
+          }
           console.error('Failed to check desktop update state:', e);
         }
       }
@@ -702,9 +762,13 @@ export const VersionBadge: React.FC<{
         const target = desktopUpdateState?.latest;
         if (!target) return;
         await desktopActions.install(target);
+        setDesktopShellReconnecting(false);
         nativeInstall.accept();
         await waitForDesktopUpdate();
       } catch (error) {
+        if (isDesktopShellReconnectingError(error)) {
+          setDesktopShellReconnecting(true);
+        }
         // A rejected request installed nothing; the shell still reports what is offered.
         console.error('The desktop app did not accept the install:', error);
       } finally {
@@ -726,6 +790,7 @@ export const VersionBadge: React.FC<{
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
+      upgradeTargetRef.current = target ?? null;
       setUpgradeTarget(target ?? null);
       let onItsWay = false;
       try {
@@ -784,6 +849,7 @@ export const VersionBadge: React.FC<{
               lastAnswerAt = Date.now();
               applyVersionRead(fresh);
               if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+                upgradeTargetRef.current = fresh.current;
                 setUpgradeTarget(fresh.current);
                 setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
                 reportNativePageReloadReason('upgrade_reload');
@@ -987,7 +1053,7 @@ export const VersionBadge: React.FC<{
   };
 
   const handleBadgeClick = () => {
-    if (desktopShellOwnsUpdater && desktopUpdaterStatus === 'unavailable') {
+    if (desktopShellOwnsUpdater && desktopUpdaterStatus === 'unavailable' && !desktopShellReconnecting) {
       window.location.href = 'avibe://updates';
     }
   };
@@ -1073,9 +1139,45 @@ export const VersionBadge: React.FC<{
     if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
     void readBackgroundVersion();
   }, [isPopupOpen, managedObserver, programLayer, checking, remoteRequesting, programChanging, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
-  // Modest foreground poll for a desktop-managed host: discovers host installs and ready layers without a click.
+  const activePythonRequirement = standalone && !isSourceBuild ? pythonRequirementFromUpgradeResult(upgradeResult) : null;
+  const pythonGuidanceShown = Boolean(
+    isPopupOpen
+    && activePythonRequirement
+    && versionInfo?.has_update
+    && versionInfo.latest
+    && !activeBlock
+    && !versionInfo.install
+    && versionInfo.upgrade_result?.state !== 'installed_restart_blocked'
+    && (upgradeTarget === null || normalizeVersion(upgradeTarget) === normalizeVersion(versionInfo.latest))
+    && !upgrading
+    && !restarting
+    && !checking,
+  );
+  // Recover from an external restart (such as running the official installer with `--restart`
+  // in a terminal) only while the Python-requirement notice is actually displayed in the open
+  // panel, leaving every other page and closed panels untouched.
+  React.useEffect(() => {
+    const prev = prevReadinessStateRef.current;
+    prevReadinessStateRef.current = serviceReadinessState;
+    if (!pythonGuidanceShown) return;
+    if (prev !== 'ready' && serviceReadinessState === 'ready') {
+      if (prev === 'restarting' || prev === 'migrating' || prev === 'stopped') {
+        setUpgradeResult((previous) => (
+          pythonRequirementFromUpgradeResult(previous) ? null : previous
+        ));
+      }
+      void readBackgroundVersion();
+    }
+  }, [pythonGuidanceShown, serviceReadinessState, readBackgroundVersion]);
+  // Modest foreground poll for a desktop-managed host (discovers host installs and ready
+  // layers without a click, and keeps a recovery read going after a follow timeout), and
+  // for a standalone Runtime only while the Python-requirement notice is displayed in the
+  // open panel so a fast side-by-side external restart reconnects and reloads without
+  // manual refresh or focus change.
   useManagedIdlePoll(
-    (managedObserver || Boolean(programLayer)) && !followingInstall && !programChanging && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
+    (((managedObserver || Boolean(programLayer)) && !followingInstall && !programChanging && !trackingRemoteRequest && !remoteRequesting && !followedControlId)
+      || (pythonGuidanceShown && !serviceMigrating))
+      && !checking,
     readBackgroundVersion,
   );
 
@@ -1320,6 +1422,7 @@ export const VersionBadge: React.FC<{
             ok: upgradeResult.ok,
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+            pythonRequirement: activePythonRequirement,
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,
@@ -1328,6 +1431,10 @@ export const VersionBadge: React.FC<{
   if (isSourceBuild) {
     model.status = null;
     model.latest = null;
+    return model;
+  }
+  if (desktopShellOwnsUpdater && desktopShellReconnecting) {
+    model.status = { kind: 'check-failed', reason: 'reconnecting' };
     return model;
   }
   return versionInfo?.program_layer
@@ -1376,8 +1483,11 @@ export const VersionBadge: React.FC<{
     if (typeof nativeState.prereleases === 'boolean') panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
     if (actions?.includes('auto_update')) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
   } else if (desktopShellOwnsUpdater && !desktopActions) {
-    // An older shell without updater IPC checks through its own deep link.
-    if (desktopUpdaterStatus === 'unavailable') {
+    // A detached shell reconnecting retries IPC directly; an older shell without
+    // updater IPC checks through its own deep link.
+    if (desktopShellReconnecting) {
+      panelActions.check = { run: refresh, disabled: checkDisabled };
+    } else if (desktopUpdaterStatus === 'unavailable') {
       panelActions.check = { run: () => { window.location.href = 'avibe://updates'; } };
     }
     if (layerOffered && readyLayer && canManageProgram) {

@@ -145,7 +145,7 @@ const designFrames = frames([
     // the builder is drawn on its own, at the width the dialog gives it.
     render: () => (
       <div className="p-6">
-        <VaultProtectedKeyFields chain="solana" />
+        <VaultProtectedKeyFields />
       </div>
     ),
   },

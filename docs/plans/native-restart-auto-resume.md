@@ -130,13 +130,20 @@ that does not end the Turn. Retry timed-out reads after 5, 30 and 120 seconds.
 An unverifiable writer takes the existing path: look for the exact final,
 otherwise interrupt and release queued work. Never continue that Turn.
 
+A command can also own an Activity. When the service disconnects, its Activity
+can end in the old service or be recovered by the next one. Neither path may
+cancel a Run still owned by that accepted Claude Turn. The Turn delivers the
+saved answer, continues, or fails the Run so its usual interruption notice
+can appear. This does not change deliberate Stop or forced runtime refresh.
+
 A deliberate Stop pins the original Turn and attempt. Verify the writer's
 birth, launch marker and old controller's absence before signaling. Capture
 only marked commands under this writer since this input, excluding earlier
-servers and their children. Check inside a pidfd where Python supports it
-on Linux, or an opened handle on Windows. On macOS and Linux Python builds
-without pidfd support, check immediately before the PID signal; the check and
-signal are not atomic. Save command identities first; until all have exited,
+servers and their children. Check inside a pidfd on Linux or an opened handle
+on Windows. On macOS and on Linux when Python lacks either pidfd function or
+either syscall returns ENOSYS, recheck immediately before the PID signal;
+the check and signal are not atomic. No other pidfd error permits fallback.
+Save command identities first; until all have exited,
 a failed Stop cannot authorize a second writer. Test reuse on all
 three paths, the writer exiting during Stop, and two concurrent presses.
 

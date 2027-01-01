@@ -8,7 +8,7 @@ import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
-import { DetailRow, VaultApprovalCard, type ApprovalOutcome } from './vault-approval-card';
+import { DetailRow, VaultApprovalCard, VaultRequestEnded, type ApprovalOutcome } from './vault-approval-card';
 import { vaultRequestSessionDisplay } from './vault-request-session';
 import { VaultRequestSessionLink } from './vault-request-session-link';
 
@@ -26,9 +26,11 @@ import { VaultRequestSessionLink } from './vault-request-session-link';
 export const VaultApprovalDialog: React.FC<{
   /** The request under review; the dialog is open iff this is non-null. */
   request: VaultRequest | null;
+  /** That request no longer waits (answered on another device, withdrawn or expired). */
+  ended?: boolean;
   onResolved: (outcome: ApprovalOutcome) => void;
   onClose: () => void;
-}> = ({ request, onResolved, onClose }) => {
+}> = ({ request, ended, onResolved, onClose }) => {
   const { t } = useTranslation();
   return (
     <Dialog
@@ -39,14 +41,15 @@ export const VaultApprovalDialog: React.FC<{
     >
       <DialogContent>
         <DialogTitle className="sr-only">{t('vaults.requests.reviewTitle')}</DialogTitle>
-        {request != null ? <FullRequestReview key={request.id} request={request} onResolved={onResolved} onClose={onClose} /> : null}
+        {request != null ? <FullRequestReview key={request.id} request={request} ended={ended} onResolved={onResolved} onClose={onClose} /> : null}
       </DialogContent>
     </Dialog>
   );
 };
 
-function FullRequestReview({ request, onResolved, onClose }: {
+function FullRequestReview({ request, ended, onResolved, onClose }: {
   request: VaultRequest;
+  ended?: boolean;
   onResolved: (outcome: ApprovalOutcome) => void;
   onClose: () => void;
 }) {
@@ -84,6 +87,7 @@ function FullRequestReview({ request, onResolved, onClose }: {
   if (handoff && vaultApprovalNeedsPasskey(full)) {
     // The approval happens in the browser; the Session that asked opens here, in the app.
     const session = vaultRequestSessionDisplay(full);
+    if (ended) return <VaultRequestEnded onClose={onClose} />;
     return (
       <div className="flex flex-col gap-3">
         {/* Clear of the dialog's close button. */}
@@ -106,5 +110,5 @@ function FullRequestReview({ request, onResolved, onClose }: {
       </div>
     );
   }
-  return <VaultApprovalCard request={full} onResolved={onResolved} onCancel={onClose} />;
+  return <VaultApprovalCard request={full} ended={ended} onResolved={onResolved} onCancel={onClose} />;
 }

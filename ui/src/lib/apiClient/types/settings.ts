@@ -1,4 +1,4 @@
-import type { UpdateSnapshot } from '../../../components/update/types';
+import type { PythonRequirement, UpdateSnapshot } from '../../../components/update/types';
 import type { DockDoc } from '../../../context/dockDoc';
 import type {
   ScopeKind,
@@ -346,6 +346,7 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
+  | 'desktop_shell_reconnecting'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -380,6 +381,8 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   activation_notice?: string | null;
   restarting: boolean;
   upgrade_result?: UpdateSnapshot['upgrade_result'];
+  install_failure?: string | null;
+  python_requirement?: PythonRequirement | null;
   code?: string;
   error?: never;
 };

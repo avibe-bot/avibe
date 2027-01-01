@@ -7,6 +7,7 @@ import { useNotificationPreferences } from '@/context/NotificationPreferencesCon
 import {
   desktopNotificationsActions,
   isDesktopShell,
+  isDesktopShellReconnectingError,
   listenDesktopNotifications,
   type DesktopNotificationAuthorization,
   type DesktopNotificationsActions,
@@ -36,7 +37,8 @@ export const SettingsNotificationsPage: React.FC = () => {
   const [desktopActions, setDesktopActions] = useState<DesktopNotificationsActions | null>(null);
   const [desktopEnabled, setDesktopEnabled] = useState<boolean | null>(null);
   const [desktopSaving, setDesktopSaving] = useState(false);
-  const [desktopSaveFailed, setDesktopSaveFailed] = useState(false);
+  const [desktopSaveFailed, setDesktopSaveFailed] = useState<'failed' | 'reconnecting' | null>(null);
+  const [desktopReconnecting, setDesktopReconnecting] = useState(false);
   // What macOS allows, read again whenever the window comes back (from System Settings, say).
   const [desktopAuthorization, setDesktopAuthorization] = useState<DesktopNotificationAuthorization | null>(null);
 
@@ -48,7 +50,8 @@ export const SettingsNotificationsPage: React.FC = () => {
     const stopListening = listenDesktopNotifications((enabled) => {
       if (!active || !probeSucceeded) return;
       setDesktopEnabled(enabled);
-      setDesktopSaveFailed(false);
+      setDesktopSaveFailed(null);
+      setDesktopReconnecting(false);
     });
     if (!candidate) {
       return () => {
@@ -61,10 +64,12 @@ export const SettingsNotificationsPage: React.FC = () => {
       probeSucceeded = true;
       setDesktopActions(candidate);
       setDesktopEnabled(enabled);
-    }).catch(() => {
+      setDesktopReconnecting(false);
+    }).catch((error: unknown) => {
       if (!active) return;
       setDesktopActions(null);
       setDesktopEnabled(null);
+      setDesktopReconnecting(isDesktopShellReconnectingError(error));
     });
     const readAuthorization = () => {
       void candidate.authorization().then(
@@ -88,12 +93,12 @@ export const SettingsNotificationsPage: React.FC = () => {
   const saveDesktopNotifications = async () => {
     if (!desktopActions || desktopEnabled === null || desktopSaving) return;
     setDesktopSaving(true);
-    setDesktopSaveFailed(false);
+    setDesktopSaveFailed(null);
     try {
       const saved = await desktopActions.set(!desktopEnabled);
       setDesktopEnabled(saved);
-    } catch {
-      setDesktopSaveFailed(true);
+    } catch (error: unknown) {
+      setDesktopSaveFailed(isDesktopShellReconnectingError(error) ? 'reconnecting' : 'failed');
     } finally {
       setDesktopSaving(false);
     }
@@ -184,11 +189,15 @@ export const SettingsNotificationsPage: React.FC = () => {
             <SettingsRow
               title={t('settings.notifications.desktopTitle')}
               description={
-                desktopSwitchReady && desktopSaveFailed
-                  ? t('settings.notifications.desktopSaveFailed')
-                  : desktopSwitchReady
-                    ? t(desktopAnswers ? 'settings.notifications.desktopHintAnswers' : 'settings.notifications.desktopHint')
-                    : t('settings.notifications.desktopHintMenuBar')
+                desktopSwitchReady && desktopSaveFailed === 'reconnecting'
+                  ? t('common.desktopShellReconnecting')
+                  : desktopSwitchReady && desktopSaveFailed === 'failed'
+                    ? t('settings.notifications.desktopSaveFailed')
+                    : desktopSwitchReady
+                      ? t(desktopAnswers ? 'settings.notifications.desktopHintAnswers' : 'settings.notifications.desktopHint')
+                      : desktopReconnecting
+                        ? t('common.desktopShellReconnecting')
+                        : t('settings.notifications.desktopHintMenuBar')
               }
               control={desktopSwitchReady ? (
                 <ToggleSwitch

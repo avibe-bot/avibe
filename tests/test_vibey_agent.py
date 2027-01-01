@@ -69,7 +69,7 @@ from core.agent_core.messages import (
 )
 from core.agent_core.tools.base import CallInstance, JobStatus, ToolResult
 from core.message_dispatcher import ConsolidatedMessageDispatcher
-from core.prompt_registry import FAMILY_SECTIONS, prompt_text
+from core.prompt_registry import FAMILY_SECTIONS, GPT_CHECKPOINT, prompt_text
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
 from modules.agents.vibey import VibeyAgent
@@ -4534,9 +4534,10 @@ async def test_the_section_of_a_family_follows_the_model_the_turn_is_sent_to(
 
     sent = harness.provider.requests[0]
     assert sent.endpoint.model_id == model
-    assert [each for each in FAMILY_SECTIONS.values() if prompt_text(each) in sent.system] == ([section] if section else [])
+    assert [each for each in FAMILY_SECTIONS.values() if prompt_text(each).rstrip() in sent.system] == ([section] if section else [])
+    assert sent.system.count(GPT_CHECKPOINT) == int(model.startswith("gpt"))  # It is asked for a slip here, as everybody is.
     if section:  # Product text stands before what a Project says.
-        assert sent.system.index(prompt_text(section)) < sent.system.index("<project_context>")
+        assert sent.system.index(prompt_text(section).rstrip()) < sent.system.index("<project_context>")
 
 
 @pytest.mark.parametrize("finds_rg", (True, False))

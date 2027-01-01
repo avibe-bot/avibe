@@ -30,11 +30,11 @@ from storage.models import mail_friend_work as work, mail_friends as friends, ma
 logger = logging.getLogger(__name__)
 
 #: In ``mail_friend_work``, each by "name@number": what they were told last of a name of ours, and that they may have a face of it; what has just come,
-#: as it came; what is shown of it; and its picture apart, so that a list reads none.
-TOLD, THERE, CAME, FACE, PICTURE = _KINDS = "face_told", "face_there", "face_came", "face", "face_picture"
+#: as it came; what is shown of it; and its picture apart, so that a list reads none. KNOWS, by "@number": since when that Avibe is known to have faces.
+TOLD, THERE, CAME, FACE, PICTURE, KNOWS = _KINDS = "face_told", "face_there", "face_came", "face", "face_picture", "face_knows"
 MOST, LARGEST = 20, 16_384
 SIDES = (168, 128, 96)  # The sharpest that fits. A card on a phone draws 168; the smallest always fits.
-SOONEST, TURNED_AWAY, ANEW, FORGOTTEN = timedelta(minutes=10), timedelta(hours=6), timedelta(days=30), timedelta(days=40)
+SOONEST, TURNED_AWAY, ANEW, FORGOTTEN = timedelta(minutes=10), timedelta(hours=6), timedelta(days=7), timedelta(days=40)
 NEWEST = 50  # Letters with one Avibe.
 HOURLY = 6  # To one Avibe: of the thirty letters that it takes from us in an hour, his own come first.
 _MASCOT = {"kind": "mascot"}
@@ -132,6 +132,7 @@ class Faces:
             met = {row.instance_id: _met(conn, self.scope, row.instance_id) for row in there}
             told = {row.slot: row for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
             have = set(conn.scalars(select(work.c.slot).filter_by(**self.scope, kind=THERE)))
+            since_when = {row.slot: row.created_at for row in conn.execute(select(work).filter_by(**self.scope, kind=KNOWS))}
         faces = {name: _face(bots[row.bot]) for name, row in names.items()}
         for row in there:
             if row.instance_id in rest:
@@ -148,7 +149,9 @@ class Faces:
                 body = json.dumps(dict(name=name, face=faces[name]), ensure_ascii=False, separators=(",", ":"))
                 # Another pair on either side: whoever has it has nothing of the one before.
                 mark = hashlib.sha256(f"{self.key_id} {row.key_id} {body}".encode()).hexdigest()
-                if before and not (last.get("refused") and wrote > before.created_at):  # It writes to us as to somebody in its Contacts: now it takes them.
+                # It writes to us as to somebody in its Contacts: now it takes them. Or it has shown since that it knows faces: a version before this one threw away
+                # what it was told. Once, for when that was first seen does not move.
+                if before and not (last.get("refused") and wrote > before.created_at or before.created_at < since_when.get(f"@{row.instance_id}", "") <= now.isoformat()):
                     since = now - datetime.fromisoformat(before.created_at)
                     if timedelta(0) <= since < (TURNED_AWAY if last.get("refused") and not own else ANEW if last["mark"] == mark and not last.get("refused") else SOONEST):
                         continue
@@ -176,6 +179,17 @@ class Faces:
             grants._put(conn, self.scope, TOLD, slot, dict(mark=mark, lately=lately, **(dict(refused=True) if refused else {})), now)
             if face == "none" and not refused:
                 conn.execute(work.delete().filter_by(**self.scope, kind=THERE, slot=slot))
+
+    def newly(self) -> set[str]:
+        """Whoever has told us of a face has a version that knows them. Those of whom that is not written down yet."""
+        with self.store._connection() as conn:
+            kinds = conn.execute(select(work.c.kind, work.c.slot).filter_by(**self.scope).where(work.c.kind.in_((CAME, KNOWS)))).all()
+        return {"@" + slot.rpartition("@")[2] for kind, slot in kinds if kind == CAME} - {slot for kind, slot in kinds if kind == KNOWS}
+
+    def knows(self, new: set[str]) -> None:
+        with self.store._connection(write=True) as conn:
+            for slot in new:
+                grants._put(conn, self.scope, KNOWS, slot, {}, mail._now())
 
     def came(self) -> list:
         """What may be looked at now. The newest counts, for while this computer slept more than one may have come."""
@@ -230,6 +244,8 @@ class FaceExchange(OwnExchange):
             return
         service.faces_at = _now() + self.EVERY
         self.store = Faces(turn.friends.store, turn.snapshot.current.key_id)
+        if new := self.store.newly():
+            turn.commit(self.store.knows, new)
         for row in self.store.came():  # Decoded here, on the thread of the exchange and under no lock.
             turn.commit(self.store.keep, row, _taken(json.loads(row.payload_json)["face"]))
         if turn.relay.available("send"):
@@ -324,10 +340,10 @@ def picture(conn, scope, uid: str) -> str:
 def sweep(conn, scope, now: datetime) -> None:
     """Of an Avibe that is in Contacts no more it stays a while, as his own words for it do, should he want it back."""
     there = {row.instance_id for row in conn.execute(_there(scope))}
-    forgotten = (now - FORGOTTEN).isoformat()  # It is told again every thirty days. Who tells it no more has no such partner any longer.
-    for row in conn.execute(select(work.c.id, work.c.slot, work.c.due_at, work.c.created_at).filter_by(**scope).where(work.c.kind.in_(_KINDS))).all():
+    forgotten = (now - FORGOTTEN).isoformat()  # It is told again every week. Who tells it no more has no such partner any longer.
+    for row in conn.execute(select(work.c.id, work.c.kind, work.c.slot, work.c.due_at, work.c.created_at).filter_by(**scope).where(work.c.kind.in_(_KINDS))).all():
         stands = row.slot.rpartition("@")[2] in there
-        if row.created_at <= forgotten or not stands and row.due_at and row.due_at <= now.isoformat():
+        if row.kind != KNOWS and row.created_at <= forgotten or not stands and row.due_at and row.due_at <= now.isoformat():
             conn.execute(work.delete().filter_by(**scope, id=row.id))
         elif stands == bool(row.due_at):
             conn.execute(work.update().filter_by(**scope, id=row.id).values(due_at=None if stands else (now + grants.LIFETIME).isoformat()))

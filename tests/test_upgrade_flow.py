@@ -1257,7 +1257,19 @@ def test_low_space_cli_advice_is_local_to_upgrade_and_status(monkeypatch, tmp_pa
     assert "hint" not in UpdateState.load().package_status("1.0")  # Only the CLI recommends pruning.
 
 
-def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("diagnostic", "reason"), [
+    ("uv: No space left on device (os error 28)", "enospc"),
+    ("ThreadPoolBuildError { kind: IOError(Os { code: 11, kind: WouldBlock, "
+     'message: "Resource temporarily unavailable" }) }\nFailed to read package.whl', "process_limit"),
+    ("fork: retry: Resource temporarily unavailable", "process_limit"),
+    ("pthread_create failed: EAGAIN", "process_limit"),
+    ("RuntimeError: can't start new thread", "process_limit"),
+    (None, "process_limit"),  # installer itself could not be spawned
+    ("lock: Resource temporarily unavailable (os error 11)", "install_failed"),
+    ("ThreadPoolBuildError: permission denied", "permission_denied"),
+    ("connection reset: Resource temporarily unavailable", "network_unreachable"),
+])
+def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch, tmp_path, diagnostic, reason):
     launcher = tmp_path / "bin" / "vibe"
     old = tmp_path / "old" / "vibe"
     root = tmp_path / "generations"
@@ -1279,15 +1291,17 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     monkeypatch.setattr(api, "build_upgrade_plan", lambda **kwargs: plan)
     monkeypatch.setattr(api, "get_running_vibe_path", lambda: str(launcher))
     monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
-    monkeypatch.setattr(
-        api.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(plan.command, 1, stdout="", stderr="uv: No space left on device (os error 28)"),
-    )
+    def fail_install(*args, **kwargs):
+        if diagnostic is None:
+            import errno
 
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return subprocess.CompletedProcess(plan.command, 1, stdout="", stderr=diagnostic)
+
+    monkeypatch.setattr(api.subprocess, "run", fail_install)
     result = api.do_upgrade(auto_restart=False)
 
-    assert result["install_failure"] == "enospc"
+    assert result["install_failure"] == reason
     assert not candidate.parent.parent.exists()
     assert result["ok"] is False
     assert result["upgrade_result"] == {
@@ -1709,6 +1723,32 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("stable", [True, False])
+def test_do_upgrade_reports_pip_python_requirement_without_restart(monkeypatch, stable):
+    monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "self_update_refusal", lambda: None)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(api, "_runtime_process_was_running", lambda: True)
+    monkeypatch.setattr(api, "restart_is_pending", lambda: False)
+    monkeypatch.setattr(api, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
+    monkeypatch.setattr(api, "schedule_restart", lambda **_: pytest.fail("an incompatible update must not restart"))
+
+    def refuse(*args, **kwargs):
+        raise vibe_upgrade.UpgradePythonError("3.10", "3.12", stable=stable)
+
+    monkeypatch.setattr(api, "execute_upgrade_plan", refuse)
+    result = api.do_upgrade(target_version="3.3.1" if stable else "3.3.1rc1")
+    assert result["ok"] is False and result["restarting"] is False
+    assert result["upgrade_result"]["state"] == "install_failed"
+    assert result["install_failure"] == "python_version" and result["output"] is None
+    assert result["python_requirement"] == {
+        "current": "3.10", "minimum": "3.12",
+        "installer": ("powershell" if os.name == "nt" else "posix") if stable else None,
+    }
+
+
 def test_do_upgrade_rejects_desktop_managed_runtime(monkeypatch):
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "true")
     monkeypatch.setattr(api.V2Config, "load", lambda: SimpleNamespace(language="en"))
@@ -1955,6 +1995,28 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
         "trigger": "upgrade",
         "prepare_show_runtime": True,
     }
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_cmd_upgrade_explains_python_floor_and_only_offers_stable_installer(monkeypatch, capsys, stable):
+    version = "3.3.1" if stable else "3.3.1rc1"
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": version})
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: True)
+    monkeypatch.setattr(vibe_upgrade, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
+    monkeypatch.setattr(vibe.restart_supervisor, "schedule_restart", lambda **_: pytest.fail("unexpected restart"))
+
+    def refuse(*args, **kwargs):
+        raise vibe_upgrade.UpgradePythonError("3.10", "3.12", stable=stable)
+
+    monkeypatch.setattr(vibe_upgrade, "execute_upgrade_plan", refuse)
+    assert cli.cmd_upgrade() == 1
+    output = capsys.readouterr().out
+    assert "Python 3.12" in output and "Python 3.10" in output
+    assert ("https://avibe.bot/install." in output) is stable
+    if stable and os.name != "nt":
+        assert "briefly interrupting" in output
+        assert "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'" in output
 
 
 def test_cmd_upgrade_rejects_desktop_managed_runtime(monkeypatch, capsys):
@@ -2974,6 +3036,24 @@ def test_get_running_vibe_path_prefers_cached_launcher(monkeypatch):
     resolved = get_running_vibe_path(argv0="vibe")
 
     assert resolved == "/custom/bin/vibe"
+
+
+@pytest.mark.parametrize("platform, expected", [("win32", "selected"), ("linux", "on_path")])
+def test_restart_caches_the_invoked_windows_uv_launcher_before_path(monkeypatch, tmp_path, platform, expected):
+    from vibe import launcher_path
+
+    selected = tmp_path / "tools ' $x" / "vibe.exe"
+    on_path = tmp_path / "old" / "vibe.exe"
+    for launcher in (selected, on_path):
+        launcher.parent.mkdir()
+        launcher.touch(mode=0o755)
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    monkeypatch.setattr(launcher_path, "sys", SimpleNamespace(platform=platform, argv=[str(selected.with_suffix(""))]))
+    monkeypatch.setattr(launcher_path.shutil, "which", lambda *args, **kwargs: str(on_path))
+
+    target = selected if expected == "selected" else on_path
+    assert launcher_path.cache_running_vibe_path() == str(target)
+    assert os.environ["VIBE_CURRENT_EXECUTABLE"] == str(target)
 
 
 def test_get_running_vibe_path_preserves_launcher_symlink(monkeypatch):

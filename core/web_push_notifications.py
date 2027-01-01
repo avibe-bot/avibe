@@ -203,6 +203,16 @@ def _requires_revision_check(policy: str, context: AuthorizationContext) -> bool
     return not is_personal_owner_grant(policy, context.instance_role, context.instance_access_source)
 
 
+def delivery_held(decision: OwnerAuthorizationDecision | None) -> bool:
+    """Recheck at handoff: registry checks and prior endpoints can span a cut."""
+    if decision is None:  # local
+        return False
+    if decision.context and not _requires_revision_check(decision.policy, decision.context):
+        return False
+    from vibe.binding_health import member_push_held
+    return member_push_held()
+
+
 def _paired_instance_id(config: Any) -> str | None:
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     if cloud is None or not cloud.enabled:
@@ -454,6 +464,13 @@ def _evaluate_record_authorization(
             disposition=None,
             reason="personal access resolved from the persisted signed snapshot",
         )
+    # Only the personal owner above may use a signed snapshot through a
+    # binding cut. A cached watermark, even refreshed on retry, cannot lift it.
+    from vibe.binding_health import member_push_held
+
+    if member_push_held(config):
+        return OwnerAuthorizationDecision(user_key, policy, None, False, _REVISION_DISPOSITIONS['unavailable'][0],
+                                          'notification authorization unavailable')
     # Unsigned claims need a refresh even when revision sync is not configured.
     revision_state = (
         remote_access.session_authorization_revision_state(config, record)
@@ -2308,6 +2325,9 @@ def _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unr
                     continue
                 if workspace and issuer_deadline is not None and time.monotonic() >= issuer_deadline:
                     _record_workspace_skip(attempt, "workspace_issuer_expired")
+                    continue
+                if delivery_held(decisions.get(delivery_owner)):
+                    attempt['owners'][delivery_owner]['disposition'] = _REVISION_DISPOSITIONS['unavailable'][0]
                     continue
                 try:
                     send_web_push(

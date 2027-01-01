@@ -38,7 +38,7 @@ from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from core.process_isolation import pid_belongs_to_another_home
-from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
+from vibe.system_secrets import instance_proof, remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality, tunnel_renewal
 from vibe.authorization import is_personal_owner_grant, normalize_instance_role
@@ -1196,6 +1196,10 @@ def _install_authorization_revision(
                             "instance_id": instance_id,
                             "authorization_revision": revision,
                             "source_updated_at": source_updated_at,
+                            # Login, ACL acknowledgements, refresh and fallback sync
+                            # can advance the revision, never release member push.
+                            **({'member_push_hold': persisted['member_push_hold']}
+                               if isinstance(persisted, dict) and 'member_push_hold' in persisted else {}),
                         },
                     )
                     file_signature = _authorization_revision_file_signature(state_path)
@@ -1550,7 +1554,7 @@ def status(
 def connector_connects(*, within: float = 20.0) -> bool:
     """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
 
-    Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
+    Without one the address does not open. That the process runs says nothing of it: it goes on dialing for as long as it
     lives, also for a tunnel that Cloudflare does not know."""
     deadline = time.monotonic() + within
     while True:
@@ -1568,6 +1572,46 @@ def connector_connects(*, within: float = 20.0) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
+
+
+#: One question to the public address, and the pause before the next.
+_ADDRESS_QUESTION_SECONDS = 3.5
+_ADDRESS_PAUSE_SECONDS = 2.0
+
+
+def address_opens(*, within: float = 45.0) -> bool:
+    """Whether this computer's address answers whoever calls it from outside, waiting for that ``within`` seconds; 0 asks once.
+
+    Cloudflare registers a connection some seconds before all of its entrances know the way to it. Until then whoever
+    opens the address sees an error page of Cloudflare's. No is not a fault: this computer's own network may hide the answer."""
+    if not (url := _public_health_url(V2Config.load())):
+        return False
+    opens, over = threading.Event(), threading.Event()
+
+    def ask() -> None:
+        try:
+            with _public_probe_session() as session:
+                while not over.is_set():
+                    try:
+                        with session.get(url, timeout=_ADDRESS_QUESTION_SECONDS, allow_redirects=False,
+                                         headers={"Cache-Control": "no-cache"}) as answer:
+                            if 200 <= answer.status_code < 300:
+                                opens.set()
+                                return
+                    except Exception:
+                        logger.debug("The address does not answer yet", exc_info=True)
+                    if not within or over.wait(_ADDRESS_PAUSE_SECONDS):
+                        return
+        finally:
+            over.set()
+
+    # Of its own, for a name that the system looks up in vain can take longer than any limit given to the request.
+    threading.Thread(target=ask, name="address-opens", daemon=True).start()
+    try:
+        over.wait(max(within, _ADDRESS_QUESTION_SECONDS))
+        return opens.is_set()
+    finally:
+        over.set()
 
 
 def avibe_state(*, within: float = 0.0) -> str:
@@ -2172,7 +2216,7 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             )
         )
         payload = {
-            "instance_secret": cloud.instance_secret,
+            "instance_secret": instance_proof(cloud),
             **runtime_status_payload(config, event=event, last_error=last_error),
         }
         try:
@@ -2195,11 +2239,13 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             )
         except BackendRequestError as exc:
             # Only the credential verifier's exact status/code pairs are decisions.
-            # A timeout, proxy refusal or policy outage neither renews nor revokes.
+            # A refusal of the previous proof must not close the current direct path.
+            from vibe.account_session_revoke import credential_scope
             definitive = {401: 'invalid_device_secret', 403: 'instance_credential_mismatch',
                           404: 'instance_not_found', 409: 'instance_inactive'}
             if (runtime_status_ticket is not None and exc.status in definitive
-                    and exc.payload.get('error') == definitive[exc.status]):
+                    and exc.payload.get('error') == definitive[exc.status]
+                    and credential_scope(cloud) == credential_scope(V2Config.read_network(recover=False))):
                 direct_lifecycle.accept_runtime_status_response(runtime_status_ticket, {'direct_access_allowed': False})
             raise
         _clear_availability_cooldown(source="runtime_status")
@@ -2493,7 +2539,7 @@ def _mint_instance_cloud_token(
             f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{cloud.instance_id}/{endpoint}",
             payload,
             timeout=timeout,
-            headers={"X-Vibe-Device-Secret": cloud.instance_secret},
+            headers={"X-Vibe-Device-Secret": instance_proof(cloud)},
         )
     except (BackendRequestError, RuntimeError):
         return None
@@ -2655,7 +2701,7 @@ def _device_json_request(
     headers = {
         "Accept": "application/json",
         "User-Agent": "avibe/dev",
-        "X-Vibe-Device-Secret": str(require_remote_access(config).instance_secret),
+        "X-Vibe-Device-Secret": instance_proof(require_remote_access(config)),
         **notice_headers(notice_language),
     }
     try:
@@ -2708,13 +2754,18 @@ def sync_authorization_revision_once(
         if monitor is None:
             result = _device_json_request(config, "GET", "authorization-revision")
         else:
-            from vibe.binding_health import read_revision
+            from vibe import binding_health
             observe = True
+            before = binding_health.before_question()
             try:
-                result = read_revision(config)
+                result = binding_health.read_revision(config)
                 # Break a withdrawal run even if storing the watermark fails.
                 # Only the completed update below clears a persisted rejection.
                 observation = "accepted_pending_write"
+            except _DeviceWithdrawn:
+                observation = 'withdrawn'
+                binding_health.observe_answer(config, before, ending=True)
+                raise
             except BackendRequestError:
                 # The validated reader raises this only for the exact device rejection.
                 raise
@@ -2724,11 +2775,17 @@ def sync_authorization_revision_once(
                 # authenticated watermark transport; it never supplies a verdict.
                 fallback = True
                 result = _device_json_request(config, 'GET', 'authorization-revision')
+            else:
+                if result.get('binding_ending') is True:
+                    binding_health.observe_answer(config, before, ending=True)
         instance_address.note_generation_hint(result.get("hostname_generation"))
         revision = _replace_authorization_revision(
             config,
             result.get("authorization_revision"),
         )
+        if observe and not fallback and 'binding_ending' not in result:
+            # Publish the fresh watermark before re-admitting notifications.
+            binding_health.observe_answer(config, before, ending=False)
         # The pairing-scoped watermark must still advance for revocation. Only
         # extend SQLite outage grace on a fresh post-migration observation.
         if not runtime.database_migration_in_progress():
@@ -2766,7 +2823,7 @@ def sync_authorization_revision_once(
     finally:
         try:
             if observe and monitor.observe(config, observation, time.monotonic()):
-                _stop_withdrawn_connector(monitor.epoch)
+                _stop_withdrawn_connector(monitor.epoch, monitor.generation)
         except Exception:
             logger.warning("Binding health observation could not be recorded")
         finally:
@@ -4911,7 +4968,7 @@ def _quality_monitor_loop(
 ) -> None:
     global _QUALITY_MONITOR_STARTED
     last_report_at = 0.0
-    from vibe import binding_health, connection_runtime, connection_settings
+    from vibe import binding_cut, binding_health, connection_runtime, connection_settings
 
     pin_window = connection_settings.PinFailureWindow()
     renewal = tunnel_renewal.Monitor() if tunnel_renewal.ENABLED else None
@@ -4966,7 +5023,7 @@ def _quality_monitor_loop(
             # The scheduled revision read owns rejection and re-admission. Keep
             # local samples and lifecycle cleanup running throughout the pause.
             if loaded is not None:
-                paused = binding_health.rejected_at(loaded) is not None
+                paused = binding_health.rejected_at(loaded) is not None or binding_cut.held()
                 if paused and not rejected:
                     logger.info('Tunnel recovery paused: binding_rejected')
                 rejected = paused
@@ -5635,7 +5692,7 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
 
 
-def _stop_withdrawn_connector(epoch: str) -> None:
+def _stop_withdrawn_connector(epoch: str, generation: str | None = None) -> None:
     """Recheck the observed pairing under the same lock as connector publication."""
     from vibe import binding_health
     from vibe.binding_admission import reset_in_progress
@@ -5647,8 +5704,8 @@ def _stop_withdrawn_connector(epoch: str) -> None:
         with _connector_lifecycle(timeout=0, required=True):
             config = V2Config.load()
             if (runtime.database_migration_in_progress() or reset_in_progress()
-                    or not config.remote_access.vibe_cloud.enabled or binding_health.pairing_epoch(config) != epoch
-                    or binding_health.withdrawn_at_epoch(epoch) is None):
+                    or not config.remote_access.vibe_cloud.enabled or binding_health.credential_scope(config) != (epoch, generation)
+                    or binding_health.withdrawn_at_epoch(epoch, generation) is None):
                 return
             journal, error = _read_pending_pairing_record()
             if error or (journal and not _issuer_replay_refused(journal)):
@@ -8494,20 +8551,21 @@ class NewDeviceWaits(Exception):
 
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
                             account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
     from vibe.device_metadata import describe
 
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
-    notify_epoch = pairing_epoch(config) if browser else None
+    epoch, generation = credential_scope(config) if browser or account_session_ref else (None, None)
+    notify_epoch = epoch if browser else None
     if browser and not notify_epoch:
         logger.warning("a sign-in without a device secret: a new device would be recorded and no mail sent")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
-        epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
+        epoch=epoch if account_session_ref else None, reference=account_session_ref, proof_generation=generation,
         account_enroll_before=account_enroll_before, previous=previous,
         owner_signed_out=owner_signed_out, browser=browser, origin=origin,
         notify_epoch=notify_epoch,
@@ -8533,9 +8591,10 @@ def sign_out_as_host(config, binding, device_id, *, actor=None, prepare=None) ->
     """Sign one device out as this computer itself does, avibe.bot's sign-in of it included. Returns the sessions it ended."""
     from core import device_channel_release
     from storage import device_registry
-    from vibe.account_session_revoke import pairing_epoch
+    from vibe.account_session_revoke import credential_scope
 
-    epoch, retired, selection = pairing_epoch(config), None, {}
+    epoch, generation = credential_scope(config)
+    retired, selection = None, {}
     if device_channel_release.SHIPS_V1:
         from storage.device_cutover import open_paired_source
 
@@ -8543,7 +8602,7 @@ def sign_out_as_host(config, binding, device_id, *, actor=None, prepare=None) ->
     ids, _, _, _ = device_registry.sign_out(
         binding, None, owner=True, caller=None, device_id=device_id, now=int(time.time()),
         lifetime=SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
-        by_owner=True, prepare=prepare, actor=actor, retired_channel_devices=retired, **selection)
+        by_owner=True, prepare=prepare, actor=actor, retired_channel_devices=retired, proof_generation=generation, **selection)
     return ids
 
 

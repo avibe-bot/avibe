@@ -56,6 +56,14 @@ export function isDesktopShell(): boolean {
   return typeof window !== 'undefined' && window.__AVIBE_DESKTOP_SHELL__ === true;
 }
 
+export const DESKTOP_SHELL_RECONNECTING_ERROR = 'desktop_shell_reconnecting';
+
+/** True when a shell IPC call or Runtime relay failed because Desktop is detached and reconnecting. */
+export function isDesktopShellReconnectingError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return text.includes(DESKTOP_SHELL_RECONNECTING_ERROR);
+}
+
 export function isNativeAppWindow(): boolean {
   return typeof window !== 'undefined' && window.__AVIBE_NATIVE_APP_WINDOW__ === true;
 }

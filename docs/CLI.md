@@ -776,7 +776,7 @@ Bind this computer to an avibe.bot account and turn on remote access.
 vibe remote login
 ```
 
-`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel. `vibe remote login` on a bound computer then asks whether to sign in again: `y` signs this computer in again for the same Avibe and ends its old sign-in; phones and browsers sign in once more; Enter changes nothing.
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel. `vibe remote login` on a bound computer then asks whether to sign in again: `y` signs this computer in again for the same Avibe and ends its old sign-in; phones and browsers may have to sign in once more; Enter changes nothing.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -874,6 +874,7 @@ vibe session update --session-id sesk8m4q2p7x --speed fast   # or --speed standa
 vibe session queue list --session-id sesk8m4q2p7x            # queued messages in FIFO order
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # promote the exact queue head
+vibe session condense                                        # an Agent turns its own conversation into memory
 ```
 
 Session list rows are lean and include `id`, title/project/agent fields when

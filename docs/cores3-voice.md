@@ -117,8 +117,9 @@ Within a managed launch, the replay window holds at most 128 requests. New
 questions still enter the conversation when it is full; the oldest item not
 currently playing becomes Web-only, without an extra notice or badge. Its
 durable request and reply are retained, and retrying that same request does
-not restore replay eligibility. A connection separately permits at most 128
-captures.
+not restore replay eligibility. One wake separately permits at most 128
+captures; the next wake starts a new count, also on a connection that stays
+open between wakes.
 
 Avibe restores an enabled connection point with saved running intent at
 Controller startup, without delaying the other Avibe connections. A confirmed

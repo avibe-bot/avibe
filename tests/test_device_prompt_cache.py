@@ -81,7 +81,9 @@ async def cloud(device_runtime, monkeypatch):
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", cloud_audio)
     # Replace the inherited fixed runtime stub with the real plaintext resolver.
     monkeypatch.setattr(AudioAsrService, "_runtime_config", _RESOLVE_RUNTIME)
+    # The voice service reads current settings even without a chat dispatch.
     runtime.controller.config.audio_asr.enabled = True
+    runtime.controller.config.save()
     fake.observed = _host_observer(monkeypatch)
     fake.cache = paths.get_state_dir() / "device-prompt-cache/v1"
     assert fake.cache.is_relative_to(runtime.home)
@@ -134,6 +136,7 @@ async def test_fixed_prompt_one_post_per_turn_and_current_voice(cloud, device_ru
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
     cloud.pairing.instance_id = "different-instance"
+    runtime.controller.config.save()
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
     assert all(b"fixture-secret" not in path.read_bytes() for path in cloud.cache.iterdir())
@@ -144,6 +147,7 @@ async def test_same_instance_repair_has_its_own_cache(cloud, device_runtime):
     await speak(cloud, device_runtime)
     await speak(cloud, device_runtime)
     cloud.pairing.instance_secret = "replacement-fixture-secret"
+    device_runtime.controller.config.save()
     await speak(cloud, device_runtime)
     await speak(cloud, device_runtime)
     assert [sent for _, sent in cloud.requests] == [[], [FIRST], [], [FIRST]]
@@ -469,9 +473,19 @@ async def test_cancelled_validation_never_plays_the_old_wav():
             release.set()
 
 
+@pytest.fixture
+def prompt_owner(receipt_owner):
+    # The provider supplies the transport credential; the controller owns the binding.
+    config = receipt_owner.controller.config
+    config.remote_access = V2Config.default().remote_access
+    cloud = config.remote_access.vibe_cloud
+    cloud.enabled, cloud.instance_id, cloud.instance_secret = True, "test", "original-binding"
+    return receipt_owner
+
+
 @pytest.mark.parametrize("kind", ["sessionNotHeard", "sessionHandoffGeneric"])
-async def test_unnamed_prompt_survives_rename_and_reuses_the_same_record(receipt_owner, monkeypatch, kind):
-    h = receipt_owner
+async def test_unnamed_prompt_survives_rename_and_reuses_the_same_record(prompt_owner, monkeypatch, kind):
+    h = prompt_owner
     sent = []
 
     async def reply(request):
@@ -485,7 +499,9 @@ async def test_unnamed_prompt_survives_rename_and_reuses_the_same_record(receipt
         before = h.counts()
         with BotService() as bots:
             bots.update_bot("main", display_name="Dr. First")
-        for name in ("Dr. Who", "Vibey!"):
+        for name in ("Dr. Who", "Vibey!", "Third"):
+            if name == "Third":  # Same prompt and speech credential, new binding.
+                h.controller.config.remote_access.vibe_cloud.instance_secret = "replacement-binding"
             rid = str(uuid4())
             if kind == "sessionNotHeard":
                 h.conversation.unheard_request = rid
@@ -502,16 +518,16 @@ async def test_unnamed_prompt_survives_rename_and_reuses_the_same_record(receipt
             assert h.conversation.envelope is None
             await h.owner.close(h.peer, h.conversation.id)
             await h.open()
-        assert sent[0][0] == sent[1][0] and [value for _, value in sent] == [None, FIRST]
-        assert len(list((paths.get_state_dir() / "device-prompt-cache/v1").iterdir())) == 1
+        assert sent[0][0] == sent[1][0] == sent[2][0] and [value for _, value in sent] == [None, FIRST, None]
+        assert len(list((paths.get_state_dir() / "device-prompt-cache/v1").iterdir())) == 2
         if kind == "sessionNotHeard":
             assert h.counts() == before
         else:
             assert all(not request["settled"] for request in h.pending_entries.values())
 
 
-async def test_reference_is_owned_by_the_current_envelope_and_display_name(receipt_owner, monkeypatch):
-    h = receipt_owner
+async def test_reference_is_owned_by_the_current_envelope_and_display_name(prompt_owner, monkeypatch):
+    h = prompt_owner
     sent = []
 
     async def reply(request):
@@ -567,7 +583,10 @@ async def test_change_after_cloud_confirmation_refuses_prepared_audio(cloud, dev
                 with BotService() as bots:
                     bots.update_bot("main", voice="xunanchuan_v3.1")
             else:
-                cloud.pairing.instance_secret = "replacement-fixture-secret"
+                # The controller is still the one that prepared this answer.
+                replacement = V2Config.load()
+                replacement.remote_access.vibe_cloud.instance_secret = "replacement-fixture-secret"
+                replacement.save()
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, "playback", change_before_playback)
@@ -578,8 +597,8 @@ async def test_change_after_cloud_confirmation_refuses_prepared_audio(cloud, dev
     assert not _durable_rows(runtime)[1]
 
 
-async def test_old_listener_synthesizes_even_when_the_host_has_a_fixed_prompt(receipt_owner, monkeypatch):
-    h = receipt_owner
+async def test_old_listener_synthesizes_even_when_the_host_has_a_fixed_prompt(prompt_owner, monkeypatch):
+    h = prompt_owner
     sent = []
 
     async def reply(request):
@@ -622,8 +641,8 @@ async def test_bodyless_204_with_invalid_framing_is_not_a_hit(framing):
     assert f"{HEADER}: {FIRST}\r\n".encode() in requests[0]
 
 
-async def test_unpair_during_validation_cannot_release_or_reuse_the_previous_binding(receipt_owner, monkeypatch):
-    h = receipt_owner
+async def test_unpair_during_validation_cannot_release_or_reuse_the_previous_binding(prompt_owner, monkeypatch):
+    h = prompt_owner
     sent = []
 
     async def reply(request):

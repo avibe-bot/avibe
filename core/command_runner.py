@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Collection, Mapping, Optional
 
 from config import paths as config_paths
-from core import watch_worker
+from core import watch_anchor, watch_worker
 from core.agent_core.tools import windows_job
 from core.frozen_script import FrozenScript
 from core.process_isolation import (
@@ -57,8 +57,8 @@ STREAM_TRUNCATION_MARKER = b"[avibe: output truncated]\n"
 #: it in a failure notice, and wrap the row in ``vibe task list``.
 COMMAND_PREVIEW_MAX_CHARS = 120
 
-#: The supervisor, with the helper it loads beside itself on Windows, as this module was imported.
-_SUPERVISOR = FrozenScript(watch_worker.__file__, windows_job.__file__)
+#: The supervisor, with its POSIX and Windows helpers, as this module was imported.
+_SUPERVISOR = FrozenScript(watch_worker.__file__, watch_anchor.__file__, windows_job.__file__)
 
 
 def command_line_preview(

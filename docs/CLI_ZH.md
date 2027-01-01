@@ -620,7 +620,7 @@ Vault 页面、「设置 → 依赖」和 `vibe doctor` 都会提示。你可以
 vibe remote login
 ```
 
-在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。在已经绑定的电脑上运行 `vibe remote login`，它会问要不要重新登录：答 `y`，这台电脑就重新登录，还是同一个 Avibe，它旧的登录凭证作废，手机和浏览器也要重新登录一次；直接按回车什么都不变。
+在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。在已经绑定的电脑上运行 `vibe remote login`，它会问要不要重新登录：答 `y`，这台电脑就重新登录，还是同一个 Avibe，它旧的登录凭证作废，手机和浏览器可能也要重新登录一次；直接按回车什么都不变。
 
 在 Organization 的保守发布版本中，远程工作台仍可用于 Organization 管理，以及按权限
 查看 Project、Session、消息和历史记录。Agent 对话与运行控制、Harness 定义修改与自主执行、
@@ -708,6 +708,7 @@ vibe session update --session-id sesk8m4q2p7x --hidden       # 只在后台；--
 vibe session queue list --session-id sesk8m4q2p7x            # 按 FIFO 顺序列出排队消息
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的队头
+vibe session condense                                        # Agent 把自己的对话压缩成记忆
 ```
 
 `--mine` 与 `--project` 互斥，两者都可与 `--type` 或 `--q` 组合。`--q TITLE` 按标题子串过滤（不区分大小写）。带有 `--project` 或 `--q`（且未带 `--mine`）时，结果同时包含调用方按话题列表规则可读的活跃伙伴话题；`--mine` 保持不变。

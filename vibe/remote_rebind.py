@@ -67,7 +67,7 @@ TEXT = {
     "way_login_title": "1. Sign in again",
     "way_login_body": (
         "For the Avibe this computer is bound to now. The address, who can open it, the\n"
-        "workspace and the chats stay. Phones and browsers have to sign in once more:\n"
+        "workspace and the chats stay. Phones and browsers may have to sign in once more:\n"
         "  vibe remote login"
     ),
     "way_login_refused_body": (
@@ -76,15 +76,14 @@ TEXT = {
         "  vibe remote login"
     ),
     "way_browser_effects": (
-        "After binding again, devices that are signed in reconnect by themselves.\n"
-        "Pages open on this computer are not affected.\n"
-        "It does not change the tunnel credential."
+        "After binding again, phones and browsers may have to sign in once more.\n"
+        "Pages open on this computer are not affected."
     ),
     # Product's sentences. Keep the wording: this one where binding again is
     # explained, ``copied_warning_reset`` where the reset is confirmed.
     "copied_warning": (
-        "If someone may have copied this computer's Avibe data as a whole, delete this\n"
-        "Avibe at avibe.bot, bind it again, then take your name back."
+        "If someone may have copied this computer's Avibe data as a whole, binding again\n"
+        "stops that copy's remote access."
     ),
     "copied_warning_reset": (
         "If someone may have copied this computer's Avibe data as a whole, also delete\n"
@@ -277,6 +276,11 @@ TEXT = {
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_wait": "Checking the connection, up to 20 seconds.",
+    "address_wait": "Waiting for your address to answer, up to 45 seconds.",
+    "address_soon": (
+        "This computer is connected, but its address has not answered from here yet. That can\n"
+        "take a minute or two. If you see an error page there, wait a little and load it again."
+    ),
     "avibe_not_running": (
         "This computer is bound, but Avibe is not running yet, so the address does not\n"
         "open. Start it with:\n"
@@ -747,6 +751,24 @@ def what_keeps_it_closed() -> str | None:
     except KeyboardInterrupt:  # He need not wait: the binding stands.
         print()
         return closed
+
+
+def until_it_opens() -> bool:
+    """Once nothing keeps the address closed: waits until it answers, and says so where it does not at once. False is no
+    failure, and Ctrl+C ends the wait."""
+    from vibe.remote_access import address_opens
+
+    try:
+        opens = address_opens(within=0)
+        if not opens:
+            print(TEXT["address_wait"], flush=True)
+            opens = address_opens()
+    except KeyboardInterrupt:
+        print()
+        opens = False
+    if not opens:
+        print(TEXT["address_soon"])
+    return opens
 
 
 def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = None) -> None:
@@ -1251,7 +1273,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         nonlocal accepted
         print()
         # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
-        leaves = "held_replaces" if held else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        leaves = "held_replaces" if own else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
         more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))
@@ -1301,7 +1323,11 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
                 print()
                 _say("again_health")  # Last: on the iPhone it needs the address to open.
             return ended
-        _say(what_keeps_it_closed() or "bound_sign_in")
+        if closed := what_keeps_it_closed():
+            _say(closed)
+        else:
+            until_it_opens()
+            _say("bound_sign_in")
         if not after_reset:
             print()
             _say("name_back_pointer")

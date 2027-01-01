@@ -1,6 +1,7 @@
 package bot.avibe.android.direct
 
 import bot.avibe.android.direct.network.NetworkChange
+import bot.avibe.android.direct.proxy.AppliedProxyRoute
 import bot.avibe.android.direct.proxy.ConnectProxy
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.DuplexConnection
@@ -60,16 +61,23 @@ class LanHandoverTest {
                             hostname: String,
                             dialer: DirectCandidateDialer,
                             systemProxy: () -> SystemProxyStatus,
+                            applied: (AppliedProxyRoute) -> Unit,
                             load: () -> Unit,
                         ): Closeable {
                             check(proxy == null)
                             return ConnectProxy(hostname, dialer, DirectCandidateDialer { _, _ -> fallback.open() }).also {
                                 proxy = it
                                 load()
+                                applied(AppliedProxyRoute.OVERRIDE)
                             }
                         }
-                        override fun openDefault(systemProxy: () -> SystemProxyStatus, load: () -> Unit): Closeable {
+                        override fun openDefault(
+                            systemProxy: () -> SystemProxyStatus,
+                            applied: (AppliedProxyRoute) -> Unit,
+                            load: () -> Unit,
+                        ): Closeable {
                             load()
+                            applied(AppliedProxyRoute.DEFAULT)
                             return Closeable {}
                         }
                     },

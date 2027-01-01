@@ -165,6 +165,11 @@ struct DirectPreferenceProvider {
     /// `direct.measure()` for the instance (`DirectPathMeasuring`); `nil`
     /// when the path controller cannot measure.
     var measure: (@MainActor (WebOrigin) async -> DirectMeasureReply)? = nil
+    /// The page's word with a `direct.status` call (`direct` version 4):
+    /// whether its document holds everything that is not a read until the
+    /// instance's yes has come. `nil` when the path controller cannot read
+    /// ahead of the yes.
+    var writesHeld: (@MainActor (WebOrigin, Bool) -> Void)? = nil
 }
 
 /// Whether the device has a usable network, as the system reports it.

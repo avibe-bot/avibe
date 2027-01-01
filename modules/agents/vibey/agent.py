@@ -1216,6 +1216,11 @@ class VibeyAgent(BaseAgent):
         runtime = self._runtimes.get(self._session_id(context) or "")
         return True if runtime is not None and runtime.run is not None else None
 
+    def condense(self, session_id: str) -> Optional[bool]:
+        """``Agent.condense`` for the Turn this Session is in; None outside one."""
+        run = self._run_for(session_id, None)
+        return run.agent.condense() if run is not None and run.agent is not None and not run.settled else None
+
     # --- steering (core.agent_steering) --------------------------------------
 
     def steering_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
@@ -3903,14 +3908,42 @@ class VibeyAgent(BaseAgent):
                     ), vibey_sessions as materialized (
                         select distinct session_id from owners where session_id is not null
                     )
-                    select distinct messages.session_id from vibey_sessions """
-                    "cross join messages indexed by ix_messages_vibey_recovery_input "
-                    "on messages.session_id = vibey_sessions.session_id "
-                    "cross join message_deliveries on message_deliveries.message_id = messages.id "
-                    "cross join session_turns on session_turns.id = message_deliveries.turn_id "
-                    f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
-                    "and messages.session_id is not null "
-                    "and message_deliveries.state = 'accepted' and session_turns.backend = :backend"
+                    select v.session_id from vibey_sessions v
+                    where (
+                        -- Both Delivery indexes carry the same rowid within this
+                        -- statement. Intersect them without loading wide Delivery
+                        -- and Turn rows for inputs accepted by other backends.
+                        with owned as materialized (
+                            select d.rowid as delivery_row from states s
+                            cross join session_turns t indexed by ix_session_turns_recovery_owner
+                              on t.backend = :backend and t.state = s.state and t.session_id = v.session_id
+                            left join message_deliveries d indexed by ix_message_deliveries_recovery_owner
+                              on d.state = 'accepted' and d.session_id = t.session_id and d.turn_id = t.id
+                            limit 129
+                        )
+                        -- For just a few inputs (or none), skip the owner walk.
+                        -- Also fall back to input-first if one page of owners
+                        -- overflows, counting even Turns without Deliveries.
+                        -- Neither bound limits what we recover.
+                        select case when not exists (
+                            select 1 from messages indexed by ix_messages_vibey_recovery_input
+                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id = v.session_id
+                            limit 1 offset 3
+                        ) or exists (select 1 from owned limit 1 offset 128) then exists (
+                            select 1 from messages indexed by ix_messages_vibey_recovery_input
+                            cross join message_deliveries on message_deliveries.message_id = messages.id
+                            cross join session_turns on session_turns.id = message_deliveries.turn_id
+                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
+                              and message_deliveries.state = 'accepted' and session_turns.backend = :backend
+                        ) else exists (
+                            select delivery_row from owned
+                            intersect
+                            select d.rowid from messages indexed by ix_messages_vibey_recovery_input
+                            cross join message_deliveries d indexed by ix_message_deliveries_message
+                              on d.message_id = messages.id
+                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
+                        ) end
+                    )"""
                 ),
                 {"backend": BACKEND},
             ).scalars()

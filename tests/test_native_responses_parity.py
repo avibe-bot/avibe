@@ -197,7 +197,7 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
                 return current
 
             monkeypatch.setattr(native, "_witness", both_admitted)
-            assert sorted(await asyncio.gather(post(), post())) == [200, 400]
+            assert sorted(await asyncio.gather(post(), post())) == [200, 409]
             assert calls == [body["input"]]
         elif after_refusal == "settled":
             await settle(engine, hub.controller.model_hub_runtime, turn)
@@ -211,5 +211,5 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
             with engine.begin() as conn:
                 msg = deliveries.get_delivery(conn, "dlv_" + turn)["message_id"]
                 conn.execute(update(messages).where(messages.c.id == msg).values(author_id="different"))
-        assert await post() == 400
+        assert await post() == 409
         assert len(calls) == (after_refusal == "compete") and len(hub.frames) == 1

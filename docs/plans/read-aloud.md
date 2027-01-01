@@ -42,7 +42,9 @@ The voice's maker stalls now and then in the middle of a piece (2 of 152 calls i
 
 An iPhone has only the managed source, and has it under Apple's Lockdown Mode too (iOS 27.2, simulator). Where a browser has
 none, the sound is WAV, or the player refuses before anything has sounded, the page
-reads in whole pieces as described above, in the same tap and for as long as the page stands.
+reads in whole pieces as described above, in the same tap and for as long as the page stands. A first piece
+that has come whole by then is played, not asked for again, and the next ones are cut as it was (`"stream": true`, each
+waited for whole).
 
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
 under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.

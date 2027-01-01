@@ -2400,7 +2400,7 @@ export const VaultSecretForm: React.FC<{
       {/* Protected signing key: born inside the sandbox when the secret is created (protocol v2
           §7.2), so there is nothing to choose; shown once the vault is unlocked, the gating panel
           below handles the locked case. No import option. */}
-      {isKeypair && !isHd && protection === 'protected' && protectedCreateReady && <VaultProtectedKeyFields chain={chain === 'solana' ? 'solana' : 'evm-bitcoin'} />}
+      {isKeypair && !isHd && protection === 'protected' && protectedCreateReady && <VaultProtectedKeyFields />}
 
       {/* Description + Tags — core metadata, kept directly below the value (not buried under
           Advanced) so they're easy to set while creating a secret. */}

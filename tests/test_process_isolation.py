@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import signal
@@ -204,6 +205,44 @@ def test_orphan_signal_checks_after_pinning_pid(monkeypatch, case, platform):
                                     1 if platform == "win32" else signal.SIGTERM)]
     else:
         assert not any(event[0] == "signal" for event in events)
+
+
+@pytest.mark.parametrize("stage", ["open", "send"])
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.EPERM, errno.ESRCH, errno.EMFILE])
+@pytest.mark.parametrize("still_owned", [True, False])
+def test_orphan_signal_on_linux_without_kernel_pidfd(monkeypatch, stage, error, still_owned):
+    # Python can expose both functions even when a syscall is unavailable.
+    # The PID may change hands after opening the fd but before falling back.
+    from vibe import runtime
+
+    events = []
+    target = dict(pid=12345, parent_pid=56789, parent_birth="boot:1")
+
+    def attempt(operation):
+        events.append(operation)
+        if operation == stage:
+            raise OSError(error, operation)
+        return 81
+
+    def check(owner):
+        assert owner == target
+        events.append("verify")
+        return "alive" if still_owned or stage not in events else "gone"
+
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: "boot:91")
+    monkeypatch.setattr(process_isolation, "writer_state", check)
+    monkeypatch.setattr(process_isolation, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(process_isolation, "os", SimpleNamespace(
+        pidfd_open=lambda pid: attempt("open"), close=lambda fd: events.append(("close", fd)),
+        getpid=lambda: 45678, kill=lambda pid, sig: events.append(("kill", pid, sig))))
+    monkeypatch.setattr(process_isolation, "signal", SimpleNamespace(pidfd_send_signal=lambda fd, sig: attempt("send")))
+    assert process_isolation.signal_orphan(target, signal.SIGTERM) is (still_owned and error == errno.ENOSYS)
+    expected = ["open"] if stage == "open" else ["open", "verify", "send", ("close", 81)]
+    if error == errno.ENOSYS:
+        expected.append("verify")
+        if still_owned:
+            expected.append(("kill", 12345, signal.SIGTERM))
+    assert events == expected
 
 
 def test_probe_tells_an_empty_pid_apart_from_one_it_cannot_read(

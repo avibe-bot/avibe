@@ -24,6 +24,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
 from config.json_time import utc_now_iso_z
+from core.read_attribution import outside_read_family
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
@@ -1519,6 +1520,7 @@ def append(
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
+@outside_read_family("message_get")
 def get_message(
     conn: Connection,
     message_id: str,
@@ -1974,6 +1976,7 @@ def message_versions(conn: Connection, session_id: str, message_id: str, *, auth
 
 
 @context_visibility.masked
+@outside_read_family("message_list")
 def list_session_messages(
     conn: Connection,
     *,
@@ -2362,41 +2365,26 @@ def _session_not_excluded(
     archived_under_cap = ~select(literal(1)).where(
         archived_probe.c.status == "archived",
     ).offset(_UNREAD_EXCLUDED_SESSIONS_CAP).limit(1).exists()
-    use_bulk = select(literal(1)).where(bulk_guard, archived_under_cap).exists()
+    # The same admission gate guards all three ranges and the HAVING branch.
+    # Share one row rather than walking up to 16,385 archived keys four times.
+    gate = select(literal(1).label("ok")).where(bulk_guard, archived_under_cap).limit(1).cte()
+    use_bulk = select(gate.c.ok).exists()
     excluded = union_all(
         select(agent_sessions.c.id)
-        .select_from(
-            select(literal(1).label("ok"))
-            .where(bulk_guard, archived_under_cap)
-            .limit(1)
-            .subquery()
-            .join(agent_sessions, literal(True))
-        )
+        .select_from(gate.join(agent_sessions, literal(True)))
         .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status == "archived",
         ),
         select(agent_sessions.c.id)
-        .select_from(
-            select(literal(1).label("ok"))
-            .where(bulk_guard, archived_under_cap)
-            .limit(1)
-            .subquery()
-            .join(agent_sessions, literal(True))
-        )
+        .select_from(gate.join(agent_sessions, literal(True)))
         .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status < "archived",
             agent_sessions.c.visibility.not_in(visibilities),
         ),
         select(agent_sessions.c.id)
-        .select_from(
-            select(literal(1).label("ok"))
-            .where(bulk_guard, archived_under_cap)
-            .limit(1)
-            .subquery()
-            .join(agent_sessions, literal(True))
-        )
+        .select_from(gate.join(agent_sessions, literal(True)))
         .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status > "archived",
@@ -2444,6 +2432,7 @@ def _marks(*columns, topics, hidden):
                                   literal_column('+agent_sessions.visibility').in_(_visibilities(topics)))
 
 
+@outside_read_family("unread")
 def unread_counts_by_session(
     conn: Connection,
     *,
@@ -2551,6 +2540,7 @@ def seen_by_session(
 _READABLE_SESSION_CHUNK_SIZE = 500
 
 
+@outside_read_family("unread")
 def unread_summary(
     conn: Connection,
     *,

@@ -78,7 +78,7 @@ from storage.models import (
     scopes,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
-from core.read_attribution import count_logical, track_read_op
+from core.read_attribution import count_logical, outside_read_family, track_read_op
 from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
     BOT_PAUSE,
@@ -4286,6 +4286,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         requested.add(row.id)
         return requested
 
+    @outside_read_family("run_get")
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         from core.notification_categories import category_expression
 
@@ -4303,6 +4304,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             run["notification_category"] = row["notification_category"]
             return self._enrich_runs([run], conn)[0]
 
+    @outside_read_family("run_get")
     def watch_fence_run(self, run_id: str) -> Optional[dict[str, Any]]:
         with self.engine.connect() as conn:
             row = conn.execute(select(
@@ -4314,6 +4316,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with self.engine.connect() as conn:
             return conn.execute(self._unsettled_watch_query(definition_id, agent_runs.c.id)).scalar()
 
+    @outside_read_family("run_get")
     def get_unsettled_watch_run(self, definition_id: str) -> Optional[dict[str, Any]]:
         """Return the oldest queued/running Agent follow-up owned by one Watch."""
         with self.engine.connect() as conn:

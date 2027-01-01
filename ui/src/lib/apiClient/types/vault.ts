@@ -116,6 +116,8 @@ export type VaultAuditEvent = {
   secret_name: string | null;
   request_id: string | null;
   grant_id: string | null;
+  /** JSON, as stored. */
+  delivery?: string | null;
 };
 
 export type VaultRequest = {

@@ -11,7 +11,7 @@ import { accountHeaderAvatarClassName, accountInitialFor } from './AccountAvatar
 import { BotFace } from './workbench/bots/BotFace';
 import type { BotAvatar as BotAvatarSpec } from '../lib/bots';
 import { useAuthAccount } from '../lib/useAuthAccount';
-import { nativeShowAccount, nativeShowInstances } from '../lib/native';
+import { isAndroidCompatibility, nativeShowAccount, nativeShowInstances } from '../lib/native';
 import { useNativeInstanceName } from '../lib/useNativeInstanceName';
 import logoImg from '../assets/logo.png';
 
@@ -289,9 +289,9 @@ const NativeHeaderAccountAction: React.FC = () => {
 
   const openAccount = async () => {
     if (signingOut) return;
-    if (!await nativeShowAccount()) {
-      await signOut();
-    }
+    // A duplicate tap can arrive after the compatibility sheet covers this document.
+    if (await nativeShowAccount() || isAndroidCompatibility()) return;
+    await signOut();
   };
 
   return (

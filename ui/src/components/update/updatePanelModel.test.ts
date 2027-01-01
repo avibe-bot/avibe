@@ -258,6 +258,38 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, result: { ok: false, target: '3.2.8rc4' } }).status)
       .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
   });
+
+  it('maps pythonRequirement instead of generic install failure and clears stale state when the target or running version changes', () => {
+    const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
+    const requirement = { current: '3.10', minimum: '3.12', installer: 'posix' as const };
+    const result = { ok: false, target: '3.2.8-rc.4', outcome: failed, pythonRequirement: requirement };
+
+    // Matches the offered target across PEP 440 / SemVer normalization.
+    expect(modelFromRuntime(runtime(null), { ...idle, result }).status)
+      .toEqual({ kind: 'python-version-required', requirement });
+
+    // Yields to checking instead of flashing generic install failure.
+    expect(modelFromRuntime(runtime(null), { ...idle, checking: true, result }).status)
+      .toEqual({ kind: 'checking' });
+
+    // Target change clears the stale requirement cleanly back to available (never falling back to generic Retry).
+    expect(modelFromRuntime({ ...runtime(null), latest: '3.2.9' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.9' });
+
+    // Becoming up to date clears the stale requirement cleanly back to current.
+    expect(modelFromRuntime(
+      { current: '3.2.8rc4', latest: '3.2.8rc4', has_update: false, error: null, install: null },
+      { ...idle, result },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+
+    // Running version changing clears the stale requirement back to available for the new runtime.
+    expect(modelFromRuntime({ ...runtime(null), current: '3.2.8rc3' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+
+    // Absent/null pythonRequirement keeps the unchanged generic install failure with Retry.
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.8rc4', outcome: failed, pythonRequirement: null } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+  });
 });
 
 describe('a host-started install on a desktop-managed host', () => {
@@ -303,6 +335,29 @@ describe('a host-started install on a desktop-managed host', () => {
     }), { ...quiet, installTimedOut: true });
     expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
     expect(model.latest).toBe('3.2.7');
+  });
+
+  it('maps desktop_shell_reconnecting to the dedicated one-line reconnecting reason', () => {
+    const checkReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-1', action: 'check', enabled: null, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(checkReconnecting.status).toEqual({ kind: 'check-failed', reason: 'reconnecting' });
+
+    const settingReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-2', action: 'auto_update', enabled: true, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(settingReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting' });
+
+    const installReconnecting = modelFromDesktopRelay(relay({
+      phase: 'available', latest: '3.2.7', has_update: true,
+    }), { ...quiet, error: 'desktop_shell_reconnecting' });
+    expect(installReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting', retry: true });
   });
 });
 

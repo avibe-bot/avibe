@@ -82,6 +82,11 @@ Web UI 代理默认只监听 `127.0.0.1`。如果要绑定到其他宿主机地�
 - 根磁盘 `size`
 - 每个 project 只允许一个实例
 
+`--processes` 限制整个容器的进程和线程总数，默认值和最小值都是 4096。
+在 `vibe-remote.service` 的 `[Service]` 中保留 `TasksMax=infinity`，避免
+systemd 给 Avibe 和它启动的程序另设更低的上限。容器总上限仍然生效。
+修改脚手架不会更新已有的租户。
+
 更大的租户示例：
 
 ```bash

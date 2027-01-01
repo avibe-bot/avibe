@@ -2387,8 +2387,8 @@ def _remote_pair_examples_text() -> str:
           Without a key, the CLI resumes a recoverable local pairing if one is pending.
           To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.
           Pairing saves the binding and starts the tunnel. On a computer that was already
-          bound it replaces that binding. If the address stays the same, devices that are
-          signed in reconnect by themselves; if it changes, open the new address on them.
+          bound it replaces that binding; phones and browsers may then have to sign in once
+          more. If the address changes, open the new one on them.
           If remote access was off there, it stays off.
           A pairing key works once. If it fails, a new one is needed.
 
@@ -2418,11 +2418,10 @@ def _remote_rebind_help_text() -> str:
           your own computer and open it there (5123 unless you changed the port):
               ssh -L 5123:127.0.0.1:5123 <user>@<this-server>
               http://127.0.0.1:5123
-          After binding again, devices that are signed in reconnect by themselves.
-          Pages open on this computer are not affected. It does not change the
-          tunnel credential.
-          If someone may have copied this computer's Avibe data as a whole, delete this
-          Avibe at avibe.bot, bind it again, then take your name back.
+          After binding again, phones and browsers may have to sign in once more.
+          Pages open on this computer are not affected.
+          If someone may have copied this computer's Avibe data as a whole, binding again
+          stops that copy's remote access.
 
         Bind as a new computer (this command)
           Deletes this computer's Avibe on avibe.bot first; its name stays with the
@@ -6217,6 +6216,18 @@ def _session_reset(args, invocation: _ServiceInvocation):
     return _impl(args, invocation)
 
 
+def cmd_session_condense(args):
+    from vibe.cli_session import cmd_session_condense as _impl
+
+    return _impl(args)
+
+
+def _session_condense(args, invocation: _ServiceInvocation):
+    from vibe.cli_session import _session_condense as _impl
+
+    return _impl(args, invocation)
+
+
 def cmd_session_queue_list(args):
     from vibe.cli_session import cmd_session_queue_list as _impl
 
@@ -6453,9 +6464,8 @@ def _vault_cli_delivery(args, **fields) -> dict:
     return delivery
 
 
-def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
-    from vibe import api
-    from storage import vault_bitcoin, vault_signing_input
+def _read_vault_cli_signing_context(args, *, help_command: str) -> Any:
+    from storage import vault_signing_input
 
     raw = getattr(args, "signing_context_json", None)
     path = getattr(args, "signing_context_file", None)
@@ -6466,9 +6476,18 @@ def _vault_cli_signing_context(args, *, digest: str | None, message_hex: str | N
         # before this function or any storage/file access can run.
         raise TaskCliError("signing-context input flags are mutually exclusive", code="invalid_signing_context", help_command=help_command)
     try:
-        context = vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
+        return vault_signing_input.read_context_file(path) if path is not None else vault_signing_input.decode_context_json(raw)
     except vault_signing_input.SigningInputError as exc:
         raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+
+
+def _vault_cli_signing_context(args, context: Any, *, digest: str | None, message_hex: str | None, help_command: str) -> dict | None:
+    from vibe import api
+    from storage import vault_bitcoin
+
+    path = getattr(args, "signing_context_file", None)
+    if getattr(args, "signing_context_json", None) is None and path is None:
+        return None
     try:
         return api._verifiable_signing_context_from_payload(
             {"signing_context": context}, digest=digest, message_hex=message_hex, required=True,
@@ -9446,7 +9465,7 @@ def cmd_vault_request(args):
 
 def cmd_vault_sign(args):
     from vibe import api
-    from storage import vault_crypto, vault_service
+    from storage import vault_arbitrary, vault_crypto, vault_protected_hd, vault_service, vault_solana
 
     help_command = "vibe vault sign --help"
     name = getattr(args, "name", "")
@@ -9457,17 +9476,45 @@ def cmd_vault_sign(args):
             key: value for key in ("chain", "account", "address_type")
             if (value := getattr(args, key, None)) is not None
         }
+        if "chain" not in selection and getattr(args, "form", None) in ("bip322", "bip137"):
+            # An ordinary key has every address; here it says which one the message is signed for.
+            selection.pop("address_type", None)
         derivation = api._sign_derivation_from_payload(selection)
+
+        def compressed_public_key() -> str:
+            with _open_vault_engine().connect() as conn:
+                chosen = derivation
+                if chosen is not None and vault_service.get_secret_meta(conn, name).get("protection") == "protected":
+                    chosen = vault_protected_hd.selection(chosen, intake=True)
+                return vault_service.require_compressed_signing_public_key(
+                    vault_service.get_signing_public_key(conn, name, derivation=chosen))
+
+        def is_solana_key() -> bool:
+            with _open_vault_engine().connect() as conn:
+                return vault_solana.is_ed25519_key(vault_service.get_signing_public_key(conn, name))
+
+        try:
+            digest, message_hex, given = vault_arbitrary.build_cli_signing_inputs(
+                args, selection=selection, get_compressed_public_key=compressed_public_key, is_solana_key=is_solana_key,
+            )
+        except vault_arbitrary.ArbitrarySigningError as exc:
+            raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
+        built = given is not None
+        if not built:
+            digest, message_hex = getattr(args, "digest", None), getattr(args, "message_hex", None)
+            given = _read_vault_cli_signing_context(args, help_command=help_command)
         scheme, digest, message_hex = api._sign_input_from_payload(
             {
                 **selection,
                 "scheme": getattr(args, "scheme", None),
-                "digest": getattr(args, "digest", None),
-                "message_hex": getattr(args, "message_hex", None),
+                "digest": digest,
+                "message_hex": message_hex,
+                # Content decides which schemes may sign it; the other kinds keep their order of checks.
+                **({"signing_context": given} if vault_arbitrary.is_arbitrary_or_message_context(given) else {}),
             }
         )
-        signing_context = _vault_cli_signing_context(
-            args, digest=digest, message_hex=message_hex, help_command=help_command,
+        signing_context = given if built else _vault_cli_signing_context(
+            args, given, digest=digest, message_hex=message_hex, help_command=help_command,
         )
         engine = _open_vault_engine()
         derivation = api._preflight_hd_signing(engine, name, derivation, scheme, signing_context=signing_context)
@@ -9484,7 +9531,8 @@ def cmd_vault_sign(args):
             needs_approval = vault_service.sign_needs_approval(conn, name, derivation=derivation)
             if meta.get("protection") == "protected" and signing_context is None:
                 raise TaskCliError(
-                    "protected signing requires --signing-context-json or --signing-context-file",
+                    "A Protected key signs the content, not its digest: pass it with --content-text or --content-file (see help), or --signing-context-file "
+                    "for a transaction. Only if the content cannot be had: --blind-digest; the user then sees the heaviest warning.",
                     code="missing_signing_context",
                     help_command=help_command,
                 )
@@ -14950,7 +14998,8 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
     closed = remote_rebind.what_keeps_it_closed()
     connected = closed is None
     if connected:
-        print("Step 3: Remote access is ready")
+        if remote_rebind.until_it_opens():
+            print("Step 3: Remote access is ready")
     else:
         if not binding_reported:
             print("Step 3: Binding saved")
@@ -15862,6 +15911,7 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradePythonError,
         UpgradeSpaceError,
         package_space_detail,
         _candidate_python,
@@ -16073,6 +16123,17 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradePythonError as exc:
+        print(str(exc))
+        if exc.stable:
+            print("Your current version still works. To update, leave any virtual environment first.")
+            if os.name == "nt":
+                print("In PowerShell, run:")
+                print("irm https://avibe.bot/install.ps1 | iex")
+            else:
+                print("Avibe will restart once, briefly interrupting work in progress. Run:")
+                print("bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'")
+        return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
         if exc.cache_hint_eligible:
@@ -18138,7 +18199,7 @@ def build_parser(*, account_browser: bool = False):
     )
     session_subparsers = session_parser.add_subparsers(
         dest="session_command",
-        metavar="{list,get,queue,send-now,update}",
+        metavar="{list,get,queue,send-now,update,condense}",
     )
     session_subparsers.required = True
     session_list_parser = session_subparsers.add_parser(
@@ -18215,6 +18276,16 @@ def build_parser(*, account_browser: bool = False):
     session_reset_parser.add_argument("--session-id", required=True, help="Bot Session ID")
     session_reset_parser.add_argument("--yes", action="store_true", help="Confirm the context reset")
     _add_json_noop(session_reset_parser)
+    session_condense_parser = session_subparsers.add_parser(
+        "condense",
+        help="Turn your own conversation into memory once its work is finished",
+        description=(
+            "Turn this conversation into your own memory now, as happens by itself when it gets long. "
+            "Worth it when the work behind you is finished and something unrelated begins."
+        ),
+        error_help_command="vibe session condense --help",
+    )
+    _add_json_noop(session_condense_parser)
     session_queue_parser = session_subparsers.add_parser(
         "queue",
         help="Inspect or remove queued Session messages",
@@ -18551,16 +18622,20 @@ def build_parser(*, account_browser: bool = False):
 
     vault_sign_parser = vault_subparsers.add_parser(
         "sign",
-        help="Sign a digest or a Solana message (protected and ask-first standard keys need approval)",
+        help="Sign a transaction, message, file or digest (protected and ask-first standard keys need approval)",
+        usage="vibe vault sign [options] name",
         description=(
-            "HD needs --chain. secp256k1 takes --digest; Solana takes exact --message-hex. "
-            "Protected/ask-first keys need approval (Solana: use a durable nonce; the caller creates and funds the nonce account). "
+            "Protected keys sign what the user can read: --content-* for messages, sign-ins and files, "
+            "a context for transactions and EIP-712. Standard keys take --digest, Solana the exact --message-hex. "
+            "HD needs --chain. Protected/ask-first keys need approval "
+            "(Solana: use a durable nonce; the caller creates and funds the nonce account). "
             'Contexts: {"kind":"solana-transaction-v1","messageHex":"HEX"}; '
             "bitcoin-taproot-keypath-v1 with schnorr-secp256k1-bip341-keypath; "
             "bitcoin-p2wpkh-v1/bitcoin-p2pkh-v1 with ecdsa-secp256k1-der (p2pkh: --signing-context-file)."
         ),
         epilog=(
-            "Example:\n"
+            "Examples:\n"
+            '  vibe vault sign ETH_KEY --content-text "$SIGN_IN" --as eip191 --reason "Sign in"\n'
             '  vibe vault sign SOLANA_KEY --scheme ed25519 --message-hex "$MESSAGE_HEX"'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -18569,7 +18644,7 @@ def build_parser(*, account_browser: bool = False):
     vault_sign_parser.add_argument("name", help="Keypair secret name")
     vault_sign_parser.add_argument("--chain", choices=["evm", "bitcoin", "solana"], help="HD chain")
     vault_sign_parser.add_argument("--account", type=int, metavar="N", help="HD index 0..19 (default 0)")
-    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD only, default p2tr")
+    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD (default p2tr), or --as bip322|bip137")
     vault_sign_parser.add_argument("--digest", metavar="HEX", help="32-byte digest hex (secp256k1)")
     vault_sign_parser.add_argument(
         "--message-hex",
@@ -18602,6 +18677,17 @@ def build_parser(*, account_browser: bool = False):
         "--signing-context-file", metavar="PATH",
         help="Context UTF-8 file (<=2 MiB)",
     )
+    vault_sign_parser.add_argument("--content-text", metavar="TEXT", help="Content to sign (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-file", metavar="PATH", help="... from a file")
+    vault_sign_parser.add_argument("--content-hex", metavar="HEX", help="... as hex")
+    vault_sign_parser.add_argument(
+        "--as", dest="form", metavar="FORM",
+        choices=["eip191", "bip322", "bip137", "solana", "sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519"],
+        help="%(choices)s (default sha256; Solana raw-ed25519)",
+    )
+    vault_sign_parser.add_argument("--hash-tag", metavar="TAG", help="Tag for bip340-tagged")
+    vault_sign_parser.add_argument("--previous-keys-file", metavar="PATH", help="Signed program key list before this one")
+    vault_sign_parser.add_argument("--blind-digest", action="store_true", help="Protected: sign only --digest (heaviest warning)")
     vault_sign_parser.add_argument(
         "--no-callback",
         action="store_true",
@@ -19939,6 +20025,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "update"): "member",
     ("session", "send-now"): "member",
     ("session", "reset"): "member",
+    ("session", "condense"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -20211,6 +20298,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "session.update": lambda args, invocation: _session_update(args, invocation),
     "session.send-now": lambda args, invocation: _session_send_now(args, invocation),
     "session.reset": lambda args, invocation: _session_reset(args, invocation),
+    "session.condense": lambda args, invocation: _session_condense(args, invocation),
     "session.queue.remove": lambda args, invocation: _session_queue_remove(args, invocation),
     "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
@@ -20631,6 +20719,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_session_send_now(args))
         if args.session_command == "reset":
             sys.exit(cmd_session_reset(args))
+        if args.session_command == "condense":
+            sys.exit(cmd_session_condense(args))
         if args.session_command == "update":
             sys.exit(cmd_session_update(args))
         if args.session_command == "models":

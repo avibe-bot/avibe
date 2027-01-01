@@ -357,6 +357,19 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
     return () => controller.abort();
   }, [api, focusRequestId, focusStartProtected, onFocusRequestOpened, openRequest, showToast, t]);
 
+  // The open dialog outlives its row, so a request answered on another device, withdrawn or expired
+  // leaves the list and the dialog has to be told. A list may be cut short: the request itself says.
+  const [endedId, setEndedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!reviewing || requests.some((r) => r.id === reviewing.id)) return undefined;
+    const controller = new AbortController();
+    void readFullVaultRequest(api, reviewing.id, controller.signal).then((read) => {
+      if (controller.signal.aborted || read.phase !== 'failed') return;
+      if (read.code === 'request_not_pending' || read.code === 'request_not_found') setEndedId(reviewing.id);
+    });
+    return () => controller.abort();
+  }, [api, requests, reviewing]);
+
   const handleOutcome = useCallback(
     (outcome: ApprovalOutcome) => {
       const key =
@@ -438,7 +451,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
           ))}
         </div>
       ) : null}
-      <VaultApprovalDialogHost request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
+      <VaultApprovalDialogHost request={reviewing} ended={reviewing != null && endedId === reviewing.id} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
       {provisioning != null ? (
         <LazyDialog onFailed={() => setProvisioning(null)}>
           <LazyVaultSecretDialog

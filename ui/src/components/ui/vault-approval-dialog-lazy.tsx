@@ -72,9 +72,10 @@ function ApprovalDialogError({ error, onClose }: { error: unknown; onClose: () =
  */
 export const VaultApprovalDialogHost: React.FC<{
   request: VaultRequest | null;
+  ended?: boolean;
   onResolved: (outcome: ApprovalOutcome) => void;
   onClose: () => void;
-}> = ({ request, onResolved, onClose }) => {
+}> = ({ request, ended, onResolved, onClose }) => {
   const [hasOpened, setHasOpened] = useState(request != null);
   const [attempt, setAttempt] = useState(0);
   const wasOpenRef = useRef(false);
@@ -131,7 +132,7 @@ export const VaultApprovalDialogHost: React.FC<{
       }
     >
       <Suspense fallback={request != null ? <ApprovalDialogLoading onClose={handleLoadingClose} onCaptureFocus={captureFocus} /> : null}>
-        <LazyVaultApprovalDialog request={request} onResolved={onResolved} onClose={onClose} />
+        <LazyVaultApprovalDialog request={request} ended={ended} onResolved={onResolved} onClose={onClose} />
       </Suspense>
     </ErrorBoundary>
   );

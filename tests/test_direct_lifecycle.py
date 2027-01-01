@@ -1168,6 +1168,31 @@ async def test_start_error_backs_off_then_publishes_without_tunnel_change(report
         assert len(attempts) == 2 and attempts[1] - attempts[0] >= 0.2
 
 
+async def test_binding_cut_ignores_yes_until_a_fresh_report_on_release(reports, monkeypatch):
+    from vibe import binding_cut
+
+    config = _config()
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    async with _owner(config, reports) as (owner, calls, cert, rv):
+        module.register_active_lifecycle(owner)
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        ticket = owner.runtime_status_request(config)
+        await asyncio.to_thread(binding_cut.publish, True)
+        owner.submit_runtime_status_response(ticket, {'direct_access_allowed': True})
+        await _wait(lambda: 'ingress_stop' in calls, timeout=1)
+        assert not rv.endpoint and owner.runtime_status_request(config) is None
+        reports.clear()
+        binding_cut.publish(False)
+        await _wait(lambda: any(kw['event'] == 'heartbeat' for _, kw in reports))
+        owner.submit_runtime_status_response(ticket, {'direct_access_allowed': True})
+        await asyncio.sleep(0)
+        assert owner._permission_allowed is False and calls.count('supervisor_start') == 1
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        assert calls.count('supervisor_start') == 2
+
+
 async def test_permission_denial_missing_field_and_resume_stop_serving(reports):
     config = _config()
     async with _owner(config, reports) as (owner, calls, cert, rv):
@@ -1279,6 +1304,7 @@ async def test_sleep_expires_ordinary_and_public_grants_without_event_loop_time_
     (429, 'rate_limited', False), (502, 'backend_http_error', False)])
 async def test_heartbeat_refusal_withdraws_but_outage_does_not_renew(reports, monkeypatch, status, code, denied):
     config = _config()
+    config.save()  # A credential refusal is checked against the published binding.
     monkeypatch.setattr(remote_access, 'runtime_status_payload', lambda *args, **kw: {'direct_paths_enabled': True})
     def refuse(*args, **kw):
         raise remote_access.BackendRequestError(status, {'error': code, 'detail': 'fixture'})

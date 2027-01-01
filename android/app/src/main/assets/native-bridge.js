@@ -68,11 +68,17 @@
 
   function on(event, handler) {
     let handlers = listeners.get(event);
+    const first = !handlers;
     if (!handlers) {
       handlers = new Set();
       listeners.set(event, handlers);
     }
     handlers.add(handler);
+    if (first && event === 'android.workbenchRouteReady') {
+      // The route can be ready before page code mounts the Workbench listener.
+      // Refresh this document's subscription after the handler is in place.
+      register();
+    }
     return () => {
       handlers.delete(handler);
       if (handlers.size === 0 && listeners.get(event) === handlers) listeners.delete(event);

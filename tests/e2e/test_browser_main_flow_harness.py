@@ -251,6 +251,30 @@ time.sleep(30)
     assert "discard-me" not in message and len(message) < 10000
 
 
+def test_premature_exit_reports_child_and_redacted_output(unstarted_instance: IsolatedAvibeInstance) -> None:
+    inst = unstarted_instance
+    inst._spawn([sys.executable, "-c", "import time; time.sleep(30)"], "controller")
+    code = """
+import sys
+print('discard-me' + 'x' * 10000 + 'stdout end')
+print('stderr end', file=sys.stderr)
+sys.exit(7)
+"""
+    child = inst._spawn([sys.executable, "-u", "-c", code], "ui_server")
+    assert child.wait(timeout=5) == 7
+    logs = inst.avibe_home / "logs"
+    logs.mkdir()
+    (logs / "vibe_ui.log").write_text(f"{inst._session_secret} {inst._instance_secret} startup failed")
+    with pytest.raises(RuntimeError, match="Child process exited prematurely") as error:
+        inst._wait_ready(timeout=2)
+    message = str(error.value)
+    assert "ui_server" in message and f"pid={child.pid}" in message and "code=7" in message
+    assert "stdout end" in message and "stderr end" in message
+    assert "startup failed" in message
+    assert "discard-me" not in message and len(message) < 3500
+    assert inst._instance_secret not in message and inst._session_secret not in message
+
+
 def test_ready_timeout_reports_missing_socket_and_child_output(unstarted_instance: IsolatedAvibeInstance) -> None:
     inst = unstarted_instance
     for role in ("controller", "ui_server"):
@@ -625,23 +649,26 @@ def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instan
         # descendants have spawned (while _wait_ready() is polling), before ready-file appears.
         ready_file = tmp_path / "cancelled-ready.json"
         cancel_env = {**os.environ, "TMPDIR": str(cancel_tmp)}
-        cancelled = subprocess.Popen(
-            [
-                sys.executable,
-                str(harness_script),
-                "--host-a",
-                "localhost",
-                "--ready-file",
-                str(ready_file),
-                "--sock-prefix",
-                cancel_sock_prefix,
-            ],
-            cwd=str(REPO_ROOT),
-            env=cancel_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        # Snapshot output even if the CLI is still running, without blocking on a pipe.
+        stdout, stderr = tmp_path / "cancelled.stdout", tmp_path / "cancelled.stderr"
+        with stdout.open("wb") as out, stderr.open("wb") as err:
+            cancelled = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(harness_script),
+                    "--host-a",
+                    "localhost",
+                    "--ready-file",
+                    str(ready_file),
+                    "--sock-prefix",
+                    cancel_sock_prefix,
+                ],
+                cwd=str(REPO_ROOT),
+                env=cancel_env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+            )
         observed_descendants: set[int] = set()
         try:
             parent_proc = psutil.Process(cancelled.pid)
@@ -657,7 +684,10 @@ def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instan
                 time.sleep(0.03)
 
             assert len(observed_descendants) >= 2, (
-                f"expected controller + ui_server descendants before SIGTERM, saw {observed_descendants}"
+                f"expected controller + ui_server descendants before SIGTERM, saw {observed_descendants}; "
+                f"cancelled.poll()={cancelled.poll()}\n"
+                f"stdout tail: {browser_main_flow_harness.output_tail(stdout)}\n"
+                f"stderr tail: {browser_main_flow_harness.output_tail(stderr)}"
             )
             cancelled.terminate()
             exit_code = cancelled.wait(timeout=10.0)

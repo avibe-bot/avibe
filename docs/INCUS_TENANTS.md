@@ -92,6 +92,12 @@ profile:
 - root disk `size`
 - one instance per project
 
+`--processes` sets the whole container's budget for processes and threads
+(default and minimum: 4096). In `vibe-remote.service`, keep `TasksMax=infinity`
+under `[Service]` so systemd does not impose a smaller limit on Avibe and its
+children. The container limit still applies. Changing the scaffold does not
+update existing homes.
+
 Example with a larger tenant:
 
 ```bash

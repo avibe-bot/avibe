@@ -1096,6 +1096,7 @@ class SessionTurnManager:
         self._end_tasks: set[asyncio.Task] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._draining_backends: set[str] = set()
+        self.behind_in_turn: set[str] = set()  # Held inputs that the last look found behind the one whose turn it is.
         self._deferred_restart_sessions: dict[str, set[str]] = {}
         # Each owner and waiter holds its lock across acquisition and drain.
         self._queue_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -3442,8 +3443,9 @@ class SessionTurnManager:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
         from core.backend_failure_retry import admission_denial
 
-        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
-            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+        if backend == 'vibey' and not (explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(
+                conn, deliveries[0], held_for=outage_trial[0] if outage_trial else None)
             if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
                 deliveries[:] = continuation
                 dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
@@ -13136,6 +13138,11 @@ class SessionTurnManager:
                                       else await self._trial_eligible(sid, route, {}, cut))
             if binding_cache[sid]:
                 if candidate["id"] != observation.delivery_id:
+                    # Every other look would read all of them again and come to the same one.
+                    self.behind_in_turn |= {
+                        str(other["id"]) for other in candidates
+                        if other["id"] != candidate["id"] and (quota.native_wait(other).get("native_channel") == "direct") == direct
+                    }
                     return False
                 break
         else:
@@ -15420,8 +15427,13 @@ class SessionTurnManager:
             owner = delivery_store.active_turn(conn, session_id)
         if owner is not None:
             await self._resume_durable_session(session_id)
-        else:
-            await self.drain_delivery_queue(session_id)
+        elif not await self.drain_delivery_queue(session_id):
+            # What is held for a provider is the lane's to start. It may have looked while this Turn still counted as running.
+            from core.runtime_work import RuntimeWorkLane
+
+            supervisor = getattr(self.controller, "runtime_work_supervisor", None)
+            if supervisor is not None:
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
     async def _run_dispatch_allowed(self, turn_id: str, attempt_id: str | None) -> bool:
         """An ordinary Run must durably fence dispatch even if the later native bind fails."""

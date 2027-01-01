@@ -18,6 +18,14 @@
 // How long a return held the page's requests (lib/native, the hold on
 // return) rides the same header once, as `<word>;hold=<ms>`, on the first
 // such read after the hold, whether or not the word is due.
+//
+// When the first answer of a return came, and by which way (lib/
+// pageConnections), rides it once too, as
+// `;first=<ms>;via=<direct|other>;held=<ms>` after the rest: the time from
+// the return to the first answer the instance made to a request sent after
+// the hold, how that answer said it arrived, and how long the hold had been.
+// It is known only after that answer, so it goes with the next session read,
+// which may be the next return's.
 
 /** The page's present reason, in the instance's words. */
 export type PageWhy =
@@ -56,6 +64,9 @@ let sentAt = -Infinity;
 let hold: number | null = null;
 /** The longest hold the instance takes; a longer one is sent as this. */
 const PAGE_REPORT_HOLD_MAX_MS = 1_000;
+let first: { ms: number; via: 'direct' | 'other'; held: number } | null = null;
+/** The latest first answer the instance takes; a later one is sent as this. */
+const PAGE_REPORT_FIRST_MAX_MS = 60_000;
 
 /**
  * `reader` gives the page's present reason, or null when it has none to
@@ -69,6 +80,7 @@ export function setPageWhyReader(reader: () => PageWhy | null): () => void {
     sent = null;
     sentAt = -Infinity;
     hold = null;
+    first = null;
   };
 }
 
@@ -82,14 +94,31 @@ export function notePageHold(ms: number): void {
 }
 
 /**
+ * A return's first answer came `ms` after the return, by `via`, after a hold
+ * of `held`. Said once, with the next report; of two before one, the later.
+ */
+export function notePageFirst(ms: number, via: 'direct' | 'other', held: number): void {
+  if (!read) return;
+  first = {
+    ms: Math.min(Math.max(Math.round(ms), 0), PAGE_REPORT_FIRST_MAX_MS),
+    via,
+    held: Math.min(Math.max(Math.round(held), 0), PAGE_REPORT_HOLD_MAX_MS),
+  };
+}
+
+/**
  * The header's value for a request that leaves now, or null when nothing is
  * due. Taking it counts as sending it.
  */
 export function takePageReport(): string | null {
   const word = read ? read() : null;
   if (word === null) return null;
-  if (hold === null && word === sent && Date.now() - sentAt < PAGE_REPORT_REPEAT_MS) return null;
-  const value = hold === null ? word : `${word};hold=${hold}`;
+  if (hold === null && first === null && word === sent && Date.now() - sentAt < PAGE_REPORT_REPEAT_MS) {
+    return null;
+  }
+  let value = hold === null ? word : `${word};hold=${hold}`;
+  if (first !== null) value += `;first=${first.ms};via=${first.via};held=${first.held}`;
+  first = null;
   hold = null;
   sent = word;
   sentAt = Date.now();

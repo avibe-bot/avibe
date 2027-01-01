@@ -7,7 +7,7 @@ tests/fixtures/tunnel-token-renewal (only the captured placeholder is filled).
 """
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import http.client
 import http.server
@@ -16,6 +16,7 @@ import multiprocessing
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ import requests
 
 from config import paths
 from config.v2_config import V2Config
+from tests.process_reaper import Warden
 from tests.test_remote_system_credentials import paired  # noqa: F401
 from tests.test_system_secrets import custody  # noqa: F401
 from tests.test_system_secrets_migration import owner  # noqa: F401
@@ -51,10 +53,47 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+_check_alive = {}  # The fixture and its proof thread share the actual child handles.
+
+
 def get(slot, path):
+    def target():
+        record = remote._state_connector(slot) or {}
+        return record.get('pid'), record.get('metrics_url')
+
+    def listening(pid, url):
+        # The child's own socket, not four registered lines: zero lines is also evidence.
+        try:
+            sockets = psutil.Process(pid).net_connections(kind='tcp')
+        except psutil.NoSuchProcess:
+            return False
+        return any(c.status == psutil.CONN_LISTEN and url == f'http://{c.laddr.ip}:{c.laddr.port}' for c in sockets)
+
+    deadline = time.monotonic() + 5
     with requests.Session() as client:
         client.trust_env = False
-        return client.get(remote._state_connector(slot)['metrics_url'] + path, timeout=3)
+        while (remaining := deadline - time.monotonic()) > 0:
+            pid, url = target()
+            bound = pid is not None and listening(pid, url)
+            if target() != (pid, url):
+                continue
+            if pid is not None:
+                _check_alive[pid](deadline)
+            if not bound:
+                time.sleep(min(.02, remaining))
+                continue
+            try:
+                response = client.get(url + path, timeout=min(3, remaining), allow_redirects=False)
+            except requests.ConnectionError:
+                if target() == (pid, url):
+                    _check_alive[pid](deadline)
+                    raise
+            else:
+                if target() == (pid, url):
+                    return response
+            if path not in ('/digest', '/ready'):
+                pytest.fail(f'{slot} changed during {path}')  # Never replay a visit.
+    pytest.fail(f'{slot} connector pid={pid} at {url} did not listen within 5s')
 
 
 def wait_for(check):
@@ -66,10 +105,19 @@ def wait_for(check):
     pytest.fail('child did not reach the expected state')
 
 
-@pytest.fixture
-def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
+@pytest.fixture(scope='module')
+def connector_warden():
+    # A module-wide reap_processes would also reap multiprocessing's shared
+    # resource tracker in the two-UI test. Record just this fixture's children.
     if sys.platform == 'win32':
         pytest.skip('real POSIX connector children')
+    warden = Warden()
+    yield warden
+    warden.close()
+
+
+@pytest.fixture
+def home(tmp_path, owner, paired, monkeypatch, caplog, capfd, connector_warden):
     runtime.mark_service_instance_started()
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     monkeypatch.setattr(remote, '_report_runtime_status_async', lambda *a, **kw: None)
@@ -93,6 +141,43 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
     system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
         {item.key: getattr(cloud, item.field) for item in system.REMOTE_FIELDS})
     peer = _Peer(old=old, new=new, requests=[], responses=[], probes=0, visit='candidate', callback=None)
+
+    connectors, sinks = [], []
+    spawn, sink = runtime._spawn_owned_process, runtime._spawn_runtime_log_sink
+
+    def record(child):
+        if (created := runtime.process_create_time(child.pid)) is not None:
+            connector_warden.record(child.pid, created, founded_group=False)
+        return child
+
+    def start_sink(path):
+        child = record(sink(path))
+        sinks.append((path, child))
+        return child
+
+    def start_child(args, stdout_name, stderr_name, *a, **kw):
+        child = record(spawn(args, stdout_name, stderr_name, *a, **kw))
+        connectors.append(child)
+
+        def check_alive(deadline):
+            if child.poll() is None:
+                return
+            logs = [runtime._log_path(name) for name in (stdout_name, stderr_name)]
+            for path, writer in sinks:
+                if path in logs:
+                    with suppress(subprocess.TimeoutExpired):
+                        writer.wait(timeout=max(0, deadline - time.monotonic()))
+            output = [remote._read_text_tail(path, 1024) or '' for path in logs]
+            detail = f'stdout={output[0]!r} stderr={output[1]!r}'
+            for secret in [old, new, *(r['operation_id'] for r in peer.requests)]:
+                detail = detail.replace(secret, '<redacted>')
+            pytest.fail(f'connector pid={child.pid} exited with code {child.returncode}: {detail}', pytrace=False)
+
+        monkeypatch.setitem(_check_alive, child.pid, check_alive)
+        return child
+
+    monkeypatch.setattr(runtime, '_spawn_runtime_log_sink', start_sink)
+    monkeypatch.setattr(runtime, '_spawn_owned_process', start_child)
 
     class Peer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -149,10 +234,23 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
         peer.lines = tmp_path / (peer.active['metrics_url'].split(':')[-1] + '.lines')
         yield peer
     finally:
-        remote.stop_connector()
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
+        try:
+            remote.stop_connector()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+            for child in connectors:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)
+            for _, writer in sinks:
+                try:
+                    writer.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.wait(timeout=2)
+            connector_warden.settle()
         captured = capfd.readouterr()
         artifacts = [p.read_bytes() for p in tmp_path.rglob('*') if p.is_file() and not p.is_symlink()]
         artifacts.extend(s.encode() for s in (caplog.text, captured.out, captured.err, json.dumps(remote.status())))
@@ -335,11 +433,115 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
     assert get('active', '/digest').text == digest(live.new)
 
 
-def test_no_sealing_on_windows_even_with_a_moved_home(paired, monkeypatch):
+@pytest.fixture
+def disconnected(live, monkeypatch, request):
+    """A live child that cannot register. Advance only the monitor's awake clock."""
+    offset = 0
+    windows = getattr(request, 'param', False)
+    if windows:
+        import ctypes
+
+        def unbiased(pointer):
+            pointer._obj.value = (1000 + offset) * 10_000_000
+            return 1
+
+        monkeypatch.setattr(renew, 'sys', SimpleNamespace(platform='win32'))
+        kernel = SimpleNamespace(QueryUnbiasedInterruptTime=unbiased)
+        monkeypatch.setattr(ctypes, 'windll', SimpleNamespace(kernel32=kernel), raising=False)
+
+    def monotonic():
+        return 1000 + offset + (7200 if windows and offset else 0)  # includes a suspend on Windows
+
+    monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=monotonic))
+    live.lines.write_text('0')
+    sample = remote.tunnel_quality.scrape_metrics(live.active['metrics_url'])
+    assert not sample.ready and sample.registered_connections == 0
+
+    def tick(seconds, monitor=live.monitor):
+        nonlocal offset
+        offset = seconds
+        monitor.tick(V2Config.load(), live.active, sample)
+        if monitor.worker:
+            monitor.worker.join(4)
+            assert not monitor.worker.is_alive()
+
+    tick(0)
+    yield tick
+    live.monitor.close()
+
+
+@pytest.mark.parametrize('disconnected', [False, True], indirect=True, ids=['monotonic', 'windows-suspend'])
+def test_restored_home_gets_the_existing_notice_without_renewing(live, disconnected, monkeypatch):
+    from storage.lock import MigrationFileLock
+    before = paths.get_config_path().read_bytes()
+    free = []
+
+    def during_call():
+        assert not renew._path().exists() and not renew.lane_busy() and remote._RECOVERY_THREAD is None
+        with MigrationFileLock(renew._attempt_path(), timeout_seconds=0), binding_admission.admitted('pairing'), \
+                remote._connector_lifecycle(timeout=0, required=True):
+            free.append(True)
+
+    live.callback = during_call
+    live.responses.append('renewed_elsewhere')
+    live.monitor.last_tick -= 7200  # a closed lid is not time spent trying to connect
+    disconnected(179)
+    assert len(live.requests) == 0
+    disconnected(180)
+    assert renew.status(V2Config.load()) == {'renewal': 'refused', 'renewal_reason': 'renewed_elsewhere'}
+    assert free == [True] and len(live.requests) == 1 and live.requests[0]['step'] == 'done'
+    assert renew.UUID(live.requests[0]['connector_id']).version == 4
+    assert set(json.loads(renew._path().read_bytes())) == {'epoch', 'started_at', 'step'}
+    assert paths.get_config_path().read_bytes() == before and remote._read_pid() == live.pid
+    assert_no_courtesy_wait(monkeypatch)
+    disconnected(4000)
+    assert len(live.requests) == 1
+
+
+def test_outage_questions_leave_nothing_and_never_slow_a_normal_start(live, disconnected):
+    live.responses.extend(['renewal_closed', 'not_enabled', 'lost', 'unavailable', 'not_finished', 'finished'])
+    for i in range(6):
+        when = 180 + i * 3600
+        disconnected(when)
+        disconnected(when + 3599)
+        assert len(live.requests) == i + 1 and status() == 'none' and not renew._path().exists()
+    assert {r['step'] for r in live.requests} == {'done'} and len({r['operation_id'] for r in live.requests}) == 6
+    live.lines.write_text('1')
+    assert advance(live, 'not_enabled') == 86400 and live.requests[-1]['step'] == 'renew'
+
+
+def test_outage_rechecks_the_line_and_the_binding(live, disconnected, monkeypatch):
+    live.responses.extend(['renewed_elsewhere', 'renewed_elsewhere'])
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, 'service_restart_confirmed', lambda _: False)
+        disconnected(180)
+    live.lines.write_text('1')  # zero in the sample; already back by dispatch
+    disconnected(181)
+    assert not live.requests
+    live.lines.write_text('0')
+    live.callback = lambda: live.lines.write_text('1')  # connected while waiting for the reply
+    disconnected(182)
+    assert len(live.requests) == 1 and not renew._path().exists()
+    live.lines.write_text('0')
+    original = pairing_epoch(V2Config.load())
+
+    def replace():
+        system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+            {'sys.remote.vibe_cloud.default.instance_secret': 'other-binding'})
+
+    live.callback = replace
+    restarted = renew.Monitor()
+    disconnected(190, restarted)
+    disconnected(370, restarted)
+    assert len(live.requests) == 2 and pairing_epoch(V2Config.load()) != original
+    assert not renew._path().exists()
+
+
+def test_no_renewal_when_sealing_is_switched_off_even_with_a_moved_home(paired, monkeypatch):
     from tests.test_remote_system_credentials import seal
     config = seal(paired)
     monkeypatch.setattr(renew, 'ENABLED', True)
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', system._remote_access_moves_on('win32'))
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     monitor = renew.Monitor()
     monitor.tick(config, {}, SimpleNamespace(ready=True, registered_connections=4))
     assert monitor.worker is None and not renew._path().exists()
@@ -857,6 +1059,7 @@ def test_stored_token_survives_another_save_torn_settings_and_an_ordinary_start(
     generation = V2Config.load().remote_access.vibe_cloud.tunnel_token_generation
     saved = json.loads(paths.get_remote_binding_path().read_bytes())['remote_access']['vibe_cloud']
     assert saved['tunnel_token_generation'] == generation != cloud.tunnel_token_generation
+    good = paths.get_config_path().read_bytes()
     paths.get_config_path().write_bytes(b'{')
     assert V2Config.load().has_saved_binding
     assert remote.stop_connector()['ok']
@@ -866,6 +1069,29 @@ def test_stored_token_survives_another_save_torn_settings_and_an_ordinary_start(
     assert get('active', '/digest').text == digest(live.new)
     advance(live, 'renewal_closed')
     assert status() == 'renewed' and live.probes == 0
+
+    # Even offline after a reader-only restart and cleanup, our own completed
+    # renewal must never be mistaken for an operation from a restored copy.
+    terminal = renew._path().read_bytes()
+    paths.get_config_path().write_bytes(good)
+    assert remote.stop_connector()['ok']
+    with monkeypatch.context() as patch:
+        patch.setattr(renew, 'ENABLED', False)
+        assert remote.restore_connector()['ok']
+    system.SystemSecretStore().gc_unreferenced_envelopes(grace_seconds=0)
+    active = remote._state_connector('active')
+    (live.lines.parent / (active['metrics_url'].split(':')[-1] + '.lines')).write_text('0')
+    assert get('active', '/ready').status_code == 503
+    fresh = renew.Monitor()
+    count = len(live.requests)
+    live.responses.append('renewed_elsewhere')
+    for now in (1000, 1180, 5000):
+        monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=lambda: now))
+        fresh.tick(V2Config.load(), active, remote.tunnel_quality.scrape_metrics(active['metrics_url']))
+        if fresh.worker:
+            fresh.worker.join(4)
+            assert not fresh.worker.is_alive()
+    assert len(live.requests) == count and renew._path().read_bytes() == terminal
 
 
 def test_availability_recovery_starts_while_renew_waits_for_the_issuer(live, monkeypatch):

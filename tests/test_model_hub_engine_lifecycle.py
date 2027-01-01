@@ -621,7 +621,7 @@ def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_w
     monkeypatch.setattr(
         owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.ADOPT, "newer", target=listed, offered=listed),
     )
-    decision = owner.check(refresh=False)
+    decision = owner.check()
     assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
 
 
@@ -646,7 +646,7 @@ def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, pa
     owner.recover()
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and not owner.packaged_engine_is_due()
-    assert owner.check(refresh=False).target is fix
+    assert owner.check().target is fix
 
 
 @pytest.mark.parametrize("inspection_failure", ["provenance_unavailable", "binary_changed"])
@@ -956,7 +956,7 @@ def signed_candidate(owner, tmp_path, *, build=2, version="v8.0.63"):
         owner.manager, roots=signer.roots(), verifier=LocalVerifier(), fetch=lambda: envelope,
         avibe_version="3.2.6",
     )
-    decision = owner.check()
+    decision = owner.check(listed=owner.read_list())
     assert decision.action.value == "adopt"
     generation = owner.stage_decision(decision)
     return generation, signer, manifest, envelope
@@ -1078,7 +1078,7 @@ def test_failed_real_config_candidate_is_quarantined_before_healthy_rollback(tmp
     assert value["launch"]["generation"] == baseline["generation"]
     assert owner.running_release == baseline["generation"]["asset_release_tag"]
     assert owner.status()["state"] == "rolled_back"
-    assert owner.check(refresh=False).target is None
+    assert owner.check().target is None
 
 
 def test_explicit_disable_clears_pending_withdrawal_run_intent(tmp_path, monkeypatch):
@@ -1180,6 +1180,50 @@ def test_interrupted_activation_recovery_restores_explicit_run_intent_only(tmp_p
     assert value["interrupted"][candidate.asset_release_tag] == 1
     assert supervisor.running == (baseline["generation"] if run_intent else None)
     assert value["health"] == ("confirmed" if run_intent else "preflight_only")
+
+
+def _cut_off(owner, old, candidate, reason="package"):
+    """The machine went while this engine was being started after an update. Then Avibe starts again."""
+    value = owner.journal.load()
+    value["pending"] = {"id": "b" * 32, "old": old, "candidate": candidate, "run_intent": True, "reason": reason}
+    owner.journal.save(value)
+    owner.supervisor.running = None
+    owner.recover()
+    return owner.journal.load()
+
+
+def test_two_hard_ends_with_good_work_between_them_do_not_lock_the_only_engine(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    for _ in range(3):
+        value = _cut_off(owner, only, only)
+        assert value["active"] == only and value["blocked"] is None and not value["quarantine"]
+        assert supervisor.running == only and not value["interrupted"]
+
+
+def test_a_count_from_an_older_avibe_does_not_lock_an_engine_that_has_worked_since(tmp_path, monkeypatch):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    only = baseline["generation"]
+    value = owner.journal.load()
+    value["health"], value["interrupted"] = "confirmed", {only["asset_release_tag"]: 1}
+    owner.journal.save(value)
+    value = _cut_off(owner, only, only)
+    assert value["blocked"] is None and not value["quarantine"] and value["active"] == only
+    assert supervisor.running == only
+
+
+@pytest.mark.parametrize("worked_between", [True, False])
+def test_an_engine_that_is_cut_off_twice_in_a_row_is_left_alone(tmp_path, monkeypatch, worked_between):
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, _signer, _manifest, _envelope = signed_candidate(owner, tmp_path)
+    before, new = baseline["generation"], candidate.document()
+    assert _cut_off(owner, before, new, "update")["interrupted"] == {candidate.asset_release_tag: 1}
+    if worked_between:
+        owner.activate(candidate)
+        assert not owner.journal.load()["interrupted"]
+    value = _cut_off(owner, before, new, "update")
+    assert (candidate.asset_release_tag in value["quarantine"]) is not worked_between
+    assert supervisor.running == before and value["blocked"] is None
 
 
 @pytest.mark.parametrize("boundary", ["intent", "launch", "commit"])
@@ -1350,7 +1394,7 @@ def test_explicit_required_retry_cannot_clear_current_withdrawal_authority(tmp_p
     with pytest.raises(journal.JournalError, match="withdrawn"):
         owner.retry_required()
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
-    owner.check(refresh=False, retry=True)
+    owner.check(retry=True)
     assert owner.journal.load()["quarantine"] == {tag: "startup_failed"}
 
 
@@ -1455,7 +1499,7 @@ def test_settled_and_superseded_stage_roles_retire_and_content_addressed_archive
     # not a user authorization to ever execute this unqualified fixture.
     assert owner.manager.clean(keep_previous=0)["ok"]
     assert Path(obsolete["path"]).exists()
-    owner.check(refresh=False)
+    owner.check()
     assert owner.journal.load()["staged"] == []
     # First pass removes the unused install, but a young archive retains its
     # provenance so the later pass can reclaim its content-addressed filename.
@@ -1784,3 +1828,39 @@ async def test_a_key_is_taken_while_the_first_engine_is_still_being_fetched(tmp_
         let_go.set()
         await asyncio.gather(demand, return_exceptions=True)
         await runner.cleanup()
+
+
+def test_a_newer_engine_is_fetched_first_and_taken_without_a_net(tmp_path, monkeypatch):
+    """Taking it happens under the lock every request needs, so nothing there may ask the net."""
+    import shutil
+
+    from core import managed_runtime
+
+    owner, _supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    candidate, *_ = signed_candidate(owner, tmp_path)
+    shutil.rmtree(candidate.install_dir)
+    [cached] = (owner.manager.runtime_dir / "downloads").glob(f"{candidate.archive_sha256}-*")
+    archive = cached.read_bytes()
+    cached.unlink()
+    asked = []
+
+    def arrives(url, path, **_kwargs):
+        asked.append(url)
+        path.write_bytes(archive)
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", arrives)
+    decision = owner.check()
+    owner.fetch(decision)
+    assert len(asked) == 1 and cached.is_file()
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", lambda *_args, **_kwargs: pytest.fail("the net was asked"))
+    assert owner.stage_decision(decision).asset_release_tag == candidate.asset_release_tag
+    cached.unlink()
+    owner.fetch(decision)  # It is installed already.
+
+    def no_net(*_args, **_kwargs):
+        raise OSError("no net")
+
+    shutil.rmtree(candidate.install_dir)
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", no_net)
+    with pytest.raises(JournalError, match="archive_download_failed"):
+        owner.fetch(decision)

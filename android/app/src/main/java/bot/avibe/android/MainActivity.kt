@@ -62,7 +62,7 @@ open class MainActivity : Activity() {
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
     private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
     private val webViewSupportNoticeKey by lazy {
-        webViewNoticeKey(runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+        webViewNoticeKey(webViewUserAgent())
     }
     private val initialPageColor get() = getColor(R.color.page_background)
 
@@ -117,6 +117,11 @@ open class MainActivity : Activity() {
             return
         }
         webFeatures = AccountWebViewFeatures(forceCompatibility())
+        // Asking for the version starts Chromium, so only the process that needs it anyway asks. WebViews with profiles are newer.
+        if (isolatedProcess && webViewCannotSignIn(webViewUserAgent())) {
+            showAccountUnavailable()
+            return
+        }
         if (!directFixture && !isolatedProcess) {
             if (!prepareLauncherStorage()) {
                 showAccountUnavailable()
@@ -409,6 +414,8 @@ open class MainActivity : Activity() {
         startActivityForResult(activity, COMPATIBILITY_ACTIVITY)
     }
 
+    private fun webViewUserAgent() = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
+
     private fun showAccountUnavailable() {
         screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
     }
@@ -515,6 +522,11 @@ open class MainActivity : Activity() {
         val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
         val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
         val avatar = if (compatibilityChrome) compatibilityAvatar(selected?.accountInitial) else null
+        var brandHeaderVisible = false
+        var webAccountActionAvailable = false
+        fun updateCompatibilityAvatar() {
+            avatar?.visibility = if (brandHeaderVisible && !webAccountActionAvailable) View.VISIBLE else View.GONE
+        }
         val accountBar = selected?.takeUnless { compatibilityChrome }?.let {
             LinearLayout(this).apply {
                 addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
@@ -543,10 +555,17 @@ open class MainActivity : Activity() {
             disableLocalNotifications = ::disableLocalNotifications,
             profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
-            setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
+            setAccountActionAvailable = { available ->
+                accountBar?.visibility = if (available) View.GONE else View.VISIBLE
+                webAccountActionAvailable = available
+                updateCompatibilityAvatar()
+            },
             instanceName = selected?.name,
             loading = loading,
-            onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            onBrandHeader = { visible ->
+                brandHeaderVisible = visible
+                updateCompatibilityAvatar()
+            },
             onDirectNavigation = { eligible ->
                 if (!eligible) directRuntime?.authenticationEnded()
                 else if (isForeground && onboarding == null) directRuntime?.foreground()

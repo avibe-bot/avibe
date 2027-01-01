@@ -43,8 +43,8 @@ TEXT = {
     "again": (
         "The saved binding of this computer is damaged or missing. If its Avibe still exists on\n"
         "avibe.bot, you get it back by signing in with the account that owns it. The address, who\n"
-        "can open it, the workspace and the chats stay. Phones and browsers have to sign in once\n"
-        "more.\n"
+        "can open it, the workspace and the chats stay. Phones and browsers may have to sign in\n"
+        "once more.\n"
         "\n"
         "You will get a link. Open it on any device and sign in. Then come back here: this\n"
         "terminal shows the account and the address and asks you to confirm.\n"
@@ -56,7 +56,7 @@ TEXT = {
         "If you only wanted to look, press Enter.\n"
         "Sign in again if you suspect that somebody changed this computer's remote access: the\n"
         "old sign-in of this computer then stops working. The address, who can open it, the\n"
-        "workspace and the chats stay. Phones and browsers have to sign in once more."
+        "workspace and the chats stay. Phones and browsers may have to sign in once more."
     ),
     "held_unanswered": (
         "The last sign-in on this computer was cut off before it finished, so its address may\n"
@@ -74,6 +74,7 @@ TEXT = {
     ),
     "starting": "Starting Avibe on this computer.",
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "ready_soon": "On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
     "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
     "moved_perhaps": (
@@ -285,5 +286,5 @@ def say_standing(host: str, email: str, *, started: bool) -> int:
     if closed := remote_rebind.what_keeps_it_closed():
         print(remote_rebind.TEXT[closed], file=sys.stderr)
         return 1
-    print(TEXT["ready"].format(host=host, email=email))
+    print(TEXT["ready" if remote_rebind.until_it_opens() else "ready_soon"].format(host=host, email=email))
     return 0

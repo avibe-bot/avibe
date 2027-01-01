@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import logging
@@ -481,15 +482,25 @@ def signal_orphan(target: dict, sig: int) -> bool:
         if sys.platform == "win32":
             return _terminate_process_windows(pid, timeout=0.2, verify=verified)
         if sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-            fd = os.pidfd_open(pid)
             try:
-                if not verified():
+                fd = os.pidfd_open(pid)
+            except OSError as exc:
+                if exc.errno != errno.ENOSYS:
                     return False
-                signal.pidfd_send_signal(fd, sig)
-            finally:
-                os.close(fd)
-            return True
-        if sys.platform in ("darwin", "linux") and verified():  # Also Linux Python builds without pidfd support.
+            else:
+                try:
+                    if not verified():
+                        return False
+                    try:
+                        signal.pidfd_send_signal(fd, sig)
+                        return True
+                    except OSError as exc:
+                        if exc.errno != errno.ENOSYS:
+                            return False
+                finally:
+                    os.close(fd)
+        # Python or the running kernel lacks pidfd support. Recheck even if we just held a pidfd.
+        if sys.platform in ("darwin", "linux") and verified():
             os.kill(pid, sig)
             return True
     except (psutil.Error, OSError, OverflowError, ValueError):

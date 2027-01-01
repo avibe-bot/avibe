@@ -491,8 +491,180 @@ extension DirectIrohMemory {
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
-            fault: { DirectDialFaults.shared.record($0, from: $1) }
+            fault: { DirectDialFaults.shared.record($0, from: $1) },
+            returned: { DirectMemoryReturns.shared.record($0) }
         )
+    }
+}
+
+// MARK: - What a return from memory consisted of
+
+/// One return on a path from memory, in milliseconds from its dial: the
+/// public name's question asked and answered, the dial through, the first
+/// carrying (-1 where that did not happen), and on whose word the path
+/// began to carry. Carried by the next answered rendezvous request
+/// (`memory_returns`): numbers and one fixed word, no address, key or time
+/// of day.
+struct DirectMemoryReturn: Equatable, Sendable {
+    enum Word: String, Sendable {
+        /// The public name's own yes.
+        case yes
+        /// A rendezvous answer that named the held endpoint.
+        case answer
+        /// Neither yet: the path began to carry reads ahead of the yes.
+        case ahead
+    }
+
+    let askedMs: Int
+    let answeredMs: Int
+    let dialledMs: Int
+    let carriedMs: Int
+    let word: Word
+
+    private static func bounded(_ value: Int) -> Int {
+        min(max(value, -1), 600_000)
+    }
+
+    var json: String {
+        "{\"asked_ms\":\(Self.bounded(askedMs)),\"answered_ms\":\(Self.bounded(answeredMs)),"
+            + "\"dialled_ms\":\(Self.bounded(dialledMs)),\"carried_ms\":\(Self.bounded(carriedMs)),"
+            + "\"word\":\"\(word.rawValue)\"}"
+    }
+}
+
+/// The returns from memory not yet carried to the instance: the newest
+/// eight of this life of the App.
+final class DirectMemoryReturns: @unchecked Sendable {
+    static let shared = DirectMemoryReturns()
+    /// The most rows a request carries (the instance's bound).
+    static let limit = 8
+
+    private let lock = NSLock()
+    private var rows: [DirectMemoryReturn] = []
+
+    func record(_ row: DirectMemoryReturn) {
+        lock.withLock {
+            rows.append(row)
+            if rows.count > Self.limit {
+                rows.removeFirst(rows.count - Self.limit)
+            }
+        }
+    }
+
+    var pending: [DirectMemoryReturn] {
+        lock.withLock { rows }
+    }
+
+    /// A request that carried `carried` was answered. Rows recorded while
+    /// it was on its way stay for the next one.
+    func answered(_ carried: [DirectMemoryReturn]) {
+        lock.withLock {
+            for row in carried {
+                if let index = rows.firstIndex(of: row) {
+                    rows.remove(at: index)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Reading ahead of the yes
+
+/// The window in which a path from memory may carry the page's reads before
+/// the instance has said yes for its endpoint in this stay
+/// (docs/plans/remote-direct-rendezvous.md, "Reading ahead of the yes").
+///
+/// This is the rule alone: no timer, no transport, nothing stored. It lives
+/// as long as the App's process and is told what happened and when, on a
+/// clock that goes on while the phone sleeps and that nobody sets. One for
+/// each selection.
+struct DirectReadAhead: Sendable {
+    /// A yes of the public name older than this opens no window.
+    static let windowMs: Int64 = 600_000
+    /// A path that stands later than this after the return waits for the
+    /// yes as before: the page is no longer holding its first requests.
+    static let standMs: Int64 = 300
+    /// Reading without a yes ends after this, and the path is closed.
+    static let owedMs: Int64 = 3_000
+
+    /// Milliseconds on a clock that goes on while the phone sleeps.
+    static let continuousNow: @Sendable () -> Int64 = {
+        Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000)
+    }
+
+    /// The endpoint whose path carried, on its yes, when the stay before
+    /// ended.
+    private var carried: DirectEndpointID?
+    /// The public name's own last yes, and when.
+    private var lastYes: (endpoint: DirectEndpointID, at: Int64)?
+    /// The endpoint a path reads ahead to now, and since when.
+    private var owed: (endpoint: DirectEndpointID, since: Int64)?
+
+    /// Whether a path carries reads now with its yes still owed.
+    var isOwed: Bool {
+        owed != nil
+    }
+
+    /// The public name's own yes for `endpoint`. True when it ended a
+    /// reading ahead: the path carries everything from now on.
+    mutating func yes(_ endpoint: DirectEndpointID, now: Int64) -> Bool {
+        lastYes = (endpoint, now)
+        guard owed?.endpoint == endpoint else {
+            return false
+        }
+        owed = nil
+        return true
+    }
+
+    /// A no, a sign-in that is asked for, stores that are not clean: there
+    /// is no window until a path has carried on a yes again. A path that
+    /// reads ahead now is not ended by this: whoever forgets closes it, or
+    /// it ends in its own time.
+    mutating func forget() {
+        carried = nil
+        lastYes = nil
+    }
+
+    /// The stay ended. `carrying` is the endpoint of the path that carried
+    /// on a yes of this stay, or nil: one that was still read ahead of its
+    /// yes, or none at all, opens no window at the next return.
+    mutating func stayEnded(carrying: DirectEndpointID?) {
+        carried = owed == nil ? carrying : nil
+        owed = nil
+    }
+
+    /// Whether a path to `endpoint` that stands `sinceReturn` milliseconds
+    /// after the return may begin to carry reads before its yes.
+    func mayBegin(_ endpoint: DirectEndpointID, now: Int64, sinceReturn: Int64) -> Bool {
+        guard
+            owed == nil, carried == endpoint,
+            let lastYes, lastYes.endpoint == endpoint,
+            now >= lastYes.at, now - lastYes.at < Self.windowMs,
+            sinceReturn >= 0, sinceReturn <= Self.standMs
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// The path to `endpoint` begins to carry reads. Once in a stay: the
+    /// chain is used up until a yes has come.
+    mutating func began(_ endpoint: DirectEndpointID, now: Int64) {
+        carried = nil
+        owed = (endpoint, now)
+    }
+
+    /// Whether the reading ahead has lasted its time without a yes.
+    func isOver(now: Int64) -> Bool {
+        guard let owed else {
+            return false
+        }
+        return now < owed.since || now - owed.since >= Self.owedMs
+    }
+
+    /// The path that read ahead was closed without a yes.
+    mutating func ended() {
+        owed = nil
     }
 }
 

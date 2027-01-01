@@ -32,7 +32,7 @@ from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.agent_core.ai.wire_json import utf8
-from core.read_attribution import track_read_op
+from core.read_attribution import outside_read_family, track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
@@ -315,6 +315,7 @@ def _one(conn: Connection, query: Select[Any]) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+@outside_read_family("turn_get")
 def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
 
@@ -338,10 +339,12 @@ def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence:
     return saved
 
 
+@outside_read_family("delivery_get")
 def get_delivery(conn: Connection, delivery_id: str) -> dict[str, Any] | None:
     return _one(conn, select(message_deliveries).where(message_deliveries.c.id == delivery_id))
 
 
+@outside_read_family("delivery_get")
 def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] | None:
     return _one(
         conn,
@@ -632,6 +635,7 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+@outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     return _one(
         conn,
@@ -967,6 +971,7 @@ def for_the_agent_alone(row: Mapping[str, Any]) -> bool:
     return str(row["dedupe_key"] or "").startswith("closing_net:")
 
 
+@outside_read_family("queue_list")
 def count_queued(conn: Connection, session_id: str) -> int:
     """Count the operational queue without sorting or loading Delivery snapshots."""
     # delivery_payload always returns a dict, even for missing or invalid JSON.
@@ -1013,6 +1018,7 @@ def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
     return False
 
 
+@outside_read_family("queue_list")
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -2424,6 +2430,15 @@ def _insert_message(
         raise RuntimeError("Delivery Message identity collided with different content")
 
 
+def initial_as_written(conn: Connection, turn_id: str) -> dict[str, Any]:
+    """A claimed Turn's input as its Message will have it. Acceptance merges some lines and says others in the system's name."""
+    return _merged_initial_snapshot([dict(row) for row in conn.execute(
+        select(message_deliveries)
+        .where(message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "initial")
+        .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)
+    ).mappings()])
+
+
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     snapshots = [_verified_snapshot(delivery) for delivery in deliveries]
     if continues_context(deliveries[0]):
@@ -3827,13 +3842,17 @@ def _continuation_snapshot(snapshot):
                             text=TURN_CARRY_LINES['continue'], metadata=kept)
 
 
-def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str, Any]]:
-    """Only the actual FIFO head may collect the same failed Turn's still waiting letters."""
+def continuation_batch(
+    conn: Connection, head: dict[str, Any], *, held_for: tuple[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Only the actual FIFO head may collect the same failed Turn's still waiting letters. ``held_for``: a route that was
+    out. What waits for it is no part of the FIFO, and its owner starts it."""
     origin = turn_carry(head) or {}
     if not origin.get('context_input') or head['state'] != 'queued':
         return []
     sid = head['session_id']
-    prefix = claimable_fifo_prefix(conn, sid)
+    prefix = claimable_fifo_prefix(conn, sid) if held_for is None else [
+        delivery_payload(row) for row in outage_holds(conn, held_for) if row['session_id'] == sid]
     if not prefix or prefix[0]['id'] != head['id']:
         return []
     group = []
@@ -3873,9 +3892,7 @@ def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str,
     return group
 
 
-def _carry_context(conn, turn, row, prior, snapshot, metadata):
-    if continues_context(row):
-        return prior.get('context_input')
+def _carry_context(conn, turn, row, snapshot, metadata):
     spec = _json_object(metadata.get('scheduled_provenance')).get('platform_specific') or {}
     if (turn['backend'] != 'vibey' or snapshot.get('platform') != 'avibe' or not row.get('message_id')
             or not isinstance(spec, dict) or spec.get('im_origin') or spec.get('source_kind') == 'harness_failure_report'
@@ -4080,8 +4097,9 @@ def carry_accepted_inputs(
             # Consecutive provider failures only: a Stop or other carry starts no count.
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             metadata = _json_object(snapshot.get("metadata_json"))
-            retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
-                        if ordinary and run_ids and depth <= 3 else None)
+            # What went on once as "go on" has been worked on. Whatever fails next, and however often, its text is not sent again.
+            retained = prior.get('context_input') if continues_context(row) else (
+                _carry_context(conn, turn, row, snapshot, metadata) if ordinary and run_ids and depth <= 3 else None)
             # Keep the request with the response it preceded, even on a real
             # replay. A shared continuation fact is never the original request.
             keep_request = False
