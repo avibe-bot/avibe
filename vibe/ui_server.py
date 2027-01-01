@@ -12615,6 +12615,7 @@ def _cloud_token_response(result: dict[str, Any]):
 def remote_access_logout():
     from storage import device_proofs
     from vibe import remote_access
+    from vibe.account_session_revoke import credential_scope
 
     config = _load_remote_access_config()
     # Desktop can retire an obsolete path without the user signing out.
@@ -12643,10 +12644,12 @@ def remote_access_logout():
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
+        # Asked for by the person in the page: who opens this browser next is not in with one press. An app
+        # that only ends its own session here says nothing of the account.
+        account = not keep and body.get("account") is True
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
-            # Asked for by the person in the page: who opens this browser next is not in with one press. An app
-            # that only ends its own session here says nothing of the account.
-            identity, logout=not keep, account=not keep and body.get("account") is True, proof=proof,
+            identity, logout=not keep, account=account, proof=proof,
+            proof_generation=credential_scope(config)[1] if account else None,
         )
     elif proof:
         device_proofs.forget_cookie(proof)

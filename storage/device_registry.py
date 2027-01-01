@@ -704,7 +704,8 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, account=False, proof=None, binding=None, subject=None):
+def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, account=False, proof=None, binding=None, subject=None,
+                     proof_generation=None):
     """Revoke one live registered session row; return ``(pending_health_cleanup, revoked)``.
 
     ``account``: the avibe.bot sign-in it was made with ends as well, where it is known (only the owner's ever is)."""
@@ -740,7 +741,7 @@ def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, account=False, pro
     from storage.models import device_session_extensions as ext
     if account:
         from storage.device_account_signout import end_with
-        end_with(conn, sid, now)
+        end_with(conn, sid, now, proof_generation)
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
     conn.execute(sessions.delete().where(sessions.c.session_id == sid))

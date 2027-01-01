@@ -572,6 +572,24 @@ def test_signing_out_in_the_page_ends_this_browsers_sign_in_at_avibe_bot_too(ins
     assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait" if switch == "on" else "/inbox")
 
 
+@pytest.mark.parametrize(("proof", "asked"), [(None, "nothing"), ("renewed", "pending")])
+def test_a_refusal_of_this_computers_old_proof_does_not_keep_the_sign_in_at_avibe_bot(install, monkeypatch, proof, asked):
+    """Out here in any case. avibe.bot is asked with the proof this computer has now, whatever it said to the one before."""
+    from storage.models import remote_account_pairings as gates, remote_account_revocations as asked_to_end
+    from vibe import account_session_revoke
+
+    epoch, _ = account_session_revoke.credential_scope(install)
+    monkeypatch.setattr(account_session_revoke, "verified_reference", lambda _claims: f"asr1_{'a' * 43}")
+    monkeypatch.setattr(account_session_revoke, "credential_scope", lambda *_, **__: (epoch, proof))
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(gates.insert().values(epoch=epoch, refused=1, blocked_until=0))
+    left = browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True})
+    assert left.get_json()["ok"] is True and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    assert ([row["status"] for row in rows(asked_to_end)] or ["nothing"]) == [asked]
+
+
 @pytest.mark.parametrize(("ended", "again"), [("accepted", False), ("refused", False), ("unconfirmed", True)])
 def test_a_second_browser_with_the_same_sign_in_leaves_no_work_that_never_ends(install, monkeypatch, ended, again):
     """Once avibe.bot has ended the sign-in, the other session made with it knows nothing more to ask for."""
