@@ -29,9 +29,9 @@ _HANDOVER_SECONDS = 15.0
 class HandoverFailed(RuntimeError):
     """An admitted launch failed before its caller could take ownership."""
 
-    def __init__(self, *, launcher_failed: bool = False) -> None:
+    def __init__(self, *, failure: str | None = None) -> None:
         super().__init__('connector_handover_failed')
-        self.launcher_failed = launcher_failed
+        self.failure = failure
 
 
 # A missing or broken launcher cannot be its own fallback. Keep the same two
@@ -94,6 +94,8 @@ def _attempts() -> tuple[Path, list] | None:
 
 def failures(reason: str | None = None) -> str | None:
     """Under the lifecycle lock: charge one finished primary, never a sample or spare."""
+    from vibe import remote_access as remote
+
     attempt = _attempts()
     if not attempt:
         return None
@@ -107,6 +109,10 @@ def failures(reason: str | None = None) -> str | None:
     count = data.get('count')
     if type(count) is not int or not 0 <= count <= 3:
         count = 0
+    # An exit during boot can precede network configuration. Only use local
+    # interface facts here, never a DNS lookup or a dial under the lock.
+    if (reason or data.get('reason')) == 'registration' and not remote.network_interfaces(require_up=True)['interfaces']:
+        return None
     if reason:
         count = min(count + 1, 3)
         runtime.write_json(path, {'request': key, 'count': count, 'reason': reason})
@@ -198,7 +204,8 @@ def spawn_macos(
     withdraw: Callable[[int], None], fallback: str | None = None,
 ) -> int:
     """Hold the child at the exec boundary until the parent has admitted this launch."""
-    failed = reaped = False
+    failure = None
+    reaped = False
 
     def discarded(pid):
         nonlocal reaped
@@ -222,15 +229,15 @@ def spawn_macos(
             deadline = time.monotonic() + _HANDOVER_SECONDS
 
             def hand_over(process):
-                nonlocal failed
+                nonlocal failure
                 child.close()
                 try:
                     answer = _receive(result, deadline)
                 except TimeoutError:
-                    failed = True
+                    failure = 'launcher'
                     raise
                 if answer != b'A' and (require_policy or answer != b'U'):
-                    failed = True
+                    failure = 'launcher'
                     raise RuntimeError
                 if answer == b'U' and not first_use():
                     raise RuntimeError
@@ -263,9 +270,10 @@ def spawn_macos(
                             break
                         return
                     time.sleep(min(0.02, max(0., deadline - time.monotonic())))
-                # An actual exit before handover is a failed launch. A live
-                # process whose identity we cannot verify is not.
-                failed = process.poll() is not None
+                # After G, stock can already have exited during discovery.
+                # An unverifiable live process is never a failed registration.
+                if process.poll() is not None:
+                    failure = 'registration'
                 raise RuntimeError
 
             return runtime._spawn_owned_process(
@@ -273,9 +281,8 @@ def spawn_macos(
                 withdraw=discarded,
             ).pid
     except Exception:
-        # Only an actual launcher failure followed by confirmed reap and
-        # withdrawal is a strike. Publication and identity errors never are.
-        raise HandoverFailed(launcher_failed=failed and reaped and not fallback) from None
+        # Publication and identity errors never count, nor does a failed reap.
+        raise HandoverFailed(failure=failure if reaped and not fallback else None) from None
 
 
 def _observe(record: dict, ui_port: int) -> str:
@@ -327,7 +334,7 @@ def needs_registration(record: dict) -> bool:
 
 
 def registration(record: dict, *, slot: str = 'active') -> bool | None:
-    """Confirm the recorded launch's own /ready, not a cached quality sample."""
+    """Remember any proven success, but return only current /ready availability."""
     from vibe import remote_access as remote
 
     receipt = record.get('network_policy')
@@ -346,17 +353,18 @@ def registration(record: dict, *, slot: str = 'active') -> bool | None:
     try:
         if not owns_listener():
             return None
-        connected = remote.tunnel_renewal._serving(record)
-        if not connected:
+        serving = remote.tunnel_renewal._serving(record)
+        ever_registered = serving
+        if not serving:
             # The first registration can come and go between two /ready
             # samples. Stock increments this counter after a successful RPC.
             metrics = remote.tunnel_renewal._metrics(record, '/metrics')
             success = re.search(rb'^cloudflared_tunnel_tunnel_register_success(?:_total)?'
                                 rb'\{rpcName="registerConnection"\} ([0-9.eE+]+)$', metrics, re.M)
-            connected = bool(success and float(success[1]) >= 1)
+            ever_registered = bool(success and float(success[1]) >= 1)
         if not owns_listener():
             return None
-        if not connected:
+        if not ever_registered:
             return False
         pair = _pair(record)
     except Exception:
@@ -367,7 +375,7 @@ def registration(record: dict, *, slot: str = 'active') -> bool | None:
         _unwritten.discard(path)
     except OSError:
         _unwritten.add(path)
-    return True
+    return serving
 
 
 def candidate_requires_policy(state: dict | None, pid: int | None, ui_port: int) -> bool:

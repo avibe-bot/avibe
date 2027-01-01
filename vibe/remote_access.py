@@ -826,9 +826,9 @@ def _spawn_connector(
             try:
                 return launch(confined=True)
             except connector_policy.HandoverFailed as error:
-                if require_policy or not error.launcher_failed or binding_cut.held() or connector_start_denial(config):
+                if require_policy or not error.failure or binding_cut.held() or connector_start_denial(config):
                     raise
-                reason = connector_policy.failures('launcher')
+                reason = connector_policy.failures(error.failure)
                 if not reason:
                     raise
         # The old child must be gone and admission must still hold. Never
@@ -1750,8 +1750,8 @@ def _discard_exited_connector_records(pid: int) -> None:
         return
 
 
-def network_interfaces() -> dict[str, Any]:
-    """Return live, non-loopback source addresses that cloudflared can bind."""
+def network_interfaces(*, require_up: bool = False) -> dict[str, Any]:
+    """Return source addresses; recovery requires positive link status too."""
 
     try:
         stats = psutil.net_if_stats()
@@ -1762,7 +1762,7 @@ def network_interfaces() -> dict[str, Any]:
     interfaces: list[dict[str, Any]] = []
     for name, addresses in interface_addresses.items():
         interface_stats = stats.get(name)
-        if interface_stats is not None and not interface_stats.isup:
+        if (interface_stats is None and require_up) or (interface_stats is not None and not interface_stats.isup):
             continue
         for address in addresses:
             if address.family not in {socket.AF_INET, socket.AF_INET6}:
@@ -5110,6 +5110,7 @@ def _retry_unregistered_connector(active: dict) -> bool:
                 process = psutil.Process(pid)
                 if (connector_policy.registration(active) is not False or not connector_policy.first_use()
                         or binding_cut.held() or binding_health.connector_start_denial(config)
+                        or not network_interfaces(require_up=True)['interfaces']
                         or not runtime.stop_pid(pid, timeout=8, process=process)):
                     return False
                 if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
@@ -6161,8 +6162,8 @@ def _start(
                 )
             )
             active = _state_connector('active') or {}
-            registered = connector_policy.registration(active) if active.get('pid') == pid else None
-            if preferred_needs_fallback and registered is not True:
+            serving_now = connector_policy.registration(active) if active.get('pid') == pid else None
+            if preferred_needs_fallback and serving_now is not True:
                 preferred_state = _cloudflared_pid_state(pid)
                 if preferred_state == "unknown":
                     _report_runtime_status_async(

@@ -236,6 +236,10 @@ def launch(serving, monkeypatch):
     monkeypatch.setattr(connector_policy, 'platform', 'darwin')
     monkeypatch.setattr('platform.mac_ver', lambda: ('26.6.2', (), 'arm64'))
     monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *args: b'{}')
+    monkeypatch.setattr(remote.psutil, 'net_if_stats', lambda: {'test0': SimpleNamespace(isup=True)})
+    monkeypatch.setattr(remote.psutil, 'net_if_addrs', lambda: {
+        'test0': [SimpleNamespace(family=remote.socket.AF_INET, address='192.0.2.10')],
+    })
     monkeypatch.setenv('UNRELATED_PARENT_VALUE', 'not-for-the-connector')
     serving.config.remote_access.vibe_cloud.tunnel_token = 'synthetic-child-only'
     serving.config.remote_access.vibe_cloud.edge_ip_version = '4'
@@ -469,7 +473,8 @@ def test_only_a_live_confined_registration_counts(serving, launch, monkeypatch, 
     assert not (paths.get_state_dir() / 'connector-macos-26.6.2.json').exists()
 
 
-@pytest.mark.parametrize('mode', ['three', 'recover', 'unknown', 'late_success', 'busy', 'denied', 'cut', 'not_stopped'])
+@pytest.mark.parametrize('mode', ['three', 'recover', 'unknown', 'late_success', 'busy', 'denied', 'cut', 'not_stopped',
+                                  'offline', 'unknown_link'])
 def test_unregistered_managed_start_retries_only_its_own_empty_generations(serving, launch, monkeypatch, mode):
     remote._pid_path().unlink()
     remote._state_path().unlink()
@@ -509,6 +514,10 @@ def test_unregistered_managed_start_retries_only_its_own_empty_generations(servi
         monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
     elif mode == 'cut':
         monkeypatch.setattr('vibe.binding_cut.held', lambda: True)
+    elif mode == 'offline':
+        monkeypatch.setattr(remote.psutil, 'net_if_stats', lambda: {'test0': SimpleNamespace(isup=False)})
+    elif mode == 'unknown_link':
+        monkeypatch.setattr(remote.psutil, 'net_if_stats', lambda: {})
     monkeypatch.setattr(remote, 'RECOVERY_READY_TIMEOUT_SECONDS', 0)
     for _ in range(4):
         remote._retry_unregistered_connector(remote._state_connector('active'))
@@ -528,16 +537,35 @@ def test_unregistered_managed_start_retries_only_its_own_empty_generations(servi
         assert remote.status(serving.config)['network_policy']['state'] == 'applied'
 
 
-def test_a_registration_between_samples_is_not_a_failed_first_use(serving, launch, monkeypatch):
+@pytest.mark.parametrize('still_serving', [False, True])
+def test_preferred_transport_requires_current_registration_but_remembers_past_success(
+    serving, launch, monkeypatch, still_serving,
+):
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: False)
+    monkeypatch.setattr(remote, '_set_preferred_protocol', lambda *a: None)
+
+    def retire(pid, timeout):
+        assert pid == 42
+        serving.live.pop(pid)
+        launch.pid = 43
+        return True
+
     def metrics(record, path):
         if path == '/ready':
+            if still_serving:
+                return b'{"status":200,"readyConnections":1}'
             return b'{"status":503,"readyConnections":0}'
         assert path == '/metrics'
         return b'cloudflared_tunnel_tunnel_register_success{rpcName="registerConnection"} 1\n'
 
     monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
-    assert connector_policy.registration(serving.state['active']) is True
+    monkeypatch.setattr(runtime, 'stop_pid', retire)
+    result = remote.start(serving.config)
     assert not connector_policy.first_use()
+    assert result['ok'] and result['network_policy']['state'] == 'applied'
+    assert launch.attempts == (['quic'] if still_serving else ['quic', 'auto'])
 
 
 @pytest.mark.parametrize('phase', ['before_exec_observed', 'after_handover'])
@@ -546,6 +574,27 @@ def test_dead_first_launch_counts_once_even_when_status_cleans_up(serving, launc
     remote._state_path().unlink()
     monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
     monkeypatch.setattr(remote.time, 'sleep', lambda _: None)
+    # A cold boot can see only loopback and link-local addresses for many
+    # consecutive starts. Even an exit just after exec can be a DNS failure.
+    with monkeypatch.context() as offline:
+        offline.setattr(remote.psutil, 'net_if_addrs', lambda: {'test0': [
+            SimpleNamespace(family=remote.socket.AF_INET, address='127.0.0.1'),
+            SimpleNamespace(family=remote.socket.AF_INET, address='169.254.1.2'),
+            SimpleNamespace(family=remote.socket.AF_INET6, address='fe80::2%test0'),
+        ]})
+        for pid in range(50, 60):
+            launch.pid = pid
+            launch.defect = 'exited' if phase == 'before_exec_observed' else None
+            result = remote.start(serving.config)
+            if phase == 'after_handover':
+                assert result['ok'] and result['network_policy']['state'] == 'applied'
+                serving.live.pop(pid)
+                assert not remote.status(serving.config)['running']
+            else:
+                assert not result['ok']
+        assert not (paths.get_runtime_dir() / 'connector-first-start.json').exists()
+    assert launch.attempts == ['auto'] * 10
+    launch.attempts.clear()
     for pid in (42, 43, 44):
         launch.pid = pid
         launch.defect = 'exited' if phase == 'before_exec_observed' else None
@@ -556,9 +605,14 @@ def test_dead_first_launch_counts_once_even_when_status_cleans_up(serving, launc
             for _ in range(2):
                 assert not remote.status(serving.config)['running']
     if phase == 'after_handover':
+        # Even a previously earned registration fallback is not used offline.
+        with monkeypatch.context() as offline:
+            offline.setattr(remote.psutil, 'net_if_stats', lambda: {})
+            assert connector_policy.failures() is None
         launch.pid = 45
         result = remote.start(serving.config)
     assert result['ok'] and result['network_policy']['state'] == 'unprotected'
+    assert result['network_policy']['reason'] == 'registration'
     assert launch.attempts == ['auto'] * 4
 
 
@@ -602,6 +656,8 @@ def test_only_three_reaped_launcher_failures_can_start_without_the_script(servin
     remote._state_path().unlink()
     launch.reply = b'?' if fault == 'malformed' else b''
     launch.defect = fault
+    # This failure precedes stock execution and is independent of the link.
+    monkeypatch.setattr(remote.psutil, 'net_if_addrs', lambda: {})
     monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .08)
     monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
     for _ in range(2):
