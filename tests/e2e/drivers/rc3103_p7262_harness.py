@@ -196,9 +196,10 @@ class P7262Standin:
                     cmd = "vibe vault access P7262_ACCESS_KEY --reason 'P7262 real access approval'"
                     self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
                     return
-                # When child wakes after secret is provided/approved, emit a clear continuation marker via vibe send!
+                # When child wakes after secret is provided/approved, speak via vibe send "$AVIBE_SESSION_ID" so messages table records P7262_CHILD_CONTINUED!
                 if "P7262_SECRET_ONE" in last_user or "P7262_SECRET_TWO" in last_user or "P7262_ACCESS_KEY" in last_user:
-                    self._emit_text(f"msg_7262_{seq}", model, f"P7262_CHILD_CONTINUED::{seq}", stream)
+                    cmd = f"printf '%s' 'P7262_CHILD_CONTINUED::{seq}' | vibe send \"$AVIBE_SESSION_ID\""
+                    self._emit_bash(f"msg_7262_{seq}", model, f"toolu_7262_{seq}", cmd, stream)
                     return
                 self._emit_text(f"msg_7262_{seq}", model, f"P7262_ACK::{seq}", stream)
 
