@@ -532,12 +532,18 @@ def test_an_older_word_of_the_root_never_replaces_a_newer_one(master, tmp_path):
         publisher.publish(tmp_path, mirror=bucket, keys_raw=Key("root-2026").seal("keys", {"version": 3, "keys": []}))
 
 
-def test_the_root_signs_a_digest_and_the_statement_is_checked_before_it_is_written(master, tmp_path, monkeypatch, capsys):
+def test_the_root_signs_the_list_itself_and_the_statement_is_checked_before_it_is_written(master, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(publisher, "SEAL", tmp_path)
     key = Key("layer-2").entry()
     words = ["keys", "--version", "2", "--key", f"layer-2={key['public_key']}", "--root", "root-2026"]
-    assert publisher.main(words) == 0
+    with pytest.raises(SystemExit):
+        publisher.main(words)
+    capsys.readouterr()
+    assert publisher.main([*words, "--to-sign", str(tmp_path / "list")]) == 0
+    content = (tmp_path / "list").read_bytes()
+    assert content.startswith(b"avibe:program-layer:keys:v1\n") and key["public_key"].encode() in content
     digest = bytes.fromhex(capsys.readouterr().out.strip())
+    assert digest == hashlib.sha256(content).digest()
     with pytest.raises(publisher.LayerError):
         publisher.main([*words, "--signature", Key("root-2026").sign(digest).hex()])
     assert not (tmp_path / "keys.json").exists()
