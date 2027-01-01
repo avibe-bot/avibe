@@ -277,10 +277,10 @@ TEXT = {
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_wait": "Checking the connection, up to 20 seconds.",
-    "address_wait": "Opening your address. This usually takes less than half a minute.",
+    "address_wait": "Waiting for your address to answer, up to 45 seconds.",
     "address_soon": (
-        "This computer is connected, but its address does not answer from here yet. It can take\n"
-        "a minute or two until it opens."
+        "This computer is connected, but its address has not answered from here yet. That can\n"
+        "take a minute or two. If you see an error page there, wait a little and load it again."
     ),
     "avibe_not_running": (
         "This computer is bound, but Avibe is not running yet, so the address does not\n"
@@ -759,11 +759,11 @@ def until_it_opens() -> bool:
     failure, and Ctrl+C ends the wait."""
     from vibe.remote_access import address_opens
 
-    if address_opens(within=0):
-        return True
-    print(TEXT["address_wait"], flush=True)
     try:
-        opens = address_opens()
+        opens = address_opens(within=0)
+        if not opens:
+            print(TEXT["address_wait"], flush=True)
+            opens = address_opens()
     except KeyboardInterrupt:
         print()
         opens = False

@@ -203,14 +203,14 @@ def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal
     assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
 
 
-@pytest.mark.parametrize("then", [True, False, KeyboardInterrupt])
+@pytest.mark.parametrize("then", [True, False, "Ctrl+C", "Ctrl+C at once"])
 def test_ready_is_said_once_the_address_answers_and_its_delay_is_no_failure(terminal, service, monkeypatch, capsys, then):
     """Cloudflare shows its own error page for some seconds after it has registered the connection."""
     asked = []
 
     def opens(*, within=45.0):
         asked.append(within)
-        if within and then is KeyboardInterrupt:
+        if then == ("Ctrl+C" if within else "Ctrl+C at once"):
             raise KeyboardInterrupt
         return bool(within) and then
 
@@ -220,9 +220,10 @@ def test_ready_is_said_once_the_address_answers_and_its_delay_is_no_failure(term
     assert remote_login.run() == 0
 
     captured = capsys.readouterr()
-    assert _binding()[0] == "inst_A" and not captured.err and asked == [0, 45.0]
-    wait, address = captured.out.index(remote_rebind.TEXT["address_wait"]), captured.out.rindex("https://fixture.avibe.bot")
-    assert wait < address and ("Ready." in captured.out) is (then is True)
+    waits = then != "Ctrl+C at once"
+    assert _binding()[0] == "inst_A" and not captured.err and asked == [0, 45.0][:1 + waits]
+    assert (remote_rebind.TEXT["address_wait"] in captured.out) is waits and ("Ready." in captured.out) is (then is True)
+    assert captured.out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.")
     assert (remote_rebind.TEXT["address_soon"] in captured.out) is (then is not True)
 
 

@@ -74,7 +74,7 @@ TEXT = {
     ),
     "starting": "Starting Avibe on this computer.",
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
-    "ready_soon": "Then, on your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "ready_soon": "On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
     "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
     "moved_perhaps": (
