@@ -319,8 +319,8 @@ ordinary targets. Both endpoints are audited without window titles; a bare
 destination retains its position with null window identity.
 
 Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
-security tests, 13 Windows desktop-control native tests, and 4 Windows
-window-capture isolation tests (30 total) under the disposable ordinary-user
+security tests, 13 Windows desktop-control native tests, and 7 Windows
+window-capture isolation tests (33 total) under the disposable ordinary-user
 account and verifies the hosted `mcp-wire` exact tool contract against
 `desktop-control/tools-windows-v0.31.0.json`. Interactive multi-monitor
 capture, live browser UIA URL reading, and live drag delivery remain Phase 2
@@ -343,8 +343,9 @@ for the requested window, `get_window_state` omits the image and sets
 `screenshot_error` while keeping any accessibility tree elements, and `zoom`
 returns an error. The unavailable reason names whole-desktop observation and
 its display pixel coordinates only when live Full Desktop Control admission is
-enabled; when disabled or unavailable, it states only that window-isolated
-capture is unavailable and screen-region capture is refused.
+enabled; when disabled or unavailable, it states that window-isolated capture
+is unavailable and screen-region capture is refused, and that any returned
+accessibility elements remain usable.
 
 ## Windows security and literal-launch supplement (not yet packaged)
 

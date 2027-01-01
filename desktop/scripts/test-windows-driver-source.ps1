@@ -74,9 +74,12 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::frame_checks_focus_expiry_and_bare_desktop_drag_destination' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::registry_exposes_typed_refusal_and_ordinary_user_boundary_is_intact' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::full_desktop_control_admission_helper_fails_closed_when_disabled_or_missing' },
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::capture_buffer_layout_rejects_zero_negative_and_oversized_dimensions' },
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::print_window_bgrx_alpha_normalization_produces_opaque_png' },
     @{ Package = 'platform-windows'; Selector = 'capture::tests::window_capture_unavailable_reason_respects_desktop_control_policy' },
     @{ Package = 'platform-windows'; Selector = 'capture::tests::blank_surface_check_accepts_dark_windows_and_rejects_blank_buffers' },
-    @{ Package = 'platform-windows'; Selector = 'capture::tests::window_capture_router_orders_xaml_and_non_xaml_without_screen_fallback' }
+    @{ Package = 'platform-windows'; Selector = 'capture::tests::window_capture_router_orders_xaml_and_non_xaml_without_screen_fallback' },
+    @{ Package = 'platform-windows'; Selector = 'wgc::tests::wgc_copy_extents_clamps_to_content_size_and_rejects_invalid_layouts' }
 )
 
 $packages = @('cua-driver-core', 'platform-windows')

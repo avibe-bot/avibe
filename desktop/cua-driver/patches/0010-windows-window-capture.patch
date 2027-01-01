@@ -1,8 +1,8 @@
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
-index 2941adb..faffaa3 100644
+index 2941adb..6344cae 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
-@@ -1,39 +1,20 @@
+@@ -1,41 +1,24 @@
 -//! Window screenshot via PrintWindow + GDI BitBlt on Windows.
 +//! Window-isolated screenshot capture on Windows via `PrintWindow` and
 +//! `Windows.Graphics.Capture` (WGC).
@@ -46,14 +46,18 @@ index 2941adb..faffaa3 100644
 -    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
 -    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD, SRCCOPY,
 +    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-+    GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-+    DIB_RGB_COLORS, HDC, RGBQUAD, SRCCOPY,
++    GdiFlush, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
++    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD, SRCCOPY,
  };
 -use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
  use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
  const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
++const MAX_CAPTURE_DIM: i32 = 16_384;
++const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
  
-@@ -139,15 +120,13 @@ mod frame_geometry {
+ mod frame_geometry {
+     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -139,175 +122,181 @@ mod frame_geometry {
  
  use frame_geometry::FrameGeometry;
  
@@ -61,21 +65,87 @@ index 2941adb..faffaa3 100644
 -/// pixel is fully-transparent black or fully-opaque black, treat the capture
 -/// as "PrintWindow didn't render this surface" and let the caller fall back
 -/// to the screen-region BitBlt path.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct CaptureBufferLayout {
++    width: i32,
++    height: i32,
++    stride: usize,
++    byte_len: usize,
++    image_size_u32: u32,
++}
++
++fn validated_capture_layout(width: i32, height: i32) -> Result<CaptureBufferLayout> {
++    if width <= 0 || height <= 0 {
++        bail!("Window capture dimensions must be positive ({width}x{height})");
++    }
++    if width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
++        bail!("Window capture dimensions {width}x{height} exceed maximum {MAX_CAPTURE_DIM}px");
++    }
++    let w_usize = usize::try_from(width)
++        .map_err(|_| anyhow::anyhow!("Window capture width overflowed usize"))?;
++    let h_usize = usize::try_from(height)
++        .map_err(|_| anyhow::anyhow!("Window capture height overflowed usize"))?;
++    let stride = w_usize
++        .checked_mul(4)
++        .ok_or_else(|| anyhow::anyhow!("Window capture stride overflowed"))?;
++    let byte_len = stride
++        .checked_mul(h_usize)
++        .ok_or_else(|| anyhow::anyhow!("Window capture byte size overflowed"))?;
++    if byte_len > MAX_CAPTURE_BYTES || byte_len > isize::MAX as usize {
++        bail!(
++            "Window capture buffer {byte_len} bytes ({width}x{height}) exceeds limit {MAX_CAPTURE_BYTES} bytes"
++        );
++    }
++    let image_size_u32 = u32::try_from(byte_len)
++        .map_err(|_| anyhow::anyhow!("Window capture buffer size exceeds u32"))?;
++    Ok(CaptureBufferLayout {
++        width,
++        height,
++        stride,
++        byte_len,
++        image_size_u32,
++    })
++}
++
++/// Normalize a 32-bit `BI_RGB` GDI DIB (`BGRX`) buffer to opaque alpha (`0xFF`)
++/// before PNG encoding so GDI's unused 4th byte (`X = 0`) never turns visible
++/// pixels transparent.
++fn force_opaque_bgra(bgra: &mut [u8]) {
++    for px in bgra.chunks_exact_mut(4) {
++        px[3] = 0xFF;
++    }
++}
++
 +/// Returns `true` when a BGRA capture buffer is essentially all-black (either
 +/// all-zero untouched/DirectComposition memory `0,0,0,0` or a DWM-excluded
 +/// blackout surface `0,0,0,255`).
++///
++/// Ordinary dark windows (consoles, dark-mode apps) retain non-black chrome
++/// (title bar, borders, text, or dark charcoal backgrounds such as `#0c0c0c` /
++/// `#202020`), staying well below the 99.5% pure-`#000000` threshold.
  ///
 -/// We sample sparsely (every 64th pixel) so the heuristic is cheap even on
 -/// 4K windows. The threshold is intentionally aggressive — UWP apps return
 -/// all-zeros bitmaps, not just dark frames — so legitimate dark UI doesn't
 -/// trip the fallback.
-+/// Ordinary dark windows (consoles, dark-mode apps) retain non-black chrome
-+/// (title bar, borders, text, or dark charcoal backgrounds such as `#0c0c0c` /
-+/// `#202020`), staying well below the 99.5% pure-`#000000` threshold.
++/// Runs a fast sparse pre-check with an odd stride (avoiding even-width column
++/// aliasing), and confirms any suspected blank frame with an exact full-buffer
++/// scan so no window geometry can produce a false positive.
  fn is_mostly_black_bgra(bgra: &[u8]) -> bool {
-     if bgra.len() < 16 {
+-    if bgra.len() < 16 {
++    if bgra.len() < 16 || bgra.len() % 4 != 0 {
          return true;
-@@ -161,153 +140,93 @@ fn is_mostly_black_bgra(bgra: &[u8]) -> bool {
+     }
+     let pixel_count = bgra.len() / 4;
+     if pixel_count == 0 {
+         return true;
+     }
+-    let stride = (pixel_count / 1024).max(1);
++    let mut stride = (pixel_count / 1024).max(1);
++    if stride > 1 && stride % 2 == 0 {
++        stride += 1;
++    }
+     let mut sampled = 0usize;
      let mut black = 0usize;
      for i in (0..pixel_count).step_by(stride) {
          let off = i * 4;
@@ -88,9 +158,9 @@ index 2941adb..faffaa3 100644
          sampled += 1;
      }
 -    // > 99.5% of sampled pixels are black → treat as failed render.
-     sampled > 0 && (black * 200) >= (sampled * 199)
- }
- 
+-    sampled > 0 && (black * 200) >= (sampled * 199)
+-}
+-
 -/// Probe whether `target` is currently obscured by some other window.
 -/// Samples `WindowFromPoint` at the target's center + four corners (insetting
 -/// 2 px from each corner so we don't catch invisible 1-px frame slop). If any
@@ -108,8 +178,9 @@ index 2941adb..faffaa3 100644
 -    };
 -
 -    if target.0.is_null() {
--        return false;
--    }
++    if sampled > 0 && (black as u128) * 200 < (sampled as u128) * 199 {
+         return false;
+     }
 -    let mut rect = RECT::default();
 -    if GetWindowRect(target, &mut rect).is_err() {
 -        return false;
@@ -138,17 +209,18 @@ index 2941adb..faffaa3 100644
 -        let owner_root = GetAncestor(owner, GA_ROOT);
 -        if owner_root != target_root {
 -            covered_samples += 1;
--        }
--    }
++    let mut total_black = 0usize;
++    for px in bgra.chunks_exact(4) {
++        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
++            total_black += 1;
+         }
+     }
 -    // Threshold of 2 of 5: a single corner being "covered" can be a layered
 -    // overlay (e.g. the cua-driver agent cursor) that's not actually opaque
 -    // over the content; we don't want to false-positive on that. Two or more
 -    // sample points missing means real content is being covered.
 -    covered_samples >= 2
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+enum WindowCaptureBackend {
-+    Wgc,
-+    PrintWindow,
++    (total_black as u128) * 200 >= (pixel_count as u128) * 199
  }
  
 -/// Fallback capture path: BitBlt the desktop DC over the rectangle covered
@@ -158,7 +230,12 @@ index 2941adb..faffaa3 100644
 -unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32, FrameGeometry)> {
 -    use windows::Win32::Foundation::RECT;
 -    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
--
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum WindowCaptureBackend {
++    Wgc,
++    PrintWindow,
++}
+ 
 -    let mut rect = RECT::default();
 -    GetWindowRect(hwnd, &mut rect)?;
 -
@@ -207,7 +284,8 @@ index 2941adb..faffaa3 100644
 +             (`get_avibe_desktop_state` / `computer.desktop.observe()` / \
 +             `vibe computer observe desktop`), which blanks Avibe's own windows; \
 +             whole-desktop screenshots use display pixel coordinates with \
-+             `avibe_desktop_input` / `computer.desktop.input()`, not window-local coordinates."
++             `avibe_desktop_input` / `computer.desktop.input()` / `vibe computer desktop-input`, \
++             not window-local coordinates."
 +        )
 +    } else {
 +        base
@@ -302,7 +380,7 @@ index 2941adb..faffaa3 100644
  }
  
  /// Capture a window by HWND, returning raw PNG bytes.
-@@ -315,13 +234,9 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
+@@ -315,13 +304,9 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
      screenshot_window_bytes_with_occlusion(hwnd).map(|(b, _)| b)
  }
  
@@ -319,7 +397,7 @@ index 2941adb..faffaa3 100644
  pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, bool)> {
      screenshot_window_mapped(hwnd).map(|(png, occluded, _)| (png, occluded))
  }
-@@ -341,163 +256,22 @@ pub(crate) fn screenshot_window_click_target(
+@@ -341,193 +326,119 @@ pub(crate) fn screenshot_window_click_target(
      Some((png, x, y))
  }
  
@@ -420,7 +498,8 @@ index 2941adb..faffaa3 100644
 -             windows."
 -        );
 -    }
--
++    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+ 
 -    // CUA-542 routing: for known XAML / WinUI3 / UWP targets, the
 -    // PrintWindow GDI path returns black (DirectComposition isn't in
 -    // the GDI back-buffer). We try Windows.Graphics.Capture (WGC)
@@ -445,8 +524,13 @@ index 2941adb..faffaa3 100644
 -                    "screenshot: WGC failed for XAML target hwnd 0x{hwnd_raw:x}: {e}; \
 -                     falling back to screen-region BitBlt (may be occluded)."
 -                );
--            }
--        }
++    struct MemDcGuard(HDC);
++    impl Drop for MemDcGuard {
++        fn drop(&mut self) {
++            if !self.0.is_invalid() {
++                let _ = unsafe { DeleteDC(self.0) };
+             }
+         }
 -        let occluded = target_is_obscured(hwnd);
 -        match screenshot_via_screen_region(hwnd) {
 -            Ok((pixels, w, h, geometry)) => {
@@ -455,7 +539,13 @@ index 2941adb..faffaa3 100644
 -                    occluded,
 -                    Some(geometry),
 -                ));
--            }
++    }
++    struct BitmapGuard(HBITMAP);
++    impl Drop for BitmapGuard {
++        fn drop(&mut self) {
++            if !self.0.is_invalid() {
++                let _ = unsafe { DeleteObject(self.0) };
+             }
 -            Err(e) => {
 -                // Screen-region failed — fall through and try PrintWindow as a
 -                // last resort so the caller at least gets *something*.
@@ -464,10 +554,23 @@ index 2941adb..faffaa3 100644
 -                    "screenshot: XAML target screen-region path failed: {e}; \
 -                     falling back to PrintWindow (likely all-black)."
 -                );
--            }
--        }
--    }
-+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
++        }
++    }
++    struct SelectGuard {
++        dc: HDC,
++        old: HGDIOBJ,
++    }
++    impl Drop for SelectGuard {
++        fn drop(&mut self) {
++            if !self.dc.is_invalid()
++                && !self.old.is_invalid()
++                && !self.old.0.is_null()
++                && self.old.0 != (-1isize) as *mut _
++            {
++                unsafe { SelectObject(self.dc, self.old) };
+             }
+         }
+     }
  
      // Size the capture buffer to the WHOLE window (GetWindowRect), not
      // just the client area (GetClientRect). PrintWindow draws the entire
@@ -492,23 +595,69 @@ index 2941adb..faffaa3 100644
      let mut win_rect = RECT::default();
      GetWindowRect(hwnd, &mut win_rect)?;
      let geometry =
-@@ -506,45 +280,15 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
-     let w = geometry.width;
-     let h = geometry.height;
+         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
+             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
+-    let w = geometry.width;
+-    let h = geometry.height;
++    let layout = validated_capture_layout(geometry.width, geometry.height)?;
  
 -    let screen_dc = GetWindowDC(hwnd);
 -    let mem_dc = CreateCompatibleDC(screen_dc);
 -    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
 -    let old_bitmap = SelectObject(mem_dc, bitmap);
--
--    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
--    if !pw_ok.as_bool() {
--        BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY)?;
-+    let mem_dc = CreateCompatibleDC(HDC::default());
-+    if mem_dc.is_invalid() {
++    let mem_dc = MemDcGuard(CreateCompatibleDC(HDC::default()));
++    if mem_dc.0.is_invalid() {
 +        bail!("CreateCompatibleDC failed");
++    }
++    let bmi = BITMAPINFO {
++        bmiHeader: BITMAPINFOHEADER {
++            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
++            biWidth: layout.width,
++            biHeight: -layout.height, // top-down
++            biPlanes: 1,
++            biBitCount: 32,
++            biCompression: BI_RGB.0,
++            biSizeImage: layout.image_size_u32,
++            ..Default::default()
++        },
++        bmiColors: [RGBQUAD::default(); 1],
++    };
+ 
+-    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
++    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
++    let bitmap = BitmapGuard(
++        CreateDIBSection(mem_dc.0, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
++            .context("CreateDIBSection failed")?,
++    );
++    if bitmap.0.is_invalid() || bits.is_null() {
++        bail!("CreateDIBSection returned invalid bitmap or null pixel buffer");
++    }
++
++    let selected = SelectGuard {
++        dc: mem_dc.0,
++        old: SelectObject(mem_dc.0, bitmap.0),
++    };
++    if selected.old.is_invalid()
++        || selected.old.0.is_null()
++        || selected.old.0 == (-1isize) as *mut _
++    {
++        bail!("SelectObject failed for PrintWindow DIB");
++    }
++
++    // Explicitly zero-initialize the DIB buffer before PrintWindow renders.
++    std::ptr::write_bytes(bits as *mut u8, 0, layout.byte_len);
++
++    let pw_ok = PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT);
+     if !pw_ok.as_bool() {
+-        BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY)?;
++        bail!("PrintWindow(PW_RENDERFULLCONTENT) returned FALSE");
++    }
++    // Synchronize the GDI batch queue before reading the DIB section's pixels
++    // directly from memory (Microsoft Learn CreateDIBSection Remarks).
++    if !GdiFlush().as_bool() {
++        bail!("GdiFlush failed after PrintWindow");
      }
--
+ 
 -    // Compute the DWM-extended-frame bounds. On Win10+ the OS draws an
 -    // invisible drop-shadow margin around every top-level window that
 -    // GetWindowRect counts in its dimensions but PrintWindow does NOT
@@ -521,32 +670,34 @@ index 2941adb..faffaa3 100644
 -    // Best-effort: if the DWM call fails (e.g. very old Windows, hooked
 -    // by some shell extension), we keep the full-window bitmap as-is —
 -    // user sees a small dark border but no clipping.
--    let dwm_rect: Option<RECT> = {
--        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
--        let mut r = RECT::default();
--        let hr = DwmGetWindowAttribute(
--            hwnd,
--            DWMWA_EXTENDED_FRAME_BOUNDS,
--            &mut r as *mut _ as *mut _,
--            std::mem::size_of::<RECT>() as u32,
--        );
--        hr.ok().map(|_| r)
--    };
--
--    let mut bmi = BITMAPINFO {
-+    let bmi = BITMAPINFO {
-         bmiHeader: BITMAPINFOHEADER {
-             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-             biWidth: w,
--            biHeight: -h,
-+            biHeight: -h, // top-down
-             biPlanes: 1,
-             biBitCount: 32,
-             biCompression: BI_RGB.0,
-@@ -554,40 +298,56 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
-         bmiColors: [RGBQUAD::default(); 1],
++    let pixels = std::slice::from_raw_parts(bits as *const u8, layout.byte_len).to_vec();
++    drop(selected);
++    drop(bitmap);
++    drop(mem_dc);
++
++    // Compute the DWM-extended-frame bounds to strip the invisible Win10+
++    // drop-shadow margin that GetWindowRect includes.
+     let dwm_rect: Option<RECT> = {
+         use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+         let mut r = RECT::default();
+@@ -540,140 +451,103 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
+         hr.ok().map(|_| r)
      };
  
+-    let mut bmi = BITMAPINFO {
+-        bmiHeader: BITMAPINFOHEADER {
+-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+-            biWidth: w,
+-            biHeight: -h,
+-            biPlanes: 1,
+-            biBitCount: 32,
+-            biCompression: BI_RGB.0,
+-            biSizeImage: (w * h * 4) as u32,
+-            ..Default::default()
+-        },
+-        bmiColors: [RGBQUAD::default(); 1],
+-    };
+-
 -    let pixel_count = (w * h) as usize;
 -    let mut pixels = vec![0u8; pixel_count * 4];
 -    let ok = GetDIBits(
@@ -558,60 +709,16 @@ index 2941adb..faffaa3 100644
 -        &mut bmi,
 -        DIB_RGB_COLORS,
 -    );
-+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-+    let bitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-+        Ok(bmp) => bmp,
-+        Err(err) => {
-+            let _ = DeleteDC(mem_dc);
-+            return Err(err).context("CreateDIBSection failed");
-+        }
-+    };
-+    if bits.is_null() {
-+        let _ = DeleteObject(bitmap);
-+        let _ = DeleteDC(mem_dc);
-+        bail!("CreateDIBSection returned null pixel buffer");
-+    }
-+
-+    let old_bitmap = SelectObject(mem_dc, bitmap);
-+    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-+
-+    // Copy out the zero-initialized DIB bits before releasing GDI resources.
-+    let byte_len = (w as usize)
-+        .checked_mul(h as usize)
-+        .and_then(|px| px.checked_mul(4))
-+        .ok_or_else(|| anyhow::anyhow!("Window capture dimensions overflowed"))?;
-+    let pixels = if pw_ok.as_bool() {
-+        Some(std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec())
-+    } else {
-+        None
-+    };
- 
-     SelectObject(mem_dc, old_bitmap);
-     let _ = DeleteObject(bitmap);
-     let _ = DeleteDC(mem_dc);
+-
+-    SelectObject(mem_dc, old_bitmap);
+-    let _ = DeleteObject(bitmap);
+-    let _ = DeleteDC(mem_dc);
 -    ReleaseDC(hwnd, screen_dc);
- 
+-
 -    if ok == 0 {
 -        bail!("GetDIBits returned 0");
 -    }
-+    let Some(pixels) = pixels else {
-+        bail!("PrintWindow(PW_RENDERFULLCONTENT) returned FALSE");
-+    };
-+
-+    // Compute the DWM-extended-frame bounds to strip the invisible Win10+
-+    // drop-shadow margin that GetWindowRect includes.
-+    let dwm_rect: Option<RECT> = {
-+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-+        let mut r = RECT::default();
-+        let hr = DwmGetWindowAttribute(
-+            hwnd,
-+            DWMWA_EXTENDED_FRAME_BOUNDS,
-+            &mut r as *mut _ as *mut _,
-+            std::mem::size_of::<RECT>() as u32,
-+        );
-+        hr.ok().map(|_| r)
-+    };
- 
+-
 -    // Crop the bitmap to the DWM extended-frame bounds (computed above)
 -    // to remove the invisible-shadow margin PrintWindow doesn't paint.
 -    // Skipped on the DWM-failed branch — caller sees a thin dark trim
@@ -627,9 +734,66 @@ index 2941adb..faffaa3 100644
 -    // edge is window-frame chrome, not content.
      let cropped_geometry =
          geometry.cropped(dwm_rect.map(|dwm| (dwm.left, dwm.top, dwm.right, dwm.bottom)));
-     let (pixels, w, h) = if cropped_geometry != geometry {
-@@ -609,71 +369,49 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
-         (pixels, w, h)
+-    let (pixels, w, h) = if cropped_geometry != geometry {
+-        let off_x = cropped_geometry.left - geometry.left;
+-        let off_y = cropped_geometry.top - geometry.top;
+-        let crop_w = cropped_geometry.width;
+-        let crop_h = cropped_geometry.height;
+-        let stride_full = (w * 4) as usize;
+-        let stride_crop = (crop_w * 4) as usize;
+-        let mut cropped = vec![0u8; (crop_w * crop_h * 4) as usize];
+-        for row in 0..crop_h as usize {
+-            let src_row = (off_y as usize + row) * stride_full + (off_x as usize) * 4;
+-            let dst_row = row * stride_crop;
+-            cropped[dst_row..dst_row + stride_crop]
+-                .copy_from_slice(&pixels[src_row..src_row + stride_crop]);
++    let (mut pixels, final_layout) = if cropped_geometry != geometry {
++        let crop_layout =
++            validated_capture_layout(cropped_geometry.width, cropped_geometry.height)?;
++        let off_x = usize::try_from(
++            cropped_geometry
++                .left
++                .checked_sub(geometry.left)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop x offset underflowed"))?,
++        )?;
++        let off_y = usize::try_from(
++            cropped_geometry
++                .top
++                .checked_sub(geometry.top)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop y offset underflowed"))?,
++        )?;
++        let off_x_bytes = off_x
++            .checked_mul(4)
++            .ok_or_else(|| anyhow::anyhow!("DWM crop x byte offset overflowed"))?;
++        let mut cropped = vec![0u8; crop_layout.byte_len];
++        let crop_h = usize::try_from(crop_layout.height)?;
++        for row in 0..crop_h {
++            let src_y = off_y
++                .checked_add(row)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop source row overflowed"))?;
++            let src_start = src_y
++                .checked_mul(layout.stride)
++                .and_then(|v| v.checked_add(off_x_bytes))
++                .ok_or_else(|| anyhow::anyhow!("DWM crop source byte offset overflowed"))?;
++            let src_end = src_start
++                .checked_add(crop_layout.stride)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop source slice end overflowed"))?;
++            let dst_start = row
++                .checked_mul(crop_layout.stride)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop destination offset overflowed"))?;
++            let dst_end = dst_start
++                .checked_add(crop_layout.stride)
++                .ok_or_else(|| anyhow::anyhow!("DWM crop destination slice end overflowed"))?;
++            if src_end > pixels.len() || dst_end > cropped.len() {
++                bail!("DWM crop bounds exceeded capture buffer");
++            }
++            cropped[dst_start..dst_end].copy_from_slice(&pixels[src_start..src_end]);
+         }
+-        (cropped, crop_w, crop_h)
++        (cropped, crop_layout)
+     } else {
+-        (pixels, w, h)
++        (pixels, layout)
      };
  
 -    // CUA-542: detect the all-black bitmap PrintWindow returns for
@@ -699,7 +863,12 @@ index 2941adb..faffaa3 100644
 -        false,
 -        (!mostly_black).then_some(cropped_geometry),
 -    ))
-+    let png = cua_driver_core::image_utils::encode_bgra_to_png(&pixels, w as u32, h as u32)?;
++    force_opaque_bgra(&mut pixels);
++    let png = cua_driver_core::image_utils::encode_bgra_to_png(
++        &pixels,
++        final_layout.width as u32,
++        final_layout.height as u32,
++    )?;
 +    Ok((png, cropped_geometry))
 +}
 +
@@ -741,7 +910,7 @@ index 2941adb..faffaa3 100644
  }
  
  // NOTE: previously this module carried a hand-rolled
-@@ -792,3 +530,231 @@ pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>
+@@ -792,3 +666,283 @@ pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>
  pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
      cua_driver_core::image_utils::png_dimensions(data)
  }
@@ -749,10 +918,46 @@ index 2941adb..faffaa3 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::{
-+        format_window_capture_unavailable_reason, is_mostly_black_bgra, route_window_capture,
-+        FrameGeometry, WindowCaptureBackend,
++        force_opaque_bgra, format_window_capture_unavailable_reason, is_mostly_black_bgra,
++        route_window_capture, validated_capture_layout, FrameGeometry, WindowCaptureBackend,
++        MAX_CAPTURE_DIM,
 +    };
 +    use anyhow::bail;
++
++    #[test]
++    fn capture_buffer_layout_rejects_zero_negative_and_oversized_dimensions() {
++        assert!(validated_capture_layout(0, 100).is_err());
++        assert!(validated_capture_layout(100, 0).is_err());
++        assert!(validated_capture_layout(-10, 100).is_err());
++        assert!(validated_capture_layout(MAX_CAPTURE_DIM + 1, 100).is_err());
++        assert!(validated_capture_layout(100, MAX_CAPTURE_DIM + 1).is_err());
++        // 16384 x 16384 x 4 = 1 GiB > 256 MiB MAX_CAPTURE_BYTES -> rejected cleanly without overflow.
++        assert!(validated_capture_layout(MAX_CAPTURE_DIM, MAX_CAPTURE_DIM).is_err());
++        assert!(validated_capture_layout(i32::MAX, i32::MAX).is_err());
++
++        // Normal 4K window (3840 x 2160 x 4 = ~31.6 MiB) is accepted.
++        let layout = validated_capture_layout(3840, 2160).unwrap();
++        assert_eq!(layout.stride, 3840 * 4);
++        assert_eq!(layout.byte_len, 3840 * 2160 * 4);
++        assert_eq!(layout.image_size_u32, (3840 * 2160 * 4) as u32);
++    }
++
++    #[test]
++    fn print_window_bgrx_alpha_normalization_produces_opaque_png() {
++        // Non-black BGRX buffer with GDI unused 4th byte X == 0x00.
++        let mut bgrx = Vec::with_capacity(4 * 4 * 4);
++        for _ in 0..16 {
++            bgrx.extend_from_slice(&[10, 120, 230, 0]); // B=10, G=120, R=230, X=0
++        }
++        assert!(!is_mostly_black_bgra(&bgrx));
++        force_opaque_bgra(&mut bgrx);
++        let png = cua_driver_core::image_utils::encode_bgra_to_png(&bgrx, 4, 4).unwrap();
++        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
++        assert_eq!(decoded.dimensions(), (4, 4));
++        for px in decoded.pixels() {
++            assert_eq!(px.0, [230, 120, 10, 255]);
++        }
++    }
 +
 +    #[test]
 +    fn window_capture_unavailable_reason_respects_desktop_control_policy() {
@@ -766,6 +971,7 @@ index 2941adb..faffaa3 100644
 +        assert!(on.contains("display pixel coordinates"));
 +        assert!(on.contains("avibe_desktop_input"));
 +        assert!(on.contains("computer.desktop.input()"));
++        assert!(on.contains("vibe computer desktop-input"));
 +        assert!(on.contains("not window-local coordinates"));
 +
 +        let off = format_window_capture_unavailable_reason(0x1234, false, "WGC: failed");
@@ -778,6 +984,7 @@ index 2941adb..faffaa3 100644
 +            "avibe_desktop_input",
 +            "computer.desktop",
 +            "observe desktop",
++            "desktop-input",
 +            "whole-desktop",
 +            "full desktop",
 +        ] {
@@ -790,9 +997,10 @@ index 2941adb..faffaa3 100644
 +
 +    #[test]
 +    fn blank_surface_check_accepts_dark_windows_and_rejects_blank_buffers() {
-+        // Tiny / empty buffers are rejected.
++        // Tiny / empty / unaligned buffers are rejected.
 +        assert!(is_mostly_black_bgra(&[]));
 +        assert!(is_mostly_black_bgra(&[0; 12]));
++        assert!(is_mostly_black_bgra(&[255; 17]));
 +
 +        // All-zero DirectComposition buffer (0,0,0,0) is rejected.
 +        let zero_dcomp = vec![0u8; 640 * 480 * 4];
@@ -830,6 +1038,19 @@ index 2941adb..faffaa3 100644
 +            }
 +        }
 +        assert!(!is_mostly_black_bgra(&dark_window_with_titlebar));
++
++        // Regression test: 1280x1024 frame with a 1px black left border (x == 0)
++        // and bright center MUST be accepted (no 1-column stride aliasing).
++        let (w, h) = (1280usize, 1024usize);
++        let mut border_frame = vec![255u8; w * h * 4];
++        for row in 0..h {
++            let off = row * w * 4;
++            border_frame[off] = 0;
++            border_frame[off + 1] = 0;
++            border_frame[off + 2] = 0;
++            border_frame[off + 3] = 255;
++        }
++        assert!(!is_mostly_black_bgra(&border_frame));
 +    }
 +
 +    #[test]
@@ -1057,10 +1278,79 @@ index f4417b5..12887ef 100644
  mod desktop_frame;
  #[cfg(target_os = "windows")]
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/wgc.rs b/libs/cua-driver/rust/crates/platform-windows/src/wgc.rs
-index cd46956..db4e0f5 100644
+index cd46956..80b3540 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/wgc.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/wgc.rs
-@@ -174,8 +174,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
+@@ -46,6 +46,68 @@ use windows::{
+     },
+ };
+ 
++const MAX_WGC_CAPTURE_DIM: u32 = 16_384;
++const MAX_WGC_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct WgcCopyExtents {
++    width: u32,
++    height: u32,
++    row_bytes: usize,
++    byte_len: usize,
++}
++
++fn validated_wgc_copy_extents(
++    content_width: i32,
++    content_height: i32,
++    texture_width: u32,
++    texture_height: u32,
++    row_pitch: u32,
++) -> Result<WgcCopyExtents> {
++    if content_width <= 0 || content_height <= 0 {
++        bail!("WGC ContentSize is non-positive ({content_width}x{content_height})");
++    }
++    if texture_width == 0 || texture_height == 0 {
++        bail!("WGC texture dimensions are zero ({texture_width}x{texture_height})");
++    }
++    let copy_w = (content_width as u32).min(texture_width);
++    let copy_h = (content_height as u32).min(texture_height);
++    if copy_w > MAX_WGC_CAPTURE_DIM || copy_h > MAX_WGC_CAPTURE_DIM {
++        bail!("WGC copy dimensions {copy_w}x{copy_h} exceed maximum {MAX_WGC_CAPTURE_DIM}px");
++    }
++    let w_usize = usize::try_from(copy_w).context("WGC width overflowed usize")?;
++    let h_usize = usize::try_from(copy_h).context("WGC height overflowed usize")?;
++    let row_bytes = w_usize
++        .checked_mul(4)
++        .ok_or_else(|| anyhow::anyhow!("WGC row byte length overflowed"))?;
++    let byte_len = row_bytes
++        .checked_mul(h_usize)
++        .ok_or_else(|| anyhow::anyhow!("WGC buffer byte length overflowed"))?;
++    if byte_len > MAX_WGC_CAPTURE_BYTES {
++        bail!(
++            "WGC buffer size {byte_len} bytes ({copy_w}x{copy_h}) exceeds limit {MAX_WGC_CAPTURE_BYTES} bytes"
++        );
++    }
++    let stride = usize::try_from(row_pitch).context("WGC RowPitch overflowed usize")?;
++    if stride < row_bytes {
++        bail!("WGC RowPitch ({stride}) is smaller than row width ({row_bytes} bytes)");
++    }
++    let last_row_end = h_usize
++        .saturating_sub(1)
++        .checked_mul(stride)
++        .and_then(|off| off.checked_add(row_bytes))
++        .ok_or_else(|| anyhow::anyhow!("WGC mapped texture offset overflowed"))?;
++    if last_row_end > isize::MAX as usize {
++        bail!("WGC mapped texture offset exceeds isize::MAX");
++    }
++    Ok(WgcCopyExtents {
++        width: copy_w,
++        height: copy_h,
++        row_bytes,
++        byte_len,
++    })
++}
++
+ /// Capture a window via WGC, returning BGRA pixels + (width, height).
+ /// Caller is responsible for encoding to PNG (or whatever format) via
+ /// `cua_driver_core::image_utils::encode_bgra_to_png`.
+@@ -174,13 +236,23 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
      let frame = frame_opt.ok_or_else(|| {
          anyhow::anyhow!(
              "WGC TryGetNextFrame returned no frame within 1500 ms — \
@@ -1070,3 +1360,137 @@ index cd46956..db4e0f5 100644
          )
      })?;
  
+-    // 8. Pull the underlying ID3D11Texture2D out of the WinRT frame
+-    //    surface via the IDirect3DDxgiInterfaceAccess shim.
++    // 8. Pull the underlying ID3D11Texture2D and valid ContentSize out of the
++    //    WinRT frame (when a window resizes, pixels outside ContentSize in the
++    //    frame-pool texture are undefined).
++    let content_size = frame.ContentSize().context("frame.ContentSize")?;
++    if content_size.Width <= 0 || content_size.Height <= 0 {
++        let _ = session.Close();
++        let _ = pool.Close();
++        bail!(
++            "WGC frame ContentSize is non-positive ({}x{})",
++            content_size.Width,
++            content_size.Height
++        );
++    }
+     let surface = frame.Surface().context("frame.Surface")?;
+     let access: IDirect3DDxgiInterfaceAccess = surface
+         .cast()
+@@ -203,25 +275,48 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
+     let staging = staging.context("CreateTexture2D returned a None texture")?;
+     d3d_context.CopyResource(&staging, &frame_texture);
+ 
+-    // 10. Map the staging texture, copy BGRA out row-by-row (RowPitch may
+-    //     be padded — can't just copy `Width * 4 * Height` straight).
++    // 10. Map the staging texture and copy ONLY the valid ContentSize region
++    //     row-by-row (RowPitch may be padded and texture size may exceed
++    //     ContentSize after a resize).
+     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+     d3d_context
+         .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+         .context("ID3D11DeviceContext::Map")?;
+-    let width = desc.Width as usize;
+-    let height = desc.Height as usize;
++    struct UnmapGuard<'a> {
++        ctx: &'a ID3D11DeviceContext,
++        tex: &'a ID3D11Texture2D,
++    }
++    impl Drop for UnmapGuard<'_> {
++        fn drop(&mut self) {
++            unsafe { self.ctx.Unmap(self.tex, 0) };
++        }
++    }
++    let _unmap = UnmapGuard {
++        ctx: &d3d_context,
++        tex: &staging,
++    };
++
++    if mapped.pData.is_null() {
++        bail!("ID3D11DeviceContext::Map returned a null data pointer");
++    }
++    let extents = validated_wgc_copy_extents(
++        content_size.Width,
++        content_size.Height,
++        desc.Width,
++        desc.Height,
++        mapped.RowPitch,
++    )?;
+     let stride = mapped.RowPitch as usize;
+-    let mut bgra = vec![0u8; width * height * 4];
++    let mut bgra = vec![0u8; extents.byte_len];
+     let src_base = mapped.pData as *const u8;
+-    for row in 0..height {
++    for row in 0..(extents.height as usize) {
+         std::ptr::copy_nonoverlapping(
+             src_base.add(row * stride),
+-            bgra.as_mut_ptr().add(row * width * 4),
+-            width * 4,
++            bgra.as_mut_ptr().add(row * extents.row_bytes),
++            extents.row_bytes,
+         );
+     }
+-    d3d_context.Unmap(&staging, 0);
++    drop(_unmap);
+ 
+     // 11. Cleanup: close the session and pool explicitly. RAII would
+     //     handle this but being explicit makes the lifetimes easier to
+@@ -229,5 +324,56 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
+     let _ = session.Close();
+     let _ = pool.Close();
+ 
+-    Ok((bgra, desc.Width, desc.Height))
++    Ok((bgra, extents.width, extents.height))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{validated_wgc_copy_extents, MAX_WGC_CAPTURE_DIM};
++
++    #[test]
++    fn wgc_copy_extents_clamps_to_content_size_and_rejects_invalid_layouts() {
++        // Window shrunk: ContentSize (640x360) < texture (800x600) -> copies only ContentSize.
++        let shrunk = validated_wgc_copy_extents(640, 360, 800, 600, 800 * 4).unwrap();
++        assert_eq!(shrunk.width, 640);
++        assert_eq!(shrunk.height, 360);
++        assert_eq!(shrunk.row_bytes, 640 * 4);
++        assert_eq!(shrunk.byte_len, 640 * 360 * 4);
++
++        // Window grew before pool recreate: ContentSize (1000x800) > texture (800x600) -> clamps to texture.
++        let grew = validated_wgc_copy_extents(1000, 800, 800, 600, 800 * 4).unwrap();
++        assert_eq!(grew.width, 800);
++        assert_eq!(grew.height, 600);
++        assert_eq!(grew.byte_len, 800 * 600 * 4);
++
++        // Zero / negative ContentSize or zero texture rejected.
++        assert!(validated_wgc_copy_extents(0, 400, 800, 600, 800 * 4).is_err());
++        assert!(validated_wgc_copy_extents(400, -1, 800, 600, 800 * 4).is_err());
++        assert!(validated_wgc_copy_extents(400, 400, 0, 600, 800 * 4).is_err());
++
++        // RowPitch smaller than copied row width rejected.
++        assert!(validated_wgc_copy_extents(640, 360, 800, 600, 640 * 4 - 4).is_err());
++
++        // Oversized dimensions / byte budget rejected.
++        assert!(
++            validated_wgc_copy_extents(
++                (MAX_WGC_CAPTURE_DIM + 1) as i32,
++                100,
++                MAX_WGC_CAPTURE_DIM + 1,
++                100,
++                (MAX_WGC_CAPTURE_DIM + 1) * 4,
++            )
++            .is_err()
++        );
++        assert!(
++            validated_wgc_copy_extents(
++                MAX_WGC_CAPTURE_DIM as i32,
++                MAX_WGC_CAPTURE_DIM as i32,
++                MAX_WGC_CAPTURE_DIM,
++                MAX_WGC_CAPTURE_DIM,
++                MAX_WGC_CAPTURE_DIM * 4,
++            )
++            .is_err()
++        );
++    }
+ }

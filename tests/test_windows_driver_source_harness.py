@@ -351,7 +351,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
                   patch_0010={'sha256': 'a' * 64},
                   desktop_control_profile=dc_profile, ordinary_profile={})
     verdict = {'binary_sha256': digest, 'verdict': 'FAIL' if fault == 'failed-refusal' else 'PASS'}
-    dp = dict(common, expected_test_count=30, test_binaries=['core', 'platform'])
+    dp = dict(common, expected_test_count=33, test_binaries=['core', 'platform'])
     rp = dict(common, expected_test_count=0, test_binaries=[], production_binary_sha256=digest,
               production_capture={}, native_refusal_transport=verdict)
     write = binder['write']
@@ -376,7 +376,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
 
     if fault != 'missing-refusal':
         junit(transport / 'junit.xml', 'protected-window-daemon-core-sdk-and-positive-readback')
-    for i in range(29 if fault == 'missing-case' else 30):
+    for i in range(32 if fault == 'missing-case' else 33):
         junit(debug / f'junit-case{i}.xml', f'case{0 if fault == "duplicate" else i}')
     junit(debug / binder['GUARD'], 'expected-test-count-and-no-skip-guard')
     receipts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in debug.glob('junit-*.xml')}
@@ -437,7 +437,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
             'candidate_sha': sha, 'production_binary_sha256': digest, 'junit_sha256': receipts,
         }
         assert json.loads((out / 'provenance.json').read_text()) == {
-            **rp, 'expected_test_count': 30, 'test_binaries': dp['test_binaries'],
+            **rp, 'expected_test_count': 33, 'test_binaries': dp['test_binaries'],
         }
         assert (out / 'production/cua-driver.exe').read_bytes() == binary and not (out / 'leg.json').exists()
 

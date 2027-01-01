@@ -90,7 +90,7 @@
         },
         {
           "file": "patches/0010-windows-window-capture.patch",
-          "sha256": "3ed01275cfd80446547e16e44b9f4cf8769265219007c53256da6d0d1625f9aa"
+          "sha256": "1ad6c249ebaf29efbb5b4737cb55cb419481f3d00980b54314eba60e845a2137"
         }
       ],
       "desktop_control_profile": {
