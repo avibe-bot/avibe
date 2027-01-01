@@ -217,7 +217,9 @@ def test_bootstrap_overlaps_only_after_session_access(monkeypatch, tmp_path):
 
     monkeypatch.setattr(internal_client, "turn_state", turn_state)
     monkeypatch.setattr(messages_service, "list_session_messages", read)
-    assert owner.get("/api/sessions/missing/bootstrap", base_url="http://localhost").status_code == 404
+    missing = owner.get("/api/sessions/missing/bootstrap", base_url="http://localhost")
+    # The code alone: the page says it in words, never the id.
+    assert (missing.status_code, missing.get_json()) == (404, {"code": "not_found"})
     assert _get(viewer, f"/api/sessions/{ids['session_b']}/bootstrap").status_code in (403, 404)
     assert not calls
     assert owner.get(f"/api/sessions/{ids['session_a']}/bootstrap", base_url="http://localhost").status_code == 200

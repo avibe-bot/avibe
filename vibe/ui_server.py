@@ -14390,8 +14390,8 @@ async def sessions_bootstrap(session_id: str):
     # existence and access before dispatching any controller work.
     try:
         session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
-    except LookupError as err:
-        return jsonify({"error": str(err)}), 404
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
 
     async def runtime():
         if (person := await _person_of(session_id)) is None:

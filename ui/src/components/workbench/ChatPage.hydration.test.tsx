@@ -1051,7 +1051,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       expect(await screen.findByText('inbox page')).toBeTruthy();
       expect(screen.queryByText('chat refused')).toBeNull();
     } else {
-      expect(await screen.findByText('chat refused')).toBeTruthy();
+      expect(await screen.findByText(status === 404 ? 'chat.notFound' : 'chat refused')).toBeTruthy();
       expect(screen.queryByText('inbox page')).toBeNull();
     }
   });
@@ -1081,6 +1081,25 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
 
     expect(screen.getByText('common.loading')).toBeTruthy();
     expect(screen.queryByText('stale bootstrap failed')).toBeNull();
+  });
+
+  it('says in an open chat that it is gone, when a later read answers so', async () => {
+    mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+    mocks.api.getSessionBootstrap
+      .mockReset()
+      .mockResolvedValueOnce(bootstrapPayload('session-new'))
+      .mockRejectedValue(Object.assign(new Error('not_found'), { status: 404 }));
+    render(
+      <MemoryRouter initialEntries={['/chat/session-new']}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.queryByText('common.loading')).toBeNull());
+    expect(screen.queryByText('chat.notFound')).toBeNull();
+    act(() => mocks.events?.onAuthorizationChanged({ resource_kinds: [] }));
+    expect((await screen.findByRole('alert')).textContent).toContain('chat.notFound');
   });
 
   it('ignores a bootstrap success after a newer same-route refresh starts', async () => {
