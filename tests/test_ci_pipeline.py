@@ -1616,11 +1616,12 @@ def test_windows_agent_isolates_the_full_arm_installer_regardless_of_smoke() -> 
     from scripts.ci_scenario_evidence import matrix_size
 
     job = _jobs()["windows-agent"]
-    assert job["timeout-minutes"] == 20 and job["strategy"]["fail-fast"] is False
+    assert job["timeout-minutes"] == "${{ matrix.minutes }}"
+    assert job["strategy"]["fail-fast"] is False
     assert job["strategy"]["matrix"] == {"include": [
-        {"os": "windows-latest", "suite": "agent"},
-        {"os": "windows-11-arm", "suite": "agent"},
-        {"os": "windows-11-arm", "suite": "installer"},
+        {"os": "windows-latest", "suite": "agent", "minutes": 20},
+        {"os": "windows-11-arm", "suite": "agent", "minutes": 20},
+        {"os": "windows-11-arm", "suite": "installer", "minutes": 30},
     ]}
     assert matrix_size(job) == 3  # scenario-evidence must expect the extra JUnit artifact
     steps = job["steps"]
@@ -4553,6 +4554,14 @@ def test_lint_master_jobs_declare_bounded_timeout_minutes() -> None:
         if name in pr_only_jobs:
             continue
         timeout = job.get("timeout-minutes")
+        if name == "windows-agent" and timeout == "${{ matrix.minutes }}":
+            matrix = job["strategy"]["matrix"]
+            assert set(matrix) == {"include"} and matrix["include"]
+            for index, row in enumerate(matrix["include"]):
+                minutes = row.get("minutes")
+                if type(minutes) is not int or not 1 <= minutes <= 30:
+                    unbounded.append(f"{name}[{index}]={minutes!r}")
+            continue
         max_minutes = 45 if name == "ui-browser-checks" else 30
         if type(timeout) is not int or not (1 <= timeout <= max_minutes):
             unbounded.append(f"{name}={timeout!r}")
