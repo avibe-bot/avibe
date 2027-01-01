@@ -281,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        must: [before, after]
+        must: ${{ fromJSON(contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -298,8 +298,13 @@ jobs:
           set -a; source row17/words.env; set +a; mkdir -p new
           gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci; W=$(find ci -name '*.whl' | head -1); cp "$W" new/; W="new/$(basename "$W")"
           sha256sum "$W"
-          if [ "${{ matrix.must }}" = after ] && [ -d row17/over_words ]; then python3 row17/lay_over.py "$W" row17/over_words; fi
-          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          if [ "${{ matrix.must }}" != before ] && [ -d row17/over_words ]; then python3 row17/lay_over.py "$W" row17/over_words; fi
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"
+          if [ "${{ matrix.must }}" = more ]; then
+            uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "avibe-os==3.3.0"
+            PYTHONDONTWRITEBYTECODE=1 python3 row17/words_more.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$W"; exit
+          fi
+          uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           PYTHONDONTWRITEBYTECODE=1 python3 row17/words_first.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
   silent-import:
     if: contains(github.event.head_commit.message, '[import]')
