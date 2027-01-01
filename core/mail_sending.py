@@ -314,7 +314,7 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     """Of everything that goes out, each part with its length before it: a yes is for exactly this."""
     parts = [letter_id, one.name, one.label, one.display, one.to, one.subject, one.body, str(len(one.refs)), *one.refs, str(len(files))]
     for file in files:
-        parts += [file.name, file.type, hashlib.sha256(file.data).hexdigest()]
+        parts += [file.name, file.type, file.sum.hex()]
     whole = hashlib.sha256(b"avibe-mail:outgoing-letter:v1\0")
     for part in parts:
         data = part.encode()
@@ -387,11 +387,12 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
     try:
         with mail_files.copying():
             kept, _ = mail_files.save(uid, found, "")
+        parcel = _parcel(uid, kept, found) if _large(found) else None  # Here, with every sum of theirs: below, the one writer is held.
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)
-            if _large(found):
-                mail_goes_up.keep(conn, asdict(binding), _parcel(uid, kept, found), now)
+            if parcel:
+                mail_goes_up.keep(conn, asdict(binding), parcel, now)
                 if not one.asks:  # Else with his yes, and before it nothing leaves.
                     conn.execute(outbox.update().filter_by(row_id=uid).values(state=mail_goes_up.STATE))
     except BaseException:
@@ -408,7 +409,7 @@ def _parcel(uid: str, kept: list[dict], files: list[File]) -> mail_goes_up.Parce
         return sum43(hashlib.sha256(data).digest())
 
     return mail_goes_up.Parcel(uid, tuple(file.name for file in files), tuple(
-        mail_sources.Source(str(mail_files.place(uid, place)), len(file.data), of(file.data), tuple(of(file.data[at:at + PIECE]) for at in range(0, len(file.data), PIECE) or [0]))
+        mail_sources.Source(str(mail_files.place(uid, place)), len(file.data), sum43(file.sum), tuple(of(file.data[at:at + PIECE]) for at in range(0, len(file.data), PIECE) or [0]))
         for place, file in zip(kept, files)))
 
 
@@ -648,7 +649,7 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
             end(conn, uid, "failed")  # Something here is not what was written any more.
         return None
     return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject, text=one.body,
-                files=[dict(name=f.name, type=f.type, size=len(f.data), sha256=sum43(hashlib.sha256(f.data).digest())) if _large(files)
+                files=[dict(name=f.name, type=f.type, size=len(f.data), sha256=sum43(f.sum)) if _large(files)
                        else dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
                 in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs), **(dict(html=html) if html else {})), tries, bool(row.attempted_at)
 

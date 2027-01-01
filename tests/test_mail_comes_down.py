@@ -1,7 +1,9 @@
 """The way down of a letter's files (contract, part F, 2, 6, 9, 19, 26 to 30): what arrives, when the end of a letter counts as files, and how they come."""
 import asyncio
 import json
+import os
 import shutil
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -398,3 +400,108 @@ def test_a_new_pairing_takes_no_facts_away(down, small):
     with down.up.homes.services["Two"].engine.begin() as conn:
         conn.execute(models.mail_friend_work.delete())
     assert [each["name"] for each in down.states()["files"]] == ["a.bin"] and down.states()["text"] == "Here they are."
+
+
+def _wish(down):
+    with down.up.homes.services["Two"].engine.connect() as conn:
+        raw = conn.scalar(select(models.mail_friend_work.c.payload_json).filter_by(kind=mail_comes_down.AVIBES.kind))
+        return json.loads(raw) if raw else None
+
+
+def _lost(down, monkeypatch, times):
+    """avibe.bot does not hear that a file is here, so many times."""
+    from core.mail_relay import Failure, Relay, RelayError
+
+    said, done = [], Relay.done_files
+
+    def hears(self, *args):
+        said.append(args[-1])
+        if len(said) <= times:
+            raise RelayError(Failure.NETWORK)
+        return done(self, *args)
+
+    monkeypatch.setattr(Relay, "done_files", hears)
+    return said
+
+
+def test_that_a_file_is_here_is_said_until_avibe_bot_has_heard_it(down, small, monkeypatch):
+    """Else its sender is told after seven days that nobody has said to have it."""
+    said = _lost(down, monkeypatch, 3)
+    down.write(("a.bin", _data(small)), ("b.bin", _data(small)))
+    down.run()
+    assert down.states()["later"] == [] and said == [0, 1] and [one["n"] for one in _wish(down)["owed"]] == [0, 1]
+    for _ in range(4):
+        down.up.homes.relay.advance(700)
+        down.run()
+    assert said == [0, 1, 0, 1, 0] and _wish(down) is None and not down.up.lies
+    down.up.homes.relay.advance(700)
+    down.run()
+    assert len(said) == 5
+
+
+def test_what_is_still_to_be_said_outlives_another_wish_and_holds_up_nothing(down, small, monkeypatch):
+    said = _lost(down, monkeypatch, 1)
+    down.write(("a.bin", _data(small)))
+    down.run()
+    uid = _came(down.up)[0].id
+    with down.up.homes.services["Two"].engine.begin() as conn:
+        mail_fetch.want(conn, uid, [5], mail._now(), mail_comes_down.AVIBES)  # Of a page left open.
+    assert [one["n"] for one in _wish(down)["owed"]] == [0]
+    down.write(("c.bin", _data(small)))
+    down.run()
+    assert all(not row["later"] for row in [down.states()]) and said[:2] == [0, 0]
+
+
+def test_it_is_said_no_more_when_its_days_are_over_or_our_pair_is_another(down, small, monkeypatch):
+    said = _lost(down, monkeypatch, 99)
+    down.write(("a.bin", _data(small)))
+    down.run()
+    down.up.homes.relay.advance(8 * 86400)
+    down.run()
+    assert len(said) == 1 and _wish(down) is None
+
+
+def _old(path):
+    os.utime(path, (time.time() - 7200,) * 2)
+
+
+def test_what_lies_half_here_goes_once_nobody_waits_for_it(down, small):
+    down.write(("film.mov", _data(5 * small)))
+    down.up.gives = [None, None, Answer.UNKNOWN]
+    down.run()
+    half, = down.files.glob("*/.coming-*")
+    engine = down.up.homes.services["Two"].engine
+    _old(half)
+    mail_files.sweep(engine)
+    assert half.exists()  # It is on its way.
+    with engine.begin() as conn:  # He has unbound this Avibe.
+        conn.execute(models.mail_friend_work.delete())
+    os.utime(half)
+    mail_files.sweep(engine)
+    assert half.exists()  # Too young: a step may be at it.
+    _old(half)
+    beside = half.parent / "report.pdf"
+    beside.write_bytes(b"his")
+    _old(beside)
+    mail_files.sweep(engine)
+    assert not half.exists() and beside.read_bytes() == b"his"
+
+
+def test_days_that_end_within_a_piece_leave_nothing_half(down, small, monkeypatch):
+    down.write(("film.mov", _data(5 * small)))
+    lane, fetched = type(down), type(down)._fetched
+
+    def late(self, *args):
+        data = fetched(self, *args)
+        if len(down.up.gets) == 2:
+            down.up.homes.relay.advance(7 * 86400)
+        return data
+
+    monkeypatch.setattr(lane, "_fetched", late)
+    down.run()
+    halves = list(down.files.glob("*/.coming-*"))
+    assert down.states()["later"][0]["state"] == "gone" and _wish(down) is None
+    for half in halves:
+        _old(half)
+    mail_files.sweep(down.up.homes.services["Two"].engine)
+    assert halves and not list(down.files.glob("*/.coming-*"))
