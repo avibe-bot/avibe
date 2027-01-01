@@ -160,7 +160,8 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
   as silent prereleases by `.github/workflows/android-release.yml` (separate
   from the `android-release` signing job and `release-mirror` R2 credentials)
   and populate only `latest/Avibe_android.apk` and
-  `latest/Avibe_android.apk.sha256`. A matching tag is not authorization to
+  `latest/Avibe_android.apk.sha256`. Its optional `source_sha` names the proven
+  master commit to build; the tools stay at master's head. A matching tag is not authorization to
   install a runtime.
 - Other Avibe tags are named in a warning and skipped before asset validation.
   Previously published objects under now-ignored tags (including Iroh Apple,
