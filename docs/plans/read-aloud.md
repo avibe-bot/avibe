@@ -49,6 +49,12 @@ waited for whole).
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
 under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
 
+**The line is opened before the press** (`core/cloud_line.py`). A new one to avibe.bot takes 0.45 s, about a third of the wait
+for the first sound (test-app, 2027-01-01). When the button for a message comes into sight, in the bar or beside the
+bubble, the page says so to the same route with `{"soon": true}`, at most once in half a minute and not before voice is
+allowed. The host looks who may as for a piece, then fetches one file from avibe.bot, with no credential and no word of the
+message, and keeps that line for a minute. A press within about 0.7 s of the bar opens its own, as does anything that fails.
+
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
 the rest stays for the voice box. The answer names the first day of the next month in UTC, when it begins anew.

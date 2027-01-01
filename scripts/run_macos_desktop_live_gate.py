@@ -61,6 +61,14 @@ class GateError(Exception):
         self.code, self.classification, self.detail = code, classification, detail
 
 
+class RowCleanupError(GateError):
+    """The clean-up after a row failed. What the row itself had shown stands beside it."""
+
+    def __init__(self, err: GateError, row_result: dict[str, Any], row_error: BaseException | None) -> None:
+        super().__init__(err.code, err.classification, err.detail)
+        self.row_result, self.row_error = row_result, row_error
+
+
 def parse_release_tag(tag: str, invalid_code: str = "invalid_release_tag") -> ReleaseSpec:
     if not isinstance(tag, str):
         raise GateError(invalid_code, "input_error")
@@ -925,17 +933,27 @@ def _kill_quiet(pid: int, sig: int) -> None:
     except OSError: pass
 
 
+def _end_case_processes(case_root: Path, belongs: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
+    """TERM, then KILL, until none is left. Returns whom it found."""
+    found: dict[int, dict[str, Any]] = {}
+    for sig in (15, 9, 9):
+        rows = [r for r in _ps_case(case_root) if belongs(r)]
+        if not rows:
+            break
+        for row in rows:
+            found[row["pid"]] = row
+            _kill_quiet(row["pid"], sig)
+        time.sleep(1.5)
+    return list(found.values())
+
+
 def _cleanup_case(case_root: Path, home: Path, manifests: list[dict[str, Any]], desktop_env: dict[str, str], owned_pids: set[int]) -> None:
+    # The App first: an open App starts a stopped Avibe again after three missed answers.
+    _end_case_processes(case_root, lambda r: r["role"] == "desktop_app" and r["pid"] in owned_pids)
     for manifest in manifests:
         try: intel_smoke.stop_bundled_runtime(home, manifest, desktop_env)
         except Exception: pass
-    for sig in (15, 9):
-        targets = sorted(owned_pids & {r["pid"] for r in _ps_case(case_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"}})
-        if not targets:
-            return
-        for pid in targets:
-            _kill_quiet(pid, sig)
-        time.sleep(1.5)
+    _end_case_processes(case_root, lambda r: r["role"] in {"desktop_app", "runtime_service", "runtime_ui"} and r["pid"] in owned_pids)
 
 
 def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
@@ -1108,6 +1126,25 @@ def _cleanup_rollback_row(
     manifests: list[dict[str, Any]],
     desktop_env: dict[str, str],
     owned_pids: set[int],
+    row_result: dict[str, Any],
+) -> None:
+    """Runs in the row's `finally`: neither what the row returns nor what it raises may be lost to it."""
+    row_error = sys.exc_info()[1]
+    try:
+        _cleanup_rollback_row_processes(row_name, sub_root, home, manifests, desktop_env, owned_pids, row_result)
+    except Exception as exc:
+        err = exc if isinstance(exc, GateError) else GateError(type(exc).__name__, "unexpected_error", {"message": str(exc)[:400]})
+        raise RowCleanupError(err, row_result, row_error) from exc
+
+
+def _cleanup_rollback_row_processes(
+    row_name: str,
+    sub_root: Path,
+    home: Path,
+    manifests: list[dict[str, Any]],
+    desktop_env: dict[str, str],
+    owned_pids: set[int],
+    row_result: dict[str, Any],
 ) -> None:
     try:
         owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
@@ -1122,6 +1159,11 @@ def _cleanup_rollback_row(
             for pid in lingering:
                 _kill_quiet(pid, sig)
             time.sleep(0.5)
+        # A start the App had begun goes on without it, so whatever runs from the row's own
+        # Runtime is ended too, and named in the report: nothing should be left by now.
+        late = _end_case_processes(sub_root, lambda r: r["role"] in {"desktop_app", "runtime_service", "runtime_ui"} or r["runtime_slot"] is not None)
+        if late and row_result:
+            row_result["ended_after_stop"] = sorted(f"{r['role']} {r['runtime_slot']}" for r in late)
     finally:
         _wait_zero_case_processes(sub_root, f"{row_name}_cleanup")
         _wait_step(
@@ -1325,6 +1367,7 @@ def _run_rollback_way_back_row(
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     killed_target_services: set[int] = set()
     target_app_pids: set[int] = set()
+    row_result: dict[str, Any] = {}
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -1411,7 +1454,7 @@ def _run_rollback_way_back_row(
         if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError(f"{row_name}_workbench_not_hydrated", "product_failure")
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
-        return {
+        row_result.update({
             "row": row_name,
             "quarantine_mode": quarantine_mode,
             "initial_app_quarantine": orig["initial_app_quarantine"],
@@ -1429,9 +1472,10 @@ def _run_rollback_way_back_row(
             "sentinel_preserved": sentinel_ok,
             "click_methods": click_methods,
             "runtime_slots": ps_after["slots"],
-        }
+        })
+        return row_result
     finally:
-        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, row_result)
 
 
 def _assert_exact_restored_app(
@@ -1840,6 +1884,7 @@ def _run_rollback_unapproved_exits_cleanly_row(
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     target_app_pids: set[int] = set()
     pre_seen_restored: set[int] = set()
+    row_result: dict[str, Any] = {}
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -1945,7 +1990,7 @@ def _run_rollback_unapproved_exits_cleanly_row(
         final_diag = _assert_exact_restored_app(row_name, sub_root, restored_pid, excluded, owned_pids)
         ps_after = evaluate_single_runtime(final_diag, orig["slot_prefix"], restored_pid)
         owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
-        return {
+        row_result.update({
             "row": row_name,
             "quarantine_mode": "unapproved",
             "initial_app_quarantine": orig["initial_app_quarantine"],
@@ -1962,9 +2007,10 @@ def _run_rollback_unapproved_exits_cleanly_row(
             "sentinel_preserved": sentinel_ok,
             "click_methods": click_methods,
             "runtime_slots": ps_after["slots"],
-        }
+        })
+        return row_result
     finally:
-        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, row_result)
 
 
 def _run_rollback_refused_db_row(
@@ -1979,6 +2025,7 @@ def _run_rollback_refused_db_row(
     home, avibe_home, desktop_env = _prepare_env(sub_root)
     orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    row_result: dict[str, Any] = {}
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_refused_db_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -2023,7 +2070,7 @@ def _run_rollback_refused_db_row(
         if db_sha_after != db_sha_before:
             raise GateError("refused_db_modified_sqlite_during_read_only_check", "product_failure")
         _assert_wal_missing_or_empty(avibe_home)
-        return {
+        row_result.update({
             "row": "refused_database_incompatible",
             "obstacle_path": obstacle_path,
             "rollback_record": _read_json(home / UPDATE_ROLLBACK_REL),
@@ -2032,9 +2079,10 @@ def _run_rollback_refused_db_row(
             "wal_missing_or_empty": True,
             "target_not_skipped": True,
             "click_methods": click_methods,
-        }
+        })
+        return row_result
     finally:
-        _cleanup_rollback_row("refused_db", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _cleanup_rollback_row("refused_db", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, row_result)
 
 
 def _run_rollback_refused_occupied_row(
@@ -2049,6 +2097,7 @@ def _run_rollback_refused_occupied_row(
     home, avibe_home, desktop_env = _prepare_env(sub_root)
     orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    row_result: dict[str, Any] = {}
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_refused_occ_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -2084,7 +2133,7 @@ def _run_rollback_refused_occupied_row(
             _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="initial")
             time.sleep(10.0)
             rec = _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="after_10s")
-            return {
+            row_result.update({
                 "row": "refused_port_occupied",
                 "occupied_port": dummy.port,
                 "decision_seconds": decision_seconds,
@@ -2094,9 +2143,10 @@ def _run_rollback_refused_occupied_row(
                 "rechecked_after_seconds": 10,
                 "target_not_skipped": True,
                 "click_methods": click_methods,
-            }
+            })
+            return row_result
     finally:
-        _cleanup_rollback_row("refused_occ", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _cleanup_rollback_row("refused_occ", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, row_result)
 
 
 def _run_rollback_quit_during_wait_row(
@@ -2112,6 +2162,7 @@ def _run_rollback_quit_during_wait_row(
     orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token, quarantine_mode="approved")
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     target_app_pids: set[int] = set()
+    row_result: dict[str, Any] = {}
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_quit_wait_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -2197,7 +2248,7 @@ def _run_rollback_quit_during_wait_row(
         if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError("quit_wait_workbench_not_hydrated", "product_failure")
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
-        return {
+        row_result.update({
             "row": "quit_during_30s_wait",
             "obstacle_path": obstacle_path,
             "quit_method": quit_method,
@@ -2210,9 +2261,10 @@ def _run_rollback_quit_during_wait_row(
             "sentinel_preserved": sentinel_ok,
             "click_methods": click_methods,
             "runtime_slots": ps_after["slots"],
-        }
+        })
+        return row_result
     finally:
-        _cleanup_rollback_row("quit_wait", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _cleanup_rollback_row("quit_wait", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids, row_result)
 
 
 def _rollback_scope_metadata(rollback_row: str) -> dict[str, Any]:
@@ -2283,11 +2335,19 @@ def run_rollback(
         ])
     row_specs = [spec for spec in all_specs if spec[0] == rollback_row] if rollback_row != "all" else all_specs
     failed_rows: list[str] = []
+    failed_cleanups: list[str] = []
     for idx, (name, row_sub_root, fn) in enumerate(row_specs):
         row_started = time.monotonic()
         abort_after_row = False
+        cleanup: RowCleanupError | None = None
         try:
-            row_res = fn()
+            try:
+                row_res = fn()
+            except RowCleanupError as err:
+                cleanup = err
+                if not err.row_result:
+                    raise (err.row_error or err)
+                row_res = err.row_result
             rows[name] = {"status": "pass", "elapsed_seconds": round(time.monotonic() - row_started, 2), "result": row_res}
             if name == "way_back_unapproved_exits_cleanly" and isinstance(row_res.get("hard_case_outcome"), str):
                 outcome = str(row_res["hard_case_outcome"])
@@ -2317,16 +2377,27 @@ def run_rollback(
             }
             if _lingering_row_open_pids(row_sub_root, set()) != []:
                 abort_after_row = True
+        if cleanup is not None:
+            failed_cleanups.append(name)
+            rows[name]["cleanup"] = {
+                "status": "fail",
+                "classification": cleanup.classification,
+                "error_code": cleanup.code,
+                "error_detail": _attach_bootstrap_log_tail(cleanup.detail, row_sub_root),
+            }
+            # The next rows would only find the port taken: they are named as not run.
+            abort_after_row = True
         if abort_after_row and idx + 1 < len(row_specs):
             summary["aborted_remaining_rows"] = [rem_name for rem_name, _, _ in row_specs[idx + 1 :]]
         if on_row_done is not None:
             on_row_done(summary)
         if abort_after_row:
             break
-    if failed_rows:
-        failed_classes = {rows[n].get("classification") for n in failed_rows}
+    if failed_rows or failed_cleanups:
+        failed_classes = {rows[n].get("classification") for n in failed_rows} | {rows[n]["cleanup"]["classification"] for n in failed_cleanups}
         top_class = "arrangement_failure" if failed_classes == {"arrangement_failure"} else "product_failure"
-        raise GateError("rollback_rows_failed", top_class, {"failed_rows": failed_rows})
+        detail = {"failed_rows": failed_rows, **({"failed_cleanups": failed_cleanups} if failed_cleanups else {})}
+        raise GateError("rollback_rows_failed" if failed_rows else "rollback_cleanup_failed", top_class, detail)
     return summary
 
 

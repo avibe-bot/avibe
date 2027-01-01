@@ -5138,24 +5138,60 @@ def _claim_recorded_ui(pid: int) -> bool:
     return is_ui_server
 
 
-def _ui_of_another_program(pid: int) -> bool:
-    """Whether this UI was started for a change of program that never came to its end.
+def ui_started_for(pid: int) -> str | None:
+    """The program a change of program started this UI for, "" when none did, None when that cannot be read.
 
     Every program layer of one app has the same Runtime id. A change starts its
-    UI with the layer's name (`vibe/program_layer_switch.py`); one that was cut
-    off can leave that UI serving while the program before is started again.
+    UI with the layer's name (`vibe/program_layer_switch.py`).
+    """
+
+    from core.program_layer import sealed_loader
+
+    loader = sealed_loader()
+    if loader is None:
+        return None
+    try:
+        return psutil.Process(pid).environ().get(loader.TRY_ENV) or ""
+    except (psutil.Error, OSError):
+        return None
+
+
+def recorded_ui_started_for() -> str | None:
+    """`ui_started_for` the recorded UI; None without one."""
+
+    pid = _read_pid_file(paths.get_runtime_ui_pid_path())
+    return ui_started_for(pid) if pid else None
+
+
+def _program_of_the_service() -> str | None:
+    """The program whose entry the running service was started with; None without a service, or when unreadable."""
+
+    from core.program_layer import sealed_loader
+
+    loader, pid = sealed_loader(), service_occupant_pid()
+    if loader is None or loader.program_home is None or pid is None:
+        return None
+    try:
+        return loader._script(psutil.Process(pid).cmdline(), loader.program_home)[0]
+    except (psutil.Error, OSError):
+        return None
+
+
+def _ui_of_another_program(pid: int) -> bool:
+    """Whether this UI was started for another program than the service runs.
+
+    A change that was cut off can leave its UI serving while the program before
+    is started again. The service decides, not who asks: a start that finds a
+    whole new program, service and UI, is itself the program of before.
     """
 
     from core.program_layer import SEALED, sealed_loader
 
+    started_for = ui_started_for(pid)
+    if not started_for:
+        return False
     loader = sealed_loader()
-    if loader is None:
-        return False
-    try:
-        started_for = psutil.Process(pid).environ().get(loader.TRY_ENV)
-    except (psutil.Error, OSError):
-        return False
-    return bool(started_for) and started_for != (os.environ.get(loader.TRY_ENV) or loader.active or SEALED)
+    return started_for != (_program_of_the_service() or os.environ.get(loader.TRY_ENV) or loader.active or SEALED)
 
 
 def claim_desktop_runtime_start(*, include_ui: bool = True) -> None:

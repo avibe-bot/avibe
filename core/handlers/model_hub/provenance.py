@@ -340,6 +340,10 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
             ("stream_started", "modelHub.errors.engine_down_streamed"),
         ),
     ),
+    "turn.engine_locked": TurnOutcomeRenderingRule(
+        outcome="failed_terminal", discriminator="engine_locked",
+        copy_keys=(("default", "modelHub.launch.engine_locked"),),
+    ),
     "turn.streamed_fallback": TurnOutcomeRenderingRule(
         outcome="failed_terminal",
         discriminator="streamed_fallback",
@@ -773,6 +777,7 @@ REQUEST_NONFALLBACK_TURN_OUTCOME = produce_turn_outcome(
     "turn.request_nonfallback"
 )
 ENGINE_DOWN_TURN_OUTCOME = produce_turn_outcome("turn.engine_down")
+ENGINE_LOCKED_TURN_OUTCOME = produce_turn_outcome("turn.engine_locked")
 
 
 @dataclass(frozen=True)

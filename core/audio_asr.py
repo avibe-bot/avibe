@@ -166,19 +166,20 @@ class AudioAsrService:
         return getattr(self.config, "audio_asr", None) or AudioAsrConfig()
 
     def _runtime_config(self) -> AudioAsrRuntimeConfig | None:
-        # Readiness is decided by ``VibeCloudRemoteAccessConfig`` so this
-        # service and the config projections that gate the ASR controls can
-        # never disagree about whether the pairing is usable.
+        # Device voice can be the first request after pairing, before a chat
+        # refreshes the controller. Only a previously bound target constrains it.
         cloud = getattr(getattr(self.config, "remote_access", None), "vibe_cloud", None)
-        if cloud is None or not cloud.is_runtime_paired():
+        if cloud is None:
             return None
-        # A device can speak before a chat refreshes the controller after
-        # re-pairing. Read the current credentials without retargeting the audio.
         try:
             live = V2Config.read_network(recover=False).remote_access.vibe_cloud
         except (OSError, ValueError):
             return None
-        if (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id) or not live.is_runtime_paired():
+        if not live.is_runtime_paired():
+            return None
+        if cloud.instance_id and (
+            not cloud.is_runtime_paired() or (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id)
+        ):
             return None
         from vibe.account_session_revoke import pairing_epoch
         from vibe.system_secrets import request_credentials, resolve_remote_access

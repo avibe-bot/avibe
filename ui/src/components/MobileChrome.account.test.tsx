@@ -73,18 +73,23 @@ describe('MobileBrandHeader native account action', () => {
     expect(auth.signOut).not.toHaveBeenCalled();
   });
 
-  it('uses the existing Web sign-out path when native presentation rejects', async () => {
-    installBridge(vi.fn(async () => {
-      throw new Error('unsupported');
-    }));
+  it('does not sign out when a second tap is refused because the account already covers the page', async () => {
+    const call = vi.fn<() => Promise<null>>().mockResolvedValueOnce(null)
+      .mockRejectedValueOnce({ code: 'forbidden', message: 'The selected instance is not visible.' });
+    installBridge(call);
     render(
       <MemoryRouter>
         <MobileBrandHeader nativeAccountAction />
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'appShell.accountMenuLabel' }));
-    await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
+    const button = screen.getByRole('button', { name: 'appShell.accountMenuLabel' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(auth.signOut).not.toHaveBeenCalled();
   });
 
   it('does not sign out if a second compatibility tap arrives after the account sheet opens', async () => {
@@ -155,7 +160,7 @@ describe('MobileBrandHeader instance name (ui/design: mobile-app/switcher/b-home
     expect(call.mock.calls.filter(([method]) => method === 'app.info')).toHaveLength(1);
   });
 
-  it('signs out on the Web when the shell refuses to open its Account page', async () => {
+  it('does not sign out when the shell refuses to open its Account page', async () => {
     const refusing = vi.fn(async (method: string) => {
       if (method === 'app.showAccount') throw { code: 'invalid_params', message: 'start' };
       return shell('Studio')(method);
@@ -163,8 +168,9 @@ describe('MobileBrandHeader instance name (ui/design: mobile-app/switcher/b-home
     installBridge(refusing, B);
     header();
     fireEvent.click(screen.getByRole('button', { name: 'appShell.accountMenuLabel' }));
-    await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
-    expect(refusing).toHaveBeenCalledWith('app.showAccount', { start: 'account' });
+    await waitFor(() => expect(refusing).toHaveBeenCalledWith('app.showAccount', { start: 'account' }));
+    await act(async () => undefined);
+    expect(auth.signOut).not.toHaveBeenCalled();
   });
 
   it('takes over the header only when the Android compatibility bridge arrives', async () => {

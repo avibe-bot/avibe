@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom';
 import { apiFetch } from '../../lib/apiFetch';
 import { beginBackgroundWorkPause } from '../../lib/backgroundWorkPause';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { getLoadedVoiceRealtimeStandby, loadVoiceRealtimeStandby } from '../../lib/voiceRealtimeStandbyLoader';
 import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
@@ -27,7 +28,7 @@ import {
   VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
-import { nativeCaptureEndReason } from '../../lib/nativeVoiceCapture';
+import { nativeCaptureEndReason } from '../../lib/nativeCaptureEnd';
 import {
   holdFollowed,
   holdMissReason,
@@ -3041,7 +3042,17 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // overlap the ~200 ms hold delay instead of waiting for hold recognition.
     // When the runtime is already loaded, invoke prewarmVoiceCapture() synchronously on the
     // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
-    if (availableRef.current === true && voiceConsentForPress() === 'granted') primeCloudToken();
+    if (availableRef.current === true && voiceConsentForPress() === 'granted') {
+      primeCloudToken();
+      const loadedStandby = getLoadedVoiceRealtimeStandby();
+      if (loadedStandby) {
+        loadedStandby.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+      } else {
+        void loadVoiceRealtimeStandby().then((mod) => {
+          mod.warmVoiceRealtimeStandby({ allowWithoutChatSurface: true });
+        }).catch(() => undefined);
+      }
+    }
     const loadedRuntime = getLoadedVoiceRuntime();
     if (loadedRuntime) {
       if (!appRecordsEveryTake()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);

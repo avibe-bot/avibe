@@ -22,6 +22,9 @@ const AHEAD_SECONDS = 5;
 /** A silence longer than this, because the voice is still being made, is shown as the waiting it is. */
 const SILENCE_MS = 500;
 
+/** The host keeps the line that was opened beforehand for a minute (`core/cloud_line.py`). */
+const LINE_MS = 30_000;
+
 /** Which tap the work belongs to: what an earlier one still has under way ends nothing here. */
 let turn = 0;
 let asked: AbortController | null = null;
@@ -71,14 +74,25 @@ class Refused extends Error {
   }
 }
 
-/** `stream`: as it is being made, where the host has it so; the answer's type says which. */
-async function ask(room: string, id: string, piece: number, signal: AbortSignal, stream = false): Promise<Response> {
-  const answer = await apiFetch(`/api/sessions/${encodeURIComponent(room)}/messages/${encodeURIComponent(id)}/aloud`, {
+const post = (room: string, id: string, body: object, signal?: AbortSignal) =>
+  apiFetch(`/api/sessions/${encodeURIComponent(room)}/messages/${encodeURIComponent(id)}/aloud`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(stream ? { piece, stream } : { piece }),
+    body: JSON.stringify(body),
     signal,
   });
+
+let lineUntil = 0;
+/** The button for this message has come into sight. The host opens its line to avibe.bot now, and the press need not wait for it. */
+export function aloudInSight(room: string, id: string): void {
+  if (performance.now() < lineUntil || !readAloudOffered() || knownVoiceConsent() !== 'granted') return;
+  lineUntil = performance.now() + LINE_MS;
+  void post(room, id, { soon: true }).catch(() => undefined);
+}
+
+/** `stream`: as it is being made, where the host has it so; the answer's type says which. */
+async function ask(room: string, id: string, piece: number, signal: AbortSignal, stream = false): Promise<Response> {
+  const answer = await post(room, id, stream ? { piece, stream } : { piece }, signal);
   if (!answer.ok) {
     const body = (await answer.json().catch(() => null)) as { code?: string; again_on?: string } | null;
     if (body?.code === 'voice_consent_required') throw new Refused('ask');
@@ -150,6 +164,7 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
     askThenRead(room, message);
     return;
   }
+  lineUntil = 0; // The press takes the line.
   takeSound(stopAloud);
   // Another sound of the page, a film or a recording in a message, gives way too.
   document.querySelectorAll<HTMLMediaElement>('audio, video').forEach((each) => {

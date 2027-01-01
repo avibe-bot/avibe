@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MoreAccountSection } from './MorePage';
@@ -73,7 +73,10 @@ describe('MoreAccountSection', () => {
     expect(auth.signOut).not.toHaveBeenCalled();
   });
 
-  it('falls back to web sign-out when native presentation rejects', async () => {
+  it('does not sign out when native account presentation is refused', async () => {
+    const call = vi.fn(async () => {
+      throw { code: 'forbidden', message: 'The selected instance is not visible.' };
+    });
     Object.defineProperty(window, 'avibeNative', {
       configurable: true,
       value: {
@@ -81,9 +84,7 @@ describe('MoreAccountSection', () => {
         platform: 'ios',
         shellVersion: '1.0 (1)',
         capabilities: { accountPresentation: 1, app: 1 },
-        call: vi.fn(async () => {
-          throw { code: 'failed', message: 'unavailable' };
-        }),
+        call,
         on: vi.fn(() => () => undefined),
       },
     });
@@ -93,6 +94,8 @@ describe('MoreAccountSection', () => {
       screen.getByRole('button', { name: 'appShell.openMobileAccount' }),
     );
 
-    await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+    await act(async () => undefined);
+    expect(auth.signOut).not.toHaveBeenCalled();
   });
 });

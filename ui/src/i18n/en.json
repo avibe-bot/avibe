@@ -10032,6 +10032,18 @@
       "disk-full": {
         "title": "Not enough free space to update",
         "detail": "Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update."
+      },
+      "disk-space": {
+        "title": "Not enough free space to update",
+        "detail": "Free up some space, then press Update."
+      },
+      "process-limit": {
+        "title": "Too many programs are running to update",
+        "detail": "This computer limits how many programs can run at once, and the limit is reached, so the update can't start. Close some you don't need, such as browsers left in the background, then select “Update” again."
+      },
+      "network": {
+        "title": "The update didn't finish",
+        "detail": "Check your connection and try again."
       }
     },
     "action": {

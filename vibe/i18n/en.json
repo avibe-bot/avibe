@@ -1765,6 +1765,7 @@
       "waiting_without_retry": "This request could not complete. Automatic recovery has ended. You can retry model {model} or choose another model.",
       "interrupted": "Model {model} is unavailable: {blockers}. Open Models to resolve it.",
       "credential_unreadable": "{source}: {detail}",
+      "engine_locked": "Model Hub did not start, so this message has no answer yet.",
       "route_unconfigured": "Model {model} has no configured route. Open Models to configure one.",
       "route_set_aside": "Model {model} can't be used right now: the provider {source} may have been set up in a newer Avibe, and this version doesn't recognize it. Updating Avibe usually brings it back, or choose another model for now.",
       "route_set_aside_many": "Model {model} can't be used right now: the providers {source} may have been set up in a newer Avibe, and this version doesn't recognize them. Updating Avibe usually brings them back, or choose another model for now.",

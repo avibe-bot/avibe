@@ -277,6 +277,14 @@ describe('SettingsDependenciesPage · Model Hub engine updates', () => {
     expect(within(card()).queryByRole('button', { name: 'settings.dependencies.repair' })).toBeNull();
   });
 
+  it('tries an engine that was given up once more when Retry is pressed', async () => {
+    engineRow = engine({ active_release: null, update_state: 'blocked', update_reason: 'engine_no_authorized_recovery_target' });
+    await renderPage();
+    await waitFor(() => expect(strip()?.dataset.engineUpdates).toBe('cannotStart'));
+    await userEvent.click(within(strip()!).getByRole('button', { name: 'update.action.retry' }));
+    await waitFor(() => expect(api.runEngineOperation).toHaveBeenCalledWith('update'));
+  });
+
   it('leaves a broken engine to repair before it talks about updates', async () => {
     engineRow = engine({ status: 'error', reason: 'engine_start_failed', update_state: 'up_to_date' });
     await renderPage();

@@ -1765,6 +1765,7 @@
       "waiting_without_retry": "本次请求未完成，自动恢复已结束。你可以重试模型 {model} 或切换模型。",
       "interrupted": "模型 {model} 当前不可用：{blockers}。请前往「模型」页处理。",
       "credential_unreadable": "{source}：{detail}",
+      "engine_locked": "模型网关没能启动，这条消息还没有回答。",
       "route_unconfigured": "模型 {model} 尚未配置路由。请前往「模型」页配置。",
       "route_set_aside": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。",
       "route_set_aside_many": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它们。更新 Avibe 通常就能恢复，也可以先换一个模型。",
