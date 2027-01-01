@@ -80,11 +80,11 @@ The I6 lane owns `scripts/incus_regression.py` usage and the actual scenario.
    version/platform/hashes. Installation must leave the prior choice unchanged.
    An already opted-in owner can start using it after the other gates pass; do
    not mistake installation for an inert operation on an enabled instance.
-4. The backend lane supplies an allowlisted paired regression fixture, normal
-   user authentication and the certificate-order/current routes. The minimal
-   overlay is `DIRECT_CERT_ENABLED=true` plus
-   `DIRECT_CERT_ALLOWED_INSTANCE_IDS=<verified regression instance ID>` on the
-   **same backend** receiving this pairing's heartbeats. If the instance is
+4. The backend lane supplies a paired regression fixture, normal user
+   authentication and the certificate-order/current routes. The minimal
+   overlay is `DIRECT_CERT_ENABLED=true` on the **same backend** receiving
+   this pairing's heartbeats; it applies to every instance paired there, no
+   list of instances exists. If the instance is
    production-paired, stop for a scope decision rather than re-pairing it or
    changing its backend URL. Permission alone is insufficient: the issuer,
    account and DNS zone configuration and matching binding must also exist;
