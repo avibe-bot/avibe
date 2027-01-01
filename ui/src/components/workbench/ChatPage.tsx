@@ -398,6 +398,19 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 const scheduledEmptyTopicDiscards = new Map<string, number>();
 const emptyTopicDiscardGeneration = new Map<string, number>();
+/** Topics left untouched and so deleted. Their entry is still in the browser's history. */
+const discardedEmptyTopics = new Set<string>();
+
+/** Back came to a topic that was never begun and is gone: it goes on to the page before it. */
+function PassOverDiscardedTopic({ onPass }: { onPass: () => void }) {
+  const passed = useRef(false);
+  useEffect(() => {
+    if (passed.current) return;
+    passed.current = true;
+    onPass();
+  }, [onPass]);
+  return null;
+}
 
 const noopPendingSubscribe = () => () => {};
 const zeroPendingVersion = () => 0;
@@ -3152,7 +3165,8 @@ export const ChatPage: React.FC = () => {
             setWorking(false);
           }
         } else {
-          setError(errorMessage(err) ?? String(err));
+          // Gone: the page says so in its own words, not by the code of the answer.
+          setError((err as { status?: unknown } | null)?.status === 404 ? null : errorMessage(err) ?? String(err));
           setFailedBootstrapSessionId(sessionId);
           setUnavailableSessionId(sessionUnavailable(err) ? sessionId : null);
           chatSnapshotRead.fail();
@@ -6245,7 +6259,9 @@ export const ChatPage: React.FC = () => {
               return;
             }
             emptyTopicDiscardGeneration.delete(targetId);
-            void api.discardEmptySession(targetId, { keepalive: true, token });
+            void api.discardEmptySession(targetId, { keepalive: true, token }).then(({ deleted }) => {
+              if (deleted) discardedEmptyTopics.add(targetId);
+            });
           })
           .catch(() => {
             // Fail safe: if kept voice takes cannot be read, leave the empty chat intact
@@ -6569,6 +6585,9 @@ export const ChatPage: React.FC = () => {
     // A notification can outlive its chat. Its tap lands in the Inbox, not on an error.
     if (viewState === 'failed' && openedFromNotification && unavailableSessionId === sessionId) {
       return <Navigate to="/inbox" replace />;
+    }
+    if (unavailableSessionId === sessionId && discardedEmptyTopics.has(sessionId)) {
+      return <PassOverDiscardedTopic key={sessionId} onPass={goBack} />;
     }
     return (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 py-8">

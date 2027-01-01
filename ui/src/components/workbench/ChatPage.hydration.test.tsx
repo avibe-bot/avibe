@@ -1051,7 +1051,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       expect(await screen.findByText('inbox page')).toBeTruthy();
       expect(screen.queryByText('chat refused')).toBeNull();
     } else {
-      expect(await screen.findByText('chat refused')).toBeTruthy();
+      expect(await screen.findByText(status === 404 ? 'chat.notFound' : 'chat refused')).toBeTruthy();
       expect(screen.queryByText('inbox page')).toBeNull();
     }
   });

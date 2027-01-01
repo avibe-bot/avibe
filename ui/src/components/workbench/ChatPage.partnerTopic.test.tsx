@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import type { InboxSession, SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -876,6 +876,56 @@ describe('a topic with a partner', () => {
     expect(mocks.composer).not.toBeNull();
     openMenu();
     expect(screen.getByText('chat.archived.restore')).toBeTruthy();
+  });
+
+  it.each([
+    [true, '/list', 'goes on to the page before it once the topic is deleted'],
+    [false, '/chat/top_kept', 'stays in a topic the server kept'],
+  ])('Back to an untouched topic left by a tap (deleted: %s) ends on %s: %s', async (deleted, endsOn) => {
+    const id = deleted ? 'top_gone' : 'top_kept';
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      session: { ...topic, id, title: '', status: 'active', metadata: { opened_empty_by: 'local', opened_empty_token: 'tok' } },
+      capabilities: { can_chat: true }, agents: [], default_agent_name: null, config: { ui: {} }, messages: [],
+      next_after_id: null, next_before_id: null, turn_state: state('idle'), queued: [], draft: { text: '', updated_at: null },
+    });
+    mocks.api.discardEmptySession.mockImplementation(async () => {
+      if (deleted) mocks.api.getSessionBootstrap.mockRejectedValue(Object.assign(new Error('not_found'), { status: 404 }));
+      return { ok: true, deleted };
+    });
+    window.history.replaceState({ idx: 0, key: 'start' }, '', '/list');
+    render(
+      <BrowserRouter>
+        <Link to={`/chat/${id}`}>new</Link>
+        <Link to="/partner">partner</Link>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+          <Route path="*" element={<Address />} />
+        </Routes>
+      </BrowserRouter>,
+    );
+    fireEvent.click(screen.getByText('new'));
+    await waitFor(() => expect(mocks.composer).not.toBeNull());
+    fireEvent.click(screen.getByText('partner'));
+    await waitFor(() => expect(mocks.api.discardEmptySession).toHaveBeenCalledWith(id, { keepalive: true, token: 'tok' }));
+    await act(async () => { await Promise.resolve(); });
+    expect(window.location.pathname).toBe('/partner');
+
+    act(() => window.history.back());
+    await waitFor(() => expect(window.location.pathname).not.toBe('/partner'));
+    await waitFor(() => expect(window.location.pathname).toBe(endsOn));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(window.location.pathname).toBe(endsOn);
+  });
+
+  it('says in words that a chat is gone, never the code of the answer', async () => {
+    mocks.api.getSessionBootstrap.mockRejectedValue(Object.assign(new Error('not_found'), { status: 404, code: 'not_found' }));
+    render(
+      <MemoryRouter initialEntries={['/chat/top_never']}>
+        <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('chat.notFound')).toBeTruthy();
+    expect(screen.queryByText('not_found')).toBeNull();
   });
 
   it('re-reads the topic row when bots.changed arrives while initial bootstrap is still in flight', async () => {
