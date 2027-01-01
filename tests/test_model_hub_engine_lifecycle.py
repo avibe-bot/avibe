@@ -1273,6 +1273,20 @@ def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch
     assert not value["quarantine"] and not value["interrupted"] and owner.status()["state"] != "blocked"
 
 
+@pytest.mark.parametrize("record", ["not locked", "unreadable"])
+def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
+    """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""
+    import asyncio
+
+    owner, _supervisor, adapter, _only = _locked(tmp_path, monkeypatch, True)
+    if record == "unreadable":
+        owner.journal.path.write_text("{")
+    else:
+        owner.journal.save({**owner.journal.load(), "blocked": None})
+    monkeypatch.setattr(adapter, "recover_lifecycle", lambda: asyncio.sleep(60))  # Avibe has just started.
+    asyncio.run(asyncio.wait_for(adapter.retry_locked_engine(), 5))
+
+
 @pytest.mark.parametrize("settled", [True, False])
 @pytest.mark.parametrize("why", ["fails again", "is withdrawn"])
 def test_a_retry_does_not_bring_an_engine_that_still_fails_or_was_taken_back(tmp_path, monkeypatch, settled, why):

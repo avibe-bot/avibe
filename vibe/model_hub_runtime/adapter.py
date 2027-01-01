@@ -2525,18 +2525,20 @@ class CLIProxyEngineAdapter:
         """Whether the engine was given up: nothing but a person's Retry starts it again."""
         if self.lifecycle is None:
             return False
+        from vibe.model_hub_runtime.journal import JournalError
         from vibe.model_hub_runtime.lifecycle import LOCKED
 
-        value = await run_owned_in_thread(self.lifecycle.journal.load)
+        try:
+            value = await run_owned_in_thread(self.lifecycle.journal.load)
+        except JournalError:
+            return False  # Its record cannot be read: that is another failure, and the recovery's to mend.
         return value is not None and value["blocked"] in LOCKED
 
     async def retry_locked_engine(self) -> None:
         """A person presses Retry. An engine that was given up gets one more try, from whoever needs it next; Avibe does that
         never by itself, or one that takes the service down would be started for ever."""
-        if self.lifecycle is None:
-            return
-        await self.recover_lifecycle()
-        if await self.engine_locked():
+        if await self.engine_locked():  # Asked first: after a start the recovery can wait half a minute for quiet.
+            await self.recover_lifecycle()
             async with self._engine_update_lock:
                 await run_owned_in_thread(self.lifecycle.retry_required)
 

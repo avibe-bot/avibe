@@ -2023,8 +2023,8 @@ def create_app(
 
         failure_retry = retry_binding(delivery)
         hub = getattr(controller, "model_hub_service", None)
-        if failure_retry and delivery["state"] in ("reserved", "queued") and hub is not None:
-            # His Retry under the message is worth the one in Models. Should it fail, the message says so itself.
+        if failure_retry and failure_retry.get("manages") and delivery["state"] in ("reserved", "queued") and hub is not None:
+            # The Retry of somebody who has the one in Models is worth the same. Should it fail, the message says so itself.
             try:
                 await hub.retry_locked_engine()
             except Exception:

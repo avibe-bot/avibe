@@ -2365,10 +2365,7 @@ class _ModelHubUsageAndProbeMixin:
     async def engine_locked(self) -> bool:
         """Whether the engine was given up, so that no request is answered before a person presses Retry."""
         locked = getattr(self.adapter, "engine_locked", None)
-        try:
-            return callable(locked) and await locked()
-        except Exception:
-            return False  # Its record cannot be read: that is another failure.
+        return callable(locked) and await locked()
 
     async def retry_locked_engine(self) -> None:
         """Only for a person's press, in Models or under a failed message."""
