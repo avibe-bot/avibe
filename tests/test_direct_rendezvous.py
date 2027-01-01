@@ -1415,6 +1415,13 @@ def first_write(instance, caplog, monkeypatch):
     clock.now = 0
     monkeypatch.setattr(direct_rendezvous, "monotonic_ns", lambda: clock.now * 1_000_000)
     caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    # The keys of these tests are the iPhone App's unless a test says otherwise: only its
+    # link can be one from memory. Every answer given in them is given to the App.
+    for key in (CLIENT_ENDPOINT, "0" * 64, *(f"{n:064x}" for n in range(1, 80))):
+        rv._admissions[key] = direct_rendezvous._Admission("sub-1", 2**62, None, 0, "ios")
+    admit = rv._admit
+    monkeypatch.setattr(rv, "_admit", lambda key, subject, until, now, session, kind: admit(
+        key, subject, until, now, session, "iphone_app"))
     return rv, clock, lambda: [m for m in caplog.messages if m.startswith("direct first_write ")]
 
 
@@ -1517,6 +1524,56 @@ def test_the_declared_route_template_never_repeats_what_was_asked_for():
     assert _declared_route_template(scope("POST", f"/nothing/{secret}")) == "none"
     for method, path in (("POST", f"/api/vault/secrets/{secret}/signing-policy"), ("PUT", f"/nothing/{secret}")):
         assert secret not in _declared_route_template(scope(method, path))
+
+
+def test_only_the_iphone_apps_link_can_be_one_from_memory(first_write):
+    rv, clock, lines = first_write
+    tail = "word=none word_before_write_ms=-1"
+
+    def kind_of(key, kind):
+        rv._admissions[key].client = kind
+
+    # The desktop app asks over its old link, lets it go 200 ms later and dials what it was
+    # told: its answer lies BEFORE its last link's close. It has no memory to dial from, so
+    # the link was asked for, and its refresh four minutes on is no write before the yes.
+    desktop = f"{70:064x}"
+    kind_of(desktop, "desktop")
+    rv.observe_path(desktop, 1, 1, "open", None)
+    clock.now = 1_000
+    rv._first_writes.offered(desktop, direct_ingress=True)
+    clock.now = 1_200
+    rv.observe_path(desktop, 1, 1, "close", None)
+    clock.now = 1_500
+    rv.observe_path(desktop, 1, 2, "open", None)
+    clock.now = 241_500
+    rv.note_write(desktop, "web")
+    assert lines()[-1] == f"direct first_write client=web link=asked after_open_ms=240000 asked_before_open_ms=500 {tail} before_yes=na"
+
+    # The iPhone App in the very same order: it may have dialled what it remembered, with an
+    # ordinary admission, inside the 300 seconds of its last answer. That stays a link from memory.
+    phone = f"{71:064x}"
+    rv.observe_path(phone, 1, 1, "open", None)
+    clock.now = 242_000
+    rv._first_writes.offered(phone, direct_ingress=True)
+    clock.now = 242_200
+    rv.observe_path(phone, 1, 1, "close", None)
+    clock.now = 242_500
+    rv.observe_path(phone, 1, 2, "open", None)
+    clock.now = 243_000
+    rv.note_write(phone, "ios")
+    assert lines()[-1] == f"direct first_write client=ios link=memory after_open_ms=500 asked_before_open_ms=500 {tail} before_yes=yes"
+
+    # An admission whose kind is not known, and a key with no admission at all: the line
+    # calls the link neither asked nor from memory, and says nothing about the yes.
+    for number, kind in ((72, "unknown"), (73, "browser"), (74, None)):
+        key = f"{number:064x}"
+        if kind is None:
+            del rv._admissions[key]
+        else:
+            kind_of(key, kind)
+        rv.observe_path(key, 1, 1, "open", None)
+        rv.note_write(key, "ios")
+        assert lines()[-1] == "direct first_write client=ios link=unknown after_open_ms=-1 asked_before_open_ms=-1 word=none word_before_write_ms=-1 before_yes=na"
 
 
 async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_write):

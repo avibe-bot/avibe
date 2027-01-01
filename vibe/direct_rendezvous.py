@@ -773,7 +773,7 @@ class _FirstWrites:
                 self.last_lost_offer = max(self.last_lost_offer or 0, lost.offered)
         return history
 
-    def path(self, peer: str, ordinal: int, phase: str) -> None:
+    def path(self, peer: str, ordinal: int, phase: str, client: str | None = "ios") -> None:
         key = (peer, ordinal)
         if phase == "close":
             history = self.peer(peer)
@@ -790,6 +790,12 @@ class _FirstWrites:
             kind = "asked" if offered is not None and offered >= since else "memory"
             if offered is None and self.last_lost_offer is not None and self.last_lost_offer >= since:
                 kind = "unknown"
+            if kind == "memory" and client != "ios":
+                # Only the iPhone App dials what it remembers. The desktop app has no memory:
+                # its link was asked for, also where the answer came before its last link
+                # closed (it asks over the old link, lets it go and dials what it was told).
+                # Where the admission's kind is not known, the line calls the link neither.
+                kind = "asked" if client == "desktop" else "unknown"
             asked_ms = -1 if offered is None else (now - offered) // 1_000_000
             word = ("yes", history.yes) if history.yes is not None else None
             self.links[key] = _Link(now, kind, asked_ms, word)
@@ -1269,9 +1275,9 @@ class DirectRendezvous:
             if publisher is not self._publisher:
                 return "unknown"
             # The transport peer and ordinal do not require a session label.
-            with suppress(Exception):
-                self._first_writes.path(peer, ordinal, phase)
             admission = self._admissions.get(peer)
+            with suppress(Exception):
+                self._first_writes.path(peer, ordinal, phase, admission.client if admission else None)
             if (not admission or not admission.session or not epoch or admission.epoch != epoch
                     or admission.until <= self._clock() or not key_limited_ttl(self._retire_at, 1)):
                 return "unknown"
