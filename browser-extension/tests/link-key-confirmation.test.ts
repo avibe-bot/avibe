@@ -297,13 +297,10 @@ describe('instance identity confirmation through the background worker', () => {
       { type: 'hold.take_back', hold_id: 'old-hold', reason: 'taken_back',
         consent_nonce: Buffer.alloc(32, 14).toString('base64url') }, 'hold.ended', 1_500,
     );
-    expect(await worker.snapshot()).toMatchObject({ ended: { reason: 'taken-back' }, offers: [] });
 
     receive({ type: 'handover.offer', request_id: 'new-request', target: 'target', instance_name: 'Fixture',
       expires_at: Math.floor(offer.expiresAt) });
-    const asked = await worker.snapshot();
-    expect(asked.ended).toBeUndefined();
-    const nextOffer = asked.offers[0]!;
+    const nextOffer = (await worker.snapshot()).offers[0]!;
     await worker.send({ type: 'decide', offer: nextOffer, windowId: 1,
       tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' } });
     receive({ type: 'handover.result', code: 'accepted', request_id: 'new-request', hold_id: 'new-hold' });

@@ -141,6 +141,16 @@ function Popup() {
   const staged = state?.staged;
   const offers = state?.offers ?? [];
   const canOffer = state?.tab !== undefined && windowId !== undefined;
+  // The window changes by itself when a request arrives or a handover ends. "Hand over" must not come to lie under a click
+  // that was meant for another button, so it waits until the window has stood still for a moment.
+  const layout = state && JSON.stringify([state.ended?.active.holdId, live?.holdId, staged?.requestId, state.issue, canOffer, offers.map((offer) => offer.requestId)]);
+  const [stood, setStood] = useState<string>();
+  useEffect(() => {
+    if (layout === undefined || layout === stood) return;
+    const timer = setTimeout(() => setStood(layout), stood === undefined ? 0 : 700);
+    return () => clearTimeout(timer);
+  }, [layout, stood]);
+  const moved = stood !== undefined && layout !== stood;
   const setup = state?.account && !state.confirmedSetup && rows.length > 0;
   const idle = !setup && !live && !staged && offers.length === 0 && !state?.ended;
   const reconnectHeading = needsReconnectHeading(state);
@@ -235,14 +245,14 @@ function Popup() {
           <Note>{t('handoverConfirming')}</Note>
           <Button variant="outline" onClick={() => void act({ type: 'take-back', holdId: staged.requestId })}><Undo2 />{t('takeBack')}</Button>
         </>}
-        {offers.length > 0 && !state.ended && <>
+        {offers.length > 0 && <>
           <Label>{live ? t('stillWaiting') : offers.length === 1 ? t('request') : t('requestCount', { count: offers.length })}</Label>
           {!live && state.tab && <TabRow tab={state.tab} />}
           {!live && !canOffer && <Note>{t('cannotHandOver')}</Note>}
           {offers.map((offer) => <div key={`${offer.instanceId}:${offer.requestId}`} className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface p-3">
             <Requester offer={offer} expiry />
             <div className="flex gap-2">
-              <Button size="sm" variant="brand" className="flex-1" disabled={busy || !!live || !!staged || !canOffer}
+              <Button size="sm" variant="brand" className="flex-1" disabled={busy || moved || !!live || !!staged || !canOffer}
                 onClick={() => { if (canOffer) void act({ type: 'decide', offer, windowId, tab: state.tab }); }}>{t('handOver')}</Button>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
                 if (windowId !== undefined) void act({ type: 'decide', offer, windowId });
