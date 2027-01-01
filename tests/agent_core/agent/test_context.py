@@ -984,8 +984,11 @@ def test_a_memory_says_which_messages_nobody_read_for_it_and_a_drop_keeps_saying
     # The user's words are only claimed where they stand.
     assert "nothing of them is here. Read them" in rows.rows[-1].payload["summary"]
     more(2)
-    _, said = condense(2, memo=(MemoItem(1, "go", False),), checkpoint="the same memory")
-    assert "nothing of them is here but the user's words. Read them" in rows.rows[-1].payload["summary"] and len(said) == 2
+    words = [MemoItem(seq, f"word {seq} " + "x" * 400, False) for seq in range(1, 9)]
+    _, said = condense(2, memo=fit_memo(words, 125), checkpoint="the same memory")
+    summary = rows.rows[-1].payload["summary"]
+    assert "word 1 " in summary and "word 8 " in summary and "word 3 " not in summary  # The memo has no room for all.
+    assert "nothing of them is here except the user's words shown above. Read them" in summary and len(said) == 2
     more(2)
     _, said = condense(2, mode="normal", checkpoint="a new memory, written over all of it")
     assert said == []

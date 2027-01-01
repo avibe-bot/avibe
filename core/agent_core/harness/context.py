@@ -357,7 +357,7 @@ CHECKPOINT_OMITTED = "An earlier checkpoint was too large for this model and was
 #: A memory written without reading some of the messages it stands for says which (section 8 b, c). The numbers are
 #: ``context_seq``, as a memo entry's.
 LEFT_OUT = "[Messages {spans} did not fit when this was written: nothing of them is here{words}.{look}]"
-LEFT_OUT_WORDS = " but the user's words"
+LEFT_OUT_WORDS = " except the user's words shown above"  # Not all of them: the memo has its own budget (``fit_memo``).
 LEFT_OUT_LOOK = " Read them in the earlier record before you rely on that part."
 #: Read back from a stored summary, where only the harness can write a line right before ``<artifacts>`` (``_framed``).
 _LEFT_OUT = re.compile(r"^\[Messages (#\d+ to #\d+(?: and #\d+ to #\d+)*) did not fit .*\]\n<artifacts>$", re.MULTILINE)
