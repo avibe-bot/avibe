@@ -1172,6 +1172,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_preparation_failed = False
         self._engine_preparation_failure_reason: str | None = None
         self._engine_preparation_failure_cause: str | None = None
+        self._searches_itself: set[str] = set()  # HostedEvidence.searches_itself
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
         # An engine that was given up: who waits for it, and the one loop that tries it for them all.
