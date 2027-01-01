@@ -1239,20 +1239,28 @@ def _locked(tmp_path, monkeypatch, settled):
 
 
 @pytest.mark.parametrize("settled", [True, False])
-@pytest.mark.parametrize("pressed", ["Retry", "Check for updates"])
+@pytest.mark.parametrize("pressed", ["Retry under Models", "Retry under Dependencies"])
 def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch, settled, pressed):
     """The page said "Ready", its Retry did nothing, and every chat through the Hub stayed without an answer."""
     import asyncio
 
     owner, supervisor, adapter, only = _locked(tmp_path, monkeypatch, settled)
 
+    def still_locked():
+        return owner.status()["state"] == "blocked" and owner.journal.load()["quarantine"] and supervisor.running is None
+
+    async def under_dependencies(update):
+        await adapter.request_engine_operation(update=update)
+        await asyncio.wait_for(adapter._engine_operation_task, 20)
+
     async def main():
         for by_itself in (lambda: adapter._reconcile_engine(explicit=False), adapter.ensure_installed, adapter.start):
             with pytest.raises((JournalError, EngineUnavailableError)):
                 await asyncio.wait_for(by_itself(), 20)
-            assert owner.status()["state"] == "blocked" and owner.journal.load()["quarantine"] and supervisor.running is None
-        press = adapter.retry_locked_engine() if pressed == "Retry" else adapter._reconcile_engine(explicit=True)
-        await asyncio.wait_for(press, 20)
+            assert still_locked()
+        await under_dependencies(update=False)  # A check only looks. That is why the page offers "Retry" there.
+        assert still_locked()
+        await (adapter.retry_locked_engine() if pressed == "Retry under Models" else under_dependencies(update=True))
         await asyncio.wait_for(adapter.start(), 20)
 
     from vibe.model_hub_runtime.supervisor import EngineUnavailableError
