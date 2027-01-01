@@ -114,6 +114,7 @@ _AUTHORIZATION_REVISION_CACHE: _AuthorizationRevisionCache | None = None
 _AUTHORIZATION_REVISION_SYNC_LOCK = threading.Lock()
 _AUTHORIZATION_REVISION_POLL_LOCK = threading.Lock()
 _AUTHORIZATION_REVISION_POLL_STARTED = False
+_RESET_WAIT_NOTED: tuple[str, str] | None = None
 _AUTHORIZATION_REFRESH_LOCK = threading.Lock()
 _AUTHORIZATION_REFRESH_FAILURES: dict[tuple[str, str, str, str, int], float] = {}
 _AUTHORIZATION_REFRESH_RESULTS: dict[
@@ -2855,6 +2856,22 @@ def _desktop_replay_delay() -> int:
         return 15
 
 
+def _note_reset_wait(reason: str | None) -> None:
+    """Say once where an unbinding or reset stands still. Only the phase and a fixed code, never an exception's text."""
+    global _RESET_WAIT_NOTED
+    from vibe import binding_reset
+    noted = None
+    if reason is not None:
+        try:
+            noted = (binding_reset._read()['phase'], reason)
+        except Exception:
+            noted = ('unreadable', reason)
+    if noted is not None and noted != _RESET_WAIT_NOTED:
+        logger.log(logging.INFO if reason == 'waiting' else logging.WARNING,
+                   "Clearing this computer's binding has not finished: step=%s reason=%s", *noted)
+    _RESET_WAIT_NOTED = noted
+
+
 def _drive_pending_pairing() -> tuple[bool, int]:
     """One scheduled recovery step; a journal always preempts probing the old key.
 
@@ -2865,12 +2882,15 @@ def _drive_pending_pairing() -> tuple[bool, int]:
     from vibe.binding_admission import reset_in_progress
     if reset_in_progress():
         from vibe import binding_reset
+        from vibe.personal_claim_client import ClaimError
         try:
-            binding_reset.resume()
-        except Exception:
+            outcome = binding_reset.resume()
+        except Exception as exc:
             # Leave unreadable, stale or interrupted intents fenced. Do not log
             # journal contents or interpret a recovery error as a credential verdict.
+            _note_reset_wait(exc.code if isinstance(exc, ClaimError) else type(exc).__name__)
             return True, 60
+        _note_reset_wait('waiting' if outcome == {'state': 'unbinding'} else None)
         return True, 1
     record, error = _read_pending_pairing_record()
     if error:
