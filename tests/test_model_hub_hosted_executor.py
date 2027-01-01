@@ -1158,8 +1158,8 @@ async def test_a_gpt_source_that_cannot_search_apart_costs_nobody_his_search(tmp
     assert any(source.get("snippet") for source in answer["record"]["sources"])
     assert [entry[0] for entry in service.adapter.invocations] == [OPENAI] * tries + ([XAI] if served == XAI else [])
     turn, after = hop()
-    if itself:  # Word for word what is sent today.
-        assert after == {"native": "assumed", "replay": "assumed", "declaration": {"type": "web_search"}, "include": ["web_search_call.action.sources"]}
+    if itself:  # Declared word for word as today; the mark is for a chat that is open already.
+        assert after == {"native": "assumed", "replay": "assumed", "declaration": {"type": "web_search"}, "include": ["web_search_call.action.sources"], "searches_itself": True}
         assert not any(slot.preferred for slot in turn.executors["web_search"])
     else:
         assert after == before and turn.executors["web_search"][0].preferred

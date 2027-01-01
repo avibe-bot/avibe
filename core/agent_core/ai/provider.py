@@ -51,6 +51,7 @@ class HostedToolRoute:
     which the gateway's executor chain runs. ``replay`` is whether a hosted payload may go back verbatim to this hop.
     ``refused``: the hop's own Source would run the tool but refused it (a current refusal, C-6 ``refused``), so a call
     here is a fallback from that Source.
+    ``searches_itself``: the hop's Source refused to search apart (C-6), so a chat that declares the function goes native.
     """
 
     mode: Literal["native", "proxy"]
@@ -60,6 +61,7 @@ class HostedToolRoute:
     refused: bool = False
     #: Internal reason this request selected a recovery proxy, never refusal/capability evidence.
     route_switch: Optional[str] = None
+    searches_itself: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("native", "proxy"):
@@ -72,6 +74,8 @@ class HostedToolRoute:
             raise ValueError("a route switch must use a proxy hosted tool")
         if self.refused and self.mode != "proxy":
             raise ValueError("a tool its Source refused runs as its function")
+        if self.searches_itself and self.mode != "native":
+            raise ValueError("a Source that searches itself runs the tool natively")
         if self.mode == "proxy":
             if self.declaration is not None or self.include:
                 raise ValueError("a proxy hosted tool has no native declaration or include")

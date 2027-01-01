@@ -781,6 +781,8 @@ def hop_hosted_tools(
         if facts.native == "assumed":
             entry["declaration"] = dict(facts.declaration or {})
             entry["include"] = list(facts.include)
+            if tool == "web_search" and evidence.searches_itself and identity_digest(source) in evidence.searches_itself:
+                entry["searches_itself"] = True
         if facts.refused:
             entry["refused"] = True
         entries[tool] = entry
