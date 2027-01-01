@@ -31,9 +31,23 @@ def test_the_same_avibe_comes_back_after_one_yes(damaged, terminal, capsys):
     assert said.index("come back here") < said.index("Account:") < said.index("Ready.") < said.index("connect Health once more")
     assert _state() == "ok" and _cloud().instance_id == "inst_A" and local._installation_id() == damaged.installation
     assert damaged.peer.calls[0][1]["mode"] == "login" and remote_login.state() == "bound"
+    # Only its person's browser says which Avibe it had. avibe.bot is not told by the computer, which has no proof of it.
+    assert "https://avibe.bot/connect/ABCD234567?avibe=inst_A\n" in said and "inst_A" not in str(damaged.peer.calls[0])
 
 
-@pytest.mark.parametrize("computer,said_so", [(None, "If\nthat is a different computer, it can no longer be opened remotely"), ("Mac mini", "This address opens Mac mini now.")])
+def test_a_damaged_binding_writes_no_traceback_into_the_terminal(damaged, terminal, capfd, caplog):
+    """What the command says itself is enough. A logger without a handler writes warnings to the terminal."""
+    from vibe import instance_address
+
+    _grants(damaged.peer)
+    terminal.answers = ["y"]
+    with caplog.at_level("INFO", logger=instance_address.logger.name):
+        assert instance_address.current_binding() is None and _login() == 0
+    lines = [each for each in caplog.records if each.name == instance_address.logger.name]
+    assert lines and all(each.levelname == "INFO" and not each.exc_info for each in lines) and "Traceback" not in "".join(capfd.readouterr())
+
+
+@pytest.mark.parametrize("computer,said_so", [(None, "If that is a different\ncomputer, it can no longer be opened remotely"), ("Mac mini", "avibe.bot lists the computer at this address as Mac mini.")])
 def test_the_computer_that_has_it_now_is_named_before_the_question(damaged, terminal, capsys, computer, said_so):
     """Also one with the name of this computer: servers and cloned machines share theirs."""
     _grants(damaged.peer)

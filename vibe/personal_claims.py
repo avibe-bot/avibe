@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 import json
 import secrets
@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from typing import ClassVar
+from urllib.parse import quote
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -391,6 +392,10 @@ class _Flow:
                 raise ClaimError("sign_in_unavailable") from None
             self.mode = OLDER_MODE[self.mode]
             ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
+        if self.own:
+            # avibe.bot cannot know which Avibe this computer had, unless a claim told it. So the link says it, for the page alone:
+            # it opens at that Avibe and offers no other. An older avibe.bot overlooks it, and the same link without it works as well.
+            ticket = replace(ticket, url=f"{ticket.url}?avibe={quote(source.instance, safe='')}")
         self.ticket = ticket
         self._cleanup_client = client
         self._check_time()
