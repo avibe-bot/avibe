@@ -445,6 +445,10 @@ final class DirectIrohTransport {
     }
 
     private var returnTimes: ReturnTimes?
+    /// The row of a return that began to carry reads ahead of the yes,
+    /// kept until the yes comes or the path ends: only then is it known
+    /// whether and when the yes came.
+    private var aheadReturn: (began: TimeInterval, askedMs: Int, dialledMs: Int, carriedMs: Int)?
     /// Where the dial under way, or the live path, got its endpoint: from
     /// memory until an accepted answer has named the same endpoint.
     private var dialSource = DirectDialSource.answer
@@ -1279,6 +1283,25 @@ final class DirectIrohTransport {
         startFetch()
     }
 
+    /// Reports, once, the return that read ahead: `answered_ms` is the
+    /// public name's yes for that path, in milliseconds from the dial, or
+    /// -1 when the path ended, or another took its place, without one. So
+    /// the word `ahead` with a time says that the yes came and when.
+    private func reportAheadReturn(yesAt: TimeInterval?) {
+        guard let row = aheadReturn else {
+            return
+        }
+        aheadReturn = nil
+        var answered = -1
+        if let yesAt {
+            answered = Int(((yesAt - row.began) * 1000).rounded())
+        }
+        memory?.returned(DirectMemoryReturn(
+            askedMs: row.askedMs, answeredMs: answered, dialledMs: row.dialledMs,
+            carriedMs: row.carriedMs, word: .ahead
+        ))
+    }
+
     /// Whether the usable path carries reads with its yes still owed.
     var readsAhead: Bool {
         readAhead.isOwed
@@ -1469,6 +1492,7 @@ final class DirectIrohTransport {
                 releaseHeld()
             }
             if endedReadingAhead {
+                reportAheadReturn(yesAt: uptime())
                 readingAheadWasConfirmed()
             }
         case .another:
@@ -2077,6 +2101,8 @@ final class DirectIrohTransport {
 
     /// The path carries from now on: it becomes the live path and is reported usable.
     private func install(_ link: Link, under accepted: Lease, source: DirectDialSource) {
+        // A row that still waits belongs to a path that is over.
+        reportAheadReturn(yesAt: nil)
         installs += 1
         let offer = accepted.offer
         lease = accepted
@@ -2095,10 +2121,17 @@ final class DirectIrohTransport {
             let carried = ms(uptime())
             let said: DirectMemoryReturn.Word = source == .answer ? .answer : readAhead.isOwed ? .ahead : .yes
             let word = said.rawValue
-            memory?.returned(DirectMemoryReturn(
-                askedMs: ms(times.asked), answeredMs: ms(times.answered), dialledMs: ms(times.dialled),
-                carriedMs: carried, word: said
-            ))
+            if said == .ahead {
+                // Its row waits for the yes (`reportAheadReturn`).
+                aheadReturn = (
+                    began: times.began, askedMs: ms(times.asked), dialledMs: ms(times.dialled), carriedMs: carried
+                )
+            } else {
+                memory?.returned(DirectMemoryReturn(
+                    askedMs: ms(times.asked), answeredMs: ms(times.answered), dialledMs: ms(times.dialled),
+                    carriedMs: carried, word: said
+                ))
+            }
             Self.logger.info(
                 """
                 Direct transport return from memory: asked_ms=\(ms(times.asked), privacy: .public) \
@@ -2349,7 +2382,9 @@ final class DirectIrohTransport {
         guard let session else {
             return nil
         }
-        // However the path ends, nothing reads ahead on it any more.
+        // However the path ends, nothing reads ahead on it any more, and
+        // a row that waited for the yes is reported without one.
+        reportAheadReturn(yesAt: nil)
         readAhead.ended()
         aheadTimer?.cancel()
         aheadTimer = nil
