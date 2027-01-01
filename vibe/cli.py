@@ -17000,6 +17000,8 @@ def _add_message_args(group, description: str) -> None:
 
 def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
+    # What people type at any program to see that it is there; `vibe version` is the command in the help.
+    parser.add_argument("--version", action="version", version=f"avibe-os {__version__}", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
