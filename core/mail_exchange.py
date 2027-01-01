@@ -1105,7 +1105,11 @@ class MailExchange:
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
             if exc.code == Failure.UNAUTHORIZED:
                 self._refused = credential_scope(round_.config)
-                if self._refused != credential_scope(V2Config.load(recover=False)):
+                try:
+                    current = credential_scope(V2Config.read_network(recover=False))
+                except Exception:
+                    current = None  # Uncertainty must not lose a committed submission.
+                if self._refused != current:
                     # A late refusal is not a reason to ask the owner to pair again.
                     self.retry_at = 0
                     self.state = State.RETRY

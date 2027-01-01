@@ -110,6 +110,28 @@ def test_prepared_requests(renewed, monkeypatch, path, send):
     check_wire(renewed, head.encode() + b'\r\n\r\n' + (request.body or b''), field='status' if path == '/runtime-status' else None)
 
 
+def test_hostname_identity_survives_a_new_proof_but_credential_denial_does_not(paired, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise remote.BackendRequestError(401, {'error': 'invalid_device_secret'})
+
+    seal(paired)
+    before = instance_address.current_binding()
+    monkeypatch.setattr(remote, '_device_json_request', refuse)
+    for key in ('_read_refusal', '_authority', '_endpoint_absent', '_standing_refusal'):
+        monkeypatch.setattr(instance_address, key, None)
+    monkeypatch.setattr(instance_address, '_read_refused', False)
+    monkeypatch.setattr(instance_address, '_authority_epoch', 0)
+    assert instance_address._read_state_once(before, again=True) is None
+    assert instance_address._read_refusal_for(before) == (409, 'pairing_invalid')
+    renewed = publish()
+    after = instance_address.current_binding()
+    assert instance_address._read_refusal_for(after) is None and before == after
+    read = instance_address._StateRead(before, {'generation': 1}, 0, 0, instance_address._authority_epoch)
+    assert not instance_address._read_is_stale_locked(read)
+    binding_health._set(renewed, rejected=True)
+    assert instance_address._read_is_stale_locked(read)
+
+
 def test_a_permissions_answer_is_still_about_this_pairing(paired, monkeypatch):
     from tests.test_project_access_sync import _Response
 
@@ -228,6 +250,26 @@ def test_a_mail_refusal_cannot_require_pairing_again_after_publication(paired, m
         publish()
     exchange.tick()
     assert sent == [NAME, PROOF]
+
+
+def test_a_failed_proof_recheck_cannot_lose_a_committed_submission(paired, monkeypatch):
+    from config import paths
+    from core import mail_exchange, mail_relay
+    from storage.db import get_cached_sqlite_engine
+
+    ensure_sqlite_state()
+    seal(paired)
+    monkeypatch.setattr(mail_exchange, 'letters_released', lambda _: True)
+    exchange = mail_exchange.MailExchange(get_cached_sqlite_engine())
+    receipt = mail_exchange.Result(mail_exchange.Outcome.ACCEPTED, letter_id='stored')
+
+    def ask(turn, submit):
+        turn.submission = receipt
+        paths.get_config_path().write_bytes(b'{')
+        raise mail_relay.RelayError(mail_relay.Failure.UNAUTHORIZED)
+
+    monkeypatch.setattr(mail_exchange._Round, 'run', ask)
+    assert exchange._cycle(mail_exchange._Round(exchange), submit=True) is receipt
 
 
 @pytest.mark.asyncio

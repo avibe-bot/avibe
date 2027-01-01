@@ -22,7 +22,7 @@ import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -139,7 +139,7 @@ class Binding:
     paired: bool
     instance_kind: str
     backend_origin: str
-    proof_generation: str | None = None
+    proof_generation: str | None = field(default=None, compare=False)  # A proof is not an address change.
 
     @property
     def pairing(self) -> tuple[str, str]:
@@ -510,14 +510,14 @@ _read_refused = False  # the last read got a definitive refusal from avibe.bot
 _STANDING_REFUSALS = frozenset({"rebind_required"})
 _standing_refusal: tuple[tuple[str, str], str] | None = None
 # What the last state read was refused with, when the page has a word for it:
-# (pairing, HTTP status, code), as a rename refused the same way reaches the
+# (pairing, proof generation, HTTP status, code), as a rename refused the same way reaches the
 # page. Unlike a standing refusal it stops nothing from asking again.
 _READ_PAGE_ERRORS: dict[str, tuple[int, str]] = {
     "invalid_device_secret": (409, "pairing_invalid"),
     "forbidden": (409, "rename_ineligible"),
     "rename_ineligible": (409, "rename_ineligible"),
 }
-_read_refusal: tuple[tuple[str, str], int, str] | None = None
+_read_refusal: tuple[tuple[str, str], str | None, int, str] | None = None
 # ``ineligible_reason`` while avibe.bot has never answered a state read for this
 # instance: an avibe.bot that does not have the address endpoints yet, or one
 # that has not been reached since pairing. Not a switch: a fact, read from the
@@ -611,7 +611,11 @@ def _standing_refusal_for(binding: Binding | None) -> str | None:
 
 def _read_refusal_for(binding: Binding | None) -> tuple[int, str] | None:
     refusal = _read_refusal
-    return refusal[1:] if refusal is not None and binding is not None and refusal[0] == binding.pairing else None
+    if refusal is None or binding is None or refusal[0] != binding.pairing:
+        return None
+    if refusal[3] == 'pairing_invalid' and refusal[1] != binding.proof_generation:
+        return None
+    return refusal[2:]
 
 
 def _cleanup_allowed_locked(host: str, binding: Binding) -> bool:
@@ -735,8 +739,9 @@ def begin_cleanup_response(raw_host: str | None) -> bool | None:
         if lease is None:
             return None
         try:
-            if (binding != current_binding() or not _cleanup_allowed_locked(host, binding)
-                    or binding_health.rejected_at_epoch(binding.epoch, binding.proof_generation) is not None):
+            current = current_binding()
+            if (current is None or binding != current or not _cleanup_allowed_locked(host, current)
+                    or binding_health.rejected_at_epoch(current.epoch, current.proof_generation) is not None):
                 return False
             with _DRAINED:
                 _inflight.setdefault(host, []).append(lease)
@@ -850,10 +855,9 @@ def _read_is_stale_locked(read: _StateRead) -> bool:
     """
 
     from vibe.binding_health import rejected_at_epoch
-    if read.epoch != _authority_epoch or rejected_at_epoch(read.binding.epoch, read.binding.proof_generation) is not None:
-        return True
     current = current_binding()
-    if current is None or current.pairing != read.binding.pairing:
+    if (read.epoch != _authority_epoch or current is None or current.pairing != read.binding.pairing
+            or rejected_at_epoch(current.epoch, current.proof_generation) is not None):
         return True
     stored_generation = _load_state(read.binding.instance_id).get("generation")
     return isinstance(stored_generation, int) and read.state["generation"] < stored_generation
@@ -901,7 +905,7 @@ def _read_state_once(binding: Binding, *, again: bool = False) -> _StateRead | N
                     _standing_refusal = None
                     _endpoint_absent = binding.pairing if exc.status == 404 else None
                 worded = _READ_PAGE_ERRORS.get(code) if definitive else None
-                _read_refusal = (binding.pairing, *worded) if worded is not None else None
+                _read_refusal = (binding.pairing, binding.proof_generation, *worded) if worded is not None else None
         if exc.status == 401:
             # The binding is no longer current: no cleaning anywhere, and no
             # reply still on its way may bring it back. Only this status means
