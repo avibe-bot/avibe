@@ -555,6 +555,42 @@ describe('VaultApprovalCard protected access approval', () => {
     expect(api.fulfillVaultAccessRequest).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['passkey-cancelled', en.vaults.protectedUnlock.errors.cancelled],
+    ['operation-cancelled', null],
+  ])('says %s in words or not at all, never as a code, and the request can be approved again', async (code, words) => {
+    vault.approveProtectedRelease.mockRejectedValue(new Error(code));
+    openWindow();
+    render(card());
+    await approveWhenReady();
+    if (words) expect(await screen.findByText(words)).toBeTruthy();
+    await vi.waitFor(() => expect(vault.approveProtectedRelease).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect((screen.getByRole('button', { name: en.vaults.approval.approve }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText(code)).toBeNull();
+    expect(screen.queryByText(en.vaults.approval.errors.failed)).toBeNull();
+  });
+
+  it('a request answered elsewhere offers nothing more, but an answer under way from here ends first', async () => {
+    const view = (ended: boolean, onCancel = vi.fn()) => (
+      <I18nextProvider i18n={i18n}><VaultApprovalCard request={protectedAccess} ended={ended} onResolved={vi.fn()} onCancel={onCancel} /></I18nextProvider>
+    );
+    let refuse: (err: Error) => void = () => undefined;
+    vault.approveProtectedRelease.mockImplementation(() => new Promise((_resolve, reject) => { refuse = reject; }));
+    openWindow();
+    const { rerender } = render(view(false));
+    await approveWhenReady();
+    await vi.waitFor(() => expect(vault.approveProtectedRelease).toHaveBeenCalledOnce());
+    rerender(view(true));
+    expect(screen.queryByText(en.vaults.requests.deviceOpenNotPending)).toBeNull();
+    await act(async () => refuse(new Error('sign request is not pending')));
+    expect(screen.getByRole('status').textContent).toBe(en.vaults.requests.deviceOpenNotPending);
+    expect(screen.queryByRole('button', { name: en.vaults.approval.approve })).toBeNull();
+    const closed = vi.fn();
+    rerender(view(true, closed));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.approval.close }));
+    expect(closed).toHaveBeenCalledOnce();
+  });
+
   it.each(['Operation cancelled', 'Request expired', 'Permission denied'])('preserves specific non-integrity failure: %s', async (message) => {
     vault.approveProtectedRelease.mockRejectedValue(new Error(message));
     openWindow();
