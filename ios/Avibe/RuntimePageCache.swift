@@ -240,6 +240,9 @@ struct PageSignIns {
     private var turns = 0
     /// Instances whose live load started while their removal still ran.
     private var loadedEarly: Set<String> = []
+    /// Instances of which a live load has started since their removal was
+    /// confirmed, whether or not it finished.
+    private var loadedSince: Set<String> = []
 
     init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
         self.defaults = defaults
@@ -300,13 +303,15 @@ struct PageSignIns {
     /// The public name asked for a sign-in. Where a tag was held, what can
     /// hold code goes at once, before the sign-in page and the way back
     /// from it; asked again while that removal waits for its load, nothing
-    /// more.
+    /// more. But once a live load has started since the removal was
+    /// confirmed (and failed, or was broken off), what it left belongs to
+    /// the sign-in before: then it is cleaned once more.
     mutating func asked(for name: String) -> Step {
         guard let kept = kept(name) else {
             return .nothing
         }
         toKeep[name] = nil
-        if kept == Self.notClean, stage[name] != nil {
+        if kept == Self.notClean, stage[name] != nil, !loadedSince.contains(name) {
             return .nothing
         }
         return .clean(openingAgain: false)
@@ -336,6 +341,7 @@ struct PageSignIns {
         turn[name] = turns
         stage[name] = inFront ? 0 : nil
         loadedEarly.remove(name)
+        loadedSince.remove(name)
         return turns
     }
 
@@ -363,6 +369,7 @@ struct PageSignIns {
             loadedEarly.insert(name)
         } else if stage[name] == 1 {
             stage[name] = 2
+            loadedSince.insert(name)
         }
     }
 

@@ -471,6 +471,20 @@ final class DirectHomeMemoryTests: XCTestCase {
         load(&signIns, page)
         XCTAssertEqual(signIns.kept(page), "c")
 
+        // A cleaning waits for its load; a page is loaded under the sign-in of then and is
+        // broken off; then a sign-in is asked for. What the broken load left is not the next
+        // sign-in's: removed once more, and only then is the next tag taken.
+        XCTAssertEqual(signIns.named("d", for: page), .clean(openingAgain: true))
+        clean(&signIns, page)
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadAbandoned(page)
+        XCTAssertEqual(signIns.asked(for: page), .clean(openingAgain: false))
+        clean(&signIns, page)
+        XCTAssertEqual(signIns.asked(for: page), .nothing)
+        XCTAssertEqual(signIns.named("e", for: page), .nothing)
+        load(&signIns, page)
+        XCTAssertEqual(signIns.kept(page), "e")
+
         // Back from the sign-in before WebKit has confirmed the removal: that load does not
         // count and may have been served by what was still there, so the page is opened anew
         // after the removal although the cleaning itself loads nothing.
