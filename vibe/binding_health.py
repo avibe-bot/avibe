@@ -18,7 +18,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import V2Config
 from vibe.system_secrets import remote_config_lock as config_file_lock, request_credentials
-from vibe.account_session_revoke import pairing_epoch, pairing_epoch_for_identity
+from vibe.account_session_revoke import credential_scope, pairing_epoch, pairing_epoch_for_identity
 
 
 def _path():
@@ -26,25 +26,26 @@ def _path():
 
 
 def rejected_at(config: V2Config | None) -> float | None:
-    return rejected_at_epoch(pairing_epoch(config))
+    return rejected_at_epoch(*credential_scope(config))
 
 
-def rejected_at_epoch(epoch: str | None) -> float | None:
-    return _rejection(epoch).get('since')
+def rejected_at_epoch(epoch: str | None, generation: str | None = None) -> float | None:
+    return _rejection(epoch, generation).get('since')
 
 
-def withdrawn_at_epoch(epoch: str | None) -> float | None:
-    return _rejection(epoch).get('withdrawn_at')
+def withdrawn_at_epoch(epoch: str | None, generation: str | None = None) -> float | None:
+    return _rejection(epoch, generation).get('withdrawn_at')
 
 
-def _rejection(epoch: str | None) -> dict:
+def _rejection(epoch: str | None, generation: str | None) -> dict:
     if not epoch:
         return {}
     try:
         record = json.loads(_path().read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(record, dict) or record.get("epoch") != epoch or type(record.get("since")) not in (int, float):
+    if (not isinstance(record, dict) or record.get('epoch') != epoch or record.get('generation') != generation
+            or type(record.get('since')) not in (int, float)):
         return {}
     stamp = record.get('withdrawn_at')
     if type(stamp) is not int and not (type(stamp) is float and math.isfinite(stamp)):
@@ -54,22 +55,23 @@ def _rejection(epoch: str | None) -> dict:
 
 def _set(config: V2Config, *, rejected: bool, withdrawn: bool = False) -> None:
     """Pairing writers share this lock. A delayed read cannot affect another generation."""
-    expected_epoch = pairing_epoch(config)
-    if not expected_epoch:
+    epoch, generation = credential_scope(config)
+    if not epoch:
         return
     with config_file_lock():
         current = V2Config.load()
-        epoch = pairing_epoch(current)
-        if not current.remote_access.vibe_cloud.enabled or not epoch or epoch != expected_epoch:
+        if not current.remote_access.vibe_cloud.enabled or credential_scope(current) != (epoch, generation):
             return
         from vibe import remote_access
         journal, error = remote_access._read_pending_pairing_record()
         if error or (journal and not remote_access._issuer_replay_refused(journal)):
             return  # An exact redeem may already have committed; recovery owns this verdict.
         if rejected:
-            record = _rejection(epoch)
+            record = _rejection(epoch, generation)
             if not record or (withdrawn and 'withdrawn_at' not in record):
                 record = record or {"epoch": epoch, "since": time.time()}
+                if generation:
+                    record['generation'] = generation
                 if withdrawn:
                     record['withdrawn_at'] = time.time()
                 write_atomic(_path(), json.dumps(record))
@@ -296,16 +298,17 @@ class RevisionMonitor:
     withdrawal_seconds: float = 0.0
     last_withdrawal: float | None = None
     interval_seconds: float = 15
+    generation: str | None = None
 
     def reset(self) -> None:
-        self.epoch, self.first, self.next_probe = None, None, 0.0
+        self.epoch, self.generation, self.first, self.next_probe = None, None, None, 0.0
         self.withdrawals, self.withdrawal_seconds, self.last_withdrawal = 0, 0.0, None
 
     def due(self, config: V2Config, now: float) -> bool:
-        epoch = pairing_epoch(config)
-        if epoch != self.epoch or not config.remote_access.vibe_cloud.enabled:
+        scope = credential_scope(config)
+        if scope != (self.epoch, self.generation) or not config.remote_access.vibe_cloud.enabled:
             self.reset()
-            self.epoch = epoch
+            self.epoch, self.generation = scope
         return now >= self.next_probe
 
     def _observe_withdrawal(self, result: str, now: float) -> bool:
@@ -323,10 +326,10 @@ class RevisionMonitor:
 
     def observe(self, config: V2Config, result: str, now: float) -> bool:
         """Return whether this observation confirms withdrawal of the current pairing."""
-        if not self.epoch or pairing_epoch(config) != self.epoch:
+        if not self.epoch or credential_scope(config) != (self.epoch, self.generation):
             return False
         confirmed = self._observe_withdrawal(result, now)
-        record = _rejection(self.epoch)
+        record = _rejection(self.epoch, self.generation)
         if result in ('rejected', 'withdrawn'):
             if self.first is None:
                 self.first = now
@@ -338,7 +341,7 @@ class RevisionMonitor:
             self.first = None
             if result == 'accepted' and record:
                 _set(config, rejected=False)
-        record = _rejection(self.epoch)
+        record = _rejection(self.epoch, self.generation)
         withdrawn_at = record.get('withdrawn_at')
         if withdrawn_at is not None:
             slow = time.time() >= withdrawn_at + 3600
