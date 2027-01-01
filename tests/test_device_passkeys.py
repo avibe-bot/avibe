@@ -488,7 +488,9 @@ def touch_here(person, key, base=HERE, **how):
 
 
 def read(browser, base=ORIGIN):
-    return browser.get("/api/devices/passkeys", base_url=base).get_json()
+    said = browser.get("/api/devices/passkeys", base_url=base).get_json()
+    assert said.pop("here") is (base != ORIGIN), "whether it is the computer itself"
+    return said
 
 
 def test_who_opened_it_as_localhost_comes_back_to_the_same_computer(install, monkeypatch, his, here, account):  # noqa: F811
