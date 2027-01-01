@@ -2161,6 +2161,10 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     remote, marker = committed_remote(f)
     assert w1_launch(f, "terminal", {"cwd": "/tmp/remote"})["status"] == "opened"
     w1_body(f, w1_windows(f)[0]["label"])
+    typed = '{"text":"typed, \\"not\\" saved yet </script>"}'
+    f["js"]("localStorage.setItem('avibe.session-draft.v1.kept'," + json.dumps(typed) + ");"
+            "localStorage.setItem('avibe.other','this view only');return true;", remote)
+    stored = lambda: f["js"]("return ['avibe.session-draft.v1.kept','avibe.other'].map(key=>localStorage.getItem(key));", reads=True)
     sign_ins = lambda: len([call for call in f["calls"] if call[1].startswith("/auth/login")])
     before = sign_ins()
     f["policy"].update({
@@ -2202,7 +2206,7 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
         # The App's own sign-in, which names the ways to sign in.
         assert w1_dom(f, "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')")
-        assert f["state"]()["credential_count"] == 0
+        assert f["state"]()["credential_count"] == 0 and f["state"]()["instance_stores"] == 0
     else:
         if outcome == "waits":
             waiting = eventually(f, lambda state: (state["state"].get("instance_switch") or {}).get("error_code"))
@@ -2216,6 +2220,13 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         eventually(f, lambda state: committed(state) == "remote")
         eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept?tab=files")
         assert sign_ins() == before + (2 if outcome == "waits" else 1)
+        # What was typed is there for the page to save, once: what is sent or
+        # deleted from here on does not come back with a reload.
+        assert stored() == [typed, None]
+        f["js"]("localStorage.removeItem('avibe.session-draft.v1.kept');return true;")
+        f["send"](action="eval", script="location.reload();")
+        f["wait"]("loaded", lambda event: event["url"].endswith("/sessions/kept?tab=files"))
+        assert stored() == [None, None]
     if outcome == "window_stays_owed":
         assert w1_windows(f), "what the window owes was forgotten"
         w1_control(f, "fail", phase="none")
@@ -2226,7 +2237,15 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         "outcome": outcome, "left_after_seconds": round(left, 2),
         "settled_after_seconds": round(time.monotonic() - started, 2), "shown": active(f)["url"],
     }))
-    assert f["state"]()["instance_stores"] == (0 if outcome == "account" else 1)
+    if outcome == "account":
+        # Signed out means gone, also for the same person who signs in again.
+        f["policy"]["account_ended"] = False
+        assert password(f)["ok"]
+        dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+        eventually(f, lambda state: committed(state) == "remote")
+        eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/")
+        assert stored() == [None, None]
+    assert f["state"]()["instance_stores"] == 1
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)

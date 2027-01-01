@@ -449,8 +449,17 @@ struct NativeView {
     retire_settle: tokio::sync::Mutex<()>,
     navigation: Mutex<Option<Navigation>>,
     views: Arc<Mutex<Views>>,
-    /// Where an instance whose sign-in ended was, for its next opening.
-    resume: Mutex<Option<(String, Url)>>,
+    /// What an ended sign-in left for the next opening of its instance.
+    resume: Mutex<Option<Resume>>,
+}
+/// Of one instance and one account, in memory only, and gone once it is used
+/// or the account is signed out.
+#[derive(Clone)]
+struct Resume {
+    instance_id: String,
+    account: String,
+    place: Option<Url>,
+    unsent: Option<String>,
 }
 #[derive(Default)]
 struct Views {
@@ -3199,10 +3208,25 @@ async fn follow_ended_sign_in(
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    *client.view.resume.lock().expect("resumed place") = match client.coordinator.state().connection.committed {
-        ClientTarget::Remote { instance_id, .. } => place.map(|place| (instance_id, place)),
-        ClientTarget::Local { .. } => None,
+    let unsent = match app.get_webview(label) {
+        Some(view) => unsent_text(&view).await,
+        None => None,
     };
+    let state = client.coordinator.state();
+    if let (ClientTarget::Remote { instance_id, .. }, Some(account)) =
+        (state.connection.committed, state.account.identity)
+    {
+        let mut resume = client.view.resume.lock().expect("resumed instance");
+        let earlier = resume
+            .take()
+            .filter(|earlier| earlier.instance_id == instance_id && earlier.account == account.id);
+        *resume = Some(Resume {
+            unsent: unsent.or(earlier.and_then(|earlier| earlier.unsent)),
+            instance_id,
+            account: account.id,
+            place,
+        });
+    }
     let result = client.coordinator.open_again(view).await;
     // Whoever chose something else meanwhile is where they want to be.
     if !result.as_ref().is_err_and(|error| error.code == "stale_generation") {
@@ -3217,6 +3241,52 @@ async fn follow_ended_sign_in(
         }
     }
     result
+}
+
+/// What the person typed and the instance has not stored yet, as the page keeps
+/// it: a browser still has it after the next sign-in, and the page saves it then
+/// (`ui/src/lib/sessionDraftLocalCache.ts`, `unacknowledgedSends.ts`). This
+/// view's store goes with it, so the next view is given these entries.
+async fn unsent_text(view: &Webview) -> Option<String> {
+    const READ: &str = "(() => { const kept = {}; \
+        for (const [key, value] of Object.entries(localStorage)) \
+            if (key.startsWith('avibe.session-draft') || key.startsWith('avibe.unacknowledged-send.v')) kept[key] = value; \
+        return JSON.stringify(kept); })()";
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Mutex::new(Some(tx));
+    view.eval_with_callback(READ, move |raw| {
+        if let Some(tx) = tx.lock().expect("unsent text").take() {
+            let _ = tx.send(raw);
+        }
+    })
+    .ok()?;
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .ok()?
+        .ok()?;
+    unsent_entries(&serde_json::from_str::<String>(&raw).ok()?)
+}
+
+/// Strings by name and nothing else: this becomes part of a script.
+fn unsent_entries(kept: &str) -> Option<String> {
+    let kept: std::collections::BTreeMap<String, String> = serde_json::from_str(kept).ok()?;
+    (!kept.is_empty()).then(|| serde_json::to_string(&kept).ok())?
+}
+
+/// Puts the entries back before the page's own code runs, once: a later reload
+/// of the same view must not bring back what was sent or deleted since.
+fn restore_unsent(entries: &str, instance: &Url) -> String {
+    let origin = serde_json::to_string(&instance.origin().ascii_serialization()).expect("instance origin");
+    format!(
+        "if (window.self === window.top && location.origin === {origin}) try {{ \
+            const restored = 'avibe.desktop.unsent-restored'; \
+            if (localStorage.getItem(restored) === null) {{ \
+                localStorage.setItem(restored, '1'); \
+                for (const [key, value] of Object.entries({entries})) \
+                    if (localStorage.getItem(key) === null) localStorage.setItem(key, value); \
+            }} \
+        }} catch {{}}"
+    )
 }
 
 /// The place its page names for after the sign-in, on the same origin.
@@ -3748,6 +3818,7 @@ impl NativeView {
         destination: &Url,
         disposable: bool,
         route: Option<(AtCreation, tokio::sync::oneshot::Sender<bool>)>,
+        unsent: Option<String>,
     ) -> Result<Webview, ClientError> {
         epoch.check()?;
         self.discard_candidate().await?;
@@ -3809,6 +3880,7 @@ impl NativeView {
                         checked.value,
                         &created_destination,
                         route,
+                        unsent,
                     )
                     .ok_or_else(|| failure("create child"))
                 });
@@ -3828,13 +3900,21 @@ impl NativeView {
         disposable: bool,
         cookies: Vec<cookie::Cookie<'static>>,
         mut prepared: Option<(PreparedRoute, tokio::time::Instant)>,
-        place: Option<Url>,
+        resume: Option<Resume>,
     ) -> Result<Webview, ClientError> {
+        let (place, unsent) = resume.map_or((None, None), |resume| (resume.place, resume.unsent));
+        let unsent = unsent.map(|unsent| restore_unsent(&unsent, &destination));
         let mut routed = None;
         if let Some((route, lan_deadline)) = prepared.as_mut() {
             let (ack, acknowledged) = tokio::sync::oneshot::channel();
             let window = self
-                .create_candidate(&epoch, &destination, disposable, Some((route.route(), ack)))
+                .create_candidate(
+                    &epoch,
+                    &destination,
+                    disposable,
+                    Some((route.route(), ack)),
+                    unsent.clone(),
+                )
                 .await;
             if let Ok(window) = window {
                 if direct::wait_for_opening_route(*lan_deadline, acknowledged, route.settled()).await
@@ -3857,7 +3937,8 @@ impl NativeView {
             drop(prepared);
             // On WebView2 proxy arguments are immutable. Start with a fresh
             // blank view if the original route could not be acknowledged.
-            self.create_candidate(&epoch, &destination, disposable, None).await?
+            self.create_candidate(&epoch, &destination, disposable, None, unsent)
+                .await?
         };
         let label = window.label().to_owned();
         let projected = window.clone();
@@ -4333,19 +4414,24 @@ impl ClientView for NativeView {
         if rendezvous.origin().origin() != url.origin() {
             return Err(ClientError::new("invalid_instance_origin"));
         }
-        let place = self
+        // Used up only when this opening stands: a failed one is tried again.
+        let resume = self
             .resume
             .lock()
-            .expect("resumed place")
-            .take()
-            .filter(|(id, place)| *id == instance_id && place.origin() == url.origin())
-            .map(|(_, place)| place);
+            .expect("resumed instance")
+            .clone()
+            .filter(|resume| resume.instance_id == instance_id && resume.account == rendezvous.account())
+            .map(|mut resume| {
+                resume.place = resume.place.filter(|place| place.origin() == url.origin());
+                resume
+            });
+        let resumed = resume.is_some();
         let result = async {
             let prepared = direct::prepare_opening(&self.app, instance_id, rendezvous, epoch.clone(), lan_deadline)
                 .await
                 .map(|route| (route, lan_deadline));
             let candidate = self
-                .build_candidate(epoch.clone(), url.clone(), true, cookies, prepared, place)
+                .build_candidate(epoch.clone(), url.clone(), true, cookies, prepared, resume)
                 .await?;
             epoch.check()?;
             // From this point onward the old role is terminal. Its cookies and
@@ -4361,6 +4447,9 @@ impl ClientView for NativeView {
             self.show(epoch.clone(), &candidate, &url).await?;
             epoch.check()?;
             self.presentation.lock().expect("presentation").pending_commit = Some(epoch.value);
+            if resumed {
+                self.resume.lock().expect("resumed instance").take();
+            }
             Ok(())
         }
         .await;
@@ -4425,7 +4514,7 @@ impl ClientView for NativeView {
         // A newer escape may already have replaced every old role. Never erase
         // that successor while completing the earlier cleanup obligation.
         self.views.lock().expect("views").take_signed_out(owner);
-        self.resume.lock().expect("resumed place").take();
+        self.resume.lock().expect("resumed instance").take();
         let retired = settle_retired_roles(&self.views, &self.retire_settle, self).await;
         if self.presentation_epoch(owner).is_err() {
             return retired;
@@ -4505,6 +4594,25 @@ fn workbench_home(current: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was typed goes from page to page as data. Whatever is in it, it
+    /// stays strings in one object of the script, for that instance alone.
+    #[test]
+    fn unsent_text_is_carried_as_strings_and_put_back_once() {
+        let kept = r#"{"avibe.session-draft.v1.a":"{\"text\":\"</script> \\u2028 \\\" ${x}\"}"}"#;
+        let entries = unsent_entries(kept).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&entries).unwrap(),
+            serde_json::from_str::<serde_json::Value>(kept).unwrap()
+        );
+        for nothing in ["{}", "", "null", "[]", r#"{"a":1}"#, r#"{"a":{"b":"c"}}"#] {
+            assert_eq!(unsent_entries(nothing), None, "{nothing}");
+        }
+        let script = restore_unsent(&entries, &"https://one.avibe.bot/sessions/x".parse().unwrap());
+        assert!(script.contains(r#"location.origin === "https://one.avibe.bot")"#));
+        assert!(script.contains(&format!("Object.entries({entries})")));
+        assert!(script.contains("localStorage.getItem(restored) === null"));
+    }
 
     /// The place comes from the instance's page: it only ever names one of that
     /// instance's own pages, and never a step of its sign-in.
