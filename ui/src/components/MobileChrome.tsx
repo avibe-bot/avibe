@@ -11,7 +11,7 @@ import { accountHeaderAvatarClassName, accountInitialFor } from './AccountAvatar
 import { BotFace } from './workbench/bots/BotFace';
 import type { BotAvatar as BotAvatarSpec } from '../lib/bots';
 import { useAuthAccount } from '../lib/useAuthAccount';
-import { isAndroidCompatibility, nativeShowAccount, nativeShowInstances } from '../lib/native';
+import { nativeShowAccount, nativeShowInstances } from '../lib/native';
 import { useNativeInstanceName } from '../lib/useNativeInstanceName';
 import logoImg from '../assets/logo.png';
 
@@ -282,26 +282,18 @@ const NewSessionCenter: React.FC<{ center: CenterButton }> = ({ center }) => {
 // (ui/design: home/home/e-native-phone).
 const NativeHeaderAccountAction: React.FC = () => {
   const { t } = useTranslation();
-  const { email, signingOut, signOut } = useAuthAccount();
+  const { email } = useAuthAccount();
   const accountLabel = email
     ? t('appShell.accountMenuLabel', { email })
     : t('appShell.openMobileAccount');
-
-  const openAccount = async () => {
-    if (signingOut) return;
-    // A duplicate tap can arrive after the compatibility sheet covers this document.
-    if (await nativeShowAccount() || isAndroidCompatibility()) return;
-    await signOut();
-  };
 
   return (
     <button
       type="button"
       aria-label={accountLabel}
       title={accountLabel}
-      disabled={signingOut}
-      onClick={() => void openAccount()}
-      className="inline-flex size-11 shrink-0 items-center justify-center rounded-full transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      onClick={() => void nativeShowAccount()}
+      className="inline-flex size-11 shrink-0 items-center justify-center rounded-full transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
       <span className={accountHeaderAvatarClassName} aria-hidden="true">
         {accountInitialFor(email)}

@@ -496,6 +496,8 @@ open class MainActivity : Activity() {
     }
 
     private fun showAccountFromRuntime(fragment: String): Boolean {
+        // A second tap already on its way when the sheet opened asks for what is there. Older pages sign out on a refusal.
+        if (onboarding != null) return true
         if (account == null || selected == null || !isForeground) return false
         returnOrigin = activeOrigin?.url
         returnAccount = selected?.accountId
