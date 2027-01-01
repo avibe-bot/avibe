@@ -13671,7 +13671,9 @@ def cmd_start(
 ):
     from core import device_channel_release
     from vibe import runtime
+    from vibe.restart_supervisor import wait_for_a_change_of_program
 
+    wait_for_a_change_of_program()
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
