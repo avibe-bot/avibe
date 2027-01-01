@@ -1070,6 +1070,35 @@ def test_the_first_failure_of_an_engine_that_worked_is_not_told(tmp_path, at_onc
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("then", ["it runs", "it is given up", "it never ends"])
+def test_a_message_waits_while_another_one_starts_the_engine(tmp_path, at_once, then):
+    """Seen with four chats at once: the start of one held the lock, and Claude Code's message failed for it."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=0 if then != "it is given up" else 1)
+        busy, due, ready = [], engine.next_engine_try, engine.ensure_installed
+
+        async def next_engine_try():
+            return None if len(busy) < 3 else await due()
+
+        async def ensure_installed(**kwargs):
+            if len(busy) < 3 or then == "it never ends":
+                busy.append(engine.clock.now())
+                raise EngineUnavailableError("models.engine.install_failed", reason="model_hub_engine_install_already_running")
+            await ready(**kwargs)
+
+        engine.service.adapter.next_engine_try, engine.service.adapter.ensure_installed = next_engine_try, ensure_installed
+        if then == "it never ends":
+            with pytest.raises(ModelHubError, match="engine_down"):
+                await asyncio.wait_for(engine.ask([]), 20)
+            assert 30 <= (busy[-1] - busy[0]).total_seconds() <= 120  # An engine has thirty seconds to start.
+        else:
+            assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+            assert len(engine.service.adapter.invocations) == 1
+
+    asyncio.run(run())
+
+
 def test_the_time_without_an_engine_does_not_count_against_the_wait_for_a_provider(tmp_path, at_once):
     """The provider stumbles, then the engine is given up for twenty minutes. Two minutes are all a provider gets."""
 

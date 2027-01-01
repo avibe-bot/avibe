@@ -297,6 +297,7 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_BUSY_SECONDS,
     ENGINE_DOES_NOT_START,
     ENGINE_HAS_NO_ROOM,
     ENGINE_IS_REPLACED,
@@ -10984,7 +10985,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
-        started_again = False
+        started_again, busy_since = False, None
         try:
             while True:
                 pending.sent = False
@@ -11024,8 +11025,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if exc.code == "engine_down" and not pending.sent:
                         if await self._next_engine_try() is not None:
                             await self._wait_for_an_engine_that_does_not_start(recovery_observer)
-                            pending.started = None  # No provider was waited for meanwhile.
+                            pending.started = busy_since = None  # No provider was waited for meanwhile.
                             continue
+                        if exc.data.get("reason") == ENGINE_INSTALL_ALREADY_RUNNING:
+                            # Busy is not down: another request starts it at this moment, or an update puts a new one in place.
+                            busy_since = self.recovery.monotonic() if busy_since is None else busy_since
+                            if self.recovery.monotonic() - busy_since < ENGINE_BUSY_SECONDS:
+                                await self.recovery.wait(1.0, self.recovery.changed)
+                                continue
+                            raise
                         # It may have worked until now. The second failure decides, before he hears of one.
                         if not started_again and not pending.expired:
                             started_again = True
