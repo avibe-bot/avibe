@@ -438,8 +438,11 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                                        replaces=old["session_id"] if old is not None else None, now=locked_now):
                 if not known_as:
                     raise SessionNotRegistered('session_not_registered')
-                from storage.device_account_signout import refuse_ended
-                # Thrown out a moment ago, its page or App comes back at once: nobody is asked about it.
+                from storage.device_account_signout import AccountSessionSignedOut, refuse_ended
+                # Thrown out a moment ago, its page or App comes back at once: nobody is asked about it. One that took
+                # longer than what is kept of a sign-out is refused here as it is where a session is written.
+                if reference and account_enroll_before is not None and int(time.time()) >= account_enroll_before:
+                    raise AccountSessionSignedOut('account_session_signed_out')
                 refuse_ended(conn, subject=subject, epoch=epoch, reference=reference)
                 device_guard.knock(conn, binding=binding, identity=identity, browser=known_as, device=reported,
                                    origin=origin or known_devices.Origin(), epoch=notify_epoch, now=locked_now)
@@ -701,8 +704,11 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
-    """Revoke one live registered session row; return ``(pending_health_cleanup, revoked)``."""
+def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, account=False, proof=None, binding=None, subject=None,
+                     proof_generation=None):
+    """Revoke one live registered session row; return ``(pending_health_cleanup, revoked)``.
+
+    ``account``: the avibe.bot sign-in it was made with ends as well, where it is known (only the owner's ever is)."""
     where = [
         sessions.c.session_id == sid,
         sessions.c.cookie_exp > now,
@@ -733,6 +739,9 @@ def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, proof=None, bindin
                              visible=True,name=row['display_name'])
     known_devices.signed_out_itself(conn, sid)
     from storage.models import device_session_extensions as ext
+    if account:
+        from storage.device_account_signout import end_with
+        end_with(conn, sid, now, proof_generation)
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
     conn.execute(sessions.delete().where(sessions.c.session_id == sid))

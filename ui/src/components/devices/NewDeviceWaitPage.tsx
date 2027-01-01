@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { SignedOutPage } from './SignedOutPage';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { WaitingPage, type NewDevice, type WaitState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
@@ -19,7 +20,8 @@ export function NewDeviceWaitPage() {
   const { t } = useTranslation();
   const [stand, setStand] = useState<Stand | null>(null);
   const [offline, setOffline] = useState(false);
-  const [left, setLeft] = useState(false);
+  // `?left`: he signed out in the page (`SignedOutPage`), and this device waits for nothing.
+  const [left, setLeft] = useState(() => new URLSearchParams(window.location.search).has('left'));
   const [failed, setFailed] = useState(false);
   // He pressed 「退出登录」: from then on nothing here signs in by itself, whatever the next answer is.
   const leaving = useRef(false);
@@ -95,6 +97,7 @@ export function NewDeviceWaitPage() {
   };
 
   if (full) return <WaitingPage device={null} state="full" onAgain={signIn} />;
+  if (left && !stand) return <SignedOutPage onAgain={signIn} />;
   if (!stand) {
     return (
       <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
