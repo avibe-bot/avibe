@@ -90,7 +90,8 @@ fn nsis_prepares_after_copy_and_fails_without_dialogs_in_unattended_modes() {
     let hook = shipping_source(nsis["installerHooks"].as_str().unwrap());
     assert!(hook.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hook.contains("!macro NSIS_HOOK_POSTINSTALL"));
-    assert!(hook.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+    assert!(hook.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+    assert!(!hook.contains("!macro NSIS_HOOK_PREUNINSTALL"));
     assert!(hook.contains("Function .onInstFailed"));
     assert!(
         hook.contains(r#"Rename "$INSTDIR\computer-use\cua-driver.exe" "$INSTDIR\computer-use\cua-driver.old.$1.exe""#)

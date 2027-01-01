@@ -232,8 +232,17 @@ Section Install
   !endif
 SectionEnd
 Section Uninstall
+  ReadEnvStr $0 "AVIBE_TEST_ABORT_UNINSTALL"
+  StrCmp $0 "1" 0 +3
+    SetErrorLevel 1
+    Abort
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  Delete "$INSTDIR\computer-use\cua-driver.exe"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir /REBOOTOK "$INSTDIR\computer-use"
+  RMDir "$INSTDIR"
   !if "${USE_HOOKS}" == "1"
-    !insertmacro NSIS_HOOK_PREUNINSTALL
+    !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
 SectionEnd
 '@ | Set-Content -LiteralPath $nsiScript -Encoding UTF8
@@ -385,6 +394,35 @@ SectionEnd
     Assert-Hook (-not (Test-Path -LiteralPath (Join-Path $case4Dir 'computer-use\cua-driver.stale'))) 'Case 4 abort should not leave stale marker'
     $leftovers4 = @(Get-ChildItem -LiteralPath (Join-Path $case4Dir 'computer-use') -Filter 'cua-driver.old.*.exe')
     Assert-Hook ($leftovers4.Count -eq 0) 'Case 4 abort left renamed driver behind'
+
+    # --- 4b & 4c. UNINSTALL (with hooks.nsh): aborted uninstall preserves cua-driver.stale; completed uninstall removes .stale, .old.*.exe, and empty dirs ---
+    $case4uDir = Join-Path $hookRoot 'case4-uninstall'
+    [IO.Directory]::CreateDirectory((Join-Path $case4uDir 'computer-use')) | Out-Null
+    Copy-Item -LiteralPath $Old -Destination (Join-Path $case4uDir 'avibe-desktop.exe')
+    Copy-Item -LiteralPath $driverV1 -Destination (Join-Path $case4uDir 'computer-use\cua-driver.exe')
+    $exit4uInit = Invoke-Nsis $fixedInstaller $case4uDir
+    Assert-Hook ($exit4uInit -eq 0) "Case 4u setup install exited $exit4uInit"
+    [IO.File]::WriteAllText((Join-Path $case4uDir 'computer-use\cua-driver.stale'), "blocked`r`n")
+    Copy-Item -LiteralPath $driverV1 -Destination (Join-Path $case4uDir 'computer-use\cua-driver.old.0.exe')
+    $uninstExe = Join-Path $case4uDir 'uninstall.exe'
+    Assert-Hook (Test-Path -LiteralPath $uninstExe) 'Case 4u uninstaller was not written'
+    $env:AVIBE_TEST_ABORT_UNINSTALL = '1'
+    try {
+        $unAbort = Microsoft.PowerShell.Management\Start-Process -FilePath $uninstExe -ArgumentList @('/S', "_?=$case4uDir") -Wait -PassThru
+        $hookProcs.Add($unAbort)
+    } finally {
+        Remove-Item Env:AVIBE_TEST_ABORT_UNINSTALL -ErrorAction SilentlyContinue
+    }
+    Assert-Hook ($unAbort.ExitCode -ne 0) 'Case 4b aborted uninstall should exit non-zero'
+    Assert-Hook (Test-Path -LiteralPath (Join-Path $case4uDir 'computer-use\cua-driver.stale')) 'Case 4b aborted uninstall must preserve cua-driver.stale'
+    Assert-Hook (Test-Path -LiteralPath (Join-Path $case4uDir 'computer-use\cua-driver.old.0.exe')) 'Case 4b aborted uninstall must preserve cua-driver.old.0.exe'
+    $unOk = Microsoft.PowerShell.Management\Start-Process -FilePath $uninstExe -ArgumentList @('/S') -Wait -PassThru
+    $hookProcs.Add($unOk)
+    $unDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (Test-Path -LiteralPath $case4uDir) {
+        if ([DateTime]::UtcNow -gt $unDeadline) { throw 'Case 4c completed uninstall left cua-driver.stale, cua-driver.old.*.exe, or install dir behind' }
+        Start-Sleep -Milliseconds 100
+    }
 
     # --- 5. ROLLBACK with cua-driver.exe running for 3s + leftover renamed/stale files ---
     if ($IsDisposableCiRunner) {

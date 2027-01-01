@@ -97,9 +97,11 @@ Var AvibeDriverBlocked
   Pop $0
 !macroend
 
-!macro NSIS_HOOK_PREUNINSTALL
+!macro NSIS_HOOK_POSTUNINSTALL
   Delete "$INSTDIR\computer-use\cua-driver.stale"
   Delete "$INSTDIR\computer-use\cua-driver.old.*.exe"
+  RMDir /REBOOTOK "$INSTDIR\computer-use"
+  RMDir "$INSTDIR"
   ClearErrors
 !macroend
 
