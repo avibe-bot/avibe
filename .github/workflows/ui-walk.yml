@@ -1,23 +1,35 @@
-name: 3.3.1rc7 UI walk
+name: 3.3.1rc8 UI walk
 on:
   push:
-    branches: [scratch/rc3107-ui-walk]
+    branches: [scratch/rc3108-ui-walk]
 permissions:
   contents: read
 env:
-  TARGET_VERSION: "3.3.1rc7"
-  WHL: /tmp/wheel/avibe_os-3.3.1rc7-py3-none-any.whl
+  TARGET_VERSION: "3.3.1rc8"
+  WHL: /tmp/wheel/avibe_os-3.3.1rc8-py3-none-any.whl
 jobs:
   walk:
-    name: "3.3.1rc7 ${{ matrix.label }}"
+    name: "3.3.1rc8 ${{ matrix.label }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a', hold_engine: '0' }
+          - { label: FTM-Cr-Desktop, kind: ftm, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: FTM-WK-Desktop, kind: ftm, browser: webkit, device: desktop, only: '', hold_engine: '1' }
+          - { label: FTM-Cr-Phone, kind: ftm, browser: chromium, device: phone, only: '', hold_engine: '0' }
+          - { label: FTM-WK-Phone, kind: ftm, browser: webkit, device: phone, only: '', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a,b,b4,c,d,e,f', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a,b,b4,c,d,e,f', hold_engine: '0' }
+          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a,b,b4,d,e,f', hold_engine: '0' }
+          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a,b,b4,d,e,f', hold_engine: '0' }
+          - { label: Notes-Cr, kind: notes, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Notes-WK, kind: notes, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-Cr, kind: todo, browser: chromium, device: desktop, only: '', hold_engine: '0' }
+          - { label: Todo-WK, kind: todo, browser: webkit, device: desktop, only: '', hold_engine: '0' }
+          - { label: FirstHold-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'g', hold_engine: '0' }
+          - { label: FirstHold-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'g', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -29,9 +41,9 @@ jobs:
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p /tmp/wheel; curl -fsSL "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc7/avibe_os-3.3.1rc7-py3-none-any.whl" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = 25941897
-          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 15aec4bdd79e5325ff49d4add20a16224e70e5d210112b7c8f59d0864d2426fa
+          mkdir -p /tmp/wheel; curl -fsSL "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc8/avibe_os-3.3.1rc8-py3-none-any.whl" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = 25976570
+          test "$(sha256sum "$WHL" | cut -d' ' -f1)" = 8af90ce5649d95c4a79e08bc3d6aba08c85949db46fa216657b052de70a22c29
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
