@@ -455,6 +455,35 @@ def log_dial_faults(entries: Any) -> None:
         logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
 
 
+_MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
+_MEMORY_RETURN_WORDS = ("yes", "answer")
+
+
+def log_memory_returns(entries: Any) -> None:
+    """Log what the iPhone App's returns on a path from memory consisted of.
+
+    ``memory_returns`` is 1 to 8 rows of exactly ``asked_ms``, ``answered_ms``,
+    ``dialled_ms``, ``carried_ms`` and ``word``: milliseconds from the dial to
+    the public name's question asked and answered, the dial through and the
+    first carrying (-1 where that did not happen), and on whose word the path
+    began to carry. Numbers and one fixed word; no address, key or time of
+    day. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {*_MEMORY_RETURN_MS, "word"}:
+            return
+        if (not isinstance(row["word"], str) or row["word"] not in _MEMORY_RETURN_WORDS
+                or any(type(row[key]) is not int or not -1 <= row[key] <= 600000 for key in _MEMORY_RETURN_MS)):
+            return
+    for row in entries:
+        logger.info(
+            "direct rendezvous return_from_memory asked_ms=%(asked_ms)d answered_ms=%(answered_ms)d"
+            " dialled_ms=%(dialled_ms)d carried_ms=%(carried_ms)d word=%(word)s client=ios", row,
+        )
+
+
 def log_path_guard(entries: Any) -> None:
     """A separate optional batch: never invalidate a legacy path_use report."""
     if not isinstance(entries, list) or not 1 <= len(entries) <= 10:
@@ -923,6 +952,10 @@ class DirectRendezvous:
             while len(self._lasting) >= _MAX_LASTING:
                 del self._lasting[next(iter(self._lasting))]
             self._lasting[peer] = asked
+            total = len(self._lasting)
+        # Until now only the end of a lasting admission left a line, so a log
+        # could not say whether one had ever been given. A count, no key.
+        logger.info("direct lasting admissions given=1 total=%d", total)
 
     def allow_lasting(self, allowed: bool, *, publisher: object | None = None) -> None:
         """The server's word on lasting admission as a whole; off ends every one of them."""

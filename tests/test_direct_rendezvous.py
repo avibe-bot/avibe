@@ -1071,6 +1071,31 @@ def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, cap
         assert ask(invalid) == []
 
 
+def test_memory_returns_log_four_numbers_and_one_word_each_and_change_nothing(instance, caplog):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    plain = _post(client, _body()).get_json()
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    caplog.clear()
+    rows = [{"asked_ms": 3, "answered_ms": 1180, "dialled_ms": 95, "carried_ms": 1184, "word": "yes"},
+            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 120, "carried_ms": 640, "word": "answer"}]
+    answer = _post(client, {**_body(), "memory_returns": rows}).get_json()
+    assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
+        k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
+    lines = [r.getMessage() for r in caplog.records if "return_from_memory" in r.getMessage()]
+    assert lines == [
+        "direct rendezvous return_from_memory asked_ms=3 answered_ms=1180 dialled_ms=95 carried_ms=1184 word=yes client=ios",
+        "direct rendezvous return_from_memory asked_ms=2 answered_ms=-1 dialled_ms=120 carried_ms=640 word=answer client=ios",
+    ]
+    for bad in ([], rows * 5, [{**rows[0], "word": "192.168.1.20"}], [{**rows[0], "asked_ms": -2}],
+                [{**rows[0], "carried_ms": 600001}], [{**rows[0], "dialled_ms": True}], [{**rows[0], "host": "x"}],
+                [rows[0], {"word": "yes"}], "yes", [{k: v for k, v in rows[0].items() if k != "word"}]):
+        caplog.clear()
+        assert _post(client, {**_body(), "memory_returns": bad}).get_json()["status"] == "ready"
+        assert not [r for r in caplog.records if "return_from_memory" in r.getMessage()]
+
+
 def test_dial_faults_log_one_fixed_word_and_source_each_and_change_nothing(instance, caplog):
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
