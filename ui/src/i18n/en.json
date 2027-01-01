@@ -1088,19 +1088,6 @@
     "computerUse": {
       "title": "Computer Use",
       "subtitle": "Let Avibe agents see and operate this Mac. Follow the steps in order; each one is marked done as soon as macOS reports it.",
-      "fileFolders": {
-        "title": "File selection folders",
-        "description": "Computer Use can select files from these folders in an open file picker. Remove all folders to disable file selection.",
-        "downloads": "Downloads",
-        "movies": "Movies",
-        "loadFailed": "Could not load file selection folders.",
-        "saveFailed": "Could not save file selection folders.",
-        "path": "Absolute folder path on this Mac",
-        "add": "Add folder",
-        "remove": "Remove",
-        "removeName": "Remove {{name}}",
-        "folderDenied": "Choose an existing local folder that Computer Use can access."
-      },
       "desktopControl": {
         "title": "Allow full desktop control",
         "description": "When on, the Agent can see and control the whole desktop, not just one window. Screenshots are sent to your model provider.",

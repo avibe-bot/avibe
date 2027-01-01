@@ -34,7 +34,6 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from config import paths
 from config.v2_config import (
-    COMPUTER_USE_FILE_FOLDERS,
     CONFIG_LOCK,
     MODEL_HUB_BACKENDS,
     UpdateConfig,
@@ -1247,7 +1246,6 @@ def save_config(
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
-    computer_file_folders_choice: bool = False,
     _pairing_prepared: dict | None = None,
     _capture_base: list | None = None,
     user_context: Any = None,
@@ -1377,19 +1375,6 @@ def save_config(
         ):
             if not desktop_control_choice or not context.can_change_desktop_control:
                 raise ValueError("Desktop control can only be changed by the instance owner in Computer Use settings")
-        previous_file_folders = (
-            base_config.runtime.computer_use_file_folders
-            if base_config else list(COMPUTER_USE_FILE_FOLDERS)
-        )
-        if config.runtime.computer_use_file_folders != previous_file_folders:
-            if not computer_file_folders_choice or not context.can_change_desktop_control:
-                raise ValueError("Computer Use folders can only be changed by the instance owner in Computer Use settings")
-            from core.computer_file_selection import validate_added_folders
-
-            validate_added_folders(
-                [folder for folder in config.runtime.computer_use_file_folders if folder not in previous_file_folders],
-                paths.get_config_path(),
-            )
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.
@@ -1708,7 +1693,6 @@ def config_to_payload(
             **(
                 {
                     "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
-                    "computer_use_file_folders": config.runtime.computer_use_file_folders,
                     "voice_hardware_timezone": config.runtime.voice_hardware_timezone,
                     "voice_hardware_quiet_start": config.runtime.voice_hardware_quiet_start,
                     "voice_hardware_quiet_end": config.runtime.voice_hardware_quiet_end,

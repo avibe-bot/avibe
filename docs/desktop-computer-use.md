@@ -290,23 +290,26 @@ Human output includes accessibility state and element tokens when available;
 
 ## Select a local file on macOS
 
-In an app's Open panel, an active Agent Turn can select one regular local file
-with a compatible macOS driver. **Downloads** and **Movies** are allowed by
-default. In **Settings → Computer Use → File selection folders**, the instance
-owner can add an absolute local folder path or remove folders. An empty list
-turns file selection off. The setting is independent of full desktop control.
+In an app's Open panel, an active Agent Turn can select one readable regular
+file on the Mac with a compatible Computer Use driver. Use an absolute path.
+File selection also works with full desktop control off. For example, put a
+video in Downloads:
 
 ```sh
-vibe computer select-file --arg pid=123 --arg window_id=456 --arg path=/absolute/path/to/Downloads/clip.mp4
+vibe computer select-file --arg pid=123 --arg window_id=456 --arg path=/Users/you/Downloads/clip.mp4
 ```
 
-Use the original app window's IDs. The CLI returns `handoff_unverified` once the
-picker has closed after handing the file to the app. In a Computer Use script,
+Use the original app window's IDs. In a Computer Use script, use
+`await win.activate()` before opening the picker. The CLI returns
+`handoff_unverified` once the picker has closed after handing the file to the app.
+The picker must be in the foreground when selection starts. In a script,
 `win.selectFile(path, {readBack})` can return `confirmed` if `readBack` sees the
 expected result in a fresh observation of the original window and returns
 `"ready"`. If application readback is unavailable, check the app before trying
-again. A file selection can start a draft upload immediately. The user handles
-sign-in and final publication.
+again. If a person will handle an Open panel, use `win.waitForDialog(readBack)`
+to send the notice and check the original window after they finish. A file
+selection can start a draft upload immediately. The user handles sign-in and
+final publication.
 
 
 ## Remote and unattended use

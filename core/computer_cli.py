@@ -44,6 +44,7 @@ COMPUTER_CLI_TOOLS = {
     **{path: name for path, (name, _) in _SESSION_COMMANDS.items()},
 }
 _SESSION_CLI_FIELDS = dict(_SESSION_COMMANDS.values())
+FILE_SELECTION_SETTLEMENT_QUERY = "avibe:file-picker-settlement:v1"
 
 
 def session_cli_arguments_allowed(tool: str, arguments: Mapping[str, Any]) -> bool:
@@ -55,6 +56,8 @@ def session_cli_arguments_allowed(tool: str, arguments: Mapping[str, Any]) -> bo
     setting, so it is never counted against the public field list.
     """
 
+    if tool == "get_window_state" and arguments.get("query") == FILE_SELECTION_SETTLEMENT_QUERY:
+        return False
     if tool == "select_file":
         return (
             set(arguments) - {"session"} == {"pid", "window_id", "path"}
@@ -260,9 +263,24 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "file_picker_unavailable": "computer.cli.error.filePickerUnavailable",
     "file_policy_unavailable": "computer.cli.error.filePolicyUnavailable",
     "file_path_denied": "computer.cli.error.filePathDenied",
+    "file_path_permission_denied": "computer.cli.error.filePathPermissionDenied",
+    "file_selection_admission_timeout": "computer.cli.error.fileSelectionAdmissionTimeout",
     "file_selection_interrupted": "computer.cli.error.fileSelectionInterrupted",
     "file_selection_audit_unavailable": "computer.cli.error.fileSelectionAuditUnavailable",
     "file_selection_outcome_unknown": "computer.cli.error.fileSelectionOutcomeUnknown",
+    "file_selection_settlement_pending": "computer.cli.error.fileSelectionSettlementPending",
+    "select_file_busy": "computer.cli.error.fileSelectionBusy",
+    "select_file_worker_failed": "computer.cli.error.fileSelectionOutcomeUnknown",
+    "select_file_lease_invalid": "computer.cli.error.fileSelectionInterrupted",
+    "select_file_lease_used": "computer.cli.error.fileSelectionOutcomeUnknown",
+    "select_file_path_refused": "computer.cli.error.fileSelectionPathChanged",
+    "select_file_permissions_required": "computer.cli.error.fileSelectionPermissionsRequired",
+    "select_file_keyboard_layout_unsupported": "computer.cli.error.fileSelectionKeyboardLayout",
+    "select_file_picker_unverified": "computer.cli.error.filePickerUnavailable",
+    "select_file_picker_changed": "computer.cli.error.fileSelectionPickerChanged",
+    "select_file_not_committed": "computer.cli.error.fileSelectionNotCommitted",
+    "select_file_cleanup_unverified": "computer.cli.error.fileSelectionCleanupUnknown",
+    "select_file_commit_unknown": "computer.cli.error.fileSelectionOutcomeUnknown",
     "desktop_audit_unavailable": "computer.cli.error.desktopAuditUnavailable",
     # Keep the released wire alias aligned with the JavaScript SDK.
     "desktop_busy": "computer.cli.error.targetBusy",

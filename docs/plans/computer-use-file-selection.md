@@ -1,26 +1,37 @@
 # Managed file selection (#7545)
 
-Allow an active Computer Use Turn to select one regular file in a positively
-identified macOS Open panel. The owner can add local folders or remove them in Computer Use
-settings. Downloads and Movies are the defaults. The selection path has no dependency on full desktop control.
+Allow an active Computer Use Turn to select one readable regular local file in
+a positively identified macOS Open panel. The owner uses the existing Computer
+Use switch. No per-use approval or folder settings are needed. Full desktop
+control is independent.
 
 The Controller checks exact-window identity, the approved driver inventory, a
-fresh observation, and descriptor-relative file admission. It holds the window
-and global selection leases until the driver settles. A short-lived private
-policy carries the admitted roots and config stamp. A replacement proxy may
-rename the session at the driver. The policy uses that driver name, while
-Controller lifecycle and audit keep the Avibe Session. Policy and audit I/O
-run off the Controller event loop. The driver checks the policy
-again before acting. Turn end, cancellation, and script connection invalidation
-revoke the policy. An uncertain dispatch is never retried automatically.
+fresh observation, and descriptor-relative file admission. It refuses symbolic
+links, hard links, network mounts and Finder aliases that could redirect Open.
+The driver can attach proof to an existing blocked observation or a readable
+observation. Public callers see only a selector availability flag. The
+Controller retires the old input authority before selection.
+
+The Controller holds the original window and global selection leases until the
+driver settles. The short-lived private lease binds the nonce to the driver
+session, exact window, picker and file identity. It contains no file path.
+Policy, audit and file admission I/O run off the event loop. A delayed file
+open cannot keep the Controller leases after Stop or an admission deadline,
+and a late descriptor is closed. Turn end, Stop, cancellation and script
+connection invalidation revoke the nonce. After an uncertain dispatch the
+Controller verifies revocation, then waits for proof that the native action
+coordinator is idle or the old daemon generation is retired. It never
+resends the uncertain operation.
 
 The CLI reports a handoff. The SDK can confirm a handoff only after an
 application-specific callback accepts a fresh observation of the original window.
 The callback observation carries no input tokens. Each Controller attempt logs
-its outcome and path digest locally. The owner handles login and publication.
+its outcome and path digest in a rotating local log. A person can handle a
+still-open panel with the existing notice and `waitForDialog` readback. The
+owner handles login and publication.
 
 Verify the Controller against a fake driver, including stale picker identity,
-revocation, transport loss, and older snapshots. Exercise path and owner setting
-boundaries in test-owned state. The companion driver change owns native picker
+revocation, transport loss, and older snapshots. Exercise file boundaries
+and both observation shapes in test-owned state. The companion change (#7563) owns native picker
 attribution, input, snapshots, and packaging. Combined acceptance uses the real
 picker in a disposable Chrome for Testing profile.

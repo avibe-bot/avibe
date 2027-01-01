@@ -1096,7 +1096,7 @@ def _recovery_field_for_error(section: Optional[str], error: BaseException) -> O
         if not path.startswith(prefix):
             return None
         field_name = path[len(prefix) :].split(".", 1)[0]
-        return field_name if field_name in _RUNTIME_RECOVERABLE_FIELDS else None
+        return field_name if field_name in _RUNTIME_RETENTION_FIELDS or field_name in _RUNTIME_RECOVERABLE_SWITCHES else None
     if section is not None and section.startswith("agents."):
         match = re.search(r"Config '([^']+)'", str(error))
         auto_update = f"{section}.{_BACKEND_AUTO_UPDATE_FIELD}"
@@ -1164,53 +1164,20 @@ def _recover_switch_section_field(
     return False
 
 
-COMPUTER_USE_FILE_FOLDERS = ("Downloads", "Movies")
-_FILE_FOLDERS_FIELD = "computer_use_file_folders"
-
-
-def valid_computer_use_absolute_path(value: object) -> bool:
-    if (
-        not isinstance(value, str) or not value.startswith("/") or len(value) >= 1024
-        or len(value.encode("utf-8", "surrogatepass")) >= 1024  # macOS PATH_MAX includes the final NUL.
-    ):
-        return False
-    return (
-        all(part and not part.startswith(".") for part in value[1:].split("/"))
-        and not any(ord(char) < 32 or 0x7F <= ord(char) <= 0x9F or 0xD800 <= ord(char) <= 0xDFFF for char in value)
-    )
-
-
-def valid_computer_use_file_folders(value: object) -> bool:
-    return (
-        isinstance(value, list)
-        and len(value) <= 32
-        and all(
-            isinstance(folder, str)
-            and (folder in COMPUTER_USE_FILE_FOLDERS or valid_computer_use_absolute_path(folder))
-            for folder in value
-        )
-        and len(value) == len(set(value))
-    )
-
-
 _RUNTIME_RECOVERABLE_SWITCHES = frozenset({
     "skill_observability_enabled",
     "computer_use_desktop_enabled",
 })
-_RUNTIME_RECOVERABLE_FIELDS = _RUNTIME_RETENTION_FIELDS | _RUNTIME_RECOVERABLE_SWITCHES | {_FILE_FOLDERS_FIELD}
 
 
 def _recover_runtime_field(payload: dict, field_name: Optional[str]) -> bool:
     """Repair one optional runtime field without discarding runtime."""
 
-    if field_name not in _RUNTIME_RECOVERABLE_FIELDS:
+    if field_name not in _RUNTIME_RETENTION_FIELDS and field_name not in _RUNTIME_RECOVERABLE_SWITCHES:
         return False
     runtime = payload.get("runtime")
     if not isinstance(runtime, dict):
         return False
-    if field_name == _FILE_FOLDERS_FIELD:
-        runtime[field_name] = []
-        return True
     if field_name in _RUNTIME_RECOVERABLE_SWITCHES:
         runtime[field_name] = False
         return True
@@ -2164,7 +2131,6 @@ class RuntimeConfig:
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
     computer_use_desktop_enabled: bool = False
-    computer_use_file_folders: list[str] = field(default_factory=lambda: list(COMPUTER_USE_FILE_FOLDERS))
     # Voice hardware reads these optional preferences defensively. A malformed
     # value disables proactive audio without preventing configuration loading.
     voice_hardware_timezone: Optional[str] = None
@@ -2176,8 +2142,6 @@ class RuntimeConfig:
             raise ValueError("Config 'runtime.skill_observability_enabled' must be a boolean")
         if not isinstance(self.computer_use_desktop_enabled, bool):
             raise ValueError("Config 'runtime.computer_use_desktop_enabled' must be a boolean")
-        if not valid_computer_use_file_folders(self.computer_use_file_folders):
-            raise ValueError("Config 'runtime.computer_use_file_folders' must list valid absolute directories or built-in folder names")
         self.show_page_api_timeout_seconds = _named_value(
             "runtime.show_page_api_timeout_seconds",
             float,
@@ -5725,7 +5689,6 @@ class V2Config:
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
                 "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
-                "computer_use_file_folders": self.runtime.computer_use_file_folders,
                 "voice_hardware_timezone": self.runtime.voice_hardware_timezone,
                 "voice_hardware_quiet_start": self.runtime.voice_hardware_quiet_start,
                 "voice_hardware_quiet_end": self.runtime.voice_hardware_quiet_end,
