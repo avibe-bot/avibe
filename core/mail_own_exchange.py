@@ -37,7 +37,12 @@ class OwnExchange:
         else:
             for instance in self.store.agreed():  # He has just said that it is his.
                 self._meet(instance)
-        due = self.store.due()
+        self.tell(self.store.due())
+
+    def tell(self, due) -> None:
+        from core.mail_exchange import _future
+
+        turn, service = self.turn, self.turn.exchange
         taken_in = self.store.heard_at() if due else {}
         for peer, kind, body, settles in due:
             if turn.network_failed or turn.exchange.submitting.is_set() or not turn.relay.available("send"):
@@ -67,9 +72,15 @@ class OwnExchange:
                 raise
             turn.commit(self.store.nobody, instance)
 
-    def _tell(self, peer, kind: str, body: str, settles: str, item: str) -> None:
+    def refused(self, peer, _settles: str, item: str) -> None:
+        """It has not taken us in yet, or it is being paired again. Said again later, with the names as they are then. Where its own names
+        have just come it has, and publishes its list with its next round."""
         from core.mail_exchange import _now
 
+        just_now = self.store.heard_at().get(peer.instance_id, "") > (mail._now() - timedelta(seconds=_EVERY)).isoformat()
+        self.turn.exchange.own_rests[item] = _now() + (_SOON if just_now else _NOT_YET), mail._now().isoformat()
+
+    def _tell(self, peer, kind: str, body: str, settles: str, item: str) -> None:
         turn, letter_id = self.turn, str(uuid4())
         with turn.engine.connect() as conn:
             content = self.store.content(conn, kind, body, letter_id)
@@ -85,10 +96,6 @@ class OwnExchange:
         except RelayError as exc:
             if exc.code not in (Failure.NO_MAILBOX, Failure.FULL, Failure.KEY):
                 raise
-            # It has not taken us in yet, or it is being paired again. Said again later, with the names as they are then. Where its own names
-            # have just come it has, and publishes its list with its next round.
-            just_now = self.store.heard_at().get(peer.instance_id, "") > (mail._now() - timedelta(seconds=_EVERY)).isoformat()
-            turn.exchange.own_rests[item] = _now() + (_SOON if just_now else _NOT_YET), mail._now().isoformat()
-            return
+            return self.refused(peer, settles, item)
         turn.exchange.own_rests.pop(item, None)
         turn.commit(self.store.told, peer, kind, settles)

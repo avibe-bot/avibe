@@ -17,7 +17,7 @@ import {
 import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
 import { AVIBE_MAIL_SUFFIX } from '@/components/workbench/letters/partnerMailboxApi';
-import { nameHue } from '@/lib/bots';
+import { nameHue, type BotAvatar } from '@/lib/bots';
 
 import {
   formatRelativeTimestamp,
@@ -29,6 +29,7 @@ export type FriendListRowTone = 'default' | 'warning' | 'failed';
 export type FriendListRowModel = {
   id: string;
   address?: string;
+  avatar?: BotAvatar | null;
   title: string;
   mono: boolean;
   aside?: string;
@@ -49,6 +50,7 @@ export type OwnListRowModel = {
   /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
   key: string;
   address?: string;
+  avatar?: BotAvatar | null;
   /** How he calls it, or its own name. */
   title: string;
   /** The Avibe it lives on. */
@@ -62,6 +64,7 @@ export type PartnerDealingRowModel = {
   friendId: string;
   name: string;
   address: string;
+  avatar?: BotAvatar | null;
   mono: boolean;
   letters: number;
   last: string | null;
@@ -361,6 +364,7 @@ export function buildOutsideFriendRow(
   return {
     id: friend.id,
     address: friend.address,
+    avatar: friend.avatar,
     title,
     mono,
     aside,
@@ -470,6 +474,7 @@ export function ownPartnerAsFriend(own: OwnAvibe, name: string | null): LetterFr
     avibe: own.avibe,
     address: partner ? `${partner.name}@${own.avibe}` : own.avibe,
     name: partner?.called ?? partner?.display ?? null,
+    avatar: partner?.avatar,
     named: Boolean(partner?.called),
     remark: partner?.remark ?? null,
     since: own.since,
@@ -505,7 +510,7 @@ export function buildOwnRows(
     const row = buildOutsideFriendRow({ ...friend, since: '' }, t, now, resolveBotName);
     // Its Avibe stands beside it, so without a name of its own it is the name it writes from, not the whole address.
     const { name } = readOwnKey(key);
-    return { key, address: friend.address, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
+    return { key, address: friend.address, avatar: friend.avatar, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
   });
 }
 
@@ -562,6 +567,7 @@ export function buildPartnerDealings(
       friendId: friend.id,
       name: trimmedName || friend.address,
       address: friend.address,
+      avatar: friend.avatar,
       mono: !trimmedName,
       letters: match.letters,
       last: match.last,

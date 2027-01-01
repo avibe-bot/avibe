@@ -1,6 +1,7 @@
 // Friends-of-letters API client, wire types, and strict response parsing
 // matching `pages-api.md` ("Friends", "Friends, second reading", and "BLOCK").
 // Code-only: zero copy.
+import type { BotAvatar } from '@/lib/bots';
 import { parseContactLabels, type ContactLabels, type ContactLabelsChange } from '@/lib/contactLabels';
 
 import {
@@ -10,6 +11,7 @@ import {
   LettersApiError,
   nonEmptyStr,
   nullableStr,
+  parseFace,
   parseItems,
   parseLargeFiles,
   parseLettersRefusal,
@@ -67,6 +69,8 @@ export interface LetterFriend {
   avibe: string;
   address: string;
   name: string | null;
+  /** The face of the partner there, once its Avibe has sent it. */
+  avatar?: BotAvatar | null;
   named?: boolean;
   remark?: string | null;
   /** His own labels for it. Absent where there is none. */
@@ -99,6 +103,7 @@ export interface OwnPartner {
   name: string;
   /** What it is called there. */
   display: string | null;
+  avatar?: BotAvatar | null;
   /** His own name and remark for it. Of this Avibe alone: that other one never hears of them. */
   called?: string | null;
   remark?: string | null;
@@ -277,7 +282,7 @@ const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
   const labels = parseContactLabels(raw.labels);
-  return { name, display: nonEmptyStr(raw.display), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), ...(labels ? { labels } : {}), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  return { name, display: nonEmptyStr(raw.display), avatar: parseFace(raw.avatar), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), ...(labels ? { labels } : {}), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -323,6 +328,7 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
     avibe,
     address,
     name: nullableStr(raw.name),
+    avatar: parseFace(raw.avatar),
     named: raw.named === true,
     remark: nullableStr(raw.remark),
     ...(labels ? { labels } : {}),

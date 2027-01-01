@@ -254,7 +254,7 @@ def _party(row) -> dict:
     who = row["who"]
     outside = who.get("outside")
     return dict(kind=who.get("kind"), id=who.get("id"), name=who["name"], address=who["address"], known=who.get("known"),
-                proven=outside["proof"] == "domain" if outside else True, **(dict(own=True) if who.get("own") else {}),
+                proven=outside["proof"] == "domain" if outside else True, **{key: who[key] for key in ("own", "avatar") if who.get(key)},
                 **(dict(nobody=True) if who["address"] == NOBODY else {}))
 
 
