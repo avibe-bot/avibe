@@ -19,7 +19,8 @@ vibe device list
    you can only read it: what is in password, code and card fields it
    recognizes is masked, anything written in the page itself, such as a code
    in an open mail, is read. If it shows none, no Chrome of theirs is
-   connected and confirmed here: say so.
+   connected here, and the extension for it is not in the Chrome Web Store
+   yet: say so.
 4. `vibe device alarm --help` (or `reminder`, `health`) lists its commands;
    the `--help` of the command you run says what its output means.
 5. Say it happened only on `state` `done`; otherwise follow `next`. If it
