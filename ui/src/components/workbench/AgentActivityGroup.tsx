@@ -27,7 +27,8 @@ import type { LucideIcon } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Markdown } from '../ui/markdown';
-import { HostedToolRow } from './HostedToolRow';
+import { LazyHostedToolRow } from './LazyHostedToolRow';
+import { ErrorBoundary } from '../ui/error-boundary';
 import { ToolRewriteLink } from './ToolRewriteLink';
 import { Dialog, DialogContent } from '../ui/dialog';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
@@ -370,10 +371,17 @@ const ActivityAssistantRow: React.FC<{ row: ActivityRow }> = ({ row }) => {
 
 const ActivityRowItem = memo(function ActivityRowItem({ row }: { row: ActivityRow }) {
   if (row.kind !== 'tool_call') return <ActivityAssistantRow row={row} />;
-  // A hosted call's text is its IM line; the card renders it from the record instead.
-  return row.hosted
-    ? <HostedToolRow card={row.hosted} createdAt={row.ended_at ?? row.started_at ?? row.created_at} />
-    : <ActivityToolRow row={row} />;
+  if (!row.hosted) return <ActivityToolRow row={row} />;
+  // A hosted call's text is its IM line; the card renders it from the record instead. Until the card is here, and
+  // where it cannot be fetched, that line stands in its place.
+  const line = <p className="truncate px-1.5 py-1 text-[12px] leading-6 text-foreground/90" title={row.text}>{row.text}</p>;
+  return (
+    <ErrorBoundary fallback={() => line}>
+      <Suspense fallback={line}>
+        <LazyHostedToolRow card={row.hosted} createdAt={row.ended_at ?? row.started_at ?? row.created_at} />
+      </Suspense>
+    </ErrorBoundary>
+  );
 });
 
 // ``variant`` picks the all-filtered placeholder: the compact LIVE card shows a single

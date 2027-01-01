@@ -5,6 +5,7 @@ import { LazyVaultSecretDialog } from './ui/vault-secret-dialog-lazy';
 import { LazyComposerHoldActiveCard, LazyComposerHoldActiveSurface } from './voice/ComposerHold';
 import { LazyMainBotHoldActiveOverlay } from './voice/MainBotVoice';
 import { DeferredMentionEditor } from './workbench/deferredMentionEditor';
+import { LazyHostedToolRow } from './workbench/LazyHostedToolRow';
 
 /**
  * The parts of shared components that load on demand (docs/plans/web-ui-first-load.md):
@@ -24,5 +25,6 @@ export function loadDeferredParts(): Promise<void> {
     LazyComposerHoldActiveCard.preload(),
     LazyComposerHoldActiveSurface.preload(),
     LazyMainBotHoldActiveOverlay.preload(),
+    LazyHostedToolRow.preload(),
   ]).then(() => undefined);
 }

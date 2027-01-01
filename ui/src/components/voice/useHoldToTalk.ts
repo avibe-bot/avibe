@@ -27,7 +27,7 @@ import {
   VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
-import { nativeCaptureEndReason } from '../../lib/nativeVoiceCapture';
+import { nativeCaptureEndReason } from '../../lib/nativeCaptureEnd';
 import {
   holdFollowed,
   holdMissReason,

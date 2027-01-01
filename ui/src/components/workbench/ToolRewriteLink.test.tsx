@@ -11,7 +11,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
@@ -24,6 +24,9 @@ import {
 } from '../settings/experimental/sourceFilterApi';
 import { HostedToolRow } from './HostedToolRow';
 import { ToolRewriteLink, ToolRewriteProvider } from './ToolRewriteLink';
+import { LazyHostedToolRow } from './LazyHostedToolRow';
+
+beforeAll(async () => { await LazyHostedToolRow.preload(); });
 
 const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
 vi.mock('@/lib/apiFetch', () => ({ apiFetch }));

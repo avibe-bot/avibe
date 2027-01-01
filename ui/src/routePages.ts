@@ -20,6 +20,8 @@ import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
 import { LazyRestorePointsPanel } from './components/workbench/LazyRestorePointsPanel';
+import { LazyHostedToolRow } from './components/workbench/LazyHostedToolRow';
+import { LazyKeptList } from './components/workbench/todo/LazyKeptList';
 import { LazyAgentRoutePickerMenu } from './components/workbench/lazyAgentRoutePickerMenu';
 import { LazySettingsOverlayDialog } from './components/settings/SettingsOverlayRouteSurface';
 import { LazyComposerHoldActiveCard, LazyComposerHoldActiveSurface } from './components/voice/ComposerHold';
@@ -225,12 +227,14 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  LazyHostedToolRow,
   VoiceHoldPrefetch,
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
   DeferredMarkdown,
   LazyRestorePointsPanel,
+  LazyKeptList,
   InboxPage,
   ProjectsPage,
   IntelligencePage,
