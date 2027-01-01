@@ -13028,8 +13028,19 @@ class SessionTurnManager:
     async def _trial_eligible(self, sid, route, wait, cut) -> bool:
         if wait.get("native_channel") == "direct":
             return await quota.native_selection(self.controller, sid, route, "direct") is True
-        return (await self._outage_binding_matches(sid, route)
-                and bool(await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)))
+        return await self._outage_binding_matches(sid, route) and bool(await self._route_eligible(sid, route, cut))
+
+    async def _route_eligible(self, sid, route, cut):
+        """Whether the route can serve this chat, at the effort it asks for."""
+        return await self.controller.model_hub_service.route_eligible_for_held_trial(
+            *route, quota_cut=cut, effort=await self._chat_effort(sid))
+
+    async def _chat_effort(self, session_id: str) -> str | None:
+        try:
+            return await self._run_off_loop(partial(self.controller.scheduled_task_service._chat_effort, session_id))
+        except Exception:  # Its Agent is gone, for one. Then the model's usual member is looked at.
+            logger.debug("No effort known for session_id=%s", session_id, exc_info=True)
+            return None
 
     async def release_to_its_model(self, observation: RuntimeDeliveryObservation) -> bool:
         """Words written before their chat had a model join the work held for that model's route, once it can serve.
@@ -13049,7 +13060,8 @@ class SessionTurnManager:
         if not model:
             return False  # A chat without a model would only be refused again, past the Hub as well.
         route = None
-        if not await hub.supplies_itself(backend) and (route := await hub.route_that_serves(backend, model)) is None:
+        if not await hub.supplies_itself(backend) and (route := await hub.route_that_serves(
+                backend, model, effort=await self._chat_effort(observation.session_id))) is None:
             return False
 
         def release() -> bool:
@@ -13098,7 +13110,7 @@ class SessionTurnManager:
             return False
         if not direct and owner and quota.deferred(owner, spaced):
             return False
-        eligible = direct or await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)
+        eligible = direct or await self._route_eligible(observation.session_id, route, cut)
         if not eligible:
             return False
         generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced, eligible=eligible))
@@ -13109,7 +13121,8 @@ class SessionTurnManager:
                 continue
             if sid not in binding_cache:
                 binding_cache[sid] = (await quota.native_selection(self.controller, sid, route, "direct") if direct
-                                      else await self._outage_binding_matches(sid, route))
+                                      # One whose own effort cannot be served does not hold up this one.
+                                      else await self._trial_eligible(sid, route, {}, cut))
             if binding_cache[sid]:
                 if candidate["id"] != observation.delivery_id:
                     return False

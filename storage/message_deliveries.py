@@ -3284,6 +3284,8 @@ def current_parked_carry(delivery: dict[str, Any]) -> dict[str, Any] | None:
         if event.get("kind") == TURN_CARRY_RELEASE_KIND:
             return None
         if event.get("kind") == TURN_CARRY_HISTORY_KIND:
+            if event.get("model_arrived") and requires_explicit_start_retry(delivery):
+                return None  # It went for that model, and its start was refused since. That hold owns it now.
             return event if event.get("wait_for_input") else None
     return None
 

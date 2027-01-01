@@ -22,20 +22,22 @@ class _World:
     def __init__(self, managers):
         self.manager, self.other, self.engine, _, self.starts = managers
         self.chosen = {}  # Which model a chat asks for, where it is not that of the route.
+        self.efforts, self.out = {}, set()  # The effort a chat asks for, and those the provider does not serve.
 
         async def matches(_backend, model, *, route):
             return self.names.get(model, model) == route[1]
 
         self.names = {"openai/gpt-trial": "gpt-trial"}
         self.hub = SimpleNamespace(
-            route_eligible_for_held_trial=AsyncMock(return_value=False), held_trial_matches_route=matches,
+            route_eligible_for_held_trial=self._eligible, held_trial_matches_route=matches,
             supplies_itself=AsyncMock(return_value=False), route_that_serves=self._serves,
         )
         self.there, self.seen = False, 0
         for manager in (self.manager, self.other):
             manager.controller.model_hub_service = self.hub
             manager.controller.scheduled_task_service = Mock(
-                _failure_notice_route=lambda sid: (ROUTE[0], self.chosen.get(sid, ROUTE[1])))
+                _failure_notice_route=lambda sid: (ROUTE[0], self.chosen.get(sid, ROUTE[1])),
+                _chat_effort=self.efforts.get)
             capture = manager._run
 
             async def run(*args, _capture=capture, **kwargs):
@@ -52,11 +54,14 @@ class _World:
         lane._now = lambda: self.now
         return lane
 
-    async def _serves(self, backend, model):
-        return (backend, self.names.get(model, model)) if self.there else None
+    async def _serves(self, backend, model, *, effort=None):
+        return (backend, self.names.get(model, model)) if self.there and effort not in self.out else None
+
+    async def _eligible(self, *_route, quota_cut=None, effort=None):
+        return self.there and effort not in self.out
 
     def model(self, there: bool):
-        self.there = self.hub.route_eligible_for_held_trial.return_value = there
+        self.there = there
 
     def restart(self):
         self.lane = self.lane_of(self.other)
@@ -416,6 +421,59 @@ async def test_what_is_held_for_another_reason_afterwards_says_so(world):
     world.manager._run = run
     [row] = [store.public_delivery_payload(world.row(words))]
     assert row["requires_explicit_retry"] and row["retry_reason"] == "codex_cli_broken" and "waits_for_model" not in row
+    await world.look(3)
+    assert world.said() == []
+    assert (await world.manager.send_now("ses_fsm", expected_delivery_id=words))["status"] in {"claimed", "accepted"}
+    assert world.said() == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_goes_by_the_effort_it_asks_for(world):
+    """A relay that offers every effort as a model of its own: one of them out of service holds up only its own chats."""
+    for sid, effort in (("chat-0", "medium"), ("chat-1", "high")):
+        _seed_session(world.engine, sid)
+        world.efforts[sid] = effort
+        await world.refused(f"first of {sid}", sid)
+    world.out = {"medium"}
+    world.model(True)
+    await world.look(3)
+    assert world.said() == ["first of chat-1"]
+    world.finish()
+    world.out = set()
+    await world.look(3)
+    assert world.said() == ["first of chat-0"]
+    world.finish()
+
+    # Both had their model, and the effort of the first went out before its turn came.
+    for sid in ("chat-0", "chat-1"):
+        await world.refused(f"second of {sid}", sid)
+    with world.engine.begin() as conn:
+        for row in [dict(each) for sid in ("chat-0", "chat-1") for each in store.list_queued(conn, sid)]:
+            store.release_to_a_model(conn, store.get_delivery(conn, row["delivery_id"]), ROUTE)
+    world.out = {"medium"}
+    await world.look(3)
+    assert world.said() == ["second of chat-1"]
+
+
+@pytest.mark.asyncio
+async def test_the_hub_looks_at_the_member_that_answers_this_effort(tmp_path):
+    from config.v2_config import ModelHubBackendModelConfig, ModelHubModelConfig, ModelHubSourceStateConfig
+    from tests.test_model_hub_l3 import _source
+    from tests.test_model_hub_vibey_consumer import _service
+
+    source = _source("src_relay0001", "Relay", vendor="gemini", protocol="google")
+    source.models = [ModelHubModelConfig(id=f"gemini-5-nova-{effort}", provenance="discovered") for effort in ("medium", "high")]
+    service = _service(tmp_path, sources=[source])
+    agent = service.store.config.agents["vibey"]
+    agent.sources.order, agent.routes = [source.id], {}
+    agent.models = [ModelHubBackendModelConfig(id="gemini-5-nova", origin="provider")]
+    route = ("vibey", "gemini-5-nova")
+    assert await service.route_that_serves(*route, effort="medium") == await service.route_that_serves(*route, effort="high") == route
+    source.model_states["gemini-5-nova-medium"] = ModelHubSourceStateConfig(status="needs_action")
+    assert await service.route_that_serves(*route, effort="medium") is None
+    assert await service.route_that_serves(*route, effort="high") == route
+    assert not await service.route_eligible_for_held_trial(*route, effort="medium")
+    assert await service.route_eligible_for_held_trial(*route, effort="high")
 
 
 @pytest.mark.asyncio

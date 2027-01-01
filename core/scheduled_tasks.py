@@ -3015,6 +3015,17 @@ class ScheduledTaskService:
         model, _, _ = session_model_settings(selection, fallback_model=agent.model)
         return agent.backend, model
 
+    def _chat_effort(self, session_id: str) -> str | None:
+        """The effort a chat's next Turn asks for. A relay can offer each one as a model of its own, with a state of its own."""
+        target = resolve_session_id_target(session_id)
+        selection = {"reasoning_effort": target.reasoning_effort, "metadata": target.metadata}
+        _, effort, explicit = session_model_settings(selection)
+        agents = getattr(self.controller, "vibe_agent_store", None)
+        if effort or "reasoning_effort" in explicit or agents is None or not (target.agent_id or target.agent_name):
+            return effort
+        agent = agents.require_reference_by_id(target.agent_id) if target.agent_id else agents.require_reference(target.agent_name)
+        return agent.reasoning_effort
+
     def _defer_request(self, run_id: str, delay: float = _FAILURE_NOTICE_RECHECK_SECONDS) -> None:
         now = time.monotonic()
         self._failure_notice_rechecks = {
