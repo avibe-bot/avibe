@@ -401,15 +401,24 @@ const emptyTopicDiscardGeneration = new Map<string, number>();
 /** Topics left untouched and so deleted. Their entry is still in the browser's history. */
 const discardedEmptyTopics = new Set<string>();
 
-/** Back came to a topic that was never begun and is gone: it goes on to the page before it. */
-function PassOverDiscardedTopic({ onPass }: { onPass: () => void }) {
+const passedHistoryEntries = new Set<string>();
+
+/** Back came to a topic that was never begun and is gone: it goes on to the page before it. With none before it the
+ *  Inbox takes its place, or each further Back would end here again. An entry is passed once: who comes to it again
+ *  came by Forward, and finds `children`, from where both ways are open. Key it by the entry: + can have put the same
+ *  topic there twice. */
+function PassOverDiscardedTopic({ entry, children }: { entry: string; children: React.ReactNode }) {
+  const navigate = useNavigate();
+  const [passing] = useState(() => !passedHistoryEntries.has(entry));
   const passed = useRef(false);
   useEffect(() => {
-    if (passed.current) return;
+    if (!passing || passed.current) return;
     passed.current = true;
-    onPass();
-  }, [onPass]);
-  return null;
+    passedHistoryEntries.add(entry);
+    if (hasInAppBackEntry(window.history.state)) navigate(-1);
+    else navigate('/inbox', { replace: true });
+  }, [entry, navigate, passing]);
+  return passing ? null : children;
 }
 
 const noopPendingSubscribe = () => () => {};
@@ -6586,10 +6595,7 @@ export const ChatPage: React.FC = () => {
     if (viewState === 'failed' && openedFromNotification && unavailableSessionId === sessionId) {
       return <Navigate to="/inbox" replace />;
     }
-    if (unavailableSessionId === sessionId && discardedEmptyTopics.has(sessionId)) {
-      return <PassOverDiscardedTopic key={sessionId} onPass={goBack} />;
-    }
-    return (
+    const failed = (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 py-8">
         <button
           type="button"
@@ -6608,8 +6614,13 @@ export const ChatPage: React.FC = () => {
         )}
       </div>
     );
+    return unavailableSessionId === sessionId && discardedEmptyTopics.has(sessionId)
+      ? <PassOverDiscardedTopic key={location.key} entry={location.key}>{failed}</PassOverDiscardedTopic>
+      : failed;
   }
 
+  // Loaded, and a later read answered that it is gone.
+  const goneWhileOpen = failedBootstrapSessionId === sessionId && unavailableSessionId === sessionId;
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
   const canUseRestorePoints = Boolean(
@@ -6808,10 +6819,10 @@ export const ChatPage: React.FC = () => {
             </button>
           </div>
         )}
-        {(error || pendingTopic?.error) && !serviceMigrating && (
+        {(error || pendingTopic?.error || goneWhileOpen) && !serviceMigrating && (
           <div role="alert" className="motion-appear mx-auto mt-3 flex w-full max-w-[1080px] items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             <div className="min-w-0 flex-1">
-              {error ?? pendingTopic?.error}
+              {error ?? pendingTopic?.error ?? t('chat.notFound')}
               {!error && pendingTopic?.legacyUncertain ? (
                 <Link
                   className="ml-2 underline underline-offset-2"

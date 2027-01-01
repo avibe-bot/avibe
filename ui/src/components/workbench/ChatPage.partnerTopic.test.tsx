@@ -878,11 +878,8 @@ describe('a topic with a partner', () => {
     expect(screen.getByText('chat.archived.restore')).toBeTruthy();
   });
 
-  it.each([
-    [true, '/list', 'goes on to the page before it once the topic is deleted'],
-    [false, '/chat/top_kept', 'stays in a topic the server kept'],
-  ])('Back to an untouched topic left by a tap (deleted: %s) ends on %s: %s', async (deleted, endsOn) => {
-    const id = deleted ? 'top_gone' : 'top_kept';
+  /** A new topic `id`, opened as `entries` say, left untouched by a tap on the partner; then Back `times` times. */
+  const leaveAndGoBack = async (id: string, { deleted = true, entries = 1, first = '/list', times = 1 } = {}) => {
     mocks.api.getSessionBootstrap.mockResolvedValue({
       session: { ...topic, id, title: '', status: 'active', metadata: { opened_empty_by: 'local', opened_empty_token: 'tok' } },
       capabilities: { can_chat: true }, agents: [], default_agent_name: null, config: { ui: {} }, messages: [],
@@ -892,10 +889,10 @@ describe('a topic with a partner', () => {
       if (deleted) mocks.api.getSessionBootstrap.mockRejectedValue(Object.assign(new Error('not_found'), { status: 404 }));
       return { ok: true, deleted };
     });
-    window.history.replaceState({ idx: 0, key: 'start' }, '', '/list');
+    window.history.replaceState({ idx: 0, key: 'start' }, '', first);
     render(
       <BrowserRouter>
-        <Link to={`/chat/${id}`}>new</Link>
+        <Link to={`/chat/${id}`} state={{}}>new</Link>
         <Link to="/partner">partner</Link>
         <Routes>
           <Route path="/chat/:sessionId" element={<ChatPage />} />
@@ -903,18 +900,50 @@ describe('a topic with a partner', () => {
         </Routes>
       </BrowserRouter>,
     );
-    fireEvent.click(screen.getByText('new'));
+    for (let n = 0; n < entries; n += 1) {
+      const before = window.history.state.idx;
+      // A link to the page he is on replaces its entry; + does not.
+      if (n > 0) act(() => { window.history.pushState({ idx: before + 1, key: `again${n}` }, '', `/chat/${id}`); });
+      else fireEvent.click(screen.getByText('new'));
+    }
     await waitFor(() => expect(mocks.composer).not.toBeNull());
     fireEvent.click(screen.getByText('partner'));
     await waitFor(() => expect(mocks.api.discardEmptySession).toHaveBeenCalledWith(id, { keepalive: true, token: 'tok' }));
-    await act(async () => { await Promise.resolve(); });
-    expect(window.location.pathname).toBe('/partner');
+    for (let n = 0; n < times; n += 1) {
+      act(() => window.history.back());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    }
+  };
 
-    act(() => window.history.back());
-    await waitFor(() => expect(window.location.pathname).not.toBe('/partner'));
-    await waitFor(() => expect(window.location.pathname).toBe(endsOn));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
-    expect(window.location.pathname).toBe(endsOn);
+  it('goes on to the page before it when Back comes to an untouched topic that is deleted', async () => {
+    await leaveAndGoBack('top_gone');
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+  });
+
+  it('leaves the way forward open past a deleted topic', async () => {
+    await leaveAndGoBack('top_forward');
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+    act(() => window.history.forward());
+    expect(await screen.findByText('chat.notFound')).toBeTruthy();
+    expect(window.location.pathname).toBe('/chat/top_forward');
+    act(() => window.history.forward());
+    await waitFor(() => expect(window.location.pathname).toBe('/partner'));
+  });
+
+  it('goes past the same deleted topic standing twice in the history', async () => {
+    await leaveAndGoBack('top_twice', { entries: 2 });
+    await waitFor(() => expect(window.location.pathname).toBe('/list'));
+  });
+
+  it('lets the Inbox take the place of a deleted topic with nothing before it', async () => {
+    await leaveAndGoBack('top_first', { entries: 0, first: '/chat/top_first' });
+    await waitFor(() => expect(window.location.pathname).toBe('/inbox'));
+    expect(window.history.state.idx).toBe(0);
+  });
+
+  it('stays in an untouched topic the server kept', async () => {
+    await leaveAndGoBack('top_kept', { deleted: false });
+    expect(window.location.pathname).toBe('/chat/top_kept');
   });
 
   it('says in words that a chat is gone, never the code of the answer', async () => {
