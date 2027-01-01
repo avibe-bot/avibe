@@ -70,6 +70,13 @@ jobs:
         run: npm test --prefix browser-extension
       - name: The window in Chromium
         run: npm run test:e2e --prefix browser-extension
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: browser-extension-window
+          path: browser-extension/test-results
+          if-no-files-found: ignore
+          retention-days: 14
       - name: From a page to an Agent's Turn, encrypted
         env:
           AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: '1'
