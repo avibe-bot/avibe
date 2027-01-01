@@ -39,7 +39,7 @@ from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from core.process_isolation import pid_belongs_to_another_home
 from vibe.system_secrets import instance_proof, remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
-from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
+from vibe import api, cloudflare_network, connector_policy, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality, tunnel_renewal
 from vibe.authorization import is_personal_owner_grant, normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
@@ -730,10 +730,9 @@ def _explicit_candidate_protocol(config: V2Config) -> str:
     return first if first in ('quic', 'http2') else 'http2'
 
 
-def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
-    cloud = config.remote_access.vibe_cloud
+def _connector_environment(config: V2Config, protocol: str, *, inherit: bool = True) -> dict[str, str]:
     environment = {
-        **os.environ,
+        **(os.environ if inherit else {}),
         "TUNNEL_TOKEN": require_remote_access(config).tunnel_token,
         "TUNNEL_TRANSPORT_PROTOCOL": protocol,
         "TUNNEL_EDGE_IP_VERSION": _configured_edge_ip_version(config),
@@ -746,14 +745,114 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
     return environment
 
 
-def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
+def _launch_state(*, primary: bool = False) -> dict[str, Any] | None:
+    """Only a fresh primary may replace a positively damaged, unclaimed record."""
+    try:
+        return _read_state_file()
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        if primary:
+            for marker in (_pid_path(), _candidate_pid_path()):
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+                raise connector_policy.HandoverFailed() from None
+            return None
+    except (OSError, RecursionError):
+        pass  # A failed read is not evidence of damage.
+    raise connector_policy.HandoverFailed() from None
+
+
+def _spawn_connector(
+    config: V2Config, protocol: str, command: list[str], *, candidate: bool = False,
+    publish: Callable[[int, dict[str, Any] | None], dict[str, Any]], require_policy: bool = False,
+) -> int:
+    pid_path = _candidate_pid_path() if candidate else _pid_path()
+    stdout = _candidate_cloudflared_stdout_path().name if candidate else 'remote_access_cloudflared_stdout.log'
+    stderr = _candidate_cloudflared_stderr_path().name if candidate else 'remote_access_cloudflared_stderr.log'
+    if connector_policy.managed_macos(config, command[0]):
+        # Under the lifecycle lock. Roll back the early slot only after the
+        # failed child is known gone, and only if this is still our publication.
+        previous = _launch_state(primary=not candidate)
+        published = None
+        slot = 'candidate' if candidate else 'active'
+
+        def record(pid, policy):
+            nonlocal published
+            # Keep the writer's exact snapshot even if the first readback fails.
+            published = publish(pid, policy)
+            entry = published[slot]
+            if (entry.get('pid') != pid or entry.get('network_policy') != policy
+                    or (not candidate and published.get('pid') != pid) or _read_state() != published):
+                raise RuntimeError('connector_publication_failed')
+
+        def withdraw(pid):
+            if published is not None:
+                current = _launch_state() or {}
+                if current == published:
+                    if previous is None:
+                        _state_path().unlink(missing_ok=True)
+                    else:
+                        runtime.write_json(_state_path(), previous)
+                elif current.get(slot) == published[slot] and candidate:
+                    # Retain changes outside the failed spare's slot.
+                    current[slot] = (previous or {}).get(slot)
+                    runtime.write_json(_state_path(), current)
+                elif (current.get(slot) or {}).get('pid') == pid:
+                    return  # A later publication can even reuse the PID.
+            runtime._forget_pid_record(pid_path, pid)
+
+        ui_port = _effective_ui_port(config)
+        env = _connector_environment(config, protocol, inherit=False)
+
+        def launch(*, confined, fallback=None):
+            return connector_policy.spawn_macos(
+                command, pid_path, stdout, stderr, env, ui_port=ui_port, require_policy=confined,
+                publish=record, withdraw=withdraw, fallback=fallback,
+            )
+
+        if candidate:
+            return launch(confined=require_policy or connector_policy.candidate_requires_policy(
+                previous, _read_pid(), ui_port))
+        from vibe import binding_cut
+        from vibe.binding_health import connector_start_denial
+
+        reason = None if require_policy else connector_policy.failures()
+        if not reason:
+            try:
+                return launch(confined=True)
+            except connector_policy.HandoverFailed as error:
+                if require_policy or not error.failure or binding_cut.held() or connector_start_denial(config):
+                    raise
+                reason = connector_policy.failures(error.failure)
+                if not reason:
+                    raise
+        # The old child must be gone and admission must still hold. Never
+        # consume a failed replacement or an ambiguous slot as a first start.
+        with _connector_lifecycle(timeout=0, required=True):
+            live = V2Config.load()
+            if (binding_cut.held() or connector_start_denial(live) or not connector_requested()
+                    or not live.remote_access.vibe_cloud.enabled or _resolve_binary(live) != command[0]
+                    or _runtime_signature(live, command[0]) != _runtime_signature(config, command[0])
+                    or _effective_ui_port(live) != ui_port or _launch_state(primary=True) != previous
+                    or any((previous or {}).get(k) for k in ('active', 'candidate', 'draining', 'pending_tail_rollback'))):
+                raise connector_policy.HandoverFailed()
+            for marker in (pid_path, _candidate_pid_path()):
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    continue
+                raise connector_policy.HandoverFailed()
+            connector_policy.consume_fallback(reason)
+            return launch(confined=False, fallback=reason)
+    if require_policy:
+        raise connector_policy.HandoverFailed()
     pid = runtime.spawn_background(
-        command,
-        _candidate_pid_path() if candidate else _pid_path(),
-        _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
-        _candidate_cloudflared_stderr_path().name if candidate else "remote_access_cloudflared_stderr.log",
-        env=_connector_environment(config, protocol),
-        bind_process_home=True,
+        command, pid_path, stdout, stderr, env=_connector_environment(config, protocol), bind_process_home=True,
     )
     # Linux can briefly expose an empty command line after exec. Give only
     # this new child time to become identifiable before its first readiness check.
@@ -763,6 +862,7 @@ def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, can
         if remaining <= 0:
             break
         time.sleep(min(0.02, remaining))
+    publish(pid, None)
     return pid
 
 
@@ -780,8 +880,10 @@ def _connector_record(
     stdout_path: Path,
     stderr_path: Path,
     requested_protocol: str = "auto",
+    network_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
+        **({'network_policy': network_policy} if network_policy is not None else {}),
         "pid": pid,
         "started_at": time.time(),
         "metrics_url": metrics_url,
@@ -797,31 +899,33 @@ def _write_state(
     binary: str,
     metrics_url: str,
     requested_protocol: str | None = None,
-) -> None:
-    signature = _runtime_signature(config, binary)
-    runtime.write_json(
-        _state_path(),
-        {
-            "schema_version": 2,
-            "pid": pid,
-            **signature,
-            "active": _connector_record(
-                pid,
-                metrics_url,
-                stdout_path=_cloudflared_stdout_path(),
-                stderr_path=_cloudflared_stderr_path(),
-                requested_protocol=requested_protocol or _initial_connector_protocol(config),
-            ),
-            "candidate": None,
-            "draining": None,
-            "pending_tail_rollback": None,
-        },
-    )
+    network_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    state = {
+        'schema_version': 2,
+        'pid': pid,
+        **_runtime_signature(config, binary),
+        'active': _connector_record(
+            pid,
+            metrics_url,
+            stdout_path=_cloudflared_stdout_path(),
+            stderr_path=_cloudflared_stderr_path(),
+            requested_protocol=requested_protocol or _initial_connector_protocol(config),
+            network_policy=network_policy,
+        ),
+        'candidate': None,
+        'draining': None,
+        'pending_tail_rollback': None,
+    }
+    runtime.write_json(_state_path(), state)
+    return state
 
 
 def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
     cloud = config.remote_access.vibe_cloud
+    policy = connector_policy.target(_effective_ui_port(config)) if connector_policy.managed_macos(config, binary) else {}
     return {
+        **policy,
         "provider": "vibe_cloud",
         "binary_path": binary,
         "public_url": cloud.public_url,
@@ -832,12 +936,18 @@ def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
     }
 
 
+def _read_state_file() -> dict[str, Any]:
+    payload = json.loads(_state_path().read_text(encoding='utf-8'))
+    if not isinstance(payload, dict):
+        raise ValueError('invalid_connector_record')
+    return payload
+
+
 def _read_state() -> dict[str, Any] | None:
     try:
-        payload = json.loads(_state_path().read_text(encoding="utf-8"))
+        return _read_state_file()
     except Exception:
         return None
-    return payload if isinstance(payload, dict) else None
 
 
 def _normalize_active_hostnames(value: Any) -> tuple[str, ...]:
@@ -1352,13 +1462,14 @@ def _log_stranded_records(kind: str, pid: int | None) -> None:
     logger.error("Tunnel %s records stay after the lifecycle lock stayed busy pid=%s", kind, pid)
 
 
-def _replace_state_connector(name: str, record: dict[str, Any] | None) -> None:
-    state = _read_state() or {}
+def _replace_state_connector(name: str, record: dict[str, Any] | None) -> dict[str, Any]:
+    state = (_launch_state() if record and 'network_policy' in record else _read_state()) or {}
     state["schema_version"] = 2
     state[name] = record
     if name == "active" and record:
         state["pid"] = record.get("pid")
     runtime.write_json(_state_path(), state)
+    return state
 
 
 def _read_text_tail(path: Path, byte_limit: int) -> str | None:
@@ -1398,6 +1509,7 @@ def _running_signature(pid: int | None) -> dict[str, str] | None:
     if state is None or state.get("pid") != pid:
         return None
     return {
+        **connector_policy.running_target(state, pid),
         "provider": str(state.get("provider") or ""),
         "binary_path": str(state.get("binary_path") or ""),
         "public_url": str(state.get("public_url") or ""),
@@ -1496,6 +1608,14 @@ def status(
     pid_state = _cloudflared_pid_state(pid)
     running = pid_state == "cloudflared"
     presence = _connector_presence(pid, pid_state)
+    # Sample the same handover before stale-active cleanup can discard its record.
+    policy = None
+    if presence != 'stopped' and config is not None:
+        try:
+            policy = connector_policy.snapshot(pid, _effective_ui_port(config), running=running)
+        except Exception:
+            # An optional sample cannot prevent a start or a heartbeat.
+            policy = {'schema_version': 1, 'state': 'unknown'}
     if pid and pid_state in {"dead", "other"}:
         _discard_exited_connector_records(pid)
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None) if config else None
@@ -1540,6 +1660,8 @@ def status(
         result["tunnel_quality"] = quality
     if tunnel_renewal.ENABLED and include_network_path:
         tunnel_renewal.reporting(config, result)
+    if policy is not None:
+        result['network_policy'] = policy
     if running and include_network_path:
         active = _state_connector("active") or {}
         result["network_path"] = cloudflare_network.network_path_snapshot(
@@ -1639,9 +1761,11 @@ def _discard_exited_connector_records(pid: int) -> None:
     """
 
     try:
-        with _connector_lifecycle(timeout=0):
-            if _read_pid() != pid or _cloudflared_pid_state(pid) not in {"dead", "other"}:
+        with _connector_lifecycle(timeout=0) as locked:
+            state = _cloudflared_pid_state(pid)
+            if _read_pid() != pid or state not in {'dead', 'other'}:
                 return
+            active = _state_connector('active') or {}
             _pid_path().unlink(missing_ok=True)
             candidate = _state_connector("candidate") or {}
             candidate_state = _cloudflared_pid_state(candidate.get("pid"))
@@ -1653,12 +1777,21 @@ def _discard_exited_connector_records(pid: int) -> None:
                 and _pending_tail_rollback() is None
             ):
                 _state_path().unlink(missing_ok=True)
+                receipt = active.get('network_policy')
+                if (locked and state == 'dead' and active.get('pid') == pid and not candidate
+                        and isinstance(receipt, dict) and receipt.get('state') == 'applied'):
+                    # The first reader retiring this marker owns the exit. A
+                    # launch can die before the monitor ever sees its listener.
+                    try:
+                        connector_policy.failures('registration')
+                    except OSError:
+                        logger.debug('Could not record initial connector exit')
     except _ConnectorLifecycleBusy:
         return
 
 
-def network_interfaces() -> dict[str, Any]:
-    """Return live, non-loopback source addresses that cloudflared can bind."""
+def network_interfaces(*, require_up: bool = False) -> dict[str, Any]:
+    """Return source addresses; recovery requires positive link status too."""
 
     try:
         stats = psutil.net_if_stats()
@@ -1669,7 +1802,7 @@ def network_interfaces() -> dict[str, Any]:
     interfaces: list[dict[str, Any]] = []
     for name, addresses in interface_addresses.items():
         interface_stats = stats.get(name)
-        if interface_stats is not None and not interface_stats.isup:
+        if (interface_stats is None and require_up) or (interface_stats is not None and not interface_stats.isup):
             continue
         for address in addresses:
             if address.family not in {socket.AF_INET, socket.AF_INET6}:
@@ -2168,6 +2301,14 @@ def runtime_status_payload(config: V2Config | None = None, event: str = "heartbe
         payload["direct_state"] = "off_by_user"
     if observed_origin_service:
         payload["observed_origin_service"] = observed_origin_service
+    policy = current.get('network_policy')
+    if isinstance(policy, dict) and type(policy.get('schema_version')) is int and policy['schema_version'] == 1:
+        report = {'schema_version': 1, 'state': 'unknown'}
+        for key in ('state', 'candidate', 'draining'):
+            if key in policy:
+                value = policy[key]
+                report[key] = value if value in ('applied', 'unprotected', 'unsupported') else 'unknown'
+        payload['network_policy'] = report
     quality = current.get("tunnel_quality")
     if isinstance(quality, dict) and quality.get("schema_version") in {1, 2}:
         payload["tunnel_quality"] = quality
@@ -2178,22 +2319,36 @@ def runtime_status_payload(config: V2Config | None = None, event: str = "heartbe
 
 
 _legacy_guest_pass_status_url: str | None = None
+_legacy_policy_status_url: str | None = None
 
 
 def _post_runtime_status(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    global _legacy_guest_pass_status_url
+    global _legacy_guest_pass_status_url, _legacy_policy_status_url
+    # Receivers predating the sample may still understand the guest capability.
+    # Try the richest known format first. Only a schema refusal permits a retry.
+    body = dict(payload)
+    if url in (_legacy_policy_status_url, _legacy_guest_pass_status_url):
+        body.pop('network_policy', None)
     if url != _legacy_guest_pass_status_url:
+        body['guest_pass_generation_bound'] = True
+    while True:
         try:
-            return _json_request(url, {**payload, "guest_pass_generation_bound": True}, timeout=5.0)
+            result = _json_request(url, body, timeout=5.0)
         except BackendRequestError as exc:
-            if exc.status != 422 or exc.payload.get("error") != "invalid_request":
+            if exc.status != 422 or exc.payload.get('error') != 'invalid_request':
                 raise
-        # Only a schema refusal can fall back. Do not retry transport or
-        # credential failures, or keep probing a strict backend each heartbeat.
-        result = _json_request(url, payload, timeout=5.0)
-        _legacy_guest_pass_status_url = url
-        return result
-    return _json_request(url, payload, timeout=5.0)
+            if 'network_policy' in body:
+                body = {k: v for k, v in body.items() if k != 'network_policy'}
+            elif 'guest_pass_generation_bound' in body:
+                body = {k: v for k, v in body.items() if k != 'guest_pass_generation_bound'}
+            else:
+                raise
+        else:
+            if 'network_policy' in payload and 'network_policy' not in body:
+                _legacy_policy_status_url = url
+            if 'guest_pass_generation_bound' not in body:
+                _legacy_guest_pass_status_url = url
+            return result
 
 
 def report_runtime_status(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
@@ -4197,19 +4352,25 @@ def _start_candidate_connector(
         raise RuntimeError(reason)
     digest = tunnel_renewal.candidate_hash(config, renewal=renewal) if tunnel_renewal.ENABLED else None
     metrics_url = _allocate_metrics_url()
-    candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
-    candidate = _connector_record(
-        candidate_pid,
-        metrics_url,
-        stdout_path=_candidate_cloudflared_stdout_path(),
-        stderr_path=_candidate_cloudflared_stderr_path(),
-        requested_protocol=requested_protocol,
+
+    def publish(pid, policy):
+        candidate = _connector_record(
+            pid,
+            metrics_url,
+            stdout_path=_candidate_cloudflared_stdout_path(),
+            stderr_path=_candidate_cloudflared_stderr_path(),
+            requested_protocol=requested_protocol,
+            network_policy=policy,
+        )
+        if digest:
+            candidate['tunnel_token_sha256'] = digest
+        if pin_attempt:
+            candidate['pin_attempt'] = pin_attempt  # replica ownership, not an authorization token
+        return _replace_state_connector('candidate', candidate)
+
+    candidate_pid = _spawn_connector(
+        config, requested_protocol, _connector_command(binary, metrics_url), candidate=True, publish=publish,
     )
-    if digest:
-        candidate['tunnel_token_sha256'] = digest
-    if pin_attempt:
-        candidate['pin_attempt'] = pin_attempt  # replica ownership, not an authorization token
-    _replace_state_connector("candidate", candidate)
     return candidate_pid, metrics_url
 
 
@@ -4264,6 +4425,7 @@ def _promote_candidate_connector(
             ready = _connector_ready_now(pid, metrics_url)
         if not ready:
             raise RuntimeError("candidate_no_longer_ready")
+        connector_policy.registration(candidate, slot='candidate')
         old_pid = active.get("pid") if isinstance(active, dict) else None
         state["active"] = candidate
         state["candidate"] = None
@@ -4958,6 +5120,55 @@ def _restart_exited_connector(
     return True
 
 
+def _retry_unregistered_connector(active: dict) -> bool:
+    """Only a still-unregistered first launch can expire, once per generation."""
+    from vibe import binding_cut, binding_health, connection_settings
+
+    policy = active.get('network_policy')
+    if not isinstance(policy, dict) or policy.get('state') != 'applied':
+        return False
+    try:
+        if not connector_policy.needs_registration(active):
+            return False
+        with _connector_lifecycle(timeout=0, required=True):
+            if (connector_policy.registration(active) is not False or not connector_policy.first_use()
+                    or time.time() - active['started_at'] < RECOVERY_READY_TIMEOUT_SECONDS):
+                return False
+            with _RECOVERY_LOCK:
+                if (_connector_lane_reserved_locked() or connection_settings.journal.owns_connector_lane()
+                        or tunnel_renewal.lane_busy(unknown_is_busy=True)):
+                    return False
+            with _CONNECTOR_LOCK:
+                config = V2Config.load()
+                pid = active['pid']
+                binary = policy['binary']
+                if (not connector_requested() or binding_cut.held() or binding_health.connector_start_denial(config)
+                        or not config.remote_access.vibe_cloud.enabled or resolve_remote_access(config)[1].error
+                        or _resolve_binary(config) != binary or not connector_policy.managed_macos(config, binary)
+                        or _running_signature(pid) != _runtime_signature(config, binary)):
+                    return False
+                process = psutil.Process(pid)
+                if (connector_policy.registration(active) is not False or not connector_policy.first_use()
+                        or binding_cut.held() or binding_health.connector_start_denial(config)
+                        or not network_interfaces(require_up=True)['interfaces']
+                        or not runtime.stop_pid(pid, timeout=8, process=process)):
+                    return False
+                if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
+                        or _state_connector('active') != active):
+                    return True
+                _pid_path().unlink()
+                _state_path().unlink()
+                connector_policy.failures('registration')
+                if connector_requested():
+                    _start(config, record_request=False)
+                return True
+    except _ConnectorLifecycleBusy:
+        return False
+    except Exception:
+        logger.debug('Could not verify initial connector registration')
+        return False
+
+
 def _quality_monitor_loop(
     interval_seconds: float,
     quality_path: Path,
@@ -5009,6 +5220,10 @@ def _quality_monitor_loop(
                 loaded = V2Config.load()
             except Exception:
                 loaded = None
+            if running and _retry_unregistered_connector(active):
+                # Discard all evidence about a generation that was just retired.
+                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
+                continue
             if renewal is not None:
                 renewal.tick(loaded, active, sample)
             if sample is not None and sample.ready:
@@ -5215,8 +5430,12 @@ def _restore_tracked_rollback_connector(
             or not isinstance(active, dict)
             or active.get("pid") != pending.get("active_pid")
             or not isinstance(current_draining, dict)
-            or current_draining.get("pid") != rollback_pid
+            or current_draining != draining
             or _RECOVERY_CANCEL_EVENT.is_set()
+        ):
+            return False
+        if ('network_policy' in active or 'network_policy_target' in state) and not connector_policy.rollback_allowed(
+            state, _read_pid(), current_draining, _effective_ui_port(V2Config.load()),
         ):
             return False
         state["active"] = current_draining
@@ -5953,17 +6172,20 @@ def _start(
                     "restarted": False,
                 }
         requested_protocol = _initial_connector_protocol(config)
+        require_policy = False
 
         def spawn_connector(protocol: str) -> tuple[int, str, dict[str, Any]]:
             _clear_cloudflared_logs()
             metrics_url = _allocate_metrics_url()
-            pid = _spawn_connector(config, protocol, _connector_command(binary, metrics_url))
-            _write_state(
-                pid,
-                config,
-                binary,
-                metrics_url,
-                requested_protocol=protocol,
+
+            def publish(pid, policy):
+                nonlocal require_policy
+                # Switching transport after a readiness timeout may not remove confinement.
+                require_policy = policy is not None and policy['state'] == 'applied'
+                return _write_state(pid, config, binary, metrics_url, requested_protocol=protocol, network_policy=policy)
+
+            pid = _spawn_connector(
+                config, protocol, _connector_command(binary, metrics_url), publish=publish, require_policy=require_policy,
             )
             time.sleep(0.2)
             return pid, metrics_url, status(config)
@@ -5979,7 +6201,9 @@ def _start(
                     timeout_seconds=START_PREFERRED_READY_TIMEOUT_SECONDS,
                 )
             )
-            if preferred_needs_fallback:
+            active = _state_connector('active') or {}
+            serving_now = connector_policy.registration(active) if active.get('pid') == pid else None
+            if preferred_needs_fallback and serving_now is not True:
                 preferred_state = _cloudflared_pid_state(pid)
                 if preferred_state == "unknown":
                     _report_runtime_status_async(
