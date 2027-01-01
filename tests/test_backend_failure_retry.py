@@ -216,21 +216,32 @@ def _restart_failure_notice(tmp_path, *, backend, delivery="ready", before_resta
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
 @pytest.mark.parametrize("delivery", ["ready", "unready", "send_failed"])
-def test_restart_notice_retries_through_web_and_controller(isolated_state, tmp_path, monkeypatch, backend, delivery):
+@pytest.mark.parametrize("presses", ["owner", "guest"])
+def test_restart_notice_retries_through_web_and_controller(isolated_state, tmp_path, monkeypatch, backend, delivery, presses):
     """MESSAGE-DELIVERY-030: restart -> persisted notice -> Web -> one continuation."""
     import httpx
-    from core import internal_server
+    from core import backend_failure_retry, internal_server
     from tests.test_internal_server import _bind_test_native_start, _build_controller_double
     from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
 
+    if presses == "guest":  # He may talk in the chat, and has no Retry in Models.
+        guest = AuthorizationContext(instance_role="viewer", subject="guest", is_remote=True)
+        reserve = backend_failure_retry.reserve_retry
+        monkeypatch.setattr(
+            backend_failure_retry, "reserve_retry", lambda conn, **kwargs: reserve(conn, **{**kwargs, "authorization": guest}),
+        )
+    unlocks = int(presses == "owner")
     session_id, notice = _restart_failure_notice(tmp_path, backend=backend, delivery=delivery)
     engine = create_sqlite_engine()
     controller = _build_controller_double()
+    hub = controller.model_hub_service = SimpleNamespace(retry_locked_engine=AsyncMock())
     internal_app = internal_server.create_app(controller)
     manager = controller.session_turns
     starts = []
 
     async def capture_run(sid, context, text, *, logical_turn_id=None, **_kwargs):
+        assert hub.retry_locked_engine.await_count == unlocks  # Before the Turn that needs the engine.
         starts.append((sid, text))
         _bind_test_native_start(engine, context)
         manager._terminalize_durable_turn(
@@ -257,6 +268,7 @@ def test_restart_notice_retries_through_web_and_controller(isolated_state, tmp_p
     duplicate = client.post(url, json={"retry_for": notice["id"]}, headers=headers)
     assert first.status_code == duplicate.status_code == 201
     assert first.get_json()["id"] == duplicate.get_json()["id"]
+    assert hub.retry_locked_engine.await_count == unlocks
     assert first.get_json()["draft"] == draft
     assert first.get_json()["draft_advanced"] is False
     assert first.get_json()["retry_notice"]["content"]["failure_retry"]["state"] == "accepted"

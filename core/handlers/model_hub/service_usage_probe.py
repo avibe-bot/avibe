@@ -2362,6 +2362,17 @@ class _ModelHubUsageAndProbeMixin:
                 enabled=enabled,
             )
 
+    async def engine_locked(self) -> bool:
+        """Whether the engine was given up, so that no request is answered before a person presses Retry."""
+        locked = getattr(self.adapter, "engine_locked", None)
+        return callable(locked) and await locked()
+
+    async def retry_locked_engine(self) -> None:
+        """Only for a person's press, in Models or under a failed message."""
+        retry = getattr(self.adapter, "retry_locked_engine", None)
+        if callable(retry):
+            await self._engine_call(retry())
+
     async def runtime_start(self) -> dict:
         async with self._runtime_lifecycle_lock:
             await self.reconcile_runtime_installation()
@@ -2375,9 +2386,7 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            retry = getattr(self.adapter, "retry_locked_engine", None)
-            if callable(retry):
-                await self._engine_call(retry())
+            await self.retry_locked_engine()
             await self._prepare_engine_for_demand(wait_for_resume=False)
             status = await self._engine_call(self.adapter.start())
             self._runtime_resume_failed = False

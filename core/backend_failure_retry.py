@@ -451,7 +451,8 @@ def reserve_retry(
     from storage.project_access_service import manages
 
     private = _private_retry(conn, notice)
-    if private and not manages(authorization):
+    managed = manages(authorization)
+    if private and not managed:
         raise RetryUnavailable('retry_not_available')
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
@@ -475,6 +476,8 @@ def reserve_retry(
         binding["claude_native"] = turn["claude_native"]
     if private:
         binding['retry_owner_only'] = True
+    if managed:
+        binding["manages"] = True  # His press also tries an engine again that was given up.
     if carried:
         # The Delivery is already admitted. This is a wake, not a new owner.
         binding["carry_wake"] = True

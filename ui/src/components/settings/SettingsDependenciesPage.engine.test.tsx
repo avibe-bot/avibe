@@ -278,7 +278,7 @@ describe('SettingsDependenciesPage · Model Hub engine updates', () => {
   });
 
   it('tries an engine that was given up once more when Retry is pressed', async () => {
-    engineRow = engine({ active_release: null, update_state: 'blocked', update_reason: 'engine_quarantined' });
+    engineRow = engine({ active_release: null, update_state: 'blocked', update_reason: 'engine_no_authorized_recovery_target' });
     await renderPage();
     await waitFor(() => expect(strip()?.dataset.engineUpdates).toBe('cannotStart'));
     await userEvent.click(within(strip()!).getByRole('button', { name: 'update.action.retry' }));
