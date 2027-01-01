@@ -53,10 +53,10 @@ jobs:
           ROW3_V1_TAG: gh-v3.3.1rc1
           ROW3_V1_DMG: Avibe_3.3.1-rc.1_aarch64-apple-darwin.dmg
           ROW3_V1_SHA256: c469439988e70643df066de897e77f4019dc0c582b0f08ac63c197047791295f
-          ROW3_V2_LABEL: 3.3.1rc2
-          ROW3_V2_TAG: gh-v3.3.1rc2
-          ROW3_V2_DMG: Avibe_3.3.1-rc.2_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: 11a78455cafca2654160c6b0890f08e2c028dfe0278e18d4064f2483ccce48d8
+          ROW3_V2_LABEL: 3.3.1rc3
+          ROW3_V2_TAG: gh-v3.3.1rc3
+          ROW3_V2_DMG: Avibe_3.3.1-rc.3_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 07b9b234f202dbe969eeaabdbf4962f08d338450fbd9eda442f87678cdf77883
           ROW3_V2_RUN_ID: ""
           ROW3_V2_ARTIFACT_NAME: ""
           ROW3_ARTIFACT_ONLY: "0"
