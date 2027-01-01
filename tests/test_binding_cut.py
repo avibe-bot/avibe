@@ -434,34 +434,39 @@ def test_anyio_cancel_during_watcher_teardown_does_not_leak_bare_cancelled_error
     orig_sleep = asyncio.sleep
 
     async def scenario():
-        with anyio.CancelScope() as cs:
-            async def controlled_sleep(delay):
-                if delay != 0.5:
-                    return await orig_sleep(delay)
-                fut = asyncio.get_running_loop().create_future()
-                # Registered before `await fut` attaches watcher.__wakeup, so cs.cancel()
-                # is scheduled ahead of watcher finishing its cancellation.
-                fut.add_done_callback(lambda _f: cs.cancel())
-                await fut
+        with anyio.fail_after(2):
+            with anyio.CancelScope() as cs:
+                async def controlled_sleep(delay):
+                    if delay != 0.5:
+                        return await orig_sleep(delay)
+                    fut = asyncio.get_running_loop().create_future()
+                    # Registered before `await fut` attaches watcher.__wakeup, so cs.cancel()
+                    # is scheduled ahead of watcher finishing its cancellation.
+                    fut.add_done_callback(lambda _f: cs.cancel())
+                    await fut
 
-            monkeypatch.setattr(binding_cut.asyncio, 'sleep', controlled_sleep)
+                monkeypatch.setattr(binding_cut.asyncio, 'sleep', controlled_sleep)
 
-            async def app(_scope, _receive, _send):
-                await orig_sleep(0)
+                async def app(_scope, _receive, _send):
+                    await orig_sleep(0)
 
-            await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
-            await anyio.sleep_forever()
-        assert cs.cancelled_caught
+                await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
+                assert cs.cancel_called
+                await anyio.sleep_forever()
+            assert cs.cancelled_caught
 
     anyio.run(scenario)
 
 
 async def test_native_cancel_during_watcher_teardown_preserves_reason_and_drains_watcher(monkeypatch):
     """An external Task.cancel(reason) arriving during watcher teardown must wait for
-    watcher to finish and propagate the caller's exact cancellation message."""
+    watcher to finish (even across an extra yield) and propagate the caller's exact
+    cancellation message."""
     monkeypatch.setattr(binding_cut, 'latest', None)
     orig_sleep = asyncio.sleep
     watcher_ref = []
+    seen_args = []
+    drained_at_raise = []
     orig_create_task = asyncio.create_task
 
     def capture_task(coro, *args, **kwargs):
@@ -479,20 +484,32 @@ async def test_native_cancel_during_watcher_teardown_preserves_reason_and_drains
                 return await orig_sleep(delay)
             fut = asyncio.get_running_loop().create_future()
             fut.add_done_callback(lambda _f: owner.cancel('caller-shutdown'))
-            await fut
+            try:
+                await fut
+            finally:
+                # Force watcher to take an extra loop turn so serve() must catch the
+                # outer cancellation and keep draining until watcher.done().
+                await orig_sleep(0)
 
         monkeypatch.setattr(binding_cut.asyncio, 'sleep', controlled_sleep)
 
         async def app(_scope, _receive, _send):
             await orig_sleep(0)
 
-        await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
+        try:
+            await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
+        except asyncio.CancelledError as exc:
+            # Check reason and watcher drain at serve()'s boundary inside the task
+            # (Python 3.10 does not forward Task.cancel(msg) to an outer `await task`).
+            seen_args.append(exc.args)
+            drained_at_raise.append(len(watcher_ref) == 1 and watcher_ref[0].done())
+            raise
 
     task = orig_create_task(worker())
-    with pytest.raises(asyncio.CancelledError) as exc_info:
+    with pytest.raises(asyncio.CancelledError):
         await task
-    assert exc_info.value.args == ('caller-shutdown',)
-    assert len(watcher_ref) == 1 and watcher_ref[0].done()
+    assert seen_args == [('caller-shutdown',)]
+    assert drained_at_raise == [True]
 
 
 if __name__ == '__main__':
