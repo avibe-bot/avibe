@@ -143,7 +143,7 @@ def _cold_probe(tmp_path, argv, *, remote=False, mode="main"):
         (["restart", "--delay-seconds", "nan"], 2, "error"),
         (["agent", "create", "example", "--backend", "unknown"], 2, "error"),
         (["agent", "create"], 2, "error"),
-        (["--version"], 2, "unsupported-version"),
+        (["--version"], 0, "version"),
     ] + [(argv, 2, expected) for argv, expected in _STATIC_ERRORS],
 )
 def test_static_entry_never_imports_runtime_or_opens_database(tmp_path, remote, argv, exit_code, output):
@@ -154,11 +154,9 @@ def test_static_entry_never_imports_runtime_or_opens_database(tmp_path, remote, 
         payload = json.loads(result.stderr)
         assert payload.pop("usage").split() == output["usage"].split()
         assert payload == {key: value for key, value in output.items() if key != "usage"}
-    elif output in {"error", "unsupported-version"}:
+    elif output == "error":
         assert result.stdout == ""
         payload = json.loads(result.stderr)
-        if output == "unsupported-version":
-            assert payload["error"] == "unrecognized arguments: --version"
         if argv == ["restart", "--delay-seconds", "nan"]:
             assert payload["error"] == "argument --delay-seconds: must be finite"
             assert payload["usage"].split() == (
