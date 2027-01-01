@@ -18,38 +18,6 @@ HIDE_CONSOLE_ENV = "AVIBE_SUPERVISOR_HIDE_CONSOLE"
 WATCH_WORKER_PROTOCOL_VERSION = 1
 WATCH_WORKER_ERROR_PREFIX = "AVIBE_WATCH_WORKER_ERROR:"
 _MAX_SPEC_BYTES = 16 * 1024 * 1024
-# ~3.17 years: portable positive integer accepted by GNU, BSD, and BusyBox sleep.
-_POSIX_IDENTITY_ANCHOR_SLEEP_SECONDS = "100000000"
-# Vetted fixed absolute paths only (never search inherited caller/project PATH
-# with AVIBE_PROCESS_IDENTITY in the anchor environment).
-_DARWIN_SLEEP_CANDIDATES = (
-    "/opt/homebrew/bin/gsleep",
-    "/opt/homebrew/opt/coreutils/libexec/gnubin/sleep",
-    "/usr/local/bin/gsleep",
-    "/usr/local/opt/coreutils/libexec/gnubin/sleep",
-)
-_POSIX_SLEEP_CANDIDATES = (
-    "/bin/sleep",
-    "/usr/bin/sleep",
-)
-# macOS SIP strips KERN_PROCARGS2 / environ() for system binaries under these
-# prefixes, which breaks process_group_identity_status() when inspecting the
-# anchor's AVIBE_PROCESS_IDENTITY marker.
-_DARWIN_SIP_PREFIXES = (
-    "/bin/",
-    "/sbin/",
-    "/usr/bin/",
-    "/usr/sbin/",
-    "/usr/lib/",
-    "/usr/libexec/",
-    "/System/",
-)
-_POSIX_PYTHON_ANCHOR_SCRIPT = (
-    "import signal\n"
-    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "while True:\n"
-    "    signal.pause()\n"
-)
 _BUNDLED_STDLIB_UV_WAITERS = frozenset({"wait_pr.py", "wait_action.py", "wait_issue.py"})
 _BUNDLED_WAITER_PARENT_SUFFIX = ("background-watch-hook", "scripts")
 _BUNDLED_WAITER_SIBLING_FILE = "_github_wait_common.py"
@@ -271,7 +239,7 @@ def _install_posix_supervisor_signal_handlers() -> None:
         signal.signal(signal.SIGTERM, _handle_posix_termination)
 
 
-def _posix_process_group_has_other_members(identity_anchor_pid: int | None = None) -> bool:
+def _posix_process_group_has_other_members(identity_anchor_pid: int | None = None) -> bool | None:
     if os.name == "nt":
         return False
     try:
@@ -279,12 +247,12 @@ def _posix_process_group_has_other_members(identity_anchor_pid: int | None = Non
     except ImportError:
         if not _ensure_site_initialized():
             # If the interpreter environment was replaced in place while the
-            # command ran, do not crash or spin forever on an unrecoverable import.
-            return False
+            # command ran, leave the decision to the site-free anchor, if any.
+            return None if identity_anchor_pid is not None else False
         try:
             import psutil
         except ImportError:
-            return False
+            return None if identity_anchor_pid is not None else False
 
     own_pid = os.getpid()
     try:
@@ -301,9 +269,13 @@ def _posix_process_group_has_other_members(identity_anchor_pid: int | None = Non
             ):
                 continue
             try:
-                if os.getpgid(pid) == own_pgid:
+                if os.getpgid(pid) != own_pgid:
+                    continue
+                # Orphaned grandchildren may sit unreaped under a container
+                # init. They can no longer do work or need recovery.
+                if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
                     return True
-            except (ProcessLookupError, PermissionError, psutil.Error):
+            except (ProcessLookupError, psutil.NoSuchProcess):
                 continue
     except (OSError, psutil.Error):
         # Fail closed: retaining the supervisor is safer than orphaning an
@@ -312,110 +284,10 @@ def _posix_process_group_has_other_members(identity_anchor_pid: int | None = Non
     return False
 
 
-def _wait_for_posix_process_group_exit(identity_anchor_pid: int | None = None) -> None:
-    while _posix_process_group_has_other_members(identity_anchor_pid):
+def _wait_for_posix_process_group_exit(identity_anchor_pid: int | None = None) -> bool:
+    while (busy := _posix_process_group_has_other_members(identity_anchor_pid)):
         time.sleep(0.1)
-
-
-def _run_posix_identity_anchor() -> int:
-    signal.signal(signal.SIGTERM, _handle_posix_termination)
-    while True:
-        signal.pause()
-
-
-def _is_macos_sip_protected_path(path: str) -> bool:
-    if sys.platform != "darwin":
-        return False
-    try:
-        resolved = os.path.realpath(path)
-    except OSError:
-        return True
-    normalized = os.path.normpath(path)
-    return any(
-        candidate.startswith(prefix)
-        for candidate in (normalized, resolved)
-        for prefix in _DARWIN_SIP_PREFIXES
-    )
-
-
-def _is_shebang_script(path: str) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(2) == b"#!"
-    except OSError:
-        return True
-
-
-def _is_safe_executable_target(candidate: str, resolved: str) -> bool:
-    try:
-        st = os.stat(resolved)
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
-        return False
-    if st.st_mode & stat.S_IWOTH:
-        return False
-    for directory in {os.path.dirname(candidate), os.path.dirname(resolved)}:
-        if not directory:
-            return False
-        try:
-            dir_st = os.stat(directory)
-        except OSError:
-            return False
-        if (dir_st.st_mode & stat.S_IWOTH) and not (dir_st.st_mode & stat.S_ISVTX):
-            return False
-    return True
-
-
-def _find_posix_sleep_binary() -> str | None:
-    """Return a vetted native non-SIP sleep binary suitable as a POSIX identity anchor."""
-    candidates = _DARWIN_SLEEP_CANDIDATES if sys.platform == "darwin" else _POSIX_SLEEP_CANDIDATES
-    for candidate in candidates:
-        try:
-            resolved = os.path.realpath(candidate)
-        except OSError:
-            continue
-        if _is_macos_sip_protected_path(resolved):
-            continue
-        if not _is_safe_executable_target(candidate, resolved):
-            continue
-        # Reject #! scripts on all POSIX platforms: wrappers/shims commonly
-        # require PATH/HOME or exec SIP-protected /bin/sh or /bin/sleep.
-        if _is_shebang_script(resolved):
-            continue
-        # Return the original candidate path (not resolved) so multi-call
-        # binaries like BusyBox (where /bin/sleep -> /bin/busybox) preserve the
-        # sleep applet name in argv[0].
-        return candidate
-    return None
-
-
-def _spawn_posix_anchor(argv: list[str], env: dict[str, str]) -> subprocess.Popen[bytes]:
-    """Spawn an identity anchor with SIGTERM ignored from execve onward.
-
-    Inheriting SIG_IGN across execve eliminates the startup window where a
-    group SIGTERM could kill the anchor before it installs its own handler.
-    """
-    if threading.current_thread() is threading.main_thread():
-        previous_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        try:
-            return subprocess.Popen(
-                argv,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
-    return subprocess.Popen(
-        argv,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    return busy is False
 
 
 def _start_posix_identity_anchor() -> subprocess.Popen[bytes] | None:
@@ -426,35 +298,42 @@ def _start_posix_identity_anchor() -> subprocess.Popen[bytes] | None:
     if home := os.environ.get(PROCESS_HOME_ENV):
         anchor_env[PROCESS_HOME_ENV] = home
 
-    # Prefer a tiny native non-SIP sleep binary (~1 MB RSS vs ~20 MB for a full
-    # Python process). Inheriting SIG_IGN for SIGTERM across execve ensures the
-    # anchor survives graceful group SIGTERM so recovery can re-verify the
-    # marker before escalating to SIGKILL.
-    sleep_binary = _find_posix_sleep_binary()
-    if sleep_binary is not None and threading.current_thread() is threading.main_thread():
-        try:
-            return _spawn_posix_anchor(
-                [sleep_binary, _POSIX_IDENTITY_ANCHOR_SLEEP_SECONDS],
-                anchor_env,
-            )
-        except (OSError, ValueError):
-            pass
-
-    # Fallback when no non-SIP sleep binary is available (e.g. macOS without
-    # Homebrew coreutils): isolated, site-free, bytecode-free Python pausing on
-    # signal.pause() with SIGTERM ignored. -B/-S/-I prevent writing .pyc files
-    # into the interpreter's tree, which a desktop Runtime verifies before use.
-    return _spawn_posix_anchor(
-        [sys.executable, "-S", "-I", "-B", "-c", _POSIX_PYTHON_ANCHOR_SCRIPT],
-        anchor_env,
-    )
+    # Spawned on the supervisor's main thread before the command or forwarding
+    # threads exist. SIG_IGN survives exec, including the startup window before
+    # Python runs; restore the supervisor's handler before spawning the command.
+    previous_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        # Only this supervisor owns the writer. Popen closes unrelated fds in
+        # the command; neither its lifetime nor its stdio controls the marker.
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watch_anchor.py")
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", script],
+            env=anchor_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _stop_posix_identity_anchor(anchor: subprocess.Popen[bytes] | None) -> None:
-    if anchor is None or anchor.poll() is not None:
+    if anchor is None:
         return
-    anchor.kill()
-    anchor.wait()
+    try:
+        anchor.kill()
+        anchor.wait()
+    finally:
+        if anchor.stdin is not None:
+            anchor.stdin.close()
+
+
+def _is_shebang_script(path: str) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"#!"
+    except OSError:
+        return True
 
 
 def _is_native_uv_binary(path: str) -> bool:
@@ -615,7 +494,7 @@ def _run_watch_worker() -> int:
         env=child_env,
     )
     identity_anchor = _start_posix_identity_anchor()
-
+    drained = False
     try:
         popen_args: Any = shell_command if shell_command is not None else command
         try:
@@ -629,6 +508,7 @@ def _run_watch_worker() -> int:
                 **creation_options,
             )
         except OSError as exc:
+            drained = True  # no command was started
             raise _CommandSpawnError(exc) from exc
         if process.stdout is None or process.stderr is None:
             raise RuntimeError("watch worker output pipes are unavailable")
@@ -648,17 +528,20 @@ def _run_watch_worker() -> int:
         return_code = process.wait()
         stdout_thread.join()
         stderr_thread.join()
-        _wait_for_posix_process_group_exit(
+        drained = _wait_for_posix_process_group_exit(
             identity_anchor.pid if identity_anchor is not None else None
         )
         return return_code
     finally:
-        _stop_posix_identity_anchor(identity_anchor)
+        if not drained and identity_anchor is not None and identity_anchor.stdin is not None:
+            # An exception can leave a live command just like a fatal signal.
+            # Closing our writer hands the decision to the anchor; don't kill it.
+            identity_anchor.stdin.close()
+        else:
+            _stop_posix_identity_anchor(identity_anchor)
 
 
 def main() -> int:
-    if os.name != "nt" and sys.argv[1:] == ["--identity-anchor"]:
-        return _run_posix_identity_anchor()
     try:
         return_code = _run_watch_worker()
     except WatchWorkerProtocolError as exc:
