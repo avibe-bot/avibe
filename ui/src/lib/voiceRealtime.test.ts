@@ -4,8 +4,11 @@ import {
   encodeVoiceRealtimePcm,
   parseVoiceRealtimeMessage,
   VoiceRealtimeSession,
+  VOICE_REALTIME_PATH,
   VOICE_REALTIME_PROTOCOL,
+  VOICE_STANDBY_ACK_TIMEOUT_MS,
 } from './voiceRealtime';
+import { isRealtimeNetworkError } from './voiceLiveLiveness';
 import { noteVoiceStatus } from './voiceConsent';
 
 class FakeSocket {
@@ -13,6 +16,7 @@ class FakeSocket {
   autoReady = true;
   autoFinal = true;
   sent: string[] = [];
+  closeReason?: string;
   private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
 
   addEventListener(type: string, listener: (event: unknown) => void): void {
@@ -38,7 +42,8 @@ class FakeSocket {
     }
   }
 
-  close(): void {
+  close(_code?: number, reason?: string): void {
+    this.closeReason = reason;
     this.readyState = 3;
     this.emit('close', {});
   }
@@ -557,6 +562,158 @@ describe('voice realtime client protocol', () => {
     draining.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
     await started2;
     s2.abort();
+  });
+
+  it('uses an already-open standby socket with wsOpenMs = 0 and skips opening a fresh socket', async () => {
+    const standbySocket = new FakeSocket();
+    standbySocket.readyState = WebSocket.OPEN;
+    standbySocket.autoFinal = false;
+    const openSocket = vi.fn();
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket,
+      takeStandby: () => ({
+        connection: { socket: standbySocket as unknown as WebSocket, capabilities: ['realtime_reply_context'] },
+        alreadyOpen: true,
+        openedAt: Date.now() - 10_000,
+      }),
+    });
+
+    await session.start();
+    expect(openSocket).not.toHaveBeenCalled();
+    expect(session.timings().wsOpenMs).toBe(0);
+    expect(session.timings().tokenMs).toBe(0);
+    expect(JSON.parse(standbySocket.sent[0]!)).toMatchObject({ type: 'start' });
+
+    const finalPromise = session.finish();
+    await vi.waitFor(() => expect(standbySocket.sent.some((raw) => JSON.parse(raw).type === 'finish')).toBe(true));
+    standbySocket.emit('message', { data: JSON.stringify({ type: 'final', text: 'instant', cleanup: 'success' }) });
+    await expect(finalPromise).resolves.toEqual({ text: 'instant', cleanup: 'success' });
+  });
+
+  it('recovers a silent half-open zombie standby socket after 1.2 s without ack, opens a fresh socket, and replays all captured PCM with zero loss', async () => {
+    vi.useFakeTimers();
+    const zombieStandby = new FakeSocket();
+    zombieStandby.autoReady = false;
+    zombieStandby.autoFinal = false;
+    zombieStandby.readyState = WebSocket.OPEN;
+    const freshSocket = new FakeSocket();
+    freshSocket.autoFinal = false;
+    const invalidate = vi.fn();
+    const openSocket = vi.fn(async () => ({
+      socket: freshSocket as unknown as WebSocket,
+      capabilities: ['realtime_reply_context'],
+    }));
+    const onError = vi.fn();
+
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket,
+      takeStandby: () => ({
+        connection: { socket: zombieStandby as unknown as WebSocket, capabilities: ['realtime_reply_context'], invalidate },
+        alreadyOpen: true,
+        openedAt: Date.now() - 30_000,
+      }),
+      onError,
+    });
+
+    const started = session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.parse(zombieStandby.sent[0]!)).toMatchObject({ type: 'start' });
+
+    // Record 3 distinct PCM frames while zombie standby stays completely silent (no ack/ready).
+    const f1 = new Int16Array([11, 22]);
+    const f2 = new Int16Array([33, 44]);
+    const f3 = new Int16Array([55, 66]);
+    expect(session.sendPcm(f1)).toBe(true);
+    expect(session.sendPcm(f2)).toBe(true);
+    expect(session.sendPcm(f3)).toBe(true);
+    expect(openSocket).not.toHaveBeenCalled();
+
+    // Crossing 1.2 s with zero server frame triggers immediate transparent failover!
+    await vi.advanceTimersByTimeAsync(VOICE_STANDBY_ACK_TIMEOUT_MS);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(openSocket).toHaveBeenCalledTimes(1);
+    expect(openSocket.mock.calls[0]?.[0]).toBe(VOICE_REALTIME_PATH);
+    expect(onError).not.toHaveBeenCalled();
+    expect(zombieStandby.closeReason).toBe('standby_retry');
+
+    freshSocket.open();
+    await started;
+
+    // Fresh socket received start + ALL 3 captured PCM frames in exact order!
+    const freshFrames = freshSocket.sent.map((raw) => JSON.parse(raw) as { type: string; audio?: string });
+    expect(freshFrames[0]).toMatchObject({ type: 'start' });
+    expect(freshFrames.slice(1)).toEqual([
+      { type: 'audio', audio: encodeVoiceRealtimePcm(f1) },
+      { type: 'audio', audio: encodeVoiceRealtimePcm(f2) },
+      { type: 'audio', audio: encodeVoiceRealtimePcm(f3) },
+    ]);
+
+    const finalPromise = session.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    freshSocket.emit('message', { data: JSON.stringify({ type: 'final', text: 'zero words lost', cleanup: 'success' }) });
+    await expect(finalPromise).resolves.toEqual({ text: 'zero words lost', cleanup: 'success' });
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('retries once with a fresh token when standby receives invalid_token, but surfaces model_quota_exhausted directly without retrying or flagging weak network', async () => {
+    // 1. Rotated/expired token on standby -> invalidates token and retries once cleanly.
+    const expiredStandby = new FakeSocket();
+    expiredStandby.autoReady = false;
+    expiredStandby.readyState = WebSocket.OPEN;
+    const freshSocket = new FakeSocket();
+    const invalidate = vi.fn();
+    const openSocket = vi.fn(async () => ({ socket: freshSocket as unknown as WebSocket, capabilities: [] }));
+    const onError = vi.fn();
+    const s1 = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket,
+      takeStandby: () => ({
+        connection: { socket: expiredStandby as unknown as WebSocket, capabilities: [], invalidate },
+        alreadyOpen: true,
+        openedAt: Date.now(),
+      }),
+      onError,
+    });
+    const start1 = s1.start();
+    await vi.waitFor(() => expect(expiredStandby.sent).toHaveLength(1));
+    expiredStandby.emit('message', { data: JSON.stringify({ type: 'error', code: 'invalid_token' }) });
+    await vi.waitFor(() => expect(openSocket).toHaveBeenCalledTimes(1));
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    freshSocket.open();
+    await start1;
+    expect(onError).not.toHaveBeenCalled();
+    s1.abort();
+
+    // 2. Quota/concurrency refusal on standby -> does NOT open a second WS, emits exact code,
+    //    and is classified as non-network so UI never falsely warns "Weak connection".
+    const quotaStandby = new FakeSocket();
+    quotaStandby.autoReady = false;
+    quotaStandby.readyState = WebSocket.OPEN;
+    const openSocket2 = vi.fn();
+    const onError2 = vi.fn();
+    const s2 = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: openSocket2,
+      takeStandby: () => ({
+        connection: { socket: quotaStandby as unknown as WebSocket, capabilities: [] },
+        alreadyOpen: true,
+        openedAt: Date.now(),
+      }),
+      onError: onError2,
+    });
+    const start2 = s2.start();
+    await vi.waitFor(() => expect(quotaStandby.sent).toHaveLength(1));
+    quotaStandby.emit('message', { data: JSON.stringify({ type: 'error', code: 'model_quota_exhausted' }) });
+    await expect(start2).rejects.toThrow('model_quota_exhausted');
+    expect(openSocket2).not.toHaveBeenCalled();
+    expect(onError2).toHaveBeenCalledTimes(1);
+    expect(isRealtimeNetworkError(onError2.mock.calls[0]?.[0])).toBe(false);
   });
 });
 

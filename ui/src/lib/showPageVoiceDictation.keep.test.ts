@@ -1837,4 +1837,81 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
       vi.unstubAllGlobals();
     }
   });
+
+  it('never shows weak connection when a standby socket returns model_quota_exhausted and falls through to surface the exact HTTP 429 failure', async () => {
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    const onWeakConnection = vi.fn();
+    const onLiveChange = vi.fn();
+    const quotaError = new VoiceTranscriptionError('failed', { status: 429 });
+    const finalize = vi.fn(async () => { throw quotaError; });
+    let pipeline!: VoiceRecordingPipelineOptions;
+    let standbyListeners = new Map<string, Set<(event: unknown) => void>>();
+    const standbySocket = {
+      readyState: 1,
+      bufferedAmount: 0,
+      sent: [] as string[],
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        const set = standbyListeners.get(type) ?? new Set();
+        set.add(listener);
+        standbyListeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        standbyListeners.get(type)?.delete(listener);
+      },
+      send(data: string) {
+        this.sent.push(data);
+        if (JSON.parse(data).type === 'start') {
+          queueMicrotask(() => {
+            for (const listener of standbyListeners.get('message') ?? []) {
+              listener({ data: JSON.stringify({ type: 'error', code: 'model_quota_exhausted' }) });
+            }
+          });
+        }
+      },
+      close() {
+        this.readyState = 3;
+      },
+    };
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onWeakConnection,
+      onLiveChange,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => new VoiceRealtimeSession({
+        ...options,
+        openSocket: vi.fn(),
+        takeStandby: () => ({
+          connection: { socket: standbySocket as unknown as AvibeWebSocket, capabilities: [] },
+          alreadyOpen: true,
+          openedAt: Date.now(),
+        }),
+      }),
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['speech']), { durationMs: 2_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+      finalize,
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    await vi.waitFor(() => expect(onLiveChange).toHaveBeenCalledWith(false));
+    expect(onWeakConnection).not.toHaveBeenCalled();
+
+    dictation.finish();
+    await expect(dictation.done).rejects.toBe(quotaError);
+    expect(onWeakConnection).not.toHaveBeenCalled();
+    standbyListeners = new Map();
+  });
 });

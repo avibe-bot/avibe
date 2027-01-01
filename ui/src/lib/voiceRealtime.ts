@@ -6,12 +6,27 @@ import {
 } from './avibeFetch';
 import { resolveVoiceContext, type VoiceContextSource } from './voiceContext';
 import { voiceSendAllowed } from './voiceConsent';
+import { VOICE_REALTIME_PATH, VOICE_REALTIME_PROTOCOL } from './voiceRealtimeProtocol';
+import {
+  noteVoiceSessionActive,
+  noteVoiceSessionEnded,
+  takeVoiceRealtimeStandbySocket,
+  type VoiceRealtimeStandbyLease,
+} from './voiceRealtimeStandby';
 
-export const VOICE_REALTIME_PATH = '/api/cloud/voice/realtime';
-export const VOICE_REALTIME_PROTOCOL = 'avibe-asr-v1';
+export { VOICE_REALTIME_PATH, VOICE_REALTIME_PROTOCOL };
 export const VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS = 8_000;
+/** How long a consumed standby socket may stay silent after `start` before we treat it as
+ *  half-open / dead (sleep, deploy rotation, network switch) and transparently open a fresh one. */
+export const VOICE_STANDBY_ACK_TIMEOUT_MS = 1_200;
 export const VOICE_REALTIME_FINISH_TIMEOUT_MS = 20_000;
 const MAX_PENDING_AUDIO_FRAMES = 128;
+const NON_RETRYABLE_STANDBY_SERVER_CODES = new Set([
+  'model_quota_exhausted',
+  'model_service_not_configured',
+  'realtime_disabled',
+  'instance_access_revoked',
+]);
 // avibe.bot declares these on the user token when its strict `start` schema
 // accepts `reply` and `user_previous`; any older backend would close the socket
 // on an undeclared field.
@@ -36,6 +51,9 @@ export type VoiceRealtimeOptions = {
     protocol: string,
     signal?: AbortSignal,
   ) => Promise<AvibeWebSocketConnection>;
+  /** Override standby socket consumption (defaults to `takeVoiceRealtimeStandbySocket` when
+   *  `openSocket` is not explicitly injected). */
+  takeStandby?: () => VoiceRealtimeStandbyLease | null;
   onReady?: () => void;
   onPreview?: (preview: VoiceRealtimePreview) => void;
   /** Called from `sendPcm` with whether outbound audio was already backed up *before* queuing
@@ -131,6 +149,8 @@ export type VoiceRealtimeTimings = {
 export class VoiceRealtimeSession {
   private readonly options: VoiceRealtimeOptions;
   private readonly openSocket: NonNullable<VoiceRealtimeOptions['openSocket']>;
+  private readonly takeStandby: (() => VoiceRealtimeStandbyLease | null) | null;
+  private readonly trackStandbyLifecycle: boolean;
   private socket: AvibeWebSocket | null = null;
   private startSent = false;
   private finished = false;
@@ -142,6 +162,10 @@ export class VoiceRealtimeSession {
   private terminalError: unknown | null = null;
   private errorNotified = false;
   private pendingAudio: string[] = [];
+  private standbySentAudio: string[] = [];
+  private capturingStandbyReplay = false;
+  private standbyFailHook: ((error: Error) => void) | null = null;
+  private standbySessionActive = false;
   private invalidateHandshakeToken: (() => void) | null = null;
   private tokenMs?: number;
   private wsOpenMs?: number;
@@ -150,6 +174,24 @@ export class VoiceRealtimeSession {
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
     this.openSocket = options.openSocket ?? openAvibeWebSocket;
+    this.takeStandby = options.takeStandby !== undefined
+      ? options.takeStandby
+      : options.openSocket
+        ? null
+        : takeVoiceRealtimeStandbySocket;
+    this.trackStandbyLifecycle = options.openSocket === undefined && options.takeStandby === undefined;
+  }
+
+  private markStandbySessionActive(): void {
+    if (!this.trackStandbyLifecycle || this.standbySessionActive) return;
+    this.standbySessionActive = true;
+    noteVoiceSessionActive();
+  }
+
+  private releaseStandbySession(): void {
+    if (!this.standbySessionActive) return;
+    this.standbySessionActive = false;
+    noteVoiceSessionEnded();
   }
 
   timings(): VoiceRealtimeTimings {
@@ -169,33 +211,94 @@ export class VoiceRealtimeSession {
   private async connect(): Promise<void> {
     // Read alongside the socket opening, so a context still loading costs no extra wait.
     const contextPromise = resolveVoiceContext(this.options.context);
+    this.markStandbySessionActive();
+    const standbyLease = this.takeStandby?.() ?? null;
+    if (standbyLease) {
+      const outcome = await this.connectAttempt(contextPromise, standbyLease);
+      if (outcome === 'ready') return;
+      if (outcome === 'failed') {
+        throw this.terminalError instanceof Error ? this.terminalError : asError('realtime_failed');
+      }
+      // Standby socket died before `ready` (zombie TCP, 90 s timeout race, eviction, or rotated
+      // token): transparently fall through to one fresh non-standby connection with zero lost PCM.
+    }
+    const outcome = await this.connectAttempt(contextPromise, null);
+    if (outcome !== 'ready') {
+      throw this.terminalError instanceof Error ? this.terminalError : asError('realtime_failed');
+    }
+  }
+
+  private async connectAttempt(
+    contextPromise: Promise<Awaited<ReturnType<typeof resolveVoiceContext>>>,
+    standbyLease: VoiceRealtimeStandbyLease | null,
+  ): Promise<'ready' | 'retry' | 'failed'> {
+    const fromStandby = standbyLease !== null;
     const connectStartedAt = Date.now();
     let opened: AvibeWebSocketConnection;
-    try {
-      opened = await this.openSocket(
-        VOICE_REALTIME_PATH,
-        VOICE_REALTIME_PROTOCOL,
-        this.options.signal,
-      );
-    } finally {
-      this.tokenMs ??= Math.max(0, Date.now() - connectStartedAt);
+    if (standbyLease) {
+      opened = standbyLease.connection;
+      this.tokenMs = 0;
+    } else {
+      try {
+        opened = await this.openSocket(
+          VOICE_REALTIME_PATH,
+          VOICE_REALTIME_PROTOCOL,
+          this.options.signal,
+        );
+      } catch (error) {
+        this.fail(error);
+        return 'failed';
+      } finally {
+        this.tokenMs = Math.max(0, Date.now() - connectStartedAt);
+      }
     }
     const socketCreatedAt = Date.now();
     const { socket, capabilities, invalidate } = opened;
-    if (this.aborted) {
+    if (this.aborted || this.options.signal?.aborted) {
       socket.close(1000, 'aborted');
-      throw asError('realtime_aborted');
+      this.fail(asError('realtime_aborted'));
+      return 'failed';
     }
     this.socket = socket;
+    this.capturingStandbyReplay = fromStandby;
+    this.standbySentAudio = [];
     this.invalidateHandshakeToken = () => {
       this.invalidateHandshakeToken = null;
       if (!this.aborted && !this.options.signal?.aborted) invalidate?.();
     };
+
+    // Bind dictation abort signal to a consumed standby socket (fresh sockets already bind it in
+    // openAvibeWebSocket).
+    let unbindSignal: (() => void) | null = null;
+    if (fromStandby && this.options.signal) {
+      const signal = this.options.signal;
+      const onSignalAbort = () => socket.close(1000, 'aborted');
+      signal.addEventListener('abort', onSignalAbort, { once: true });
+      const onCloseCleanup = () => signal.removeEventListener('abort', onSignalAbort);
+      socket.addEventListener('close', onCloseCleanup, { once: true });
+      unbindSignal = () => {
+        signal.removeEventListener('abort', onSignalAbort);
+        socket.removeEventListener('close', onCloseCleanup);
+      };
+    }
+
     let openReject: ((error: unknown) => void) | null = null;
     let readyReject: ((error: unknown) => void) | null = null;
     let openListener: ((event: unknown) => void) | null = null;
     let readyListener: ((event: unknown) => void) | null = null;
+    let standbyAckTimer: ReturnType<typeof setTimeout> | null = null;
+    let sawServerFrame = false;
+    let handshakeCompleted = false;
+    let detachedForRetry = false;
+    const clearStandbyAckTimer = (): void => {
+      if (standbyAckTimer != null) {
+        globalThis.clearTimeout(standbyAckTimer);
+        standbyAckTimer = null;
+      }
+    };
     const cleanupHandshakeListeners = (): void => {
+      clearStandbyAckTimer();
+      this.standbyFailHook = null;
       if (openListener) socket.removeEventListener('open', openListener);
       if (readyListener) socket.removeEventListener('message', readyListener);
       openListener = null;
@@ -204,17 +307,39 @@ export class VoiceRealtimeSession {
       readyReject = null;
     };
     const failHandshake = (error: unknown): void => {
+      if (detachedForRetry) return;
+      if (!handshakeCompleted && fromStandby) {
+        const normalized = error instanceof Error ? error : asError('realtime_failed');
+        openReject?.(normalized);
+        readyReject?.(normalized);
+        return;
+      }
       const normalized = this.fail(error);
       openReject?.(normalized);
       readyReject?.(normalized);
     };
+    if (fromStandby) {
+      this.standbyFailHook = (error) => failHandshake(error);
+    }
     const onSocketError = (): void => failHandshake(asError('realtime_socket_error'));
     const onSocketClose = (): void => {
       if (!this.finished && !this.aborted) failHandshake(asError('realtime_closed'));
     };
+    const onSocketMessage = (event: MessageEvent): void => {
+      if (detachedForRetry) return;
+      const message = parseVoiceRealtimeMessage(event.data);
+      if (!message) return;
+      sawServerFrame = true;
+      clearStandbyAckTimer();
+      if (!handshakeCompleted && fromStandby && message.type === 'error') {
+        failHandshake(asError(message.code));
+        return;
+      }
+      this.handleMessage(message);
+    };
     socket.addEventListener('error', onSocketError);
     socket.addEventListener('close', onSocketClose);
-    socket.addEventListener('message', (event) => this.handleMessage(event));
+    socket.addEventListener('message', onSocketMessage);
 
     const openPromise = new Promise<void>((resolve, reject) => {
       openReject = reject;
@@ -232,7 +357,12 @@ export class VoiceRealtimeSession {
       readyListener = (event: unknown) => {
         const message = parseVoiceRealtimeMessage((event as MessageEvent).data);
         if (!message || message.type !== 'ready') return;
+        handshakeCompleted = true;
+        this.capturingStandbyReplay = false;
+        this.standbySentAudio = [];
+        this.standbyFailHook = null;
         this.invalidateHandshakeToken = null;
+        clearStandbyAckTimer();
         if (readyListener) socket.removeEventListener('message', readyListener);
         readyListener = null;
         this.options.onWireEcho?.('ready');
@@ -263,6 +393,17 @@ export class VoiceRealtimeSession {
           ? { user_previous: userPrevious }
           : {}),
       }));
+      if (fromStandby) {
+        // Half-open / zombie standby detection: if no server frame (`ack`/`ready`/`error`) arrives
+        // within ~1.2 s of `start`, immediately fail over to a fresh non-standby socket while
+        // replaying every PCM frame captured since press.
+        standbyAckTimer = globalThis.setTimeout(() => {
+          standbyAckTimer = null;
+          if (!sawServerFrame && !handshakeCompleted && !detachedForRetry) {
+            failHandshake(asError('standby_ack_timeout'));
+          }
+        }, VOICE_STANDBY_ACK_TIMEOUT_MS);
+      }
       // Pipeline buffered audio right after `start` rather than waiting an extra client <-> cloud
       // round-trip for `ready`: avibe.bot buffers post-start frames until upstream ASR opens.
       this.startSent = true;
@@ -270,17 +411,55 @@ export class VoiceRealtimeSession {
       await waitWithTimeout(readyPromise, Math.max(1, handshakeDeadline - Date.now()));
       this.readyMs = Math.max(0, Date.now() - startSentAt);
       this.flushPendingAudio();
+      return 'ready';
     } catch (error) {
+      cleanupHandshakeListeners();
+      const code = error instanceof Error ? error.message : '';
+      const shouldRetryFresh = (
+        fromStandby
+        && !handshakeCompleted
+        && !this.aborted
+        && !this.options.signal?.aborted
+        && code !== 'realtime_aborted'
+        && code !== 'realtime_consent_withdrawn'
+        && !NON_RETRYABLE_STANDBY_SERVER_CODES.has(code)
+      );
+      if (shouldRetryFresh) {
+        detachedForRetry = true;
+        socket.removeEventListener('error', onSocketError);
+        socket.removeEventListener('close', onSocketClose);
+        socket.removeEventListener('message', onSocketMessage);
+        unbindSignal?.();
+        if (code === 'invalid_token' || !sawServerFrame) {
+          this.invalidateHandshakeToken?.();
+        }
+        this.invalidateHandshakeToken = null;
+        this.socket = null;
+        this.startSent = false;
+        this.capturingStandbyReplay = false;
+        if (this.standbySentAudio.length > 0) {
+          this.pendingAudio = [...this.standbySentAudio, ...this.pendingAudio].slice(0, MAX_PENDING_AUDIO_FRAMES);
+          this.standbySentAudio = [];
+        }
+        if (socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) {
+          try {
+            socket.close(1000, 'standby_retry');
+          } catch {
+            // Ignore already-closing socket.
+          }
+        }
+        return 'retry';
+      }
+      this.capturingStandbyReplay = false;
+      this.standbySentAudio = [];
       this.fail(error);
-      throw error;
+      return 'failed';
     } finally {
       cleanupHandshakeListeners();
     }
   }
 
-  private handleMessage(event: MessageEvent): void {
-    const message = parseVoiceRealtimeMessage(event.data);
-    if (!message) return;
+  private handleMessage(message: NonNullable<ReturnType<typeof parseVoiceRealtimeMessage>>): void {
     if (message.type === 'ack') {
       this.options.onWireEcho?.('ack');
     } else if (message.type === 'preview') {
@@ -288,6 +467,7 @@ export class VoiceRealtimeSession {
       this.options.onPreview?.(message);
     } else if (message.type === 'final') {
       this.finished = true;
+      this.releaseStandbySession();
       this.finalResolve?.({ text: message.text, cleanup: message.cleanup });
       this.finalResolve = null;
       this.finalReject = null;
@@ -306,7 +486,15 @@ export class VoiceRealtimeSession {
       const frame = this.pendingAudio.shift()!;
       try {
         this.socket.send(JSON.stringify({ type: 'audio', audio: frame }));
+        if (this.capturingStandbyReplay && this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
+          this.standbySentAudio.push(frame);
+        }
       } catch {
+        if (this.standbyFailHook) {
+          this.pendingAudio.unshift(frame);
+          this.standbyFailHook(asError('realtime_socket_error'));
+          return;
+        }
         this.rejectFinal(asError('realtime_socket_error'));
         return;
       }
@@ -343,9 +531,17 @@ export class VoiceRealtimeSession {
     }
     try {
       this.socket.send(JSON.stringify({ type: 'audio', audio }));
+      if (this.capturingStandbyReplay && this.standbySentAudio.length < MAX_PENDING_AUDIO_FRAMES) {
+        this.standbySentAudio.push(audio);
+      }
       this.options.onWireSend?.(backedUpBeforeSend);
       return true;
     } catch {
+      if (this.standbyFailHook) {
+        if (this.pendingAudio.length < MAX_PENDING_AUDIO_FRAMES) this.pendingAudio.push(audio);
+        this.standbyFailHook(asError('realtime_socket_error'));
+        return true;
+      }
       this.rejectFinal(asError('realtime_socket_error'));
       return false;
     }
@@ -376,9 +572,13 @@ export class VoiceRealtimeSession {
 
   abort(): void {
     this.aborted = true;
+    this.capturingStandbyReplay = false;
+    this.standbySentAudio = [];
+    this.standbyFailHook = null;
     this.invalidateHandshakeToken = null;
     this.pendingAudio = [];
     this.socket?.close(1000, 'aborted');
+    this.releaseStandbySession();
     this.rejectFinal(asError('realtime_aborted'));
   }
 
@@ -388,12 +588,16 @@ export class VoiceRealtimeSession {
 
   private fail(error: unknown): Error {
     const normalized = error instanceof Error ? error : asError('realtime_failed');
-    if (this.finished || this.aborted) return normalized;
+    if (this.finished || this.aborted) {
+      this.releaseStandbySession();
+      return normalized;
+    }
     const firstFailure = this.terminalError === null;
     this.terminalError ??= normalized;
     if (!firstFailure) {
       return this.terminalError instanceof Error ? this.terminalError : normalized;
     }
+    this.releaseStandbySession();
     // A socket that never became ready may have been refused for its token: drop it synchronously
     // BEFORE notifying `onError` so a mid-take reconnect mints a fresh token instead of retrying
     // with the refused one.
