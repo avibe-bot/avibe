@@ -1102,8 +1102,7 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
 
     avibe.bot is the account passkey's relying party, used natively.
     sandbox.avibe.bot is the Protected Vault passkey's, used by the sandbox in
-    the web view; confirm.avibe.bot that of the passkey which lets in a new
-    device, used by its page there. Simulator CI builds without signing, so a configuration that
+    the web view. Simulator CI builds without signing, so a configuration that
     loses one still passes there while that passkey fails on a device. Each
     host's apple-app-site-association lists this app.
     """
@@ -1115,7 +1114,6 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
         "com.apple.developer.associated-domains": [
             "webcredentials:avibe.bot",
             "webcredentials:sandbox.avibe.bot",
-            "webcredentials:confirm.avibe.bot",
         ],
         "com.apple.security.application-groups": ["group.bot.avibe.ios"],
         "keychain-access-groups": [

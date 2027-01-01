@@ -1182,18 +1182,19 @@ passkey, and remains manual.
 
 ### The passkey that lets in a new device
 
-`webcredentials:confirm.avibe.bot` is the relying party of a passkey of its own
-(`docs/plans/new-device-sign-in.md`). An instance's page for a device that still
-waits sends the view to `https://confirm.avibe.bot`, which goes back to the
-instance by itself. `NavigationPolicy` keeps that one origin in the main view as
+It is the passkey of the avibe.bot account (`docs/plans/new-device-sign-in.md`),
+so `webcredentials:avibe.bot` covers it. The page that asks for it is another
+one: an instance's page for a device that still waits, and its settings, send the
+view to `https://confirm.avibe.bot`, which goes back to the instance by itself.
+`NavigationPolicy` keeps that one origin in the main view as
 `.deviceConfirmation`: neither a sign-in of avibe.bot nor a page of the instance,
 without the bridge. A redirect through it counts toward no live document; its own
 way back is a new navigation of the instance and counts like any. When it cannot
 be reached, the page that sent there stays, with the person's other ways in, and
-says so itself. That page offers this way only where the shell says
+says so itself. Both offer this way only where the shell says
 `capabilities.newDevicePasskey >= 1`.
-The domain's `apple-app-site-association` has to be online before a build with
-this entry is installed: Apple's cache can hold its absence for a day.
+Whether WKWebView offers the passkey on that page is shown only by a signed build
+on a device with a passkey on the account; that remains manual.
 
 ### Protected Vault passkeys
 

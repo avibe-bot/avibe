@@ -369,11 +369,12 @@ A; variant B adds only the native-owned presentation contract below.
 
 ### The page for a new device's passkey (`newDevicePasskey: 1`)
 
-`capabilities.newDevicePasskey = 1` says two things of this build: it carries
-`webcredentials:confirm.avibe.bot`, and it keeps `https://confirm.avibe.bot` in
-the instance's view when the page goes there, until that page goes back to the
-instance. The page that lets in a new device (`new-device-sign-in.md`) offers a
-passkey only where it reads `>= 1`. There is no bridge on that origin and no
+`capabilities.newDevicePasskey = 1` says that this build keeps
+`https://confirm.avibe.bot` in the instance's view when the page goes there,
+until that page goes back to the instance. The page asks for the passkey of the
+avibe.bot account, for which the app carries `webcredentials:avibe.bot`. What
+lets in a new device (`new-device-sign-in.md`) offers a passkey only where it
+reads `>= 1`. There is no bridge on that origin and no
 method belongs to it.
 
 ### Variant B: named instance entry (`instancePresentation: 1`)

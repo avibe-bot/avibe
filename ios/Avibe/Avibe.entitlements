@@ -20,7 +20,6 @@
 	<array>
 		<string>webcredentials:avibe.bot</string>
 		<string>webcredentials:sandbox.avibe.bot</string>
-		<string>webcredentials:confirm.avibe.bot</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>

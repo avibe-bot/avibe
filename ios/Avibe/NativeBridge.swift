@@ -72,7 +72,7 @@ struct NativeShellMetadata: Equatable {
         "keyboardResizesViewport": 1,
         "lockScreenProgress": 2,
         // The page may send the view to https://confirm.avibe.bot, whose
-        // passkey lets in a new device: this build carries that domain and
+        // passkey, the one of the avibe.bot account, lets in a new device:
         // `NavigationPolicy` keeps the page in the view.
         "newDevicePasskey": 1,
         "notifications": 1,
