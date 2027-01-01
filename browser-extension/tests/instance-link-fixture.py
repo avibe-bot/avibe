@@ -548,8 +548,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 if stream_id is not None and stream_id == stalled_stream and silence_ended is None:
                     silence_ended = time.monotonic()
 
+        # Without a limit the end waits for ever on Windows: asyncio's server there still counts connections that are long closed.
         server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
-                                              ssl_keyfile=str(key), ssl_certfile=str(cert)))
+                                              ssl_keyfile=str(key), ssl_certfile=str(cert), timeout_graceful_shutdown=3))
         local_app = create_local_browser_app(bindings, generation=generation)
 
         async def local_application(scope, receive, send):
