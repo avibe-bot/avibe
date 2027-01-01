@@ -345,3 +345,27 @@ describe('how far a letter of ours got', () => {
     }
   });
 });
+
+describe('the face of a partner elsewhere', () => {
+  const friend = (avatar: unknown) => parseFriendsSnapshot({
+    cannot_check: false, proposals: [], blocked: [], own_asks: [],
+    friends: [{ id: 'fr_1', avibe: 'nimbus', address: 'pm@nimbus', name: 'PM', added_by: { kind: 'owner', bot: null }, state: 'friend', avatar }],
+    own: [{ id: 'own_1', avibe: 'harbor', state: 'friend', names: [{ name: 'main', display: null, avatar }] }],
+  });
+
+  it.each([
+    [{ kind: 'mascot' }, { kind: 'mascot' }],
+    [{ kind: 'emoji', emoji: '🦊', hue: 30 }, { kind: 'emoji', emoji: '🦊', hue: 30 }],
+    [{ kind: 'image', url: '/api/mail/face?id=1' }, { kind: 'image', url: '/api/mail/face?id=1' }],
+    // A picture comes from this Avibe alone, never from an address that somebody else has named.
+    [{ kind: 'image', url: 'https://elsewhere.example/a.png' }, null],
+    [{ kind: 'image', url: '//elsewhere.example/api/mail/face?id=1' }, null],
+    [{ kind: 'emoji', emoji: '🦊' }, null],
+    [{ kind: 'something new' }, null],
+    [undefined, null],
+  ])('takes %j as %j', (raw, face) => {
+    const parsed = friend(raw);
+    expect(parsed?.friends[0].avatar ?? null).toEqual(face);
+    expect(parsed?.own?.[0].names[0].avatar ?? null).toEqual(face);
+  });
+});

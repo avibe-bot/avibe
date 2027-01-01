@@ -602,6 +602,7 @@ def test_swr_returns_stale_immediately_coalesces_background_refresh_and_updates_
     slow_refresh = {"enabled": False}
     refresh_entered = {index_url: threading.Event(), pypi_url: threading.Event()}
     release_refresh = threading.Event()
+    refresh_timed_out = threading.Event()
 
     def fake_urlopen(req, timeout=10):
         url = req.full_url
@@ -609,8 +610,8 @@ def test_swr_returns_stale_immediately_coalesces_background_refresh_and_updates_
             counts[url] += 1
         if slow_refresh["enabled"]:
             refresh_entered[url].set()
-            time.sleep(0.3)
-            assert release_refresh.wait(timeout=5.0)
+            if not release_refresh.wait(timeout=5.0):
+                refresh_timed_out.set()
         if url == index_url:
             return _FakeResponse(_release_index(version_state["announced"]))
         if url == pypi_url:
@@ -623,37 +624,32 @@ def test_swr_returns_stale_immediately_coalesces_background_refresh_and_updates_
     assert initial["latest"] == "3.2.6"
     assert counts == {index_url: 1, pypi_url: 1}
 
-    # Move past 300s fresh TTL into SWR window and make upstream slow (0.3s + gate).
+    # Move past the 300s fresh TTL into SWR and hold both upstreams.
     now[0] += 301.0
     version_state["announced"] = ("3.2.6", "3.2.7")
     version_state["stable"] = ("3.2.6", "3.2.7")
     slow_refresh["enabled"] = True
 
-    # Multiple concurrent callers all receive the stale payload in < 50ms and coalesce
-    # onto a single background refresh per feed.
+    # All callers must return stale data before either refresh is allowed to finish.
     workers = 5
     barrier = threading.Barrier(workers)
 
-    def call_swr() -> tuple[float, dict]:
+    def call_swr() -> dict:
         barrier.wait(timeout=5.0)
-        started = time.perf_counter()
-        info = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
-        return time.perf_counter() - started, info
+        return vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = [future.result(timeout=5.0) for future in [pool.submit(call_swr) for _ in range(workers)]]
-
-    for elapsed, info in outcomes:
-        assert elapsed < 0.05, f"SWR call blocked for {elapsed:.3f}s"
-        assert info == initial
-
-    assert refresh_entered[index_url].wait(timeout=2.0)
-    assert refresh_entered[pypi_url].wait(timeout=2.0)
-    assert counts == {index_url: 2, pypi_url: 2}
-
-    # Release the background refreshes and verify subsequent reads see 3.2.7 with 0 new calls.
-    release_refresh.set()
+        try:
+            calls = [pool.submit(call_swr) for _ in range(workers)]
+            for call in calls:
+                assert call.result(timeout=5.0) == initial
+            assert refresh_entered[index_url].wait(timeout=2.0)
+            assert refresh_entered[pypi_url].wait(timeout=2.0)
+            assert counts == {index_url: 2, pypi_url: 2}
+        finally:
+            release_refresh.set()
     _wait_for_inflight_drain()
+    assert not refresh_timed_out.is_set()
 
     refreshed = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
     assert refreshed["latest"] == "3.2.7"
@@ -800,29 +796,28 @@ def test_cold_get_latest_version_info_overlaps_release_index_and_update_metadata
     monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
     monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
 
+    # Neither feed can finish before the other starts. Check the outcome outside
+    # urlopen: version discovery deliberately catches upstream exceptions.
     index_started = threading.Event()
     pypi_started = threading.Event()
+    overlapped = {}
 
     def fake_urlopen(req, timeout=10):
         url = req.full_url
         if url == index_url:
             index_started.set()
-            assert pypi_started.wait(timeout=2.0), "update_metadata did not start concurrently"
-            time.sleep(0.15)
+            overlapped[url] = pypi_started.wait(timeout=2.0)
             return _FakeResponse(_release_index(("3.2.6",)))
         if url == pypi_url:
             pypi_started.set()
-            assert index_started.wait(timeout=2.0), "release_index did not start concurrently"
-            time.sleep(0.15)
+            overlapped[url] = index_started.wait(timeout=2.0)
             return _FakeResponse(_pypi_metadata(("3.2.6",)))
         raise AssertionError(f"unexpected url: {url}")
 
     monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
 
-    started = time.perf_counter()
     info = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
-    elapsed = time.perf_counter() - started
-
+    assert overlapped == {index_url: True, pypi_url: True}
     assert info == {
         "current": "3.2.5",
         "latest": "3.2.6",
@@ -830,7 +825,6 @@ def test_cold_get_latest_version_info_overlaps_release_index_and_update_metadata
         "error": None,
         "announced": True,
     }
-    assert elapsed < 0.25, f"expected parallel fetches (<0.25s), took {elapsed:.3f}s"
 
     # Warm reads must not spin up a ThreadPoolExecutor.
     def fail_executor(*_args, **_kwargs):

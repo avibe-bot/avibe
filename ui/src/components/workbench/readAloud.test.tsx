@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastContext } from '../../context/ToastContext';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { takeSound } from '../../lib/oneSound';
-import { readAloud, stopAloud } from '../../lib/readAloud';
+import { loadReadAloud, readAloud, stopAloud } from '../../lib/readAloud';
 import { claimVoiceCapture } from '../../lib/voiceRuntimeCore';
 import { closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
 import { VoiceConsentHost } from '../voice/VoiceConsent';
@@ -66,7 +66,8 @@ let cut: number;
 let answer: (piece: number) => { status: number; body?: object; count?: number } | Promise<never>;
 let statusConsent: string | null;
 
-beforeEach(() => {
+beforeEach(async () => {
+  await loadReadAloud();
   asked = [];
   cut = 0;
   answer = () => ({ status: 200, count: 3 });

@@ -88,7 +88,16 @@ fn nsis_prepares_after_copy_and_fails_without_dialogs_in_unattended_modes() {
     assert_eq!(nsis["installerHooks"], "./windows/hooks.nsh");
     assert_eq!(nsis["languages"], serde_json::json!(["English", "SimpChinese"]));
     let hook = shipping_source(nsis["installerHooks"].as_str().unwrap());
+    assert!(hook.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hook.contains("!macro NSIS_HOOK_POSTINSTALL"));
+    assert!(hook.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+    assert!(!hook.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+    assert!(hook.contains("Function .onInstFailed"));
+    assert!(
+        hook.contains(r#"Rename "$INSTDIR\computer-use\cua-driver.exe" "$INSTDIR\computer-use\cua-driver.old.$1.exe""#)
+    );
+    assert!(hook.contains(r#"cua-driver.stale"#));
+    assert!(!hook.contains("taskkill") && !hook.contains("Stop-Process"));
     assert!(hook.contains(r#"ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --prepare-runtime' $0"#));
     assert!(hook.contains("ClearErrors") && hook.contains("${If} ${Errors}"));
     assert!(hook.contains("${If} $0 != 0"));

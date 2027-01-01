@@ -482,7 +482,7 @@ export function PartnerCardView({
               <ContactsRow
                 key={item.friendId}
                 dataHandle={`partner-dealing:${item.friendId}`}
-                lead={<ContactAvatar name={item.name} address={item.address} size={40} />}
+                lead={<ContactAvatar name={item.name} address={item.address} avatar={item.avatar} size={40} inList />}
                 title={item.name}
                 mono={item.mono}
                 line={item.line}

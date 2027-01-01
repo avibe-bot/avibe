@@ -115,6 +115,26 @@ def _relocate_home_stores(config: Any) -> None:
         logging.getLogger(__name__).warning('Home store relocation deferred (%s)', type(exc).__name__)
 
 
+def _preload_transport_libraries(config: Any, staging: Any) -> None:
+    """Use remaining child wait time for libraries, never for clients or credentials."""
+    from importlib import import_module
+
+    enabled = getattr(config, 'enabled_platforms', lambda: ())()
+    for platform, library in (
+        ('wechat', 'cryptography.hazmat.primitives.ciphers'),
+        ('slack', 'slack_sdk.web.async_client'),
+        ('discord', 'discord'),
+    ):
+        if staging.done():
+            break
+        if platform in enabled:
+            try:
+                import_module(library)
+            except Exception:
+                # Only the resolved runtime roster decides which SDKs are required.
+                logging.getLogger(__name__).debug('Transport preload deferred: %s', platform, exc_info=True)
+
+
 @contextmanager
 def _shipping_preparation():
     from config.paths import get_sqlite_state_path
@@ -134,7 +154,7 @@ def _shipping_preparation():
         def prepare(config):
             report = prepare_sqlite_state(config)
             # Device staging must finish before controller construction or credential resolution.
-            # Warm only the independent ASGI libraries on the main thread while
+            # Warm only independent third-party libraries on the main thread while
             # the bounded child is running. No app, routes, listener or server
             # task here; Controller.run still owns scheduling and failure policy.
             from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +168,7 @@ def _shipping_preparation():
                     import uvicorn  # noqa: F401
                 except Exception:
                     logging.getLogger(__name__).debug('ASGI preload deferred', exc_info=True)
+                _preload_transport_libraries(config, pending)
                 state = pending.result()
             prepare.device_storage = state
             if state.state == 'ready':

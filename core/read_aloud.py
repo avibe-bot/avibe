@@ -104,18 +104,19 @@ def _with(held: str, more: str) -> str:
     return f"{held} {more}" if held and ord(held[-1]) < 0x2E80 else held + more
 
 
-def pieces(text: str) -> list[str]:
+def pieces(text: str, *, streamed: bool = False) -> list[str]:
     """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for. Only the
-    first two may end at a comma, so that the first is heard soon and the second is there in time."""
+    first two may end at a comma, so that the first is heard soon and the second is there in time. A page that plays a piece
+    while it is being made (``streamed``) waits for none, however long it is, so there they are whole sentences too."""
     out: list[str] = []
     held = ""
     for block in prose_blocks(text, whole=True):
         for rest in _sentences(_sayable(block)) if any(char.isalnum() for char in block) else ():
             while rest:
-                comma = _PAUSE.search(rest) if len(out) < 2 else None
+                comma = _PAUSE.search(rest) if len(out) < 2 and not streamed else None
                 part, after = (rest[:comma.end()].strip(), rest[comma.end():].strip()) if comma else (rest, "")
                 if any(char.isalnum() for char in part):
-                    room, least = _ROOM[min(len(out), 2)]
+                    room, least = _ROOM[2 if streamed else min(len(out), 2)]
                     joined = _with(held, part)
                     if held and (_width(joined) > (room if _width(held) >= least else _MOST) or len(joined) > MAX_SPEECH_CHARS):
                         out.append(held)

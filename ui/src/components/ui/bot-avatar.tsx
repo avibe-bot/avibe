@@ -20,13 +20,15 @@ export interface BotAvatarProps {
   inList?: boolean;
   /** The selected Bot (`.bot-avatar-selected`): its edge lit mint, with a soft glow. */
   selected?: boolean;
+  /** The picture could not be loaded. */
+  onError?: () => void;
   className?: string;
 }
 
 /** One Bot's round avatar: the Vibey mascot drawn straight on the surface (no well,
  *  alone or in a list), an emoji on its hue, an uploaded image cropped to a circle,
  *  or the name's first character. Every kind takes the same round box. */
-export const BotAvatar: React.FC<BotAvatarProps> = ({ avatar, name, size, previewUrl, inList = false, selected = false, className }) => {
+export const BotAvatar: React.FC<BotAvatarProps> = ({ avatar, name, size, previewUrl, inList = false, selected = false, onError, className }) => {
   const box: CSSProperties = { width: size, height: size };
   const shell = cn(
     'bot-avatar grid shrink-0 select-none place-items-center overflow-hidden rounded-full',
@@ -41,6 +43,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({ avatar, name, size, previe
           src={previewUrl || (avatar as { url: string }).url}
           alt=""
           draggable={false}
+          onError={onError}
           className="size-full object-cover"
         />
       </span>

@@ -218,6 +218,7 @@ async def test_every_side_turn_leaves_one_fork_turn_audit_with_its_purpose_polic
         "outcome": "failed",
     }
     assert normal["folded_event_id"] is None and normal["error"].startswith("overflow: the checkpoint request")
+    assert "refused" not in normal and "refused" not in rolling
     assert rolling["detail"] == {"reason": "overflow", "mode": "rolling"}
     assert rolling["point"]["as_of"] == latest and 0 < rolling["point"]["units"] < len(context_view(before).units)
     assert (rolling["outcome"], rolling["folded_event_id"], rolling["error"]) == ("completed", compaction.row_id, None)
@@ -232,6 +233,7 @@ async def test_a_repaired_side_turn_audit_keeps_both_replies_the_follow_up_and_t
     (audit,) = (audit for _, _, audit in store.audits)
     _fork_turn_validator().validate(audit)
     assert (audit["outcome"], audit["repair"]) == ("completed", "it has no <checkpoint> block")
+    assert audit["refused"] == [{"text": "Checkpoint written.", "characters": 19}]  # Healed, and still to be seen.
     assert [message["role"] for message in audit["messages"]] == ["assistant", "user", "assistant"]
 
 

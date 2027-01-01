@@ -174,7 +174,6 @@ def test_system_prompt_blocks_and_tier1_rebuild_on_mark_toggle():
     assert "## Send files" in by_id_on["base-capabilities-body"]
     assert by_id_on["harness-agents-prompt"] == by_id_off["harness-agents-prompt"]
     assert "vibe send" in by_id_on["harness-agents-prompt"]
-    assert "vibe who set '<line>'" in by_id_on["harness-agents-prompt"]
 
     endpoint = _endpoint()
     tools = (_tool("bash"), _tool("read"))

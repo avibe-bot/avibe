@@ -12093,7 +12093,7 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from storage import device_guard
+    from storage import device_guard, device_health_registry
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe.remote_allow import remembered
@@ -12106,7 +12106,7 @@ def devices_guard():
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
     config = _load_remote_access_config()
-    named, known = remembered(config) if config and not viewer[3] else None, None
+    named, known, pending = remembered(config) if config and not viewer[3] else None, None, []
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
@@ -12118,7 +12118,8 @@ def devices_guard():
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
         else:
-            device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+            pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+    device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
     return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {})})
 
@@ -15934,6 +15935,27 @@ async def _letter_file_response(token: str):
     if response is None:
         response = jsonify({"error": "not_found"}), 404
     return response
+
+
+@app.get("/api/mail/face", include_in_schema=False)
+async def contact_face(starlette_request: FastAPIRequest):
+    """The picture of a partner on another Avibe, as this one has drawn it anew. Each has an address of its own, so it never changes under it."""
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mail_friends import request_friends
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_person, context)
+            found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "face", dict(starlette_request.query_params))
+        except InstanceAuthorizationError:
+            found = {}
+        if "png" not in found:
+            return jsonify({"error": "not_found"}), 404
+        return FastAPIResponse(base64.b64decode(found["png"]), media_type="image/png", headers={
+            "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 def _serve_letter_file(path: str):

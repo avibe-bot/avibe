@@ -167,6 +167,7 @@ public class Installer {
 '@ -OutputAssembly $installer -OutputType ConsoleApplication
 
     & "$PSScriptRoot/test-windows-update-handoff.ps1" -Root $root -Old $old -Next $next -Installer $installer
+    & "$PSScriptRoot/test-windows-driver-hook.ps1" -Root $root -Old $old -IsDisposableCiRunner $isDisposableCiRunner -GoodCert $goodCert
 
     # --- Forward update fixtures (without sibling backup -> B3 in-place empty & copy) ---
     foreach ($mode in @('success', 'verbatim-success', 'deleted', 'partial', 'wrong-version')) {
