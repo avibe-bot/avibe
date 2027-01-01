@@ -421,6 +421,23 @@ final class NativeHoldCapture {
     var isTaking: Bool {
         hold != nil || running != nil || !closing.isEmpty
     }
+
+    /// When the last take ended, in uptime ms.
+    private var lastTakeEndedMs: Int?
+
+    /// A take is under way, or one ended less than `seconds` ago: the page
+    /// may still be sending its words (on the owner's phone they are sent
+    /// about two seconds after he lets go; the page gives up on the last
+    /// word after four). It has no signal of its own for "written down".
+    func tookWithin(seconds: Int) -> Bool {
+        if isTaking {
+            return true
+        }
+        guard let ended = lastTakeEndedMs else {
+            return false
+        }
+        return uptimeMs() - ended < seconds * 1000
+    }
     private let after: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> (() -> Void)
     private let onceTouchesAreHeard: @MainActor (@escaping @MainActor () -> Void) -> (() -> Void)
     private let uptimeMs: () -> Int
@@ -1432,6 +1449,7 @@ final class NativeHoldCapture {
         applyIdleTimer(false)
         guard let take = running else { return }
         running = nil
+        lastTakeEndedMs = uptimeMs()
         closing[take.id] = take
         // The input stops here. What it sent before it had stopped is still
         // on its way to the main actor and belongs to this take: the rest

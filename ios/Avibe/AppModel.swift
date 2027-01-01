@@ -4776,16 +4776,19 @@ final class AppModel: ObservableObject {
     /// can hold code before its first load
     /// (`removeWhatHoldsCodeIfNotClean`). What he wrote stays: local storage
     /// and databases are not touched, and the Web UI keeps a message half
-    /// written there. Not while a voice take is under way on the page: the
-    /// opening waits until the take is written down. Not in front: its
-    /// next open cleans it, or its return to the front opens it anew.
+    /// written there. Not while a voice take is under way on the page, nor
+    /// in the ten seconds after one: the opening waits until the take is
+    /// written down. Not in front: its next open cleans it, or its return
+    /// to the front opens it anew.
     private func openPageAnewIfNotClean(account: String, instance: String) {
         let name = PageSignIns.name(account: account, instance: instance)
         guard pageSignIns.isNotClean(name) else {
             return
         }
         let runtime = runtimeInFront(account: account, instance: instance)
-        let taking = NativeHoldCapture.shared.isTaking
+        // Ten seconds more after a take has ended, and again if he speaks
+        // again within them: the page has no signal for "written down".
+        let taking = NativeHoldCapture.shared.tookWithin(seconds: 10)
         guard pageSignIns.opensAnew(name, inFront: runtime != nil, taking: taking), let runtime else {
             if runtime != nil, taking {
                 pageOpeningWaits?.cancel()
