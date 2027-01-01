@@ -341,7 +341,6 @@ internal class InstanceWebView(
         documents.cancel(this)
         if (!rendererGone) {
             view.stopLoading()
-            statusBar.close()
             bridge.close()
         }
         view.destroy()

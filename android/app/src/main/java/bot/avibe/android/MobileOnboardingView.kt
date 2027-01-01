@@ -172,10 +172,9 @@ internal class MobileOnboardingView(
         }
     }
 
+    /** The message listeners go with the view. Removing them first can crash WebView while the page still sends. */
     fun close() {
         closed = true
-        statusBar.close()
-        WebViewCompat.removeWebMessageListener(view, PORT)
         view.stopLoading()
         view.destroy()
     }
