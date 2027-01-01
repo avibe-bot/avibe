@@ -1711,10 +1711,7 @@
     "apps.terminal.keys",
     "apps.terminal.renameHint",
     "apps.terminal.search",
-    "apps.picker",
-    "chat.showPage.availability",
-    "chat.showPage.availabilityOnline",
-    "chat.showPage.availabilityOffline"
+    "apps.picker"
   ],
   "update": [
     "dashboard.skipUpdate",
@@ -2390,8 +2387,7 @@
     "projectSettings.guidance.label",
     "projectSettings.guidance.button",
     "projectSettings.guidance.hint",
-    "projectSettings.guidance.noFolder",
-    "chat.contextEditedShortBadge"
+    "projectSettings.guidance.noFolder"
   ],
   "otherApps": [
     "desktopBootstrap",
