@@ -284,3 +284,31 @@ async def test_later_words_do_not_overtake_while_another_chat_goes_first(world, 
     world.finish()
     await world.look(4)
     assert "".join(world.said()).replace("\n", "") in {"second", "secondthird"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["avibe", "slack"])
+@pytest.mark.parametrize("case", ["his words", "a task", "a topic", "hub switched off"])
+async def test_the_notice_promises_it_only_where_it_holds(world, platform, case):
+    from core.backend_failure import emit_backend_failure
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from modules.agents.model_hub import ModelSupplyRefusal, hold_refused_input
+    from modules.im import MessageContext
+
+    words = await world.refused("first", by="harness" if case == "a task" else "user")
+    context = MessageContext(user_id="U1", channel_id="C1", platform=platform, platform_specific={
+        "delivery_id": f"{store.TOPIC_INPUT}1" if case == "a topic" else words,
+    })
+    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    refusal = ModelSupplyRefusal("Vibey 还没有模型供应商。", fixed_in_models=case != "hub switched off")
+    hold_refused_input(context, fixed_in_models=refusal.fixed_in_models)
+    controller = SimpleNamespace(
+        config=SimpleNamespace(language="zh", remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(enabled=False, public_url=""))),
+        emit_agent_message=AsyncMock(return_value="msg-failed"), session_turns=world.manager,
+    )
+
+    await emit_backend_failure(controller, context, "vibey", str(refusal), display_text=f"❌ {refusal}", cause=refusal)
+
+    said = controller.emit_agent_message.await_args_list[0].args[2].split("\n")[0]
+    assert said == "❌ Vibey 还没有模型供应商。" + ("接上以后，这条消息会自动发送。" if case == "his words" else "")
+    assert world.waits("ses_fsm") == [("first", True if case not in ("a task",) else None)]

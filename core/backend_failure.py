@@ -483,6 +483,19 @@ async def emit_replayed_backend_failure(
     await emit_output(controller, context, AgentError(visible, output=notification, delivery=delivery))
 
 
+def _his_own_words(controller: Any, context: Any) -> bool:
+    """Whether a person sent the input of this Turn, by the judgement that lets it go by itself later."""
+    from storage.message_deliveries import get_delivery, sent_by_person
+
+    delivery_id = (getattr(context, "platform_specific", None) or {}).get("delivery_id")
+    turns = getattr(controller, "session_turns", None)
+    if not delivery_id or turns is None:
+        return False
+    with turns._sqlite_engine().connect() as conn:
+        row = get_delivery(conn, str(delivery_id))
+        return row is not None and sent_by_person(conn, row)
+
+
 async def emit_backend_failure(
     controller: Any,
     context: Any,
@@ -633,7 +646,8 @@ async def emit_backend_failure(
         notice_context = replace(context, platform_specific=payload)
 
     held = prewrite_failure_evidence(context)
-    if held.get("until_a_model") and held.get("reason") == SUPPLY_REFUSAL_RETRY_REASON and not said_in_a_topic(context):
+    if (held.get("until_a_model") and held.get("reason") == SUPPLY_REFUSAL_RETRY_REASON and not said_in_a_topic(context)
+            and await asyncio.to_thread(_his_own_words, controller, context)):
         # In a topic it is given back as not sent instead: nobody would see it wait there.
         visible = i18n_t("errors.sentOnceThereIsAModel", _controller_language(controller), refusal=visible)
 

@@ -477,29 +477,6 @@ async def test_a_refusal_fixed_in_models_ends_with_where_to_fix_it(language, con
         assert (text, metadata.get("failure_next_step")) == (f"❌ {refusal}\n{line}", None)
 
 
-@pytest.mark.parametrize("platform", ["avibe", "slack"])
-@pytest.mark.parametrize("where", ["chat", "topic", "hub switched off"])
-async def test_who_has_no_model_yet_reads_that_his_message_goes_by_itself(platform, where):
-    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
-    from modules.agents.model_hub import ModelSupplyRefusal, hold_refused_input
-    from storage.rooms import TOPIC_INPUT
-
-    context = MessageContext(
-        user_id="U1", channel_id="C1", platform=platform,
-        platform_specific={"delivery_id": f"{TOPIC_INPUT}1" if where == "topic" else "dlv_1"},
-    )
-    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
-    fixed = where != "hub switched off"
-    refusal = ModelSupplyRefusal("Vibey 还没有模型供应商。", fixed_in_models=fixed)
-    hold_refused_input(context, fixed_in_models=fixed)
-    controller = _next_step_controller("zh", public_url=None)
-
-    await emit_backend_failure(controller, context, "vibey", str(refusal), display_text=f"❌ {refusal}", cause=refusal)
-
-    told = "❌ Vibey 还没有模型供应商。接上以后，这条消息会自动发送。" if where == "chat" else "❌ Vibey 还没有模型供应商。"
-    assert _notice(controller)[0].split("\n")[0] == told
-
-
 @pytest.mark.parametrize("context", [_WORKBENCH, _IM])
 @pytest.mark.parametrize(
     "cause",
