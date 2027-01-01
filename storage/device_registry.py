@@ -668,6 +668,9 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
                               or linked['device_id'].startswith(BROWSER_DEVICE_ID_PREFIX))
             if may_be_browser and channel._link_kind(conn, linked) == 'browser_extension':
                 kind, display_name = 'browser_extension', linked['display_name']
+                # One that waits, or was refused, is not in: it stands among those who wait.
+                if not device_guard.link_admits(conn, binding=binding, subject=linked['subject'], link_epoch=linked['epoch'], now=now):
+                    continue
             else:
                 kind, display_name = 'iphone_app', linked['display_name'] or 'iPhone'
             grouped.setdefault(linked['device_id'], dict(
@@ -880,8 +883,9 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             known_devices.address_changed(conn, ids)
         else:
             # The same choice as `stmt`, over every device remembered and not only those with a session.
-            known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None,
-                                 subject=subject if (caller if device_id is None else not owner) else None)
+            for row in known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None,
+                                            subject=subject if (caller if device_id is None else not owner) else None):
+                known_devices.tell_ended(conn, row, now=now, actor=actor or (keeper.device_id if keeper else 'host'), actor_subject=subject)
         prune(conn, now)
     from vibe.account_signout_worker import notify_committed
     notify_committed()

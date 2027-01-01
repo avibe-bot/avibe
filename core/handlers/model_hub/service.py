@@ -1013,6 +1013,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         revocations: Optional[CredentialRevocationJournal] = None,
         migration_home: Optional[Path] = None,
         migration_project_roots: Callable[[], tuple[Path, ...]] | None = None,
+        migration_project_names: Callable[[Collection[Path]], list[str]] | None = None,
         migration_guard: Any = None,
         migration_reconcile_auth: Callable[[dict[str, dict[str, Any]]], None] | None = None,
         migration_journal: NativeTakeoverJournal | None = None,
@@ -1073,6 +1074,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         self.migration_home = migration_home
         self.migration_project_roots = migration_project_roots or (lambda: ())
+        self.migration_project_names = migration_project_names or (lambda roots: [root.name or str(root) for root in roots])
         self.migration_journal = migration_journal or NativeTakeoverJournal(
             events.path.parent / "native-takeover" / "current.json"
         )
@@ -1318,7 +1320,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return False
 
     async def _read_unavailable_native_sources(
-        self, config: ModelHubConfig, backend: str | None = None, *, required: bool = False,
+        self, config: ModelHubConfig, backend: str | None = None, *,
+        required: bool = False, reporting_reauth: bool = False,
     ) -> frozenset[str]:
         """Read only eligible native Sources. A guard or the Agents list covers both CLIs."""
         unavailable = set()
@@ -1333,7 +1336,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if backend is None and config.agents[name].mode != "hub":
                 continue
             recovered = source_after_cooldown_recovery(source, self.now())
-            if not await self._read_native_ready(name, recovered, required=required):
+            try:
+                ready = await self._read_native_ready(name, recovered, required=required)
+            except Exception as error:
+                if not reporting_reauth:
+                    raise
+                # An unreadable CLI affects supply, not an already confirmed login.
+                # Never include a path or credential from the reader's diagnostics.
+                logger.warning("Native readiness unavailable during reauth for %s (%s)", name, type(error).__name__)
+                ready = False
+            if not ready:
                 unavailable.add(source.id)
         return frozenset(unavailable)
 
@@ -3510,8 +3522,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else "models.source.error.unclassified"
                 ),
             )
+            unavailable = await self._read_unavailable_native_sources(config, reporting_reauth=True)
             await self._commit_synced(previous, config)
-            return self._would_interrupt(config)
+            return self._would_interrupt(config, unavailable=unavailable)
 
     async def _materialize_reauth(
         self,
@@ -3566,10 +3579,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     )
                 )
                 overrides = self._guess_native_models(source)
+                # Check the staged state under the lock. No new cancellation point
+                # between publishing that state and completing the flow.
+                unavailable = await self._read_unavailable_native_sources(config, reporting_reauth=True)
                 await self._commit_synced(previous, config)
                 self._request_discovery_pass(max_age=None)
                 self._record_reasoning_tier_overrides(source, overrides)
-                interrupted_pairs = self._would_interrupt(config)
+                interrupted_pairs = self._would_interrupt(config, unavailable=unavailable)
                 self._complete_reauth_flow(
                     flow_id,
                     binding,
@@ -3593,6 +3609,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             old_credential_ref: str | None = None
             committed = False
             old_revocation_recorded = False
+            reading_supply = False
             try:
                 previous = self.store.load()
                 config = self._clone_config(previous)
@@ -3610,7 +3627,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 discovered = await self._discover(source)
                 overrides = self._apply_discovered_models(source, manual, discovered)
                 source.state = ModelHubSourceStateConfig(status="standby")
-                interrupted_pairs = self._would_interrupt(config)
+                reading_supply = True
+                unavailable = await self._read_unavailable_native_sources(config, reporting_reauth=True)
+                reading_supply = False
+                interrupted_pairs = self._would_interrupt(config, unavailable=unavailable)
                 if (
                     old_credential_ref
                     and old_credential_ref != replacement_ref
@@ -3629,6 +3649,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     interrupted_pairs,
                 )
             except asyncio.CancelledError:
+                if reading_supply:
+                    # Only the report was abandoned. No revocation was staged;
+                    # keep the successful flow available for the next status call.
+                    raise
                 committed = self._persisted_credential(
                     self.store.load(),
                     binding.source_id,
@@ -5101,13 +5125,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self,
         config: ModelHubConfig,
         *,
+        unavailable: frozenset[str],
         include_unconfigured: bool = False,
-        unavailable: frozenset[str] | None = None,
     ) -> list[dict]:
         gaps: list[dict] = []
         for backend_name in MODEL_HUB_BACKENDS:
             backend = cast(BackendName, backend_name)
-            unavailable_source_ids = unavailable if unavailable is not None else self._unavailable_native_sources(config, backend)
             protected = self._protected_menu_models(config, backend)
             for model_id, agents in protected.items():
                 resolution = resolve_model_hub_turn(
@@ -5115,7 +5138,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     backend,
                     model_id,
                     now=self.now(),
-                    unavailable_source_ids=unavailable_source_ids,
+                    unavailable_source_ids=unavailable,
                     live_recovery=self.recovery_annotations(config),
                 )
                 if resolution.candidates:
@@ -10999,6 +11022,27 @@ def create_default_service(
 
         native_oauth_adapter = create_native_oauth_adapter()
 
+    def local_projects() -> list[dict]:
+        if not paths.get_sqlite_state_path().exists():
+            return []
+        from storage.db import get_cached_sqlite_engine
+        from storage.projects_service import list_projects
+        from vibe.authorization import instance_owner_context
+
+        with get_cached_sqlite_engine().connect() as connection:
+            projects = list_projects(
+                connection, include_archived=True,
+                authorization_context=instance_owner_context(),
+            )
+        return [project for project in projects if project.get("folder_path")]
+
+    def migration_project_names(roots: Collection[Path]) -> list[str]:
+        """As the person named them. A silent folder keeps the path it is registered with (``_project_root``)."""
+        if not roots:
+            return []
+        named = {Path(project["folder_path"]).expanduser().absolute(): project["display_name"] for project in local_projects()}
+        return [named.get(root) or root.name or str(root) for root in roots]
+
     def migration_project_roots() -> tuple[Path, ...]:
         # This owner-only operation covers registered local projects and the
         # default workdir, never an unbounded home/filesystem walk.
@@ -11010,17 +11054,7 @@ def create_default_service(
         else:
             if config.runtime.default_cwd:
                 folders.add(config.runtime.default_cwd)
-        if paths.get_sqlite_state_path().exists():
-            from storage.db import get_cached_sqlite_engine
-            from storage.projects_service import list_projects
-            from vibe.authorization import instance_owner_context
-
-            with get_cached_sqlite_engine().connect() as connection:
-                projects = list_projects(
-                    connection, include_archived=True,
-                    authorization_context=instance_owner_context(),
-                )
-            folders.update(project["folder_path"] for project in projects if project.get("folder_path"))
+        folders.update(project["folder_path"] for project in local_projects())
         return tuple(sorted(set(side_by_side(_project_root, folders))))
 
     return ModelHubService(
@@ -11036,6 +11070,7 @@ def create_default_service(
         oauth_flows=OAuthFlowRegistry(paths.get_state_dir() / "model_hub_oauth_flows.json"),
         revocations=CredentialRevocationJournal(paths.get_state_dir() / "model_hub_pending_revocations.json"),
         migration_project_roots=migration_project_roots,
+        migration_project_names=migration_project_names,
         requested_model_override=requested_model_override,
         selected_agent_override=selected_agent_override,
         named_agents_override=named_agents_override,

@@ -40,6 +40,37 @@ struct DirectIrohSelection: Equatable, Sendable {
 /// nil when there is none to use now (`DirectHomeKeys.key`).
 typealias DirectIrohKeptKey = @MainActor (DirectIrohSelection) -> DirectIrohLaunchKey?
 
+/// What the transport remembers of an instance's endpoint between visits,
+/// and the public name's word on it (`DirectHomeKeys`, `DirectHomeConfirmer`;
+/// rendezvous contract, sections 4a and 6a). Without it the transport asks
+/// before every dial, as it always did.
+struct DirectIrohMemory {
+    /// The endpoint to dial again for this selection, or nil.
+    var remembered: @MainActor (DirectIrohSelection) -> DirectRendezvousOffer?
+    /// An accepted answer said this key's admission is a lasting one.
+    /// Returns whether the public name has still to confirm the endpoint.
+    var remember: @MainActor (DirectIrohSelection, DirectRendezvousOffer) -> Bool
+    /// Nothing is remembered for this selection any more.
+    var forget: @MainActor (DirectIrohSelection) -> Void
+    /// The public name said no to this endpoint ID: it is forgotten, if it
+    /// is still the one remembered. Called for every such no, also one that
+    /// arrives after the selection it was asked for has ended.
+    var reject: @MainActor (DirectIrohSelection, DirectEndpointID) -> Void
+    /// Asks the public name whether it still leads to this endpoint ID.
+    var confirm: @Sendable (_ host: String, DirectEndpointID) async -> DirectHomeConfirmation
+    /// The public name said yes.
+    var confirmed: @MainActor (DirectIrohSelection, DirectEndpointID) -> Void
+    /// A dial under a fresh answer sent packets to local addresses.
+    var dialledLocally: @MainActor () -> Void
+    /// A dial ended without a link.
+    var fault: @MainActor (DirectDialFault, DirectDialSource) -> Void
+    /// The public name said no for an endpoint a path had carried to: that
+    /// path is closed already, and everything in the page's store that can
+    /// hold code is to be removed and the page loaded again, from where the
+    /// public name leads.
+    var notHome: @MainActor (DirectIrohSelection) -> Void = { _ in }
+}
+
 /// The tags one direct stream is opened under.
 struct DirectIrohStreamTag: Equatable, Sendable {
     let selection: DirectIrohSelection
@@ -180,7 +211,21 @@ enum DirectIrohProbe {
 /// - **Nothing exists before a `ready` answer the App accepted:** no
 ///   endpoint, no UDP socket, and so no Local Network prompt. The key (the
 ///   one the App keeps for this account and instance, or, where none can be
-///   read, one made for this launch) opens nothing.
+///   read, one made for this launch) opens nothing. **One exception, since
+///   2026-12-31:** an endpoint the App remembers from an answer that said
+///   its key's admission is lasting is dialled again at once, beside the
+///   request (`DirectIrohMemory`). Only where this installation has already
+///   sent packets to local addresses after an answer, so that this dial is
+///   never the first to bring up the Local Network question; only for seven
+///   days after the public name last confirmed the endpoint; and the public
+///   name is asked again at every such dial and every five minutes after.
+///   Its "no" forgets the endpoint and closes the path at once. **A path
+///   from memory carries nothing before the instance has said yes for its
+///   endpoint in this stay:** by the question to the public name, or by a
+///   rendezvous answer that came by the public origin and names it. Until
+///   then it is held: connected, unreported, and no stream is opened on it,
+///   and the public name is asked again every half minute. Nothing else
+///   lets it carry.
 /// - **One path at a time.** A session is one endpoint and one connection,
 ///   for one answer. Ending it closes its streams, its connection, and its
 ///   endpoint, which is also what ends every binding call left running.
@@ -339,6 +384,7 @@ final class DirectIrohTransport {
     private let engine: any DirectIrohEngine
     private let fetchRendezvous: DirectIrohRendezvousFetch
     private let keptKey: DirectIrohKeptKey?
+    private let memory: DirectIrohMemory?
     private let network: any DirectIrohNetworkMonitoring
     private let scheduler: any DirectIrohScheduling
     private let timing: DirectIrohTiming
@@ -355,6 +401,41 @@ final class DirectIrohTransport {
     /// the key its connection was made with, so a renewal must name that
     /// key, whatever the Keychain can give by then.
     private var selectionKey: DirectIrohLaunchKey?
+    /// `selectionKey` is the App's kept key, not one made for this launch:
+    /// only the kept key is admitted without a request, so only with it is
+    /// anything remembered or dialled from memory.
+    private var selectionKeyIsKept = false
+    /// A path dialled from memory that is connected and carries nothing yet:
+    /// the instance has not said yes for its endpoint in this stay
+    /// (`holdOrInstall`).
+    private var held: (link: Link, lease: Lease)?
+    /// The public name has said yes, in this stay, for the endpoint that
+    /// was dialled from memory.
+    private var confirmedThisStay = false
+    /// What a return from memory consisted of, for one log line when the
+    /// path begins to carry: seconds on `uptime`.
+    private struct ReturnTimes {
+        let began: TimeInterval
+        var asked: TimeInterval?
+        var answered: TimeInterval?
+        var dialled: TimeInterval?
+    }
+
+    private var returnTimes: ReturnTimes?
+    /// Where the dial under way, or the live path, got its endpoint: from
+    /// memory until an accepted answer has named the same endpoint.
+    private var dialSource = DirectDialSource.answer
+    /// Memory was tried for this selection on this stay and this network: a
+    /// dial from memory that fails is not repeated before a fresh answer.
+    private var memoryTried = false
+    /// A dial from memory that failed, kept until the next answer says
+    /// whether the instance's endpoint key has changed since.
+    private var memoryFault: (fault: DirectDialFault, endpointID: DirectEndpointID)?
+    private var confirmStamp: Int?
+    /// The endpoint the question under way is about.
+    private var confirmEndpoint: DirectEndpointID?
+    private var confirmTask: Task<Void, Never>?
+    private var confirmTimer: (any DirectIrohTimer)?
     private var selection: DirectIrohSelection?
     private var report: (@MainActor (DirectIrohReport) -> Void)?
     private var isInBackground: Bool
@@ -427,6 +508,7 @@ final class DirectIrohTransport {
         engine: any DirectIrohEngine,
         fetchRendezvous: @escaping DirectIrohRendezvousFetch,
         keptKey: DirectIrohKeptKey? = nil,
+        memory: DirectIrohMemory? = nil,
         network: (any DirectIrohNetworkMonitoring)? = nil,
         scheduler: (any DirectIrohScheduling)? = nil,
         timing: DirectIrohTiming = .standard,
@@ -437,6 +519,7 @@ final class DirectIrohTransport {
         self.engine = engine
         self.fetchRendezvous = fetchRendezvous
         self.keptKey = keptKey
+        self.memory = memory
         self.network = network ?? DirectIrohPathMonitor()
         self.scheduler = scheduler ?? DirectIrohTaskScheduler()
         self.timing = timing
@@ -475,11 +558,14 @@ final class DirectIrohTransport {
         fetchTask?.cancel()
         dialTask?.cancel()
         probeTask?.cancel()
+        confirmTask?.cancel()
         // Cancelling those tasks closes the gate of every action they were
         // waiting on. An open is waited on by someone else: the path's
         // authority is what refuses it.
         session?.authority.revoke()
         session?.link.close()
+        // A path that was held for the public name's word is a connection too.
+        held?.link.close()
     }
 
     // MARK: The seam
@@ -495,6 +581,8 @@ final class DirectIrohTransport {
         self.selection = selection
         self.report = report
         selectionKey = nil
+        selectionKeyIsKept = false
+        memoryTried = false
         // The history speaks for one selection (one instance, one account).
         attempts.removeAll()
         counts = DirectPathCounts()
@@ -520,6 +608,7 @@ final class DirectIrohTransport {
         selection = nil
         report = nil
         selectionKey = nil
+        selectionKeyIsKept = false
         attempts.removeAll()
         counts = DirectPathCounts()
         ignoredUpdatesAtSelection = network.ignoredUpdates
@@ -669,6 +758,7 @@ final class DirectIrohTransport {
         } else if let kept = keptKey?(selection) {
             // The same key at every launch, so that the instance can know it.
             key = kept
+            selectionKeyIsKept = true
         } else if let existing = launchKey {
             key = existing
         } else if let made = try? engine.makeLaunchKey() {
@@ -679,6 +769,7 @@ final class DirectIrohTransport {
             return
         }
         selectionKey = key
+        startFromMemory(selection, key: key)
         stamp += 1
         let token = stamp
         fetchStamp = token
@@ -761,23 +852,87 @@ final class DirectIrohTransport {
         switch answer {
         case .unavailable(let retryAfterSeconds):
             Self.logger.info("Direct transport: the instance offers no direct path")
+            settleMemoryFault(answered: nil)
+            memory?.forget(selection)
             // The newest accepted answer speaks for the instance: whatever
-            // an earlier one started, a dial under way included, ends.
+            // an earlier one started, a dial under way included, ends, and
+            // with it the question about an endpoint that is now forgotten.
             cancelDial()
+            endPublicWord()
+            dialSource = .answer
             guard endSessionReportingLoss(.lost(.notReady)) else {
                 return
             }
             scheduleFetch(after: TimeInterval(retryAfterSeconds))
             emit(.answeredWithoutLink)
-        case .ready(let offer):
+        case .ready(var offer):
+            // Only the App's kept key can have a lasting admission: said of
+            // a key made for this launch, it is an ordinary one, and says
+            // nothing of what is remembered.
+            let ofTheKeptKey = selectionKeyIsKept && key.endpointID == selectionKey?.endpointID
+            if !ofTheKeptKey {
+                offer.isLasting = false
+            }
             // The instance issued the answer after the request was sent, so
             // a deadline counted from then is never later than the
             // instance's own, whatever the phone's wall clock says and
             // however long the answer took to arrive.
+            // A lasting admission is renewed by the instance itself: nothing
+            // on this side runs out. The instance ends it, and then closes
+            // the connection.
             let accepted = Lease(
                 offer: offer,
-                deadline: askedAt + TimeInterval(offer.lifetimeSeconds)
+                deadline: offer.isLasting ? .infinity : askedAt + TimeInterval(offer.lifetimeSeconds)
             )
+            settleMemoryFault(answered: offer.endpointID)
+            // What was dialled from memory and is not what this answer
+            // names is over, its question to the public name with it,
+            // before anything is asked about the endpoint this answer names.
+            let dialledFromMemory = dialSource == .memory && (session != nil || dialStamp != nil || held != nil)
+            if dialledFromMemory, lease?.offer.endpointID != offer.endpointID {
+                if dialStamp != nil || held != nil {
+                    memory?.fault(.keyChanged, .memory)
+                }
+                endPublicWord()
+            }
+            if ofTheKeptKey {
+                if offer.isLasting {
+                    if memory?.remember(selection, offer) == true {
+                        askPublicName(offer.endpointID)
+                    }
+                } else {
+                    // Not, or no longer, a lasting admission: nothing to dial without asking.
+                    memory?.forget(selection)
+                }
+            }
+            if let waiting = held {
+                if
+                    offer.isLasting,
+                    waiting.lease.offer.generation == offer.generation,
+                    waiting.lease.offer.endpointID == offer.endpointID,
+                    waiting.lease.offer.relay == offer.relay
+                {
+                    // While the path was held nothing of the page went over
+                    // it, so this answer came by the public origin, from the
+                    // instance itself, and names this endpoint: the path
+                    // carries from now on, as the answer's own. The clock
+                    // of the memory is not moved by it: only the public
+                    // name's own yes does that.
+                    dialSource = .answer
+                    // The link passes to the live path: it is held no more.
+                    held = nil
+                    install(waiting.link, under: accepted, source: .answer)
+                    scheduleFetch(after: max(
+                        timing.refreshRetrySeconds,
+                        TimeInterval(offer.lifetimeSeconds) * timing.refreshFraction
+                    ))
+                    return
+                }
+                // Another endpoint, or no lasting admission: the held path is closed unused.
+                dropHeld()
+                dropLease()
+                dialSource = .answer
+            }
             let now = uptime()
             let remaining = accepted.deadline - now
             // An answer with too little left is not worth a dial, and an
@@ -802,8 +957,12 @@ final class DirectIrohTransport {
                 // the generation when its relay or relay policy changes;
                 // a changed relay under the same generation is retired too.
                 lease = accepted
+                dialSource = .answer
                 session.authority.renew(deadline: accepted.deadline)
                 armLeaseTimer()
+                if offer.isLasting {
+                    keepAskingPublicName(offer.endpointID)
+                }
                 scheduleFetch(after: refresh)
                 if session.isExpired {
                     // Renewed after the old answer had run out, whether or
@@ -820,6 +979,21 @@ final class DirectIrohTransport {
                 }
                 return
             }
+            if
+                session == nil, dialStamp != nil, offer.isLasting,
+                let dialling = lease?.offer,
+                dialling.generation == offer.generation,
+                dialling.endpointID == offer.endpointID,
+                dialling.relay == offer.relay
+            {
+                // The dial from memory is the dial this answer asks for: it
+                // goes on, now as the answer's own. Nothing has gone over
+                // it, so the answer came by the public origin.
+                lease = accepted
+                dialSource = .answer
+                scheduleFetch(after: refresh)
+                return
+            }
             // A new endpoint key, address set or relay. The old path is retired
             // before the new one is dialled: new connections use the
             // public origin until the new path answers.
@@ -833,9 +1007,303 @@ final class DirectIrohTransport {
                 scheduleFetch(after: wait)
                 return
             }
+            dialSource = .answer
             startDial(under: accepted, key: key, host: selection.host)
             scheduleFetch(after: refresh)
         }
+    }
+
+    // MARK: Memory
+
+    /// Dials the endpoint remembered for `selection`, if there is one, at
+    /// once and beside the request that is about to be sent, and asks the
+    /// public name about it. Once for a stay on a network.
+    private func startFromMemory(_ selection: DirectIrohSelection, key: DirectIrohLaunchKey) {
+        guard
+            let memory, !memoryTried, session == nil, dialStamp == nil, held == nil,
+            // Only the kept key is admitted without a request.
+            selectionKeyIsKept, probeHoldRemaining() == nil
+        else {
+            return
+        }
+        memoryTried = true
+        guard let offer = memory.remembered(selection), offer.endpointID != key.endpointID else {
+            return
+        }
+        Self.logger.info("Direct transport: dialling the remembered endpoint")
+        dialSource = .memory
+        confirmedThisStay = false
+        returnTimes = ReturnTimes(began: uptime())
+        startDial(under: Lease(offer: offer, deadline: .infinity), key: key, host: selection.host)
+        askPublicName(offer.endpointID)
+    }
+
+    /// A dial connected and its probe passed. A path from memory carries
+    /// only once the instance has said yes for its endpoint in this stay;
+    /// until then it is held, unreported and unused, and the public name is
+    /// being asked about it.
+    private func holdOrInstall(_ link: Link, under accepted: Lease, source: DirectDialSource) {
+        returnTimes?.dialled = uptime()
+        guard source == .memory, !confirmedThisStay else {
+            install(link, under: accepted, source: source)
+            return
+        }
+        Self.logger.info("Direct transport: the remembered path waits for the public name")
+        lease = accepted
+        held = (link, accepted)
+        keepAskingPublicName(accepted.offer.endpointID)
+    }
+
+    /// The held path carries from now on.
+    private func releaseHeld() {
+        guard let waiting = held else {
+            return
+        }
+        held = nil
+        install(waiting.link, under: waiting.lease, source: .memory)
+    }
+
+    /// The held path is closed without ever having carried anything.
+    private func dropHeld() {
+        guard let waiting = held else {
+            return
+        }
+        held = nil
+        waiting.link.close()
+    }
+
+    /// The public name said no: the path to that endpoint is closed, held
+    /// or carrying, and the rendezvous is asked afresh. A request under way
+    /// may have travelled over that path, so its answer is not waited for.
+    /// If the path carried anything, the page, which may have been loaded
+    /// over it, is cleaned and loaded again, after the path is closed, so
+    /// that the load can only go by the public name.
+    private func closePathAndAskAfresh(_ selection: DirectIrohSelection) {
+        let carried = session != nil
+        fetchTimer?.cancel()
+        fetchTimer = nil
+        cancelFetch()
+        cancelDial()
+        endPublicWord()
+        dialSource = .answer
+        guard endSessionReportingLoss(.lost(.superseded)) else {
+            return
+        }
+        dropLease()
+        if carried {
+            memory?.notHome(selection)
+        }
+        startFetch()
+    }
+
+    /// Whether what this App sends by itself should wait a moment rather
+    /// than go by the public origin: a path that was dialled from memory is
+    /// connected or on its way and carries nothing yet, because the instance
+    /// has not said yes for it in this stay. Three seconds and a half at
+    /// most from the dial.
+    var awaitsPublicWord: Bool {
+        guard
+            let began = returnTimes?.began, !confirmedThisStay,
+            held != nil || (dialStamp != nil && dialSource == .memory)
+        else {
+            return false
+        }
+        return uptime() - began < DirectHomeConfirmer.seconds + 0.5
+    }
+
+    /// Asks the public name whether it still leads to `endpointID`, and
+    /// again while a path to it stays open or held in front. A question
+    /// about the same endpoint that is under way is left to answer: a newer
+    /// one in its place would throw its answer away, and that may be a no.
+    private func askPublicName(_ endpointID: DirectEndpointID) {
+        guard let memory, let selection, !isInBackground else {
+            return
+        }
+        if confirmStamp != nil, confirmEndpoint == endpointID {
+            return
+        }
+        confirmTimer?.cancel()
+        confirmTimer = nil
+        confirmTask?.cancel()
+        stamp += 1
+        let token = stamp
+        confirmStamp = token
+        confirmEndpoint = endpointID
+        let confirm = memory.confirm
+        let reject = memory.reject
+        let host = selection.host
+        if returnTimes?.asked == nil {
+            returnTimes?.asked = uptime()
+        }
+        confirmTask = Task { @MainActor [weak self] in
+            let word = await confirm(host, endpointID)
+            if word == .another {
+                // Before anything else, and whatever has happened to this
+                // selection meanwhile (another instance, the background, a
+                // change of network): the public name's no is never lost.
+                reject(selection, endpointID)
+            }
+            guard let self, self.confirmStamp == token, self.selection == selection else {
+                return
+            }
+            // Still the question under way while its answer is taken: a
+            // path that begins to carry in there asks no second one beside it.
+            self.publicNameDidAnswer(word, for: endpointID, selection: selection)
+            if self.confirmStamp == token {
+                self.confirmStamp = nil
+                self.confirmEndpoint = nil
+                self.confirmTask = nil
+            }
+        }
+    }
+
+    private func publicNameDidAnswer(
+        _ word: DirectHomeConfirmation,
+        for endpointID: DirectEndpointID,
+        selection: DirectIrohSelection
+    ) {
+        let aboutThePath = lease?.offer.endpointID == endpointID
+        if returnTimes?.answered == nil {
+            returnTimes?.answered = uptime()
+        }
+        switch word {
+        case .current:
+            memory?.confirmed(selection, endpointID)
+            if aboutThePath {
+                confirmedThisStay = true
+                releaseHeld()
+            }
+        case .another:
+            // The public name leads to another endpoint: what was remembered
+            // is forgotten (the question's own task has done that already),
+            // and a path to it is closed before anything is sent on it, or
+            // anything more.
+            Self.logger.info("Direct transport: the public name no longer leads to the remembered endpoint")
+            guard aboutThePath, session != nil || dialStamp != nil || held != nil else {
+                return
+            }
+            if dialStamp != nil || held != nil, dialSource == .memory {
+                memory?.fault(.keyChanged, .memory)
+                memoryFault = nil
+            }
+            closePathAndAskAfresh(selection)
+            return
+        case .nothing:
+            // Neither yes nor no: nothing is moved, forgotten, begun or
+            // ended. A held path stays held.
+            break
+        }
+        // While a path to this endpoint stays open or held, the public name
+        // is asked again; not when what this answer led to ended the
+        // question itself.
+        guard aboutThePath, confirmStamp != nil, session != nil || dialStamp != nil || held != nil else {
+            return
+        }
+        // Sooner while a path from memory still waits for the yes.
+        let waits = held != nil || (dialStamp != nil && dialSource == .memory && !confirmedThisStay)
+        confirmTimer = scheduler.schedule(after: waits ? timing.confirmWithoutYesSeconds : timing.confirmEverySeconds) {
+            [weak self] in
+            guard let self else {
+                return
+            }
+            self.confirmTimer = nil
+            // The lease in force says whether the path has a deadline of its
+            // own: the session keeps the answer it was made under.
+            if self.session != nil, let live = self.lease?.offer, live.isLasting {
+                self.askPublicName(live.endpointID)
+            } else if let waiting = self.held {
+                self.askPublicName(waiting.lease.offer.endpointID)
+            }
+        }
+    }
+
+    /// Makes sure the public name is being asked about a path that stays
+    /// open without a deadline of its own, or is held.
+    private func keepAskingPublicName(_ endpointID: DirectEndpointID) {
+        if confirmStamp == nil, confirmTimer == nil {
+            askPublicName(endpointID)
+        }
+    }
+
+    private func endPublicWord() {
+        confirmTimer?.cancel()
+        confirmTimer = nil
+        confirmTask?.cancel()
+        confirmTask = nil
+        confirmStamp = nil
+        confirmEndpoint = nil
+        confirmedThisStay = false
+        returnTimes = nil
+    }
+
+    /// A dial from memory that failed gets its word once the next answer
+    /// has said whether the instance's endpoint key is still the one that
+    /// was dialled (`answered`; nil when the answer names none).
+    private func settleMemoryFault(answered endpointID: DirectEndpointID?) {
+        guard let held = memoryFault else {
+            return
+        }
+        memoryFault = nil
+        let changed = endpointID.map { $0 != held.endpointID } ?? false
+        memory?.fault(changed ? .keyChanged : held.fault, .memory)
+    }
+
+    /// Whether a dial got as far as sending packets: it connected, or its
+    /// connect was started and failed. A dial that ended at the bind, or
+    /// whose connect was never allowed to start, sent nothing, and so says
+    /// nothing of the Local Network question.
+    private static func reachedTheNetwork(_ outcome: Result<Link, Error>) -> Bool {
+        guard case .failure(let error) = outcome else {
+            return true
+        }
+        guard let failure = error as? DialFailure else {
+            return false
+        }
+        if failure.underlying is CancellationError {
+            return false
+        }
+        switch failure.underlying as? DirectIrohError {
+        case .stale, .cancelled:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// The fixed word for how a dial ended without a link.
+    private static func fault(for error: Error) -> DirectDialFault {
+        let failure = error as? DialFailure
+        let underlying = failure?.underlying ?? error
+        if failure?.carriedNothing == true {
+            return .no200
+        }
+        if underlying is CancellationError {
+            return .givenUp
+        }
+        switch underlying as? DirectIrohError {
+        case .timedOut:
+            return failure == nil ? .bind : .noAnswer
+        case .wrongPeer:
+            return .wrongPeer
+        case .stale, .cancelled:
+            return .givenUp
+        case .probeRefused:
+            return .no200
+        default:
+            break
+        }
+        if failure == nil {
+            // Nothing was bound: the endpoint itself could not be opened.
+            return .bind
+        }
+        let text = String(describing: underlying).lowercased()
+        if text.contains("admission") || text.contains("closed by peer") || text.contains("applicationclosed") {
+            return .refused
+        }
+        if text.contains("timed out") || text.contains("timedout") {
+            return .noAnswer
+        }
+        return .other
     }
 
     // MARK: The lease
@@ -843,7 +1311,8 @@ final class DirectIrohTransport {
     private func armLeaseTimer() {
         leaseTimer?.cancel()
         leaseTimer = nil
-        guard let lease else {
+        guard let lease, lease.deadline.isFinite else {
+            // A lasting admission has no deadline on this side.
             return
         }
         leaseTimer = scheduler.schedule(after: max(0, lease.deadline - uptime())) { [weak self] in
@@ -924,6 +1393,20 @@ final class DirectIrohTransport {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
             )
+        }
+        if case .refused(let status)? = error as? DirectRendezvousFetchError, status == 401, let selection {
+            // The instance asks for a sign-in: what was remembered belonged
+            // to the one that is over, and so did a path dialled from it or
+            // kept by it. An ordinary path runs out with its answer.
+            memory?.forget(selection)
+            if lease?.deadline.isFinite == false {
+                endPublicWord()
+                cancelDial()
+                guard endSessionReportingLoss(.lost(.revocation)) else {
+                    return
+                }
+                dropLease()
+            }
         }
         if session != nil || dialStamp != nil {
             // A refresh failed while an accepted answer is in force, for a
@@ -1212,8 +1695,17 @@ final class DirectIrohTransport {
         )
     }
 
-    private func dialDidFinish(_ outcome: Result<Link, Error>, lease accepted: Lease) {
+    private func dialDidFinish(_ outcome: Result<Link, Error>, lease dialled: Lease) {
+        // The lease in force: an answer that adopted this dial replaced the
+        // one it was started under (`fetchDidFinish`).
+        let accepted = lease.map { $0.offer.endpointID == dialled.offer.endpointID ? $0 : dialled } ?? dialled
         let offer = accepted.offer
+        let source = dialSource
+        if source == .answer, offer.addresses.contains(where: { $0.kind == .lan }), Self.reachedTheNetwork(outcome) {
+            // Packets went to local addresses under an answer: the Local
+            // Network question has had its moment in this installation.
+            memory?.dialledLocally()
+        }
         guard case .success(let link) = outcome else {
             if case .failure(let failure) = outcome {
                 recordAttempt(offer, local: (failure as? DialFailure)?.local, path: nil)
@@ -1222,12 +1714,60 @@ final class DirectIrohTransport {
                 if (failure as? DialFailure)?.carriedNothing == true {
                     probeFailedAfterConnecting()
                 }
+                let word = Self.fault(for: failure)
+                if source == .memory {
+                    // Its word waits for the next answer: the instance's
+                    // endpoint key may have changed.
+                    memoryFault = (word, offer.endpointID)
+                } else {
+                    memory?.fault(word, .answer)
+                }
             }
             Self.logger.info("Direct transport: no path to the instance")
             dropLease()
+            if source == .memory {
+                // No answer was involved, so none is reported as having
+                // ended without a link. The request sent beside this dial
+                // goes on; if none is under way or set, one is sent. The
+                // public name's answer is still awaited: its "no" forgets
+                // what was remembered, whether or not the dial got through.
+                returnTimes = nil
+                dialSource = .answer
+                ensureAsking()
+                return
+            }
             scheduleRetry()
             emit(.answeredWithoutLink)
             return
+        }
+        holdOrInstall(link, under: accepted, source: source)
+    }
+
+    /// The path carries from now on: it becomes the live path and is reported usable.
+    private func install(_ link: Link, under accepted: Lease, source: DirectDialSource) {
+        let offer = accepted.offer
+        lease = accepted
+        if let times = returnTimes {
+            // What this return from memory consisted of, in milliseconds
+            // from its dial: when the public name was asked and answered,
+            // when the dial was through, when the path began to carry, and
+            // on whose word. Numbers only.
+            returnTimes = nil
+            func ms(_ at: TimeInterval?) -> Int {
+                guard let at else {
+                    return -1
+                }
+                return Int(((at - times.began) * 1000).rounded())
+            }
+            let carried = ms(uptime())
+            let word = source == .answer ? "answer" : "yes"
+            Self.logger.info(
+                """
+                Direct transport return from memory: asked_ms=\(ms(times.asked), privacy: .public) \
+                answered_ms=\(ms(times.answered), privacy: .public) dial_ms=\(ms(times.dialled), privacy: .public) \
+                carried_ms=\(carried, privacy: .public) word=\(word, privacy: .public)
+                """
+            )
         }
         stamp += 1
         let session = Session(
@@ -1248,6 +1788,9 @@ final class DirectIrohTransport {
             self?.failures = 0
         }
         Self.logger.info("Direct transport: usable")
+        if offer.isLasting || source == .memory {
+            keepAskingPublicName(offer.endpointID)
+        }
         emit(.usable(generation: offer.generation))
     }
 
@@ -1257,6 +1800,8 @@ final class DirectIrohTransport {
         dialTask?.cancel()
         dialTask = nil
         dialStamp = nil
+        // A held path is a dial that has not been delivered yet.
+        dropHeld()
         if session == nil {
             // The answer that was being dialled is given up with its dial.
             dropLease()
@@ -1292,6 +1837,10 @@ final class DirectIrohTransport {
         guard endSessionReportingLoss(.lost(cause)) else {
             return
         }
+        // The path is gone: its question to the public name goes with it
+        // (a no still on its way is not lost: `askPublicName`).
+        endPublicWord()
+        dialSource = .answer
         cancelFetch()
         if retryNow {
             failures = 0
@@ -1490,6 +2039,10 @@ final class DirectIrohTransport {
         cancelFetch()
         cancelDial()
         endSession()
+        endPublicWord()
+        // A dial from memory that ended with the selection keeps its word.
+        settleMemoryFault(answered: nil)
+        dialSource = .answer
     }
 
     private func emit(_ report: DirectIrohReport) {
@@ -1578,8 +2131,14 @@ final class DirectIrohTransport {
         fetchTimer = nil
         cancelFetch()
         cancelDial()
+        endPublicWord()
+        dialSource = .answer
+        selectionKey = nil
+        selectionKeyIsKept = false
         failures = 0
         pageRetries = 0
+        // Another network: what is remembered may be reachable here.
+        memoryTried = false
         debounceTimer = scheduler.schedule(after: timing.networkDebounceSeconds) { [weak self] in
             self?.debounceTimer = nil
             self?.startFetch()
@@ -1599,6 +2158,13 @@ final class DirectIrohTransport {
         fetchTimer = nil
         cancelFetch()
         cancelDial()
+        endPublicWord()
+        settleMemoryFault(answered: nil)
+        dialSource = .answer
+        // Nothing is live any more: the return chooses its key anew, so a
+        // stay that began with the iPhone locked takes the kept key then.
+        selectionKey = nil
+        selectionKeyIsKept = false
         network.stop()
         _ = endSessionReportingLoss(.lostToBackground)
     }
@@ -1613,6 +2179,8 @@ final class DirectIrohTransport {
         }
         failures = 0
         pageRetries = 0
+        // A return: what is remembered is dialled again, once.
+        memoryTried = false
         startNetworkWatch()
         startFetch()
     }
@@ -1672,6 +2240,8 @@ extension DirectPathReport {
 extension DirectIrohByteStream: DirectByteStream {}
 
 extension DirectIrohTransport: DirectTransporting {
+    // `awaitsPublicWord` is declared with the memory above.
+
     /// How often this selection's path was checked again, and why, with the
     /// network path updates the monitor ignored meanwhile.
     var pathCounts: DirectPathCounts {
@@ -1750,8 +2320,13 @@ extension DirectIrohTransport: DirectTransporting {
 @MainActor
 final class DirectRendezvousWebViewSource {
     weak var appModel: AppModel?
+    /// The App's kept keys, when this build keeps them: a request made with
+    /// one asks for a lasting admission.
+    private let keptKeys: DirectHomeKeys?
 
-    init() {}
+    init(keptKeys: DirectHomeKeys? = nil) {
+        self.keptKeys = keptKeys
+    }
 
     func webView(for selection: DirectIrohSelection) -> WKWebView? {
         appModel?.directRendezvousWebView(for: selection)
@@ -1798,10 +2373,19 @@ final class DirectRendezvousWebViewSource {
             // or cancelled fetch never reattaches them.
             let returns = DirectPathUse.shared.takePendingReturns(for: scope)
             let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
+            // And why dials ended without a link, by one fixed word each.
+            let dialFaults = DirectDialFaults.shared.pending
+            // A lasting admission is asked for with the App's kept key only.
+            let lasting = self?.keptKeys?.isKept(
+                clientEndpointID,
+                for: DirectHomeBinding(accountID: selection.accountID, instanceID: selection.instanceID)
+            ) ?? false
             let answer = try await DirectRendezvousFetcher.fetch(
                 in: webView,
                 origin: origin,
                 clientEndpointID: clientEndpointID,
+                lasting: lasting,
+                dialFaults: dialFaults.map(\.json),
                 listenerFaults: faults,
                 slowStoreRemovalsMs: removals.map(\.milliseconds),
                 pathUse: use,
@@ -1821,6 +2405,7 @@ final class DirectRendezvousWebViewSource {
             DirectPathUse.shared.answered(use)
             DirectPathUse.shared.answered(handovers)
             DirectPathUse.shared.answered(pathGuard)
+            DirectDialFaults.shared.answered(dialFaults)
             return answer
         }
     }

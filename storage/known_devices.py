@@ -21,6 +21,7 @@ from storage.models import state_meta
 REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
 LINK_SECONDS = 7 * 86400
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
+EXTENSION = "browser_extension"
 _CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
 _SAYS_WHO_SECONDS = 25  # Measured 2026-12-31: 29 of 30 Desktop sign-ins named themselves within 11 seconds, the slowest in 23.
@@ -112,6 +113,36 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
         wait = _SAYS_WHO_SECONDS if device["kind"] == "desktop_app" and _had_desktop(conn, binding, subject, key, sid) else 0
         owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now, wait=wait)
     return True
+
+
+def arrive_link(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], epoch: str, now: int) -> None:
+    """The first coming of a device that has a link of its own instead of a session. Where it came from is not known here."""
+    from storage import device_activity
+
+    key, token = secrets.token_hex(16), secrets.token_urlsafe(32)
+    conn.execute(known.insert().values(
+        key=key, binding=binding, subject=identity["sub"], email=identity["email"], browser=browser, session_id=None, device_id=device["device_id"],
+        kind=device["kind"], display_name=device["display_name"], standing=SEEN, recorded=1, first_at=now, last_seen=now,
+        link_hash=link_hash(token), link_until=now + LINK_SECONDS))
+    owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now)
+    device_activity.record(conn, kind="firstSignedIn", binding=binding, subject=identity["sub"], device=device["device_id"], now=now, name=device["display_name"])
+
+
+def end_link(conn, row: Mapping[str, Any], now: int) -> None:
+    """An extension asks again by itself for as long as its link lives, so the link ends in the write that ends its device."""
+    if row["kind"] == EXTENSION:
+        from storage import device_channel_registry as channel
+
+        links = channel.links
+        channel.revoke(conn, and_(links.c.binding == row["binding"], links.c.subject == row["subject"], links.c.device_id == row["device_id"]), now)
+
+
+def tell_ended(conn, row: Mapping[str, Any], *, now: int, actor: str, actor_subject: str | None) -> None:
+    """The activity's line about an extension that was signed out, or refused while it waited."""
+    from storage import device_activity
+
+    device_activity.record(conn, kind="keptOut" if row["standing"] == "waiting" else "signedOut", binding=row["binding"], subject=row["subject"],
+                           device=row["device_id"], now=now, actor=actor, actor_subject=actor_subject, name=row["display_name"])
 
 
 def recorded(conn, session_id: str) -> bool:
@@ -222,11 +253,14 @@ def address_changed(conn, session_ids) -> None:
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
 
 
-def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> None:
+def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> list[Mapping[str, Any]]:
     """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone.
 
     What was signed out is the entry in the list, not only a session: a device whose sign-in ran out and which still
     gets notifications is forgotten as well. ``subject`` and ``device_id``: None is every one; ``keep``: the caller's session.
+
+    An extension that waits goes along, for its link has ended with the others. Returns the extensions as they stood: they
+    have no session by which the sign-out could tell of them.
     """
     chosen = [known.c.binding == binding]
     if subject is not None:
@@ -235,9 +269,13 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
         chosen.append(known.c.device_id == device_id)
     if keep:
         chosen.append(known.c.session_id.is_distinct_from(keep))
-    ended = list(conn.scalars(select(known.c.key).where(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen)))))
+    rows = conn.execute(select(known).where(or_(
+        and_(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen))),
+        and_(known.c.standing == "waiting", known.c.kind == EXTENSION, *chosen)))).mappings().all()
+    ended = [row["key"] for row in rows]
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
+    return [row for row in rows if row["kind"] == EXTENSION]
 
 
 def retire(conn, binding: str) -> None:
@@ -258,6 +296,8 @@ def prune(conn, now: int) -> None:
              for standing in (GONE, "waiting", "refused")]
     for page in (old, *ended):
         if keys := list(conn.scalars(page)):
+            for row in conn.execute(select(known).where(known.c.key.in_(keys), known.c.kind == EXTENSION)).mappings().all():
+                end_link(conn, row, now)
             conn.execute(mails.delete().where(mails.c.device_key.in_(keys)))
             conn.execute(known.delete().where(known.c.key.in_(keys)))
 
@@ -303,5 +343,8 @@ def use_link(conn, binding: str, token: str, now: int):
     if state == "ask":
         conn.execute(known.update().where(known.c.key == row["key"]).values(
             link_used_at=now, standing="refused" if row["standing"] == "waiting" else GONE))
+        end_link(conn, row, now)
         _owed(conn, row["key"])
+        if row["kind"] == EXTENSION and row["standing"] in _CAME_IN:
+            tell_ended(conn, row, now=now, actor="link", actor_subject=None)
     return state, row

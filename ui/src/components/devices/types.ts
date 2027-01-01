@@ -185,6 +185,8 @@ export type Reach =
   | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. */
   | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  /** Bound, and avibe.bot refused this computer's binding (`binding_rejected`). */
+  | { state: 'refused'; host: string; account?: string }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */
@@ -406,17 +408,18 @@ export type RebindState =
   /** Not this computer (or not its owner at it): said, never offered. */
   | { state: 'remote'; organization?: boolean }
   | { state: 'unpaired' }
-  /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice. */
-  | { state: 'ready'; rejected?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;
+  /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice.
+   *  `tunnelRenewedElsewhere`: another copy of this Avibe took over tunnel renewal. */
+  | { state: 'ready'; rejected?: boolean; tunnelRenewedElsewhere?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;
     /** avibe.bot binds an organization's Avibe again only through the terminal's sign-in, never from this page. */
     organization?: boolean }
   /** An earlier attempt may have completed at avibe.bot: it continues, no second one starts. */
   | { state: 'recovering' }
   /** A change of binding or domain is running. */
-  | { state: 'busy' }
+  | { state: 'busy'; rejected?: boolean }
   /** avibe.bot refused in one of the two ways that allow binding as a new computer.
    *  `hint`: whose Avibe it is, masked, when it is another account's. */
-  | { state: 'asNewOffered'; reason: 'predecessor_unrecoverable' | 'other_account'; hint?: string; busy?: boolean; refusal?: RebindRefusal }
+  | { state: 'asNewOffered'; reason: 'predecessor_unrecoverable' | 'other_account'; hint?: string; rejected?: boolean; busy?: boolean; refusal?: RebindRefusal }
   /** Sealed binding credentials are damaged or missing (`needs_reentry`): sign in again when
    *  `canSignIn` is true, else bind as a new computer (ui/design: remote-access/avault-recovery/*). */
   | { state: 'damaged'; canSignIn?: boolean; attempt?: SignInAttempt | null; busy?: boolean; refusal?: RebindRefusal; organization?: boolean }

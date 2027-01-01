@@ -14,8 +14,10 @@
 //    lease, ~1 s pause between network reads, and backoff when a response takes
 //    longer than 2 s (or returns 429/503).
 //  * Stops on any touch/pointer/keyboard/wheel input (2 s cooldown), during any
-//    voice hold (`lib/backgroundWorkPause`), when hidden or offline, or on a
-//    metered/slow connection (`saveData`, `metered`, `cellular`, `slow-2g`/`2g`/`3g`).
+//    voice hold (`lib/backgroundWorkPause`), when hidden or offline, on a
+//    metered/slow connection (`saveData`, `metered`, `cellular`, `slow-2g`/`2g`/`3g`),
+//    or when the native shell (`window.avibeNative` capability `network: 1`)
+//    has not yet answered or reports `expensive` or `constrained`.
 //    An in-flight single bootstrap finishes safely under P1; no further read starts.
 //  * Every failure is silent; 403/404 forgets that session (paced); 401 pauses
 //    warming until the reader changes; transient errors (network/429/5xx) back off
@@ -35,6 +37,7 @@ import {
   recordLocalStorePage,
   type LocalStoreWarmState,
 } from './localStore';
+import type { AvibeNative } from './native';
 
 /** Loopback candidate cap: keep desktop localhost work small as before. */
 export const CHAT_PREFETCH_CANDIDATES = 8;
@@ -51,6 +54,10 @@ export const CHAT_PREFETCH_SLOW_BACKOFF_MS = 30_000;
 const CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS = 120_000;
 /** Quiet period after any touch/pointer/keyboard/wheel interaction. */
 export const CHAT_PREFETCH_INTERACTION_COOLDOWN_MS = 2000;
+/** How long to wait for the native shell's initial `network.status` answer
+ *  before falling back to existing behaviour. */
+export const CHAT_PREFETCH_NATIVE_NETWORK_WAIT_MS = 5000;
+const NATIVE_NETWORK_CHANGED_EVENT = 'avibe:native:network.changed';
 const CHAT_PREFETCH_LOCK_RETRY_MS = 2000;
 /** Transient retries per chat per page opening before giving up on that chat. */
 const CHAT_PREFETCH_MAX_TRANSIENT_RETRIES = 2;
@@ -104,10 +111,117 @@ const SLOW_EFFECTIVE_TYPES = new Set(['slow-2g', '2g', '3g']);
 const networkInformation = (): NetworkInformationLike | undefined =>
   (globalThis.navigator as (Navigator & { connection?: NetworkInformationLike }) | undefined)?.connection;
 
-/** The connection may carry background warming: no data saver, not metered
- *  (cellular), and not slow (`slow-2g`, `2g`, `3g`). Without the API there is
- *  nothing to go on, and warming proceeds (still guarded by >2 s response backoff). */
+type NativeNetworkStatus = {
+  sequence: number;
+  expensive: boolean;
+  constrained: boolean;
+};
+
+type NativeNetworkState = 'uninitialized' | 'pending' | 'known' | 'fallback';
+
+// Document-scoped native network status (capability `network: 1`). Never reset
+// on reader changes because cellular / Low Data Mode is a property of the device.
+let nativeNetworkState: NativeNetworkState = 'uninitialized';
+let nativeNetworkSequence = -1;
+let nativeNetworkBlocked = false;
+let nativeNetworkTimer: ReturnType<typeof setTimeout> | null = null;
+
+function nativeNetworkBridge(): AvibeNative | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = window.avibeNative;
+  if (
+    candidate?.contract !== 1
+    || (candidate.platform !== 'ios' && candidate.platform !== 'android')
+    || typeof candidate.call !== 'function'
+    || !candidate.capabilities
+    || (candidate.capabilities.network ?? 0) < 1
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
+function parseNativeNetworkStatus(payload: unknown): NativeNetworkStatus | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const { sequence, expensive, constrained } = payload as {
+    sequence?: unknown;
+    expensive?: unknown;
+    constrained?: unknown;
+  };
+  if (typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence < 0) return null;
+  if (typeof expensive !== 'boolean' || typeof constrained !== 'boolean') return null;
+  return { sequence, expensive, constrained };
+}
+
+function clearNativeNetworkTimer(): void {
+  if (nativeNetworkTimer !== null) {
+    clearTimeout(nativeNetworkTimer);
+    nativeNetworkTimer = null;
+  }
+}
+
+function nativeNetworkAllowsPrefetch(): boolean {
+  if (!nativeNetworkBridge()) return true;
+  if (nativeNetworkState === 'uninitialized' || nativeNetworkState === 'pending') return false;
+  if (nativeNetworkState === 'known' && nativeNetworkBlocked) return false;
+  return true;
+}
+
+function observeNativeNetworkStatus(payload: unknown, onChange: () => void): boolean {
+  const status = parseNativeNetworkStatus(payload);
+  if (!status) return false;
+  if (status.sequence <= nativeNetworkSequence) return true;
+  const wasAllowed = nativeNetworkAllowsPrefetch();
+  clearNativeNetworkTimer();
+  nativeNetworkSequence = status.sequence;
+  nativeNetworkState = 'known';
+  nativeNetworkBlocked = status.expensive || status.constrained;
+  if (wasAllowed !== nativeNetworkAllowsPrefetch()) onChange();
+  return true;
+}
+
+function startNativeNetworkWatch(native: AvibeNative, onChange: () => void): void {
+  if (nativeNetworkState !== 'uninitialized') return;
+  nativeNetworkState = 'pending';
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener(NATIVE_NETWORK_CHANGED_EVENT, (event) => {
+      observeNativeNetworkStatus((event as CustomEvent<unknown>).detail, onChange);
+    });
+  }
+
+  const fallBack = () => {
+    if (nativeNetworkState !== 'pending') return;
+    clearNativeNetworkTimer();
+    nativeNetworkState = 'fallback';
+    onChange();
+  };
+
+  nativeNetworkTimer = setTimeout(fallBack, CHAT_PREFETCH_NATIVE_NETWORK_WAIT_MS);
+
+  let statusCall: Promise<unknown>;
+  try {
+    statusCall = native.call<unknown>('network.status');
+  } catch {
+    fallBack();
+    return;
+  }
+  void Promise.resolve(statusCall).then(
+    (payload) => {
+      if (!observeNativeNetworkStatus(payload, onChange)) fallBack();
+    },
+    () => {
+      fallBack();
+    },
+  );
+}
+
+/** The connection may carry background warming: when the native shell offers
+ *  `network: 1`, waits for its first status (5 s fallback) and stops on
+ *  `expensive` or `constrained`; also respects `navigator.connection` where
+ *  available (`saveData`, `metered`, `cellular`, `slow-2g`, `2g`, `3g`). */
 function connectionAllowsPrefetch(): boolean {
+  if (!nativeNetworkAllowsPrefetch()) return false;
   const connection = networkInformation();
   if (!connection) return true;
   if (connection.saveData === true || connection.metered === true) return false;
@@ -283,9 +397,8 @@ function watchConditions(): void {
   const offerAgain = () => {
     if (environmentAllowsPrefetch()) {
       offer();
-    } else if (cancelPendingIdle) {
-      cancelPendingIdle();
-      cancelPendingIdle = null;
+    } else {
+      clearScheduledTimers();
     }
   };
   if (typeof document !== 'undefined') {
@@ -299,6 +412,8 @@ function watchConditions(): void {
     window.addEventListener('online', offerAgain);
   }
   networkInformation()?.addEventListener?.('change', offerAgain);
+  const nativeNetwork = nativeNetworkBridge();
+  if (nativeNetwork) startNativeNetworkWatch(nativeNetwork, offerAgain);
   subscribeBackgroundWorkPause(offerAgain);
   subscribeLocalSnapshotPrincipal((nextReader) => {
     if (nextReader !== activeReader) resetForReader(nextReader);

@@ -53,6 +53,8 @@ enum DirectRendezvousFetcher {
         in webView: WKWebView,
         origin: WebOrigin,
         clientEndpointID: DirectEndpointID,
+        lasting: Bool = false,
+        dialFaults: [String] = [],
         listenerFaults: [DirectListenerFailure],
         slowStoreRemovalsMs: [Int] = [],
         pathUse: [DirectPathUse.Report] = [],
@@ -79,6 +81,8 @@ enum DirectRendezvousFetcher {
                     "origin": origin.serialized,
                     "body": DirectRendezvous.requestBody(
                         clientEndpointID: clientEndpointID,
+                        lasting: lasting,
+                        dialFaults: dialFaults,
                         listenerFaults: listenerFaults,
                         slowStoreRemovalsMs: slowStoreRemovalsMs,
                         pathUse: pathUse,

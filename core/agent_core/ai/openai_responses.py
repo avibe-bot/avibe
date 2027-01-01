@@ -1310,7 +1310,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 if terminal is not None:
                     yield terminal
             observation = request.thread_observation
-            http_handback = None
+            http_handback = handback_reason = None
             reasons = ()
             if self._gateway and observation and observation.session_id:
                 from core.agent_core.ai import responses_native
@@ -1335,7 +1335,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
 
             def full_http_sent(n: int) -> None:
                 ep = request.endpoint
-                reason = handback_reason if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
+                reason = handback_reason or ("ineligible_request" if ep.native_responses_grant else "no_admission")
                 frame = {"mode": "direct_full", "reason": reason, "input_items": input_items,
                          "client_body_bytes": n, "engine_create_bytes": None}
                 if reason == "ineligible_request" and reasons:

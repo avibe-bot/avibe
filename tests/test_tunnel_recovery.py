@@ -1652,7 +1652,8 @@ def test_failed_drain_remains_tracked_for_reconcile(monkeypatch, tmp_path) -> No
     assert active_pid not in alive
 
 
-def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize('lock_open_error', [False, True])
+def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path, lock_open_error) -> None:
     """RA-TQ-016: Failed old-connector drains are retried during monitor lifecycle reconciliation."""
 
     config, active_pid, candidate_pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
@@ -1668,6 +1669,11 @@ def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path)
         "metrics_url": "http://127.0.0.1:29001",
     }
     state["pid"] = candidate_pid
+    if lock_open_error:
+        # A dead candidate needs the shared lock. Draining can still proceed
+        # under the existing process-local fallback if open() fails.
+        remote_access._connector_lifecycle_lock_path().mkdir()
+        state['candidate'] = {'pid': 333, 'metrics_url': 'http://127.0.0.1:29003'}
     runtime.write_json(remote_access._state_path(), state)
     remote_access._pid_path().write_text(str(candidate_pid), encoding="utf-8")
     attempts = iter([False, True])
@@ -1686,6 +1692,8 @@ def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path)
     remote_access._reconcile_connector_lifecycle()
     assert remote_access._state_connector("draining") is None
     assert active_pid not in alive
+    if lock_open_error:
+        assert remote_access._state_connector('candidate') == state['candidate']
 
 
 def test_monitor_lifecycle_preserves_pending_work_after_transient_error(
@@ -2239,7 +2247,8 @@ class _StopMonitor(Exception):
     pass
 
 
-def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize('dead_candidate', [False, True])
+def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypatch, tmp_path, dead_candidate) -> None:
     _, network_up = _setup_exiting_connector(monkeypatch, tmp_path)
     interval = remote_access.QUALITY_SAMPLE_SECONDS
     clock = {"now": 1000.0}
@@ -2267,6 +2276,12 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
     try:
         remote_access.start()
         _wait_connector_exit()
+        if dead_candidate:
+            # Cleanup missed the lifecycle lock after the candidate exited.
+            child = subprocess.Popen([sys.executable, '-c', 'pass'])
+            child.wait(timeout=5)
+            remote_access._candidate_pid_path().write_text(str(child.pid), encoding='utf-8')
+            remote_access._replace_state_connector('candidate', {'pid': child.pid, 'metrics_url': 'http://127.0.0.1:29002'})
         network_up.touch()
         remote_access._quality_state_path().parent.mkdir(parents=True, exist_ok=True)
 
@@ -2283,7 +2298,7 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
 
         def record_restart(*args, **kwargs):
             result = real_start(*args, **kwargs)
-            restarts.append((result.get("ok"), result.get("started"), result.get("error")))
+            restarts.append((clock['now'], result.get("ok"), result.get("started"), result.get("error")))
             return result
 
         monkeypatch.setattr(remote_access, "_cloudflared_pid_state", observed_state)
@@ -2292,8 +2307,10 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
         with pytest.raises(_StopMonitor):
             remote_access._quality_monitor_loop(interval, remote_access._quality_state_path())
 
+        assert restarts == [(1000.0 + interval, True, True, None)]
         assert remote_access._is_cloudflared_pid(remote_access._read_pid())
-        assert restarts == [(True, True, None)]
+        assert remote_access._state_connector('candidate') is None
+        assert not remote_access._candidate_pid_path().exists()
     finally:
         remote_access.stop()
 
@@ -2573,11 +2590,14 @@ def test_ra_tq_034_orphan_candidate_reconcile_waits_for_the_lock_and_for_recover
     try:
         assert wait_for_file(report, poll=holder.poll) == "held"
         assert remote_access._reconcile_orphan_candidate_when_free() is False
+        remote_access._reconcile_connector_lifecycle()
+        assert remote_access._state_connector('candidate') == {'pid': dead.pid}
         holder.kill()
         holder.wait()
 
         monkeypatch.setattr(remote_access, "_RECOVERY_THREAD", threading.current_thread())
         assert remote_access._reconcile_orphan_candidate_when_free() is False
+        remote_access._reconcile_connector_lifecycle()
         assert remote_access._state_connector("candidate") == {"pid": dead.pid}
 
         monkeypatch.setattr(remote_access, "_RECOVERY_THREAD", None)
@@ -2587,6 +2607,69 @@ def test_ra_tq_034_orphan_candidate_reconcile_waits_for_the_lock_and_for_recover
         if holder.poll() is None:
             holder.kill()
             holder.wait()
+
+
+@pytest.mark.parametrize('case', [
+    'other', 'live', 'unknown', 'pin', 'journal', 'renewal', 'lane_unreadable',
+    'changed_pid', 'changed_url', 'changed_file', 'file_only', 'revived',
+])
+def test_ra_tq_034_tick_only_forgets_an_unowned_exited_candidate(monkeypatch, tmp_path, case):
+    from storage.lock import MigrationFileLock
+    from vibe.connection_settings import journal
+
+    config, active, pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
+    with remote_access._connector_lifecycle():
+        remote_access._start_candidate_connector(
+            config, remote_access._resolve_binary(config), 'quic', pin_attempt='comparison' if case == 'pin' else None,
+        )
+    record = remote_access._state_connector('candidate')
+    path = remote_access._candidate_pid_path()
+    monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('tick must never signal a candidate'))
+    if case in {'other', 'unknown'}:
+        monkeypatch.setattr(runtime, 'get_process_command', lambda p: 'unrelated' if case == 'other' else '')
+    elif case != 'live':
+        alive.remove(pid)
+    if case == 'journal':
+        journal.save({**journal.load(config), 'pinAttempt': {'id': 'comparison', 'boot': journal.boot, 'pins': {}, 'request': None}})
+        assert journal.owns_connector_lane()
+    elif case == 'lane_unreadable':
+        remote_access.tunnel_renewal._lane_path().mkdir()
+    elif case == 'file_only':
+        remote_access._replace_state_connector('candidate', None)
+    elif case == 'changed_file':
+        path.write_text(str(pid + 1), encoding='utf-8')
+    elif case in {'changed_pid', 'changed_url', 'revived'}:
+        # The first observation isn't authority to clear the slot under the lock.
+        if case == 'changed_pid':
+            record['pid'] += 1
+        elif case == 'changed_url':
+            record['metrics_url'] = 'http://127.0.0.1:29003'
+        lifecycle = remote_access._connector_lifecycle
+
+        def replace_before_lock(**kwargs):
+            if case == 'revived':
+                alive.add(pid)
+            remote_access._replace_state_connector('candidate', record)
+            path.write_text(str(record['pid']), encoding='utf-8')
+            return lifecycle(**kwargs)
+
+        monkeypatch.setattr(remote_access, '_connector_lifecycle', replace_before_lock)
+
+    if case == 'renewal':
+        with MigrationFileLock(remote_access.tunnel_renewal._lane_path(), timeout_seconds=0):
+            remote_access._reconcile_connector_lifecycle()
+            assert remote_access._state_connector('candidate') == record
+            assert remote_access._read_pid_file(path) == pid
+    remote_access._reconcile_connector_lifecycle()
+    assert remote_access._read_pid() == active
+    if case in {'other', 'renewal'}:
+        assert remote_access._state_connector('candidate') is None and not path.exists()
+    elif case in {'changed_file', 'file_only'}:
+        assert remote_access._state_connector('candidate') is None
+        assert remote_access._read_pid_file(path) == (pid + 1 if case == 'changed_file' else pid)
+    else:
+        assert remote_access._state_connector('candidate') == record
+        assert remote_access._read_pid_file(path) == record['pid']
 
 
 def test_ra_tq_034_candidate_cleanup_waits_out_lifecycle_contention(monkeypatch, tmp_path) -> None:

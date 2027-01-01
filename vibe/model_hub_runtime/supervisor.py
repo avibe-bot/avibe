@@ -62,9 +62,8 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
-# Off for everybody since 2027-01-01: a conversation compacted in the middle of a turn ended that turn
-# ("Native Responses request was not admitted"). Every request goes over ordinary HTTP, as in 3.3.0.
-SEND_ONLY_WHAT_IS_NEW = False
+# False takes long conversations back to ordinary HTTP for everybody, in this one place.
+SEND_ONLY_WHAT_IS_NEW = True
 
 MODEL_HUB_STARTUP_TIMEOUT_SECONDS = 30.0
 MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS = 5.0

@@ -698,3 +698,11 @@ def test_somebody_who_was_invited_does_not_fill_the_owners_list(install, monkeyp
         knock(install, monkeypatch, "member", role="member", source="email")
     assert "full=1" in sign_in(monkeypatch, install, new_browser(), "member", role="member", source="email").headers["Location"]
     assert stands(knock(install, monkeypatch))["state"] == "waiting"
+
+
+def test_a_page_that_connects_is_told_to_ask_when_home_cannot_read_who_waits(install, monkeypatch):  # noqa: F811
+    from sqlalchemy.exc import OperationalError
+
+    assert ui_server._somebody_waits() is False
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda **_: (_ for _ in ()).throw(OperationalError("select", {}, Exception("busy"))))
+    assert ui_server._somebody_waits() is True

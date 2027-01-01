@@ -54,6 +54,21 @@ def test_bridge_preserves_exact_operation_token_runtime_and_tristate(bridge, ope
     )
 
 
+def test_identifying_the_predecessor_does_not_call_the_drain_endpoint(bridge, monkeypatch, capsys):
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: INSTANCE)
+    assert cli._desktop_update_drain(args("identify")[:-1]) == 0
+    assert json.loads(capsys.readouterr().out) == {"instance": INSTANCE, **OWNER_FIELDS}
+    bridge.assert_not_called()
+
+
+def test_identifying_the_predecessor_retains_a_refusal_pin_if_the_owner_changes(bridge, monkeypatch, capsys):
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: INSTANCE)
+    monkeypatch.setattr(runtime, "desktop_update_controller_owner", Mock(side_effect=[OWNER, (202, "40.0")]))
+    assert cli._desktop_update_drain(args("identify")[:-1]) == 5
+    assert json.loads(capsys.readouterr().out) == {"instance": INSTANCE, **OWNER_FIELDS}
+    bridge.assert_not_called()
+
+
 def test_prepare_cannot_claim_grace_if_the_controller_process_changed(bridge, monkeypatch, capsys):
     owners = Mock(side_effect=[OWNER, (202, "40.0")])
     monkeypatch.setattr(runtime, "desktop_update_controller_owner", owners)
@@ -101,6 +116,21 @@ def test_actual_private_dispatch_never_builds_public_parser_or_runs_activation(b
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"instance": INSTANCE, **OWNER_FIELDS}
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("status", [Status.CONFIRMED, Status.UNCONFIRMED])
+def test_verified_windows_cut_prepares_once_and_withdraws_unconfirmed_grace(monkeypatch, status):
+    data = {"runtime_id": RUNTIME_ID, "token": TOKEN, "successor_holder": NEW, "instance": INSTANCE,
+            "issued_unix": int(time.time()), "lease_confirmed": False, "prepare_at_cut": True}
+    exchange = Mock(return_value=(status, INSTANCE))
+    monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", exchange)
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: INSTANCE)
+    result = cli._confirm_desktop_update_cut(data, RUNTIME_ID)
+    assert result == ((TOKEN, NEW, INSTANCE) if status == Status.CONFIRMED else None)
+    assert [call.args for call in exchange.call_args_list] == (
+        [("prepare", TOKEN)] if status == Status.CONFIRMED else [("prepare", TOKEN), ("abort", TOKEN)]
+    )
+    assert all(call.kwargs["instance"] == INSTANCE for call in exchange.call_args_list)
 
 
 def test_a_lost_lease_requires_fresh_admission_on_the_same_controller(monkeypatch, tmp_path):
@@ -162,13 +192,15 @@ def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced
         exchange.assert_not_called()
 
 
+@pytest.mark.parametrize("late_cut", [False, True])
 @pytest.mark.parametrize("owner", [(202, "40.0"), (101, "40.0"), OWNER])
-def test_unpublished_replacement_is_not_signalled(monkeypatch, tmp_path, owner):
+def test_unpublished_replacement_is_not_signalled(monkeypatch, tmp_path, owner, late_cut):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
     monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
     monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
-        "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": True,
+        "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": not late_cut,
+        "prepare_at_cut": late_cut,
         "successor_holder": NEW, "instance": INSTANCE, "issued_unix": int(time.time()), **OWNER_FIELDS,
     }))
     monkeypatch.setattr(internal_client, "health_identity_sync", lambda: None)
@@ -182,10 +214,13 @@ def test_unpublished_replacement_is_not_signalled(monkeypatch, tmp_path, owner):
     process = SimpleNamespace(pid=owner[0], is_running=lambda: True)
     handle = runtime._ScannedDesktopProcess(process, runtime.DesktopRuntimeProcess(owner[0], "service", "fixture"), False)
     monkeypatch.setattr(runtime, "_scan_desktop_runtime", lambda *_: [handle])
+    exchange = Mock(side_effect=AssertionError("a replacement must not be drained"))
+    monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", exchange)
     signals = Mock(side_effect=AssertionError("a prepublication replacement must never be signalled"))
     monkeypatch.setattr(runtime, "_stop_desktop_processes", signals)
     assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
     signals.assert_not_called()
+    exchange.assert_not_called()
 
 
 @pytest.mark.asyncio

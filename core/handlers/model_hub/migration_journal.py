@@ -429,7 +429,7 @@ class NativeTakeoverJournal:
                 before = {}  # He deleted that Source, so what stands in the absent project is his.
             owed = {*before.get("clean_in", ()), *copy.get("clean_in", ())}
             retained[identity] = {
-                **copy, **({"backend": copy.get("backend") or before["backend"], "clean_in": sorted(owed)} if owed else {}),
+                **copy, **({"backend": copy.get("backend") or before.get("backend"), "clean_in": sorted(owed)} if owed else {}),
             }
         receipt.save({
             "version": 1,

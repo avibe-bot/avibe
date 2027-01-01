@@ -318,6 +318,10 @@ function Read-AvibeUpdateTicketOnce($handoff, $requestData) {
     $ticket = $ticketJson | ConvertFrom-Json
     if (-not $ticket.PSObject.Properties['lease_confirmed'] -or
         $ticket.lease_confirmed -isnot [bool]) { throw 'Invalid update handoff lease flag' }
+    if ($ticket.PSObject.Properties['prepare_at_cut'] -and
+        ($ticket.prepare_at_cut -isnot [bool] -or ($ticket.prepare_at_cut -and $ticket.lease_confirmed))) {
+        throw 'Invalid update handoff timing'
+    }
     foreach ($name in @('selector', 'token', 'instance', 'runtime_id', 'home', 'python', 'runtime_root',
                         'worker_holder', 'successor_holder', 'target_version', 'target_executable')) {
         if (-not $ticket.PSObject.Properties[$name] -or
@@ -479,7 +483,7 @@ function Update-AvibeHandoff($handoff, $requestData) {
     if ($null -eq $handoff -or $handoff.Disabled) { return }
     try {
         Read-AvibeUpdateTicket $handoff $requestData
-        if ($null -eq $handoff.Ticket) { return }
+        if ($null -eq $handoff.Ticket -or $handoff.Ticket.prepare_at_cut -eq $true) { return }
         if (-not $handoff.Ticket.lease_confirmed) {
             Disable-AvibeUpdateHandoff $handoff 'identity-only ticket'
             return
@@ -700,16 +704,21 @@ function Invoke-AvibeReplacement($requestData) {
             $handoff.Successor = Start-Process -FilePath $handoff.Ticket.target_executable -ArgumentList @('--update-handoff', $quotedSelector) -PassThru
             $successorStarted = $true
             $handoff.SuccessorStarted = $true
-            if (-not $handoff.Disabled) {
+            if (-not $handoff.Disabled -and $handoff.Ticket.prepare_at_cut -ne $true) {
                 $handoff.AckUntil = $handoff.Clock.ElapsedMilliseconds + 15000
                 Wait-AvibeUpdateSuccessor $handoff $requestData
             }
-            # Identity-only tickets remain until the successor reads its pin.
+            # Unleased tickets remain until the successor reads its pin.
             # There is no worker lease to preserve or abort by waiting here.
         }
     } catch {
         $failure = $_
         Stop-AvibeUpdateHandoff $handoff
+        if (-not $installationVerified -and $null -ne $handoff -and $null -ne $handoff.Ticket -and
+            $handoff.Ticket.prepare_at_cut -eq $true) {
+            # No lease was created. Discard the unused pin before restoring.
+            try { Remove-AvibePathNoFollow $handoff.Directory } catch { }
+        }
         # Only installation failure permits restoration. A verified app remains
         # installed even if launching it or optional handoff observation fails.
         # Receipt loss itself never interrupts the existing descendant wait.

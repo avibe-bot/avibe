@@ -214,10 +214,16 @@ struct AvibeApp: App {
     private let directRendezvousSource: DirectRendezvousWebViewSource
 
     init() {
-        let source = DirectRendezvousWebViewSource()
+        let source = DirectRendezvousWebViewSource(
+            keptKeys: LaunchServices.current.liveModel ? DirectHomeKeys.shared : nil
+        )
         let services = LaunchServices.current
         let model: AppModel
         if services.liveModel {
+            var memory = DirectIrohMemory.kept(in: .shared, confirmer: DirectHomeConfirmer())
+            memory.notHome = { [weak source] selection in
+                source?.appModel?.reloadPageAfterFormerEndpoint(for: selection)
+            }
             let transport = DirectIrohTransport(
                 engine: DirectIrohBinding(),
                 fetchRendezvous: source.fetch,
@@ -225,7 +231,8 @@ struct AvibeApp: App {
                     DirectHomeKeys.shared.key(
                         for: DirectHomeBinding(accountID: selection.accountID, instanceID: selection.instanceID)
                     )
-                }
+                },
+                memory: memory
             )
             model = AppModel(
                 directTransport: transport,

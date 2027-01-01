@@ -2177,8 +2177,6 @@ export const SettingsModelsPage: React.FC<{
             setMigrationBackend(null);
           }}
           onApplied={() => {
-            setMigrationOpen(false);
-            setMigrationBackend(null);
             void refresh();
             void refreshAgentPresence();
           }}

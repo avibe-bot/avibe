@@ -13642,27 +13642,39 @@ def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, 
     observed = desktop_update_controller_instance_sync()
     check_instance(observed)
     issued = data.get("issued_unix")
-    if (observed != instance or data.get("lease_confirmed") is not True
-            or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
+    if (observed != instance or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
         _log_desktop_update_unconfirmed()
         return None
     options = {"runtime_id": runtime_id, "holder": holder, "instance": instance}
-    renewed, matched = desktop_update_handoff_sync("renew", token, **options)
-    check_instance(matched)
-    check_instance(desktop_update_controller_instance_sync())
-    if renewed == Status.CONFIRMED:
-        return None
-    if renewed == Status.REFUSED and matched == instance:
-        # A cold launch may have lost its lease. Start one fresh grace only on
-        # the original Controller, and only if it could answer the renew.
+    if data.get("lease_confirmed") is True:
+        renewed, matched = desktop_update_handoff_sync("renew", token, **options)
+        check_instance(matched)
+        check_instance(desktop_update_controller_instance_sync())
+        if renewed == Status.CONFIRMED:
+            return None
+        if renewed != Status.REFUSED or matched != instance:
+            _log_desktop_update_unconfirmed()
+            return None
+        # The existing lease disappeared. Only the original answering peer
+        # may accept a new attempt.
         token = str(uuid4())
+    elif data.get("prepare_at_cut") is not True:
+        _log_desktop_update_unconfirmed()
+        return None
+    # A verified Windows install reaches here with an identity pin, not a
+    # lease. The existing prepare bounds grace for all work admitted so far.
+    confirmed = False
+    try:
         prepared, matched = desktop_update_handoff_sync("prepare", token, **options)
         check_instance(matched)
-        if prepared == Status.CONFIRMED:
-            check_instance(desktop_update_controller_instance_sync())
-            return token, holder, instance
-        desktop_update_handoff_sync("abort", token, **options)
         check_instance(desktop_update_controller_instance_sync())
+        if prepared == Status.CONFIRMED:
+            confirmed = True
+            return token, holder, instance
+    finally:
+        if not confirmed:
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                desktop_update_handoff_sync("abort", token, **options)
     _log_desktop_update_unconfirmed()
     return None
 
@@ -14702,10 +14714,40 @@ def cmd_status():
     return 0
 
 
+_REMOTE_BINDING_REFUSED_STATUS = (
+    "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
+)
+
+
+def _connector_confirmed_stopped(result: dict) -> bool:
+    """True only when backend status explicitly confirms every tracked connector slot is stopped."""
+    return (
+        result.get("connector_presence") == "stopped"
+        and result.get("running") is False
+        and result.get("pid_state") != "unknown"
+    )
+
+
+def _connector_presence_not_stopped(result: dict) -> bool:
+    """True when backend reports a non-stopped connector presence (`running`, `unknown`, or newer/unreadable)."""
+    return "connector_presence" in result and result.get("connector_presence") != "stopped"
+
+
+def _is_refused_and_stopped(result: dict) -> bool:
+    """True only when avibe.bot refused the binding AND every tracked connector is confirmed stopped."""
+    return (
+        bool(result.get("ok"))
+        and result.get("binding_state") == "binding_rejected"
+        and _connector_confirmed_stopped(result)
+    )
+
+
 def _remote_access_result_status(result: dict) -> str:
     if not result.get("ok"):
         return "error"
-    if result.get("running"):
+    if _is_refused_and_stopped(result):
+        return _REMOTE_BINDING_REFUSED_STATUS
+    if result.get("running") or result.get("connector_presence") == "running":
         return "running"
     if result.get("paired"):
         return "bound"
@@ -14742,6 +14784,7 @@ _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudfla
 
 
 def _print_remote_status(result: dict) -> None:
+    refused = _is_refused_and_stopped(result)
     print("Remote access:")
     print(f"  Status: {_remote_access_result_status(result)}")
     public_url = result.get("public_url")
@@ -14751,9 +14794,13 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Bound: {'yes' if result.get('paired') else 'no'}")
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
-    if result.get("running") is not None:
-        if result.get("running"):
+    if not refused and result.get("running") is not None:
+        if result.get("running") or result.get("connector_presence") == "running":
             print(f"  Tunnel: {_RUNNING_TUNNEL[result.get('tunnel_connected')]}")
+        elif _connector_presence_not_stopped(result) or (
+            result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
+        ):
+            pass  # Do not claim stopped or waiting when secondary slots are unknown or unconfirmed.
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
@@ -14762,12 +14809,12 @@ def _print_remote_status(result: dict) -> None:
             print(f"  Tunnel: {stage}")
         else:
             print("  Tunnel: stopped")
-    if result.get("avibe") in _AVIBE_BEHIND:
+    if not refused and result.get("avibe") in _AVIBE_BEHIND:
         print(f"  {_AVIBE_BEHIND[result['avibe']]}")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
-    if isinstance(direct, dict):
+    if not refused and isinstance(direct, dict):
         print(f"  Direct paths: {'enabled' if direct.get('enabled') else 'disabled'}")
         print(f"  Direct state: {direct.get('state') or 'unknown'} ({direct.get('reason') or 'unknown'})")
         if direct.get("certificate_not_after"):
@@ -14777,9 +14824,12 @@ def _print_remote_status(result: dict) -> None:
         print(f"  New devices: {waiting} waiting for a yes. Answer: vibe remote allow")
     if link := result.get("login"):
         print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
-    binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
-    if binding_line:
-        print(f"  Binding: {binding_line}")
+    if refused:
+        print("  Next: vibe remote login")
+    else:
+        binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
+        if binding_line:
+            print(f"  Binding: {binding_line}")
     if result.get("error"):
         print(f"  Error: {result.get('error')}")
     if result.get("detail"):
@@ -15018,7 +15068,10 @@ def _print_remote_already_configured(result: dict) -> None:
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
-    print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
+    if result.get("running") or result.get("connector_presence") == "running":
+        print(f"Tunnel: {_RUNNING_TUNNEL[connected]}")
+    elif not _connector_presence_not_stopped(result):
+        print("Tunnel: stopped")
     if behind in _AVIBE_BEHIND:
         print(_AVIBE_BEHIND[behind])
     print("")
@@ -15201,25 +15254,6 @@ def cmd_remote_status(args):
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
     result["connector_requested"] = remote_access.connector_requested()
-    if (connected := _tunnel_connected(result)) is not None:
-        result["tunnel_connected"] = connected
-    if behind := _avibe_behind(result):
-        result["avibe"] = behind
-    if result.get("paired") and result.get("enabled") and not result.get("running"):
-        from core.cloudflared_runtime import CloudflaredRuntimeManager
-
-        if download := CloudflaredRuntimeManager().download_progress():
-            result["cloudflared_download"] = download
-    if config is not None:
-        # The direct lifecycle lives in the UI process. This one only knows
-        # the setting, so ask the owner as `remote direct status` does: one
-        # bounded local read, and this process's own answer when none comes.
-        try:
-            live_direct = remote_access.live_direct_status(config)
-        except Exception:
-            live_direct = None  # The direct block is extra; status itself must still print.
-        if live_direct is not None:
-            result["direct"] = live_direct
     try:
         binding_state = remote_rebind.read_state()[0]
     except Exception:
@@ -15235,13 +15269,35 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
+    json_mode = bool(getattr(args, "json", False))
+    refused_stopped = _is_refused_and_stopped(result)
+    if json_mode or not refused_stopped:
+        if (connected := _tunnel_connected(result)) is not None:
+            result["tunnel_connected"] = connected
+        if behind := _avibe_behind(result):
+            result["avibe"] = behind
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
+
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
+    if config is not None and (json_mode or not refused_stopped):
+        # The direct lifecycle lives in the UI process. This one only knows
+        # the setting, so ask the owner as `remote direct status` does: one
+        # bounded local read, and this process's own answer when none comes.
+        try:
+            live_direct = remote_access.live_direct_status(config)
+        except Exception:
+            live_direct = None  # The direct block is extra; status itself must still print.
+        if live_direct is not None:
+            result["direct"] = live_direct
     from vibe import remote_allow, remote_login_agent
 
     if config is not None and result.get("paired") and (waiting := remote_allow.waiting_count(config)):
         result["new_devices_waiting"] = waiting
     if link := remote_login_agent.waiting():
         result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
-    if getattr(args, "json", False):
+    if json_mode:
         from vibe import tunnel_renewal
         if tunnel_renewal.ENABLED:
             tunnel_renewal.reporting(config, result)
@@ -20266,7 +20322,7 @@ def _desktop_update_drain(argv: list[str]) -> int:
 
         if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
             return 3
-        if len(argv) not in (4, 5, 6) or argv[0] not in {"prepare", "renew", "abort"}:
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"identify", "prepare", "renew", "abort"}:
             return 3
         operation, token, expected_runtime_id, holder, *rest = argv
         instance = rest[0] if rest else None
@@ -20276,13 +20332,27 @@ def _desktop_update_drain(argv: list[str]) -> int:
                 return 3
         except ValueError:
             return 3
-        if (operation == "prepare" and rest) or (operation != "prepare" and not instance):
+        if (operation in {"identify", "prepare"} and rest) or (operation in {"renew", "abort"} and not instance):
             return 3
         if next_holder is not None and operation != "renew":
             return 3
         if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
             return 3
         from vibe import internal_client
+
+        if operation == "identify":
+            from vibe import runtime
+
+            # A descriptor alone is not proof of an owner. The same live
+            # service-lock process must bracket the read, with no mutating IPC.
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            generation = internal_client.desktop_update_controller_instance_sync()
+            if owner is None or generation is None:
+                return 5
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            # If the owner moved, keep the original pin for refusal at the
+            # cut but do not authorize a fresh grace period.
+            return 0 if runtime.desktop_update_controller_owner(expected_runtime_id) == owner else 5
 
         helper = getattr(internal_client, "desktop_update_handoff_sync", None)
         if helper is None:

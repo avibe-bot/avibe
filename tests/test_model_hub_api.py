@@ -8625,6 +8625,140 @@ def test_native_reauth_reuses_pending_flow_per_source(tmp_path):
     assert adapter.oauth_start_calls == [(source.id, "anthropic")]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["native", "native_status_failure", "hub"])
+@pytest.mark.parametrize("finish", ["ready", "unreadable", "timeout", "cancel"])
+async def test_reauth_interruption_read_is_advisory(tmp_path, monkeypatch, branch, finish):
+    """AUTH-SETUP-106, AUTH-SETUP-107, AUTH-SETUP-109: a blocked CLI home cannot own a login or the controller."""
+    from core import folder_health
+    from core.handlers.model_hub import service as hub
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    service, store, adapter = _service(tmp_path)
+    model = "claude-opus-4-6"
+    native = ModelHubSourceConfig(
+        id="src_native0001", kind="subscription", vendor="anthropic", display_name="Native",
+        protocol="anthropic", supply_channel="native_cli", billing="monthly",
+        state=ModelHubSourceStateConfig(status="standby"),
+        models=[ModelHubModelConfig(id=model, provenance="manual")],
+    )
+    store.config.sources.append(native)
+    _refresh_fixture_routes(store.config)
+    target = native
+    if branch == "hub":
+        # The protected Agent uses only the native Source, not the login being repaired.
+        target = replace(native, id="src_huboauth01", display_name="Hub", supply_channel="hub",
+                         credential_ref="cred_hub_old", models=[])
+        store.config.sources.append(target)
+    elif branch == "native_status_failure":
+        def fail_status(_flow_id):
+            raise RuntimeError("completed status unavailable")
+
+        adapter.completed_source_status = fail_status
+    loop = asyncio.get_running_loop()
+
+    def agents(backend):
+        assert asyncio.get_running_loop() is loop
+        return [("writer", model)] if backend == "claude" else []
+
+    service.named_agents_override = agents
+    flow_id = (await service.reauth_source(target.id, {"acknowledge_irreversible": True}))["flow"]["flow_id"]
+    adapter.flows[flow_id] = replace(
+        adapter.flows[flow_id], state="success", credential_ref="cred_hub_new" if branch == "hub" else None,
+    )
+    before = store.load().to_payload()
+    entered, release = asyncio.Event(), threading.Event()
+    workers = []
+    settings = tmp_path / "settings.json"
+    if finish != "unreadable":
+        settings.write_text("{}", encoding="utf-8")
+
+    read_text = type(settings).read_text
+
+    def stalled_read(path, *args, **kwargs):
+        if path == settings:
+            workers.append(threading.current_thread())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(4), "unrelated RPC could not run while the read was stalled"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(settings), "read_text", stalled_read)
+
+    def read_settings(backend, source):
+        assert (backend, source.id) == ("claude", native.id)
+        return settings.read_text(encoding="utf-8") == "{}"
+
+    async def short_read(root, operation, **kwargs):
+        return await folder_health.read_folder(root, operation, timeout=0.15, **kwargs)
+
+    service.native_source_ready = read_settings
+    if finish == "timeout":
+        monkeypatch.setattr(hub, "read_folder", short_read)
+
+    async def status():
+        try:
+            return await dispatch_model_hub_rpc(service, "oauth_status", {"flow_id": flow_id})
+        except ModelHubError as exc:
+            assert branch == "native_status_failure" and exc.code == "discovery_failed"
+            return exc.data
+
+    pending = asyncio.create_task(status())
+    retries = []
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if finish == "timeout":
+            retries = [asyncio.create_task(status()) for _ in range(4)]
+        other = dispatch_model_hub_rpc(service, "get_opencode_public_models", {})
+        assert isinstance(await asyncio.wait_for(other, 2), dict)
+        assert not pending.done() and not release.is_set()
+        assert workers[0] is not threading.current_thread() and workers[0].is_alive()
+        if finish == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert not service._mutation_lock.locked()
+        else:
+            if finish != "timeout":
+                release.set()
+            result = await asyncio.wait_for(pending, 2)
+            gap = {"backend": "claude", "model_id": model, "agents": ["writer"]}
+            assert (gap in result["interrupted_pairs"]) == (finish != "ready" or branch == "native_status_failure")
+            if branch == "native_status_failure":
+                assert store.load().sources[0].state.status == "error"
+            else:
+                assert result["flow"]["state"] == "success"
+                assert result["source"]["state"]["status"] == "standby"
+            if finish == "timeout":
+                for retry in await asyncio.wait_for(asyncio.gather(*retries), 2):
+                    assert retry["interrupted_pairs"] == result["interrupted_pairs"]
+                assert not release.is_set()
+        assert len(workers) == 1
+        if finish in {"timeout", "cancel"}:
+            assert workers[0].is_alive()
+        snapshot = store.load().to_payload()
+    finally:
+        release.set()
+        await asyncio.gather(pending, *retries, return_exceptions=True)
+        if workers and workers[0] is not threading.current_thread():
+            await asyncio.to_thread(workers[0].join, 2)
+            assert not workers[0].is_alive()
+    assert store.load().to_payload() == snapshot
+    if finish == "timeout" and branch != "native_status_failure":
+        assert (await status())["interrupted_pairs"] == result["interrupted_pairs"]
+        assert len(workers) == 1
+    if finish == "cancel":
+        assert snapshot == before
+        assert not service.oauth_flows.binding(flow_id).completed
+        assert not adapter.revoked
+        # Only another explicit poll can consume the still-owned receipt.
+        if branch == "native_status_failure":
+            del adapter.completed_source_status
+        retried = await status()
+        assert retried["flow"]["state"] == "success"
+        assert service.oauth_flows.binding(flow_id).completed
+        assert adapter.revoked == (["cred_hub_old"] if branch == "hub" else [])
+
+
 def test_native_reauth_post_login_discovery_failure_reports_honest_gaps(tmp_path):
     service, store, adapter = _service(tmp_path)
     source = ModelHubSourceConfig(

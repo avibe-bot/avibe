@@ -1031,10 +1031,10 @@ async def test_stalled_models_scan_does_not_hold_another_folders_chat(
     monkeypatch.setattr(Path, "open", park)
 
     async def scan():
-        # Named, never left out: a row with a config blocker holds back the switch of its backend.
-        rows = (await dispatch_model_hub_rpc(service, "migration_scan", {}))["items"]
-        [lost] = [row for row in rows if str(settings) in row["source_paths"]]
-        assert lost["config_blocker"] and lost["proposed_action"] != "import"
+        # Named, never left out; and it holds nothing up.
+        found = await dispatch_model_hub_rpc(service, "migration_scan", {})
+        [lost] = [row for row in found["items"] if str(settings) in row["source_paths"]]
+        assert not lost["config_blocker"] and lost["proposed_action"] != "import" and found["silent_projects"] == ["project"]
 
     first = asyncio.create_task(scan())
     try:
@@ -5216,9 +5216,9 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
     assert requests.claim(run.id) is not None
     try:
         if case == 'person_waiting':
+            opened_at = time.monotonic()
             steer, attempt = harness.open_steer('quick question', cut_turn, harness.controller.started[0])
             harness.accept_steer(steer, attempt, cut_turn)
-            accepted_at = time.monotonic()
         if case == "watch_unavailable":
 
             async def no_watch(meta, **_kwargs):
@@ -5346,7 +5346,7 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             assert (stored["status"], stored["result_text"]) == ("succeeded", "步骤三完成")
         elif case == 'person_waiting':
             assert watch_id and f'now as Watch {watch_id}' in body
-            assert 4.9 <= time.monotonic() - accepted_at < 9
+            assert 4.9 <= time.monotonic() - opened_at < 9
             assert str(harness.provider.requests[0].messages).count('quick question') == 1
             assert suite.jobs.status(job_id).state == 'running'
         elif case == "window_passed":
@@ -7689,7 +7689,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                     clock.advance(0.5)
                 else:
                     clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
-                await asyncio.sleep(0.02)  # dispatch due timers and the peer close
+                # The first cut always comes here. A loaded machine needs longer than a moment to bring it.
+                await asyncio.sleep(0.02 if cancelled else 2)
                 if shape == 'always_400' or (shape in routes and prefix == thinker):
                     clock.advance(100)
                 else:

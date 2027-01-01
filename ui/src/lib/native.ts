@@ -20,6 +20,7 @@ export type NativeCapability =
   | 'localNotificationSettings'
   | 'localNotifications'
   | 'lockScreenProgress'
+  | 'network'
   | 'notifications'
   | 'pageDiagnostics'
   | 'push'

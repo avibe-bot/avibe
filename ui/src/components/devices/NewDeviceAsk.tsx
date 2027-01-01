@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
-import { devicesApi } from './api';
+import { devicesApi, DevicesApiError } from './api';
 import { deviceName } from './format';
 import { KnockCard, KnockPlace, NO_ANSWER_MS, type KnockAnswer } from './NewDevice';
 import { knockTitle } from './rules';
@@ -13,6 +13,10 @@ import type { Device } from './types';
 
 /** How long 「已确认。」 stands before the card leaves by itself. What was refused stays until it is read. */
 const LET_IN_STANDS_MS = 2_600;
+/** Who waits could not be read: asked again until it can, for nobody else says it a second time. A refusal is an answer. */
+const READ_AGAIN_MS = 3_000;
+const READ_AGAIN_LATER_MS = 60_000;
+const mayPass = (error: unknown) => !(error instanceof DevicesApiError) || error.status === 429 || error.status >= 500;
 
 export function NewDeviceAsk() {
   const { t } = useTranslation();
@@ -23,20 +27,31 @@ export function NewDeviceAsk() {
   // Put away here; it still waits in 设置 › 设备.
   const [putAway, setPutAway] = useState<readonly string[]>([]);
   const read = useRef(0);
+  // The pause after an answer that did not come. It grows until one comes, or there is a new reason to ask.
+  const [unread, setUnread] = useState<{ pause: number } | null>(null);
 
-  const load = useCallback(() => {
+  const load = useCallback((pause = READ_AGAIN_MS) => {
     const mine = ++read.current;
-    // Unanswered, the next word of the stream, or the next look at the page, asks again.
-    devicesApi.waiting().then((next) => { if (mine === read.current) setWaiting(next); }, () => undefined);
+    devicesApi.waiting().then(
+      (next) => { if (mine === read.current) { setWaiting(next); setUnread(null); } },
+      (error) => { if (mine === read.current) setUnread(mayPass(error) ? { pause } : null); },
+    );
   }, []);
+  useEffect(() => {
+    if (!unread) return undefined;
+    // Out of sight it rests: the look at the page asks again.
+    const timer = window.setTimeout(() => { if (document.visibilityState === 'visible') load(Math.min(unread.pause * 2, READ_AGAIN_LATER_MS)); }, unread.pause);
+    return () => window.clearTimeout(timer);
+  }, [load, unread]);
 
   useEffect(() => {
-    const again = () => { if (document.visibilityState === 'visible') load(); };
+    const said = () => { setUnread(null); load(); };
+    const again = () => { if (document.visibilityState === 'visible') said(); };
     load();
-    window.addEventListener(DEVICES_WAITING_EVENT, load);
+    window.addEventListener(DEVICES_WAITING_EVENT, said);
     document.addEventListener('visibilitychange', again);
     return () => {
-      window.removeEventListener(DEVICES_WAITING_EVENT, load);
+      window.removeEventListener(DEVICES_WAITING_EVENT, said);
       document.removeEventListener('visibilitychange', again);
     };
   }, [load]);

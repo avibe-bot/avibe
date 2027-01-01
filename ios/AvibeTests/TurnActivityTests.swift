@@ -82,7 +82,13 @@ final class TurnActivityTests: XCTestCase {
         await start(owner)
         let card = try XCTUnwrap(cards.first)
         XCTAssertEqual(card.attributes.agentName, "首席安全官")
-        XCTAssertEqual(card.attributes.sessionTitle, "依赖审计 · avault 🔒")
+        // Chat titles never enter new Live Activity cards, locked or unlocked.
+        XCTAssertNil(card.attributes.sessionTitle)
+        // A card encoded by an older App carrying sessionTitle still decodes cleanly.
+        let legacyJSON = #"{"agentName":"首席安全官","sessionTitle":"依赖审计 · avault 🔒","accountID":"a","instanceOrigin":"https://one.example","sessionID":"s","turnID":"t"}"#
+        let decodedLegacy = try JSONDecoder().decode(TurnActivityAttributes.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.agentName, "首席安全官")
+        XCTAssertEqual(decodedLegacy.sessionTitle, "依赖审计 · avault 🔒")
         let put = try XCTUnwrap(calls.first { $0.0 == "PUT" }?.2)
         XCTAssertEqual(Set(put.keys), ["session_id", "turn_id", "push_registration_id", "activity_token", "requested_at"])
         XCTAssertEqual(put["activity_token"] as? String, "0102ff")
@@ -1602,12 +1608,16 @@ final class TurnActivityTests: XCTestCase {
         ]
         var activityStatusByID: [String: String] = [:]
         var failStatusGet = false
+        var statusGetOverrideStatus: Int?
         let clock = SendableClock()
         let multi = shippedCoordinator(available: true, now: { clock.now }, response: { _, method, path, _ in
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": activeTurn], redirected: false) }
             if method == "PUT" { return .init(status: 200, json: ["activity": activeTurn.merging(["status": "tracking"]) { _, n in n }], redirected: false) }
             if method == "GET" {
                 if failStatusGet { throw VoiceCaptureInstanceClient.Failure.offline }
+                if let overrideStatus = statusGetOverrideStatus {
+                    return .init(status: overrideStatus, json: nil, redirected: false)
+                }
                 let id = String(path.split(separator: "/").last ?? "")
                 let status = activityStatusByID[id] ?? "tracking"
                 return .init(status: 200, json: ["activity": activeTurn.merging(["status": status]) { _, n in n }], redirected: false)
@@ -1643,11 +1653,48 @@ final class TurnActivityTests: XCTestCase {
         await multi.willDeactivate(registrationID: "registration-1")?.value
         XCTAssertEqual(cards.count, 1)
 
-        // 1c. Offline / failed GET when card is missing -> NO suppression ("a card too many is the smaller harm").
-        failStatusGet = true
+        // 1c. Offline / no-answer GET when card is missing (thrown error, WebKit status 0,
+        //     sleeping-Mac 530, or expired-session 401) -> NO suppression AND keeps the row
+        //     in the ledger so a later online reconcile retries the swipe check; starting
+        //     another partner while that row is retained never sends `DELETE replaced` for it.
+        let retryID = try XCTUnwrap(cards.last?.id)
         cards.removeAll()
+        failStatusGet = true
         await multi.reconcile(target: target)
         failStatusGet = false
+        for nonAnswerStatus in [0, 530, 401] {
+            statusGetOverrideStatus = nonAnswerStatus
+            calls.removeAll()
+            await multi.reconcile(target: target)
+            XCTAssertTrue(calls.contains { $0.0 == "GET" && $0.1.hasSuffix("/" + retryID) })
+        }
+        // Starting Partner B while Partner A's swipe-check row is retained must NOT send `DELETE replaced` for A.
+        activeTurn["turn_id"] = "partner:ses_b"
+        await multi.observe(.init(sessionID: "ses_b", agentName: "B", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        calls.removeAll()
+        await multi.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertFalse(calls.contains { $0.0 == "DELETE" && $0.1.hasSuffix("/" + retryID) })
+        await multi.endAll(reason: "replaced")
+        // Re-create Partner A and verify status 0 + 530 -> next online `tracking` suppresses!
+        activeTurn["turn_id"] = "partner:ses_a"
+        await multi.observe(.init(sessionID: "ses_a", agentName: "A", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        statusGetOverrideStatus = nil
+        await multi.willDeactivate(registrationID: "registration-1")?.value
+        let statusRetryID = try XCTUnwrap(cards.last?.id)
+        cards.removeAll()
+        for nonAnswerStatus in [0, 530] {
+            statusGetOverrideStatus = nonAnswerStatus
+            await multi.reconcile(target: target)
+        }
+        statusGetOverrideStatus = nil
+        activityStatusByID[statusRetryID] = "tracking"
+        calls.removeAll()
+        await multi.reconcile(target: target)
+        XCTAssertTrue(calls.contains { $0.0 == "GET" && $0.1.hasSuffix("/" + statusRetryID) })
+        XCTAssertTrue(calls.contains { $0.0 == "DELETE" && $0.1.hasSuffix("/" + statusRetryID) && $0.2?["reason"] as? String == "dismissed" })
+        // Suppressed for 1 hour after the retried check answered `tracking`.
+        XCTAssertNil(multi.willDeactivate(registrationID: "registration-1"))
+        clock.advance(3601)
         await multi.willDeactivate(registrationID: "registration-1")?.value
         XCTAssertEqual(cards.count, 1)
 
