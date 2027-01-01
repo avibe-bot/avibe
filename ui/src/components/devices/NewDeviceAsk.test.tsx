@@ -128,19 +128,30 @@ describe('the question about a new device, on whatever page is open', () => {
   });
 
   it('takes no answer from a finger that was already on its way, for the next device neither', async () => {
+    // The clock stands still between the steps: on a busy machine finding the button alone may take longer than the card waits.
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const press = () => fireEvent.click(screen.getByRole('button', { name: '是我' }));
     list = [knock('a'), knock('b')];
     render(<NewDeviceAsk />);
-    fireEvent.click(await screen.findByRole('button', { name: '是我' }));
+    await pass(0);
+    press();
+    await pass(NO_ANSWER_MS - 1);
+    press();
     expect(api.answerWaiting).not.toHaveBeenCalled();
-    await settled();
+    await pass(1);
     list = [knock('b')];  // Answered elsewhere: the next one stands in the same place.
     act(() => announceDevicesWaiting());
-    await screen.findByText('Safari b');
-    fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    await pass(0);
+    expect(screen.getByText('Safari b')).toBeTruthy();
+    press();
+    await pass(NO_ANSWER_MS - 1);
+    press();
     expect(api.answerWaiting).not.toHaveBeenCalled();
-    await settled();
-    fireEvent.click(screen.getByRole('button', { name: '是我' }));
-    await waitFor(() => expect(api.answerWaiting).toHaveBeenCalledWith('b', true));
+    await pass(1);
+    press();
+    expect(api.answerWaiting).toHaveBeenCalledExactlyOnceWith('b', true);
+    await pass(0);
   });
 
   it('says aloud that it is here and what became of it, and takes no focus', async () => {
