@@ -206,6 +206,43 @@ def test_the_folder_is_kept_only_when_a_message_went_out_to_a_conversation_in_it
     assert json.loads(_row(engine)["metadata_json"]) == {"other": 1, **expected}
 
 
+def test_the_note_of_the_folder_survives_the_title_and_comes_back_when_it_is_gone(engine, session, tmp_path):  # noqa: F811
+    """At the end of the first Turn the program's title is written beside it, without a lock."""
+    from sqlalchemy import event
+
+    from core.session_titles import persist_and_publish_session_title
+    from storage.db import get_cached_sqlite_engine
+
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
+            agent_backend="claude", native_session_id=NATIVE, title=None, metadata_json='{"other": 1}'))
+    agent, request = _agent(tmp_path), _request()
+    agent.holds_native = lambda native: True
+    mark_backend_dispatch_attempted(request.context)
+    noted = []
+
+    def between(_conn, _cursor, statement, *_rest):
+        if statement.startswith("UPDATE agent_sessions SET title") and not noted:
+            noted.append(True)
+            asyncio.run(agent.remember_native_store(request))
+
+    store = {rows.NATIVE_STORE_METADATA_KEY: {"native": NATIVE, "store": rows.native_store_identity(tmp_path)}}
+    titles = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+    event.listen(titles, "before_cursor_execute", between)
+    try:
+        assert persist_and_publish_session_title(agent_session_id=SESSION, backend="claude", native_session_id=NATIVE, title="Blue")
+    finally:
+        event.remove(titles, "before_cursor_execute", between)
+    row = _row(engine)
+    left = json.loads(row["metadata_json"])
+    assert noted and row["title"] == "Blue" and left["title_source"] == "backend" and left.items() >= {"other": 1, **store}.items()
+
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(metadata_json='{"other": 1}'))
+    asyncio.run(agent.remember_native_store(request))
+    assert json.loads(_row(engine)["metadata_json"]) == {"other": 1, **store}
+
+
 def test_claude_code_is_asked_for_the_transcript_itself(tmp_path, monkeypatch):
     """Its start does not say that it opened the conversation, so the file does."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
