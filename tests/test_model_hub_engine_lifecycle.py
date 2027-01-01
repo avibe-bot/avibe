@@ -1273,6 +1273,77 @@ def test_only_a_persons_press_leads_out_of_a_locked_engine(tmp_path, monkeypatch
     assert not value["quarantine"] and not value["interrupted"] and owner.status()["state"] != "blocked"
 
 
+class _Gone(BaseException):
+    """Avibe itself is gone. Nobody lives to write anything down."""
+
+
+@pytest.mark.parametrize("settled", [True, False])
+@pytest.mark.parametrize("harm", ["takes Avibe down", "takes Avibe down in its test", "does not come up", "fails its test"])
+def test_an_engine_that_was_given_up_is_tried_again_ever_more_rarely(tmp_path, monkeypatch, settled, harm):
+    """One that only fails is tried every hour without an end. One that stops everybody's work gets three more, then one a day."""
+    from types import SimpleNamespace
+
+    from core.process_isolation import fingerprint_process_marker, new_process_identity_marker
+    from vibe.model_hub_runtime import lifecycle
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    first, supervisor, _adapter_, only = _locked(tmp_path, monkeypatch, settled)
+    down, tested = "down" in harm, "test" in harm
+
+    def comes_up(generation=None):
+        if tested and down:  # What the real test writes down before it starts one.
+            first.journal.save({**first.journal.load(), "preflight": {
+                "root": str(first.manager.runtime_dir.resolve() / "engine-preflight-1"), "generation": generation.document(),
+                "fingerprint": fingerprint_process_marker(new_process_identity_marker()),
+            }})
+        raise _Gone() if down else EngineUnavailableError("models.engine.health_failed")
+
+    def avibe():
+        owner = lifecycle.EngineLifecycle(first.manager, supervisor)
+        monkeypatch.setattr(owner, "_recover_preflight", lambda value: value.update(preflight=None))
+        monkeypatch.setattr(owner, "preflight", comes_up if tested else lambda _generation: None)
+        owner.recover()
+        return owner
+
+    if not tested:
+        start = supervisor.ensure_running
+
+        def ensure_running():
+            if not supervisor.lifecycle.starting:
+                return start()
+            return comes_up()
+
+        monkeypatch.setattr(supervisor, "ensure_running", ensure_running)
+    owner, waits = avibe(), []
+    if not down:  # It was given up for a start that was cut off. Here it only ever failed by itself.
+        value = owner.journal.load()
+        value["quarantine"] = {only["asset_release_tag"]: "EngineUnavailableError"}
+        value["interrupted"] = {}
+        owner.journal.save(value)
+        owner = avibe()
+    for _ in range(7):
+        due = owner.next_try()
+        assert due.cut_off is down and due.when_quiet is (down and len(waits) >= 3)
+        waits.append(round(due.at - clock[0]))
+        owner = avibe()  # He restarts Avibe meanwhile. It brings nothing nearer.
+        assert owner.next_try() == due
+        clock[0] = due.at
+        owner.retry_required()
+        try:
+            generation = lifecycle.EngineGeneration.read(only, owner.manager.runtime_dir)
+            owner.activate(generation)
+            owner.ensure_running()
+        except _Gone:
+            owner = avibe()
+        except EngineUnavailableError:
+            pass
+        assert owner.journal.load()["blocked"] in lifecycle.LOCKED
+        assert supervisor.running is None
+    assert waits == ([300, 1200, 3600] + [86400] * 4 if down else [300, 600, 1200, 2400] + [3600] * 3)
+
+
 @pytest.mark.parametrize("record", ["not locked", "unreadable"])
 def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
     """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""
