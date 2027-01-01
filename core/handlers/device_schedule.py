@@ -25,6 +25,7 @@ from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, PairedSourceLocked, at_field, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
+from storage.browser_account_links import BROWSER_DEVICE_ID_PREFIX
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
 from storage.device_legacy_provider import serving_errors, serving_resolver
@@ -74,10 +75,12 @@ def acting_subject(caller, owner):
     return caller.subject if caller.is_remote else owner.subject
 
 
-def _local_links(db, instance, binding, pairing, now, *, subject=None):
+def _local_links(db, instance, binding, pairing, now, *, subject=None, browsers=False):
+    """The linked phones, or the linked browsers: a browser sets no alarm and syncs no Health, so it never counts as a phone."""
     c = links.links.c
+    browser = c.device_id.startswith(BROWSER_DEVICE_ID_PREFIX, autoescape=True)
     scope = ((c.instance_id == instance) & (c.binding == binding) & (c.pairing_epoch == pairing)
-             & c.credential_hash.is_not(None))
+             & c.credential_hash.is_not(None) & (browser if browsers else ~browser))
     if subject is not None:
         scope &= c.subject == subject
     return [r for r in links.read_links(db, scope, now) if r['link_state'] in ('usable', 'indeterminate')]

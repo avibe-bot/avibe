@@ -40,6 +40,7 @@ def test_devices_skill_is_listed_for_every_backend_and_routes_later_work_to_harn
         prompt = build_system_prompt_injection(backend=backend, context=context, skills_cwd=project)
         line = next(row for row in prompt.splitlines() if row.startswith("- use-devices: "))
         assert "alarms, reminders, health data" in line and "use-avibe-harness" in line, backend
+        assert "a tab open in the user's own Chrome" in line, "nothing else tells an Agent that it can ask for one"
         assert "use-system-schedule" not in prompt and "use-mobile-health" not in prompt, backend
 
     loaded = load_skill("use-devices", project)
@@ -62,7 +63,7 @@ def test_devices_skill_commands_parse_and_stay_thin():
             continue
         assert parser.parse_args(shlex.split(command)[1:]).command == "device"
     for capability in re.findall(r"`vibe device (\w+) --help`", text):
-        assert capability in {"alarm", "reminder", "health"}
+        assert capability in {"alarm", "reminder", "health", "tab"}
     # The rules only the Skill carries: a later trim must not drop them.
     for rule in ("`device_required`", "Harness Task", "Read only what the", "`use-avibe-harness`", "computer-use"):
         assert rule in text, rule

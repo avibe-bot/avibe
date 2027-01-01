@@ -157,15 +157,13 @@ def test_invalid_scope_pauses_without_certifying_a_close(damage):
     assert device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
 
 
-def test_shipped_release_rejects_first_enable_and_never_starts_browser_publishers(monkeypatch):
+def test_shipped_release_offers_the_switch_and_starts_no_publisher_before_the_owner_turns_it_on(monkeypatch):
     from vibe import browser_channel_identity, browser_loopback, remote_access
     from vibe.ui_browser_account_channel import EXTENSION_ORIGINS_ENV
 
     monkeypatch.setattr(setting, "release_ready", _SHIPPED_RELEASE_READY)
     client = ui_server.app.test_client()
-    assert not client.get(SETTING).get_json()["can_enable"]
-    refused = client.put(SETTING, json={"enabled": True}, headers=csrf_headers(client))
-    assert refused.status_code == 409 and refused.get_json()["code"] == "browser_channel_release_not_ready"
+    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": True}
     assert lifecycle.read() is None
 
     registered, listeners = [], []

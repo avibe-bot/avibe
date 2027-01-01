@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 
 from core import device_channel_release
-from core.handlers import browser_account_channel as channel, devices
+from core.handlers import browser_account_channel as channel, device_discovery, device_schedule, devices
 from core.handlers.browser_channel import AccountGrant
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_guard, known_devices
@@ -22,6 +22,7 @@ from tests.test_browser_channel_identity import account_socket as account_socket
 from tests.test_browser_channel_identity import synthetic_custody as synthetic_custody
 from tests.test_known_devices import rows
 from vibe import browser_channel_identity as identity, remote_access
+from vibe.authorization import AuthorizationContext, instance_owner_context
 
 DAY = 86400
 
@@ -323,3 +324,39 @@ def test_over_the_wire_it_reads_that_it_waits_and_the_open_pages_hear_of_it(acco
     with get_cached_sqlite_engine().begin() as conn:
         assert device_guard.answer(conn, binding=binding, key=rows(known)[0]["key"], yes=True, by="host", device=None, now=int(time.time()), actor="host", actor_subject=None) == "yes"
     assert comes() == {"type": "ready"} and told == ["pages", "notice"]
+
+
+def _browsers_shown(monkeypatch, authority):
+    """What `vibe device list` names beside this computer."""
+    monkeypatch.setattr(device_discovery, "_host", lambda: {"id": "host"})
+    return [each for each in devices.list_devices(device_schedule.Invocation(None, authority))["devices"] if each["id"] != "host"]
+
+
+def test_an_agent_finds_the_browser_its_caller_may_ask(world, monkeypatch):
+    """Without its ID nobody can ask for a tab, and only this list says it."""
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    instance, binding, pairing = devices._scope(devices.V2Config.load())
+    mine = AuthorizationContext(instance_role="member", subject="linked-account", instance_id=instance, is_remote=True)
+    world.turn()
+    chrome = world.link()
+    assert world.comes(chrome) == "new_device_waits" and not _browsers_shown(monkeypatch, mine), "one that waits cannot be asked"
+    world.answer(True)
+    device = world.comes(chrome).admission.link.device_id
+    row = {"id": device, "kind": "browser", "name": "Browser extension", "linked": True, "reach": "live", "capabilities": {"tab": "ready"}}
+    assert _browsers_shown(monkeypatch, mine) == [row]
+    # A member's browser is nobody else's to ask, the owner's included: the request would be refused.
+    assert not _browsers_shown(monkeypatch, replace(mine, subject="somebody-else")) and not _browsers_shown(monkeypatch, instance_owner_context())
+    with get_cached_sqlite_engine().begin() as conn:
+        assert device_schedule._local_links(conn, instance, binding, pairing, int(time.time())) == [], "it is no phone"
+        conn.execute(registry.links.update().values(last_seen=int(time.time()) - 130))
+    assert _browsers_shown(monkeypatch, mine) == [{**row, "reach": "none"}], "Chrome is closed"
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: False)
+    assert not _browsers_shown(monkeypatch, mine)
+
+
+def test_an_agent_on_this_computer_finds_the_owners_browser(world, monkeypatch):
+    instance = devices._scope(devices.V2Config.load())[0]
+    monkeypatch.setattr(devices, "live_owner", lambda _: {"id": instance, "owner_subject": "linked-account"})
+    monkeypatch.setattr(device_discovery, "configured_browser_account_channel", lambda: True)
+    device = world.comes(world.link()).admission.link.device_id
+    assert [each["id"] for each in _browsers_shown(monkeypatch, instance_owner_context())] == [device]
