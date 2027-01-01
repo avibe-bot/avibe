@@ -232,7 +232,6 @@ def launch(serving, monkeypatch):
     if os.name != 'posix':
         pytest.skip('POSIX child pipes')
     monkeypatch.setattr(connector_policy, 'platform', 'darwin')
-    monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .4)
     monkeypatch.setenv('UNRELATED_PARENT_VALUE', 'not-for-the-connector')
     serving.config.remote_access.vibe_cloud.tunnel_token = 'synthetic-child-only'
     serving.config.remote_access.vibe_cloud.edge_ip_version = '4'
@@ -325,6 +324,21 @@ def launch(serving, monkeypatch):
             os.fstat(fd)
 
 
+def test_handover_uses_one_fifteen_second_budget_for_both_reads(serving, launch, monkeypatch):
+    deadlines = []
+    receive = connector_policy._receive
+
+    def observe(fd, deadline):
+        deadlines.append(deadline)
+        return receive(fd, deadline)
+
+    monkeypatch.setattr(connector_policy, '_receive', observe)
+    before = connector_policy.time.monotonic()
+    remote._start_candidate_connector(serving.config, str(serving.binary), 'http2')
+    assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+    assert before + 15 <= deadlines[0] <= connector_policy.time.monotonic() + 15
+
+
 @pytest.mark.parametrize('reply', [b'A', b'U'])
 def test_managed_start_reports_the_same_process_even_after_a_local_refusal(serving, launch, reply, monkeypatch):
     remote._pid_path().unlink()
@@ -344,7 +358,8 @@ def test_managed_start_reports_the_same_process_even_after_a_local_refusal(servi
 
 @pytest.mark.parametrize('reply,defect', [(b'U', None), (b'', None), (b'?', None), (b'AA', None),
                                          (b'A', 'image'), (b'A', 'birth'), (b'A', 'exited'), (b'A', None)])
-def test_managed_candidate_gate_and_failed_handover(serving, launch, reply, defect):
+def test_managed_candidate_gate_and_failed_handover(serving, launch, reply, defect, monkeypatch):
+    monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .4)
     launch.reply, launch.defect = reply, defect
     before = remote._read_state()
     if reply == b'A' and not defect:
@@ -396,6 +411,7 @@ def test_candidate_never_weakens_the_active_launch_or_strands_an_unprotected_hos
 
 @pytest.mark.parametrize('issue', ['timeout', 'lost_exec', 'gone', 'pid_write', 'slot_write', 'image_change', 'pid_change'])
 def test_failed_launch_does_not_lose_the_parent_or_a_different_pid(serving, launch, monkeypatch, issue):
+    monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .4)
     launch.defect = issue
     before = remote._read_state()
 

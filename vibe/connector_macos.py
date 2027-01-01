@@ -45,7 +45,8 @@ SANDBOX_FILTER_NONE: int = 0
 PARAM_STOCK_EXEC: str = "STOCK_EXEC"
 
 # Fixed production SBPL profile:
-# - System resolver only (/private/var/run/mDNSResponder); no port 53, 853, or 443.
+# - Discovery uses the system resolver, direct DNS (including local resolvers)
+#   and a DNS-over-TLS fallback. These are port grants, not peer restrictions.
 # - No writable directory; file writes limited strictly to /dev/null.
 # - Only STOCK_EXEC (passed out-of-band as a parameter) may be executed.
 # - Loopback 7844 TCP/UDP denied after global 7844 allow; UI loopback TCP allow
@@ -75,13 +76,15 @@ PROFILE_TEMPLATE: str = (
     "(deny job-creation)\n"
     '(allow network-outbound (control-name "com.apple.netsrc"))\n'
     '(allow network-outbound (literal "/private/var/run/mDNSResponder"))\n'
+    '(allow network-outbound (remote udp "*:53") (remote tcp "*:53"))\n'
+    '(allow network-outbound (remote tcp "*:853"))\n'
+    '(deny network-outbound (remote tcp "localhost:853"))\n'
     '(allow network-outbound (remote tcp "*:7844") (remote udp "*:7844"))\n'
     '(deny network-outbound (remote tcp "localhost:7844") (remote udp "localhost:7844"))\n'
     '(allow network-outbound (remote tcp "localhost:{ui_port}"))\n'
-    # With an explicit source address, DialEdge binds port zero before connect.
-    # No corresponding TCP listener or destination permission.
-    '(allow network-bind (local tcp "*:0"))\n'
-    '(allow network-bind (local tcp "localhost:{metrics_port}"))\n'
+    # DialEdge binds an ephemeral source on a selected interface. Seatbelt
+    # rejects port zero, so this also permits fixed binds, not other listeners.
+    '(allow network-bind (local tcp "*:*"))\n'
     '(allow network-inbound (local tcp "localhost:{metrics_port}"))\n'
     '(allow network-bind (local udp "*:*"))\n'
     '(allow network-inbound (local udp "*:*"))\n'

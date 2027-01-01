@@ -126,24 +126,27 @@ def test_profile_contract_and_ui_7844_ordering():
     assert "WORK_DIR" not in profile_std
     assert "process-fork" not in profile_std
     assert ":443" not in profile_std
-    assert ":53" not in profile_std
-    assert ":853" not in profile_std
-    # RA-TQ-029: a pinned outbound HTTP/2 dial binds its source to port 0.
-    # This is a byte contract; the OS must separately prove the port semantics.
+    # RA-TQ-029: a source-bound dial needs bind (including ephemeral TCP).
+    # Binding is not listening. Native parsing and dials need a separate Mac run.
     assert [line for line in profile_std.splitlines() if '(local tcp ' in line] == [
-        '(allow network-bind (local tcp "*:0"))',
-        '(allow network-bind (local tcp "localhost:51234"))',
+        '(allow network-bind (local tcp "*:*"))',
         '(allow network-inbound (local tcp "localhost:51234"))',
+    ]
+    assert [line for line in profile_std.splitlines() if '(remote ' in line] == [
+        '(allow network-outbound (remote udp "*:53") (remote tcp "*:53"))',
+        '(allow network-outbound (remote tcp "*:853"))',
+        '(deny network-outbound (remote tcp "localhost:853"))',
+        '(allow network-outbound (remote tcp "*:7844") (remote udp "*:7844"))',
+        '(deny network-outbound (remote tcp "localhost:7844") (remote udp "localhost:7844"))',
+        '(allow network-outbound (remote tcp "localhost:8765"))',
     ]
     assert '(allow network-outbound (literal "/private/var/run/mDNSResponder"))' in profile_std
 
-    # Verify last-match-wins ordering including UI on 7844 (loopback TCP allowed, UDP remains denied).
-    profile_7844 = connector_macos.render_profile(7844, 51234).decode("ascii")
-    allow_7844 = '(allow network-outbound (remote tcp "*:7844") (remote udp "*:7844"))'
-    deny_lo_7844 = '(deny network-outbound (remote tcp "localhost:7844") (remote udp "localhost:7844"))'
-    allow_ui_7844 = '(allow network-outbound (remote tcp "localhost:7844"))'
-    assert profile_7844.index(allow_7844) < profile_7844.index(deny_lo_7844) < profile_7844.index(allow_ui_7844)
-    assert '(allow network-outbound (remote udp "localhost:7844"))' not in profile_7844
+    for port in (53, 853, 7844):
+        rules = connector_macos.render_profile(port, 51234).decode('ascii').splitlines()
+        assert [line for line in rules if '(remote ' in line][-1] == (
+            f'(allow network-outbound (remote tcp "localhost:{port}"))'
+        )
 
     with pytest.raises(ValueError):
         connector_macos.render_profile(8765, 8765)
@@ -265,7 +268,9 @@ def test_run_applied_sets_cloexec_and_chdir_before_policy_then_execv(tmp_path, m
         assert flags == 0
         assert params == [b"STOCK_EXEC", os.fsencode(str(stock)), None]
         assert b'(allow network-outbound (remote tcp "localhost:8765"))' in profile
-        assert b'(allow network-bind (local tcp "localhost:51234"))' in profile
+        assert b'(allow network-inbound (local tcp "localhost:51234"))' in profile
+        assert b'(allow network-outbound (remote udp "*:53") (remote tcp "*:53"))' in profile
+        assert b'(allow network-outbound (remote tcp "*:853"))' in profile
 
         assert exec_calls == [
             (

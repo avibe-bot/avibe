@@ -20,7 +20,7 @@ from vibe import runtime
 
 
 VERSION = 1
-_HANDOVER_SECONDS = 5.0
+_HANDOVER_SECONDS = 15.0
 
 
 class HandoverFailed(RuntimeError):
@@ -121,9 +121,10 @@ def spawn_macos(
             args = [sys.executable, '-I', '-S', '-B', str(Path(__file__).with_name('connector_macos.py')),
                     str(reply), str(gate), str(ui_port), *command]
 
+            deadline = time.monotonic() + _HANDOVER_SECONDS
+
             def hand_over(process):
                 child.close()
-                deadline = time.monotonic() + _HANDOVER_SECONDS
                 answer = _receive(result, deadline)
                 if answer != b'A' and (require_policy or answer != b'U'):
                     raise RuntimeError
