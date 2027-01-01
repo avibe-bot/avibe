@@ -10894,17 +10894,14 @@
       },
       "passkey": {
         "title": "通行密钥",
-        "none": "未创建",
-        "count_one": "{{count}} 把",
-        "count_other": "{{count}} 把",
-        "lead": "常用设备不在身边、也不在电脑旁时，在新设备上用它确认。",
-        "made": "{{date}} 创建",
-        "fresh": "刚刚创建",
-        "remove": "删除",
-        "removeAsk": "删除后，不能再用它确认新设备。",
-        "create": "创建通行密钥",
-        "full": "最多 {{count}} 把。删除一把后才能再创建。",
-        "onlyAtHost": "只能在运行 Avibe 的电脑上创建。"
+        "none": "账号里还没有",
+        "off": "未启用",
+        "enable": "启用",
+        "enableIt": "启用通行密钥",
+        "enableMore": "启用另一把",
+        "and": "、",
+        "ask": "你登录 avibe.bot 的通行密钥，也可以用来确认新设备。",
+        "stopped": "退出「{{device}}」以后停用了。那台要是丢了，先在 <go>avibe.bot</go> 换一把新的通行密钥，再启用。"
       }
     }
   },

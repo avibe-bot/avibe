@@ -98,13 +98,18 @@ export type DeviceRecord = {
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
-/** A key made for confirming new devices, as the list names it. `name`: what
- *  the key says of itself (its keeper: 「iCloud 钥匙串」), or where it was made (「Safari · macOS」) for a keeper this
- *  Avibe does not know: good for a name, no proof. `at`: the day it was made. `fresh`: made a moment ago, here. */
-export type PasskeyEntry = { id: string; name: string; at: string; fresh?: boolean };
-/** The keys and what the viewer may do with them. `canCreate`: the person at the computer that runs Avibe; false
- *  for anybody elsewhere, and absent at that computer while the switch is off. */
-export type PasskeysState = { keys: PasskeyEntry[]; canCreate?: boolean; open?: boolean; asking?: string | null; busy?: boolean; failed?: boolean };
+/** The passkey of the owner's avibe.bot account as a way to let a new device
+ *  in, as the row under the switch shows it. One counts once this Avibe has itself checked a touch with it, asked
+ *  for here by the owner.
+ *  `none`: the account has no passkey. `there`: it has one that does not count; `stopped`: because one of his own
+ *  devices was signed out from elsewhere, with the name of the one signed out last; `ask`: the switch was turned on
+ *  a moment ago and he has not been asked before. `counts`: the names he gave them at avibe.bot; `more`: the
+ *  account has another that does not count; `fresh`: he came back from the touch a moment ago.
+ *  `failed`: the touch he came back from was not taken. `busy`: what came back is being checked. */
+export type PasskeyWay =
+  | { state: 'none'; failed?: false; busy?: false }
+  | { state: 'there'; stopped?: { device: string }; ask?: boolean; failed?: boolean; busy?: boolean }
+  | { state: 'counts'; names: string[]; more?: boolean; fresh?: boolean; failed?: boolean; busy?: boolean };
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 

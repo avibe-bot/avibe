@@ -2,19 +2,18 @@
 // link in the mail opens. What is said is what this Avibe itself wrote down when the device came.
 // Views only: what is recorded and answered is handed in. design: device/new
 import { useEffect, useRef, type ReactNode } from 'react';
-import { ChevronRight, Globe, KeyRound, Laptop, LoaderCircle, Monitor, MonitorSmartphone, ShieldAlert, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { ExternalLink, Globe, KeyRound, Laptop, LoaderCircle, Monitor, MonitorSmartphone, ShieldAlert, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { KeptTail } from '../ui/kept-tail';
 import { deviceTime, recordFrom, recordSeen, regionName, timeParts } from './format';
 import { IconTile } from './parts';
 import { knockTitle, untilText } from './rules';
-import type { DeviceKind, DeviceRecord, GuardState, PasskeyEntry } from './types';
+import type { DeviceKind, DeviceRecord, GuardState, PasskeyWay } from './types';
 
 /** A device as it is spoken of everywhere. */
 export type NewDevice = {
@@ -66,16 +65,20 @@ export function RecordFacts({ device, className = '' }: { device: NewDevice; cla
 
 /** 「新设备需要我确认」 in the panel that says how this Avibe is reached, under the address and its switch. Turned
  *  on, the lines under it say what counts as known from now; they stay until he has looked. */
-export function GuardRow({ guard, desktopFirst = false, passkey = false, onChange, onDismiss }: {
+export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDismiss, onEnablePasskey }: {
   guard: GuardState;
   desktopFirst?: boolean;
-  /** A key was made, so the computer is no longer the only way left. */
-  passkey?: boolean;
+  /** His passkey as the third way. Where it counts, the computer is no longer the only way left; where
+   *  he is asked for the first time, the lines after the switch ask. */
+  passkey?: PasskeyWay;
   onChange?: (on: boolean) => void;
   onDismiss?: () => void;
+  onEnablePasskey?: () => void;
 }) {
   const { t } = useTranslation();
   const title = t('devices.guard.title');
+  const counts = passkey?.state === 'counts';
+  const asked = passkey?.state === 'there' && passkey.ask ? passkey : null;
   return (
     <div data-guard="" className="border-t border-border">
       <div className="flex items-center gap-3.5 px-5 py-3.5">
@@ -83,7 +86,7 @@ export function GuardRow({ guard, desktopFirst = false, passkey = false, onChang
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-medium text-foreground">{title}</div>
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lead')} /></div>
-          <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t(passkey ? 'devices.guard.lastWayPasskey' : 'devices.guard.lastWay')} /></div>
+          <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t(counts ? 'devices.guard.lastWayPasskey' : 'devices.guard.lastWay')} /></div>
           {desktopFirst && <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.desktopFirst')} /></div>}
         </div>
         <ToggleSwitch enabled={guard.on} disabled={guard.busy} onClick={() => onChange?.(!guard.on)} label={title} />
@@ -93,10 +96,21 @@ export function GuardRow({ guard, desktopFirst = false, passkey = false, onChang
       )}
       {guard.on && guard.justOn && (
         <div data-guard-just-on="" role="status" className="flex flex-col gap-2 border-t border-border bg-mint/[0.05] px-5 py-3 md:flex-row md:items-start md:gap-4">
-          <div className="min-w-0 flex-1 text-[12px] leading-relaxed text-foreground">
+          <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[12px] leading-relaxed text-foreground">
             <p><KeptTail text={t('devices.guard.justOn', { count: guard.justOn.known })} /></p>
+            {/* Asked once, in the answer to the press that turned it on; 「知道了」 leaves it, and the row keeps the way. */}
+            {asked && <p data-guard-passkey-ask=""><KeptTail text={t('devices.guard.passkey.ask')} /></p>}
+            {asked?.failed && <p role="alert" className="text-gold-ink">{t('devices.guard.failed')}</p>}
           </div>
-          <Button variant="secondary" size="xs" className="shrink-0 self-start" onClick={onDismiss}>{t('devices.guard.justOnDismiss')}</Button>
+          <div className="flex shrink-0 items-center gap-2 self-start">
+            {asked && (
+              <Button variant="brand" size="xs" disabled={asked.busy} data-passkey-enable="" onClick={onEnablePasskey}>
+                {asked.busy && <LoaderCircle className="motion-safe:animate-spin" />}
+                {t('devices.guard.passkey.enableIt')}
+              </Button>
+            )}
+            <Button variant="secondary" size="xs" onClick={onDismiss}>{t('devices.guard.justOnDismiss')}</Button>
+          </div>
         </div>
       )}
     </div>
@@ -455,121 +469,70 @@ export function StrayConfirmPage({ device, host, onOpenDevices }: {
   );
 }
 
-/** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: whether one was made, and the way
- *  to the sheet. Drawn only while new devices need his yes, or while a key exists. */
-export function PasskeyDoor({ count, onOpen }: { count: number; onOpen?: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <button
-      type="button"
-      data-passkey-door=""
-      onClick={onOpen}
-      className="flex w-full items-center justify-between gap-3 border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-    >
-      <span>{t('devices.guard.passkey.title')}</span>
-      <span className="flex items-center gap-1.5">
-        <span className={count > 0 ? 'text-foreground' : undefined}>{count > 0 ? t('devices.guard.passkey.count', { count }) : t('devices.guard.passkey.none')}</span>
-        <ChevronRight className="size-4" />
-      </span>
-    </button>
-  );
-}
-
 /** A question that has just come under the pointer takes no answer yet. */
 export const NO_ANSWER_MS = 700;
 
-/** The most keys this Avibe keeps for confirming. */
-export const PASSKEY_LIMIT = 5;
-
-/** The sheet behind 「通行密钥」: what it is for, the keys that were made (what each says of itself, and its
- *  day), taking one away, and making one. Where a key goes with its keeper is said on the page that makes it. Making is
- *  only for the person at the computer that runs Avibe; elsewhere the sheet says so. Taking away asks once, in the
- *  row's own place. */
-export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = null, busy = false, failed = false, onCreate, onAskRemove, onRemove }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  keys: readonly PasskeyEntry[];
-  /** The person at the computer that runs Avibe. False elsewhere; absent where none is made just now. */
-  canCreate?: boolean;
-  /** The key he is asked about before it is taken away. */
-  asking?: string | null;
-  busy?: boolean;
-  failed?: boolean;
-  onCreate?: () => void;
-  onAskRemove?: (id: string | null) => void;
-  onRemove?: (id: string) => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const full = keys.length >= PASSKEY_LIMIT;
-  const sheet = useRef<HTMLDivElement>(null);
-  // The second press stands where the first did: it takes no answer before the question could be read.
-  const read = useRef(false);
-  useEffect(() => {
-    read.current = false;
-    const timer = window.setTimeout(() => { read.current = true; }, NO_ANSWER_MS);
-    return () => window.clearTimeout(timer);
-  }, [asking]);
-  const press = (id: string) => {
-    if (busy) return;
-    if (asking !== id) onAskRemove?.(id);
-    else if (read.current) onRemove?.(id);
-  };
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        ref={sheet} className="outline-none sm:max-w-md" closeLabel={t('common.close')}
-        // Not on the first 「删除」; and a key that is held down presses once.
-        onOpenAutoFocus={(event) => { event.preventDefault(); sheet.current?.focus(); }}
-        onKeyDown={(event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}
+/** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: the passkey of his avibe.bot account as
+ *  a way to let a new device in. Nothing is made or deleted here. Three states, and the reason where one was
+ *  turned off: none on the account (the way to its page at avibe.bot), one that does not count yet (the button),
+ *  those that count (the names he gave them there). Not drawn while the lines after the switch ask. */
+export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnable?: () => void }) {
+  const { t } = useTranslation();
+  const shell = 'border-t border-border px-5 py-2.5 text-[12px] text-muted';
+  const label = <span className="shrink-0">{t('devices.guard.passkey.title')}</span>;
+  if (passkey.state === 'none') {
+    return (
+      <a
+        data-passkey-row="none"
+        href={SECURITY_URL}
+        target="_blank"
+        rel="noreferrer"
+        className={cn(shell, 'flex items-center justify-between gap-3 transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring')}
       >
-        <DialogHeader>
-          <DialogTitle>{t('devices.guard.passkey.title')}</DialogTitle>
-          <DialogDescription>{t('devices.guard.passkey.lead')}</DialogDescription>
-        </DialogHeader>
-        {keys.length > 0 && (
-          // Lines of the sheet itself, hairlines between: no box inside the box.
-          <ul data-passkey-list="" className="divide-y divide-border border-y border-border">
-            {keys.map((key) => {
-              const asked = asking === key.id;
-              return (
-                <li key={key.id} data-passkey={key.id} className="flex min-h-[56px] items-center gap-3 py-2.5">
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><KeyRound size={18} /></span>
-                  <span className="min-w-0 flex-1">
-                    <span id={`passkey-${key.id}`} className={cn('block text-[13px] font-medium text-foreground', asked ? '[overflow-wrap:anywhere]' : 'truncate')}>{key.name}</span>
-                    {asked ? (
-                      // Which key is asked about stays said: the question takes the day's line.
-                      <span role="alert" className="block text-[11px] leading-relaxed text-foreground">{t('devices.guard.passkey.removeAsk')}</span>
-                    ) : (
-                      <span className={cn('block text-[11px] leading-relaxed', key.fresh ? 'text-mint-ink' : 'text-muted')}>
-                        {key.fresh ? t('devices.guard.passkey.fresh') : t('devices.guard.passkey.made', { date: deviceTime(key.at, t, i18n.language, 'date') })}
-                      </span>
-                    )}
-                  </span>
-                  {asked && <Button variant="ghost" size="xs" aria-disabled={busy} className={RESTING} onClick={() => { if (!busy) onAskRemove?.(null); }}>{t('common.cancel')}</Button>}
-                  <Button
-                    variant={asked ? 'destructive' : 'ghost'} size="xs" aria-disabled={busy} id={`remove-${key.id}`} aria-labelledby={`remove-${key.id} passkey-${key.id}`}
-                    data-passkey-remove="" className={cn(RESTING, !asked && 'text-muted')} onClick={() => press(key.id)}
-                  >
-                    {t('devices.guard.passkey.remove')}
-                  </Button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {failed && <p role="alert" className="text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
-        {canCreate ? (
-          <div className="flex flex-col gap-2">
-            <Button variant={keys.length ? 'secondary' : 'default'} disabled={full} aria-disabled={busy} data-passkey-create="" className={RESTING} onClick={() => { if (!busy) onCreate?.(); }}>
-              <KeyRound />
-              {t('devices.guard.passkey.create')}
-            </Button>
-            {full && <p className="text-[12px] leading-relaxed text-muted">{t('devices.guard.passkey.full', { count: PASSKEY_LIMIT })}</p>}
-          </div>
-        ) : canCreate === false && (
-          <p data-passkey-elsewhere="" className="text-[12px] leading-relaxed text-foreground">{t('devices.guard.passkey.onlyAtHost')}</p>
-        )}
-      </DialogContent>
-    </Dialog>
+        {label}
+        <span className="flex items-center gap-1.5">
+          {t('devices.guard.passkey.none')}
+          <ExternalLink className="size-3.5" />
+        </span>
+      </a>
+    );
+  }
+  const enable = (word: string) => (
+    <Button variant="secondary" size="xs" disabled={passkey.busy} data-passkey-enable="" className="shrink-0" onClick={onEnable}>
+      {passkey.busy && <LoaderCircle className="motion-safe:animate-spin" />}
+      {word}
+    </Button>
+  );
+  const missed = passkey.failed && <span role="alert" className="text-gold-ink">{t('devices.guard.failed')}</span>;
+  if (passkey.state === 'there' && passkey.stopped) {
+    // Why it was turned off comes before the button that turns it on again: the sentence ends at the button.
+    return (
+      <div data-passkey-row="stopped" className={cn(shell, 'flex items-end gap-3')}>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          {label}
+          <p className="leading-relaxed text-foreground">
+            <Trans
+              i18nKey="devices.guard.passkey.stopped"
+              values={{ device: passkey.stopped.device }}
+              components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
+            />
+          </p>
+          {missed}
+        </div>
+        {enable(t('devices.guard.passkey.enable'))}
+      </div>
+    );
+  }
+  return (
+    <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3')}>
+      {label}
+      <span className="flex min-w-0 items-center gap-2.5">
+        {missed || (passkey.state === 'counts'
+          ? <span className={cn('min-w-0 truncate', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
+          : <span>{t('devices.guard.passkey.off')}</span>)}
+        {passkey.state === 'there' && enable(t('devices.guard.passkey.enable'))}
+        {passkey.state === 'counts' && passkey.more && enable(t('devices.guard.passkey.enableMore'))}
+      </span>
+    </div>
   );
 }

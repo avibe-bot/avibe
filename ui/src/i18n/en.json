@@ -10893,18 +10893,15 @@
         "devices": "See all devices"
       },
       "passkey": {
-        "title": "Passkeys",
-        "none": "None",
-        "count_one": "{{count}} passkey",
-        "count_other": "{{count}} passkeys",
-        "lead": "When none of your devices is with you and you are not at the computer, confirm a new device with it.",
-        "made": "Created {{date}}",
-        "fresh": "Created just now",
-        "remove": "Remove",
-        "removeAsk": "Once removed, it can no longer confirm a new device.",
-        "create": "Create a passkey",
-        "full": "{{count}} at most. Remove one before you create another.",
-        "onlyAtHost": "A passkey can be created only on the computer that runs Avibe."
+        "title": "Passkey",
+        "none": "None on your account",
+        "off": "Off",
+        "enable": "Turn on",
+        "enableIt": "Turn on passkey",
+        "enableMore": "Turn on another",
+        "and": ", ",
+        "ask": "The passkey you sign in to avibe.bot with can confirm new devices too.",
+        "stopped": "Turned off when you signed out “{{device}}”. If that device is lost, replace the passkey at <go>avibe.bot</go> first, then turn this on."
       }
     }
   },

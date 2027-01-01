@@ -1,17 +1,20 @@
 // The passkey as third way for a new device (docs/plans/new-device-sign-in.md, Part 3): 「新设备需要我确认」 is on, none of his
-// devices is with him and he is not at the computer.
+// devices is with him and he is not at the computer. It is the passkey he signs in to avibe.bot with; it counts once this Avibe
+// has itself checked a touch with it, asked for by him where he is in.
+//   on-*        the touch at the switch: the lines after turning it on ask; back from the touch
+//   row-*       设置 › 设备, the row under the switch: none on the account; one that does not count; turned off by signing a
+//               device out; those that count
 //   wait-*      the waiting page: the third way beside the two it has; busy while the answer is checked; an answer that was
-//               not taken; a page that did not open; after the fifth. Where no key was made nothing is said of it.
+//               not taken; a page that did not open; after the fifth. Where none counts nothing is said of it.
 //   in-phone    let in: the page is his Avibe.
 //   stray-*     an answer came back into a browser that had asked for none: refused, and said so.
-//   keys-*      设置 › 设备: one line under the switch, the sheet with the keys, making one, taking one away.
-// The page that asks for the key, confirm.avibe.bot, is in a repository of its own (avibe-bot/confirm-page).
+// The page that asks for the touch, confirm.avibe.bot, is in a repository of its own (avibe-bot/confirm-page).
 // Every name and address is made up; 203.0.113.0/24 is a range kept for examples.
 import type { ReactNode } from 'react';
 
 import { DevicesPageView } from '@/components/devices/DevicesPageView';
 import { StrayConfirmPage, WaitingPage, type NewDevice, type WaitPasskey } from '@/components/devices/NewDevice';
-import type { Device, PasskeyEntry, PasskeysState } from '@/components/devices/types';
+import type { Device, GuardState, PasskeyWay } from '@/components/devices/types';
 import { InboxPage } from '@/components/workbench/InboxPage';
 
 import { frames, type FrameSpec } from '../../frame';
@@ -62,24 +65,24 @@ const listed = (extra: Partial<Device>): Device => ({
 const macbook = (extra: Partial<Device> = {}) => listed({ id: 'host', kind: 'host', name: pick('Max 的 MacBook Pro', 'Max’s MacBook Pro'), account: undefined, client: { kind: 'runtime', version: '3.3.1', platform: 'macOS' }, ...extra });
 const iphone = (extra: Partial<Device> = {}) => listed({ record: { at: at(20 * DAY), country: 'CN', ip: '203.0.113.9', seen: 'direct', yes: { by: 'guardOn' } }, ...extra });
 
-const icloud: PasskeyEntry = { id: 'k1', name: pick('苹果「密码」', 'Apple Passwords'), at: at(12 * DAY) };
-const onePassword: PasskeyEntry = { id: 'k2', name: '1Password', at: at(3 * DAY) };
-const unknownKeeper: PasskeyEntry = { id: 'k3', name: 'Chrome · Windows', at: at(40 * DAY) };
-const five: PasskeyEntry[] = [onePassword, icloud, unknownKeeper, { id: 'k4', name: pick('Google 密码管理工具', 'Google Password Manager'), at: at(60 * DAY) }, { id: 'k5', name: pick('苹果「密码」', 'Apple Passwords'), at: at(90 * DAY) }];
+/** The names he gave them at avibe.bot; a new one is named there after where it was made. */
+const KEY_PHONE = 'iPhone · Safari';
+const KEY_MAC = 'Mac · Chrome';
+/** Turned on a moment ago, here: two devices were signed in then. */
+const JUST_ON: GuardState = { on: true, justOn: { known: 2 } };
 
-/** `where`: at the computer that runs Avibe (its session carries no account, and a key can be made there), or on his
- *  confirmed phone (keys can be seen and taken away, not made). */
-const settings = (name: string, title: string, where: 'host' | 'phone', passkeys: PasskeysState, more: { guardOn?: boolean } = {}): FrameSpec => {
+/** `where`: at the computer that runs Avibe (its session carries no account), or on his confirmed phone. The touch
+ *  can be given at either. */
+const settings = (name: string, title: string, where: 'host' | 'phone', passkey: PasskeyWay | undefined, guard: GuardState = { on: true }): FrameSpec => {
   const atHost = where === 'host';
-  const guardOn = more.guardOn ?? true;
   const page: ReactNode = (
     <DevicesPageView
       reach={atHost ? { state: 'on', host: HOST, tunnel: 'up', ms: 120, direct: true } : { state: 'on', host: HOST, account: ACCOUNT, tunnel: 'up', ms: 120, direct: true }}
       viewerAccount={atHost ? undefined : ACCOUNT}
       bulk={atHost ? 'all_remote' : 'other_sessions'}
       devices={atHost ? [macbook({ self: true }), iphone()] : [macbook(), iphone({ self: true })]}
-      guard={{ on: guardOn }} guardOn={guardOn}
-      passkeys={{ ...passkeys, canCreate: atHost }}
+      guard={guard} guardOn={guard.on}
+      passkey={passkey}
     />
   );
   return {
@@ -92,8 +95,8 @@ const designFrames = frames([
   // The waiting page.
   waits('wait-phone', '等待页 · 手机 · 有通行密钥：第三种方式排在原来两种后面', 'offered'),
   waits('wait-desktop', '等待页 · 桌面 · 三种并排', 'offered', DESKTOP),
-  waits('wait-none-phone', '等待页 · 手机 · 没有创建过通行密钥：和今天一样，一个字也不提'),
-  waits('wait-none-desktop', '等待页 · 桌面 · 没有创建过通行密钥：和今天一样', undefined, DESKTOP),
+  waits('wait-none-phone', '等待页 · 手机 · 没有启用的通行密钥：和今天一样，一个字也不提'),
+  waits('wait-none-desktop', '等待页 · 桌面 · 没有启用的通行密钥：和今天一样', undefined, DESKTOP),
   waits('wait-checking-phone', '等待页 · 手机 · 从那一页回来：按钮的位置换成「正在确认…」', 'busy'),
   waits('wait-failed-phone', '等待页 · 手机 · 没有通过：一行字，可以再试', 'failed'),
   waits('wait-unopened-phone', '等待页 · 手机 · 那一页没有打开：一行字，可以再试', 'unopened'),
@@ -105,17 +108,26 @@ const designFrames = frames([
   { name: 'stray-again-phone', title: '警告 · 手机 · 再打开这一页：只有这两句', ...PHONE, status: 'shipped', render: () => <StrayConfirmPage device={null} host={HOST} /> },
   { name: 'stray-desktop', title: '警告 · 桌面 · 同一页', ...DESKTOP, status: 'shipped', render: () => <StrayConfirmPage device={device} host={HOST} /> },
 
-  // 设置 › 设备, and the line under the switch.
-  settings('keys-none-desktop', '「设备」页 · 电脑上 · 开关开着，还没有通行密钥：开关下面多一行；那句话和今天一样', 'host', { keys: [] }),
-  settings('keys-none-sheet-desktop', '「设备」页 · 电脑上 · 点开「通行密钥」：是做什么的，和创建', 'host', { keys: [], open: true }),
-  settings('keys-some-desktop', '「设备」页 · 电脑上 · 有两把：开关下面那句话变了', 'host', { keys: [onePassword, icloud] }),
-  settings('keys-sheet-desktop', '「设备」页 · 电脑上 · 两把：名字、哪天创建、删除', 'host', { keys: [onePassword, icloud], open: true }),
-  settings('keys-fresh-sheet-desktop', '「设备」页 · 电脑上 · 刚从那一页回来：新的一把排在最前', 'host', { keys: [{ id: 'k0', name: pick('苹果「密码」', 'Apple Passwords'), at: at(0), fresh: true }, onePassword], open: true }),
-  settings('keys-remove-sheet-desktop', '「设备」页 · 电脑上 · 点了「删除」：在这一行里问一句', 'host', { keys: [onePassword, icloud], open: true, asking: 'k2' }),
-  settings('keys-full-sheet-desktop', '「设备」页 · 电脑上 · 已经五把：不能再创建，写着为什么', 'host', { keys: five, open: true }),
-  settings('keys-off-desktop', '「设备」页 · 电脑上 · 开关关着但钥匙还在：那一行留着', 'host', { keys: [icloud] }, { guardOn: false }),
-  settings('keys-phone', '「设备」页 · 他的手机上 · 开关下面的那一行', 'phone', { keys: [onePassword, icloud] }),
-  settings('keys-sheet-phone', '「设备」页 · 他的手机上 · 能看、能删，不能创建：写着只能在哪里', 'phone', { keys: [onePassword, unknownKeeper], open: true }),
+  // The touch at the switch, on a confirmed phone and at the computer.
+  settings('on-ask-phone', '「设备」页 · 手机 · 刚打开开关，账号里有通行密钥：问一次，「知道了」就是不理', 'phone', { state: 'there', ask: true }, JUST_ON),
+  settings('on-ask-desktop', '「设备」页 · 电脑上 · 刚打开开关：同样两行', 'host', { state: 'there', ask: true }, JUST_ON),
+  settings('on-done-phone', '回到「设备」页 · 启用了：那一行写着它的名字，开关下面那句话也变了', 'phone', { state: 'counts', names: [KEY_PHONE], fresh: true }, JUST_ON),
+  settings('on-missed-phone', '回到「设备」页 · 没有完成：一行字，按钮还在', 'phone', { state: 'there', ask: true, failed: true }, JUST_ON),
+  settings('on-plain-phone', '「设备」页 · 手机 · 刚打开开关，账号里没有通行密钥：和今天一样，什么也不问', 'phone', { state: 'none' }, JUST_ON),
+
+  // The row under the switch.
+  settings('row-none-phone', '那一行 · 手机 · 账号里没有通行密钥：通往 avibe.bot 的账号页', 'phone', { state: 'none' }),
+  settings('row-there-phone', '那一行 · 手机 · 有一把，还没有启用：一个按钮', 'phone', { state: 'there' }),
+  settings('row-stopped-phone', '那一行 · 手机 · 退出过一台设备，所以停用了：写着为什么', 'phone', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
+  settings('row-counts-phone', '那一行 · 手机 · 启用了：它的名字', 'phone', { state: 'counts', names: [KEY_PHONE] }),
+  settings('row-counts-two-phone', '那一行 · 手机 · 两把都启用了', 'phone', { state: 'counts', names: [KEY_PHONE, KEY_MAC] }),
+  settings('row-none-desktop', '那一行 · 电脑上 · 账号里没有通行密钥', 'host', { state: 'none' }),
+  settings('row-there-desktop', '那一行 · 电脑上 · 有一把，还没有启用', 'host', { state: 'there' }),
+  settings('row-stopped-desktop', '那一行 · 电脑上 · 退出过一台设备，所以停用了', 'host', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
+  settings('row-counts-desktop', '那一行 · 电脑上 · 启用了', 'host', { state: 'counts', names: [KEY_PHONE] }),
+  settings('row-counts-more-desktop', '那一行 · 电脑上 · 一把启用了，账号里还有一把没有', 'host', { state: 'counts', names: [KEY_PHONE], more: true }),
+  settings('row-missed-desktop', '那一行 · 电脑上 · 从那一页回来，没有完成', 'host', { state: 'there', failed: true }),
+  settings('row-off-desktop', '「设备」页 · 电脑上 · 开关关着：没有那一行', 'host', { state: 'there' }, { on: false }),
 ]);
 
 export default designFrames;
