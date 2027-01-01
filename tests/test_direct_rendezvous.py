@@ -1135,6 +1135,41 @@ def test_dial_faults_log_one_fixed_word_and_source_each_and_change_nothing(insta
         assert [r for r in caplog.records if "dial_fault" in r.getMessage()] == []
 
 
+def test_request_faults_log_one_fixed_word_and_what_stood_each_and_change_nothing(instance, caplog):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    plain = _post(client, _body()).get_json()
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    caplog.clear()
+    rows = [{"word": "page_not_ready", "with": "path", "count": 3}, {"word": "refused_401", "with": "dial", "count": 1},
+            {"word": "page_not_ready", "with": "none", "count": 40}]
+    answer = _post(client, {**_body(), "request_faults": rows}).get_json()
+    assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
+        k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
+    lines = [r.getMessage() for r in caplog.records if "request_fault" in r.getMessage()]
+    assert lines == [
+        "direct rendezvous request_fault word=page_not_ready with=path count=3 client=ios",
+        "direct rendezvous request_fault word=refused_401 with=dial count=1 client=ios",
+        "direct rendezvous request_fault word=page_not_ready with=none count=40 client=ios",
+    ]
+    for bad in ([], rows * 3, [{"word": "192.168.1.20", "with": "path", "count": 1}], [{**rows[0], "with": "memory"}],
+                [{**rows[0], "with": None}], [{**rows[0], "count": 0}], [{**rows[0], "count": True}],
+                [{**rows[0], "count": 2**31}], [{**rows[0], "host": "x"}], [rows[0], rows[0]],
+                "failed", [rows[0], {"word": "failed"}], [{"word": "failed", "from": "memory", "count": 1}]):
+        caplog.clear()
+        assert _post(client, {**_body(), "request_faults": bad}).get_json()["status"] == "ready"
+        assert [r for r in caplog.records if "request_fault" in r.getMessage()] == []
+    # Every word the App has, with everything that can stand, is one the instance takes.
+    from vibe.direct_rendezvous import _REQUEST_FAULT_STANDING, _REQUEST_FAULT_WORDS
+    for standing in _REQUEST_FAULT_STANDING:
+        for start in range(0, len(_REQUEST_FAULT_WORDS), 8):
+            batch = [{"word": word, "with": standing, "count": 1} for word in _REQUEST_FAULT_WORDS[start:start + 8]]
+            caplog.clear()
+            assert _post(client, {**_body(), "request_faults": batch}).get_json()["status"] == "ready"
+            assert len([r for r in caplog.records if "request_fault" in r.getMessage()]) == len(batch)
+
+
 def test_startup_is_bounded_and_independent_of_the_offer_and_path_use(instance, caplog):
     config, rv = instance
     rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))

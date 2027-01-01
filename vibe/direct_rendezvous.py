@@ -460,6 +460,48 @@ def log_dial_faults(entries: Any) -> None:
         logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
 
 
+# Why a rendezvous request of the iPhone App ended without an accepted answer,
+# by one fixed word each, and what stood at that moment: which wait follows on
+# the phone depends on both.
+_REQUEST_FAULT_WORDS = (
+    "page_not_ready",  # the page was not there to ask through: nothing was asked
+    "refused_401",     # the instance asked for a sign-in
+    "refused_403",
+    "refused",         # any other answer that was not 200
+    "controlled",      # a service worker controlled the page
+    "failed",          # the network, the page's deadline, a redirect, an answer too large
+    "timed_out",       # the App's own bound passed
+    "cancelled",       # broken off: the App left, or another request replaced it
+    "stale",
+    "rejected",        # an answer came and the App did not accept it
+    "other",
+)
+_REQUEST_FAULT_STANDING = ("path", "dial", "none")
+
+
+def log_request_faults(entries: Any) -> None:
+    """Log the App's count of rendezvous requests that ended without an accepted answer.
+
+    ``request_faults`` is 1 to 8 rows of exactly ``word``, ``with`` and
+    ``count``; a pair of word and what stood may appear once. No address, key
+    or time. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    seen: set[tuple[str, str]] = set()
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {"word", "with", "count"}:
+            return
+        word, standing, count = row["word"], row["with"], row["count"]
+        if (not isinstance(word, str) or word not in _REQUEST_FAULT_WORDS
+                or not isinstance(standing, str) or standing not in _REQUEST_FAULT_STANDING
+                or type(count) is not int or not 1 <= count < 2**31 or (word, standing) in seen):
+            return
+        seen.add((word, standing))
+    for row in entries:
+        logger.info("direct rendezvous request_fault word=%s with=%s count=%d client=ios", row["word"], row["with"], row["count"])
+
+
 _MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
 # `ahead`: the path began to carry reads before the yes of that stay had come.
 _MEMORY_RETURN_WORDS = ("yes", "answer", "ahead")

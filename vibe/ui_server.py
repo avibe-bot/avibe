@@ -10187,6 +10187,7 @@ def direct_rendezvous():
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_dial_faults(payload.get("dial_faults"))
+    rendezvous_state.log_request_faults(payload.get("request_faults"))
     rendezvous_state.log_memory_returns(payload.get("memory_returns"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
