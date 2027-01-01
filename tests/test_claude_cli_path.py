@@ -1857,6 +1857,11 @@ def test_session_handler_marks_claude_sdk_session_process_owner(monkeypatch, tmp
 
     assert captured["connected"] is True
     assert captured["options"].env["AVIBE_CLAUDE_PROCESS_OWNER"] == "session"
+    # The shared owner label alone cannot identify this client's surviving writer.
+    from core.process_isolation import PROCESS_IDENTITY_ENV, fingerprint_process_marker
+
+    marker = captured["options"].env[PROCESS_IDENTITY_ENV]
+    assert client._vibe_writer_fingerprint == fingerprint_process_marker(marker)
     assert registered == [{"client": client, "native_session_id": None, "owner": "session"}]
 
 

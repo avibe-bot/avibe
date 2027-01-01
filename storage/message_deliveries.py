@@ -2031,6 +2031,11 @@ def bind_native_start(
     if execution:
         if turn["backend"] == "vibey":
             receipt["vibey_execution"] = dict(execution)
+        elif (turn["backend"] == "claude" and receipt.get("restart_streak")
+              and not turn["runtime_turn_id"] and not turn["native_turn_id"]):
+            # The first bind after rotation owns a new wire input and writer.
+            # A duplicate bind within that generation may not change either.
+            receipt["run_route"] = dict(execution)
         else:
             receipt.setdefault("run_route", dict(execution))
     bound = cas_turn(
@@ -2057,7 +2062,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity", "claude"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
@@ -2068,6 +2073,21 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return receipt if isinstance(receipt, dict) else {}
+
+
+def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
+    """The first input of a new conversation learns its thread at SDK init."""
+    turn = get_turn(conn, turn_id)
+    if not turn or turn["backend"] != "claude" or turn["state"] != "active":
+        return
+    receipt = _start_receipt(turn)
+    route = receipt.get("run_route")
+    if (not primary or not thread or not isinstance(route, dict) or route.get("claude_input") != primary
+            or route.get("thread_id") or not route.get("claude_writer")):
+        return
+    route["thread_id"] = thread
+    cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+             values={"start_receipt_json": _canonical_json(receipt)})
 
 
 def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:

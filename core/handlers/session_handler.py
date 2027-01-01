@@ -1496,6 +1496,12 @@ class SessionHandler(BaseHandler):
         # Priority: subagent params > channel config > Agent model.
         # Note: agent frontmatter model is applied later after loading agent file
         effective_agent = subagent_name or (routing.claude_agent if routing else None)
+        restart = payload.get("native_restart")
+        if restart and (effective_agent or routing_subagent or fork_source_claude_session_id
+                        or not stored_claude_session_id or stored_claude_session_id != restart.get("thread_id")
+                        or working_path != restart.get("cwd") or composite_key in self.claude_sessions
+                        or composite_key in self.claude_session_creates):
+            raise RuntimeError("Claude restart no longer owns the original conversation")
         resolved_agent = await read_folder(working_path, lambda: self._resolve_claude_agent_inputs(
             effective_agent, working_path, agent_system_prompt,
         ))
@@ -1549,6 +1555,11 @@ class SessionHandler(BaseHandler):
             else await asyncio.to_thread(direct_reasoning_efforts, "claude", launch_model)
         )
         effective_effort = normalize_claude_reasoning_effort(explicit_effort, catalog_efforts)
+        if restart and (model_hub_launch.backend != "claude" or model_hub_launch.channel != restart.get("channel")
+                        or model_hub_launch.source_id != restart.get("source_id")
+                        or model_hub_launch.source_identity != restart.get("source_identity")
+                        or runtime_model != restart.get("model") or effective_effort != restart.get("reasoning_effort")):
+            raise RuntimeError("Claude restart source or model changed")
 
         if not effective_agent:
             # Claude SDK model changes are control requests; only send one when
@@ -1791,6 +1802,10 @@ class SessionHandler(BaseHandler):
             claude_env, base_env=os.environ, working_dir=working_path,
         ))
         git_path_state = claude_env["PATH"] if "PATH" in claude_env else os.environ.get("PATH", "")
+        from core.process_isolation import fingerprint_process_marker, new_process_identity_marker, process_identity_subprocess_env
+
+        writer_marker = new_process_identity_marker()
+        claude_env = await asyncio.to_thread(process_identity_subprocess_env, writer_marker, claude_env)
         claude_env[AVIBE_CLAUDE_PROCESS_OWNER_ENV] = AVIBE_CLAUDE_SESSION_OWNER
         if self._should_mark_claude_isolated_env():
             claude_env["IS_SANDBOX"] = "1"
@@ -1864,6 +1879,7 @@ class SessionHandler(BaseHandler):
 
         # Create new Claude client
         client = claude_sdk.ClaudeSDKClient(options=options)
+        setattr(client, "_vibe_writer_fingerprint", fingerprint_process_marker(writer_marker))
         setattr(client, "_vibe_pending_skill_catalog", skill_catalog_sink[0] if skill_catalog_sink else None)
         setattr(client, "_vibe_stderr_lines", claude_stderr_lines)
         setattr(client, "_vibe_caller_env", self._caller_env_for_context(context))

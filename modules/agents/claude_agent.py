@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 import uuid
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -63,6 +64,7 @@ from modules.agents.claude_process_reaper import (
     claude_diagnostic_without_stderr,
     claude_process_exit_reason_i18n,
     claude_process_exit_signal,
+    get_claude_client_pid,
     get_claude_client_returncode,
     register_claude_owned_process,
 )
@@ -663,6 +665,29 @@ class ClaudeAgent(BaseAgent):
                 "error.claudeInputRuntimeChanged",
             )
 
+    @staticmethod
+    def _primary_route(request, client) -> dict:
+        """The effective process and source, not the next Turn's settings or any secrets."""
+        from modules.agents.model_hub import launch_for_context
+
+        launch = launch_for_context(request.context)
+        options = getattr(client, "options", None)
+        account = getattr(request.context, "_native_quota_account", None)
+        return {
+            "agent_id": getattr(request, "vibe_agent_id", None),
+            "cwd": request.working_path,
+            "thread_id": getattr(client, "_vibe_native_session_id", None),
+            "selection": getattr(request, "vibe_agent_model", None),
+            "model": getattr(client, "_vibe_current_model", None),
+            "reasoning_effort": getattr(client, "_vibe_reasoning_effort", None),
+            "channel": launch.channel if launch else "direct",
+            "source_id": launch.source_id if launch else None,
+            "source_identity": launch.source_identity if launch else None,
+            "account": account[1] if isinstance(account, tuple) and len(account) == 2 else None,
+            "permission_mode": getattr(options, "permission_mode", None),
+            "disallowed_tools": sorted(getattr(options, "disallowed_tools", None) or []),
+        }
+
     async def _write_human_query(
         self,
         client,
@@ -735,7 +760,12 @@ class ClaudeAgent(BaseAgent):
             await self._refuse_disabled_turn(context, request)
             return
 
+        restart = (context.platform_specific or {}).get("native_restart")
         try:
+            if restart and (request.subagent_name or request.input_metadata or request.files
+                            or request.working_path != restart["cwd"] or request.vibe_agent_id != restart["agent_id"]
+                            or not self._reserved_agent_session_id(context)):
+                raise RuntimeError("Claude restart route changed")
             try:
                 client = await self.session_handler.get_or_create_claude_session(
                     context,
@@ -763,12 +793,21 @@ class ClaudeAgent(BaseAgent):
                 self._release_service_runtime_turn(context)
                 await self._remove_ack_reaction(request)
                 return
+            # Read the SDK child off-loop before entering the Stop/write fence.
+            # A missing witness must not look like a legacy, final-only receipt.
+            from core.process_isolation import capture_writer
+
+            writer_pid = get_claude_client_pid(client)
+            writer = await asyncio.to_thread(capture_writer, writer_pid, getattr(client, "_vibe_writer_fingerprint", None))
             mark_session_active = getattr(self.session_handler, "mark_session_active", None)
             if callable(mark_session_active):
                 mark_session_active(runtime_session_key)
             # Prepare message with file attachment info if present
-            message = self._prepare_message_with_files(request)
-            message = self.render_input(message, getattr(request, "input_metadata", None))
+            if restart:
+                message = request.message
+            else:
+                message = self._prepare_message_with_files(request)
+                message = self.render_input(message, getattr(request, "input_metadata", None))
 
             try:
                 # A direct teardown can detach a client during its last write.
@@ -792,6 +831,16 @@ class ClaudeAgent(BaseAgent):
                             "error.claudeInputRuntimeChanged",
                         )
 
+                    if restart:
+                        await self.controller.session_turns.fence_native_restart(context)
+                        route = self._primary_route(request, client)
+                        if (not writer or get_claude_client_pid(client) != writer_pid
+                                or self.claude_sessions.get(runtime_session_key) is not client
+                                or getattr(client, "_vibe_agent_session_id", None) != self._reserved_agent_session_id(context)
+                                or self._steering_stop_epoch(runtime_session_key) != admission_stop_epoch
+                                or any(restart.get(key) != value for key, value in route.items() if key != "selection")):
+                            raise RuntimeError("Claude writer or route changed during reopen")
+
                     # Queue reaction and register the request while holding the
                     # same fence as Stop/native write. This makes registration
                     # itself part of the terminal ownership decision.
@@ -812,6 +861,7 @@ class ClaudeAgent(BaseAgent):
                     writers.add(runtime_session_key)
                     # A receiver spans many Turns. Bind this write, not its prompt text.
                     input_id = str(uuid.uuid4())
+                    written_at = time.time()
                     try:
                         await self._write_human_query(
                             client,
@@ -854,7 +904,10 @@ class ClaudeAgent(BaseAgent):
                                   getattr(client, "_vibe_reasoning_effort", None))
             spec = context.platform_specific or {}
             if spec.get("turn_token") and not request.subagent_name and not spec.get("routing_subagent"):
-                spec.setdefault("run_route", {}).update(claude_input=input_id, cwd=request.working_path)
+                spec.setdefault("run_route", {}).update(
+                    **self._primary_route(request, client), claude_input=input_id, claude_written_at=written_at,
+                    claude_writer=writer if get_claude_client_pid(client) == writer_pid else None,
+                )
             self.mark_runtime_turn_started(
                 context,
                 activation_identity=self._client_activation_identity(client),
@@ -873,6 +926,12 @@ class ClaudeAgent(BaseAgent):
                     self._release_service_runtime_turn(context)
             raise
         except Exception as e:
+            if restart and not turn_registered:
+                # The durable runner owns the one interruption notice. Do not
+                # retire its binding, retry the query or emit another result.
+                self._remove_pending_request(runtime_session_key, request)
+                self._mark_session_idle_if_no_pending_requests(runtime_session_key)
+                raise
             if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(request, e.session_id):
                 self._remove_pending_request(runtime_session_key, request)
                 self._mark_session_idle_if_no_pending_requests(runtime_session_key)
@@ -2502,6 +2561,16 @@ class ClaudeAgent(BaseAgent):
                         runtime_client = self.claude_sessions.get(composite_key)
                         if runtime_client is client:
                             setattr(runtime_client, "_vibe_native_session_id", claude_session_id)
+                            spec = session_context.platform_specific or {}
+                            route = spec.get("run_route") or {}
+                            if (not route.get("thread_id") and route.get("claude_writer")
+                                    and route.get("claude_input") and spec.get("turn_token")):
+                                try:
+                                    await self.controller.session_turns.record_claude_thread(
+                                        spec["turn_token"], route["claude_input"], claude_session_id,
+                                    )
+                                except Exception:
+                                    logger.warning("Could not record Claude init for restart", exc_info=True)
                             register_claude_owned_process(
                                 runtime_client,
                                 native_session_id=claude_session_id,
@@ -3501,6 +3570,16 @@ class ClaudeAgent(BaseAgent):
                 return _BufferedClaudeFailureReplay(diagnostic=diagnostic)
         return None
 
+    def _startup_owns_pending_turn(self, composite_key: str) -> bool:
+        """A transport disappearing on shutdown is not the Turn's answer."""
+        if getattr(self.controller, "shutdown_requested", False) is not True:
+            return False
+        pending = self._pending_requests.get(composite_key)
+        preserve = getattr(getattr(self.controller, "session_turns", None), "preserve_native_cut", None)
+        return bool(pending and callable(preserve) and preserve(
+            (pending[0].context.platform_specific or {}).get("turn_token")
+        ))
+
     async def _handle_receiver_eof(
         self,
         composite_key: str,
@@ -3512,6 +3591,8 @@ class ClaudeAgent(BaseAgent):
     ) -> None:
         """Settle a Claude receiver that ended without a ResultMessage."""
         async with self._steering_lock(composite_key):
+            if self._startup_owns_pending_turn(composite_key):
+                return
             if expected_client is not None and not self._receiver_generation_current(
                 composite_key, expected_client, expected_activation_identity,
             ):
@@ -3745,6 +3826,8 @@ class ClaudeAgent(BaseAgent):
             return
         self._mark_steering_closing(composite_key)
         async with self._steering_lock(composite_key):
+            if self._startup_owns_pending_turn(composite_key):
+                return
             if expected_client is not None and not self._receiver_generation_current(
                 composite_key, expected_client, expected_activation_identity,
             ):
@@ -6748,6 +6831,12 @@ class ClaudeAgent(BaseAgent):
         ):
             session_id = message.data.get("session_id")
             if session_id:
+                resume = (context.platform_specific or {}).get("native_restart")
+                if resume:
+                    # A reopen consumes an existing binding, never writes one.
+                    if session_id != resume.get("thread_id"):
+                        raise RuntimeError("Claude resumed a different conversation")
+                    return session_id
                 # avibe: bind the native id to the RESERVED workbench session row so
                 # the reply publishes under the open Chat session, not a freshly
                 # minted hidden row (Codex P1). Target subagents are the exception:

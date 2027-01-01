@@ -126,6 +126,27 @@ def test_process_identity_reads_inherited_worker_marker(monkeypatch: pytest.Monk
     assert identity == _live_identity()
 
 
+@pytest.mark.parametrize("birth, marker, expected", [
+    ("boot:7", TEST_FINGERPRINT, "alive"),
+    ("boot:8", TEST_FINGERPRINT, "gone"),
+    ("boot:7", None, "unknown"),
+    ("boot:7", fingerprint_process_marker("other"), "unknown"),
+    (None, TEST_FINGERPRINT, "unknown"),
+])
+def test_writer_requires_both_stable_birth_and_launch_marker(monkeypatch, birth, marker, expected):
+    # Mere pid occupancy (the ACP vacancy check) cannot decide whether a
+    # surviving writer still owns this conversation or the pid was reused.
+    from vibe import runtime
+
+    process = SimpleNamespace(status=lambda: psutil.STATUS_RUNNING)
+    live = _live_identity(create_time=124.0, worker_fingerprint=marker)
+    monkeypatch.setattr(process_isolation, "_open_process_identity", lambda pid: (process, live))
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: birth)
+    payload = dict(process_isolation.serialize_process_identity(_persisted_identity()), birth="boot:7")
+    assert process_isolation.writer_state(payload) == expected
+    assert process_isolation.writer_state(dict(payload, birth=None)) == "unknown"
+
+
 def test_probe_tells_an_empty_pid_apart_from_one_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

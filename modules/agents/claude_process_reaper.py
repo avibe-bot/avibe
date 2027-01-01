@@ -644,6 +644,33 @@ def _still_running(process: psutil.Process) -> bool:
         return False
 
 
+def surviving_steps(route: dict, steps: tuple[str, ...]) -> frozenset[str] | None:
+    """Off-loop. A launch marker spans Turns; only claim an open step born after this input."""
+    from core.process_isolation import processes_carrying_marker
+    from vibe.runtime import process_start_seconds
+
+    found = set()
+    try:
+        for child in processes_carrying_marker(route["claude_writer"]["worker_fingerprint"], local_only=True):
+            try:
+                start = process_start_seconds(child.pid)
+                if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                if not start or not route.get("claude_written_at") or start == route["claude_written_at"]:
+                    return None
+                if start < route["claude_written_at"]:
+                    continue
+                name = child.name()
+                if name not in steps:
+                    return None
+                found.add(name)
+            except psutil.NoSuchProcess:
+                continue
+    except (psutil.Error, OSError, KeyError, TypeError, ValueError):
+        return None
+    return frozenset(found)
+
+
 async def claude_commands(process: object | None) -> list[psutil.Process]:
     """The commands a live Claude CLI has under it.
 
