@@ -870,7 +870,10 @@ final class AppModel: ObservableObject {
                 self?.setDirectPathPreference(mode, at: origin, reopeningAt: url)
             },
             acceptsDirectOnly: directOnlyControl != nil,
-            measure: measure
+            measure: measure,
+            writesHeld: { [weak self] origin, held in
+                self?.directPathController?.pageWrites(held: held, for: origin)
+            }
         )
     }
 
@@ -4795,6 +4798,14 @@ final class AppModel: ObservableObject {
     func publicNameAskedSignIn(for selection: DirectIrohSelection) {
         pageSignIns.asked(for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
         openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// Whether the page's stores of `selection` are clean under a sign-in
+    /// the public name gave (`DirectIrohMemory.clean`): a path reads ahead
+    /// of the yes only then.
+    func pageStoresAreClean(for selection: DirectIrohSelection) -> Bool {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
+        return pageSignIns.kept(name) != nil && !pageSignIns.isNotClean(name)
     }
 
     /// The public name said no for an endpoint a path of `selection` had

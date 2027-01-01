@@ -511,6 +511,8 @@ struct DirectMemoryReturn: Equatable, Sendable {
         case yes
         /// A rendezvous answer that named the held endpoint.
         case answer
+        /// Neither yet: the path began to carry reads ahead of the yes.
+        case ahead
     }
 
     let askedMs: Int
