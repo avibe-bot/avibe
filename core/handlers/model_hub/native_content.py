@@ -6,6 +6,9 @@ from dataclasses import dataclass
 
 from .hosted_admission import PIN_SOURCE_HEADER
 
+#: How long a connection that answered is kept between two requests. Who asks later opens a new one.
+PARENT_KEPT_SECONDS = 60.0
+
 
 @dataclass(frozen=True)
 class NativeContent:
