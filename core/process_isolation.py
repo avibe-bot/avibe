@@ -385,6 +385,58 @@ def probe_process_liveness(
     return "alive"
 
 
+def capture_writer(pid: int | None, fingerprint: str | None) -> dict[str, Any] | None:
+    """Record the direct parent too: only its death authorizes orphan Stop."""
+    from vibe.runtime import process_start_token
+
+    parent = os.getpid()
+    launch = _capture_marked(pid, fingerprint, parent)
+    if launch and (birth := process_start_token(parent)):
+        return dict(launch, parent_pid=parent, parent_birth=birth)
+    return None
+
+
+def _capture_marked(pid: int | None, fingerprint: str | None, parent: int) -> dict[str, Any] | None:
+    from vibe.runtime import process_start_token
+
+    if not isinstance(pid, int) or pid <= 1 or not is_valid_worker_fingerprint(fingerprint):
+        return None
+    try:
+        birth = process_start_token(pid)
+        process, live = _open_process_identity(pid)
+        if (birth and process.ppid() == parent and live.home_readable and not live.other_home and live.worker_fingerprint == fingerprint
+                and math.isfinite(live.create_time) and live.create_time > 0
+                and process.status() != psutil.STATUS_ZOMBIE and process_start_token(pid) == birth):
+            return dict(serialize_process_identity(PersistedProcessIdentity(pid, live.create_time, fingerprint)), birth=birth)
+    except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def writer_state(payload: object) -> ProcessLivenessStatus:
+    """Off-loop. A reoccupied pid is gone, an unreadable launch is not."""
+    from vibe.runtime import process_start_token
+
+    if not isinstance(payload, dict):
+        return "unknown"
+    owner = process_identity_from_payload(payload, payload.get("pid"))
+    birth = payload.get("birth")
+    if not owner or owner.pid <= 1 or not isinstance(birth, str) or not birth:
+        return "unknown"
+    try:
+        process, live = _open_process_identity(owner.pid)
+        token = process_start_token(owner.pid)
+        if process.status() == psutil.STATUS_ZOMBIE or (token and token != birth):
+            return "gone"
+        if token == birth and live.home_readable and process_identity_matches(owner, live):
+            return "alive"
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return "gone"
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        pass
+    return "unknown"
+
+
 def isolated_subprocess_kwargs(*, console: bool = True) -> dict[str, Any]:
     """Return subprocess kwargs that put a child outside this process group.
 

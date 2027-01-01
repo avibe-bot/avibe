@@ -15,6 +15,7 @@ from .base import (
     normalize_title_text,
     normalize_preview_text,
     read_json_lines,
+    restart_step_name,
 )
 from .types import BackendSessionTitle, NativeResumeSession
 
@@ -35,6 +36,17 @@ def _legacy_project_path(working_path: str) -> str:
 
 
 def completed_answer(session_id: str, route: dict) -> str | None:
+    result = _primary_history(session_id, route)
+    return result if isinstance(result, str) else None
+
+
+def interrupted_steps(session_id: str, route: dict) -> tuple[str, ...] | None:
+    """An empty tuple means between steps; None means no permission to continue."""
+    result = _primary_history(session_id, route)
+    return result if isinstance(result, tuple) else None
+
+
+def _primary_history(session_id: str, route: dict) -> str | tuple[str, ...] | None:
     """Read only the primary chain rooted at this write, not another receiver phase."""
     cwd, anchor = route.get("cwd"), route.get("claude_input")
     if not (cwd and anchor and re.fullmatch(r"[0-9a-fA-F-]{36}", session_id)):
@@ -52,14 +64,15 @@ def completed_answer(session_id: str, route: dict) -> str | None:
         if len(data) > limit or not data.endswith(b"\n"):
             return None
         rows = data.splitlines()[int(bool(start)):]
-        return _primary_answer(rows, anchor, session_id, cwd)
+        return _primary_chain(rows, anchor, session_id, cwd)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None
 
 
-def _primary_answer(rows, anchor, session_id, cwd):
+def _primary_chain(rows, anchor, session_id, cwd):
     parent, answer = None, None
-    seen, opened, calls = set(), set(), set()
+    seen, opened, calls = set(), {}, set()
+    ambiguous_tail = False
     batch, batch_key, split = {}, None, False
     for raw in rows:
         row = json.loads(raw)
@@ -119,7 +132,7 @@ def _primary_answer(rows, anchor, session_id, cwd):
                 # A failed tool still returned. Only a later clean end_turn proves the answer.
                 if part["type"] != "tool_result" or not isinstance(part.get("is_error", False), bool):
                     return None
-                opened.remove(part["tool_use_id"])
+                opened.pop(part["tool_use_id"])
             continue
         # Only consecutive single calls from one identified response can
         # form a batch. All other histories still require a linear chain.
@@ -136,7 +149,12 @@ def _primary_answer(rows, anchor, session_id, cwd):
             if opened or len(parts) != 1 or parts[0]["type"] != "text":
                 return None
             answer = parts[0]["text"]
+            if not isinstance(answer, str) or not answer.strip():
+                return None
         elif msg.get("stop_reason") in (None, "tool_use"):
+            # A dangling text block can be the answer. Only a subsequent
+            # tool request proves it was commentary rather than a final.
+            ambiguous_tail = msg.get("stop_reason") is None
             if msg.get("stop_reason") == "tool_use" and not any(p["type"] == "tool_use" for p in parts):
                 return None
             for part in parts:
@@ -146,10 +164,21 @@ def _primary_answer(rows, anchor, session_id, cwd):
                     if not part["id"] or part["id"] in calls:
                         return None
                     calls.add(part["id"])
-                    opened.add(part["id"])
+                    opened[part["id"]] = part
         else:
             return None
-    return answer if isinstance(answer, str) and answer.strip() else None
+    if answer is not None:
+        return answer
+    if not parent or ambiguous_tail or split:
+        return None
+    steps = []
+    for call in opened.values():
+        name = call["name"]
+        if name in ("AskUserQuestion", "ExitPlanMode"):
+            return None
+        command = call["input"]["command"] if name == "Bash" else None
+        steps.append(restart_step_name(name, command, shell=name == "Bash"))
+    return tuple(steps)
 
 
 class ClaudeNativeSessionProvider(NativeSessionProvider):
