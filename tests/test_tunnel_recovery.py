@@ -355,12 +355,8 @@ def _finish_retirement_after_restart():
     assert schedule.due_at == 1200 + schedule.delay_seconds
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
-@pytest.mark.parametrize('keep_original', [False, True], ids=['ordinary', 'keep_original'])
-@pytest.mark.parametrize('early_exit', [False, True], ids=['winner_exits_after', 'winner_exits_before'])
-def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_path, keep_original, early_exit):
+def _start_fixture_original(monkeypatch, tmp_path, keep_original):
     import shutil
-    import signal
     from urllib.parse import urlsplit
 
     from core.process_isolation import PROCESS_HOME_ENV
@@ -385,19 +381,81 @@ def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_
     assert remote_access._wait_candidate_ready(original, url)
     assert psutil.Process(original).environ()[PROCESS_HOME_ENV] == str(tmp_path.resolve())
 
+    return config, original, url
+
+
+class _SamplingClock:
     # Advance only the optimizer's sampling clock; processes, I/O and locks are real.
-    class SamplingClock:
-        now = 0.0
+    now = 0.0
 
-        def monotonic(self):
-            return self.now
+    def monotonic(self):
+        return self.now
 
+    def sleep(self, seconds):
+        time.sleep(.03)
+        self.now += seconds
+
+    def __getattr__(self, key):
+        return getattr(time, key)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
+def test_ra_tq_042_recovered_original_retires_real_candidate(monkeypatch, tmp_path, request):
+    """Script line loss and RTTs, not the choice, the signal or either listener's lifetime."""
+    from urllib.parse import urlsplit
+
+    config, original, url = _start_fixture_original(monkeypatch, tmp_path, True)
+
+    def cleanup():
+        assert remote_access.stop(config)['ok']
+
+    request.addfinalizer(cleanup)
+    birth = psutil.Process(original).create_time()
+    lines = tmp_path / f'{urlsplit(url).port}.lines'
+    scrape = remote_access.tunnel_quality.scrape_metrics
+    assert scrape(url, local=True).registered_connections == 4
+    lines.write_text('0')
+    assert scrape(url, local=True).registered_connections == 0
+    candidate = None
+
+    class RecoveryClock(_SamplingClock):
         def sleep(self, seconds):
-            time.sleep(.03)
-            self.now += seconds
+            nonlocal candidate
+            if seconds == 5 and candidate is None:
+                # The first evaluation pair has finished while the original was down.
+                candidate = remote_access._state_connector('candidate')
+                assert candidate['pid'] != original and candidate['metrics_url'] != url
+                assert scrape(candidate['metrics_url'], local=True).registered_connections == 4
+                assert scrape(url, local=True).registered_connections == 0
+                lines.write_text('4')
+                assert scrape(url, local=True).registered_connections == 4
+            super().sleep(seconds)
 
-        def __getattr__(self, key):
-            return getattr(time, key)
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_access, 'time', RecoveryClock())
+        remote_access._run_route_optimization(config, 'availability',
+                                             {**_quality(70), 'ha_connections': 0, 'protocol': 'quic'})
+    assert candidate is not None
+    state = remote_access._read_state()
+    assert state['active']['pid'] == remote_access._read_pid() == original, 'recovered faster original was replaced'
+    assert state['active']['metrics_url'] == url and psutil.Process(original).create_time() == birth
+    assert not state.get('candidate') and not state.get('draining')
+    assert not remote_access._candidate_pid_path().exists()
+    assert remote_access._recovery_payload()['last_result'] == 'improved'
+    assert not runtime.pid_alive(candidate['pid'])
+    with pytest.raises(ConnectionRefusedError):
+        scrape(candidate['metrics_url'], local=True)
+    assert scrape(url, local=True).registered_connections == 4
+    assert list(map(int, (tmp_path / 'connector-starts').read_text().split())) == [original, candidate['pid']]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
+@pytest.mark.parametrize('keep_original', [False, True], ids=['ordinary', 'keep_original'])
+@pytest.mark.parametrize('early_exit', [False, True], ids=['winner_exits_after', 'winner_exits_before'])
+def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_path, keep_original, early_exit):
+    import signal
+
+    config, original, _ = _start_fixture_original(monkeypatch, tmp_path, keep_original)
 
     def exit_winner():
         winner = remote_access._read_pid()
@@ -421,7 +479,7 @@ def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_
         return pid
 
     with monkeypatch.context() as patch:
-        patch.setattr(remote_access, 'time', SamplingClock())
+        patch.setattr(remote_access, 'time', _SamplingClock())
         patch.setattr(remote_access, '_spawn_connector', observe_spawn)
         patch.setattr(runtime, 'os', fault)
         remote_access._run_route_optimization(config, 'availability',
