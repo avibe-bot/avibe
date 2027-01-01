@@ -3587,7 +3587,7 @@ async def current_instance_permissions_project_access_put(
         from vibe import permissions
 
         authorization_context = getattr(g, "authorization_context", None)
-        if authorization_context is None or not authorization_context.can_manage_instance:
+        if authorization_context is None or not authorization_context.can_manage_access_members:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             body = await starlette_request.body()
@@ -3631,7 +3631,7 @@ async def current_instance_permissions_resource_access_get(
         from vibe import permissions
 
         authorization_context = getattr(g, "authorization_context", None)
-        if authorization_context is None or not authorization_context.can_read_instance:
+        if authorization_context is None or not authorization_context.can_manage_instance:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             result = await asyncio.to_thread(

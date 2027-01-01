@@ -2319,7 +2319,7 @@ def test_out_of_order_mutation_acknowledgement_keeps_the_newer_watermark_epoch(
     )
 
 
-def test_permissions_http_policy_allows_viewer_reads_but_owner_only_mutations() -> None:
+def test_permissions_http_policy_separates_instance_reads_resource_reads_and_writes() -> None:
     assert http_authorization_policy("GET", "/api/permissions").minimum_role == "viewer"
     assert (
         http_authorization_policy("PUT", "/api/permissions/authorized-users").minimum_role
@@ -2335,7 +2335,7 @@ def test_permissions_http_policy_allows_viewer_reads_but_owner_only_mutations() 
         http_authorization_policy(
             "GET", "/api/permissions/resources/agent/agent-1/access"
         ).minimum_role
-        == "viewer"
+        == "member"
     )
     assert (
         http_authorization_policy(
