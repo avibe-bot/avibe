@@ -13991,7 +13991,7 @@ class SessionTurnManager:
 
         return (state, True) if await asyncio.to_thread(change) else ("changed", False)
 
-    async def _recover_native_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
+    async def _recover_native_final(self, session_id: str, turn_id: str, attempt_id: str, backend: str) -> bool:
         """Use the live terminal dispatcher, including its delivery and Run receipts."""
         from core.agent_output import TurnEnd, emit_output
         from core.restart_resume import stop_requested
@@ -14001,7 +14001,9 @@ class SessionTurnManager:
             return True
         self._recovering_finals.add(turn_id)
         try:
-            found = await asyncio.to_thread(self._native_final, turn_id)
+            # A stalled transcript must not block every later Session in the startup pass.
+            found = await asyncio.wait_for(asyncio.to_thread(self._native_final, turn_id),
+                                           timeout=3 if backend == "claude" else None)
             if not found:
                 return False
             thread, native, answer = found
@@ -14791,7 +14793,7 @@ class SessionTurnManager:
                             continue
                     can_recover = not is_outage_trial and writer in ("legacy", "gone")
                     if (backend in ("codex", "claude") and can_recover
-                            and await self._recover_native_final(target_session, turn_id, attempt_id)):
+                            and await self._recover_native_final(target_session, turn_id, attempt_id, backend)):
                         recovered.append(target_session)
                         continue
                     if backend == "claude" and writer != "gone":
