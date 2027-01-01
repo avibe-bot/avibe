@@ -240,15 +240,7 @@ impl RuntimeState {
             diagnostics.record("computer-use.driver-unavailable", &[("reason", reason.to_owned())]);
         }
         let assets_valid = paths.assets_valid(profile);
-        let mut lifecycle = match &stored {
-            StoredComputerUseState::Current(record) => ComputerUseLifecycle::from_record(record),
-            _ => ComputerUseLifecycle::off(),
-        };
-        if driver_issue.is_some() && lifecycle.enabled() {
-            lifecycle.set_error("assets_invalid");
-        } else {
-            lifecycle.recover_on_launch();
-        }
+        let lifecycle = restored_lifecycle(&stored, driver_issue, assets_valid);
         view.lock().expect("computer-use view").invalid_state = matches!(stored, StoredComputerUseState::Invalid(_));
         let state = Self {
             app,
@@ -645,6 +637,25 @@ impl RuntimeState {
         }
         crate::refresh_computer_use_control(&self.app);
     }
+}
+
+fn restored_lifecycle(
+    stored: &StoredComputerUseState,
+    driver_issue: Option<&str>,
+    assets_valid: bool,
+) -> ComputerUseLifecycle {
+    let mut lifecycle = match stored {
+        StoredComputerUseState::Current(record) => ComputerUseLifecycle::from_record(record),
+        _ => ComputerUseLifecycle::off(),
+    };
+    if driver_issue.is_some() && lifecycle.enabled() {
+        lifecycle.set_error("assets_invalid");
+    } else if assets_valid && lifecycle.reason() == Some("assets_invalid") {
+        lifecycle.recover_healed_assets_on_launch();
+    } else {
+        lifecycle.recover_on_launch();
+    }
+    lifecycle
 }
 
 async fn apply_transition(

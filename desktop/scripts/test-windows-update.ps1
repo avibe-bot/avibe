@@ -438,6 +438,26 @@ public class Installer {
             if ([DateTime]::UtcNow -gt $deadline) { throw 'Restored old app was not relaunched after rollback' }
             Start-Sleep -Milliseconds 100
         }
+
+        # Rollback must succeed when the new app has a signed driver but the saved backup lacks one
+        # (e.g. antivirus removed cua-driver.exe before the update).
+        $rbNoDrv = New-SignedRollbackCase 'absent-backup-driver'
+        Remove-Item -LiteralPath (Join-Path $rbNoDrv.Bak 'computer-use\cua-driver.exe') -Force
+        Invoke-AvibeRollback ([pscustomobject]@{
+            directory=$rbNoDrv.Inst; staging=$rbNoDrv.Stage; executable=(Join-Path $rbNoDrv.Inst 'app.exe');
+            backup=$rbNoDrv.Bak; version='3.1.1'; expectedRuntimeId=$rbNoDrv.RtId; pid=2147483647
+        })
+        if ((Get-FileHash (Join-Path $rbNoDrv.Inst 'app.exe')).Hash -ne (Get-FileHash $old).Hash) {
+            throw 'Rollback with absent backup driver did not restore old executable'
+        }
+        if (Test-Path -LiteralPath (Join-Path $rbNoDrv.Inst 'computer-use\cua-driver.exe')) {
+            throw 'Rollback with absent backup driver unexpectedly left a driver behind'
+        }
+        $deadlineNoDrv = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $rbNoDrv.Inst 'ran-old'))) {
+            if ([DateTime]::UtcNow -gt $deadlineNoDrv) { throw 'Rollback with absent backup driver did not relaunch old app' }
+            Start-Sleep -Milliseconds 100
+        }
     }
 
     $negCases = if ($isDisposableCiRunner) {
