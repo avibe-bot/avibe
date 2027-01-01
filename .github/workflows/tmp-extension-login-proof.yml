@@ -25,19 +25,9 @@ jobs:
           sudo chmod -R a+rX /w/chromium /w/playwright /w/extension
           sudo install -o root -g root -m 4755 chromium/chrome-linux64/chrome_sandbox chromium/chrome-linux64/chrome-sandbox
           sudo groupadd -g 1101 b; sudo useradd -u 1101 -g 1101 -d /run/w -s /usr/sbin/nologin -M b; sudo install -d -m 700 -o 1101 -g 1101 /run/w
-          node=$(readlink -f "$(command -v node)"); sudo install -m 755 "$node" /usr/local/bin/node-first; echo "[first] fs of /run/w: $(stat -f -c %T /run/w)"
-          sudo systemd-run --quiet --wait --unit=first-browser --uid=1101 --gid=1101 --property=LimitCORE=0 --property=PrivateNetwork=no --property=TimeoutStopSec=3 --property=RuntimeMaxSec=70s \
+          node=$(readlink -f "$(command -v node)"); sudo install -m 755 "$node" /usr/local/bin/node-first; sudo cp "$GITHUB_WORKSPACE"/browser-extension/tmp-login/{stay.mjs,live.py} /w/; sudo chmod 644 /w/stay.mjs /w/live.py
+          sudo systemd-run --quiet --unit=first-browser --uid=1101 --gid=1101 --property=LimitCORE=0 --property=TimeoutStopSec=3 --property=RuntimeMaxSec=70s \
             --property=StandardOutput=append:/run/first.log --property=StandardError=append:/run/first.log --setenv=HOME=/run/w --setenv=XDG_RUNTIME_DIR=/run/w --setenv=LANG=C.UTF-8 --setenv=LC_ALL=C.UTF-8 \
-            /usr/bin/xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/local/bin/node-first /w/first-run.mjs; echo "[first] unit ended $?"
-          sudo cat /run/first.log | head -40
-      - name: The fence, in a network of its own
-        run: |
-          sudo unshare -n bash -c 'ip link set lo up
-          nft -f - <<NFT
-          table inet t {
-           chain local_in { type filter hook input priority 0; policy drop; iifname "lo" accept; }
-           chain local_out { type filter hook output priority 0; policy drop; oifname "lo" accept; }
-           chain no_forward { type filter hook forward priority 0; policy drop; }
-          }
-          NFT
-          echo "[first] nft $(nft -j list table inet t)"'
+            /usr/bin/xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/local/bin/node-first /w/stay.mjs
+          for _ in $(seq 1 25); do sudo test -f /run/w/ready && break; sleep 1; done
+          sudo python3 -I -B /w/live.py; sudo cat /run/first.log | head -20
