@@ -263,6 +263,16 @@ def test_permissions_011_resource_acl_round_trip_and_conflict(harness) -> None:
     }
     assert readback.status_code == 200
     assert readback.get_json()["resource"] == write.get_json()["resource"]
+
+    manager = harness.remote_client("member").get(resource_path, base_url=REMOTE_ORIGIN)
+    assert manager.status_code == 200
+    assert manager.get_json() == readback.get_json()
+    before = len(harness.backend_requests)
+    viewer = harness.remote_client("viewer").get(resource_path, base_url=REMOTE_ORIGIN)
+    assert viewer.status_code == 403
+    assert viewer.get_json() == {"ok": False, "error": "instance_access_forbidden", "required_role": "member"}
+    assert len(harness.backend_requests) == before
+
     backend_write = next(
         request
         for request in harness.backend_requests

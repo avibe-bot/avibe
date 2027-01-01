@@ -81,6 +81,9 @@ _DATABASE = ("storage/alembic", "storage/models.py", "storage/migrations.py", "s
 _SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
 _SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
+#: The owner's GitHub account, which everybody merges with. Its number is the same for every reader; the
+#: comment's `author_association` is not: a private membership shows as MEMBER to members only, never to this workflow.
+_MERGES_AS = 5381613
 _CONSENT_RE = re.compile(r"program-layer consent ([0-9a-f]{40}) ((?:deputy|steward) [0-9]+(?: (?:deputy|steward) [0-9]+)?)")
 
 _PACKAGES = frozenset({"vibe", "core", "config", "modules", "storage", "avibe_device"})
@@ -240,7 +243,7 @@ def _consent(api: Any, merge: Merge, number: int, head_sha: str, merged_at: Any)
         found = _CONSENT_RE.fullmatch(str(comment.get("body", "")).strip())
         if (
             found and found[1] == head_sha
-            and comment.get("author_association") in {"OWNER", "MEMBER"}
+            and (comment.get("user") or {}).get("id") == _MERGES_AS
             and comment.get("created_at") == comment.get("updated_at")
             and backstop._timestamp(comment.get("created_at"), context="comment time") <= merged_at
         ):
@@ -274,32 +277,27 @@ def admit(source_sha: str, *, api: Any, index: Mapping[str, Any], repo: Path = R
 
     merged = _git("tag", "--merged", source_sha, "--list", "v*", "gh-v*", repo=repo).decode().split()
     tags = sorted((tag for tag in merged if _TAG_RE.fullmatch(tag)), key=_version_key, reverse=True)[:12]
-    over: dict[str, int] = {}
-    usable: list[tuple[str, list[Merge]]] = []
-    for tag in tags:
-        merges = merges_since(tag, source_sha, repo=repo)
-        if carries_over(tag, source_sha, merges, repo=repo):
-            over[_version(tag)] = place - len(merges)
-            usable.append((tag, merges))
-    base = next((tag for tag, _merges in usable if _published_wheel(api, tag)), None)
-    if base is None:
+    # Over the newest released app alone. What came into it without a mark reaches an older app by that release and
+    # not by a layer: whoever still runs the older one installs the release first.
+    base = next((tag for tag in tags if _published_wheel(api, tag)), None)
+    merges = merges_since(base, source_sha, repo=repo) if base else []
+    if base is None or not carries_over(base, source_sha, merges, repo=repo):
         raise LayerError("no released app can carry this commit; the next RC brings it")
 
-    longest = max((merges for _tag, merges in usable), key=len)
+    sealed = place - len(merges)
     touched: dict[str, int] = {}
-    for merge in longest:
+    for merge in merges:
         for kind in touches(merge.files):
             touched.setdefault(kind, merge.place)
     consents = []
-    settled = max(published, over[_version(base)])
-    for merge in longest:
-        if merge.place > settled:
+    for merge in merges:
+        if merge.place > published:
             number, head_sha, merged_at = backstop._merged_pull(api, merge.sha)
             if needs_consent(merge.files):
                 consents.append(_consent(api, merge, number, head_sha, merged_at))
     return Plan(
         name=f"{place}-{source_sha[:12]}", version=f"{_version(base)}.post{place}", source_sha=source_sha,
-        over=over, touched=touched, consents=consents, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
+        over={_version(base): sealed}, touched=touched, consents=consents, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
     )
 
 
@@ -503,7 +501,8 @@ def seal(kind: str, payload: Mapping[str, Any], *, key_id: str, keys: dict[str, 
 
 
 def root_statement(version: int, keys: Mapping[str, str], *, root: str, signature: str | None) -> bytes:
-    """`keys.json`, or without a signature what the root key has to sign: the digest, in hex.
+    """`keys.json`, or without a signature what the root key has to sign: the bytes themselves, so that whoever
+    signs sees the list and not its digest.
 
     The keys named here are all the keys there are: a key left out is thrown out
     on every computer that reads the statement.
@@ -513,7 +512,10 @@ def root_statement(version: int, keys: Mapping[str, str], *, root: str, signatur
     if signature is not None:
         return seal("keys", payload, key_id=root, keys=_roots(), sign=lambda _digest: signature)
     raw = json.dumps({"schema_version": 1, "kind": "keys", **payload}, sort_keys=True, separators=(",", ":")).encode()
-    return loader.digest_to_sign("keys", raw).hex().encode()
+    content = b"avibe:program-layer:keys:v1\n" + raw
+    if hashlib.sha256(content).digest() != loader.digest_to_sign("keys", raw):
+        raise LayerError("the app's loader checks other bytes than these")
+    return content
 
 
 @contextlib.contextmanager
@@ -754,7 +756,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     step.add_argument("--version", type=int, required=True)
     step.add_argument("--key", action="append", required=True, metavar="ID=PUBLIC_KEY")
     step.add_argument("--root", required=True, help="the root key's ID in roots.json")
-    step.add_argument("--signature", help="the root key's signature of the printed digest; writes keys.json")
+    what = step.add_mutually_exclusive_group(required=True)
+    what.add_argument("--to-sign", type=Path, metavar="FILE", help="writes what the root key has to sign, and prints its SHA-256")
+    what.add_argument("--signature", help="the root key's signature of that file; writes keys.json")
     commands.add_parser("touches").add_argument("paths", nargs="*")
     args = parser.parse_args(argv)
 
@@ -765,7 +769,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "keys":
         made = root_statement(args.version, dict(item.split("=", 1) for item in args.key), root=args.root, signature=args.signature)
         if args.signature is None:
-            print(made.decode())
+            args.to_sign.write_bytes(made)
+            print(hashlib.sha256(made).hexdigest())
         else:
             (SEAL / "keys.json").write_bytes(made)
         return 0

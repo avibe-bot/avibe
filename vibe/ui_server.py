@@ -966,7 +966,7 @@ def _declared_proxy_admits(config, headers, peer, *, direct_ingress, websocket=F
 def _trusted_public_origin_local_request(config: V2Config | None) -> bool:
     peer = _request_peer_address()
     return (_declared_proxy_admits(config, request.headers, peer, direct_ingress=_is_direct_ingress_request())
-            and (not peer.is_loopback or local_origin.allowed(request._request.scope)))
+            and local_origin.allowed(request._request.scope))
 
 
 def _is_mutation_guard_exempt() -> bool:
@@ -1462,21 +1462,14 @@ def _docker_route_table_lines() -> list[str]:
         return []
 
 
+def _declared_docker_peer(peer: ipaddress._BaseAddress | None) -> bool:
+    return (peer is not None and _env_flag_enabled("VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS")
+            and _has_loopback_only_docker_port_binding()
+            and peer in _trusted_docker_loopback_peer_addresses())
+
+
 def _is_trusted_docker_peer() -> bool:
-    if not _env_flag_enabled("VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS"):
-        return False
-    if not _has_loopback_only_docker_port_binding():
-        return False
-
-    remote_addr = (request.remote_addr or "").strip()
-    try:
-        address = ipaddress.ip_address(remote_addr)
-    except ValueError:
-        return False
-    address = getattr(address, "ipv4_mapped", None) or address
-
-    return (address in _trusted_docker_loopback_peer_addresses()
-            and (not address.is_loopback or local_origin.allowed(request._request.scope)))
+    return _declared_docker_peer(_request_peer_address()) and local_origin.allowed(request._request.scope)
 
 
 def _is_trusted_docker_loopback_request() -> bool:
@@ -1690,7 +1683,7 @@ def _is_wildcard_setup_host_request(config: V2Config | None) -> bool:
         return False
     if host_address.is_unspecified:
         return False
-    if not _is_private_address(host_address):
+    if not _is_private_address(host_address) or not local_origin.allowed(request._request.scope):
         return False
     if _local_interface_network(host_address, interface_filter=_allows_wildcard_setup_host_trust) is None:
         return False
@@ -1723,7 +1716,7 @@ def _is_setup_host_request(config: V2Config | None) -> bool:
         return False
     if not _is_private_address(setup_address):
         return False
-    if _effective_normalized_host() != setup_host:
+    if _effective_normalized_host() != setup_host or not local_origin.allowed(request._request.scope):
         return False
     # Any forwarded header (including non-Cloudflare proxies like nginx /
     # Caddy / Traefik) means we cannot trust request.remote_addr to identify
@@ -3532,8 +3525,19 @@ async def current_instance_permissions_get(starlette_request: FastAPIRequest):
         if authorization_context is None or not authorization_context.can_read_instance:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
-            result = await asyncio.to_thread(permissions.get_current_permissions)
-            response = jsonify(permissions.response_payload(result))
+            def _load_payload():
+                result = permissions.get_current_permissions()
+                if authorization_context.can_manage_instance:
+                    return permissions.response_payload(result)
+                with _projects_engine().connect() as conn:
+                    return permissions.response_payload(
+                        result,
+                        context=authorization_context,
+                        conn=conn,
+                    )
+
+            payload = await asyncio.to_thread(_load_payload)
+            response = jsonify(payload)
             response.headers["Cache-Control"] = "private, no-store"
             return response
         except Exception as error:
@@ -3584,7 +3588,7 @@ async def current_instance_permissions_project_access_put(
         from vibe import permissions
 
         authorization_context = getattr(g, "authorization_context", None)
-        if authorization_context is None or not authorization_context.can_manage_instance:
+        if authorization_context is None or not authorization_context.can_manage_access_members:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             body = await starlette_request.body()
@@ -3628,7 +3632,7 @@ async def current_instance_permissions_resource_access_get(
         from vibe import permissions
 
         authorization_context = getattr(g, "authorization_context", None)
-        if authorization_context is None or not authorization_context.can_read_instance:
+        if authorization_context is None or not authorization_context.can_manage_instance:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             result = await asyncio.to_thread(
@@ -4474,12 +4478,13 @@ class _SetupNetworkMiddleware:
             # The route checks personal authority; the binding owns the connection.
             await binding_cut.serve(self.app, scope, receive, send)
             return
-        if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
+        if (state is not BindingState.UNAVAILABLE and _websocket_docker_candidate(conn)
+                and await local_origin.check(scope)):
             await self.app(scope, receive, send)
             return
         if (await ui_liveness.offload(_declared_proxy_admits, config, conn.headers, peer, direct_ingress=False,
                                       websocket=scope['type'] == 'websocket')
-                and (not peer.is_loopback or await local_origin.check(scope))):
+                and await local_origin.check(scope)):
             # The lease belongs to this pair even across binding publication. A
             # subsequent withdrawal must not fall through to another old grant.
             def same_proxy(current, current_state):
@@ -4488,18 +4493,23 @@ class _SetupNetworkMiddleware:
             await serve_setup_connection(self.app, scope, receive, send, same_proxy)
             return
         if state is BindingState.UNBOUND:
-            if (scope['type'] == 'http' and peer is not None and peer.is_loopback and _is_loopback_host(host)
-                    and not _websocket_has_trusted_forwarded_metadata(conn) and _loopback_proxy_headers(conn.headers)):
-                await local_origin.check(scope)
             # A private-IP stream must keep its own admission. Classify the
             # origin, not the result of a second, fallible interface lookup:
             # a transient lookup failure cannot turn a LAN lease into an
             # unrestricted lease. Other origins retain the binding fence.
             try:
                 address = ipaddress.ip_address(name)
-                private_origin = _is_private_address(address) and not address.is_loopback
             except ValueError:
-                private_origin = False
+                address = None
+            private_host = address is not None and _is_private_address(address)
+            private_origin = private_host and not address.is_loopback
+            # Prepare the request result before the route or lease reads its own
+            # settings snapshot. The forwarded host is never the socket peer.
+            forwarded = _websocket_has_trusted_forwarded_metadata(conn)
+            loopback_proxy = (scope['type'] == 'http' and peer is not None and peer.is_loopback
+                              and _is_loopback_host(host) and not forwarded and _loopback_proxy_headers(conn.headers))
+            if private_host or loopback_proxy or (forwarded and conn.headers.get('x-forwarded-host')):
+                await local_origin.check(scope)
 
             def still_admitted(current, current_state):
                 return current_state is BindingState.UNBOUND and (not private_origin or _websocket_is_local_request(conn, current))
@@ -6070,25 +6080,13 @@ def _websocket_local_trust_peer_address(websocket: Any) -> ipaddress._BaseAddres
     return _websocket_trusted_forwarded_client_address(websocket)
 
 
-def _websocket_is_trusted_docker_peer(websocket: Any) -> bool:
-    if not _env_flag_enabled("VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS"):
-        return False
-    if not _has_loopback_only_docker_port_binding():
-        return False
-    address = _websocket_peer_address(websocket)
-    if address is None:
-        return False
-
-    return (address in _trusted_docker_loopback_peer_addresses()
-            and (not address.is_loopback or local_origin.allowed(getattr(websocket, 'scope', None) or {})))
+def _websocket_docker_candidate(websocket: Any) -> bool:
+    return (not _websocket_has_forwarded_metadata(websocket) and _is_loopback_host(websocket.headers.get("host"))
+            and _declared_docker_peer(_websocket_peer_address(websocket)))
 
 
 def _websocket_is_trusted_docker_loopback_request(websocket: Any) -> bool:
-    if _websocket_has_forwarded_metadata(websocket):
-        return False
-    if not _is_loopback_host(websocket.headers.get("host")):
-        return False
-    return _websocket_is_trusted_docker_peer(websocket)
+    return _websocket_docker_candidate(websocket) and local_origin.allowed(getattr(websocket, 'scope', None) or {})
 
 
 def _websocket_is_private_peer(websocket: Any) -> bool:
@@ -6106,7 +6104,7 @@ def _websocket_trusted_public_origin_local_request(websocket: Any, config: V2Con
     return (_declared_proxy_admits(config, websocket.headers, peer,
                                    direct_ingress=scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None,
                                    websocket=scope.get('type') == 'websocket')
-            and (not peer.is_loopback or local_origin.allowed(scope)))
+            and local_origin.allowed(scope))
 
 
 def _websocket_peer_shares_setup_host_network(
@@ -6143,7 +6141,7 @@ def _websocket_is_wildcard_setup_host_request(websocket: Any, config: V2Config |
         return False
     if host_address.is_unspecified:
         return False
-    if not _is_private_address(host_address):
+    if not _is_private_address(host_address) or not local_origin.allowed(getattr(websocket, 'scope', None) or {}):
         return False
     if _local_interface_network(host_address, interface_filter=_allows_wildcard_setup_host_trust) is None:
         return False
@@ -6171,7 +6169,8 @@ def _websocket_is_setup_host_request(websocket: Any, config: V2Config | None) ->
         return False
     if not _is_private_address(setup_address):
         return False
-    if _websocket_normalized_host(websocket) != setup_host:
+    if (_websocket_normalized_host(websocket) != setup_host
+            or not local_origin.allowed(getattr(websocket, 'scope', None) or {})):
         return False
     if _websocket_has_untrusted_forwarded_metadata(websocket):
         return False
@@ -9407,6 +9406,7 @@ async def _run_update_control(action: str, enabled: bool | None = None):
         expire_control_request,
     )
     from vibe.desktop_update_request import DesktopUpdateRequestError
+    from vibe.desktop_update_status import is_desktop_shell_reconnecting
     from vibe.sse_broker import broker
     from vibe.upgrade import is_desktop_managed_runtime
 
@@ -9434,6 +9434,9 @@ async def _run_update_control(action: str, enabled: bool | None = None):
             return jsonify({"ok": False, "error": "update_check_failed", "snapshot": snapshot}), 502
         return jsonify({"ok": True, "snapshot": snapshot})
 
+    if await asyncio.to_thread(is_desktop_shell_reconnecting):
+        return jsonify({"ok": False, "error": "desktop_shell_reconnecting"}), 503
+
     try:
         decision = await asyncio.to_thread(create_or_reuse_control_request, action, enabled)
     except DesktopUpdateRequestError as exc:
@@ -9454,7 +9457,12 @@ async def _run_update_control(action: str, enabled: bool | None = None):
         remaining = deadline - loop.time()
         if remaining <= 0:
             await asyncio.to_thread(expire_control_request, request_id)
-            return jsonify({"ok": False, "request_id": request_id, "error": "desktop_shell_unavailable"}), 503
+            error_code = (
+                "desktop_shell_reconnecting"
+                if await asyncio.to_thread(is_desktop_shell_reconnecting)
+                else "desktop_shell_unavailable"
+            )
+            return jsonify({"ok": False, "request_id": request_id, "error": error_code}), 503
         await asyncio.sleep(min(_DESKTOP_UPDATE_ACK_POLL_SECONDS, remaining))
 
 
@@ -9512,6 +9520,7 @@ async def desktop_update_request():
         expire_desktop_update_request,
         valid_target_version,
     )
+    from vibe.desktop_update_status import is_desktop_shell_reconnecting
     from vibe.sse_broker import broker
     from vibe.upgrade import is_desktop_managed_runtime
     from vibe.upgrade_interruptions import count_upgrade_interruptions
@@ -9540,6 +9549,12 @@ async def desktop_update_request():
     if not confirm_interrupt and interruptions.requires_confirmation:
         return _upgrade_confirmation_response(interruptions)
 
+    if await asyncio.to_thread(is_desktop_shell_reconnecting):
+        return (
+            jsonify({"ok": False, "error": "desktop_shell_reconnecting"}),
+            503,
+        )
+
     try:
         decision = await asyncio.to_thread(create_or_reuse_desktop_update_request, target)
     except DesktopUpdateRequestError as exc:
@@ -9555,8 +9570,13 @@ async def desktop_update_request():
     )
     if acknowledged is None:
         await asyncio.to_thread(expire_desktop_update_request, decision.request["request_id"])
+        error_code = (
+            "desktop_shell_reconnecting"
+            if await asyncio.to_thread(is_desktop_shell_reconnecting)
+            else "desktop_shell_unavailable"
+        )
         return (
-            jsonify({"ok": False, "error": "desktop_shell_unavailable"}),
+            jsonify({"ok": False, "error": error_code}),
             503,
         )
     status, remote = acknowledged
@@ -10272,6 +10292,8 @@ def desktop_local_instance_prepare():
     payload = request.json
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
+    if kept := _kept_for_the_person("prepare to bind"):  # It reserves this computer for one account.
+        return jsonify({"ok": False, "error": kept[0]}), kept[1]
     return _desktop_local_response(lambda: desktop_local_instance.prepare(
         payload.get("account_id"), payload.get("expected_binding_revision"),
     ))
@@ -10338,7 +10360,41 @@ def _direct_rebind_denial():
     return None
 
 
-def _claim_route(operation, *, constrained=False):
+def _kept_for_the_person(step: str) -> tuple[str, int] | None:
+    """Why this request does not get ``step``, which only the person at this computer takes: to bind it, or to take a binding away.
+
+    Refused is a program that was seen to be started by Avibe, and one that has left: nobody is there to read the answer, and a
+    person who closed the page presses again. Whoever else cannot be looked at counts as the person, as somebody at another computer
+    does: a wrong refusal shuts a new user out. What a request says of its way here (headers, address) is its own word and spares
+    nobody the look; only who has signed in is not looked at. Reads processes, so never on the event loop.
+    """
+    from vibe.local_caller import ANOTHER_USER, HIDES, Crowded, looks
+
+    if getattr(_request_authorization_context(), "is_remote", False):
+        return None
+    scope = request._request.scope
+    try:
+        caller, unseen = looks.at(tuple(scope["client"]), tuple(scope["server"])), None
+    except Crowded:
+        logger.warning("Remote access: %s put off, too many ask at once", step)
+        return "rate_limited", 429
+    except Exception as exc:
+        caller, unseen = None, type(exc).__name__
+    if caller and caller.agent and caller.agent != HIDES:
+        # Both words come from that program itself.
+        logger.warning("Remote access: %s refused, only the user does this: %.80r, %s, says it is of Session %.80r",
+                       step, caller.name, caller.agent, caller.session)
+        return "agent_opened_this", 403
+    if local_origin.hung_up(scope):
+        logger.warning("Remote access: %s refused, whoever asked has left", step)
+        return "agent_opened_this", 403
+    if unseen or caller.agent or caller.name == ANOTHER_USER:
+        logger.warning("Remote access: %s, who asks could not be seen: %s", step, unseen or caller.agent or caller.name)
+    return None
+
+
+def _claim_route(operation, *, constrained=False, step=None):
+    """``step``: what only the person decides, as the log names it; an Agent is refused there."""
     from vibe.desktop_local_instance import LocalInstanceError
     from vibe.personal_claim_client import ClaimError
     from vibe.personal_claims import rebind_claims, redirect_claims
@@ -10358,6 +10414,8 @@ def _claim_route(operation, *, constrained=False):
     denied = _access_administration_forbidden()
     if denied is not None:
         return denied
+    if step and (kept := _kept_for_the_person(step)):
+        return jsonify({"state": "error", "code": kept[0]}), kept[1]
     try:
         return operation(rebind_claims if constrained else redirect_claims)
     except LocalInstanceError as exc:
@@ -10397,7 +10455,7 @@ def sign_in_again_start():
             raise ClaimError("invalid_request")
         return jsonify(sign_in_claims.start(request.json.get("locale", "en"), on_bound=_on_claim_bound)), 201
 
-    return _claim_route(start, constrained=True)
+    return _claim_route(start, constrained=True, step="sign in again")
 
 
 @app.route("/api/remote-access/rebind/sign-in/<claim_id>", methods=["GET"])
@@ -10444,7 +10502,7 @@ def _start_redirect_claim(*, constrained):
                                 expires=datetime.fromisoformat(body['expires_at'].replace('Z', '+00:00')))
         return response, 201
 
-    return _claim_route(start, constrained=constrained)
+    return _claim_route(start, constrained=constrained, step="bind again" if constrained else "bind")
 
 
 @app.route("/api/remote-access/claims/<claim_id>", methods=["GET"])
@@ -10503,7 +10561,7 @@ def _rebind_reset_route(claim_id, *, preview, action='legacy'):
                                        confirmation=body.get('confirmation_id'))
         return jsonify(result), 202 if result.get('state') in ('unbinding', 'resetting') else 200
 
-    return _claim_route(reset, constrained=True)
+    return _claim_route(reset, constrained=True, step='take the binding away')
 
 
 @app.route("/api/remote-access/rebind/claims/<claim_id>/cancel", methods=["POST"])
@@ -10593,6 +10651,8 @@ def remote_access_vibe_cloud_pair():
             return jsonify({"ok": False, "error": "pairing_recovery_unavailable"}), 503
         # Check again under the writer lock, before any one-time redeem or keyless replay.
         desktop["unbound_only"] = True
+    if kept := _kept_for_the_person("bind with a key"):
+        return jsonify({"ok": False, "error": kept[0]}), kept[1]
     result = remote_access.pair(
         payload.get("pairing_key", ""),
         payload.get("backend_url", "https://avibe.bot"),
@@ -12355,6 +12415,8 @@ def _unbind_request(*, preview, damaged=False):
     body = request.json
     if not isinstance(body, dict) or set(body) != (set() if preview else {'confirmation_id'}):
         return answer({'error': 'invalid_request'}, 400)
+    if kept := _kept_for_the_person('take the binding away'):
+        return answer({'error': kept[0]}, kept[1])
     actor = (damaged, *viewer, origin, hashlib.sha256(csrf.encode()).digest())
     try:
         if preview:

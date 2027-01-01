@@ -589,6 +589,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if not WINDOWS_MAIL_CUSTODY_PATHS.isdisjoint(paths):
         groups = groups | {'windows-mail-custody'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if not {'vibe/local_origin.py', 'tests/test_ui_connector_origin.py'}.isdisjoint(paths):
+        groups = groups | {'windows-connector-origin'}
+        extra_jobs = extra_jobs | {'windows-control-ipc'}
     if 'core/macos_desktop_wake.py' in paths or 'tests/test_macos_desktop_wake.py' in paths:
         groups = groups | {'macos-desktop-wake'}
         extra_jobs = extra_jobs | {'macos-native-checks', 'model-hub-lifecycle-native'}

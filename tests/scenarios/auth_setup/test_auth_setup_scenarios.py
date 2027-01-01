@@ -664,6 +664,44 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
 
 
+@pytest.mark.parametrize("address", ["opens late", "does not open", "Ctrl+C"])
+def test_a_fresh_server_is_bound_although_its_address_does_not_answer_yet(terminal, monkeypatch, capsys, address):
+    """AUTH-SETUP-972: a fresh server -> signed in, accepted, bound, Avibe started, connected -> Cloudflare still shows its
+    error page -> the terminal waits and says Ready once the address answers, or what to do when it has not. Bound in any
+    case, with exit code 0, and the address and the account are the last words."""
+    from config.v2_config import V2Config
+    from tests.test_pairing_recovery import address_answers
+    from vibe import cli, remote_access, remote_rebind, runtime
+
+    starts, waits = [], remote_access._ADDRESS_QUESTION_SECONDS
+    monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
+    monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
+    monkeypatch.setattr(cli, "_start_from_cli", lambda **_how: starts.append(True) or 0)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)
+    asked = address_answers(monkeypatch, 530, *([530, 200] if address == "opens late" else []))
+    if address != "opens late":
+        opens = remote_access.address_opens
+
+        def nothing(**how):  # The long wait, cut short by time or by him.
+            if not how and address == "Ctrl+C":
+                raise KeyboardInterrupt
+            return opens(within=how.get("within", waits / 10))
+
+        monkeypatch.setattr(remote_access, "address_opens", nothing)
+    terminal.answers = ["y"]
+    monkeypatch.setattr(sys, "argv", ["vibe", "remote", "login"])
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+
+    shown, late = capsys.readouterr(), address == "opens late"
+    assert stopped.value.code == 0 and not shown.err and starts == [True] and len(asked) >= (3 if late else 1)
+    assert V2Config.load().remote_access.vibe_cloud.is_runtime_paired() and not remote_access.pending_pairing_record_exists()
+    assert shown.out.index("Bound.") < shown.out.index("Starting Avibe") < shown.out.index(remote_rebind.TEXT["address_wait"])
+    assert ("Ready." in shown.out, remote_rebind.TEXT["address_soon"] in shown.out) == (late, not late)
+    assert shown.out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.")
+
+
 def test_a_bound_computer_signs_in_again_for_the_same_avibe(damaged, terminal, monkeypatch, capsys):
     """AUTH-SETUP-971: a computer that is bound -> its owner types `vibe remote login` and says that he wants to sign in
     again -> avibe.bot gives another Avibe: declined, the binding stands -> the next link gives the same one: new
@@ -759,12 +797,12 @@ async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
 
 
 def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, monkeypatch):
-    """AUTH-SETUP-968: remote access turned on at the computer's own page -> he puts it into his organisation at
-    avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
+    """AUTH-SETUP-968: a program that Avibe started asks for what the page asks for, and nothing begins -> remote access
+    turned on at the computer's own page -> he puts it into his organisation at avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
     back with the token -> the ordinary key is redeemed, once -> the page reads where the Avibe belongs -> his
-    sign-in opens it at its address, and nobody without one."""
+    sign-in opens it at its address, and nobody without one -> that program cannot take the binding away either."""
     from config.v2_config import V2Config
-    from vibe import personal_claims, remote_access, ui_server
+    from vibe import local_caller, personal_claims, remote_access, ui_server
 
     here, address, token = "http://localhost", "https://fixture.avibe.bot", "t" * 42 + "A"
     computer, stranger = ui_server.app.test_client(), ui_server.app.test_client()
@@ -772,8 +810,16 @@ def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, 
     def open_from_afar(**signed_in):
         return ui_server.app.test_client().get("/api/config", base_url=address, headers={"X-Forwarded-Proto": "https", **signed_in}).status_code
 
+    def asks(who, path, body):
+        monkeypatch.setattr(local_caller, "local_caller", lambda *_ends, **_how: who)
+        return computer.post(path, base_url=here, json=body, headers=csrf_headers(computer, here))
+
+    person, program = local_caller.Caller("Safari"), local_caller.Caller("curl", "started by Avibe", "ses1")
     choose_organisation(claim_peer, shared=True)
-    begun = computer.post("/api/remote-access/claims", base_url=here, json={"locale": "zh"}, headers=csrf_headers(computer, here))
+    for path, body in (("/api/remote-access/claims", {"locale": "zh"}), ("/api/remote-access/vibe-cloud/pair", {"pairing_key": ORDINARY_KEY})):
+        assert asks(program, path, body).status_code == 403
+    assert not claim_peer.calls and not sent.bodies and not remote_access.pending_pairing_record_exists()
+    begun = asks(person, "/api/remote-access/claims", {"locale": "zh"})
     assert begun.status_code == 201
     claim = begun.get_json()
     back = "/remote/claim/callback?claim_id=" + claim["claim_id"] + "&state=" + callback_proof(claim)
@@ -792,6 +838,8 @@ def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, 
         "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
         "vibe_instance_authorization_revision": 1})
     assert (open_from_afar(Cookie=f"{remote_access.SESSION_COOKIE_NAME}={cookie}"), open_from_afar()) == (200, 401)
+    assert asks(program, "/api/remote-access/unbind/preview", {}).get_json()["error"] == "agent_opened_this"
+    assert asks(person, "/api/remote-access/unbind/preview", {}).get_json()["instance_id"] == "inst_A"
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):

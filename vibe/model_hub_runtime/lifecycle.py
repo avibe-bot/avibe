@@ -561,6 +561,8 @@ class EngineLifecycle:
             if pending and pending["reason"] in {"update", "required", "confirmation", "package"}:
                 candidate = EngineGeneration.read(pending["candidate"], self.manager.runtime_dir)
                 key = self._failure_key(candidate, value)
+                if value["health"] == "confirmed" and value["active"] == pending["candidate"]:
+                    value["interrupted"].pop(key, None)  # It has worked since; older versions kept the count.
                 value["interrupted"][key] = value["interrupted"].get(key, 0) + 1
                 if value["interrupted"][key] > 1:
                     self._quarantine(candidate, value, "activation_interrupted")
@@ -965,6 +967,10 @@ class EngineLifecycle:
                      authorized_package=self._package_of(generation, value),
                      health="confirmed" if run_intent else "preflight_only", blocked=None)
         value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != generation.asset_release_tag]
+        if run_intent:
+            # It has started and answered, so what cut it off before was not the engine. Only two in a row count against it.
+            for key in (generation.asset_release_tag, f"install:{generation.install_dir}"):
+                value["interrupted"].pop(key, None)
         try:
             self._save(value)
         except Exception:

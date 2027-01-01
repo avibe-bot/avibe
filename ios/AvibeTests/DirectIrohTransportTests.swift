@@ -357,6 +357,31 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertFalse(harness.scheduler.pending.contains(60))
     }
 
+    func testAfterALossAnAnswerThatNamesAnotherEndpointSaysTheInstanceBeganAgain() async throws {
+        let other = DirectEndpointID(bytes: Data(repeating: 0xBC, count: 32))!
+        for beganAgain in [true, false] {
+            let harness = Harness()
+            let connection = try await harness.bringUp(generation: "boot:1")
+            // The link is lost without a word, as when the computer at home is restarted. Its
+            // next answer names another endpoint, or the same one under another generation.
+            let next = harness.engine.prepare()
+            harness.rendezvous.answer(
+                beganAgain
+                    ? DirectIrohFixtures.ready(generation: "boot2:1", client: harness.engine.key.endpointID, endpoint: other)
+                    : DirectIrohFixtures.ready(generation: "boot:2", client: harness.engine.key.endpointID)
+            )
+            connection.drop()
+            try await eventually("the rendezvous is asked again") { harness.scheduler.pending.contains(0.25) }
+            XCTAssertTrue(harness.scheduler.fire(0.25))
+            try await eventually("the answer after the loss is dialled") { next.dials.count == 1 }
+            XCTAssertEqual(
+                harness.reports,
+                [.usable(generation: "boot:1"), .lost(.idle)] + (beganAgain ? [.peerBeganAgain] : [])
+            )
+            harness.transport.deselect()
+        }
+    }
+
     func testADialThatDoesNotAnswerEndsAtItsBoundAndALateConnectionIsClosed() async throws {
         var timing = Harness.patientTiming
         timing.dialSeconds = 0.05
@@ -3008,10 +3033,14 @@ final class DirectIrohTransportTests: XCTestCase {
 
         var offer: DirectRendezvousOffer?
         var unconfirmed = false
+        /// Whether the page's stores are clean under a sign-in the public name gave.
+        var isClean = false
         private(set) var events: [String] = []
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
         /// What the public name said of the sign-in, in order: a tag, "none", or "asked".
         private(set) var signIns: [String] = []
+        /// What the returns on a path from memory consisted of.
+        private(set) var returns: [DirectMemoryReturn] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
@@ -3039,7 +3068,9 @@ final class DirectIrohTransportTests: XCTestCase {
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
                 notHome: { [unowned self] _ in self.events.append("reload") },
                 publicSignIn: { [unowned self] _, tag in self.signIns.append(tag ?? "none") },
-                signInAsked: { [unowned self] _ in self.signIns.append("asked") }
+                signInAsked: { [unowned self] _ in self.signIns.append("asked") },
+                returned: { [unowned self] in self.returns.append($0) },
+                clean: { [unowned self] _ in self.isClean }
             )
         }
 
@@ -3482,6 +3513,9 @@ final class DirectIrohTransportTests: XCTestCase {
         memory.offer = Memory.remembered
         let harness = memoryHarness(memory)
         _ = try await carryOnTheYes(memory, harness)
+        // What the return consisted of is handed on once, with the word it carried on.
+        XCTAssertEqual(memory.returns.map(\.word), [.yes])
+        XCTAssertGreaterThanOrEqual(memory.returns[0].carriedMs, 0)
         // The request was started while no path stood, and a path was installed before its
         // answer came: by which way the request went cannot be told, so it names no sign-in.
         harness.rendezvous.held[0].resolve(lastingAnswer)
@@ -3556,6 +3590,365 @@ final class DirectIrohTransportTests: XCTestCase {
         harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 401))
         harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         try await eventually("the public name asks for a sign-in") { memory.signIns == [Memory.tag, other, "asked"] }
+    }
+
+    // MARK: Reading ahead of the yes
+
+    /// A stay in which the remembered path carried on the public name's yes, ended by the
+    /// background: the next return may read ahead of its yes.
+    private func endAStayThatCarried(
+        _ memory: Memory,
+        _ harness: Harness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        _ = try await carryOnTheYes(memory, harness, file: file, line: line)
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1"), .lostToBackground], file: file, line: line)
+    }
+
+    /// The return: the remembered endpoint is dialled again and the public name asked again.
+    private func comeBack(
+        _ memory: Memory,
+        _ harness: Harness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> DirectIrohFakeEndpoint {
+        let endpoint = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("dialled again on the return", file: file, line: line) { endpoint.dials.count == 1 }
+        try await eventually("and the public name is asked again", file: file, line: line) { memory.asked.count == 2 }
+        return endpoint
+    }
+
+    /// The dial of the return connects and passes its probe.
+    private func stand(
+        _ endpoint: DirectIrohFakeEndpoint,
+        _ harness: Harness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> DirectIrohFakeConnection {
+        let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        endpoint.connection.resolve(connection)
+        try await probeIsOver(harness, dials: 2, file: file, line: line)
+        return connection
+    }
+
+    func testAReturnWithinTheWindowCarriesReadsAtOnceAndEverythingAtTheYes() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        XCTAssertEqual(harness.rendezvous.requests.count, 1)
+
+        // A minute away. The one that hears the reports holds its writes.
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        // The rendezvous request is made inside the page: it waits a moment for the path.
+        XCTAssertEqual(harness.rendezvous.requests.count, 1)
+        XCTAssertTrue(harness.scheduler.pending.contains(0.3))
+        XCTAssertFalse(harness.transport.readsAhead)
+
+        _ = try await stand(endpoint, harness)
+        XCTAssertEqual(
+            harness.reports,
+            [.usable(generation: "boot:1"), .lostToBackground, .standing, .usable(generation: "boot:1")]
+        )
+        XCTAssertTrue(harness.transport.readsAhead)
+        // What this App sends by itself still waits for the yes, and no request is made meanwhile.
+        XCTAssertTrue(harness.transport.awaitsPublicWord)
+        XCTAssertEqual(harness.rendezvous.requests.count, 1)
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+        XCTAssertTrue(harness.scheduler.pending.contains(3))
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .ahead])
+        // The page's reads go over it.
+        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
+        stream.cancel()
+
+        memory.asked[1].resolve(.current)
+        try await eventually("the yes is taken") { harness.reports.last == .confirmed }
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.transport.awaitsPublicWord)
+        XCTAssertFalse(harness.scheduler.pending.contains(3))
+        // The request that waited is made now.
+        try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
+        XCTAssertEqual(memory.events.filter { $0 == "reject" || $0 == "forget" || $0 == "reload" }, [])
+    }
+
+    func testWithoutAYesInThreeSecondsThePathIsClosedAndNothingIsForgotten() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+        let closes = harness.log.count(of: "connection.close")
+
+        // Neither a yes nor a no: after three seconds the path is closed, as after a loss, and
+        // the rendezvous is asked by the public name.
+        XCTAssertTrue(harness.scheduler.fire(3))
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.transport.awaitsPublicWord)
+        try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
+        await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
+        try await eventually("the rendezvous is asked") { harness.rendezvous.requests.count == 2 }
+        // It was no word of the instance's: what is remembered stays, and nothing is cleaned.
+        XCTAssertNotNil(memory.offer)
+        XCTAssertEqual(memory.events.filter { $0 == "reject" || $0 == "forget" || $0 == "reload" }, [])
+        // A yes that comes after the three seconds finds nothing to confirm.
+        memory.asked[1].resolve(.current)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+    }
+
+    func testTheYesAndTheThreeSecondsAtOneMomentEndTheReadingAheadOnce() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        let closes = harness.log.count(of: "connection.close")
+
+        // The yes is taken first: the timer of the three seconds has nothing left to fire.
+        memory.asked[1].resolve(.current)
+        try await eventually("the yes is taken") { harness.reports.last == .confirmed }
+        XCTAssertFalse(harness.scheduler.fire(3))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), closes)
+        XCTAssertEqual(harness.reports.filter { $0 == .confirmed }.count, 1)
+        XCTAssertEqual(harness.reports.filter { $0 == .lost(.superseded) }.count, 0)
+    }
+
+    func testANoWhileThePathReadsAheadClosesItForgetsItAndCleansThePage() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+        let closes = harness.log.count(of: "connection.close")
+
+        memory.asked[1].resolve(.another)
+        try await eventually("the no is taken") { harness.reports.last == .lost(.superseded) }
+        XCTAssertFalse(harness.transport.readsAhead)
+        try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
+        XCTAssertNil(memory.offer)
+        XCTAssertTrue(memory.events.contains("reject"))
+        XCTAssertTrue(memory.events.contains("reload"))
+        XCTAssertFalse(harness.scheduler.pending.contains(3))
+    }
+
+    func testANetworkChangeWhileThePathReadsAheadClosesItAndItIsNotTakenUpAgain() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+        let closes = harness.log.count(of: "connection.close")
+
+        // Not verified again: the page would be told the path is gone, let its writes go, and
+        // find the same path carrying once more.
+        harness.network.change()
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertFalse(harness.reports.contains(.verifying))
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.scheduler.pending.contains(3))
+        try await eventually("the path is closed") { harness.log.count(of: "connection.close") == closes + 1 }
+        XCTAssertNotNil(memory.offer)
+    }
+
+    func testTheThreeSecondsAreReadFromTheClockWhereTheirTimerHasNotRun() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+
+        // Three seconds have passed and the timer has not fired: no stream starts.
+        harness.clock.now += 3
+        await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+    }
+
+    func testNothingReadsAheadWithoutCleanStoresAYoungYesAPathThatStandsAtOnceAndAPageThatHolds() async throws {
+        // Stores that are not clean: the request is made at once and the path is only held.
+        do {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            let harness = memoryHarness(memory)
+            try await endAStayThatCarried(memory, harness)
+            harness.clock.now += 60
+            let endpoint = try await comeBack(memory, harness)
+            try await eventually("the request is made at once") { harness.rendezvous.requests.count == 2 }
+            _ = try await stand(endpoint, harness)
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1"), .lostToBackground])
+            XCTAssertFalse(harness.transport.readsAhead)
+            harness.transport.deselect()
+        }
+        // A yes older than ten minutes.
+        do {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            memory.isClean = true
+            let harness = memoryHarness(memory)
+            try await endAStayThatCarried(memory, harness)
+            harness.clock.now += 601
+            let endpoint = try await comeBack(memory, harness)
+            try await eventually("the request is made at once") { harness.rendezvous.requests.count == 2 }
+            _ = try await stand(endpoint, harness)
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1"), .lostToBackground])
+            harness.transport.deselect()
+        }
+        // A path that stands too late: the request has waited its moment and is made, and the
+        // path is held for the yes as before.
+        do {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            memory.isClean = true
+            let harness = memoryHarness(memory)
+            try await endAStayThatCarried(memory, harness)
+            harness.clock.now += 60
+            let endpoint = try await comeBack(memory, harness)
+            XCTAssertEqual(harness.rendezvous.requests.count, 1)
+            harness.clock.now += 0.301
+            XCTAssertTrue(harness.scheduler.fire(0.3))
+            try await eventually("the request is made") { harness.rendezvous.requests.count == 2 }
+            _ = try await stand(endpoint, harness)
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1"), .lostToBackground])
+            XCTAssertFalse(harness.transport.readsAhead)
+            harness.transport.deselect()
+        }
+        // A page that does not hold its writes: the path is offered, not begun, the request is
+        // made, and the yes lets it carry as before.
+        do {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            memory.isClean = true
+            let harness = memoryHarness(memory)
+            try await endAStayThatCarried(memory, harness)
+            harness.clock.now += 60
+            let endpoint = try await comeBack(memory, harness)
+            _ = try await stand(endpoint, harness)
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1"), .lostToBackground, .standing])
+            XCTAssertFalse(harness.transport.readsAhead)
+            XCTAssertFalse(harness.scheduler.pending.contains(3))
+            try await eventually("the request is made") { harness.rendezvous.requests.count == 2 }
+            memory.asked[1].resolve(.current)
+            try await eventually("the path carries on the yes") {
+                harness.reports.last == .usable(generation: "boot:1")
+            }
+            XCTAssertEqual(memory.returns.map(\.word), [.yes, .yes])
+            harness.transport.deselect()
+        }
+    }
+
+    func testAStayWhosePathCarriedOnAnAnswerAloneOpensNoWindow() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+
+        // The second stay: the page does not hold its writes, so the path is held; the
+        // rendezvous answer names its endpoint and lets it carry. The public name's own
+        // question gets no answer in this stay.
+        harness.clock.now += 60
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        try await eventually("the request is made") { harness.rendezvous.requests.count == 2 }
+        harness.rendezvous.held[1].resolve(lastingAnswer)
+        try await eventually("the path carries on the answer") {
+            harness.reports.last == .usable(generation: "boot:1")
+        }
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .answer])
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+        // The third return, a minute later, inside ten minutes of the first stay's yes: that
+        // yes was not of the stay before. No wait, no window.
+        harness.clock.now += 60
+        let again = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("dialled again") { again.dials.count == 1 }
+        try await eventually("the request is made at once") { harness.rendezvous.requests.count == 3 }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+        XCTAssertFalse(harness.reports.dropFirst(4).contains(.standing))
+    }
+
+    func testAStayThatEndedWhileThePathStillReadAheadOpensNoWindow() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+        harness.clock.now += 60
+        harness.onReport = { [unowned harness] report in
+            if report == .standing {
+                harness.transport.beginReadingAhead()
+            }
+        }
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        XCTAssertTrue(harness.transport.readsAhead)
+
+        // He leaves again before the yes: that path carried on no yes of its stay.
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertFalse(harness.transport.readsAhead)
+        XCTAssertFalse(harness.scheduler.pending.contains(3))
+        let again = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("dialled again") { again.dials.count == 1 }
+        try await eventually("the request is made at once") { harness.rendezvous.requests.count == 2 }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
     }
 
     func testADialThatEndedAtTheBindLeavesNoMarkOfALocalDial() async throws {
@@ -3756,7 +4149,9 @@ final class DirectIrohTransportTests: XCTestCase {
                 timing: timing,
                 notificationCenter: notifications,
                 isInBackground: isInBackground,
-                uptime: { clock.read() }
+                uptime: { clock.read() },
+                // The clock that goes on while the phone sleeps: the same one here.
+                continuous: { Int64((clock.now * 1000).rounded()) }
             )
         }
 

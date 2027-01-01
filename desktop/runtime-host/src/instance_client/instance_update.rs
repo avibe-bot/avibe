@@ -327,6 +327,7 @@ const CODES: &[&str] = &[
     "check_failed",
     "confirmation_required",
     "desktop_managed_runtime",
+    "desktop_shell_reconnecting",
     "desktop_shell_unavailable",
     "download_failed",
     "expired",

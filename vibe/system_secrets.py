@@ -31,12 +31,7 @@ from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgent
 logger = logging.getLogger(__name__)
 
 
-def _remote_access_moves_on(platform: str) -> bool:
-    # Windows waits: a damaged binding cannot be cleared there yet.
-    return platform != "win32"
-
-
-REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
+REMOTE_ACCESS_SEALING_ENABLED = True
 # A version older than this form starts on a moved binding and keeps it, but remote access stays closed there. So
 # whoever may still go back to one is moved later.
 REMOTE_ACCESS_MOVE_WAIT_SECONDS = 7 * 24 * 3600
@@ -690,6 +685,26 @@ def pin_pairing_publication(config, prepared, pairing):
             _cache.pop(next(iter(_cache)))
         _cache[key] = values, RemoteAccessCredentialStatus(), time.monotonic()
         _incidents.pop(key, None)
+
+
+def instance_proof(cloud: VibeCloudRemoteAccessConfig) -> str:
+    """What a resolved snapshot sends to the issuer, never the source of a local name."""
+    if _remote_key(cloud) is not None or not cloud.instance_secret:
+        raise RemoteCredentialUnavailable('remote_access_outside_gui_session')
+    return cloud.instance_secret
+
+
+def request_credentials(cloud: VibeCloudRemoteAccessConfig) -> tuple[str, str, str] | None:
+    """The runtime tuple for transport only. Keep the same admission and normalization."""
+    if _remote_key(cloud) is not None:
+        if not cloud.enabled:
+            return None
+        cloud, status = resolve_remote_access(cloud)
+        if status.error:
+            return None
+    if not (identity := cloud.runtime_credentials()):
+        return None
+    return identity[0], identity[1], instance_proof(cloud).strip()
 
 
 def require_remote_access(config):

@@ -166,7 +166,7 @@ def send_original(config, operation: str, *, accepted: bool) -> str:
     """One attempt against the hosted issuer. Do not replay inside a transport fallback."""
     from vibe import remote_access
 
-    from vibe.system_secrets import resolve_remote_access
+    from vibe.system_secrets import instance_proof, resolve_remote_access
     cloud, status = resolve_remote_access(config)
     if status.error:
         return 'repair' if status.state == 'needs_reentry' else 'retry'
@@ -190,7 +190,7 @@ def send_original(config, operation: str, *, accepted: bool) -> str:
                              body=json.dumps({'operation_id': operation}).encode(), headers={
                                  'Host': target.host_header, 'Content-Type': 'application/json',
                                  'Accept': 'application/json', 'Cache-Control': 'no-store',
-                                 'X-Vibe-Device-Secret': cloud.instance_secret})
+                                 'X-Vibe-Device-Secret': instance_proof(cloud)})
                 response = conn.getresponse()
                 if ((response.getheader('Content-Type') or '').partition(';')[0].strip().lower() != 'application/json'
                         or (response.getheader('Age') or '0').strip() != '0'):

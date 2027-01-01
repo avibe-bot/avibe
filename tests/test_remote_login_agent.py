@@ -149,10 +149,12 @@ def test_what_is_not_an_account_starts_nothing(claim_peer, monkeypatch, capsys, 
     assert agent.start(named) == 1 and "Ask the user for it" in capsys.readouterr().err and not claim_peer.calls
 
 
-@pytest.mark.parametrize("name", ["AVIBE_SESSION_ID", "AVIBE_RUN_ID", "AVIBE_CALLER_SOURCE", "authority"])
+@pytest.mark.parametrize("name", ["AVIBE_SESSION_ID", "AVIBE_RUN_ID", "AVIBE_CALLER_SOURCE", "authority", "started by one"])
 def test_inside_avibe_there_is_no_such_road(claim_peer, monkeypatch, capsys, name):
     if name == "authority":
         monkeypatch.setattr(cli, "_cli_invocation_authority", lambda: object())
+    elif name == "started by one":  # It has taken off what its surroundings say; the processes above it have not changed.
+        monkeypatch.setattr("vibe.local_caller.an_agent_runs_this", lambda: True)
     else:
         monkeypatch.setenv(name, "x1")
     monkeypatch.setattr(agent, "_spawn", lambda _wanted: pytest.fail("a link was asked for"))

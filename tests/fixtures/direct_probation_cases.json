@@ -690,6 +690,75 @@
         {"at_ms": 2469999, "event": "check", "key": "a1/i1", "expect": {"level_s": 600, "rose": "adopted", "usable": false, "adoptions": 2}},
         {"at_ms": 2470000, "event": "check", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 2}}
       ]
+    },
+    {
+      "name": "the_instance_began_again",
+      "about": "The computer at home is updated and begins again twice within seven minutes, each time while the page is in front: the link is lost without a word, and the next answer names another endpoint. Each rise is taken back, so the next link is used at once.",
+      "milestones": [{"at_ms": 120500, "key": "a1/i1", "adoptions": 1, "level_s": 30}, {"at_ms": 121000, "key": "a1/i1", "adoptions": 1, "level_s": 0}, {"at_ms": 402000, "key": "a1/i1", "adoptions": 3, "level_s": 0}],
+      "events": [
+        {"at_ms": 0, "event": "foreground"},
+        {"at_ms": 0, "event": "link_up", "key": "a1/i1", "link": 1, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 0}},
+        {"at_ms": 0, "event": "adopt", "key": "a1/i1", "link": 1, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 1}},
+        {"at_ms": 120000, "event": "link_down", "key": "a1/i1", "link": 1, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 1}},
+        {"at_ms": 120500, "event": "check", "key": "a1/i1", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 1}},
+        {"at_ms": 121000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 1}},
+        {"at_ms": 122000, "event": "link_up", "key": "a1/i1", "link": 2, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 1}},
+        {"at_ms": 122000, "event": "adopt", "key": "a1/i1", "link": 2, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 2}},
+        {"at_ms": 400000, "event": "link_down", "key": "a1/i1", "link": 2, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 2}},
+        {"at_ms": 401000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 2}},
+        {"at_ms": 402000, "event": "link_up", "key": "a1/i1", "link": 3, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 2}},
+        {"at_ms": 402000, "event": "adopt", "key": "a1/i1", "link": 3, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 3}},
+        {"at_ms": 1000000, "event": "check", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": true, "adoptions": 3}}
+      ]
+    },
+    {
+      "name": "an_instance_that_begins_again_over_and_over",
+      "about": "A sidecar that falls and starts again every 25 s has a new endpoint each time. Three rises within the 30 minutes are taken back; the fourth counts, and the next link waits its 30 s.",
+      "milestones": [{"at_ms": 71000, "key": "a1/i1", "adoptions": 3, "level_s": 0}, {"at_ms": 97000, "key": "a1/i1", "adoptions": 4, "level_s": 30}, {"at_ms": 130000, "key": "a1/i1", "adoptions": 5, "level_s": 30}],
+      "events": [
+        {"at_ms": 0, "event": "foreground"},
+        {"at_ms": 0, "event": "link_up", "key": "a1/i1", "link": 1, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 0}},
+        {"at_ms": 0, "event": "adopt", "key": "a1/i1", "link": 1, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 1}},
+        {"at_ms": 20000, "event": "link_down", "key": "a1/i1", "link": 1, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 1}},
+        {"at_ms": 21000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 1}},
+        {"at_ms": 25000, "event": "link_up", "key": "a1/i1", "link": 2, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 1}},
+        {"at_ms": 25000, "event": "adopt", "key": "a1/i1", "link": 2, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 2}},
+        {"at_ms": 45000, "event": "link_down", "key": "a1/i1", "link": 2, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 2}},
+        {"at_ms": 46000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 2}},
+        {"at_ms": 50000, "event": "link_up", "key": "a1/i1", "link": 3, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 2}},
+        {"at_ms": 50000, "event": "adopt", "key": "a1/i1", "link": 3, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 3}},
+        {"at_ms": 70000, "event": "link_down", "key": "a1/i1", "link": 3, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 3}},
+        {"at_ms": 71000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 0, "rose": "none", "usable": false, "adoptions": 3}},
+        {"at_ms": 75000, "event": "link_up", "key": "a1/i1", "link": 4, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 3}},
+        {"at_ms": 75000, "event": "adopt", "key": "a1/i1", "link": 4, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 4}},
+        {"at_ms": 95000, "event": "link_down", "key": "a1/i1", "link": 4, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 4}},
+        {"at_ms": 96000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 4}},
+        {"at_ms": 97000, "event": "check", "key": "a1/i1", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 4}},
+        {"at_ms": 100000, "event": "link_up", "key": "a1/i1", "link": 5, "expect": {"wait_ms": 30000, "level_s": 30, "rose": "adopted", "usable": false, "adoptions": 4}},
+        {"at_ms": 100000, "event": "adopt", "key": "a1/i1", "link": 5, "expect": {"adopted": false, "level_s": 30, "rose": "adopted", "usable": false, "adoptions": 4}},
+        {"at_ms": 130000, "event": "adopt", "key": "a1/i1", "link": 5, "expect": {"adopted": true, "level_s": 30, "rose": "adopted", "usable": true, "adoptions": 5}}
+      ]
+    },
+    {
+      "name": "what_is_not_taken_back",
+      "about": "A link that died on probation, before it was ever used, keeps its rise although the instance began again: nothing was taken from the user, and a path that never carried proved nothing. A rise is not taken back once a link has come up again, nor for a link that ended for another cause.",
+      "milestones": [{"at_ms": 42000, "key": "a1/i1", "adoptions": 1, "level_s": 600}, {"at_ms": 62000, "key": "a1/i1", "adoptions": 1, "level_s": 600}],
+      "events": [
+        {"at_ms": 0, "event": "foreground"},
+        {"at_ms": 0, "event": "link_up", "key": "a1/i1", "link": 1, "expect": {"wait_ms": 0, "level_s": 0, "rose": "none", "usable": false, "adoptions": 0}},
+        {"at_ms": 0, "event": "adopt", "key": "a1/i1", "link": 1, "expect": {"adopted": true, "level_s": 0, "rose": "none", "usable": true, "adoptions": 1}},
+        {"at_ms": 20000, "event": "link_down", "key": "a1/i1", "link": 1, "cause": "lost", "expect": {"level_s": 30, "rose": "adopted", "usable": false, "adoptions": 1}},
+        {"at_ms": 25000, "event": "link_up", "key": "a1/i1", "link": 2, "expect": {"wait_ms": 30000, "level_s": 30, "rose": "adopted", "usable": false, "adoptions": 1}},
+        {"at_ms": 40000, "event": "link_down", "key": "a1/i1", "link": 2, "cause": "lost", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 41000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 42000, "event": "check", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 50000, "event": "link_up", "key": "a1/i1", "link": 3, "expect": {"wait_ms": 600000, "level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 51000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 52000, "event": "check", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 60000, "event": "link_down", "key": "a1/i1", "link": 3, "cause": "background", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 61000, "event": "peer_began_again", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}},
+        {"at_ms": 62000, "event": "check", "key": "a1/i1", "expect": {"level_s": 600, "rose": "probation", "usable": false, "adoptions": 1}}
+      ]
     }
   ]
 }

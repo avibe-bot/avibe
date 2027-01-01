@@ -652,11 +652,7 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 }
 
 fn ensure_workbench(window: &Webview) -> Result<(), String> {
-    if pet::is_workbench(window) {
-        Ok(())
-    } else {
-        Err("This command is only available to the Avibe Workbench.".to_owned())
-    }
+    pet::ensure_workbench(window)
 }
 
 #[tauri::command]

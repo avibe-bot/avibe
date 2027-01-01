@@ -439,10 +439,10 @@ async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) 
 }
 
 fn ensure_workbench(window: &Webview) -> Result<(), String> {
-    if pet::is_workbench(window) {
-        Ok(())
-    } else {
-        Err("not_workbench".to_owned())
+    match pet::ensure_workbench(window) {
+        Ok(()) => Ok(()),
+        Err(error) if error == crate::DESKTOP_SHELL_RECONNECTING_ERROR => Err(error),
+        Err(_) => Err("not_workbench".to_owned()),
     }
 }
 

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import errno
 import hashlib
 import ipaddress
 import json
@@ -4262,7 +4263,10 @@ def _attach_signed_sign_operation_context(
                 release["derivation"] = delivery["derivation"]
                 release["signingKey"] = delivery["signing_key"]
             if meta.get("protection") == "protected":
-                signing_key = vault_service.get_signing_public_key(conn, persisted_name, derivation=delivery.get("derivation"), scheme=persisted_scheme)
+                signing_key = vault_service.get_signing_public_key(
+                    conn, persisted_name, derivation=delivery.get("derivation"),
+                    scheme=persisted_scheme, signing_context=signing_context,
+                )
                 if new_bitcoin:
                     public_key = delivery["signing_key"]["public_key"]
                 elif exact_message:
@@ -4283,11 +4287,17 @@ def _attach_signed_sign_operation_context(
                     )
                 release["publicKey"] = public_key.lower()
             key = _load_or_create_vault_daemon_binding_key(conn)
+            display = _operation_context_display(request_payload, [meta])
+            # The Agent's own words; the secure window shows them apart, as unchecked.
+            card = request_payload.get("card") if isinstance(request_payload.get("card"), dict) else {}
+            reason = _display_text(card.get("reason") or delivery.get("reason"), max_len=240)
+            if reason:
+                display["reason"] = reason
             context = {
                 "v": 2,
                 "purpose": "sign",
                 "requestId": request_id,
-                "display": _operation_context_display(request_payload, [meta]),
+                "display": display,
                 "release": release,
                 "expiresAt": _request_context_expires_at(request_payload),
             }
@@ -6434,7 +6444,10 @@ def _preflight_hd_signing(
                 derivation = vault_protected_hd.selection(derivation, intake=intake)
             except ValueError as exc:
                 raise vault_service.InvalidHdWalletError(str(exc)) from exc
-        vault_service.get_signing_public_key(conn, name, derivation=derivation, scheme=scheme, user_context=user_context)
+        vault_service.get_signing_public_key(
+            conn, name, derivation=derivation, scheme=scheme,
+            signing_context=signing_context, user_context=user_context,
+        )
         if protected_hd:
             return derivation
     try:
@@ -6457,8 +6470,10 @@ def request_vault_sign(payload: dict, *, user_context: Any = None) -> dict:
         raise VaultApiError("invalid secret name (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name")
     engine = _vault_engine()
     try:
-        derivation = _preflight_hd_signing(engine, name, derivation, scheme, user_context=user_context,
-                                           signing_context=_new_bitcoin_context_from_payload(payload))
+        derivation = _preflight_hd_signing(
+            engine, name, derivation, scheme, user_context=user_context,
+            signing_context=_new_bitcoin_context_from_payload(payload) or _arbitrary_context_from_payload(payload),
+        )
         with engine.begin() as conn:
             meta = vault_service.get_secret_meta(conn, name, user_context=user_context)
             if meta.get("kind") != "keypair":
@@ -6473,7 +6488,7 @@ def request_vault_sign(payload: dict, *, user_context: Any = None) -> dict:
                 payload,
                 digest=digest,
                 message_hex=message_hex,
-                # Protected Solana always requires its typed exact-message context;
+                # Protected signing always requires a verifiable context;
                 # the service performs the same check before persisting the request.
                 required=meta.get("protection") == "protected",
             )
@@ -7244,24 +7259,42 @@ def _sign_derivation_from_payload(payload: dict) -> dict | None:
         raise VaultApiError(str(exc), code="invalid_hd_wallet", status=409) from exc
 
 
+def _arbitrary_context_from_payload(payload: dict) -> dict | None:
+    """The content or message context of a request, not yet checked: it only says which schemes may come with it."""
+    from storage import vault_arbitrary
+
+    delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
+    for source in (payload, delivery):
+        for key in ("signing_context", "signingContext"):
+            if source.get(key) is not None:
+                return source[key] if vault_arbitrary.is_arbitrary_or_message_context(source[key]) else None
+    return None
+
+
 def _sign_input_from_payload(payload: dict) -> tuple[str, str | None, str | None]:
     """Return ``(scheme, digest, message_hex)``; exactly one of the two inputs is set.
 
     secp256k1 schemes sign a 32-byte ``digest``. ``ed25519`` signs the exact bytes
     in ``message_hex`` and refuses a digest, so neither can stand in for the other.
     """
-    from storage import vault_hd, vault_service, vault_solana
+    from storage import vault_arbitrary, vault_hd, vault_protected_hd, vault_service, vault_solana
 
     new_bitcoin = _new_bitcoin_context_from_payload(payload) is not None
+    raw_context = _arbitrary_context_from_payload(payload)
     derivation = _sign_derivation_from_payload(payload)
     scheme = str(payload.get("scheme") or "ecdsa-secp256k1-recoverable").strip()
     if derivation is not None:
-        expected = vault_hd.signing_scheme(derivation)
-        if payload.get("scheme") is not None and payload["scheme"] != expected:
+        allowed = vault_protected_hd.allowed_schemes(derivation, raw_context)
+        if not allowed:
+            raise VaultApiError("signature scheme does not match the HD chain", code="invalid_hd_wallet", status=409)
+        expected = allowed[0]
+        if payload.get("scheme") is not None and payload["scheme"] not in allowed:
             if new_bitcoin:
                 raise _new_bitcoin_pairing_error("signature scheme does not match the HD Bitcoin context")
             raise VaultApiError("signature scheme does not match the HD chain", code="invalid_hd_wallet", status=409)
-        scheme = expected
+        scheme = payload["scheme"] if payload.get("scheme") is not None else expected
+    elif payload.get("scheme") is None and raw_context is not None:
+        scheme = vault_arbitrary.default_scheme(raw_context)
     if new_bitcoin and (scheme != "ecdsa-secp256k1-der" or payload.get("message_hex") is not None):
         raise _new_bitcoin_pairing_error("new Bitcoin contexts require ecdsa-secp256k1-der with a digest")
     if scheme != vault_solana.SCHEME and payload.get("message_hex") is None:
@@ -7336,7 +7369,7 @@ def _validate_signing_context_json(value: Any, *, path: str = "signing_context")
 def _verifiable_signing_context_from_payload(
     payload: dict, *, digest: str | None, required: bool = False, message_hex: str | None = None,
 ) -> dict[str, Any] | None:
-    from storage import vault_bitcoin
+    from storage import vault_arbitrary, vault_bitcoin
 
     try:
         new_bitcoin = vault_bitcoin.preflight_ecdsa_intake(payload)
@@ -7363,6 +7396,11 @@ def _verifiable_signing_context_from_payload(
         except vault_bitcoin.BitcoinTypeMismatchError as exc:
             raise VaultApiError(str(exc), code=exc.code, status=409, message_key="vault.signing.invalidContext") from exc
         except vault_bitcoin.BitcoinContextError as exc:
+            raise _signing_context_invalid(str(exc)) from exc
+    if vault_arbitrary.is_arbitrary_or_message_context(context):
+        try:
+            return vault_arbitrary.validate_context_shape(context, digest=digest, message_hex=message_hex)
+        except vault_arbitrary.ArbitrarySigningError as exc:
             raise _signing_context_invalid(str(exc)) from exc
     if message_hex is not None or context.get("kind") == "solana-transaction-v1":
         # An exact-message request is bound by its message, and only by the Solana
@@ -7623,7 +7661,9 @@ def vault_sign(payload: dict) -> dict:
                     ed25519_unavailable = exc
         with engine.begin() as conn:
             meta = vault_service.get_secret_meta(conn, name)
-            signing_public_key = vault_service.get_signing_public_key(conn, name, derivation=derivation, scheme=scheme)
+            signing_public_key = vault_service.get_signing_public_key(
+                conn, name, derivation=derivation, scheme=scheme, signing_context=signing_context,
+            )
             if derivation is not None:
                 signing_binding = vault_service.hd_signing_binding(vault_service.require_secret_access(conn, name), derivation)
             if meta.get("kind") != "keypair":
@@ -7638,6 +7678,10 @@ def vault_sign(payload: dict) -> dict:
             vault_service.validate_signing_pairing(
                 signing_context, scheme=scheme, message_hex=message_hex, signing_key=signing_public_key,
                 protected=meta.get("protection") == "protected",
+            )
+            vault_service.validate_arbitrary_signing_context(
+                signing_context, scheme=scheme, digest=digest, message_hex=message_hex,
+                signing_key=signing_public_key, protected=meta.get("protection") == "protected",
             )
             vault_service.validate_bitcoin_signing_context(
                 signing_context, digest=digest, scheme=scheme, signing_key=signing_public_key,
@@ -7716,7 +7760,12 @@ def vault_sign(payload: dict) -> dict:
                     else:
                         signature = _normalized_protected_signature(signature)
                         # The old paths continue to source their public key from storage.
-                        verify_meta = {**meta, "signing_public_key": vault_service.get_signing_public_key(conn, name, derivation=derivation, scheme=persisted_scheme)}
+                        verify_meta = {
+                            **meta,
+                            "signing_public_key": vault_service.get_signing_public_key(
+                                conn, name, derivation=derivation, scheme=persisted_scheme, signing_context=persisted_context,
+                            ),
+                        }
                         _verify_protected_browser_signature(
                             verify_meta,
                             digest=persisted_digest,
@@ -9591,16 +9640,20 @@ def _program_change() -> str | None:
     and a refused change stops nothing: a page could not tell either by itself.
     """
 
+    from core.program_layer import ProgramLayers
     from vibe import runtime
-    from vibe.upgrade import RestartState, restart_record_is_pending
+    from vibe.restart_supervisor import restart_under_way
+    from vibe.upgrade import RestartState
 
-    path = runtime.get_restart_status_path()
-    record = runtime.read_json(path) or {}
+    record = runtime.read_json(runtime.get_restart_status_path()) or {}
     if not record.get("program"):
         return None
-    if restart_record_is_pending(record, path):
+    if restart_under_way() is not None:
         return "changing"
-    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
+    if record.get("state") == RestartState.SUCCEEDED.value:
+        return None
+    # A program whose job ended before accepting it leaves again by itself.
+    return "changing" if ProgramLayers().unaccepted() else "failed"
 
 
 def change_program(program: str) -> dict:
@@ -9796,7 +9849,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             plan = record_install_locked(version_info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
-                run=subprocess.run,
+                run=_run_package_command,
                 capture_output=True,
                 text=True,
                 # A wheel install copies the complete candidate environment before
@@ -10032,12 +10085,31 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         }
 
 
+def _run_package_command(*args, **kwargs) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(*args, **kwargs)
+    except OSError as exc:
+        # Only the spawn boundary identifies a bare EAGAIN as process exhaustion.
+        if exc.errno == errno.EAGAIN:
+            raise RuntimeError("Cannot spawn process: EAGAIN") from exc
+        raise
+
+
 def _package_failure_code(*streams: str | None) -> str:
     # Only summarize diagnostics attributable to this invocation. Do not copy
     # raw installer output (including private index URLs) to persisted state.
     text = "\n".join(s for s in streams if s)
     if installer_no_space(text):
         return "enospc"
+    # EAGAIN alone also describes network I/O and lock contention. Look for
+    # the operation that failed, even when uv ends with a wheel read error.
+    if re.search(r"(?:can't|cannot|unable to) start (?:a )?new thread\b", text, re.I) or re.search(
+        r"\b(?:ThreadPoolBuildError|pthread_create|(?:v?fork|posix_spawnp?)|"
+        r"(?:spawn|start|create)(?: a)?(?: new| worker| os)? (?:thread|process))\b"
+        r"[\s\S]{0,512}?(?:resource temporarily unavailable|\bEAGAIN\b|os error 11\b)",
+        text, re.I,
+    ):
+        return "process_limit"
     if re.search(r"permission denied|\bEACCES\b", text, re.I):
         return "permission_denied"
     if re.search(r"connection (?:refused|reset)|temporary failure in name resolution|network is unreachable", text, re.I):

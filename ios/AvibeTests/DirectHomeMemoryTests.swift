@@ -479,4 +479,100 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(signIns.kept(other))
         XCTAssertEqual(signIns.kept(page), "a")
     }
+    // MARK: Reading ahead of the yes
+
+    private func endpoint(_ byte: UInt8) -> DirectEndpointID {
+        DirectEndpointID(bytes: Data(repeating: byte, count: 32))!
+    }
+
+    func testReadingAheadNeedsAPathThatCarriedOnAYesWhenTheStayBeforeEnded() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        // A fresh App: nothing carried before, and a yes alone opens nothing.
+        XCTAssertFalse(rule.mayBegin(home, now: 1_000, sinceReturn: 100))
+        XCTAssertFalse(rule.yes(home, now: 1_000))
+        XCTAssertFalse(rule.mayBegin(home, now: 2_000, sinceReturn: 100))
+        // The stay ends with a path to it carrying: the next return may.
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 60_000, sinceReturn: 100))
+        // Only to that very endpoint.
+        XCTAssertFalse(rule.mayBegin(endpoint(0xB2), now: 60_000, sinceReturn: 100))
+        // A stay in which nothing carried breaks the chain.
+        rule.stayEnded(carrying: nil)
+        XCTAssertFalse(rule.mayBegin(home, now: 61_000, sinceReturn: 100))
+    }
+
+    func testReadingAheadNeedsAYesYoungerThanTenMinutesAndAPathThatStandsAtOnce() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 10_000 + DirectReadAhead.windowMs - 1, sinceReturn: 0))
+        XCTAssertFalse(rule.mayBegin(home, now: 10_000 + DirectReadAhead.windowMs, sinceReturn: 0))
+        // A clock that went back opens nothing.
+        XCTAssertFalse(rule.mayBegin(home, now: 9_999, sinceReturn: 0))
+        // The path must stand while the page still holds its first requests.
+        XCTAssertTrue(rule.mayBegin(home, now: 20_000, sinceReturn: DirectReadAhead.standMs))
+        XCTAssertFalse(rule.mayBegin(home, now: 20_000, sinceReturn: DirectReadAhead.standMs + 1))
+        XCTAssertFalse(rule.mayBegin(home, now: 20_000, sinceReturn: -1))
+        // The yes of another endpoint is not this one's.
+        _ = rule.yes(endpoint(0xB2), now: 20_000)
+        XCTAssertFalse(rule.mayBegin(home, now: 21_000, sinceReturn: 0))
+    }
+
+    func testReadingAheadEndsAtTheYesOrAfterThreeSecondsAndOnceInAStay() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.isOwed)
+        rule.began(home, now: 50_000)
+        XCTAssertTrue(rule.isOwed)
+        // Not a second time while it lasts.
+        XCTAssertFalse(rule.mayBegin(home, now: 50_001, sinceReturn: 1))
+        XCTAssertFalse(rule.isOver(now: 50_000 + DirectReadAhead.owedMs - 1))
+        XCTAssertTrue(rule.isOver(now: 50_000 + DirectReadAhead.owedMs))
+        XCTAssertTrue(rule.isOver(now: 49_999))
+        // The yes of another endpoint ends nothing; its own does, once.
+        XCTAssertFalse(rule.yes(endpoint(0xB2), now: 50_500))
+        XCTAssertTrue(rule.isOwed)
+        XCTAssertTrue(rule.yes(home, now: 51_200))
+        XCTAssertFalse(rule.isOwed)
+        XCTAssertFalse(rule.isOver(now: 99_000))
+        XCTAssertFalse(rule.yes(home, now: 51_300))
+        // The answer and the three seconds at one moment: whichever is told
+        // first decides, and the other finds nothing to end.
+        rule.stayEnded(carrying: home)
+        rule.began(home, now: 60_000)
+        let at = 60_000 + DirectReadAhead.owedMs
+        XCTAssertTrue(rule.isOver(now: at))
+        rule.ended()
+        XCTAssertFalse(rule.yes(home, now: at))
+        XCTAssertFalse(rule.isOwed)
+        // Closed without a yes: the next return has no window, although the
+        // yes came afterwards, until a path has carried on a yes again.
+        rule.stayEnded(carrying: nil)
+        XCTAssertFalse(rule.mayBegin(home, now: at + 1_000, sinceReturn: 0))
+    }
+
+    func testAStayThatEndsWhileTheYesIsOwedOpensNoWindowAndForgettingOpensNone() {
+        let home = endpoint(0xA1)
+        var rule = DirectReadAhead()
+        _ = rule.yes(home, now: 10_000)
+        rule.stayEnded(carrying: home)
+        rule.began(home, now: 20_000)
+        // He leaves again inside the three seconds: the path carried reads,
+        // but on no yes of that stay.
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.isOwed)
+        XCTAssertFalse(rule.mayBegin(home, now: 21_000, sinceReturn: 0))
+        // A no, a sign-out, stores that are not clean.
+        _ = rule.yes(home, now: 30_000)
+        rule.stayEnded(carrying: home)
+        XCTAssertTrue(rule.mayBegin(home, now: 31_000, sinceReturn: 0))
+        rule.forget()
+        XCTAssertFalse(rule.mayBegin(home, now: 31_000, sinceReturn: 0))
+        rule.stayEnded(carrying: home)
+        XCTAssertFalse(rule.mayBegin(home, now: 32_000, sinceReturn: 0))
+    }
 }

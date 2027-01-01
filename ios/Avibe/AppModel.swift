@@ -375,6 +375,9 @@ final class AppModel: ObservableObject {
     /// Whether the device has a network: without one, an instance that
     /// cannot be reached says nothing about its path.
     private let networkPath: NetworkPathReading
+    /// Foreground-only `NWPathMonitor` coordinator backing `network: 1`
+    /// (`network.status` and `avibe:native:network.changed`).
+    private let networkStatusCoordinator: NetworkStatusCoordinator
     /// Where the next open of this runtime starts: a reopen after this
     /// device's path choice changed, at the page that changed it.
     private var runtimeStartURL: (runtime: MobileRuntimeContext, identity: Int, url: URL)?
@@ -757,8 +760,12 @@ final class AppModel: ObservableObject {
             DirectPathController(
                 websiteDataStore: websiteDataStore,
                 transport: transport,
+                // Current, or held only by an operation that keeps the
+                // account, its store and the selection: the App asks the
+                // control plane about its push registration at every
+                // return, and the direct path does not wait for that.
                 isCurrentRuntime: { [weak self] runtime in
-                    self?.sessionCoordinator.isCurrentRuntime(runtime) ?? false
+                    self?.sessionCoordinator.keepsSelectedRuntime(runtime) ?? false
                 },
                 probationStore: DirectProbationDefaultsStore(defaults: defaults),
                 controlPlaneHost: controlPlane.baseURL.host,
@@ -779,6 +786,32 @@ final class AppModel: ObservableObject {
 
     var mobileSessionCoordinator: MobileSessionCoordinator {
         sessionCoordinator
+    }
+
+    /// Answers `network.status` for the selected runtime's WebViews (`network: 1`).
+    var networkStatusProvider: NetworkStatusProvider {
+        { [weak self] origin in
+            guard
+                let self,
+                let runtime = self.route.runtime,
+                self.sessionCoordinator.isSelectedRuntime(runtime),
+                WebOrigin(url: runtime.instance.url)?.serialized == origin.serialized
+            else {
+                return nil
+            }
+            let identity = self.runtimeIdentity
+            let status = await self.networkStatusCoordinator.status()
+            guard
+                self.runtimeIdentity == identity,
+                let afterRuntime = self.route.runtime,
+                afterRuntime == runtime,
+                self.sessionCoordinator.isSelectedRuntime(afterRuntime),
+                WebOrigin(url: afterRuntime.instance.url)?.serialized == origin.serialized
+            else {
+                return nil
+            }
+            return status
+        }
     }
 
     /// Answers `direct.status` for the runtime's WebViews; `nil` without a
@@ -837,7 +870,10 @@ final class AppModel: ObservableObject {
                 self?.setDirectPathPreference(mode, at: origin, reopeningAt: url)
             },
             acceptsDirectOnly: directOnlyControl != nil,
-            measure: measure
+            measure: measure,
+            writesHeld: { [weak self] origin, held in
+                self?.directPathController?.pageWrites(held: held, for: origin)
+            }
         )
     }
 
@@ -930,6 +966,7 @@ final class AppModel: ObservableObject {
         healthSync: HealthSyncCoordinator? = nil,
         healthCredentials: HealthCredentialStoring = HealthCredentialStore(),
         networkPath: NetworkPathReading? = nil,
+        networkStatusMonitor: (any NetworkPathMonitoring)? = nil,
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
@@ -947,6 +984,9 @@ final class AppModel: ObservableObject {
         self.directPathPreferences = DirectPathPreferenceStore(defaults: defaults)
         self.instancePageColorSchemes = InstancePageColorSchemeStore(defaults: defaults)
         self.networkPath = networkPath ?? SystemNetworkPath()
+        self.networkStatusCoordinator = NetworkStatusCoordinator(
+            monitor: networkStatusMonitor ?? SystemNetworkPathMonitor()
+        )
         self.healthSync = healthSync
         self.healthCredentials = healthCredentials
         self.controlPlane = controlPlane
@@ -1009,6 +1049,12 @@ final class AppModel: ObservableObject {
         guard startsAtLaunch else {
             return
         }
+        networkStatusCoordinator.onChange = { [weak self] status in
+            self?.runtimeController?.deliverNetworkChanged(status)
+        }
+        if UIApplication.shared.applicationState != .background {
+            networkStatusCoordinator.start()
+        }
         _ = nativePushCoordinator
         _ = directPathController
         // A request the account's own WebView makes on the current store,
@@ -1063,6 +1109,9 @@ final class AppModel: ObservableObject {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if !self.networkStatusCoordinator.isRunning {
+                        self.networkStatusCoordinator.start()
+                    }
                     Task {
                         if self.deviceLink.hasPendingWithdrawal { await self.deviceLink.withdrawPending() }
                         await self.deviceRequests.activated()
@@ -4224,6 +4273,7 @@ final class AppModel: ObservableObject {
     /// WebKit running and keeps charging the budget.
     private func runtimeOpenDidEnterBackground() {
         healthSync?.setBackground()
+        networkStatusCoordinator.stop()
         guard runtimeOpenBackgroundedAt == nil else {
             return
         }
@@ -4239,6 +4289,7 @@ final class AppModel: ObservableObject {
     /// remainder. A timer that could not fire on time (no background
     /// interval was reported) ends its attempt here.
     private func runtimeOpenWillEnterForeground() {
+        networkStatusCoordinator.start()
         Task { await healthSync?.resume(foreground: true) }
         Task { [weak self] in
             await self?.systemScheduleCoordinator.retryPendingCleanup()
@@ -4428,7 +4479,8 @@ final class AppModel: ObservableObject {
         // The open path asks `keepsSelectedRuntime`: a push update the open
         // itself starts (or any selection-keeping request) does not end it;
         // a reset, a sign-out, an account change, or any other operation
-        // does. Direct authorization keeps asking `isCurrentRuntime`.
+        // does. Direct authorization asks the same (the controller's
+        // closure, and the page for the rendezvous request).
         guard sessionCoordinator.keepsSelectedRuntime(runtime) else {
             return false
         }
@@ -4717,7 +4769,7 @@ final class AppModel: ObservableObject {
             DirectIrohSelection(target) == selection,
             target.storeIdentifier == websiteDataStore.identifier,
             route.runtime == target.runtime,
-            sessionCoordinator.isCurrentRuntime(target.runtime),
+            sessionCoordinator.keepsSelectedRuntime(target.runtime),
             let runtimeController
         else {
             return nil
@@ -4747,6 +4799,14 @@ final class AppModel: ObservableObject {
     func publicNameAskedSignIn(for selection: DirectIrohSelection) {
         pageSignIns.asked(for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
         openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// Whether the page's stores of `selection` are clean under a sign-in
+    /// the public name gave (`DirectIrohMemory.clean`): a path reads ahead
+    /// of the yes only then.
+    func pageStoresAreClean(for selection: DirectIrohSelection) -> Bool {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
+        return pageSignIns.kept(name) != nil && !pageSignIns.isNotClean(name)
     }
 
     /// The public name said no for an endpoint a path of `selection` had

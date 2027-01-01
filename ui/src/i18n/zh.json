@@ -630,6 +630,7 @@
     }
   },
   "common": {
+    "desktopShellReconnecting": "桌面 App 暂时没连上 Avibe，正在重新连接。",
     "back": "返回",
     "continue": "继续",
     "save": "保存",
@@ -8536,7 +8537,6 @@
       "solanaImportHint": "地址会在创建后显示。暂不支持助记词。",
       "solanaImportInfo": "粘贴的私钥先在你的浏览器里加密，再交给这台电脑上的 avault 校验和保存。",
       "protectedKeyInfo": "密钥在一个隔离的沙箱里生成并加密，私钥从不离开沙箱，Avibe 只收到加密后的密钥和地址。",
-      "protectedBitcoinInfo": "保护档 Bitcoin 密钥只能在兼容的安全窗口里，从这把密钥显示的地址类型付款。",
       "moreInfo": "说明",
       "keySource": "密钥来源",
       "signingImportHint": "粘贴后会显示它的地址，可以先核对再创建。",
@@ -8661,6 +8661,7 @@
       "btcInputType": "{{type}} {{code}}",
       "btcInputNetwork": "网络：{{network}}（请求方填写的标签）",
       "btcInputReview": "金额、收款方和手续费，点「签名」后在安全窗口里显示和核对。",
+      "contentReviewInWindow": "点「签名」以后，先在安全窗口里看内容，再决定签不签。",
       "rawDigestNote": "这是原始哈希，无法显示转账内容；只批准你认识的请求。",
       "solanaBlockhashHint": "Solana 交易通常只在一两分钟内有效。批准晚了，这笔交易可能已经过期，需要重新发起；使用持久 nonce 的交易不受此限。"
     },
@@ -8825,7 +8826,8 @@
     "history": "历史",
     "audit": {
       "title": "最近活动",
-      "empty": "暂无活动。"
+      "empty": "暂无活动。",
+      "digestOnly": "只有摘要"
     },
     "askOff": {
       "setupFailed": "没能设置 Passkey。再试一次。",
@@ -10178,8 +10180,8 @@
         "damagedBodyOrganization": "绑定信息坏了或丢了。工作区和对话都在。",
         "damagedAction": "去重新绑定",
         "signInLead": "需要重新登录一次",
-        "signInBody": "这台电脑的绑定信息坏了或丢了。重新登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
-        "signInBodyOrganization": "这台电脑的绑定信息坏了或丢了，要由这个 Avibe 的所有者重新登录。登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
+        "signInBody": "这台电脑的绑定信息坏了或丢了。重新登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器可能要重新登录一次。",
+        "signInBodyOrganization": "这台电脑的绑定信息坏了或丢了，要由这个 Avibe 的所有者重新登录。登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器可能要重新登录一次。",
         "signInAction": "重新登录",
         "signInOpenAgain": "重新打开登录页",
         "signInFinishing": "正在完成重新登录…",
@@ -10215,6 +10217,7 @@
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",
         "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想把它的地址用在这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：清除这台电脑的绑定，在这里再开启一次远程访问，选择把已有的地址换到这台电脑，能打开它的人不变。",
         "bindingChanged": "这台电脑的绑定刚刚变了，这里没有再做任何事。",
+        "agentOpened": "什么都没有改变。这个窗口是 Agent 打开的，Avibe 没法确认是你本人在操作。请完全退出这个浏览器或 App，自己重新打开再试；也可以自己打开终端，运行 vibe remote login。",
         "inProgress": "这台电脑已经有一个绑定请求在进行。先完成或取消那一个。",
         "unknown": "avibe.bot 没有完成这次请求，什么都没有绑定。（代码：{{code}}）",
         "linkRequiredHere": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启。"
@@ -10679,7 +10682,7 @@
       "hint": "怀疑有人动过这台电脑的远程访问时用：旧的设备密钥会作废。",
       "action": "重新绑定",
       "organization": "这个 Avibe 属于一个组织，要在终端里重新绑定：在运行 Avibe 的那台电脑上打开终端，运行 vibe remote login，用拥有这个 Avibe 的账号登录。",
-      "organizationKeeps": "地址、能打开它的人和对话都不变；手机和浏览器要重新登录一次。",
+      "organizationKeeps": "地址、能打开它的人和对话都不变；手机和浏览器可能要重新登录一次。",
       "fromComputer": "重新绑定远程访问要在运行 Avibe 的那台电脑上做：在那台电脑上打开 Avibe，进入「设备」的「连接方式」。",
       "rejected": "avibe.bot 已经连续至少两次拒绝这台电脑的绑定。这个 Avibe 可能在 avibe.bot 上被删除了，也可能被另一台电脑重新绑定了；这台电脑看不出原因。",
       "rejectedTunnelRunning": "avibe.bot 已经连续至少两次拒绝这台电脑的绑定。这个 Avibe 可能在 avibe.bot 上被删除了，也可能被另一台电脑重新绑定了；这台电脑看不出原因。隧道还在运行，但这不代表绑定仍然被接受。",
@@ -10697,8 +10700,8 @@
       "currentDomain": "现在的域名",
       "oldName": "原来的地址",
       "confirmTitle": "重新绑定远程访问？",
-      "confirmBody": "这台电脑会重新向 avibe.bot 登记，用你接下来在 avibe.bot 登录的账号。完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，已登录的设备会自动重新连上。地址通常不变；如果变了，完成后这里会显示新地址，旧名字可以在「更改域名」里拿回。",
-      "copiedData": "如果这台电脑上的 Avibe 数据可能被人整个复制走过，请在 avibe.bot 上删除这个 Avibe，重新绑定后再把名字拿回来。",
+      "confirmBody": "这台电脑会重新向 avibe.bot 登记，用你接下来在 avibe.bot 登录的账号。完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，手机和浏览器可能要重新登录一次。地址通常不变；如果变了，完成后这里会显示新地址，旧名字可以在「更改域名」里拿回。",
+      "copiedData": "如果这台电脑上的 Avibe 数据可能被人整个复制走过，重新绑定以后，那一份的远程访问就会停止。",
       "asNew": {
         "whose": "这台电脑绑定的 Avibe 属于另一个账号（{{hint}}）。",
         "whosePlain": "这台电脑绑定的 Avibe 属于另一个账号。",
@@ -10721,7 +10724,7 @@
       },
       "toDevices": "去开启远程访问",
       "boundTitle": "已重新绑定",
-      "boundExisting": "已重新绑定。已登录的设备会自动重新连上。",
+      "boundExisting": "已重新绑定。手机和浏览器可能要重新登录一次。",
       "boundNew": "已绑定为一个新的 Avibe：{{host}}。所有远程设备都要用新地址重新登录。",
       "boundPlain": "已绑定。",
       "inBrowser": "重新绑定会在这台电脑的浏览器里继续。",
@@ -10772,6 +10775,7 @@
       "unbinding": "正在解除绑定，会自动继续。",
       "done": "这台电脑已解除绑定",
       "notChanged": "没有解除绑定，什么都没变。avibe.bot 不允许在这里解除这个 Avibe 的绑定；远程访问的开关恢复到了按下之前。",
+      "agentOpened": "没有解除绑定，什么都没变。这个窗口是 Agent 打开的，Avibe 没法确认是你本人在操作。请完全退出这个浏览器或 App，自己重新打开再试。",
       "thatComputer": "运行 Avibe 的那台电脑"
     },
     "guard": {

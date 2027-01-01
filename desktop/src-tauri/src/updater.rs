@@ -1339,6 +1339,8 @@ fn emit_state(app: &AppHandle) {
 fn ensure_workbench(window: &Webview) -> Result<(), String> {
     if super::pet::is_workbench(window) {
         Ok(())
+    } else if super::pet::is_detached_reconnecting_workbench(window) {
+        Err(super::DESKTOP_SHELL_RECONNECTING_ERROR.to_owned())
     } else {
         Err("This command is only available to the Avibe Workbench.".to_owned())
     }

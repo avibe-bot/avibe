@@ -123,8 +123,9 @@ def test_the_agreed_numbers_are_in_the_file():
 
 def test_the_file_keeps_the_shape_the_runners_read():
     data = json.loads(CASES.read_text(encoding="utf-8"))
-    kinds = {"foreground", "background", "relaunch", "clock_back", "link_up", "adopt", "link_down", "check"}
-    keyed = {"link_up", "adopt", "link_down", "check"}
+    kinds = {"foreground", "background", "relaunch", "clock_back", "link_up", "adopt", "link_down", "check",
+             "peer_began_again"}
+    keyed = {"link_up", "adopt", "link_down", "check", "peer_began_again"}
     names = [case["name"] for case in data["cases"]]
     assert len(names) == len(set(names))
     for case in data["cases"]:

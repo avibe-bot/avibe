@@ -336,6 +336,29 @@ describe('a host-started install on a desktop-managed host', () => {
     expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
     expect(model.latest).toBe('3.2.7');
   });
+
+  it('maps desktop_shell_reconnecting to the dedicated one-line reconnecting reason', () => {
+    const checkReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-1', action: 'check', enabled: null, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(checkReconnecting.status).toEqual({ kind: 'check-failed', reason: 'reconnecting' });
+
+    const settingReconnecting = modelFromDesktopRelay(relay({
+      control_request: {
+        request_id: 'local-2', action: 'auto_update', enabled: true, phase: 'failed',
+        error_code: 'desktop_shell_reconnecting', updated_at: '2026-11-20T07:05:00Z',
+      },
+    }), quiet);
+    expect(settingReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting' });
+
+    const installReconnecting = modelFromDesktopRelay(relay({
+      phase: 'available', latest: '3.2.7', has_update: true,
+    }), { ...quiet, error: 'desktop_shell_reconnecting' });
+    expect(installReconnecting.status).toEqual({ kind: 'update-failed', reason: 'reconnecting', retry: true });
+  });
 });
 
 describe('program layers (withProgramLayer)', () => {

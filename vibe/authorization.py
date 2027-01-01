@@ -601,7 +601,6 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/home/preferences$",
         r"^/api/media/[^/]+(?:/(?:meta|thumb|preview))?$",
         r"^/api/permissions$",
-        r"^/api/permissions/resources/[^/]+/[^/]+/access$",
         r"^/api/show-pages$",
         r"^/api/show-pages/[^/]+/access$",
         r"^/api/show-pages/[^/]+/icon$",
@@ -679,6 +678,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("DELETE", r"^/api/bots/[^/]+$"),
         ("PUT", r"^/api/bots/[^/]+/avatar$"),
         ("GET", r"^/api/bots/[^/]+/remove-preview$"),
+        # Resource access rules are visible to managers; changes remain owner-only.
+        ("GET", r"^/api/permissions/resources/[^/]+/[^/]+/access$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),
         ("PATCH", r"^/api/agents/[^/]+$"),

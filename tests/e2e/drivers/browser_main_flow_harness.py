@@ -888,6 +888,20 @@ class LoopbackTLSProxy:
                 dest.write_text(json.dumps({"port": self.port, "rows": self._probe_rows}), encoding="utf-8")
 
 
+def output_tail(path: Path, *, literal_secrets: tuple[str, ...] = ()) -> str:
+    from core.agent_core.ai.errors import redact_provider_text
+
+    try:
+        with path.open("rb") as stream:
+            # Leave room to redact secrets that straddle the displayed tail.
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 8192))
+            text = stream.read(8192).decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"<unavailable: {type(exc).__name__}>"
+    return redact_provider_text(text, literal_secrets=literal_secrets)[-3000:].strip() or "<empty>"
+
+
 def _report_seed_time(tag: str, elapsed: float) -> None:
     print(f"Instance {tag} seeded in {elapsed:.3f}s", file=sys.stderr, flush=True)
 
@@ -1094,15 +1108,7 @@ class IsolatedAvibeInstance:
         return redact_provider_text(text, literal_secrets=(self._session_secret, self._instance_secret))
 
     def _output_tail(self, path: Path) -> str:
-        try:
-            with path.open("rb") as stream:
-                # Leave room to redact secrets that straddle the displayed tail.
-                size = stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, size - 8192))
-                text = stream.read(8192).decode("utf-8", errors="replace")
-        except OSError as exc:
-            return f"<unavailable: {type(exc).__name__}>"
-        return self._redact(text)[-3000:].strip() or "<empty>"
+        return output_tail(path, literal_secrets=(self._session_secret, self._instance_secret))
 
     def terminal(self, *argv: str, say: str, timeout: float = 30.0) -> str:
         """Run ``vibe`` by hand at a terminal of this computer, and answer the one question it asks."""
@@ -1206,11 +1212,14 @@ class IsolatedAvibeInstance:
         while time.monotonic() < deadline:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
-            for proc in self._processes:
+            for proc, handle in zip(self._processes, self._log_handles, strict=True):
                 if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Child process exited prematurely (pid={proc.pid}, code={proc.returncode}) for {self.tag}"
-                    )
+                    path = Path(handle.name)
+                    details = [
+                        f"Child process exited prematurely (pid={proc.pid}, code={proc.returncode}) for {self.tag}",
+                        f"{path.stem} stdout/stderr tail: {self._output_tail(path)}",
+                    ]
+                    raise RuntimeError("\n".join(details + self._service_log_tails()))
             if dispatch_sock.exists():
                 try:
                     import http.client
@@ -1244,12 +1253,16 @@ class IsolatedAvibeInstance:
             path = Path(handle.name)
             state = "alive" if proc.poll() is None else f"exited code={proc.returncode}"
             details.append(f"{path.stem} pid={proc.pid} {state}, output tail: {self._output_tail(path)}")
+        raise RuntimeError("\n".join(details + self._service_log_tails()))
+
+    def _service_log_tails(self) -> list[str]:
         # The isolated environment disables service stdout logging.
+        details = []
         for name in ("vibe_remote.log", "vibe_ui.log"):
             log = self.avibe_home / "logs" / name
             if log.is_file():
                 details.append(f"{name} tail: {self._output_tail(log)}")
-        raise RuntimeError("\n".join(details))
+        return details
 
     def start(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():

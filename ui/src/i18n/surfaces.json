@@ -1252,6 +1252,7 @@
     "vaults.approval.btcInputType",
     "vaults.approval.btcInputNetwork",
     "vaults.approval.btcInputReview",
+    "vaults.approval.contentReviewInWindow",
     "vaults.approval.rawDigestNote",
     "vaults.approval.solanaBlockhashHint",
     "vaults.request.help",

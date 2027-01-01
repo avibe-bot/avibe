@@ -62,10 +62,13 @@ export function expectedAgentReply(turnSeq: number, probeToken: string): string 
   return `SMOKE_AGENT_REPLY::turn-${turnSeq}::${sha256Prefix8(probeToken)}`;
 }
 
+// _wait_ready reports one merged child tail and up to two service logs. Each
+// Python character can take two UTF-16 units; reserve 256 for headings and IDs.
+const CHILD_EXIT_LIMIT = 3 * 3000 * 2 + 256;
+
 export class ManagedHarness {
   private child: ChildProcess | null = null;
   private tempDir: string | null = null;
-  private stderrChunks: string[] = [];
   info!: HarnessInfo;
 
   // The worker's browser is first requested after beforeAll starts this harness.
@@ -94,24 +97,24 @@ export class ManagedHarness {
     const args = [HARNESS_SCRIPT, '--host-a', options.hostA, '--ready-file', readyFile];
     if (options.hostB) args.push('--host-b', options.hostB);
 
-    this.stderrChunks = [];
+    let stderr = '';
     const child = spawn(python, args, {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'ignore', 'pipe'],
       env: { ...process.env },
     });
     this.child = child;
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.stderrChunks.length < 200) this.stderrChunks.push(chunk.toString('utf8'));
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-CHILD_EXIT_LIMIT);
     });
 
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (child.exitCode !== null) {
         await this.stop();
-        throw new Error(
-          `Harness exited prematurely with code ${child.exitCode}: ${this.stderrChunks.join('').slice(-1200)}`,
-        );
+        const start = stderr.indexOf('RuntimeError: Child process exited prematurely (pid=');
+        const diagnostic = stderr.slice(start === -1 ? -1200 : start);
+        throw new Error(`Harness exited prematurely with code ${child.exitCode}: ${diagnostic}`);
       }
       try {
         const raw = await readFile(readyFile, 'utf8');
@@ -125,7 +128,7 @@ export class ManagedHarness {
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
     await this.stop();
-    throw new Error(`Harness did not become ready within 45s: ${this.stderrChunks.join('').slice(-1200)}`);
+    throw new Error(`Harness did not become ready within 45s: ${stderr.slice(-1200)}`);
   }
 
   async setIdpMode(mode: 'normal' | 'wrong_nonce' | 'wrong_instance' | 'reject_token', consentUi = true): Promise<void> {

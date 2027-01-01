@@ -2422,20 +2422,16 @@ def backfill_session_title(
         return None
 
     now = _utc_now_iso()
-    metadata.update(
-        {
-            "title_source": source,
-            "title_backend": backend,
-            "title_synced_at": now,
-        }
-    )
+    titled = {"title_source": source, "title_backend": backend, "title_synced_at": now}
     if native_session_id:
-        metadata["title_native_session_id"] = native_session_id
+        titled["title_native_session_id"] = native_session_id
     elif row.get("native_session_id"):
-        metadata["title_native_session_id"] = row.get("native_session_id")
+        titled["title_native_session_id"] = row.get("native_session_id")
     if confidence:
-        metadata["title_confidence"] = confidence
+        titled["title_confidence"] = confidence
 
+    # Its own fields alone: no lock is held, and at the end of a Turn others write theirs.
+    kept = case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}")
     result = conn.execute(
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)
@@ -2445,7 +2441,7 @@ def backfill_session_title(
                 list(DELIBERATE_TITLE_SOURCES)
             )
         )
-        .values(title=cleaned, metadata_json=_dumps_metadata(metadata), updated_at=now)
+        .values(title=cleaned, metadata_json=func.json_patch(kept, _dumps_metadata(titled)), updated_at=now)
     )
     if result.rowcount == 0:
         return None

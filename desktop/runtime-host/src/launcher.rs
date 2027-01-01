@@ -41,6 +41,11 @@ pub const UV_TOOL_BIN_DIR_ENV: &str = "UV_TOOL_BIN_DIR";
 /// Marks the spawned Runtime as started by the desktop shell.
 pub const DESKTOP_SHELL_ENV: &str = "AVIBE_DESKTOP_SHELL";
 
+/// Opts a single automatic recovery `vibe start` into keeping a live
+/// unresponsive UI server instead of killing and replacing it during a brief
+/// outage. Omitted on Launch, Retry, terminal starts, and escalated recoveries.
+pub const DESKTOP_KEEP_UNRESPONSIVE_UI_ENV: &str = "AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI";
+
 /// Prevents the embedded Python environment from trying to update itself.
 pub const DESKTOP_MANAGED_RUNTIME_ENV: &str = "AVIBE_DESKTOP_MANAGED_RUNTIME";
 
@@ -292,6 +297,17 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         _ready_timeout: Duration,
     ) -> Result<LaunchedRuntime, LaunchError> {
         self.launch(hand_over)
+    }
+
+    /// Launches this Runtime with an optional first-recovery hint asking
+    /// `vibe start` not to kill a live unresponsive UI server on probe timeout.
+    fn launch_with_options(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        _keep_unresponsive_ui: bool,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_with_ready_timeout(hand_over, ready_timeout)
     }
 
     /// Launches this Runtime explicitly bound to `avibe_home` (`AVIBE_HOME`)
@@ -741,6 +757,7 @@ impl ResolvedVibeExecutable {
         hand_over: bool,
         ready_timeout: Duration,
         avibe_home_override: Option<&Path>,
+        keep_unresponsive_ui: bool,
     ) -> Result<LaunchedRuntime, LaunchError> {
         // Only this shell's own Runtime is started by a CLI of its version,
         // which knows the flag and exits by the handover contract.
@@ -755,9 +772,16 @@ impl ResolvedVibeExecutable {
                 login_path,
                 Some(ready_timeout),
                 avibe_home_override,
+                keep_unresponsive_ui,
             )
         } else {
-            spawn_detached(&self.command, hand_over, login_path, avibe_home_override)
+            spawn_detached(
+                &self.command,
+                hand_over,
+                login_path,
+                avibe_home_override,
+                keep_unresponsive_ui,
+            )
         }
         .map_err(LaunchError::Spawn)?;
         let pid = child.id();
@@ -865,7 +889,16 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         hand_over: bool,
         ready_timeout: Duration,
     ) -> Result<LaunchedRuntime, LaunchError> {
-        self.launch_inner(hand_over, ready_timeout, None)
+        self.launch_inner(hand_over, ready_timeout, None, false)
+    }
+
+    fn launch_with_options(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        keep_unresponsive_ui: bool,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_inner(hand_over, ready_timeout, None, keep_unresponsive_ui)
     }
 
     fn launch_with_ready_timeout_for_home(
@@ -874,7 +907,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         ready_timeout: Duration,
         avibe_home: &Path,
     ) -> Result<LaunchedRuntime, LaunchError> {
-        self.launch_inner(hand_over, ready_timeout, Some(avibe_home))
+        self.launch_inner(hand_over, ready_timeout, Some(avibe_home), false)
     }
 
     fn expected_runtime_id(&self) -> Option<&str> {
@@ -2317,8 +2350,16 @@ fn spawn_detached(
     hand_over: bool,
     login_path: &LoginPath,
     avibe_home_override: Option<&Path>,
+    keep_unresponsive_ui: bool,
 ) -> std::io::Result<std::process::Child> {
-    spawn_detached_with_receipt(runtime, hand_over, login_path, None, avibe_home_override)
+    spawn_detached_with_receipt(
+        runtime,
+        hand_over,
+        login_path,
+        None,
+        avibe_home_override,
+        keep_unresponsive_ui,
+    )
 }
 
 fn spawn_detached_with_receipt(
@@ -2327,6 +2368,7 @@ fn spawn_detached_with_receipt(
     login_path: &LoginPath,
     receipt_timeout: Option<Duration>,
     avibe_home_override: Option<&Path>,
+    keep_unresponsive_ui: bool,
 ) -> std::io::Result<std::process::Child> {
     let inherited_path = match login_path {
         LoginPath::Resolved(path) => Some(path.as_os_str()),
@@ -2339,6 +2381,11 @@ fn spawn_detached_with_receipt(
     let mut command = lifecycle_command(runtime, &args, inherited_path);
     if let Some(home) = avibe_home_override {
         command.env(AVIBE_HOME_ENV, home);
+    }
+    if keep_unresponsive_ui {
+        command.env(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1");
+    } else {
+        command.env_remove(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV);
     }
     if receipt_timeout.is_some() {
         command.stdout(Stdio::piped());
@@ -3459,6 +3506,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn keep_unresponsive_ui_env_is_stamped_only_when_opted_in() {
+        for (keep_ui, expected) in [(true, "keep=1"), (false, "keep=")] {
+            let dir = scratch_dir("keep-ui");
+            let recording = dir.join("env");
+            let executable = write_fake_runtime(
+                &dir,
+                &format!(
+                    "#!/bin/sh\nprintf 'keep=%s\\n' \"${{AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI:-}}\" > \"{}\"\n",
+                    recording.display()
+                ),
+            );
+            let resolved: Arc<dyn ResolvedRuntimeLauncher> = Arc::new(identified(executable));
+            let launched = resolved
+                .launch_with_options(false, Duration::from_secs(37), keep_ui)
+                .expect("launch with options");
+            assert!(launched.pid > 0);
+            assert_eq!(wait_for_file(&recording).trim(), expected);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn update_drain_uses_the_frozen_launcher_and_explicit_owned_home() {
         let dir = scratch_dir("update-drain");
         let recording = dir.join("argv");
@@ -4162,7 +4232,8 @@ mod tests {
         let runtime = RuntimeCommand::installed(executable);
         let login_path = env::join_paths(["/login/nvm/bin", "/usr/bin", "/bin"]).expect("PATH");
 
-        let mut child = spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone()), None).expect("start");
+        let mut child =
+            spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone()), None, false).expect("start");
         child.wait().expect("fake start exits");
 
         assert_eq!(wait_for_file(&recording), login_path.to_string_lossy());

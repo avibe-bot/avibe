@@ -14,7 +14,10 @@ import time
 def main(launcher: str) -> None:
     from tests.test_pairing_recovery import _response
     from tests.test_personal_claims import Peer
-    from vibe import cli, personal_claims, remote_access, runtime
+    from vibe import cli, local_caller, personal_claims, remote_access, runtime
+
+    # Whoever runs the scenario plays the person, and may be an Agent. The marks of one (its environment) still count.
+    local_caller.an_agent_runs_this = lambda: False
 
     stage = Path(launcher).parent
 
@@ -69,6 +72,7 @@ def main(launcher: str) -> None:
     remote_access._stop_direct_lifecycle_before_pairing_discard = lambda _config: None
     remote_access._is_cloudflared_pid = lambda _pid: True
     remote_access.connector_connects = lambda **_how: True
+    remote_access.address_opens = lambda **_how: True
     remote_access.avibe_state = lambda **_how: "running" if (stage / "started").exists() else "not_running"
     runtime.verified_service_running = runtime.ui_pid_file_points_to_running_ui = lambda: (stage / "started").exists()
     cli._start_from_cli = start

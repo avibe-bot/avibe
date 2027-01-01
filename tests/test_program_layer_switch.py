@@ -484,3 +484,24 @@ def test_a_page_is_told_whether_a_change_is_under_way_or_failed(monkeypatch, tmp
     assert api.program_layer_status() == {"active": NEW, "change": says}
     monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), None))
     assert api.program_layer_status() is None
+
+
+@pytest.mark.parametrize(("on_trial", "says"), [(False, "failed"), (True, "changing")])
+def test_a_change_whose_job_was_killed_is_over_once_the_program_of_before_runs(monkeypatch, tmp_path, on_trial, says):
+    """Killed half way, everything runs again within seconds, and no page may say "restarting" for minutes."""
+
+    import subprocess
+    import sys
+
+    from core import program_layer
+    from vibe import api, runtime
+
+    job = subprocess.Popen([sys.executable, "-c", "pass"])
+    job.wait()
+    path = tmp_path / "restart_status.json"
+    path.write_text(json.dumps({"program": NEW, "state": "running", "supervisor_pid": job.pid, "supervisor_start_token": "gone"}))
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), {"active": None}))
+    # On trial with nobody left to accept it, the new program leaves by itself: that is not over yet.
+    monkeypatch.setattr(program_layer.ProgramLayers, "unaccepted", lambda self: on_trial)
+    assert api.program_layer_status() == {"active": None, "change": says}

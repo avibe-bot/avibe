@@ -198,7 +198,7 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
             last = json.loads((await r.read()).splitlines()[-1])
         assert 'ses_recheck' not in hub.gateway._native.pool._entries
         if stage == 'before_commit':
-            assert len(hub.frames) == 1 and last == {'disposition': 'unknown'}
+            assert len(hub.frames) == 1 and last['disposition'] == 'committed' and last['reusable'] is False
             return
         assert not hub.frames
         marker = gw.assert_http_handback(last)
@@ -209,11 +209,11 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
             calls.append(source_id)
             return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), ())
         monkeypatch.setattr(hub.service.adapter, 'invoke', ordinary)
-        for pin, status in [(None, 400), (other.id, 400), (source.id, 409), (source.id, 400)]:
+        for pin, known in [(None, False), (other.id, False), (source.id, True), (source.id, False)]:
             h = {k: v for k, v in headers.items() if k != 'x-avibe-pin-source'}
             if pin:
                 h['x-avibe-pin-source'] = pin
             async with client.post(hop['base_url'] + '/responses', json=body,
                                    headers={**h, 'x-avibe-responses-handback': marker}) as r:
-                assert r.status == status
+                assert r.status == 409 and ((await r.json())['error']['code'] != 'resend_not_admitted') is known
         assert not calls  # Ordinary pinned admission also saw the refusal. It must not try the alternate.

@@ -47,6 +47,12 @@ struct DirectPathStatus: Equatable, Sendable {
     /// For diagnosis, for a host that has a route: the last few times the
     /// App's own listener could not be bound or checked, oldest first.
     var listenerFaults: [DirectListenerFailure] = []
+    /// While `preferred` is `direct`: the path carries the page's reads and
+    /// the instance's yes for this stay is still owed (`direct` version 4,
+    /// docs/plans/remote-direct-rendezvous.md, "Reading ahead of the yes").
+    /// Said only to a page that holds its writes. Its end advances
+    /// `sequence`.
+    var yesOwed = false
 
     static let initial = DirectPathStatus(preferred: .tunnel, sequence: 0, closure: 0)
 
@@ -55,6 +61,7 @@ struct DirectPathStatus: Equatable, Sendable {
     static func == (lhs: DirectPathStatus, rhs: DirectPathStatus) -> Bool {
         lhs.preferred == rhs.preferred && lhs.sequence == rhs.sequence
             && lhs.closure == rhs.closure && lhs.path == rhs.path
+            && lhs.yesOwed == rhs.yesOwed
     }
 
     /// What `direct.transportChanged` carries: the status, with `path` when
@@ -67,6 +74,9 @@ struct DirectPathStatus: Equatable, Sendable {
         ]
         if let path {
             object["path"] = path.rawValue
+        }
+        if yesOwed {
+            object["yes"] = "owed"
         }
         return object
     }
@@ -806,10 +816,24 @@ final class DirectPathController {
         /// carried from an earlier return settle at bind rather than inheriting
         /// a newer return's post-bind deadline.
         let returnGeneration: UInt64
+        /// The document said with this call that it holds its writes.
+        let writesHeld: Bool
         let reply: @MainActor (DirectPathStatus?) -> Void
     }
 
     private var heldReplies: [HeldReply] = []
+    /// The host whose document said, with its latest `direct.status` call,
+    /// that it lets nothing but reads leave until told otherwise, and the
+    /// runtime it said so in.
+    private var writesHeldBy: (host: String, runtime: MobileRuntimeContext)?
+    /// A path of the selection reads ahead of the yes, as this controller
+    /// began it: loads wait at the gate meanwhile, and are told when it
+    /// ends, by the yes or without one.
+    private var readingAhead = false
+    /// A path may begin to read ahead only while this much of the return's
+    /// hold is left: the page lets its requests go by itself when the hold
+    /// is over, and must have the answer before that.
+    static let readAheadMarginMs: Int64 = 300
     private var isResuming = false
     /// Monotonic counter incremented on each foreground return so held status
     /// entries from an earlier return never inherit a later return's deadline.
@@ -824,6 +848,12 @@ final class DirectPathController {
         let runtime: MobileRuntimeContext
         let accountEpoch: Int
         let entries: [HeldReply]
+        /// When the wait ends by itself, on `probationClock`.
+        let deadlineMs: Int64
+        /// A later `direct.status` call of the same host was answered while
+        /// these replies waited: its document has heard a status since its
+        /// word, and nothing reads ahead of the yes on the older call.
+        var answeredSince = false
         var wake: Task<Void, Never>?
     }
     private var detachedHeldStatusWait: DetachedHeldStatusWait?
@@ -853,6 +883,9 @@ final class DirectPathController {
         var connectMs = -1
         var backend: DirectReturnRecord.Backend = .none
         var firstMs = -1
+        /// Looked at once, when the path first became usable in the visit.
+        var lackLooked = false
+        var lack: DirectReturnRecord.Lack = .none
     }
     private var activeReturnVisit: ActiveReturnVisit?
     /// Relay closes decided on the main actor that the listener has not
@@ -1092,7 +1125,8 @@ final class DirectPathController {
             // told to any host that has a route to it.
             listenerFaults: routeOwner.routes(origin.host, store: websiteDataStore.identifier)
                 ? listenerFailures
-                : []
+                : [],
+            yesOwed: direct && transport.readsAhead
         )
     }
 
@@ -1184,6 +1218,8 @@ final class DirectPathController {
     ) {
         let host = origin.host
         pathUse.pageLoad(reason, foreground: foreground, scope: useScope(host), path: pathInUse(for: host))
+        // The document that loads now has given no word.
+        pageWrites(held: false, for: origin)
     }
 
     /// Records a page-initiated reload reason reported over the native bridge.
@@ -1204,6 +1240,64 @@ final class DirectPathController {
         pathUse.streamReconnect(reason, scope: useScope(host), path: pathInUse(for: host))
     }
 
+    /// The word a document of `origin` gives with a `direct.status` call,
+    /// noted before the call is answered (`direct` version 4): whether it
+    /// holds everything that is not a read until told that the yes has
+    /// come. A document that no longer does, while a path reads ahead of
+    /// the yes, ends that reading at once.
+    func pageWrites(held: Bool, for origin: WebOrigin) {
+        if held, let runtime {
+            writesHeldBy = (origin.host, runtime)
+            return
+        }
+        if writesHeldBy?.host == origin.host {
+            writesHeldBy = nil
+        }
+        // Whatever was noted before: a document of this host that does not
+        // hold its writes ends a reading ahead to it.
+        if transport.readsAhead, origin.host == target?.authority.host {
+            transport.endReadingAhead()
+        }
+    }
+
+    /// No document's word stands any more: the App left the foreground, the
+    /// runtime or the account changed.
+    private func forgetPageWord() {
+        writesHeldBy = nil
+    }
+
+    /// Whether the path that stands for `target` may carry reads ahead of
+    /// the yes: the page that waits for this return's answer holds its
+    /// writes, that answer can still reach it well inside its hold, and
+    /// the path would be preferred the moment it is usable.
+    private func mayReadAhead(for target: DirectTarget) -> Bool {
+        let host = target.authority.host
+        guard
+            let wait = detachedHeldStatusWait, wait.target == target, !wait.answeredSince,
+            !wait.entries.isEmpty, wait.entries.allSatisfy({ $0.writesHeld }),
+            // The word still stands: no later call of that document, and no
+            // other document, has taken it back since the read was held.
+            writesHeldBy?.host == host, writesHeldBy?.runtime == target.runtime,
+            wait.deadlineMs - probationClock.now() >= Self.readAheadMarginMs,
+            !isInBackground, listenerState == .ready,
+            !requestedStrict.contains(host),
+            // A host whose documents are still told `tunnel` until its first
+            // connection has reached the listener would be told so here too,
+            // and let its writes go.
+            !awaitingFirstConnect.contains(host),
+            target.storeIdentifier == websiteDataStore.identifier,
+            routeOwner.routes(host, store: target.storeIdentifier),
+            isCurrentRuntime(target.runtime)
+        else {
+            return false
+        }
+        // A level above 0 makes a link wait: nothing is read ahead on it.
+        return probation.levelSeconds(
+            DirectProbationDefaultsStore.entry(accountID: target.runtime.account.id, host: host),
+            now: probationClock.now(), wall: probationClock.wall()
+        ) == 0
+    }
+
     /// Answers `direct.status()` for `origin`. While the App returns from the
     /// background the answer is held until the listener is ready again and
     /// the pending closure is published, or until the return's first
@@ -1221,10 +1315,14 @@ final class DirectPathController {
                     store: websiteDataStore.identifier,
                     runtime: runtime,
                     returnGeneration: foregroundReturnGeneration,
+                    writesHeld: writesHeldBy?.host == origin.host && writesHeldBy?.runtime == runtime,
                     reply: reply
                 )
             )
         } else {
+            if detachedHeldStatusWait?.target.authority.host == origin.host {
+                detachedHeldStatusWait?.answeredSince = true
+            }
             reply(currentStatus(for: origin))
         }
     }
@@ -1396,7 +1494,8 @@ final class DirectPathController {
             backend: visit.backend,
             firstMs: visit.firstMs,
             endMs: endMs,
-            result: result
+            result: result,
+            lack: visit.lack
         )
         pathUse.recordReturn(record, scope: visit.scope)
     }
@@ -1468,6 +1567,55 @@ final class DirectPathController {
         }
         visit.prefMs = DirectReturnRecord.clampObservedMs(probationClock.now() - visit.startedAtMs)
         activeReturnVisit = visit
+    }
+
+    /// What kept the path from being preferred at the moment it became
+    /// usable in this return, looked at once: nothing when it was preferred
+    /// then.
+    private func noteReturnLack(for target: DirectTarget) {
+        guard
+            var visit = activeReturnVisit,
+            !visit.lackLooked,
+            visit.scope.host == target.authority.host,
+            visit.scope.store == target.storeIdentifier
+        else {
+            return
+        }
+        visit.lackLooked = true
+        if visit.prefMs == -1 {
+            visit.lack = directLack(for: target)
+        }
+        activeReturnVisit = visit
+    }
+
+    /// The first thing `directAuthorized` finds missing for `target`, in
+    /// its order.
+    private func directLack(for target: DirectTarget) -> DirectReturnRecord.Lack {
+        guard target == self.target else {
+            return .other
+        }
+        guard
+            target.storeIdentifier == websiteDataStore.identifier,
+            routeOwner.routes(target.authority.host, store: target.storeIdentifier)
+        else {
+            return .route
+        }
+        guard isUsable else {
+            return .probation
+        }
+        guard acceptedGeneration != nil else {
+            return .other
+        }
+        guard listenerState == .ready else {
+            return .listener
+        }
+        guard !isInBackground else {
+            return .other
+        }
+        guard isCurrentRuntime(target.runtime) else {
+            return .account
+        }
+        return .other
     }
 
     private func noteReturnHeldStatusRelease(_ reason: HeldStatusRelease) {
@@ -1728,6 +1876,9 @@ final class DirectPathController {
         guard let authority = DirectAuthority(instanceURL: url) else { return .open }
         let host = authority.host
         if rewriting.contains(host) || cuttingOver.contains(host) { return .held }
+        // No load of the page is started while its path reads ahead of the
+        // yes: what a load brings is code.
+        if transport.readsAhead, host == target?.authority.host { return .held }
         let strict = needsListener(host)
         guard routeOwner.routes(host, store: websiteDataStore.identifier), let listener else {
             return strict ? .held : .open
@@ -2134,6 +2285,7 @@ final class DirectPathController {
         let changed = self.runtime != runtime
         self.runtime = runtime
         if changed {
+            forgetPageWord()
             settleHeldReplies()
             finishActiveReturnVisit(endedByBackground: false)
         }
@@ -2150,6 +2302,7 @@ final class DirectPathController {
         cancelFirstRouteWait()
         let hadSelection = runtime != nil || target != nil
         runtime = nil
+        forgetPageWord()
         settleHeldReplies()
         finishActiveReturnVisit(endedByBackground: false)
         deselect()
@@ -2178,6 +2331,7 @@ final class DirectPathController {
         awaitingFirstConnect.removeAll()
         cancelFirstRouteWait()
         runtime = nil
+        forgetPageWord()
         settleHeldReplies()
         deselect()
         accountEpoch += 1
@@ -2239,6 +2393,7 @@ final class DirectPathController {
         acceptedGeneration = nil
         replacedGenerations.removeAll()
         negativeReportSelection = nil
+        readingAhead = false
         releaseDetachedHeldStatus(.stale, asStale: true)
         guard target != nil else {
             return
@@ -2289,10 +2444,42 @@ final class DirectPathController {
                 currentPath = nil
                 negativeReportSelection = target.selection
                 updatePreference()
+                noteReturnLack(for: target)
                 releaseDetachedHeldStatus(.negative, for: target)
                 return
             }
             adoptedPathIsUsable(for: target)
+            noteReturnLack(for: target)
+            return
+        case .standing:
+            // A path from memory stands and carries nothing. It begins to
+            // carry reads now only if the page holds its writes; the
+            // transport reports it usable within this call.
+            if mayReadAhead(for: target) {
+                transport.beginReadingAhead()
+                readingAhead = transport.readsAhead
+            }
+            return
+        case .confirmed:
+            // The yes came for the path that read ahead: the page is told,
+            // and what waited at the load gate goes on.
+            readingAhead = false
+            guard isUsable else {
+                onAvailabilityChanged()
+                return
+            }
+            sequence += 1
+            notify()
+            onAvailabilityChanged()
+            return
+        case .peerBeganAgain:
+            // The link that was lost did not die of its path: the rise it
+            // made is taken back before the next link comes up.
+            probation.peerBeganAgain(
+                DirectProbationDefaultsStore.entry(accountID: target.runtime.account.id, host: target.authority.host),
+                now: probationClock.now(), wall: probationClock.wall()
+            )
+            storeProbation()
             return
         case .pathChanged(let kind):
             // The connection moved between the relay and a direct address.
@@ -2343,6 +2530,12 @@ final class DirectPathController {
         }
         updatePreference()
         releaseDetachedHeldStatus(.negative, for: target)
+        if readingAhead {
+            // The reading ahead ended without a yes: a load that waited at
+            // the gate for it goes on, by the public name.
+            readingAhead = false
+            onAvailabilityChanged()
+        }
         let host = target.authority.host
         if armed.contains(host), lossWake == nil {
             let seconds = timing.strictOpenSeconds
@@ -2789,6 +2982,8 @@ final class DirectPathController {
     func measurementLink(forInstanceURL url: URL) -> DirectMeasureLink? {
         let transport = transport
         guard
+            // Nothing of the App's own goes over a path that reads ahead.
+            !transport.readsAhead,
             let authority = DirectAuthority(instanceURL: url),
             let tag = directStreamTag(for: authority),
             let marked = transport.markedPath
@@ -3795,6 +3990,8 @@ final class DirectPathController {
             return
         }
         isInBackground = true
+        // A word given in this stay says nothing of the next.
+        forgetPageWord()
         clearForegroundFailoverHold()
         let staleDetached = takeDetachedHeldStatus()
         if !staleDetached.isEmpty {
@@ -4302,6 +4499,7 @@ final class DirectPathController {
             runtime: currentRuntime,
             accountEpoch: accountEpoch,
             entries: matching,
+            deadlineMs: deadlineMs,
             wake: wake
         )
 

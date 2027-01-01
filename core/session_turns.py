@@ -3443,8 +3443,9 @@ class SessionTurnManager:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
         from core.backend_failure_retry import admission_denial
 
-        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
-            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+        if backend == 'vibey' and not (explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(
+                conn, deliveries[0], held_for=outage_trial[0] if outage_trial else None)
             if continuation and all(self._has_resolvable_delivery_input(conn, row) for row in continuation):
                 deliveries[:] = continuation
                 dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
@@ -15426,8 +15427,13 @@ class SessionTurnManager:
             owner = delivery_store.active_turn(conn, session_id)
         if owner is not None:
             await self._resume_durable_session(session_id)
-        else:
-            await self.drain_delivery_queue(session_id)
+        elif not await self.drain_delivery_queue(session_id):
+            # What is held for a provider is the lane's to start. It may have looked while this Turn still counted as running.
+            from core.runtime_work import RuntimeWorkLane
+
+            supervisor = getattr(self.controller, "runtime_work_supervisor", None)
+            if supervisor is not None:
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
     async def _run_dispatch_allowed(self, turn_id: str, attempt_id: str | None) -> bool:
         """An ordinary Run must durably fence dispatch even if the later native bind fails."""

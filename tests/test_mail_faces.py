@@ -576,3 +576,15 @@ def test_the_page_gets_a_picture_that_no_cache_shares_and_a_reader_gets_nothing(
     assert answer.status_code == 200 and asked == [("face", dict(id="one"))]
     assert answer.headers["content-type"] == "image/png" and answer.headers["x-content-type-options"] == "nosniff" and answer.headers["cache-control"].startswith("private")
     assert management_http("viewer")("GET", "/api/mail/face?id=one").status_code in (403, 404)
+
+
+def test_a_clock_that_was_ahead_when_it_was_seen_sends_no_face_every_hour(met, monkeypatch):
+    """What is noted in the future is always newer than the last telling, until that day comes."""
+    _set(met, "Two", "bob", OWL)
+    _rounds(met, 6, 700)
+    with met.services["One"].engine.begin() as conn:
+        assert conn.execute(mail_faces.work.update().filter_by(kind="face_knows").values(created_at="2031-01-01T00:00:00+00:00")).rowcount
+    said, build = [], mail_faces.Faces.content
+    monkeypatch.setattr(mail_faces.Faces, "content", lambda self, conn, kind, body, uid: said.append(body) or build(self, conn, kind, body, uid))
+    _rounds(met, 48, 1800)
+    assert len(said) <= 1

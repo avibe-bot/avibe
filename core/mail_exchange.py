@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config
-from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, request_credentials, resolve_remote_access
 from core import mail, mail_asks, mail_files, mail_goes_up, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
@@ -253,7 +253,7 @@ class _Round:
         self.config = V2Config.load(recover=False)
         cloud, status = resolve_remote_access(self.config)
         _check_custody(status.error)
-        credentials = cloud.runtime_credentials()
+        credentials = request_credentials(cloud)
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
         if not credentials or reset_in_progress():
@@ -313,7 +313,7 @@ class _Round:
                 raise _Pause(State.UNPAIRED)
             live, current = resolve_remote_access(V2Config.read_network(recover=False))
             _check_custody(current.error)
-            if (live.runtime_credentials() != self._credentials
+            if (request_credentials(live) != self._credentials
                     or live.session_secret != self._session_secret
                     or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)

@@ -122,6 +122,24 @@ const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 /// returned while the `ExternalServiceUnavailable` card is shown.
 const EXTERNAL_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often the shell passively checks whether Avibe answers `/ready` again
+/// after a failed bootstrap/recovery so it reattaches by itself without
+/// starting a second service.
+const RECOVERY_RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long an outage must stay unanswered before passive recovery escalates
+/// to a replacement `vibe start` (without `AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI`)
+/// so a permanently hung UI process is replaced automatically.
+const RECOVERY_REPLACE_INITIAL_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// Upper bound on the growing pause between subsequent replacement recovery
+/// attempts during a prolonged outage.
+const RECOVERY_REPLACE_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
+
+/// Error code returned to a detached local Workbench that asks the shell for a
+/// native action while the shell is not attached and is reconnecting.
+pub(crate) const DESKTOP_SHELL_RECONNECTING_ERROR: &str = "desktop_shell_reconnecting";
+
 /// A single missed probe may be a reload or a short scheduler pause. Requiring
 /// three misses avoids replacing a healthy Workbench on transient failure.
 const READINESS_FAILURE_THRESHOLD: u8 = 3;
@@ -454,6 +472,10 @@ struct Shell {
     active_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
     window_generation: Arc<AtomicU64>,
     monitor_generation: Arc<AtomicU64>,
+    reconnecting: Arc<AtomicBool>,
+    connection_sync_pending: Arc<AtomicBool>,
+    connection_sync_retry_running: Arc<AtomicBool>,
+    connection_store: Mutex<Option<avibe_runtime_host::update_status::ShellConnectionStore>>,
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
     exit_cleanup_started: AtomicBool,
@@ -470,6 +492,10 @@ impl Shell {
             active_origin: Arc::new(Mutex::new(None)),
             window_generation: Arc::new(AtomicU64::new(0)),
             monitor_generation: Arc::new(AtomicU64::new(0)),
+            reconnecting: Arc::new(AtomicBool::new(false)),
+            connection_sync_pending: Arc::new(AtomicBool::new(false)),
+            connection_sync_retry_running: Arc::new(AtomicBool::new(false)),
+            connection_store: Mutex::new(None),
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
             exit_cleanup_started: AtomicBool::new(false),
@@ -920,9 +946,7 @@ fn deliver_desktop_update_request(window: &Webview, legacy_fallback: bool) -> bo
 /// are usable. It grants no navigation, installation, or window-focus authority.
 #[tauri::command]
 fn desktop_update_panel_ready(window: Webview) -> Result<(), String> {
-    if !pet::is_workbench(&window) {
-        return Err("This command is only available to the Avibe Workbench.".to_owned());
-    }
+    pet::ensure_workbench(&window)?;
     let _ = deliver_desktop_update_request(&window, false);
     Ok(())
 }
@@ -1154,12 +1178,238 @@ pub(crate) fn is_exiting(app: &AppHandle) -> bool {
         .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
 }
 
+fn desktop_state_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        computer_use::state_dir(app).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(override_dir) = std::env::var_os("AVIBE_COMPUTER_USE_STATE_DIR").filter(|value| !value.is_empty()) {
+            return Some(std::path::PathBuf::from(override_dir));
+        }
+        app.path().app_data_dir().ok()
+    }
+}
+
+fn init_shell_connection_store(app: &AppHandle) {
+    let Some(dir) = desktop_state_dir(app) else {
+        return;
+    };
+    let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
+        dir.join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
+    );
+    let clear_failed = store.clear().is_err();
+    let needs_retry = {
+        let shell = app.state::<Shell>();
+        let mut needs_retry = false;
+        if let Ok(mut guard) = shell.connection_store.lock() {
+            *guard = Some(store);
+            if clear_failed && !shell.reconnecting.load(Ordering::SeqCst) {
+                shell.connection_sync_pending.store(true, Ordering::SeqCst);
+                needs_retry = true;
+            }
+        }
+        needs_retry
+    };
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
+    }
+}
+
+fn apply_shell_connection_marker(
+    reconnecting: &AtomicBool,
+    sync_pending: &AtomicBool,
+    effective: bool,
+    write: impl FnOnce() -> std::io::Result<()>,
+    clear: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    let previous = reconnecting.swap(effective, Ordering::SeqCst);
+    if previous == effective && effective && !sync_pending.load(Ordering::SeqCst) {
+        return true;
+    }
+    let result = if effective { write() } else { clear() };
+    match result {
+        Ok(()) => {
+            sync_pending.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(error) => {
+            sync_pending.store(true, Ordering::SeqCst);
+            eprintln!("desktop shell connection state: {error}");
+            false
+        }
+    }
+}
+
+fn set_shell_reconnecting(app: &AppHandle, reconnecting: bool) {
+    let needs_retry = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        let Ok(guard) = shell.connection_store.lock() else {
+            return;
+        };
+        let effective = reconnecting && !is_exiting(app);
+        if let Some(store) = guard.as_ref() {
+            !apply_shell_connection_marker(
+                &shell.reconnecting,
+                &shell.connection_sync_pending,
+                effective,
+                || store.set_reconnecting(),
+                || store.clear(),
+            )
+        } else {
+            shell.reconnecting.store(effective, Ordering::SeqCst);
+            false
+        }
+    };
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
+    }
+}
+
+fn clear_shell_reconnecting_if_generation(app: &AppHandle, observed_generation: u64) {
+    let needs_retry = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        let Ok(guard) = shell.connection_store.lock() else {
+            return;
+        };
+        if shell.monitor_generation.load(Ordering::SeqCst) != observed_generation {
+            return;
+        }
+        if let Some(store) = guard.as_ref() {
+            !apply_shell_connection_marker(
+                &shell.reconnecting,
+                &shell.connection_sync_pending,
+                false,
+                || store.set_reconnecting(),
+                || store.clear(),
+            )
+        } else {
+            shell.reconnecting.store(false, Ordering::SeqCst);
+            false
+        }
+    };
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
+    }
+}
+
+fn reconcile_shell_connection_marker(
+    reconnecting: &AtomicBool,
+    sync_pending: &AtomicBool,
+    write: impl FnOnce() -> std::io::Result<()>,
+    clear: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    if !sync_pending.load(Ordering::SeqCst) {
+        return false;
+    }
+    let result = if reconnecting.load(Ordering::SeqCst) {
+        write()
+    } else {
+        clear()
+    };
+    match result {
+        Ok(()) => {
+            sync_pending.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(error) => {
+            sync_pending.store(true, Ordering::SeqCst);
+            eprintln!("desktop shell connection state: {error}");
+            false
+        }
+    }
+}
+
+fn retry_pending_shell_connection_sync(app: &AppHandle) {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    if !shell.connection_sync_pending.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(guard) = shell.connection_store.lock() else {
+        return;
+    };
+    if let Some(store) = guard.as_ref() {
+        let _ = reconcile_shell_connection_marker(
+            &shell.reconnecting,
+            &shell.connection_sync_pending,
+            || store.set_reconnecting(),
+            || store.clear(),
+        );
+    }
+}
+
+async fn run_shell_connection_sync_retry_loop(
+    interval: Duration,
+    sync_pending: Arc<AtomicBool>,
+    retry_running: Arc<AtomicBool>,
+    mut retry_once: impl FnMut(),
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        retry_once();
+        if !sync_pending.load(Ordering::SeqCst) {
+            retry_running.store(false, Ordering::SeqCst);
+            if sync_pending.load(Ordering::SeqCst)
+                && retry_running
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+/// Ensures one deduplicated background task retries a failed `shell-connection.json`
+/// write or removal independently of runtime monitor and reconnect watchers (for
+/// example after user Stop cancels all watchers and returns to idle).
+fn ensure_shell_connection_sync_retry(app: &AppHandle) {
+    let (sync_pending, retry_running) = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        if !shell.connection_sync_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        if shell
+            .connection_sync_retry_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        (
+            shell.connection_sync_pending.clone(),
+            shell.connection_sync_retry_running.clone(),
+        )
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_shell_connection_sync_retry_loop(MONITOR_INTERVAL, sync_pending, retry_running, || {
+            retry_pending_shell_connection_sync(&app);
+        })
+        .await;
+    });
+}
+
 /// Everything the shell does before it ends, however the end is carried out.
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
     notifications::stop(app);
     app_windows::close_all(app);
-    app.state::<Shell>().exit_authorized.store(true, Ordering::SeqCst);
+    if let Some(shell) = app.try_state::<Shell>() {
+        shell.monitor_generation.fetch_add(1, Ordering::SeqCst);
+        shell.exit_authorized.store(true, Ordering::SeqCst);
+    }
+    set_shell_reconnecting(app, false);
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
@@ -1499,16 +1749,49 @@ fn continue_runtime_lifecycle(app: AppHandle, quit: bool) {
     }
 }
 
+fn claim_stop_and_cancel_reconnect(
+    activity: &AtomicU8,
+    monitor_generation: &AtomicU64,
+    quit: bool,
+    clear_reconnecting: impl FnOnce(),
+) -> bool {
+    if !claim_lifecycle_stop(activity, quit) {
+        return false;
+    }
+    // Invalidate any passive reconnect watcher immediately so a user-initiated
+    // Stop never gets undone by an earlier failed recovery's watcher.
+    monitor_generation.fetch_add(1, Ordering::SeqCst);
+    clear_reconnecting();
+    true
+}
+
+#[cfg(feature = "bundled-runtime")]
+fn claim_removal_and_cancel_reconnect(
+    activity: &AtomicU8,
+    monitor_generation: &AtomicU64,
+    clear_reconnecting: impl FnOnce(),
+) -> bool {
+    if !claim_runtime_removal(activity) {
+        return false;
+    }
+    monitor_generation.fetch_add(1, Ordering::SeqCst);
+    clear_reconnecting();
+    true
+}
+
 fn stop_runtime(app: AppHandle, quit: bool) {
-    let (host, activity, previous_status) = {
+    let (host, activity, monitor_generation, previous_status) = {
         let shell = app.state::<Shell>();
         (
             shell.host.clone(),
             shell.activity.clone(),
+            shell.monitor_generation.clone(),
             shell.latest.lock().ok().and_then(|latest| latest.clone()),
         )
     };
-    if !claim_lifecycle_stop(&activity, quit) {
+    if !claim_stop_and_cancel_reconnect(&activity, &monitor_generation, quit, || {
+        set_shell_reconnecting(&app, false);
+    }) {
         show_lifecycle_busy(&app);
         return;
     }
@@ -1816,9 +2099,7 @@ type OpenAppWindowRequest = app_windows::Request;
 
 #[tauri::command]
 async fn open_app_window(window: Webview, request: OpenAppWindowRequest) -> Result<(), String> {
-    if !pet::is_workbench(&window) {
-        return Err("This command is only available to the Avibe Workbench.".to_owned());
-    }
+    pet::ensure_workbench(&window)?;
     app_windows::open_legacy(&window, request).await
 }
 
@@ -2010,6 +2291,9 @@ const COMPUTER_USE_UNSUPPORTED: &str = "This Computer Use action is unavailable 
 #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
 fn computer_use_guide_controller(window: &Webview) -> Result<tauri::State<'_, computer_use::Controller>, String> {
     if !pet::is_workbench(window) {
+        if pet::is_detached_reconnecting_workbench(window) {
+            return Err(DESKTOP_SHELL_RECONNECTING_ERROR.to_owned());
+        }
         return Err("This command is only available to the Avibe Workbench.".to_owned());
     }
     window
@@ -2037,10 +2321,110 @@ fn spawn_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
 }
 
 /// Reveals the hidden main window on a terminal bootstrap failure ONLY when
-/// Desktop started hidden at login and has not yet been revealed. Manual
-/// sessions that were closed to the tray stay in the tray on recovery failure.
-fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate, phase: BootstrapPhase) -> bool {
-    phase == BootstrapPhase::Failed && gate.is_background_startup()
+/// Desktop started hidden at login and has not yet been revealed. Recovery
+/// failures and manual sessions that were closed to the tray stay quiet.
+fn should_reveal_on_bootstrap_failure(
+    gate: &native_frame::InitialMainWindowGate,
+    phase: BootstrapPhase,
+    trigger: BootstrapTrigger,
+) -> bool {
+    phase == BootstrapPhase::Failed
+        && !matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::RecoveryReplace)
+        && gate.is_background_startup()
+}
+
+/// Pause before the `attempt`-th (0-based) escalating replacement recovery:
+/// 5 min, 10 min, 20 min, 40 min, capped at 60 min.
+fn recovery_replace_delay(attempt: u32) -> Duration {
+    let factor = 1_u32.checked_shl(attempt.min(4)).unwrap_or(u32::MAX);
+    RECOVERY_REPLACE_INITIAL_DELAY
+        .saturating_mul(factor)
+        .min(RECOVERY_REPLACE_MAX_DELAY)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryEscalation {
+    started_at: std::time::Instant,
+    replace_attempts: u32,
+}
+
+impl RecoveryEscalation {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            started_at: now,
+            replace_attempts: 0,
+        }
+    }
+
+    fn next_replace_deadline(&self, trigger: BootstrapTrigger, failure_now: std::time::Instant) -> std::time::Instant {
+        match trigger {
+            // Five minutes from when readiness loss started so a 3-minute
+            // transient freeze always reattaches passively without replacement,
+            // while a permanently hung UI is replaced well under 8 minutes.
+            BootstrapTrigger::Recovery => self.started_at + recovery_replace_delay(0),
+            // After an escalated replacement itself fails, back off from this
+            // failure (`10m -> 20m -> 40m -> 60m` capped) while continuing
+            // passive 30s `/ready` polling in between.
+            BootstrapTrigger::RecoveryReplace => failure_now + recovery_replace_delay(self.replace_attempts),
+            _ => failure_now + recovery_replace_delay(0),
+        }
+    }
+
+    fn next_attempt(&self) -> Self {
+        Self {
+            started_at: self.started_at,
+            replace_attempts: self.replace_attempts.saturating_add(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectWatcherKind {
+    External,
+    Recovery,
+}
+
+/// Which passive reconnect watcher, if any, should keep polling `/ready` after
+/// a terminal bootstrap failure so the shell reattaches by itself once Avibe
+/// answers again. User stops, ownership conflicts, and hard configuration/disk
+/// refusals return `None`.
+fn reconnect_watcher_kind(status: &BootstrapStatus) -> Option<ReconnectWatcherKind> {
+    if status.phase != BootstrapPhase::Failed {
+        return None;
+    }
+    match status.notice.code {
+        BootstrapNoticeCode::ExternalServiceUnavailable => Some(ReconnectWatcherKind::External),
+        BootstrapNoticeCode::ReadyTimeout
+        | BootstrapNoticeCode::DatabaseMigrationTimeout
+        | BootstrapNoticeCode::LauncherExited
+        | BootstrapNoticeCode::RuntimeSpawnFailed
+        | BootstrapNoticeCode::RuntimeDiscoveryFailed
+        | BootstrapNoticeCode::RuntimeStopFailed => Some(ReconnectWatcherKind::Recovery),
+        _ => None,
+    }
+}
+
+fn finish_failed_bootstrap_and_release_activity(
+    activity: &AtomicU8,
+    monitor_generation: &AtomicU64,
+    will_watch: bool,
+    is_exiting: impl Fn() -> bool,
+    set_reconnecting: impl FnOnce(bool),
+) -> Option<u64> {
+    let arm = will_watch && !is_exiting();
+    let observed_generation = arm.then(|| monitor_generation.fetch_add(1, Ordering::SeqCst) + 1);
+    // Publish reconnect state BEFORE releasing `ACTIVITY_BOOTSTRAP` -> `ACTIVITY_IDLE`
+    // so a subsequent user Stop / Quit / Retry cannot run ahead of us and have its
+    // clear overwritten by this failed bootstrap task.
+    set_reconnecting(arm);
+    let released = activity
+        .compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if released && !is_exiting() {
+        observed_generation
+    } else {
+        None
+    }
 }
 
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
@@ -2112,6 +2496,14 @@ async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wai
 /// Only the app-launch run and the user's Try again may hand over from a
 /// predecessor Runtime; every run the shell starts by itself is a recovery.
 fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
+    spawn_owned_bootstrap_with_recovery(app, trigger, RecoveryEscalation::new(std::time::Instant::now()));
+}
+
+fn spawn_owned_bootstrap_with_recovery(
+    app: AppHandle,
+    trigger: BootstrapTrigger,
+    recovery_escalation: RecoveryEscalation,
+) {
     let (host, latest, activity, monitor_generation) = {
         let shell = app.state::<Shell>();
         (
@@ -2215,21 +2607,50 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             open_workbench(&app, &status, activity);
         } else {
             updater::on_bootstrap_failed(&app);
-            let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
-                .then(|| LoopbackOrigin::parse(&status.origin).ok())
-                .flatten();
-            let observed_generation = watcher_origin
-                .as_ref()
-                .map(|_| monitor_generation.fetch_add(1, Ordering::SeqCst) + 1);
-            let released = activity
-                .compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok();
-            if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
-                start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+            let watcher_kind = match reconnect_watcher_kind(&status) {
+                Some(ReconnectWatcherKind::Recovery) if host.has_external_adoption() => {
+                    Some(ReconnectWatcherKind::External)
+                }
+                other => other,
+            };
+            let watcher_origin = match watcher_kind {
+                Some(ReconnectWatcherKind::External) => LoopbackOrigin::parse(&status.origin)
+                    .ok()
+                    .or_else(|| host.last_known_origin()),
+                Some(ReconnectWatcherKind::Recovery) => LoopbackOrigin::parse(&status.origin)
+                    .ok()
+                    .or_else(|| host.last_known_origin()),
+                None => None,
+            };
+            let watcher_target = watcher_kind.zip(watcher_origin);
+            let observed_generation = finish_failed_bootstrap_and_release_activity(
+                &activity,
+                &monitor_generation,
+                watcher_target.is_some(),
+                || is_exiting(&app),
+                |reconnecting| set_shell_reconnecting(&app, reconnecting),
+            );
+            if let (Some((kind, origin)), Some(observed_generation)) = (watcher_target, observed_generation) {
+                match kind {
+                    ReconnectWatcherKind::External => {
+                        start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+                    }
+                    ReconnectWatcherKind::Recovery => {
+                        let escalate_at = recovery_escalation.next_replace_deadline(trigger, std::time::Instant::now());
+                        start_recovery_reconnect_watcher(
+                            app.clone(),
+                            origin,
+                            activity,
+                            observed_generation,
+                            recovery_escalation,
+                            escalate_at,
+                        );
+                    }
+                }
             }
             if app
                 .try_state::<native_frame::InitialMainWindowGate>()
-                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase))
+                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase, trigger))
             {
                 focus_or_restore_main_window(&app);
             }
@@ -2253,6 +2674,195 @@ async fn finish_forward_update_handoff(app: &AppHandle, ready: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectProbe {
+    NotReady,
+    Ready,
+    Disarm,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
+    interval: Duration,
+    activity: Arc<AtomicU8>,
+    generation: Arc<AtomicU64>,
+    observed_generation: u64,
+    escalate_at: Option<std::time::Instant>,
+    is_exiting: impl Fn() -> bool,
+    is_bootstrap_ready: impl Fn() -> bool,
+    mut probe: ProbeFn,
+    mut on_disarm: impl FnMut(),
+    mut reattach: ReattachFn,
+    mut on_reattached: impl FnMut(BootstrapStatus, Arc<AtomicU8>),
+    mut on_escalate: impl FnMut(Arc<AtomicU8>),
+) where
+    ProbeFn: FnMut() -> ProbeFut,
+    ProbeFut: std::future::Future<Output = ReconnectProbe>,
+    ReattachFn: FnMut() -> ReattachFut,
+    ReattachFut: std::future::Future<Output = Option<BootstrapStatus>>,
+{
+    loop {
+        tokio::time::sleep(interval).await;
+        if is_exiting()
+            || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
+            || generation.load(Ordering::SeqCst) != observed_generation
+        {
+            break;
+        }
+        match probe().await {
+            ReconnectProbe::NotReady => {
+                if escalate_at.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                        break;
+                    }
+                    if !is_bootstrap_ready() {
+                        continue;
+                    }
+                    if activity
+                        .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                        let _ = activity.compare_exchange(
+                            ACTIVITY_BOOTSTRAP,
+                            ACTIVITY_IDLE,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        break;
+                    }
+                    on_escalate(activity);
+                    break;
+                }
+                continue;
+            }
+            ReconnectProbe::Disarm => {
+                if generation.load(Ordering::SeqCst) == observed_generation {
+                    on_disarm();
+                }
+                break;
+            }
+            ReconnectProbe::Ready => {}
+        }
+        if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+            break;
+        }
+        if !is_bootstrap_ready() {
+            continue;
+        }
+        if activity
+            .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            break;
+        }
+        if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            break;
+        }
+        if let Some(status) = reattach().await {
+            if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                let _ =
+                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+                break;
+            }
+            on_reattached(status, activity);
+            break;
+        }
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// Passively polls `origin` at a slow cadence after a failed bootstrap/recovery
+/// so the shell reattaches automatically as soon as Avibe answers `/ready`,
+/// without launching a second service or bringing any window to the front.
+/// If the service stays unanswered past `escalate_at` (e.g. a permanently hung
+/// UI process), escalates once to `BootstrapTrigger::RecoveryReplace` with
+/// growing backoff pauses while continuing passive polling between attempts.
+fn start_recovery_reconnect_watcher(
+    app: AppHandle,
+    origin: LoopbackOrigin,
+    activity: Arc<AtomicU8>,
+    observed_generation: u64,
+    recovery_escalation: RecoveryEscalation,
+    escalate_at: std::time::Instant,
+) {
+    let (host, latest, generation) = {
+        let shell = app.state::<Shell>();
+        (
+            shell.host.clone(),
+            shell.latest.clone(),
+            shell.monitor_generation.clone(),
+        )
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let probe_app = app.clone();
+        let probe_host = host.clone();
+        let probe_origin = origin.clone();
+        let reattach_host = host.clone();
+        let reattach_origin = origin.clone();
+        let reattach_app = app.clone();
+        let reattach_latest = latest.clone();
+        let done_app = app.clone();
+        let escalate_app = app.clone();
+        run_passive_reconnect_loop(
+            RECOVERY_RECONNECT_INTERVAL,
+            activity,
+            generation,
+            observed_generation,
+            Some(escalate_at),
+            || is_exiting(&app),
+            || app.state::<Shell>().is_bootstrap_ready(),
+            move || {
+                retry_pending_shell_connection_sync(&probe_app);
+                let host = probe_host.clone();
+                let origin = probe_origin.clone();
+                async move {
+                    if host.is_recovery_origin_ready(&origin).await {
+                        ReconnectProbe::Ready
+                    } else {
+                        ReconnectProbe::NotReady
+                    }
+                }
+            },
+            || {},
+            move || {
+                let host = reattach_host.clone();
+                let origin = reattach_origin.clone();
+                let sink = WindowSink {
+                    app: reattach_app.clone(),
+                    latest: reattach_latest.clone(),
+                };
+                async move { host.reattach_ready(&sink, &origin).await }
+            },
+            move |status, activity| {
+                done_app
+                    .state::<Shell>()
+                    .diagnostics
+                    .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
+                open_workbench(&done_app, &status, activity);
+                refresh_latest_tray(&done_app);
+            },
+            move |_activity| {
+                let next_escalation = recovery_escalation.next_attempt();
+                escalate_app.state::<Shell>().diagnostics.record(
+                    "runtime.reconnect.escalate",
+                    &[("attempt", next_escalation.replace_attempts.to_string())],
+                );
+                spawn_owned_bootstrap_with_recovery(
+                    escalate_app.clone(),
+                    BootstrapTrigger::RecoveryReplace,
+                    next_escalation,
+                );
+            },
+        )
+        .await;
+    });
+}
+
 /// Passively polls an adopted externally managed Runtime origin at a slow
 /// cadence while the `ExternalServiceUnavailable` card stays on screen so
 /// running `vibe start` in a terminal reconnects automatically without ever
@@ -2273,47 +2883,58 @@ fn start_external_reconnect_watcher(
     };
 
     tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(EXTERNAL_RECONNECT_INTERVAL).await;
-            if activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
-                || generation.load(Ordering::SeqCst) != observed_generation
-            {
-                break;
-            }
-            if !host.is_external_origin_ready(&origin).await {
-                if !host.has_external_adoption() {
-                    break;
+        let probe_app = app.clone();
+        let probe_host = host.clone();
+        let probe_origin = origin.clone();
+        let disarm_app = app.clone();
+        let reattach_host = host.clone();
+        let reattach_origin = origin.clone();
+        let reattach_app = app.clone();
+        let reattach_latest = latest.clone();
+        let done_app = app.clone();
+        run_passive_reconnect_loop(
+            EXTERNAL_RECONNECT_INTERVAL,
+            activity,
+            generation,
+            observed_generation,
+            None,
+            || is_exiting(&app),
+            || app.state::<Shell>().is_bootstrap_ready(),
+            move || {
+                retry_pending_shell_connection_sync(&probe_app);
+                let host = probe_host.clone();
+                let origin = probe_origin.clone();
+                async move {
+                    if host.is_external_origin_ready(&origin).await {
+                        ReconnectProbe::Ready
+                    } else if !host.has_external_adoption() {
+                        ReconnectProbe::Disarm
+                    } else {
+                        ReconnectProbe::NotReady
+                    }
                 }
-                continue;
-            }
-            if generation.load(Ordering::SeqCst) != observed_generation {
-                break;
-            }
-            if !app.state::<Shell>().is_bootstrap_ready() {
-                continue;
-            }
-            if activity
-                .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                break;
-            }
-            if generation.load(Ordering::SeqCst) != observed_generation {
-                let _ =
-                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-                break;
-            }
-            let sink = WindowSink {
-                app: app.clone(),
-                latest: latest.clone(),
-            };
-            if let Some(status) = host.reattach_external(&sink, &origin).await {
-                open_workbench(&app, &status, activity);
-                refresh_latest_tray(&app);
-                break;
-            }
-            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-        }
+            },
+            move || clear_shell_reconnecting_if_generation(&disarm_app, observed_generation),
+            move || {
+                let host = reattach_host.clone();
+                let origin = reattach_origin.clone();
+                let sink = WindowSink {
+                    app: reattach_app.clone(),
+                    latest: reattach_latest.clone(),
+                };
+                async move { host.reattach_external(&sink, &origin).await }
+            },
+            move |status, activity| {
+                done_app
+                    .state::<Shell>()
+                    .diagnostics
+                    .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
+                open_workbench(&done_app, &status, activity);
+                refresh_latest_tray(&done_app);
+            },
+            |_| {},
+        )
+        .await;
     });
 }
 
@@ -2361,14 +2982,22 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
         if let Ok(origin) = LoopbackOrigin::parse(&ready.origin) {
             if set_active_origin(app, Some(origin.clone())) {
                 activity.store(ACTIVITY_MONITOR, Ordering::SeqCst);
+                #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
+                if let Some(controller) = app.try_state::<computer_use::Controller>() {
+                    controller.runtime_ready(origin.clone(), true);
+                }
                 start_runtime_monitor(app.clone(), origin, activity);
+                return;
             }
         }
+        set_shell_reconnecting(app, false);
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
         return;
     }
     // Validated once more at the point of use: navigation is the one irreversible
     // step, and it must never be reachable with an unvalidated string.
     let Ok(origin) = LoopbackOrigin::parse(&ready.origin) else {
+        set_shell_reconnecting(app, false);
         let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
         return;
     };
@@ -2376,6 +3005,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
     loop {
         let observed_generation = window_generation.load(Ordering::SeqCst);
         let Some(window) = instance_client::active_webview(app) else {
+            set_shell_reconnecting(app, false);
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
             if instance_client::active_webview(app).is_some() {
                 let _ = spawn_bootstrap(app.clone(), BootstrapTrigger::Recovery);
@@ -2390,6 +3020,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
                 links.bootstrap_navigation_owned(ready, instance_client::presentation_owner(app))
             })
         else {
+            set_shell_reconnecting(app, false);
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
             return;
         };
@@ -2397,6 +3028,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
         // exact ready origin for each generation immediately before navigating
         // that generation's window.
         if !set_active_origin(app, Some(origin.clone())) {
+            set_shell_reconnecting(app, false);
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
             return;
         }
@@ -2405,6 +3037,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
                 continue;
             }
             let _ = set_active_origin(app, None);
+            set_shell_reconnecting(app, false);
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
             WindowSink {
                 app: app.clone(),
@@ -2452,6 +3085,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    set_shell_reconnecting(&app, false);
     migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
@@ -2468,6 +3102,7 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
             {
                 break;
             }
+            retry_pending_shell_connection_sync(&app);
             let ready = host.is_serving(&origin).await;
             // Window recreation or a stop can take over while the probe is
             // pending. The host has already dropped the probe's observation;
@@ -2494,7 +3129,10 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
                 if recover_after_readiness_loss(
                     || restore_bootstrap_view(&app),
                     || notifications::stop(&app),
-                    || spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery),
+                    || {
+                        set_shell_reconnecting(&app, true);
+                        spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery);
+                    },
                     || {
                         activity
                             .compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_MONITOR, Ordering::SeqCst, Ordering::SeqCst)
@@ -3614,15 +4252,18 @@ fn request_private_runtime_removal(app: AppHandle) {
             if !confirmed {
                 return;
             }
-            let (host, activity, active_origin) = {
+            let (host, activity, monitor_generation, active_origin) = {
                 let shell = confirmation_app.state::<Shell>();
                 (
                     shell.host.clone(),
                     shell.activity.clone(),
+                    shell.monitor_generation.clone(),
                     shell.active_origin.lock().ok().and_then(|origin| origin.clone()),
                 )
             };
-            if !claim_runtime_removal(&activity) {
+            if !claim_removal_and_cancel_reconnect(&activity, &monitor_generation, || {
+                set_shell_reconnecting(&confirmation_app, false);
+            }) {
                 confirmation_app
                     .dialog()
                     .message(catalog.busy_message.clone())
@@ -4028,6 +4669,7 @@ pub fn run() {
             #[cfg(not(feature = "bundled-runtime"))]
             let bootstrap_log = BootstrapLog::disabled();
             app.manage(Shell::new(host, bootstrap_log.clone()));
+            init_shell_connection_store(app.handle());
             app.manage(migration::MigrationController::new(
                 app.path().app_local_data_dir()?.join("desktop-migration.json"),
             ));
@@ -5256,18 +5898,53 @@ mod tests {
 
     #[test]
     fn terminal_failure_reveals_only_hidden_login_startup_once() {
-        // Manual launch (closed to tray): a failed recovery opens NOTHING.
+        // Manual launch (closed to tray): a failed launch or recovery opens NOTHING.
         let manual = native_frame::InitialMainWindowGate::new(false);
-        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Failed));
-        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Ready));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Recovery
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Ready,
+            BootstrapTrigger::Launch
+        ));
 
-        // Hidden login launch: reveals on terminal failure once, then stays quiet if closed again.
+        // Hidden login launch: reveals on initial launch failure once, NEVER on later recovery.
         let login = native_frame::InitialMainWindowGate::new(true);
         assert!(!login.should_show_on_ready());
-        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Ready));
-        assert!(should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Ready,
+            BootstrapTrigger::Launch
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Recovery
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::RecoveryReplace
+        ));
+        assert!(should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
         login.mark_revealed();
-        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
 
         // Hidden login launch already opened by the user and later closed to tray: opens NOTHING.
         let opened_then_closed = native_frame::InitialMainWindowGate::new(true);
@@ -5275,8 +5952,676 @@ mod tests {
         opened_then_closed.mark_revealed();
         assert!(!should_reveal_on_bootstrap_failure(
             &opened_then_closed,
-            BootstrapPhase::Failed
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
         ));
+    }
+
+    #[test]
+    fn reconnect_watcher_kind_watches_recoverable_failures_and_never_user_stops() {
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+        assert_eq!(
+            reconnect_watcher_kind(&BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)),
+            None
+        );
+        assert_eq!(
+            reconnect_watcher_kind(&BootstrapStatus::failed(
+                &origin,
+                1,
+                BootstrapNotice::new(BootstrapNoticeCode::ExternalServiceUnavailable),
+                true,
+            )),
+            Some(ReconnectWatcherKind::External)
+        );
+        for recoverable in [
+            BootstrapNoticeCode::ReadyTimeout,
+            BootstrapNoticeCode::DatabaseMigrationTimeout,
+            BootstrapNoticeCode::LauncherExited,
+            BootstrapNoticeCode::RuntimeSpawnFailed,
+            BootstrapNoticeCode::RuntimeDiscoveryFailed,
+            BootstrapNoticeCode::RuntimeStopFailed,
+        ] {
+            assert_eq!(
+                reconnect_watcher_kind(&BootstrapStatus::failed(
+                    &origin,
+                    1,
+                    BootstrapNotice::new(recoverable),
+                    true,
+                )),
+                Some(ReconnectWatcherKind::Recovery),
+                "{recoverable:?} must start passive recovery watcher"
+            );
+        }
+        // User Stop, ownership conflicts, and hard refusals must NOT auto-reconnect.
+        for terminal in [
+            BootstrapNoticeCode::RuntimeStopped,
+            BootstrapNoticeCode::RuntimeOwnershipLost,
+            BootstrapNoticeCode::InvalidOrigin,
+            BootstrapNoticeCode::RuntimeNotFound,
+            BootstrapNoticeCode::RuntimeInstallFailed,
+            BootstrapNoticeCode::InsufficientDiskSpace,
+            BootstrapNoticeCode::DatabaseDiskFull,
+            BootstrapNoticeCode::TakeoverUnrecoveredCli,
+        ] {
+            assert_eq!(
+                reconnect_watcher_kind(&BootstrapStatus::rejected(terminal, true)),
+                None,
+                "{terminal:?} must never start passive reconnect watcher"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_reconnect_loop_reattaches_once_origin_becomes_ready() {
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(7));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handed_off = Arc::new(Mutex::new(Vec::<BootstrapStatus>::new()));
+
+        let probes_c = probes.clone();
+        let reattach_calls_c = reattach_calls.clone();
+        let handed_off_c = handed_off.clone();
+        let ready_origin = origin.clone();
+
+        run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            7,
+            None,
+            || false,
+            || true,
+            move || {
+                let attempt = probes_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt < 2 {
+                        ReconnectProbe::NotReady
+                    } else {
+                        ReconnectProbe::Ready
+                    }
+                }
+            },
+            || {},
+            move || {
+                reattach_calls_c.fetch_add(1, Ordering::SeqCst);
+                let ready = BootstrapStatus::ready(&ready_origin, 1, BootstrapNoticeCode::Ready);
+                async move { Some(ready) }
+            },
+            move |status, activity| {
+                assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                handed_off_c.lock().unwrap().push(status);
+            },
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 1);
+        let statuses = handed_off.lock().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].phase, BootstrapPhase::Ready);
+        assert_eq!(statuses[0].origin, origin.as_str());
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_cancels_active_reconnect_wait_even_when_origin_later_becomes_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
+        store.set_reconnecting().expect("write reconnecting state");
+        assert!(marker_path.exists());
+
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(3));
+        let ready = Arc::new(AtomicBool::new(false));
+        let first_poll = Arc::new(tokio::sync::Notify::new());
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handed_off = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ready_c = ready.clone();
+        let first_poll_c = first_poll.clone();
+        let reattach_calls_c = reattach_calls.clone();
+        let handed_off_c = handed_off.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(10),
+            activity.clone(),
+            generation.clone(),
+            3,
+            None,
+            || false,
+            || true,
+            move || {
+                first_poll_c.notify_one();
+                let is_ready = ready_c.load(Ordering::SeqCst);
+                async move {
+                    if is_ready {
+                        ReconnectProbe::Ready
+                    } else {
+                        ReconnectProbe::NotReady
+                    }
+                }
+            },
+            || {},
+            move || {
+                reattach_calls_c.fetch_add(1, Ordering::SeqCst);
+                let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+            },
+            move |_, _| {
+                handed_off_c.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {},
+        ));
+
+        // Let the passive reconnect watcher run at least one NotReady poll.
+        first_poll.notified().await;
+
+        // Perform user-initiated Stop while the watcher is waiting, then
+        // return activity to IDLE (as `stop_runtime` does once stop finishes)
+        // and let the service become ready again later.
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            store.clear().expect("clear marker");
+        }));
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_STOP);
+        assert!(!marker_path.exists());
+
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        ready.store(true, Ordering::SeqCst);
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits promptly after Stop")
+            .expect("watcher task succeeds");
+
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(handed_off.load(Ordering::SeqCst), 0);
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
+        assert!(!marker_path.exists());
+    }
+
+    #[tokio::test]
+    async fn failed_bootstrap_arms_reconnecting_before_releasing_activity_so_stop_cannot_be_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_BOOTSTRAP));
+        let generation = Arc::new(AtomicU64::new(4));
+
+        let activity_during_arm = activity.clone();
+        let generation_during_arm = generation.clone();
+        let observed_generation = finish_failed_bootstrap_and_release_activity(
+            &activity,
+            &generation,
+            true,
+            || false,
+            |reconnecting| {
+                assert!(reconnecting);
+                // Reconnect state MUST be published while bootstrap still owns
+                // activity, so Stop Runtime cannot run ahead of us and later
+                // have its clear overwritten.
+                assert_eq!(activity_during_arm.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                assert!(!claim_stop_and_cancel_reconnect(
+                    &activity_during_arm,
+                    &generation_during_arm,
+                    false,
+                    || {},
+                ));
+                store.set_reconnecting().expect("write reconnecting marker");
+            },
+        )
+        .expect("arms passive reconnect generation");
+
+        assert_eq!(observed_generation, 5);
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
+        assert!(marker_path.exists());
+
+        // Immediately after release, user clicks Stop Runtime before the watcher even starts.
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            store.clear().expect("clear marker on stop");
+        }));
+        assert_eq!(generation.load(Ordering::SeqCst), 6);
+        assert!(!marker_path.exists());
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+
+        // Even if the watcher is now spawned with the pre-Stop generation and
+        // the origin is ready, it exits immediately and leaves the marker absent.
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reattach_c = reattach_calls.clone();
+        run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            observed_generation,
+            None,
+            || false,
+            || true,
+            || async { ReconnectProbe::Ready },
+            || {},
+            move || {
+                reattach_c.fetch_add(1, Ordering::SeqCst);
+                let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
+        assert!(!marker_path.exists());
+
+        // Non-recoverable failure clears before releasing activity and returns None.
+        store.set_reconnecting().expect("seed marker");
+        activity.store(ACTIVITY_BOOTSTRAP, Ordering::SeqCst);
+        let cleared_while_bootstrap = Arc::new(AtomicBool::new(false));
+        let cleared_c = cleared_while_bootstrap.clone();
+        let act_c = activity.clone();
+        assert_eq!(
+            finish_failed_bootstrap_and_release_activity(
+                &activity,
+                &generation,
+                false,
+                || false,
+                |reconnecting| {
+                    assert!(!reconnecting);
+                    assert_eq!(act_c.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                    store.clear().expect("clear marker");
+                    cleared_c.store(true, Ordering::SeqCst);
+                },
+            ),
+            None
+        );
+        assert!(cleared_while_bootstrap.load(Ordering::SeqCst));
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
+        assert!(!marker_path.exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_during_inflight_probe_and_runtime_removal_cancel_reconnect_wait() {
+        // Case 1: Stop runs while a reconnect `/ready` probe is already in flight
+        // and finishes back to IDLE before the probe returns Ready.
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(11));
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let probe_release = Arc::new(tokio::sync::Notify::new());
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let entered_c = probe_entered.clone();
+        let release_c = probe_release.clone();
+        let reattach_c = reattach_calls.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            11,
+            None,
+            || false,
+            || true,
+            move || {
+                let entered = entered_c.clone();
+                let release = release_c.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    ReconnectProbe::Ready
+                }
+            },
+            || {},
+            move || {
+                reattach_c.fetch_add(1, Ordering::SeqCst);
+                let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+            },
+            |_, _| {},
+            |_| {},
+        ));
+
+        probe_entered.notified().await;
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_c = cleared.clone();
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            cleared_c.store(true, Ordering::SeqCst);
+        }));
+        assert!(cleared.load(Ordering::SeqCst));
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        probe_release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits after in-flight probe sees cancelled generation")
+            .expect("watcher task succeeds");
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: Runtime removal also cancels an active reconnect wait.
+        #[cfg(feature = "bundled-runtime")]
+        {
+            let removal_activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+            let removal_generation = Arc::new(AtomicU64::new(20));
+            let removal_reattach = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let removal_entered = Arc::new(tokio::sync::Notify::new());
+            let removal_release = Arc::new(tokio::sync::Notify::new());
+
+            let r_entered = removal_entered.clone();
+            let r_release = removal_release.clone();
+            let r_reattach = removal_reattach.clone();
+            let removal_watcher = tokio::spawn(run_passive_reconnect_loop(
+                Duration::from_millis(5),
+                removal_activity.clone(),
+                removal_generation.clone(),
+                20,
+                None,
+                || false,
+                || true,
+                move || {
+                    let entered = r_entered.clone();
+                    let release = r_release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        ReconnectProbe::Ready
+                    }
+                },
+                || {},
+                move || {
+                    r_reattach.fetch_add(1, Ordering::SeqCst);
+                    let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                    async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+                },
+                |_, _| {},
+                |_| {},
+            ));
+
+            removal_entered.notified().await;
+            assert!(claim_removal_and_cancel_reconnect(
+                &removal_activity,
+                &removal_generation,
+                || {}
+            ));
+            removal_activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+            removal_release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(2), removal_watcher)
+                .await
+                .expect("removal cancels active reconnect watcher")
+                .expect("removal watcher task succeeds");
+            assert_eq!(removal_reattach.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn recovery_replace_delay_grows_and_caps_at_one_hour() {
+        assert_eq!(recovery_replace_delay(0), Duration::from_secs(5 * 60));
+        assert_eq!(recovery_replace_delay(1), Duration::from_secs(10 * 60));
+        assert_eq!(recovery_replace_delay(2), Duration::from_secs(20 * 60));
+        assert_eq!(recovery_replace_delay(3), Duration::from_secs(40 * 60));
+        assert_eq!(recovery_replace_delay(4), Duration::from_secs(60 * 60));
+        assert_eq!(recovery_replace_delay(10), Duration::from_secs(60 * 60));
+
+        let start = std::time::Instant::now();
+        let failed_at = start + Duration::from_secs(150);
+        let initial = RecoveryEscalation::new(start);
+        assert_eq!(
+            initial.next_replace_deadline(BootstrapTrigger::Recovery, failed_at),
+            start + Duration::from_secs(5 * 60)
+        );
+        let after_first_replace = initial.next_attempt();
+        assert_eq!(
+            after_first_replace.next_replace_deadline(BootstrapTrigger::RecoveryReplace, failed_at),
+            failed_at + Duration::from_secs(10 * 60)
+        );
+        assert_eq!(
+            initial.next_replace_deadline(BootstrapTrigger::Retry, failed_at),
+            failed_at + Duration::from_secs(5 * 60)
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_reconnect_loop_escalates_to_replacement_after_deadline_and_respects_stop() {
+        // Case 1: unanswered past deadline escalates once, claiming ACTIVITY_BOOTSTRAP.
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(31));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let probes_c = probes.clone();
+        let escalations_c = escalations.clone();
+        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            31,
+            Some(deadline),
+            || false,
+            || true,
+            move || {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                async { ReconnectProbe::NotReady }
+            },
+            || {},
+            || async { unreachable!("origin never became ready") },
+            |_, _| unreachable!("origin never became ready"),
+            move |act| {
+                assert_eq!(act.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                escalations_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(probes.load(Ordering::SeqCst) >= 2);
+        assert_eq!(escalations.load(Ordering::SeqCst), 1);
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+
+        // Case 2: explicit Stop during an in-flight NotReady probe past the
+        // deadline cancels escalation too.
+        let stop_activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let stop_generation = Arc::new(AtomicU64::new(41));
+        let stop_escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let probe_release = Arc::new(tokio::sync::Notify::new());
+
+        let entered_c = probe_entered.clone();
+        let release_c = probe_release.clone();
+        let stop_esc_c = stop_escalations.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            stop_activity.clone(),
+            stop_generation.clone(),
+            41,
+            Some(std::time::Instant::now()),
+            || false,
+            || true,
+            move || {
+                let entered = entered_c.clone();
+                let release = release_c.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    ReconnectProbe::NotReady
+                }
+            },
+            || {},
+            || async { None },
+            |_, _| {},
+            move |_| {
+                stop_esc_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        probe_entered.notified().await;
+        assert!(claim_stop_and_cancel_reconnect(
+            &stop_activity,
+            &stop_generation,
+            false,
+            || {}
+        ));
+        stop_activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        probe_release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits without escalating after Stop")
+            .expect("watcher task succeeds");
+        assert_eq!(stop_escalations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failed_shell_connection_marker_writes_and_clears_are_retried() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
+
+        let reconnecting = AtomicBool::new(false);
+        let sync_pending = AtomicBool::new(false);
+
+        // 1. Initial write fails due to transient filesystem error: reconnecting
+        //    becomes true, sync_pending stays true, and a subsequent
+        //    apply_shell_connection_marker(..., true, ...) retries the write
+        //    instead of short-circuiting on `previous == true`.
+        assert!(!apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            true,
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk busy")),
+            || unreachable!("should not clear while arming"),
+        ));
+        assert!(reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
+
+        assert!(apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            true,
+            || store.set_reconnecting(),
+            || unreachable!("should not clear while arming"),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // 2. Passive watcher tick retry also recovers a failed write.
+        store.clear().expect("remove marker");
+        sync_pending.store(true, Ordering::SeqCst);
+        assert!(reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || store.set_reconnecting(),
+            || unreachable!("reconnecting is true"),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // 3. Clearing fails once while attaching: sync_pending stays true and
+        //    reconcile_shell_connection_marker retries while attached.
+        assert!(!apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            false,
+            || unreachable!("should not write while clearing"),
+            || Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "transient sharing violation",
+            )),
+        ));
+        assert!(!reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        assert!(reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || unreachable!("reconnecting is false"),
+            || store.clear(),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
+
+        // 4. Subsequent ticks are a fast no-op once synced.
+        assert!(!reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || unreachable!("no disk I/O once synced"),
+            || unreachable!("no disk I/O once synced"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_marker_removal_during_stop_retries_independently_of_cancelled_watchers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
+        store.set_reconnecting().expect("seed marker");
+
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(5));
+        let reconnecting = Arc::new(AtomicBool::new(true));
+        let sync_pending = Arc::new(AtomicBool::new(false));
+        let retry_running = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Stop cancels watchers and attempts to clear the marker, hitting a
+        // transient I/O error.
+        let rec_stop = reconnecting.clone();
+        let pend_stop = sync_pending.clone();
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            assert!(!apply_shell_connection_marker(
+                &rec_stop,
+                &pend_stop,
+                false,
+                || unreachable!("clearing on stop"),
+                || Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient busy during stop",
+                )),
+            ));
+        }));
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        assert!(!reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // With NO monitor and NO reconnect watcher running (activity == IDLE),
+        // the independent retry loop retries until clear succeeds and exits.
+        let rec_loop = reconnecting.clone();
+        let pend_loop = sync_pending.clone();
+        let attempts_loop = attempts.clone();
+        let store_loop = store.clone();
+        run_shell_connection_sync_retry_loop(
+            Duration::from_millis(5),
+            sync_pending.clone(),
+            retry_running.clone(),
+            move || {
+                let n = attempts_loop.fetch_add(1, Ordering::SeqCst);
+                let _ = reconcile_shell_connection_marker(
+                    &rec_loop,
+                    &pend_loop,
+                    || unreachable!("reconnecting is false after stop"),
+                    || {
+                        if n == 0 {
+                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "still busy"))
+                        } else {
+                            store_loop.clear()
+                        }
+                    },
+                );
+            },
+        )
+        .await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(!retry_running.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
     }
 
     #[derive(Debug, PartialEq, Eq)]

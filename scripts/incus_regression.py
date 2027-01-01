@@ -1443,6 +1443,7 @@ def regression_service_unit() -> str:
         After=network-online.target
 
         [Service]
+        TasksMax=infinity
         Type=simple
         User={SERVICE_USER}
         Group={SERVICE_USER}

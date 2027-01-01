@@ -548,6 +548,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
+        "GET /api/permissions/resources/example/example/access": "member",
         "POST /api/sessions/example/mark-unread": "viewer",
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
