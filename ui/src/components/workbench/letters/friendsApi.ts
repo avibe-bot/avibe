@@ -282,7 +282,7 @@ const parseOwnPartner = (raw: unknown): OwnPartner | null => {
   const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
   if (!isRecord(raw) || !name) return null;
   const labels = parseContactLabels(raw.labels);
-  return { name, display: nonEmptyStr(raw.display), avatar: parseFace(raw.avatar), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), ...(labels ? { labels } : {}), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+  return { name, display: nonEmptyStr(raw.display), ...parseFace(raw.avatar), called: nonEmptyStr(raw.called), remark: nonEmptyStr(raw.remark), ...(labels ? { labels } : {}), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
 };
 
 export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
@@ -328,7 +328,7 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
     avibe,
     address,
     name: nullableStr(raw.name),
-    avatar: parseFace(raw.avatar),
+    ...parseFace(raw.avatar),
     named: raw.named === true,
     remark: nullableStr(raw.remark),
     ...(labels ? { labels } : {}),

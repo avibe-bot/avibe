@@ -218,6 +218,7 @@ export const BotAvatarPicker: React.FC<BotAvatarPickerProps> = ({ current, onPic
           />
         </button>
       )}
+      <p className="text-[11px] leading-relaxed text-muted">{t('bots.avatarPicker.contactsSee')}</p>
       {canUseDefault && (
         <button
           type="button"

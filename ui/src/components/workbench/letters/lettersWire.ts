@@ -57,12 +57,13 @@ export const nonEmptyStr = (v: unknown): string | null =>
 export const nullableStr = (v: unknown): string | null =>
   typeof v === 'string' && v.length > 0 ? v : null;
 
-/** The face of a partner on another Avibe, as this one's server has checked it. A picture comes from this server alone, never from an address in a letter. */
-export function parseFace(raw: unknown): BotAvatar | null {
-  if (!isRecord(raw)) return null;
-  if (raw.kind === 'mascot') return { kind: 'mascot' };
-  if (raw.kind === 'emoji' && nonEmptyStr(raw.emoji) && typeof raw.hue === 'number') return { kind: 'emoji', emoji: String(raw.emoji), hue: raw.hue };
-  return raw.kind === 'image' && typeof raw.url === 'string' && raw.url.startsWith('/api/mail/face?id=') ? { kind: 'image', url: raw.url } : null;
+/** The face of a partner on another Avibe, as this one's server has checked it, or nothing at all. A picture comes from this server alone, never from
+ *  an address in a letter. */
+export function parseFace(raw: unknown): { avatar?: BotAvatar } {
+  if (!isRecord(raw)) return {};
+  if (raw.kind === 'mascot') return { avatar: { kind: 'mascot' } };
+  if (raw.kind === 'emoji' && typeof raw.emoji === 'string' && raw.emoji && typeof raw.hue === 'number') return { avatar: { kind: 'emoji', emoji: raw.emoji, hue: raw.hue } };
+  return raw.kind === 'image' && typeof raw.url === 'string' && raw.url.startsWith('/api/mail/face?id=') ? { avatar: { kind: 'image', url: raw.url } } : {};
 }
 
 export const strOrEmpty = (v: unknown): string => (typeof v === 'string' ? v : '');

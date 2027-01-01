@@ -6551,6 +6551,7 @@
       "background": "Background",
       "hue": "Hue {{hue}}",
       "defaultHint": "Optional: by default it shows the name's first character on a color the name decides.",
+      "contactsSee": "Contacts it exchanges letters with see this avatar too.",
       "dropHint": "Drop an image here, or click to choose",
       "formats": "PNG, JPG, or WebP, cropped to a circle",
       "unsupported": "Choose a PNG, JPG, or WebP image.",
