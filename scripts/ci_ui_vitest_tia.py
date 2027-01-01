@@ -176,6 +176,7 @@ UI_SRC_TREE_GUARD_TESTS: tuple[str, ...] = (
     "src/context/workbenchEventOwnership.test.ts",
     "src/i18n/desktopAccountCopy.test.ts",
     "src/i18n/keyCoverage.test.ts",
+    "src/lib/pageWriteHoldInventory.test.ts",
     "src/lib/pwaNavigation.test.ts",
 )
 
