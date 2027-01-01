@@ -326,6 +326,8 @@ class RuntimeDeliveryObservation:
     predecessor_terminal_at: str | None = None
     # An open head held for its owner's explicit retry: no recovery can start it.
     awaits_explicit_retry: bool = False
+    # Held too, but only until its chat has a model.
+    waits_for_a_model: bool = False
     outage_route: tuple[str, str] | None = None
     awaits_input: bool = False
 
@@ -9844,6 +9846,9 @@ class SessionTurnManager:
                             stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
+                            if receipt.get("until_a_model") and not delivery_store.sent_by_person(conn, initial):
+                                # Only his own words. Nobody wants every missed round of a Task on the day a model comes.
+                                del receipt["until_a_model"]
                             if (
                                 evidence_kind == "definitive_prewrite_failure"
                                 and receipt.get("reason") == SETTLED_BY_NO_TERMINAL_RESULT
@@ -12643,6 +12648,7 @@ class SessionTurnManager:
                     row["kind"] == "open_head"
                     and delivery_store.requires_explicit_start_retry(row)
                 ),
+                waits_for_a_model=row["kind"] == "open_head" and delivery_store.waits_for_a_model(row),
             )
             for row in selected
         ]
@@ -12904,7 +12910,7 @@ class SessionTurnManager:
             current = delivery_store.get_delivery(conn, str(row["delivery_id"]))
             if current is not None and delivery_store.outage_route(conn, current) in switched:
                 kind = (delivery_store.TURN_CARRY_RELEASE_KIND if release or delivery_store.is_outage_action_delivery(current)
-                        else "outage_binding_changed")
+                        or delivery_store.current_parked_carry(current).get("model_arrived") else "outage_binding_changed")
                 delivery_store.cas_delivery(
                     conn, current["id"], expected_version=int(current["version"]), expected_states=("queued",),
                     values={}, history_event={"kind": kind},
@@ -13032,8 +13038,53 @@ class SessionTurnManager:
     async def _trial_eligible(self, sid, route, wait, cut) -> bool:
         if wait.get("native_channel") == "direct":
             return await quota.native_selection(self.controller, sid, route, "direct") is True
-        return (await self._outage_binding_matches(sid, route)
-                and bool(await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)))
+        return await self._outage_binding_matches(sid, route) and bool(await self._route_eligible(sid, route, cut))
+
+    async def _route_eligible(self, sid, route, cut):
+        """Whether the route can serve this chat, at the effort it asks for."""
+        return await self.controller.model_hub_service.route_eligible_for_held_trial(
+            *route, quota_cut=cut, effort=await self._chat_effort(sid))
+
+    async def _chat_effort(self, session_id: str) -> str | None:
+        try:
+            return await self._run_off_loop(partial(self.controller.scheduled_task_service._chat_effort, session_id))
+        except Exception:  # Its Agent is gone, for one. Then the model's usual member is looked at.
+            logger.debug("No effort known for session_id=%s", session_id, exc_info=True)
+            return None
+
+    async def release_to_its_model(self, observation: RuntimeDeliveryObservation) -> bool:
+        """Words written before their chat had a model join the work held for that model's route, once it can serve.
+
+        From there they go like everything held for a provider: one chat first, the others after its success, in order,
+        and what is refused for a limit waits as a quota does.
+        """
+        hub = getattr(self.controller, "model_hub_service", None)
+        scheduler = getattr(self.controller, "scheduled_task_service", None)
+        if hub is None or scheduler is None or self._defer_for_pending_terminal(observation.session_id):
+            return False
+        try:
+            backend, model = await self._run_off_loop(partial(scheduler._failure_notice_route, observation.session_id))
+        except Exception:  # Its Agent is gone or cannot be read. It stays where it is.
+            logger.debug("No model route for the waiting input %s", observation.delivery_id, exc_info=True)
+            return False
+        if not model:
+            return False  # A chat without a model would only be refused again, past the Hub as well.
+        route = None
+        if not await hub.supplies_itself(backend) and (route := await hub.route_that_serves(
+                backend, model, effort=await self._chat_effort(observation.session_id))) is None:
+            return False
+
+        def release() -> bool:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
+                reserve_write_lock(conn)
+                head = delivery_store.get_delivery(conn, str(observation.delivery_id))
+                if (head is None or head["state"] != "queued" or head["version"] != observation.delivery_version
+                        or not delivery_store.waits_for_a_model(head)):
+                    return False  # Taken back, or sent by himself.
+                delivery_store.release_to_a_model(conn, head, route)
+                return True
+
+        return await self._run_off_loop(release)
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""
@@ -13069,7 +13120,7 @@ class SessionTurnManager:
             return False
         if not direct and owner and quota.deferred(owner, spaced):
             return False
-        eligible = direct or await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)
+        eligible = direct or await self._route_eligible(observation.session_id, route, cut)
         if not eligible:
             return False
         generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced, eligible=eligible))
@@ -13080,7 +13131,8 @@ class SessionTurnManager:
                 continue
             if sid not in binding_cache:
                 binding_cache[sid] = (await quota.native_selection(self.controller, sid, route, "direct") if direct
-                                      else await self._outage_binding_matches(sid, route))
+                                      # One whose own effort cannot be served does not hold up this one.
+                                      else await self._trial_eligible(sid, route, {}, cut))
             if binding_cache[sid]:
                 if candidate["id"] != observation.delivery_id:
                     return False

@@ -559,7 +559,7 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
     """Read the durable hold, never caller-supplied Message metadata."""
     completed_no_write = False
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
-        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
+        if event.get("kind") == FAILURE_RETRY_HISTORY_KIND or event.get("model_arrived"):
             return None
         if event.get("kind") == "start":
             receipt = event.get("receipt") or {}
@@ -582,6 +582,17 @@ def explicit_start_retry_receipt(delivery: dict[str, Any]) -> dict[str, Any] | N
 def requires_explicit_start_retry(delivery: dict[str, Any]) -> bool:
     """An unwritten permanent failure stays queued until its owner retries it."""
     return explicit_start_retry_receipt(delivery) is not None
+
+
+def waits_for_a_model(delivery: dict[str, Any]) -> bool:
+    """Words refused only because their chat had no model. Those of an older Avibe lack the mark and wait for Send now."""
+    receipt = explicit_start_retry_receipt(delivery)
+    return receipt is not None and receipt.get("until_a_model") is True
+
+
+def model_had_arrived(delivery: dict[str, Any]) -> bool:
+    """Whether it has gone by itself for a model before. Refused again, it only goes on waiting: its sender has been told."""
+    return any(event.get("model_arrived") for event in _history(delivery.get("delivery_history_json"))["events"])
 
 
 def consecutive_prewrite_start_failures(delivery: dict[str, Any]) -> int:
@@ -826,6 +837,8 @@ def _fifo_candidates(
                 return
             continue
         if waiting_for_external_input(row):
+            if automatic and current_parked_carry(row).get("model_arrived"):
+                break  # Words that waited for a model are about to go. Nothing written after them goes first.
             # Ordinary parked carries still need fresh work to release them.
             # A route hold instead has its own recovery owner and keeps its place.
             if automatic and not behind_outage and outage_route(conn, row) is not None:
@@ -1078,6 +1091,10 @@ def _delivery_payload_from_snapshot(
         "state": row.get("state"),
         "requires_explicit_retry": retry_receipt is not None,
         "retry_reason": retry_receipt.get("reason") if retry_receipt is not None else None,
+        # It goes by itself once its chat has a model, and until it has gone: another chat may be first, and be refused.
+        **({"waits_for_model": True} if row.get("state") == "queued" and (
+            (current_parked_carry(row) or {}).get("model_arrived") if retry_receipt is None else retry_receipt.get("until_a_model")
+        ) else {}),
         "created_at": row.get("submitted_at"),
         "submitted_at": row.get("submitted_at"),
         "updated_at": row.get("updated_at"),
@@ -3287,6 +3304,8 @@ def current_parked_carry(delivery: dict[str, Any]) -> dict[str, Any] | None:
         if event.get("kind") == TURN_CARRY_RELEASE_KIND:
             return None
         if event.get("kind") == TURN_CARRY_HISTORY_KIND:
+            if event.get("model_arrived") and requires_explicit_start_retry(delivery):
+                return None  # It went for that model, and its start was refused since. That hold owns it now.
             return event if event.get("wait_for_input") else None
     return None
 
@@ -3383,8 +3402,21 @@ def no_automatic_unknown_start_replay(delivery: dict[str, Any], turn_id: str) ->
     return is_outage_trial(delivery, turn_id) or is_outage_action_delivery(delivery)
 
 
-def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved") -> None:
-    """Transfer a new caller notice to the very same held-input lane."""
+def release_to_a_model(conn: Connection, delivery: dict[str, Any], route: tuple[str, str] | None) -> None:
+    """Its chat has a model now. Behind the Model Hub it joins what is held for that route; else it is an ordinary input."""
+    if route is not None:
+        park_outage_action_delivery(conn, delivery["id"], route, state="queued", model_arrived=True)
+    elif cas_delivery(
+        conn, delivery["id"], expected_version=int(delivery["version"]), expected_states=("queued",),
+        values={}, history_event={"kind": "queue", "reason": "model_arrived", "model_arrived": True},
+    ) is None:
+        raise RuntimeError("Waiting input lost its place")
+
+
+def park_outage_action_delivery(
+    conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved", model_arrived: bool = False,
+) -> None:
+    """Transfer a new caller notice, or words whose model has arrived, to the very same held-input lane."""
     row = get_delivery(conn, delivery_id)
     episode = mark_outage_route_waiting(conn, route)
     updated = cas_delivery(
@@ -3393,6 +3425,7 @@ def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple
             "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
             "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route), "outage_episode": episode,
             **({"quota_wait": True} if row.get("dedupe_key") == f"quota:{row['session_id']}" else {}),
+            **({"model_arrived": True} if model_arrived else {}),
         },
     )
     if updated is None:

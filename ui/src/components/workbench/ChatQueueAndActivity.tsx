@@ -491,7 +491,9 @@ export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: W
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
 
-const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
+const isWaitingForModel = (item: WorkbenchMessage) => item.waits_for_model === true;
+// Words whose model has just come wait for another chat that goes first, with no retry of their own.
+const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true || isWaitingForModel(item);
 
 export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue }: {
   queue: WorkbenchMessage[];
@@ -529,10 +531,12 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   // share the reason.
   const agentUnavailable = retryRequired && held.every((item) => item.retry_reason === 'agent_unavailable');
   // An input held because there is no model to run it on (``model_supply_refusal``, or the
-  // operator switched the Model Hub off) did not crash: it waits for a model. Where Models is
-  // the fix, the strip offers it beside Send now to a reader who can open it.
-  const noModel = retryRequired && held.every((item) => NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
-  const offerModels = noModel && held.every((item) => item.retry_reason === 'model_supply_refusal');
+  // operator switched the Model Hub off) did not crash: it waits for a model. Rows carrying
+  // ``waits_for_model`` go by themselves once their chat has a model, so when every hold
+  // explaining the strip carries it there is no Send now—only Models for a reader who can open it.
+  const waitsForModel = retryRequired && held.every(isWaitingForModel);
+  const noModel = retryRequired && held.every((item) => isWaitingForModel(item) || NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
+  const offerModels = noModel && held.every((item) => isWaitingForModel(item) || item.retry_reason === 'model_supply_refusal');
   const headFenced = isQueueDeliveryFenced(queue[0]);
   const busy = sendingNow || headFenced;
   // Rows still being sent are not the server's yet: with nothing else there,
@@ -553,33 +557,41 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
             <Clock className="size-3" />
             {title}
           </span>
-          <span className="inline-flex items-center gap-1">
-          {offerModels && <QueueOpenModels />}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onSendNow}
-            disabled={busy || nothingQueued}
-            aria-busy={buttonBusy}
-            className="h-6 min-w-[60px] justify-center px-2 text-[11px] text-cyan-ink"
-          >
-            {busy ? (
-              <>
-                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                {t('chat.queue.sendingNow')}
-              </>
-            ) : (
-              t('chat.queue.sendNow')
-            )}
-          </Button>
-          </span>
+          {(offerModels || !waitsForModel) && (
+            <span className="inline-flex items-center gap-1">
+              {offerModels && <QueueOpenModels />}
+              {!waitsForModel && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={onSendNow}
+                  disabled={busy || nothingQueued}
+                  aria-busy={buttonBusy}
+                  className="h-6 min-w-[60px] justify-center px-2 text-[11px] text-cyan-ink"
+                >
+                  {busy ? (
+                    <>
+                      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                      {t('chat.queue.sendingNow')}
+                    </>
+                  ) : (
+                    t('chat.queue.sendNow')
+                  )}
+                </Button>
+              )}
+            </span>
+          )}
         </div>
         {retryRequired && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">
-            {t(agentUnavailable
-              ? 'chat.queue.retryHintAgentUnavailable'
-              : noModel ? 'chat.queue.retryHintNoModel' : 'chat.queue.retryHint')}
+            {t(waitsForModel
+              ? 'chat.queue.waitsForModelHint'
+              : agentUnavailable
+                ? 'chat.queue.retryHintAgentUnavailable'
+                : noModel
+                  ? 'chat.queue.retryHintNoModel'
+                  : 'chat.queue.retryHint')}
           </p>
         )}
         {/* Why the user's own message is still here: the Bot's Turn refused it. A

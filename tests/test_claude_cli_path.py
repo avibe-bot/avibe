@@ -4514,6 +4514,6 @@ def test_claude_launch_on_an_unlisted_model_holds_the_input(tmp_path) -> None:
 
     assert str(refused.value) == unlisted_model_copy("claude")
     assert prewrite_failure_evidence(context) == {
-        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
+        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True, "until_a_model": True,
     }
     assert controller.claude_sessions == {}

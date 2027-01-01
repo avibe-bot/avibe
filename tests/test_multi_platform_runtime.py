@@ -252,7 +252,7 @@ def test_opencode_turn_on_an_unlisted_model_fails_once_with_the_shared_copy(
     # The list is kept in Models, so IM ends the refusal with where to fix it.
     assert notices == [f"❌ {unlisted_model_copy('opencode', language)}\n{models_next_step_text(controller)}"]
     assert prewrite_failure_evidence(context) == {
-        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
+        "reason": "model_hub_model_unlisted", "requires_explicit_retry": True, "until_a_model": True,
     }
 
 

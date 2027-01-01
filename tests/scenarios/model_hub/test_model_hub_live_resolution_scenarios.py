@@ -1692,7 +1692,7 @@ def test_a_refusal_only_models_can_clear_holds_its_input_for_an_explicit_retry(
     assert refused.value.turn_outcome is not None
     assert refused.value.turn_outcome.discriminator == discriminator
     assert prewrite_failure_evidence(context) == (
-        {"reason": hold_reason, "requires_explicit_retry": True} if hold_reason else {}
+        {"reason": hold_reason, "requires_explicit_retry": True, "until_a_model": True} if hold_reason else {}
     )
     assert [
         event["reason"]
@@ -1736,7 +1736,7 @@ def test_opencode_refuses_an_unlisted_model_its_retained_route_cannot_address(
             backend=display_name_for_backend("opencode"),
         )
         assert prewrite_failure_evidence(context) == {
-            "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
+            "reason": "model_hub_model_unlisted", "requires_explicit_retry": True, "until_a_model": True,
         }
 
     asyncio.run(exercise())
