@@ -389,10 +389,9 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
   });
 
   it('never loads the payload when access resolves without page use', async () => {
-    api.getShowPageAccess.mockResolvedValue(showPageAccess({
-      can_use: false,
-      can_manage: true,
-      can_publish_public: false,
+    let resolveAccess!: (value: ShowPageAccess) => void;
+    api.getShowPageAccess.mockReturnValue(new Promise<ShowPageAccess>((resolve) => {
+      resolveAccess = resolve;
     }));
 
     render(
@@ -405,13 +404,15 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
     await waitFor(() => {
       expect(api.getShowPageAccess).toHaveBeenCalledWith('ses-1');
     });
-    // Metadata-only manager: no payload read is ever issued.
-    await vi.waitFor(
-      () => {
-        expect(api.getShowPage).not.toHaveBeenCalled();
-      },
-      { timeout: 250 },
-    );
+    // Resolve access inside act() so both the post-access branch and follow-up effects flush before asserting.
+    await act(async () => {
+      resolveAccess(showPageAccess({
+        can_use: false,
+        can_manage: true,
+        can_publish_public: false,
+      }));
+    });
+    expect(api.getShowPage).not.toHaveBeenCalled();
   });
 
   it('issues exactly one payload read on the authorized parallel path', async () => {

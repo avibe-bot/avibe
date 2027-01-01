@@ -238,11 +238,18 @@ describe('reauth terminal', () => {
   // The toast is the whole report of a clean repair; a success panel held open on
   // a timer after it only makes the person wait to be let go.
   it('closes a clean repair as soon as it lands', async () => {
-    finishedReauth({ source: subscription(), recovered: true, interrupted_pairs: [] });
-    const onClose = vi.fn();
-    renderDialog({ reauth: subscription(), onClose });
+    vi.useFakeTimers();
+    try {
+      finishedReauth({ source: subscription(), recovered: true, interrupted_pairs: [] });
+      const onClose = vi.fn();
+      renderDialog({ reauth: subscription(), onClose });
 
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 500 });
+      // Flush resolved promises without advancing any timer: if closing waited on a setTimeout, this fails.
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps a repair that stranded models on screen to be read', async () => {
