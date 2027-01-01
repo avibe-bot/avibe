@@ -118,11 +118,13 @@ def test_checkpoint_keeps_the_projection_it_was_written_against(callers, release
     fail(h, 'asked', 'invalid_request')
     with h.engine.begin() as conn:
         if released:
-            # The released writer recorded the transfer but no keep_request mark.
+            # This released writer replayed even an answered steer after invalid_request.
             child = mid + '~carry'
             history = json.loads(store.get_delivery(conn, child)['delivery_history_json'])
             for item in history['events']:
                 item.pop('keep_request', None)
+                item.pop('context_input', None)
+                item.pop('answered_steer', None)
             conn.execute(message_deliveries.update().where(message_deliveries.c.id == child).values(
                 delivery_history_json=json.dumps(history)))
         assert carry_projection.fork_mask(conn, SID, 3) == ([mid] if released else [])
