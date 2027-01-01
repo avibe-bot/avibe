@@ -95,7 +95,91 @@ def test_cleanup_case_kills_only_recorded_runtime_pids(tmp_path: Path) -> None:
     with mock.patch.object(gate.intel_smoke, "stop_bundled_runtime") as stop_rt, mock.patch.object(gate, "_ps_case", return_value=rows), mock.patch.object(gate.os, "kill", side_effect=lambda p, s: killed.append((p, s))), mock.patch.object(gate.time, "sleep"):
         gate._cleanup_case(tmp_path, tmp_path, [{"runtime_version": "3.2.15rc12"}], {}, {101, 202, 303, 999})
     assert stop_rt.call_count == 1
-    assert killed == [(101, 15), (202, 15), (101, 9), (202, 9)]
+    app, both = [(101, 15), (101, 9), (101, 9)], [(pid, sig) for sig in (15, 9, 9) for pid in (101, 202)]
+    assert killed == app + both
+
+
+def _open_app_world(root: Path, stops: list[str]) -> tuple[dict[int, dict[str, object]], dict[str, object]]:
+    """A row's processes as on 2027-01-01: whoever stops the service under an open App gets
+    a new one, and the start the App had begun goes on after the App has ended."""
+    slot = "3.3.1rc4/44f1dc5243d9746b"
+    world: dict[int, dict[str, object]] = {
+        pid: {"pid": pid, "role": role, "runtime_slot": None if role == "desktop_app" else slot}
+        for pid, role in ((1, "desktop_app"), (2, "runtime_service"), (3, "runtime_ui"))
+    }
+
+    def ps_case(_root: Path) -> list[dict[str, object]]:
+        rows = list(world.values())
+        if world.pop(4411, None):  # the start turns into what it starts
+            world.update({pid: {"pid": pid, "role": role, "runtime_slot": slot} for pid, role in ((4413, "runtime_service"), (4416, "runtime_ui"))})
+        return rows
+
+    def stop(*_args: object) -> None:
+        stops.append("app open" if 1 in world else "app closed")
+        for pid in (2, 3):
+            world.pop(pid, None)
+        if 1 in world or stops[0] == "late start":
+            world[4411] = {"pid": 4411, "role": "other", "runtime_slot": slot}
+
+    return world, {"_ps_case": ps_case, "_kill_quiet": lambda pid, _sig: world.pop(pid, None), "stop": stop}
+
+
+@pytest.mark.parametrize("late_start", [False, True])
+def test_rollback_row_cleanup_closes_the_app_before_it_stops_the_service(tmp_path: Path, late_start: bool) -> None:
+    stops = ["late start"] if late_start else []
+    world, fakes = _open_app_world(tmp_path, stops)
+    row_result: dict[str, object] = {"row": "x"}
+    with (
+        mock.patch.object(gate, "_ps_case", side_effect=fakes["_ps_case"]),
+        mock.patch.object(gate, "_kill_quiet", side_effect=fakes["_kill_quiet"]),
+        mock.patch.object(gate.intel_smoke, "stop_bundled_runtime", side_effect=fakes["stop"]),
+        mock.patch.object(gate, "_ps_diag_snapshot", return_value=[]),
+        mock.patch.object(gate.intel_smoke, "occupied", return_value=False),
+        mock.patch.object(gate.time, "sleep"),
+    ):
+        gate._cleanup_rollback_row("row_x", tmp_path, tmp_path / "h", [{}], {}, set(), row_result)
+    assert stops[-1] == "app closed"
+    assert world == {}
+    # What was still running after the stop is ended, and the report says so.
+    assert ("ended_after_stop" in row_result) is late_start
+
+
+@pytest.mark.parametrize("row_error", [None, gate.GateError("x_workbench_not_hydrated", "product_failure"), ValueError("Smoke assertion failed")])
+@pytest.mark.parametrize("cleanup_error", [gate.GateError("x_cleanup_timeout", "product_failure", {"step": "x_cleanup"}), OSError("ps")])
+def test_a_failed_cleanup_stands_beside_the_rows_own_result(tmp_path: Path, row_error: Exception | None, cleanup_error: Exception) -> None:
+    def row(*_args: object, **_kwargs: object) -> dict[str, object]:
+        row_result: dict[str, object] = {}
+        try:
+            if row_error:
+                raise row_error
+            row_result.update({"row": "way_back", "hard_case_outcome": "hard_case_open_held"})
+            return row_result
+        finally:
+            gate._cleanup_rollback_row("x", tmp_path, tmp_path / "h", [], {}, set(), row_result)
+
+    ref = {"dmg_sha256": "a" * 64, "manifest": {"runtime_version": "3.3.1rc6", "archive_sha256": "b" * 64}}
+    flushed: list[dict[str, object]] = []
+    with (
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_cleanup_rollback_row_processes", side_effect=cleanup_error),
+        mock.patch.object(gate, "_lingering_row_open_pids", return_value=[]),
+        mock.patch.object(gate, "_run_rollback_unapproved_exits_cleanly_row", side_effect=row),
+        mock.patch.object(gate, "_run_rollback_way_back_row") as later,
+        pytest.raises(gate.GateError) as top,
+    ):
+        gate.run_rollback("gh-v3.3.1rc4", "gh-v3.3.1rc6", tmp_path / "case", tmp_path / "dl", token=None, on_row_done=lambda s: flushed.append(dict(s)))
+    name = "way_back_unapproved_exits_cleanly"
+    shown = flushed[-1]["rows"][name]
+    if row_error is None:
+        assert shown["status"] == "pass" and shown["result"]["row"] == "way_back"
+        assert top.value.code == "rollback_cleanup_failed" and top.value.detail["failed_rows"] == []
+    else:
+        assert shown["status"] == "fail"
+        assert shown["error_code"] == getattr(row_error, "code", "ValueError")
+        assert top.value.code == "rollback_rows_failed" and top.value.detail["failed_rows"] == [name]
+    assert shown["cleanup"]["error_code"] == getattr(cleanup_error, "code", "OSError")
+    assert top.value.detail["failed_cleanups"] == [name]
+    assert later.call_count == 0 and len(flushed[-1]["aborted_remaining_rows"]) == 6
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="osacompile is macOS-only")
@@ -620,7 +704,7 @@ def test_cleanup_rollback_row_reaps_translocated_app_and_hung_open_children(tmp_
     ]
 
     with (
-        mock.patch.object(gate, "_ps_case", return_value=ps_case_rows),
+        mock.patch.object(gate, "_ps_case", side_effect=[ps_case_rows, []]),
         mock.patch.object(gate, "_cleanup_case") as cleanup_case,
         mock.patch.object(gate, "_ps_diag_snapshot", side_effect=ps_diag_rounds),
         mock.patch.object(gate, "_kill_quiet", side_effect=lambda p, s: killed.append((p, s))),
@@ -628,7 +712,7 @@ def test_cleanup_rollback_row_reaps_translocated_app_and_hung_open_children(tmp_
         mock.patch.object(gate, "_wait_zero_case_processes") as wait_zero,
         mock.patch.object(gate, "_wait_step") as wait_step,
     ):
-        gate._cleanup_rollback_row("row_x", sub_root, home, [], {}, owned)
+        gate._cleanup_rollback_row("row_x", sub_root, home, [], {}, owned, {})
 
     assert 5165 in owned
     assert cleanup_case.call_count == 1
@@ -657,7 +741,7 @@ def test_cleanup_rollback_row_fails_on_persistent_open_or_ps_timeout_and_aborts_
         mock.patch.object(gate, "_wait_step", side_effect=real_wait_step_immediate),
         pytest.raises(gate.GateError) as cleanup_err,
     ):
-        gate._cleanup_rollback_row("way_back_unapproved_exits_cleanly", sub_root, home, [], {}, set())
+        gate._cleanup_rollback_row("way_back_unapproved_exits_cleanly", sub_root, home, [], {}, set(), {})
 
     assert killed == [(15503, 15), (15503, 9)]
     assert cleanup_err.value.code == "way_back_unapproved_exits_cleanly_open_cleanup_timeout"
@@ -686,7 +770,7 @@ def test_cleanup_rollback_row_fails_on_persistent_open_or_ps_timeout_and_aborts_
         mock.patch.object(gate, "_wait_step", side_effect=real_wait_step_immediate),
         pytest.raises(gate.GateError) as ps_timeout_err,
     ):
-        gate._cleanup_rollback_row("way_back_unapproved_exits_cleanly", sub_root, home, [], {}, set())
+        gate._cleanup_rollback_row("way_back_unapproved_exits_cleanly", sub_root, home, [], {}, set(), {})
     assert killed_timeout == [(15503, 15), (15503, 9)]
     assert ps_timeout_err.value.code == "way_back_unapproved_exits_cleanly_open_cleanup_timeout"
 
