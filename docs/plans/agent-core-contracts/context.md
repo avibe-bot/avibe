@@ -569,7 +569,7 @@ estimated size (a summary can be larger than what it replaces):
   A trimmed checkpoint that fails, or has nothing to read before the verbatim tail (on a window below about 90,000
   tokens after a refused roll), goes to (c). So does a roll that failed for another reason than its size.
   A trimmed checkpoint and a drop say in their own message which messages nobody read for them, by `context_seq`, and
-  that the earlier record has them. A drop keeps the previous checkpoint, so it keeps what that one left out as well.
+  that the earlier record has them; what the previous checkpoint named so stays named there.
   The spans are only in that text: a row with a field an older Avibe does not know could not be loaded there (§7).
 - (c) **Dropped**: when no checkpoint request can help (one failed for this request other than by overflow, a rolling
   one failed, no rolling prefix can fit, the rolls are used up, or the run takes no more checkpoints, §10), no model

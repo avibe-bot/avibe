@@ -2090,15 +2090,14 @@ def carry_skills(
     return tuple(carried)
 
 
-def _left_out(view: ContextView, skipped: int, *, carried: bool) -> list[tuple[int, int]]:
-    """The ``context_seq`` spans no memory holds after ``skipped`` units went unread. ``carried``: a drop keeps the
-    previous memory as it was, so what that one left out stays left out. Kept in the summary's text alone: an Avibe
-    before this line cannot load a row with a field it does not know."""
+def _left_out(view: ContextView, skipped: int) -> list[tuple[int, int]]:
+    """The ``context_seq`` spans no memory holds after ``skipped`` units went unread, with those the previous memory
+    named. Kept in the summary's text alone: an Avibe before this line cannot load a row with a field it does not know."""
     if not skipped or skipped <= view.pinned:
         return []
     spans: list[tuple[int, int]] = []
     previous = view.compaction.payload if view.compaction is not None else {}
-    if carried and (found := _LEFT_OUT.search(previous.get("summary", ""))):
+    if found := _LEFT_OUT.search(previous.get("summary", "")):
         spans = [(int(first), int(last)) for first, last in re.findall(r"#(\d+) to #(\d+)", found[1])]
     first, last = view.units[view.pinned].seq, summarized_to_seq(view, skipped)
     if spans and spans[-1][1] == previous.get("summarized_to_seq"):  # nothing in between was ever read
@@ -2277,7 +2276,7 @@ def compaction_payload(
             earlier_record=earlier_record,
             checkpoint_omitted=checkpoint_omitted,
             keeps_inputs=bool(kept),
-            left_out=_left_out(view, cut if mode == "dropped" else skipped, carried=mode == "dropped"),
+            left_out=_left_out(view, cut if mode == "dropped" else skipped),
         ),
         "checkpoint": checkpoint,
         "state": list(state),
