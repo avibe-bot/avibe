@@ -70,6 +70,7 @@ def pairing_host(monkeypatch, tmp_path):
         lambda config=None, **kwargs: {"ok": True, "paired": True, "running": True},
     )
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "address_opens", lambda **_how: True)
     monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     return tmp_path, calls

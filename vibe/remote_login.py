@@ -74,6 +74,7 @@ TEXT = {
     ),
     "starting": "Starting Avibe on this computer.",
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "ready_soon": "Then, on your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
     "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
     "moved_perhaps": (
@@ -285,5 +286,5 @@ def say_standing(host: str, email: str, *, started: bool) -> int:
     if closed := remote_rebind.what_keeps_it_closed():
         print(remote_rebind.TEXT[closed], file=sys.stderr)
         return 1
-    print(TEXT["ready"].format(host=host, email=email))
+    print(TEXT["ready" if remote_rebind.until_it_opens() else "ready_soon"].format(host=host, email=email))
     return 0

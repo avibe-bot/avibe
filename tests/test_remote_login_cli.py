@@ -15,6 +15,9 @@ from tests.test_remote_rebind_cli import _Terminal, bound_terminal as bound_term
 from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, runtime
 
 
+_real_address_opens = remote_access.address_opens
+
+
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
     seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True, older=False)
@@ -198,6 +201,68 @@ def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal
     captured = capsys.readouterr()
     assert _binding()[0] == "inst_A" and "Ready." not in captured.out and remote_rebind.TEXT["tunnel_wait"] in captured.out
     assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
+
+
+@pytest.mark.parametrize("then", [True, False, KeyboardInterrupt])
+def test_ready_is_said_once_the_address_answers_and_its_delay_is_no_failure(terminal, service, monkeypatch, capsys, then):
+    """Cloudflare shows its own error page for some seconds after it has registered the connection."""
+    asked = []
+
+    def opens(*, within=45.0):
+        asked.append(within)
+        if within and then is KeyboardInterrupt:
+            raise KeyboardInterrupt
+        return bool(within) and then
+
+    monkeypatch.setattr(remote_access, "address_opens", opens)
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    captured = capsys.readouterr()
+    assert _binding()[0] == "inst_A" and not captured.err and asked == [0, 45.0]
+    wait, address = captured.out.index(remote_rebind.TEXT["address_wait"]), captured.out.rindex("https://fixture.avibe.bot")
+    assert wait < address and ("Ready." in captured.out) is (then is True)
+    assert (remote_rebind.TEXT["address_soon"] in captured.out) is (then is not True)
+
+
+def test_an_address_that_answers_at_once_costs_no_word(terminal, service, monkeypatch, capsys):
+    monkeypatch.setattr(remote_access, "address_opens", lambda **how: how == {"within": 0} or pytest.fail("waited"))
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+    said = capsys.readouterr().out
+    assert "Ready." in said and remote_rebind.TEXT["address_wait"] not in said
+
+
+@pytest.mark.parametrize("answers,within,opens,asked", [
+    ([200], 0, True, 1), ([530], 0, False, 1), ([530, OSError("no way there"), 302, 200], 45, True, 4), ([530], 7, False, 5)])
+def test_the_address_is_asked_from_outside_until_it_answers(bound_terminal, monkeypatch, answers, within, opens, asked):
+    clock, calls = [0.0], []
+
+    class Outside:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def get(self, url, **how):
+            calls.append(url)
+            assert how["timeout"] <= 5 and how["allow_redirects"] is False
+            status = answers[min(len(calls), len(answers)) - 1]
+            if isinstance(status, Exception):
+                raise status
+            answer = remote_access.requests.Response()
+            answer.status_code = status
+            answer.headers["Location"] = "https://elsewhere.test"
+            answer.raw = SimpleNamespace(close=lambda: None, release_conn=lambda: None)
+            return answer
+
+    monkeypatch.setattr(remote_access, "_public_probe_session", Outside)
+    monkeypatch.setattr(remote_access, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    assert _real_address_opens(within=within) is opens
+    assert calls == ["https://fixture.avibe.bot/health"] * asked
 
 
 @pytest.mark.parametrize("avibe,connected,said", [

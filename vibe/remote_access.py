@@ -1554,7 +1554,7 @@ def status(
 def connector_connects(*, within: float = 20.0) -> bool:
     """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
 
-    Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
+    Without one the address does not open. That the process runs says nothing of it: it goes on dialing for as long as it
     lives, also for a tunnel that Cloudflare does not know."""
     deadline = time.monotonic() + within
     while True:
@@ -1572,6 +1572,27 @@ def connector_connects(*, within: float = 20.0) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
+
+
+def address_opens(*, within: float = 45.0) -> bool:
+    """Whether this computer's address answers whoever calls it from outside, waiting for that ``within`` seconds.
+
+    Cloudflare registers a connection some seconds before all of its entrances know the way to it. Until then whoever
+    opens the address sees an error page of Cloudflare's. No is not a fault: this computer's own network may hide the answer."""
+    if not (url := _public_health_url(V2Config.load())):
+        return False
+    deadline = time.monotonic() + within
+    with _public_probe_session() as session:
+        while True:
+            try:
+                with session.get(url, timeout=3.5, allow_redirects=False, headers={"Cache-Control": "no-cache"}) as answer:
+                    if answer.ok and not answer.is_redirect:
+                        return True
+            except Exception:
+                logger.debug("The address does not answer yet", exc_info=True)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2)
 
 
 def avibe_state(*, within: float = 0.0) -> str:

@@ -5542,7 +5542,8 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
 
 
 @pytest.mark.parametrize("avibe,connected,closed,opens", [
-    ("running", True, None, "Open:"), ("running", False, "tunnel_not_connected", "Once it is connected, open:"),
+    ("running", True, None, "Open:"), ("running", True, "address_soon", "Open:"),
+    ("running", False, "tunnel_not_connected", "Once it is connected, open:"),
     ("not_running", True, "avibe_not_running", "Once Avibe runs, open:"),
     ("not_answering", True, "avibe_not_answering", "Once Avibe answers, open:")])
 def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, avibe, connected, closed, opens):
@@ -5550,6 +5551,7 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, avibe,
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
+    monkeypatch.setattr(remote_access, "address_opens", lambda **_how: closed is None)
     monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: avibe)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
 
@@ -5586,10 +5588,12 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, avibe,
         "device_name": "Mac Studio",
     }
     output = capsys.readouterr().out
-    # The connector's process runs in all of them. The address opens only once Avibe answers behind it and Cloudflare
-    # has registered a connection.
-    assert ("Remote access is ready" in output) is ("Tunnel: connected" in output) is (closed is None)
-    assert [key for key in ("tunnel_not_connected", "avibe_not_running", "avibe_not_answering") if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
+    # The connector's process runs in all of them. The address opens only once Avibe answers behind it, Cloudflare has
+    # registered a connection, and its entrances know the way to it.
+    assert ("Remote access is ready" in output) is (closed is None)
+    assert ("Tunnel: connected" in output) is (closed in (None, "address_soon"))
+    assert [key for key in ("tunnel_not_connected", "avibe_not_running", "avibe_not_answering", "address_soon")
+            if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
     assert f"\n{opens}\n" in output
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
