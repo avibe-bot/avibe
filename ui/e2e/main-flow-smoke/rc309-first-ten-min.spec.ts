@@ -682,7 +682,9 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(deskPartner, 'Desktop sidebar must show main partner avatar button').toBeVisible({ timeout: 15_000 });
         await deskPartner.click();
       } else {
-        // On phone Home is already Vibey's surface; check if composer is enabled or disabled right here
+        // The partner's round button in the bottom bar opens the main chat itself, where a message may wait for a model.
+        await page.locator('nav button[aria-label="歪比"], nav button[aria-label*="歪比"], nav button[aria-label*="Vibey"]').locator('visible=true').first().click();
+        await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000 }).toBe('/chat/ses_main');
       }
       await page.waitForTimeout(600);
       const sL04Pre = await captureScreen(page, outSetUpLater, 'L04a-later-main-chat-no-model');
@@ -795,6 +797,10 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
           await page.waitForTimeout(500);
         }
         await expect.poll(() => !new URL(page!.url()).pathname.startsWith('/settings'), { timeout: 10_000, message: 'Phone must exit /settings back to Workbench' }).toBe(true);
+        if (new URL(page.url()).pathname !== '/chat/ses_main') {
+          await page.locator('nav button[aria-label="歪比"], nav button[aria-label*="歪比"], nav button[aria-label*="Vibey"]').locator('visible=true').first().click();
+          await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000 }).toBe('/chat/ses_main');
+        }
       }
 
       const enabledComposerAfter = page.locator('textarea, [contenteditable="true"]').first();

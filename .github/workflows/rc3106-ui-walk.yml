@@ -1,26 +1,26 @@
-name: 3.3.1rc4 UI Walk (Pilot Cr-Desktop -> FTM 4 cells + Part 2 4 cells)
+name: 3.3.1rc6 UI Walk (Pilot Cr-Desktop -> FTM 4 cells + Part 2 4 cells)
 
 on:
   push:
     branches:
-      - scratch/rc3104-ui-walk
+      - scratch/rc3106-ui-walk
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  RC4_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc4/avibe_os-3.3.1rc4-py3-none-any.whl"
-  RC4_WHEEL_BYTES: "25846536"
-  RC4_WHEEL_SHA256: "42c6e3f376f1dd207a50488577f3e29407bb3c51b42228e1f8bf2507000ac404"
-  TARGET_VERSION: "3.3.1rc4"
+  RC6_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc6/avibe_os-3.3.1rc6-py3-none-any.whl"
+  RC6_WHEEL_BYTES: "25893010"
+  RC6_WHEEL_SHA256: "ee77e6976709d9602f6791852ee21c9c9f09227ed060245a7df5e77aff835271"
+  TARGET_VERSION: "3.3.1rc6"
 
 jobs:
   # ==========================================================================
   # 1. FIRST TEN MINUTES — Pilot (Cr-Desktop) -> 3 remaining cells
   # ==========================================================================
   ftm-pilot-cr-desktop:
-    name: "3.3.1rc4 FTM Cr-Desktop (Pilot)"
+    name: "3.3.1rc6 FTM Cr-Desktop (Pilot)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -34,17 +34,17 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc4 wheel (42c6e3f3)
+      - name: Download & verify exact published 3.3.1rc6 wheel (ee77e697)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3104-wheel
-          WHL="/tmp/rc3104-wheel/avibe_os-3.3.1rc4-py3-none-any.whl"
-          curl -fsSL "$RC4_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC4_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC4_WHEEL_SHA256"
-          uv venv --python 3.12 .venv-rc3104
-          uv pip install --python .venv-rc3104/bin/python "$WHL"
-          PY_W="$PWD/.venv-rc3104/bin/python"
+          mkdir -p /tmp/rc3106-wheel
+          WHL="/tmp/rc3106-wheel/avibe_os-3.3.1rc6-py3-none-any.whl"
+          curl -fsSL "$RC6_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC6_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC6_WHEEL_SHA256"
+          uv venv --python 3.12 .venv-rc3106
+          uv pip install --python .venv-rc3106/bin/python "$WHL"
+          PY_W="$PWD/.venv-rc3106/bin/python"
           (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
           echo "AVIBE_CHILD_PYTHON=$PY_W" >> "$GITHUB_ENV"
@@ -71,14 +71,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: rc3104-FTM-Cr-Desktop
+          name: rc3106-FTM-Cr-Desktop
           path: |
             ui/e2e/.artifacts/ftm-reports
             ui/e2e/.artifacts/ftm-pw
           retention-days: 3
 
   ftm-rest:
-    name: "3.3.1rc4 FTM ${{ matrix.label }}"
+    name: "3.3.1rc6 FTM ${{ matrix.label }}"
     needs: [ftm-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -109,17 +109,17 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc4 wheel (42c6e3f3)
+      - name: Download & verify exact published 3.3.1rc6 wheel (ee77e697)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3104-wheel
-          WHL="/tmp/rc3104-wheel/avibe_os-3.3.1rc4-py3-none-any.whl"
-          curl -fsSL "$RC4_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC4_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC4_WHEEL_SHA256"
-          uv venv --python 3.12 .venv-rc3104
-          uv pip install --python .venv-rc3104/bin/python "$WHL"
-          PY_W="$PWD/.venv-rc3104/bin/python"
+          mkdir -p /tmp/rc3106-wheel
+          WHL="/tmp/rc3106-wheel/avibe_os-3.3.1rc6-py3-none-any.whl"
+          curl -fsSL "$RC6_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC6_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC6_WHEEL_SHA256"
+          uv venv --python 3.12 .venv-rc3106
+          uv pip install --python .venv-rc3106/bin/python "$WHL"
+          PY_W="$PWD/.venv-rc3106/bin/python"
           (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
           echo "AVIBE_CHILD_PYTHON=$PY_W" >> "$GITHUB_ENV"
@@ -146,7 +146,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: rc3104-FTM-${{ matrix.label }}
+          name: rc3106-FTM-${{ matrix.label }}
           path: |
             ui/e2e/.artifacts/ftm-reports
             ui/e2e/.artifacts/ftm-pw
@@ -156,7 +156,7 @@ jobs:
   # 2. PART 2 (a..f + b4, c in Chromium only, NO negative controls) — Pilot -> 3 cells
   # ==========================================================================
   part2-pilot-cr-desktop:
-    name: "3.3.1rc4 Part2 Cr-Desktop (Pilot)"
+    name: "3.3.1rc6 Part2 Cr-Desktop (Pilot)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -170,14 +170,14 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc4 wheel (42c6e3f3)
+      - name: Download & verify exact published 3.3.1rc6 wheel (ee77e697)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3104-wheel
-          WHL="/tmp/rc3104-wheel/avibe_os-3.3.1rc4-py3-none-any.whl"
-          curl -fsSL "$RC4_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC4_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC4_WHEEL_SHA256"
+          mkdir -p /tmp/rc3106-wheel
+          WHL="/tmp/rc3106-wheel/avibe_os-3.3.1rc6-py3-none-any.whl"
+          curl -fsSL "$RC6_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC6_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC6_WHEEL_SHA256"
           uv venv --python 3.12 .venv-p2
           uv pip install --python .venv-p2/bin/python "$WHL"
           PY_W="$PWD/.venv-p2/bin/python"
@@ -202,14 +202,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: rc3104-Part2-Cr-Desktop
+          name: rc3106-Part2-Cr-Desktop
           path: |
             ui/e2e/.artifacts/part2-reports
             ui/e2e/.artifacts/part2-pw
           retention-days: 3
 
   part2-rest:
-    name: "3.3.1rc4 Part2 ${{ matrix.label }}"
+    name: "3.3.1rc6 Part2 ${{ matrix.label }}"
     needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -240,14 +240,14 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc4 wheel (42c6e3f3)
+      - name: Download & verify exact published 3.3.1rc6 wheel (ee77e697)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3104-wheel
-          WHL="/tmp/rc3104-wheel/avibe_os-3.3.1rc4-py3-none-any.whl"
-          curl -fsSL "$RC4_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC4_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC4_WHEEL_SHA256"
+          mkdir -p /tmp/rc3106-wheel
+          WHL="/tmp/rc3106-wheel/avibe_os-3.3.1rc6-py3-none-any.whl"
+          curl -fsSL "$RC6_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC6_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC6_WHEEL_SHA256"
           uv venv --python 3.12 .venv-p2
           uv pip install --python .venv-p2/bin/python "$WHL"
           PY_W="$PWD/.venv-p2/bin/python"
@@ -272,7 +272,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: rc3104-Part2-${{ matrix.label }}
+          name: rc3106-Part2-${{ matrix.label }}
           path: |
             ui/e2e/.artifacts/part2-reports
             ui/e2e/.artifacts/part2-pw

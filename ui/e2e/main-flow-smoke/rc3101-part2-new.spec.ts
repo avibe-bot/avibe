@@ -429,6 +429,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       const recallBtn = recallButtons(qRow).first();
       await expect(recallBtn, 'Positive control #1: exact recallButtons finder MUST find queue row Recall button').toBeVisible({ timeout: 8_000 });
       steps.posCtrlQueueRecall = true;
+      await page.waitForTimeout(600); // the strip's entrance
       await shot(page, outDir, 'a4-posctrl-queue-row-recall-visible');
 
       await recallBtn.click();
