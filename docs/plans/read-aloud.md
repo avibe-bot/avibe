@@ -25,6 +25,27 @@ second of sound to make (test-app, 2026-12-31), and the first one after a longer
 for one while the one before it plays, never for more, so a stop costs at most one piece nobody heard. Tables, blocks
 of code, pictures, addresses, hashes and ids are left out; the words of a link and a short name set as code are said.
 
+### While it is being made
+
+A page whose browser can fill a player by itself (`MediaSource`, on an iPhone `ManagedMediaSource`, with `audio/mpeg`) says
+`"stream": true` with the number and plays from the first bit of sound on, however long the piece is. So for it the pieces
+are whole sentences from the first on, and it asks for the next one when five seconds are left to sound.
+
+avibe.bot sends the sound as events (`X-Avibe-Speech-Stream: 1`; `core/speech_stream.py` reads them), and the host sends the
+same events on to the page as they come: `audio` with a number and the sound, then exactly one last event, `done` or
+`abort`. Only `done` ends a piece well. The answer's type says whether it is so: an avibe.bot or a model that has a piece only
+whole answers as ever. A failure before the first sound is an ordinary refusal and may be tried again; one after it was paid
+for, so only another tap asks for it. What has come is still heard, then the corner says that it failed.
+
+The voice's maker stalls now and then in the middle of a piece (2 of 152 calls in the evening of 2026-12-31, for up to
+9 s). The player goes on by itself; after half a second of silence the sign shows the waiting it is.
+
+An iPhone has only the managed source, and has it under Apple's Lockdown Mode too (iOS 27.2, simulator). Where a browser has
+none, the sound is WAV, or the player refuses before anything has sounded, the page
+reads in whole pieces as described above, in the same tap and for as long as the page stands. A first piece
+that has come whole by then is played, not asked for again, and the next ones are cut as it was (`"stream": true`, each
+waited for whole).
+
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
 under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
 
@@ -34,7 +55,11 @@ the rest stays for the voice box. The answer names the first day of the next mon
 
 ## The page
 
-`ui/src/lib/readAloud.ts` holds the one reading of the page. The tap opens one player on silence, and every piece is given to
+`ui/src/lib/readAloud.ts` holds the one reading of the page: what is drawn, the player and the stop. How it is read,
+`readAloudPart.ts`, is not in the first load; an open chat fetches it when it is idle. A press before that opens the player
+in the tap all the same, on silence, and shows the waiting; if the part cannot be loaded, the corner says that it failed and
+the next press tries again. The tap opens one player: on a source that the pieces go into one
+after the other as they come (`soundFlow.ts`), so nothing stands between two; or on silence, and every whole piece is given to
 that player, because a phone lets a sound out a second later only from a player the tap has opened. Should it refuse all the
 same, the piece is kept and the next tap plays it. One sound at a time (`oneSound.ts`): the microphone, a voice's sample, a
 film, a call, or leaving the chat ends the reading, and the host then breaks off what it still asks avibe.bot for.

@@ -122,6 +122,7 @@ from vibe.upgrade import (
     build_upgrade_plan,
     defer_upgrade_activation,
     discard_atomic_uv_install_generation,
+    UpgradePythonError,
     UpgradeSpaceError,
     installer_no_space,
     package_space_detail,
@@ -9968,6 +9969,18 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "activation_notice": None,
                 "restarting": False,
             }
+    except UpgradePythonError as exc:
+        # The installer tracks stable, not an RC or a custom package. Return
+        # only structured facts, never a shell command from the downloaded file.
+        installer = "powershell" if os.name == "nt" else "posix"
+        return {
+            "ok": False, "upgrade_result": failed_result, "install_failure": "python_version",
+            "python_requirement": {
+                "current": exc.current, "minimum": exc.minimum,
+                "installer": installer if exc.stable else None,
+            },
+            "message": str(exc), "output": None, "activation_notice": None, "restarting": False,
+        }
     except UpgradeSpaceError as exc:
         # The pre-download guard returned before any candidate or wheel existed.
         return {

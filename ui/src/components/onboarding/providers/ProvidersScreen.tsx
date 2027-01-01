@@ -25,7 +25,7 @@ import {
   type CollectionReadAuthority,
 } from '@/components/settings/models/collectionReadAuthority';
 import { resumeGatewayAdoption, type GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
-import { MigrationDialog } from '@/components/settings/models/MigrationDialog';
+import { MigrationDialog, SilentProjectsNotice } from '@/components/settings/models/MigrationDialog';
 import { requiredBackends } from '@/components/settings/models/migrationGrouping';
 import { isImportableKey } from '@/components/settings/models/migrationScan';
 import type { GuardPlan } from '@/components/settings/models/GuardImpact';
@@ -81,6 +81,7 @@ import {
   providerSummary,
   reconcileSelection,
   scanHasSilentFolder,
+  scanSilentProjects,
   slotSelected,
   sourceCheckFailure,
   sourceCheckKey,
@@ -236,6 +237,10 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const [sourceRead, setSourceRead] = React.useState<'reading' | 'unreadable' | 'read'>('reading');
     const [scanFailed, setScanFailed] = React.useState(false);
     const [scanSilent, setScanSilent] = React.useState(false);
+    // True only when a 409 scan could read nothing at all; partial scans with a
+    // silent project still expose answering offers and keep the person's ticks.
+    const [scanSuppressed, setScanSuppressed] = React.useState(false);
+    const [appliedSilentProjects, setAppliedSilentProjects] = React.useState<string[]>([]);
     const [manualScanBusy, setManualScanBusy] = React.useState(false);
     // The sentence is about the picture, which either read can leave incomplete.
     // A temporarily silent project folder wears its own quiet line and retry, not the red error.
@@ -245,6 +250,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const scanInFlightRef = React.useRef(false);
     const scanSilentRef = React.useRef(false);
     scanSilentRef.current = scanSilent;
+    const scanSuppressedRef = React.useRef(false);
+    scanSuppressedRef.current = scanSuppressed;
     const [gatewayRun, setGatewayRun] = React.useState<GatewayRun>({ kind: 'idle' });
     const [gatewayToken, setGatewayToken] = React.useState(0);
     // Latest runtime snapshot observed via passive status polling while waiting for
@@ -278,11 +285,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const intent = gatewayIntent({ capability, gatewayEnabled, runtimeRead: effectiveRuntimeRead });
 
     // One scan view across slots, the Add dialog's Detected list, pending import
-    // rows, and the summary: while a project folder is silent, the server refuses
-    // every import (409), so the stage shows no stale detected offers while keeping
-    // the last whole scan's selection intact in `flowState` to restore on recovery.
-    const shownScan = scanSilent ? null : selection.scan;
-    const shownSelected = scanSilent ? [] : selection.selectedBackends;
+    // rows, and the summary: only a 409 scan (nothing at all could be read) hides
+    // detected offers while keeping the last scan's selection intact to restore on
+    // recovery. A partial scan with a silent project keeps answering offers live.
+    const shownScan = scanSuppressed ? null : selection.scan;
+    const shownSelected = scanSuppressed ? [] : selection.selectedBackends;
 
     // One card per provider, and every key behind it is checked: the card stands for
     // the key that needs the person, so pressing it opens that key.
@@ -298,8 +305,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // this screen should ask for, and the action continues instead of opening a review
     // of work that is done.
     const pending = React.useMemo(
-      () => (scanSilent ? [] : pendingImportRows(selection)),
-      [scanSilent, selection],
+      () => (scanSuppressed ? [] : pendingImportRows(selection)),
+      [scanSuppressed, selection],
     );
     // ── Supply ──────────────────────────────────────────────────────────────
 
@@ -391,9 +398,10 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     }, [active, ready, observation, supplyToken, sourceReads]);
 
     // Migration scan runs beside the source list so a slow or silent project folder
-    // never blocks the user's own providers. A silent folder (409 or `.blocked.silent`)
-    // leaves `providerSelection` intact so a later whole scan restores prior ticks,
-    // shows a quiet non-red line, and retries automatically every 30s while visible.
+    // never blocks the user's own providers. A 409 scan (nothing could be read)
+    // leaves `providerSelection` intact so recovery restores prior ticks; a 200 scan
+    // with silent projects keeps answering offers and ticks live, shows the quiet
+    // non-red notice, and retries calmly every 30s while visible.
     React.useEffect(() => {
       if (!active || !ready) return;
       let cancelled = false;
@@ -402,13 +410,16 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         try {
           const scanned = await modelsApi.scanMigration();
           if (cancelled) return;
-          if (scanHasSilentFolder(scanned)) {
-            setScanFailed(false);
-            setScanSilent(true);
-            return;
-          }
+          const hasSilent = scanHasSilentFolder(scanned);
+          const silentNames = scanSilentProjects(scanned);
           setScanFailed(false);
-          setScanSilent(false);
+          setScanSuppressed(false);
+          setScanSilent(hasSilent);
+          if (!hasSilent) {
+            setAppliedSilentProjects([]);
+          } else if (silentNames.length > 0) {
+            setAppliedSilentProjects((previous) => previous.filter((name) => silentNames.includes(name)));
+          }
           // Read outside the updater and written after it: an updater has to be pure,
           // and one that flips this on its first call answers its own question
           // differently on the second.
@@ -437,9 +448,15 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           seededSelectionRef.current = true;
         } catch (error) {
           if (cancelled) return;
-          if (isSilentFolderScanError(error) || scanSilentRef.current) {
-            // Once a folder has gone silent, preserve suppression and the 30s
-            // recovery cadence across transient errors until a whole scan succeeds.
+          if (isSilentFolderScanError(error)) {
+            // 409 means nothing could be read at all: suppress offers without
+            // discarding the last scan's ticks, and retry calmly every 30s.
+            setScanFailed(false);
+            setScanSuppressed(true);
+            setScanSilent(true);
+          } else if (scanSuppressedRef.current || scanSilentRef.current) {
+            // Preserve the current silent state (including 409 suppression if active)
+            // and the 30s recovery cadence across transient errors until a scan succeeds.
             setScanFailed(false);
             setScanSilent(true);
           } else {
@@ -460,9 +477,10 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
 
     // While a project folder is temporarily unreadable, re-scan calmly every 30s
     // while the page is open and in the foreground, so the quiet line clears by
-    // itself once the disk or folder answers again.
+    // itself once the disk or folder answers again and any recovered keys appear.
+    const needsSilentRetry = scanSilent || appliedSilentProjects.length > 0;
     React.useEffect(() => {
-      if (!active || !ready || !scanSilent) return;
+      if (!active || !ready || !needsSilentRetry) return;
       const SCAN_RETRY_INTERVAL_MS = 30_000;
       let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
       let hiddenSince: number | null = null;
@@ -511,7 +529,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         clearTimer();
         if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
       };
-    }, [active, ready, scanSilent]);
+    }, [active, ready, needsSilentRetry]);
 
     // ── Gateway ─────────────────────────────────────────────────────────────
 
@@ -825,7 +843,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing one, and this is the only button behind which an
     // install is still waiting to happen.
     const migrationAdmitted = writeAdmitted
-      && !scanSilent
+      && !scanSuppressed
       && setupCanAttemptInstall(capability, gatewayEnabled, effectiveRuntimeRead);
 
     const openAdd = React.useCallback((more: boolean, vendor: string | null) => {
@@ -1161,7 +1179,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       failed: supplyFailed,
       reading: sourceRead === 'reading',
     });
-    const showSilentScanNotice = scanSilent && sourceRead !== 'unreadable' && summary.kind !== 'error';
+    const showSilentScanNotice = (scanSilent || appliedSilentProjects.length > 0)
+      && sourceRead !== 'unreadable'
+      && summary.kind !== 'error';
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
@@ -1293,19 +1313,38 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
               )}
             </p>
             {showSilentScanNotice && (
-              <p className="setup-scan-notice" role="status" aria-live="polite">
-                <span>{t('onboarding.providers.scanSilentFolder')}</span>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="setup-summary-retry"
-                  disabled={manualScanBusy}
-                  onClick={retryScan}
-                >
-                  {t('common.retry')}
-                </Button>
-              </p>
+              appliedSilentProjects.length > 0 ? (
+                <SilentProjectsNotice
+                  inline
+                  projects={appliedSilentProjects}
+                  action={(
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="setup-summary-retry"
+                      disabled={manualScanBusy}
+                      onClick={retryScan}
+                    >
+                      {t('common.retry')}
+                    </Button>
+                  )}
+                />
+              ) : (
+                <p className="setup-scan-notice" role="status" aria-live="polite">
+                  <span>{t('onboarding.providers.scanSilentFolder')}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="setup-summary-retry"
+                    disabled={manualScanBusy}
+                    onClick={retryScan}
+                  >
+                    {t('common.retry')}
+                  </Button>
+                </p>
+              )
             )}
           </div>
         </div>
@@ -1377,7 +1416,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // as it always has.
             writable={migrationAdmitted}
             onChange={(next) => changeSelection(next.selectedBackends)}
-            onApplied={(applied) => {
+            onApplied={(applied, silentProjects = []) => {
               // `onApplied(0)` is a refresh trigger, not a receipt: the takeover reports
               // a rejected batch that way, and the only observable difference between a
               // batch that landed and one that did not is this number. The count moves
@@ -1391,6 +1430,10 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
               // not be able to revive those ids, and retrying them returns the same
               // error forever. Re-reading is what surfaces the reauthentication.
               setImportFailed(applied === 0);
+              if (applied > 0) {
+                setAppliedSilentProjects(silentProjects);
+                if (silentProjects.length > 0) setScanSilent(true);
+              }
               setFlowState((previous) => ({
                 ...previous,
                 importedCount: applied > 0 ? previous.importedCount + applied : previous.importedCount,

@@ -316,18 +316,23 @@ def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
         _accepted_input(recovery_engine, f"other-{i}", i, backend="claude", **ordinary)
     _accepted_input(recovery_engine, _SESSION, 100, **ordinary)
     _accepted_input(recovery_engine, "other-1", 101, **ordinary)
+    # Two adjacent matches followed by a gap of other backends. A strict
+    # owner seek would skip the second match at the input's exact key.
+    _accepted_input(recovery_engine, "other-10", 102, **ordinary)
     for analyzed in (False, True):
         if analyzed:
             with recovery_engine.begin() as conn:
                 conn.exec_driver_sql("ANALYZE")
-        assert agent._sessions_with_unconsumed_inputs() == sorted([_SESSION, "other-1"])
+        assert agent._sessions_with_unconsumed_inputs() == sorted([_SESSION, "other-1", "other-10"])
         plan = _recovery_query_plan(recovery_engine, agent._sessions_with_unconsumed_inputs)
         assert "SEARCH session_turns USING COVERING INDEX ix_session_turns_recovery_owner (backend=?)" in plan, plan
+        assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id>?)" in plan, plan
         assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id=?)" in plan, plan
         assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
 
 
-def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine):
+@pytest.mark.parametrize("spread", [False, True], ids=["one-owner", "many-owners"])
+def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine, spread):
     from storage.models import message_deliveries as deliveries, messages, session_turns
 
     ordinary = dict(author="user", source="user", message_type="user", text="pending")
@@ -338,12 +343,22 @@ def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine):
         turn, delivery, message = [dict(conn.execute(table.select()).mappings().one())
                                    for table in (session_turns, deliveries, messages)]
         _insert_session(conn, "claude")
+        # A single owner's long history and a long gap between owners with
+        # inputs must both be cheap. The latter defeats per-Session probing.
+        owners = [f"past-{i}" for i in range(80)] if spread else [_SESSION]
+        if spread:
+            for sid in owners:
+                _insert_session(conn, sid)
+        history = [(i, owners[i % len(owners)]) for i in range(1, 2000)]
         conn.execute(session_turns.insert(), [
-            dict(turn, id=f"t{i}", initial_delivery_id=f"d{i}", start_attempt_id=f"a{i}") for i in range(1, 2000)
+            dict(turn, id=f"t{i}", session_id=sid, initial_delivery_id=f"d{i}", start_attempt_id=f"a{i}")
+            for i, sid in history
         ])
-        conn.execute(messages.insert(), [dict(message, id=f"d{i}", context_seq=i + 1) for i in range(1, 2000)])
+        conn.execute(messages.insert(), [
+            dict(message, id=f"d{i}", session_id=sid, context_seq=i + 1) for i, sid in history
+        ])
         conn.execute(deliveries.insert(), [
-            dict(delivery, id=f"d{i}", message_id=f"d{i}", turn_id=f"t{i}") for i in range(1, 2000)
+            dict(delivery, id=f"d{i}", session_id=sid, message_id=f"d{i}", turn_id=f"t{i}") for i, sid in history
         ])
     for i in range(100):
         _accepted_input(recovery_engine, "claude", i, backend="claude", **ordinary)

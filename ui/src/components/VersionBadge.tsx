@@ -42,6 +42,7 @@ import {
   isProgramLayerOffered,
   keepCheckedOffer,
   normalizeVersion,
+  pythonRequirementFromUpgradeResult,
   relayAppOfferState,
   remoteRequestSettled,
   selfUpdateBlockFromUpgradeResult,
@@ -131,7 +132,8 @@ export const VersionBadge: React.FC<{
   const { t } = useTranslation();
   const api = useApi();
   const statusContext = React.useContext(StatusContext);
-  const { migrating: serviceMigrating } = useServiceReadiness();
+  const { state: serviceReadinessState, migrating: serviceMigrating } = useServiceReadiness();
+  const prevReadinessStateRef = React.useRef(serviceReadinessState);
   const serviceMigratingRef = React.useRef(serviceMigrating);
   const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
   const programReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
@@ -156,6 +158,10 @@ export const VersionBadge: React.FC<{
   const [versionRead, setVersionInfo] = React.useState<VersionInfo | null>(null);
   // A standalone Runtime's offer from the user's own check, which may be a silent release unprompted reads leave out.
   const [checkedOffer, setCheckedOffer] = React.useState<VersionInfo | null>(null);
+  const checkedOfferRef = React.useRef<VersionInfo | null>(null);
+  React.useEffect(() => {
+    checkedOfferRef.current = checkedOffer;
+  }, [checkedOffer]);
   const versionInfo = React.useMemo(
     () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
     [versionRead, checkedOffer],
@@ -191,6 +197,7 @@ export const VersionBadge: React.FC<{
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
   // The version an install was asked for, so its result never names a later offer.
   const [upgradeTarget, setUpgradeTarget] = React.useState<string | null>(null);
+  const upgradeTargetRef = React.useRef<string | null>(null);
   const [versionLoadFailed, setVersionLoadFailed] = React.useState(false);
   const [remoteRequesting, setRemoteRequesting] = React.useState(false);
   const [remoteRequestError, setRemoteRequestError] = React.useState<string | null>(null);
@@ -362,7 +369,25 @@ export const VersionBadge: React.FC<{
     });
     setUpgradeResult((previous) => {
       if (activeSelfUpdateBlock(info)) return null;
-      if (!previous || !('upgrade_result' in previous)) return previous;
+      if (!previous) return previous;
+      if (pythonRequirementFromUpgradeResult(previous)) {
+        const effective = keepCheckedOffer(info, checkedOfferRef.current);
+        const nextLatest = effective.latest ? normalizeVersion(effective.latest) : null;
+        const prevTarget = upgradeTargetRef.current ? normalizeVersion(upgradeTargetRef.current) : null;
+        const prevRunning = 'upgrade_result' in previous && previous.upgrade_result?.running_version
+          ? normalizeVersion(previous.upgrade_result.running_version)
+          : null;
+        if (
+          !effective.has_update
+          || !nextLatest
+          || (prevTarget !== null && nextLatest !== prevTarget)
+          || (prevRunning !== null && normalizeVersion(effective.current) !== prevRunning)
+        ) {
+          return null;
+        }
+        return previous;
+      }
+      if (!('upgrade_result' in previous)) return previous;
       const local = previous.upgrade_result;
       if (local?.state !== 'installed_restart_blocked') return previous;
       if (info.upgrade_result?.state === 'installed_and_running') return null;
@@ -596,7 +621,10 @@ export const VersionBadge: React.FC<{
       const checked = fresh && !nativeActions && standaloneManager
         ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
         : undefined;
-      if (checked) setCheckedOffer(checked);
+      if (checked) {
+        checkedOfferRef.current = checked;
+        setCheckedOffer(checked);
+      }
       const rereadVersion = fresh || Boolean(shellActions);
       const info = checked ?? await api.getVersion(rereadVersion ? { cache: false } : undefined);
       applyVersionRead(info);
@@ -762,6 +790,7 @@ export const VersionBadge: React.FC<{
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
+      upgradeTargetRef.current = target ?? null;
       setUpgradeTarget(target ?? null);
       let onItsWay = false;
       try {
@@ -820,6 +849,7 @@ export const VersionBadge: React.FC<{
               lastAnswerAt = Date.now();
               applyVersionRead(fresh);
               if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+                upgradeTargetRef.current = fresh.current;
                 setUpgradeTarget(fresh.current);
                 setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
                 reportNativePageReloadReason('upgrade_reload');
@@ -1109,9 +1139,45 @@ export const VersionBadge: React.FC<{
     if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
     void readBackgroundVersion();
   }, [isPopupOpen, managedObserver, programLayer, checking, remoteRequesting, programChanging, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
-  // Modest foreground poll for a desktop-managed host: discovers host installs and ready layers without a click.
+  const activePythonRequirement = standalone && !isSourceBuild ? pythonRequirementFromUpgradeResult(upgradeResult) : null;
+  const pythonGuidanceShown = Boolean(
+    isPopupOpen
+    && activePythonRequirement
+    && versionInfo?.has_update
+    && versionInfo.latest
+    && !activeBlock
+    && !versionInfo.install
+    && versionInfo.upgrade_result?.state !== 'installed_restart_blocked'
+    && (upgradeTarget === null || normalizeVersion(upgradeTarget) === normalizeVersion(versionInfo.latest))
+    && !upgrading
+    && !restarting
+    && !checking,
+  );
+  // Recover from an external restart (such as running the official installer with `--restart`
+  // in a terminal) only while the Python-requirement notice is actually displayed in the open
+  // panel, leaving every other page and closed panels untouched.
+  React.useEffect(() => {
+    const prev = prevReadinessStateRef.current;
+    prevReadinessStateRef.current = serviceReadinessState;
+    if (!pythonGuidanceShown) return;
+    if (prev !== 'ready' && serviceReadinessState === 'ready') {
+      if (prev === 'restarting' || prev === 'migrating' || prev === 'stopped') {
+        setUpgradeResult((previous) => (
+          pythonRequirementFromUpgradeResult(previous) ? null : previous
+        ));
+      }
+      void readBackgroundVersion();
+    }
+  }, [pythonGuidanceShown, serviceReadinessState, readBackgroundVersion]);
+  // Modest foreground poll for a desktop-managed host (discovers host installs and ready
+  // layers without a click, and keeps a recovery read going after a follow timeout), and
+  // for a standalone Runtime only while the Python-requirement notice is displayed in the
+  // open panel so a fast side-by-side external restart reconnects and reloads without
+  // manual refresh or focus change.
   useManagedIdlePoll(
-    (managedObserver || Boolean(programLayer)) && !followingInstall && !programChanging && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
+    (((managedObserver || Boolean(programLayer)) && !followingInstall && !programChanging && !trackingRemoteRequest && !remoteRequesting && !followedControlId)
+      || (pythonGuidanceShown && !serviceMigrating))
+      && !checking,
     readBackgroundVersion,
   );
 
@@ -1356,6 +1422,7 @@ export const VersionBadge: React.FC<{
             ok: upgradeResult.ok,
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+            pythonRequirement: activePythonRequirement,
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,

@@ -325,14 +325,16 @@ def put_away(conn, ids, now):
 
 
 def _unblock_stranger(conn, book, uid, candidates, now, *, is_owner: bool = True):
-    from core.mail_friends import require_may_lift_instance_block
+    from core.mail_friends import _entry, require_may_lift_instance_block
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
     require_may_lift_instance_block(conn, book.scope, peer, is_owner=is_owner)
     if whole := conn.scalar(select(friends.c.entry_id).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]).where(friends.c.blocked_at.is_not(None))):
         change(conn, book, "unblock", whole, is_owner=is_owner)  # That covers this address too. As its card says, he lets go both.
-    rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
+    # One address, while its whole Avibe is shut as well, as after 「不是我的」: only that one word goes. What it wrote stays where the other block holds it.
+    shut = "@" in (peer or "") and _entry(conn, book.scope, "blocked", peer.rpartition("@")[2])
+    rows = [] if shut else conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
     book.unblock_in(conn, uid, is_owner=is_owner)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
     keep_ours(conn, book.scope, {row.id for row in rows})

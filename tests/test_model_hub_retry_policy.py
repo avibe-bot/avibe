@@ -881,6 +881,35 @@ def test_messages_on_a_new_machine_wait_for_one_engine_however_long_the_net_is_a
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("taken_back", [True, False])
+def test_a_message_says_when_it_waits_for_an_engine_that_is_taken_back(tmp_path, at_once, taken_back):
+    """Seen on an installed service: for five minutes the page said only that the Agent was at work."""
+
+    async def run():
+        service, _clock, _attempts, ask = _new_machine(tmp_path, arrives_after=0)
+        service._engine_was_ready, service.adapter.withdrawn = True, asyncio.Event()
+        there, asked = asyncio.Event(), asyncio.Event()
+
+        async def ensure_installed(**_kwargs):
+            asked.set()
+            await there.wait()
+
+        service.adapter.ensure_installed = ensure_installed
+        if taken_back:
+            service.adapter.withdrawn.set()
+        seen = []
+        waiting = ask(seen)
+        await asked.wait()
+        await asyncio.sleep(0.1)
+        said = [(each["phase"], each["reason"], each["source_id"]) for each in seen]
+        assert said == ([("waiting", "engine_is_replaced", None)] if taken_back else [])
+        there.set()
+        assert (await waiting).source_id == "src_recovery01"
+        assert not taken_back or seen[1] is None
+
+    asyncio.run(run())
+
+
 def test_a_message_on_a_new_machine_says_when_the_disk_is_full_and_goes_on_once_there_is_room(tmp_path, at_once):
     """The line is down, then the engine is here and does not fit unpacked, then it is fetched once more and fits."""
 

@@ -2258,6 +2258,9 @@ final class AppModel: ObservableObject {
         }
         sessionCoordinator.leaveAccountSurface()
         route = .browser(runtime)
+        // Back in front: an instance that became not clean under the
+        // account's screen is opened anew now.
+        openPageAnewIfNotClean(account: runtime.account.id, instance: runtime.instance.id)
         return true
     }
 
@@ -2486,6 +2489,12 @@ final class AppModel: ObservableObject {
             runtimeLoadsLiveOnce != runtime,
             let origin = WebOrigin(url: runtime.instance.url)?.serialized
         else {
+            return false
+        }
+        guard pageSignIns.kept(
+            PageSignIns.name(account: runtime.account.id, instance: runtime.instance.id)
+        ) != PageSignIns.notClean else {
+            // Not clean (`cleanPage`): its stored copy is not shown.
             return false
         }
         let cache = RuntimePageCache(directory: RuntimePageCache.root
@@ -3358,6 +3367,10 @@ final class AppModel: ObservableObject {
     /// The cache as the runtime controller for `runtime` uses it: its page
     /// for this account and origin, and storing a new one while `runtime`
     /// is still the account's selected instance.
+    /// How often stored pages were removed for what they may hold
+    /// (`RuntimePageCacheAccess.epoch`).
+    private var pageCleanings = 0
+
     func runtimePageCacheAccess(for runtime: MobileRuntimeContext) -> RuntimePageCacheAccess? {
         guard let origin = WebOrigin(url: runtime.instance.url)?.serialized else {
             return nil
@@ -3370,6 +3383,13 @@ final class AppModel: ObservableObject {
             load: { [weak self] in
                 if let self, self.runtimeLoadsLiveOnce == runtime {
                     self.runtimeLoadsLiveOnce = nil
+                    return nil
+                }
+                if let self, self.pageSignIns.kept(
+                    PageSignIns.name(account: accountID, instance: runtime.instance.id)
+                ) == PageSignIns.notClean {
+                    // Not clean (`cleanPage`): the stored copy is not shown.
+                    cache.removePage(accountID: accountID, origin: origin)
                     return nil
                 }
                 guard let page = cache.page(accountID: accountID, origin: origin) else {
@@ -3391,7 +3411,8 @@ final class AppModel: ObservableObject {
             },
             remove: {
                 cache.removePage(accountID: accountID, origin: origin)
-            }
+            },
+            epoch: { [weak self] in self?.pageCleanings ?? 0 }
         )
     }
 
@@ -4237,6 +4258,10 @@ final class AppModel: ObservableObject {
         }
         renewSessionConfirmationIfDue()
         if let runtime = route.runtime {
+            // Back from the background the view of before lives on: an
+            // instance that is not clean is opened anew, without waiting
+            // for an answer.
+            openPageAnewIfNotClean(account: runtime.account.id, instance: runtime.instance.id)
             beginDirectOnlyBootstrap(for: runtime)
         } else {
             // An open still held on the loading screen: its rules look again.
@@ -4455,7 +4480,21 @@ final class AppModel: ObservableObject {
         }
         runtimeInitialLoadReason = (runtime, identity, resolvedLoadReason)
         guard let directPathController else {
-            route = .browser(runtime)
+            guard pageSignIns.isNotClean(
+                PageSignIns.name(account: runtime.account.id, instance: runtime.instance.id)
+            ) else {
+                route = .browser(runtime)
+                return true
+            }
+            // Not clean: its stores first, then the view.
+            route = .loading
+            Task { [weak self] in
+                await self?.removeWhatHoldsCodeIfNotClean(for: runtime, identity: identity)
+                guard let self, self.runtimeIdentity == identity, self.route == .loading else {
+                    return
+                }
+                self.route = .browser(runtime)
+            }
             return true
         }
         // The route is prepared whatever this device's path choice: a host
@@ -4481,6 +4520,9 @@ final class AppModel: ObservableObject {
                 && self.sessionCoordinator.keepsSelectedRuntime(runtime)
         }
         Task { [weak self] in
+            // The view of before is closed: an instance that is not clean
+            // has its stores cleaned before anything of it is loaded.
+            await self?.removeWhatHoldsCodeIfNotClean(for: runtime, identity: identity)
             await directPathController.prepareRoute(
                 for: runtime,
                 stillWanted: stillWanted
@@ -4682,6 +4724,142 @@ final class AppModel: ObservableObject {
         }
         return runtimeController.livePrimaryWebView
     }
+
+    // MARK: The page's stores are clean under one sign-in
+
+    /// Which sign-in the page's stores of each instance are clean under
+    /// (`PageSignIns`).
+    private lazy var pageSignIns = PageSignIns(defaults: defaults)
+    /// The removals of this process, and those WebKit has confirmed.
+    private var pageRemovals = 0
+    private var confirmedPageRemovals: Set<Int> = []
+    /// The opening anew that waits for a voice take to be written down.
+    private var pageOpeningWaits: Task<Void, Never>?
+
+    /// The public name named the sign-in of `selection`'s session
+    /// (`DirectIrohMemory.publicSignIn`).
+    func publicNameNamedSignIn(_ tag: String?, for selection: DirectIrohSelection) {
+        pageSignIns.named(tag, for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
+        openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// The public name asked for a sign-in (`DirectIrohMemory.signInAsked`).
+    func publicNameAskedSignIn(for selection: DirectIrohSelection) {
+        pageSignIns.asked(for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
+        openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// The public name said no for an endpoint a path of `selection` had
+    /// carried to (`DirectIrohMemory.notHome`). The path is closed already.
+    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
+        pageSignIns.no(for: PageSignIns.name(account: selection.accountID, instance: selection.instanceID))
+        openPageAnewIfNotClean(account: selection.accountID, instance: selection.instanceID)
+    }
+
+    /// The runtime whose page is in front, if it is that account's instance
+    /// on the store that is current. Another screen over the page (the
+    /// account's) is not the page in front.
+    private func runtimeInFront(account: String, instance: String) -> MobileRuntimeContext? {
+        guard
+            case .browser(let runtime) = route,
+            runtime.account.id == account, runtime.instance.id == instance,
+            runtime.websiteDataStoreID == websiteDataStore.identifier,
+            sessionCoordinator.keepsSelectedRuntime(runtime)
+        else {
+            return nil
+        }
+        return runtime
+    }
+
+    /// An instance that is not clean and whose page is in front is opened
+    /// anew, once: the open closes the view that is there, and removes what
+    /// can hold code before its first load
+    /// (`removeWhatHoldsCodeIfNotClean`). What he wrote stays: local storage
+    /// and databases are not touched, and the Web UI keeps a message half
+    /// written there. Not while a voice take is under way on the page, nor
+    /// in the ten seconds after one: the opening waits until the take is
+    /// written down. Not in front: its next open cleans it, or its return
+    /// to the front opens it anew.
+    private func openPageAnewIfNotClean(account: String, instance: String) {
+        let name = PageSignIns.name(account: account, instance: instance)
+        guard pageSignIns.isNotClean(name) else {
+            return
+        }
+        let runtime = runtimeInFront(account: account, instance: instance)
+        // Ten seconds more after a take has ended, and again if he speaks
+        // again within them: the page has no signal for "written down".
+        let taking = NativeHoldCapture.shared.tookWithin(seconds: 10)
+        guard pageSignIns.opensAnew(name, inFront: runtime != nil, taking: taking), let runtime else {
+            if runtime != nil, taking {
+                pageOpeningWaits?.cancel()
+                pageOpeningWaits = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else {
+                        return
+                    }
+                    self?.openPageAnewIfNotClean(account: account, instance: instance)
+                }
+            }
+            return
+        }
+        reopenRuntime(runtime, at: runtimeController?.instancePageURL)
+    }
+
+    /// Before the first load of every open, after the view of before has
+    /// been closed by that open: if the instance is not clean, everything in
+    /// its page's store that can hold code goes (the HTTP caches, fetch
+    /// caches, service workers), and the App's own stored copy of the page.
+    /// Clean again only when WebKit has confirmed the removal, within two
+    /// seconds, while no view of the instance was open. Otherwise the page
+    /// is opened all the same, the removal goes on, and the instance stays
+    /// not clean: the next open does this again.
+    private func removeWhatHoldsCodeIfNotClean(for runtime: MobileRuntimeContext, identity: Int) async {
+        let name = PageSignIns.name(account: runtime.account.id, instance: runtime.instance.id)
+        guard pageSignIns.isNotClean(name), runtime.websiteDataStoreID == websiteDataStore.identifier else {
+            return
+        }
+        // A capture that is under way is fenced, so that it cannot bring
+        // back the stored copy that is removed here.
+        pageCleanings += 1
+        let pages = runtimePageCacheAccess(for: runtime)
+        pages?.remove()
+        // The runtime's own store, taken before anything is waited for: an
+        // account change meanwhile may put another store in its place.
+        let store = websiteDataStore.dataStore
+        let stillOpen = await WebsiteDataStoreReleaseBarrier.waitForRelease(of: pendingRuntimeReleaseBarriers)
+        guard runtimeIdentity == identity, runtime.websiteDataStoreID == websiteDataStore.identifier else {
+            // No longer this open, or no longer this store: nothing is
+            // removed for it, and the instance stays not clean.
+            return
+        }
+        pageRemovals += 1
+        let removal = pageRemovals
+        Task { @MainActor [weak self] in
+            await store.removeData(ofTypes: AppModel.codeHoldingWebsiteData, modifiedSince: .distantPast)
+            self?.confirmedPageRemovals.insert(removal)
+        }
+        var looks = 0
+        while !confirmedPageRemovals.contains(removal), looks < 40 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            looks += 1
+        }
+        pageCleanings += 1
+        pages?.remove()
+        guard confirmedPageRemovals.contains(removal), stillOpen.isEmpty, runtimeIdentity == identity else {
+            return
+        }
+        pageSignIns.cleaned(name)
+    }
+
+    /// The kinds of website data that can hold code or answers of the
+    /// instance's origin; never the page's own storage.
+    static let codeHoldingWebsiteData: Set<String> = [
+        WKWebsiteDataTypeDiskCache,
+        WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeFetchCache,
+        WKWebsiteDataTypeOfflineWebApplicationCache,
+        WKWebsiteDataTypeServiceWorkerRegistrations,
+    ]
 
     /// Whether the shell's own reload of `runtime` (Retry) may be offered
     /// now. Synchronous and without side effects, for the view: only when

@@ -65,7 +65,7 @@ from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
-from core.read_attribution import requested_read_stats, track_read_op
+from core.read_attribution import count_logical, requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
@@ -104,7 +104,7 @@ from modules.agents.catalog import (
 from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
-from vibe import declared_proxy, local_origin, ui_network_access
+from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
@@ -1878,14 +1878,17 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
                 pass
         if client is None:
             client = "web"
+    page_fields = request.headers.getlist("x-avibe-page") if request.path.startswith("/api/") else None
     direct_path_use.counts.note(
         session_key,
         direct=direct,
         owner=owner,
         client=client,
-        page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
-              if request.path.startswith("/api/") else None),
+        page=direct_path_use.page_sample(page_fields) if page_fields is not None else None,
     )
+    first = direct_path_use.page_first(page_fields) if page_fields is not None else None
+    if first is not None:
+        direct_path_use.log_page_first(first)
 
 
 def _resolved_remote_session_payload(config: V2Config) -> dict[str, Any] | None:
@@ -1920,6 +1923,7 @@ _REMOTE_ACCESS_STATUS_PUBLIC_FIELDS = (
     "paired",
     "running",
     "pid_state",
+    "connector_presence",
     "transport_protocol",
     "settings",
     "direct",
@@ -4466,8 +4470,8 @@ class _SetupNetworkMiddleware:
             )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
-            # The signed route handles its own role, expiry and revocation.
-            await self.app(scope, receive, send)
+            # The route checks personal authority; the binding owns the connection.
+            await binding_cut.serve(self.app, scope, receive, send)
             return
         if state is not BindingState.UNAVAILABLE and _websocket_is_trusted_docker_loopback_request(conn):
             await self.app(scope, receive, send)
@@ -4635,6 +4639,9 @@ class _DirectIngressLiveHostMiddleware:
                 )
                 await response(scope, receive, send)
                 return
+            # Denial also stops the transport. No traffic while it winds down.
+            await binding_cut.serve(self.app, scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 
@@ -6435,7 +6442,6 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-_WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 _DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
@@ -6616,34 +6622,9 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
-
-
-@app.get(_WHITEBOARD_SETTING, include_in_schema=False)
-@app.put(_WHITEBOARD_SETTING, include_in_schema=False)
-async def session_whiteboard_setting(starlette_request: FastAPIRequest):
-    async def handler():
-        from core.handlers.request_preview import preview_caller
-        from storage import session_digest
-        from vibe import internal_client
-
-        authority = getattr(g, "authorization_context", None)
-        if not manages(authority):
-            return jsonify({"ok": False, "code": "not_owner"}), 403
-        if request.method == "PUT":
-            try:
-                result = await internal_client.session_digest({'authority': preview_caller(authority), 'settings': request.json})
-            except Exception as exc:
-                logger.warning('Session whiteboard unavailable: %s', type(exc).__name__)
-                return _editor_refusal('unavailable')
-            code = result.get('code')
-            return jsonify(result), 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(code, 503)
-        data = await _session_db(lambda: _projects_engine().connect(), session_digest.settings)
-        return jsonify(data)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_EDIT_SETTING, include_in_schema=False)
@@ -10207,6 +10188,7 @@ def direct_rendezvous():
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
     rendezvous_state.log_dial_faults(payload.get("dial_faults"))
+    rendezvous_state.log_memory_returns(payload.get("memory_returns"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -10225,22 +10207,7 @@ def direct_rendezvous():
     return response
 
 
-# Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
-# unauthenticated routes, the whole process answers this many a minute.
-_DIRECT_CONFIRM_MAX_PER_WINDOW = 600
-_direct_confirm_window = [0.0, 0]
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
-
-
-def _direct_confirm_limited() -> bool:
-    if _auth_rate_limited():
-        return True
-    now = time.monotonic()
-    with _auth_ratelimit_lock:
-        if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
-            _direct_confirm_window[:] = [now, 0]
-        _direct_confirm_window[1] += 1
-        return _direct_confirm_window[1] > _DIRECT_CONFIRM_MAX_PER_WINDOW
 
 
 @app.route("/api/direct/confirm", methods=["GET"])
@@ -10262,8 +10229,12 @@ def direct_confirm():
         # Never on the direct ingress: there an instance would confirm itself
         # to the very connection that was dialled from memory.
         return jsonify({"ok": False, "error": "not_found"}), 404
-    # Before any work: anybody may ask, so a flood costs a counter and no more.
-    if _direct_confirm_limited():
+    # Anybody may ask. Each address has the small budget of the unauthenticated
+    # routes, before any work; there is none for the whole process, which
+    # those who ask wrongly could use up and so keep a yes or a no from the
+    # one it is for. An answer costs the pairing fields from their cached
+    # snapshot and one hash.
+    if _auth_rate_limited():
         return _auth_rate_limit_response()
     # The pairing fields from their cached snapshot: no copy of the whole configuration.
     config = _load_remote_access_config(network_only=True)
@@ -11436,10 +11407,15 @@ def _owner_proxy_fields():
 
 
 def _device_owner_fields():
-    from vibe import binding_unbind
+    from vibe import binding_unbind, personal_claims
     fields = _owner_proxy_fields()
-    state = binding_unbind.device_state(_load_remote_access_config())
-    return {**fields, 'unbind': state} if state is not None else fields
+    config = _load_remote_access_config()
+    state = binding_unbind.device_state(config)
+    if state is not None:
+        fields = {**fields, 'unbind': state}
+    if personal_claims.tunnel_renewed_elsewhere(config):
+        fields = {**fields, 'tunnel_renewed_elsewhere': True}
+    return fields
 
 
 @app.route('/api/devices', methods=['GET'])
@@ -12022,6 +11998,7 @@ def _tell_devices_waiting() -> None:
 
 
 def _somebody_waits() -> bool:
+    """Whether a page that connects is told to ask. Not readable just now counts as yes: that costs one question, a no would lose the card."""
     from sqlalchemy.exc import SQLAlchemyError
     from storage import device_guard
     from storage.db import get_cached_sqlite_engine
@@ -12034,7 +12011,8 @@ def _somebody_waits() -> bool:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             return bool(device_guard.waiting(conn, remote_access.device_binding(config), None, int(time.time())))
     except (OSError, RuntimeError, SQLAlchemyError):
-        return False
+        logger.warning('could not read who waits', exc_info=True)
+        return True
 
 
 def _waiting_row(row, viewer, owner, owner_email):
@@ -12117,7 +12095,7 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from storage import device_guard
+    from storage import device_guard, device_health_registry
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe.remote_allow import remembered
@@ -12130,7 +12108,7 @@ def devices_guard():
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
     config = _load_remote_access_config()
-    named, known = remembered(config) if config and not viewer[3] else None, None
+    named, known, pending = remembered(config) if config and not viewer[3] else None, None, []
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
@@ -12142,7 +12120,8 @@ def devices_guard():
             owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
         else:
-            device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+            pending = device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+    device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     _tell_devices_waiting()
     return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {})})
 
@@ -14258,17 +14237,19 @@ def _session_runtime_projection(
         "pending_activity_output_count": pending_output_count,
         "connection": raw_connection,
     }
+    if not shared_bot and foreground == "running" and isinstance(payload.get("leftover_since"), str):
+        projection["leftover_since"] = payload["leftover_since"]
     backend = str(payload.get("backend") or "").strip()
     if backend:
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_MISSING
+        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED, ENGINE_MISSING
 
         # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
         # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM} else None}
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM, ENGINE_IS_REPLACED} else None}
             for wait in waits if isinstance(wait, dict)
         ]
     return projection
@@ -15958,6 +15939,27 @@ async def _letter_file_response(token: str):
     if response is None:
         response = jsonify({"error": "not_found"}), 404
     return response
+
+
+@app.get("/api/mail/face", include_in_schema=False)
+async def contact_face(starlette_request: FastAPIRequest):
+    """The picture of a partner on another Avibe, as this one has drawn it anew. Each has an address of its own, so it never changes under it."""
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mail_friends import request_friends
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_person, context)
+            found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "face", dict(starlette_request.query_params))
+        except InstanceAuthorizationError:
+            found = {}
+        if "png" not in found:
+            return jsonify({"error": "not_found"}), 404
+        return FastAPIResponse(base64.b64decode(found["png"]), media_type="image/png", headers={
+            "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 def _serve_letter_file(path: str):
@@ -19095,6 +19097,8 @@ def inbox_list():
                 authorization_context=getattr(g, "authorization_context", None),
                 resolve_mentions=True,
             )
+        mode = "targeted" if only_session else "counts_only" if counts_only else "feed"
+        count_logical("ui_inbox_list", **{mode: 1})
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
@@ -20004,14 +20008,20 @@ def _show_page_recovery_response(
     return response
 
 
+def _is_show_page_root_data_segment(segment: str) -> bool:
+    return segment.lower() == "data" if sys.platform in {"darwin", "win32"} else segment == "data"
+
+
 def _show_page_file_response(root: Path, asset_path: str):
     relative = (asset_path or "").strip("/")
     if not relative:
         relative = "index.html"
     decoded = _decode_show_page_asset_path(relative)
     segments = [segment for segment in decoded.split("/") if segment]
-    if _is_show_page_dot_path(decoded) or any(
-        _is_show_runtime_sensitive_file_segment(segment) for segment in segments
+    if (
+        _is_show_page_dot_path(decoded)
+        or any(_is_show_runtime_sensitive_file_segment(segment) for segment in segments)
+        or (segments and _is_show_page_root_data_segment(segments[0]))
     ):
         return _show_page_file_not_found_response()
     from core.mobile_storage_boundary import is_mobile_private_path
@@ -20022,6 +20032,9 @@ def _show_page_file_response(root: Path, asset_path: str):
     candidate = raw_candidate.resolve()
     root_resolved = root.resolve()
     if candidate != root_resolved and root_resolved not in candidate.parents:
+        return _show_page_file_not_found_response()
+    resolved_parts = candidate.relative_to(root_resolved).parts
+    if resolved_parts and _is_show_page_root_data_segment(resolved_parts[0]):
         return _show_page_file_not_found_response()
     try:
         file_stat = candidate.stat()

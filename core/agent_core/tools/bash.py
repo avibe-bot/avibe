@@ -42,6 +42,7 @@ from core.agent_core.tools.base import (
     ToolSpec,
 )
 from core.agent_core.tools.jobs import (
+    DID_NOT_START,
     STOP_ABORTED,
     STOP_KILLED,
     STOP_TIMEOUT,
@@ -49,7 +50,9 @@ from core.agent_core.tools.jobs import (
     JobHandOverUnavailable,
     JobStartError,
     LocalJobHost,
+    resource_stop,
 )
+from core.agent_core.tools.job_limit_copy import limit_line
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.paths import folder_error, os_reason
 from core.folder_health import FolderTimeout, command_silence, read_folder
@@ -69,6 +72,10 @@ NEVER_RAN = {"never_ran": True}
 NEVER_SAID = "If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."
 SAY_IT_ALONE = ("If any of it was to answer the user, send those words again, alone in one command, in single quotes or a quoted here-document: "
                 "then they are shown, even if that does not start either.")
+#: From the third one in a row: GPT-6.3 tried 46 to 69 commands before it took the write tool, and somebody sat there and waited
+#: (2026-12-31). With it 3, and in the next Turn it tried one again. Only behind these: where a reason is named it can be one
+#: that holds for files too.
+NONE_STARTS = "No command starts on this machine now; reading and writing files still works."
 _PERSON_GRACE_S = 5.0
 _MOVED_ASIDE = (
     'Someone wrote to you, so this command was moved aside. It is still running, now as Watch {watch_id}; '
@@ -167,18 +174,29 @@ ABORTED_LINE = "Stopped by the user; the command was terminated."
 
 KILLED_LINE = "Command was killed before it finished"
 WRAPPER_ERROR_LINE = "Command ended because the job wrapper running it failed"
+_NOBODY_KNOWS_WHY = (DID_NOT_START, WRAPPER_ERROR_LINE)
 # A reason another owner records (``vibe stop``, a Watch) is named as recorded, if it reads as a name: the
 # job's directory is one its command can write to.
 _RECORDED_REASON = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
-def _stopped_line(reason: Optional[str], timeout_s: Optional[float]) -> Optional[str]:
+async def _job_stop_line(jobs: JobHost, job_id: str, timeout_s: Optional[float]) -> Optional[str]:
+    reason = await asyncio.to_thread(jobs.stop_reason, job_id)
+    uncertain = False
+    if resource_stop(reason):
+        uncertain = not isinstance(jobs, LocalJobHost) or await asyncio.to_thread(jobs.unconfirmed_stop, job_id, reason)
+    return _stopped_line(reason, timeout_s, uncertain=uncertain)
+
+
+def _stopped_line(reason: Optional[str], timeout_s: Optional[float], *, uncertain: bool = False) -> Optional[str]:
     """The status line for a job someone stopped, from the reason recorded when it was stopped.
 
     Every recorded reason has one (``recovery.md`` T2); ``None`` means no stop was recorded.
     """
     if not reason:
         return None
+    if breach := resource_stop(reason):
+        return limit_line(*breach, uncertain=uncertain)
     if reason == STOP_TIMEOUT:
         return _timed_out_line(timeout_s) if timeout_s is not None else "Command timed out"
     if reason == STOP_ABORTED:
@@ -238,7 +256,7 @@ async def recovered_result(
         return await final_result(output, status)
     if status.state != "gone":
         return None
-    line = _stopped_line(jobs.stop_reason(job_id), jobs.meta(job_id).get("timeout_s"))
+    line = await _job_stop_line(jobs, job_id, (await asyncio.to_thread(jobs.meta, job_id)).get("timeout_s"))
     if line:
         return await stopped_result(output, line)
     if jobs.started(job_id):
@@ -344,6 +362,8 @@ class BashTool:
         shell = shell or default_shell()
         self._jobs = jobs
         self._window_s = foreground_window_s
+        #: In a row, since the last one that ran. Each Turn has its own tools.
+        self._never_started = 0
         self._spec = ToolSpec(
             name="powershell" if shell.powershell else "bash",
             description=bash_description(foreground_window_s, shell),
@@ -356,13 +376,22 @@ class BashTool:
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         result = await self._execute(arguments, ctx)
+        if not result.details.get("never_ran"):
+            if result.details:  # Else it was not even tried: a wrong argument, a Stop.
+                self._never_started = 0
+            return result
+        lines = []
+        if result.content[-1].text.endswith(_NOBODY_KNOWS_WHY):
+            self._never_started += 1
+            if self._never_started >= 3:
+                lines.append(NONE_STARTS)
         token, command = ctx.env.get("AVIBE_SPEECH_CALL") or "", str(arguments.get("command"))
         # Where the token is for rooms alone, the user reads the final message (``core.speech_route.ROOMS_ONLY``).
-        if not result.details.get("never_ran") or not token or token.startswith("rooms:") or not sends(command):
-            return result
-        # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
-        said = said_in(command)
-        return replace(result, content=(*result.content, TextBlock(NEVER_SAID if said and said[-1][0] else SAY_IT_ALONE)))
+        if token and not token.startswith("rooms:") and sends(command):
+            # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
+            said = said_in(command)
+            lines.append(NEVER_SAID if said and said[-1][0] else SAY_IT_ALONE)
+        return replace(result, content=(*result.content, *map(TextBlock, lines)))
 
     async def _execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         try:
@@ -445,7 +474,7 @@ class BashTool:
                 release_shell(ctx.env)
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
-                line = _stopped_line(self._jobs.stop_reason(job_id), timeout)
+                line = await _job_stop_line(self._jobs, job_id, timeout)
                 if line:
                     return await stopped_result(output, line)
             if status is not None and status.state != "running":

@@ -393,8 +393,9 @@ asset-complete publication gates remain mandatory.
   stays on screen until the next check, a newer announced offer, a channel
   change, or a version change, and Update installs exactly the version shown.
 - The marker also silences the desktop app: its automatic checks (the startup
-  check and the auto-update tick) skip a silent release, so they neither offer
-  nor install it, while still finding any newer announced release. An explicit
+  check, the auto-update tick, and the hourly look while automatic updates are
+  off, which only offers) skip a silent release, so they neither offer nor
+  install it, while still finding any newer announced release. An explicit
   check, a channel switch, or a remote check still finds and offers it, and a
   remote install request that names it installs it. The shell reads the
   marker from the mirror index's `update_notification` field, or from the
@@ -431,6 +432,12 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   blobs with the raw GitHub URLs at the verified candidate SHA as stand-ins
   for the two public URLs. Neither the rehearsal nor RC publication reads or
   moves `install-stable`.
+- **Before raising `requires-python`:** The public stable installer at
+  `https://avibe.bot/install.sh` must already support `--restart` from a
+  previous stable release before publishing a release that raises
+  `requires-python`. Verify the published script and receipt against the
+  current `install-stable` pointer before raising the floor; never move
+  `install-stable` for an RC.
 - **PyPI:** In GitHub Settings → Environments and the two PyPI projects'
   publishing settings, verify the `pypi` (`avibe-os`) and `pypi-vibe-remote`
   (`vibe-remote`) trusted publishers match this repo, `publish.yml`, and their
@@ -803,6 +810,21 @@ published wheel, compares every byte, and accepts it only beside a newer release
 target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
 they may, so nobody moves to the older one by himself.
 
+Every published list has its withdrawal ready as a draft PR: the next sequence, the newest engine in `revoked`, the older
+one left in `releases`. Make it anew whenever the list changes. To take the engine back it is merged as it is, without a
+new head; `issued_at` is only a record. An Avibe that is running reads the list every 4 to 6 minutes (3.3.0 and older: every
+12 to 18), lets answers finish for at most 5 minutes, and fetches the older engine if it did not bring it along.
+
+To stop offering an engine without taking it back, leave it out of `releases` and record it in `unlisted`, beside `payload`:
+`{"<asset_release_tag>": {"min_avibe_version": "...", "manifest_sha256": "..."}}`. Who has it keeps it, nobody else fetches
+it, and it can be withdrawn or listed again later. The record stays until then. Never raise the minimum of an engine that was
+listed, not even when it returns: every client that knows it refuses the whole list (`release_mutated`) and learns of no
+withdrawal either.
+
+A new engine is offered only to Avibe 3.3.1 and later (`FETCHES_BESIDE`; the preflight refuses a lower minimum). Older ones
+hold up every new message while they fetch one: 47 seconds at 10 Mbit/s, and about six minutes again and again where a
+download stands still. Only the way back of a withdrawal may reach them.
+
 One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
 the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
 therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.
@@ -823,8 +845,9 @@ at both download sources; a withdrawn archive need not be available. The asset g
 backs up the packaged engine and current installable releases, not retired non-bundled
 archives. Offline clients learn of a withdrawal when they next receive the index.
 
-The master workflow checks installable bytes before signing. The signer and writer run
-on separate hosted runners. Only the signer can use the channel signing key; only the
+The master workflow checks installable bytes before signing. Other merges may land while it
+waits for the signature: signer and writer stop only if `master` has another list, trust root
+or publishing code (`RESTS_ON`) by then. The signer and writer run on separate hosted runners. Only the signer can use the channel signing key; only the
 writer upload step gets mirror credentials. The writer authenticates the origin, rejects
 stale or conflicting payloads, and replaces the object only if its ETag still matches
 (or the object is absent). An identical payload only needs readback, never another PUT.

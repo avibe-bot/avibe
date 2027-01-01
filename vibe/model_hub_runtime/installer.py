@@ -452,6 +452,18 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             return "newer_engine_runs"
         return "ready" if fetcher._resolve_manifest_archive(archive) else str(fetcher._install_reason)
 
+    def fetch_listed_archive(self, raw: bytes) -> str:
+        """Put the archive of an engine from the list on the disk, beside the installer of the running service."""
+        fetcher = _EngineFetcher(runtime_dir=self.runtime_dir, offline=self.offline, raw=raw)
+        fetcher.PARTIAL = "listed-engine.tmp"
+        manifest = fetcher._load_manifest(allow_network=False)
+        archive = fetcher._manifest_archive_for_platform(manifest) if manifest else None
+        if manifest is None or archive is None:
+            return fetcher._install_reason or "engine_manifest_invalid"
+        if self._existing_bundled_install(manifest, archive) is not None:
+            return "installed"
+        return "ready" if fetcher._resolve_manifest_archive(archive) else str(fetcher._install_reason)
+
     def _current_install_dir(self, versions_dir: Path) -> Path | None:
         if not self.lifecycle_enabled:
             return super()._current_install_dir(versions_dir)

@@ -47,20 +47,21 @@ export function NewDeviceWaitPage() {
         });
         if (over) return;
         setOffline(false);
+        const record = recordFromWire(body.device);
+        if (record && (body.state === 'waiting' || body.state === 'in' || body.state === 'refused' || body.state === 'expired')) {
+          setStand({
+            state: body.state, known: body.known === true, invited: body.invited === true, until: typeof body.until === 'number' ? new Date(body.until * 1000).toISOString() : undefined,
+            device: { name: String(body.device?.name || unnamed), kind: deviceKindFromWire(body.device?.kind), account: '', record },
+          });
+          if (body.state === 'refused' || body.state === 'expired') return;
+        }
         // Confirmed: through the ordinary door. Nothing asked for here: that door says who may come in.
+        // It takes seconds, and this page stands until the next one is there.
         if (body.state === 'in' || body.state === 'none') {
           over = true;
           if (leaving.current) setLeft(true);
           else signIn();
           return;
-        }
-        const record = recordFromWire(body.device);
-        if (record && (body.state === 'waiting' || body.state === 'refused' || body.state === 'expired')) {
-          setStand({
-            state: body.state, known: body.known === true, invited: body.invited === true, until: typeof body.until === 'number' ? new Date(body.until * 1000).toISOString() : undefined,
-            device: { name: String(body.device?.name || unnamed), kind: deviceKindFromWire(body.device?.kind), account: '', record },
-          });
-          if (body.state !== 'waiting') return;
         }
       } catch {
         if (over) return;

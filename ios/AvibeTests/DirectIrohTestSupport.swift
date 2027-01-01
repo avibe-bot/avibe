@@ -725,17 +725,25 @@ enum DirectIrohFixtures {
             ["kind": "lan", "address": "192.168.1.20:51234"],
             ["kind": "lan", "address": "[fd12::1]:51234"],
         ],
-        relay: [String: String]? = nil
+        relay: [String: String]? = nil,
+        lasting: Bool = false,
+        signIn: String? = nil
     ) -> Data {
         let endpointObject: [String: Any] = [
             "id": endpoint.hex,
             "addresses": addresses,
             "relay": relay.map { $0 as Any } ?? NSNull(),
         ]
-        let clientObject: [String: Any] = [
+        var clientObject: [String: Any] = [
             "endpoint_id": client.hex,
             "admitted_until": 1_800_000_300,
         ]
+        if lasting {
+            clientObject["lasting"] = true
+        }
+        if let signIn {
+            clientObject["sign_in"] = signIn
+        }
         let object: [String: Any] = [
             "version": 1,
             "status": "ready",

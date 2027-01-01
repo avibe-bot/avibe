@@ -258,6 +258,38 @@ describe("a standalone Runtime's own report of an install", () => {
     expect(modelFromRuntime({ ...runtime(null), auto_update_status: paused }, { ...idleOn, result: { ok: false, target: '3.2.8rc4' } }).status)
       .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
   });
+
+  it('maps pythonRequirement instead of generic install failure and clears stale state when the target or running version changes', () => {
+    const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
+    const requirement = { current: '3.10', minimum: '3.12', installer: 'posix' as const };
+    const result = { ok: false, target: '3.2.8-rc.4', outcome: failed, pythonRequirement: requirement };
+
+    // Matches the offered target across PEP 440 / SemVer normalization.
+    expect(modelFromRuntime(runtime(null), { ...idle, result }).status)
+      .toEqual({ kind: 'python-version-required', requirement });
+
+    // Yields to checking instead of flashing generic install failure.
+    expect(modelFromRuntime(runtime(null), { ...idle, checking: true, result }).status)
+      .toEqual({ kind: 'checking' });
+
+    // Target change clears the stale requirement cleanly back to available (never falling back to generic Retry).
+    expect(modelFromRuntime({ ...runtime(null), latest: '3.2.9' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.9' });
+
+    // Becoming up to date clears the stale requirement cleanly back to current.
+    expect(modelFromRuntime(
+      { current: '3.2.8rc4', latest: '3.2.8rc4', has_update: false, error: null, install: null },
+      { ...idle, result },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+
+    // Running version changing clears the stale requirement back to available for the new runtime.
+    expect(modelFromRuntime({ ...runtime(null), current: '3.2.8rc3' }, { ...idle, result }).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+
+    // Absent/null pythonRequirement keeps the unchanged generic install failure with Retry.
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.8rc4', outcome: failed, pythonRequirement: null } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+  });
 });
 
 describe('a host-started install on a desktop-managed host', () => {

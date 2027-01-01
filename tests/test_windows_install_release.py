@@ -409,6 +409,223 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     )
 
 
+@pytest.fixture(scope="module")
+def _windows_generation_fixture(tmp_path_factory):
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell is required")
+    # Skipped in the dependency-free --no-project CI job; runs in the full Windows test job.
+    try:
+        import vibe.runtime  # noqa: F401
+    except ImportError:
+        pytest.skip("vibe.runtime dependencies are required to exercise real verified_service_running")
+
+    import site
+
+    gen_root = tmp_path_factory.mktemp("win-gen") / "gen-test"
+    gen_bin = gen_root / "bin"
+    gen_venv = gen_root / "uv" / "tools" / "avibe-os"
+    gen_bin.mkdir(parents=True)
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages", str(gen_venv)],
+        check=True,
+    )
+    site_packages = gen_venv / "Lib" / "site-packages"
+    (site_packages / "_avibe_test_desktop_hook.py").write_text(
+        "import os\n"
+        "if os.environ.get('VIBE_TEST_DESKTOP_REFUSE') == '1':\n"
+        "    import vibe.restart_supervisor as _rs\n"
+        "    def _refuse(launcher=None):\n"
+        "        log = os.environ.get('TEST_DESKTOP_PLAN_LOG')\n"
+        "        if log:\n"
+        "            with open(log, 'a', encoding='utf-8') as fh:\n"
+        "                fh.write(str(launcher) + '\\n')\n"
+        "        return None, 'desktop refused'\n"
+        "    _rs.desktop_restart_plan = _refuse\n",
+        encoding="utf-8",
+    )
+    pth_lines = [str(ROOT), *site.getsitepackages(), "import _avibe_test_desktop_hook"]
+    (site_packages / "avibe_repo.pth").write_text("\n".join(pth_lines) + "\n", encoding="utf-8")
+
+    gen_python = gen_venv / "Scripts" / "python.exe"
+    # Prove the staged venv's python.exe -I -B can actually import both interfaces
+    # so negative cases below can never pass by accidental import failure.
+    probe = subprocess.run(
+        [
+            str(gen_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "from vibe.runtime import verified_service_running; "
+                "from vibe.restart_supervisor import desktop_restart_plan; "
+                "assert callable(verified_service_running) and callable(desktop_restart_plan)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+
+    candidate = gen_bin / "vibe.exe"
+    candidate.write_bytes(b"candidate launcher bytes")
+    return candidate
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "running",
+        "running-old-path",
+        "running-path-not-persisted",
+        "running-custom-home",
+        "fresh",
+        "stale-lock",
+        "starting-phase",
+        "other-home",
+        "switched-launcher",
+        "desktop-refused",
+    ],
+)
+def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windows_generation_fixture):
+    if shell is None or os.name != "nt":
+        pytest.skip("Windows PowerShell is required")
+    import msvcrt
+
+    home = tmp_path / "home"
+    home.mkdir()
+    custom = case == "running-custom-home"
+    runtime_home = home / ("chosen ' $x" if custom else ".avibe")
+    runtime_home.mkdir()
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    desktop_plan_log = tmp_path / "desktop-plan.log"
+
+    candidate = _windows_generation_fixture
+    stable_bin = home / ("tools ' $x" if custom else ".local") / "bin"
+    stable_bin.mkdir(parents=True)
+    stable_launcher = stable_bin / "vibe.exe"
+    if case == "switched-launcher":
+        stable_launcher.write_bytes(b"unrelated launcher bytes")
+    else:
+        stable_launcher.write_bytes(b"candidate launcher bytes")
+
+    running_cases = {"running", "running-old-path", "running-path-not-persisted", "running-custom-home"}
+    original_bin = stable_bin
+    if case == "running-old-path":
+        original_bin = home / "old"
+        original_bin.mkdir()
+        (original_bin / "vibe.exe").write_bytes(b"old launcher")
+    lock_fh = None
+    locked = False
+    try:
+        if case in running_cases | {"starting-phase", "other-home", "switched-launcher", "desktop-refused"}:
+            (runtime_home / "runtime").mkdir(parents=True, exist_ok=True)
+            phase = "starting" if case == "starting-phase" else "running"
+            lock_fh = (runtime_home / "runtime" / "service.lock").open("a+", encoding="utf-8")
+            lock_fh.seek(0)
+            lock_fh.truncate()
+            lock_fh.write(json.dumps({"pid": os.getpid(), "phase": phase}))
+            lock_fh.flush()
+            os.lseek(lock_fh.fileno(), 1 << 30, os.SEEK_SET)
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+            locked = True
+        elif case == "stale-lock":
+            (runtime_home / "runtime").mkdir(parents=True, exist_ok=True)
+            (runtime_home / "runtime" / "service.lock").write_text(
+                json.dumps({"pid": 999999, "phase": "running"}),
+                encoding="utf-8",
+            )
+
+        source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+        script = tmp_path / "restart-prompt-test.ps1"
+        script.write_text(
+            source + r'''
+$script:ActivatedCandidate = $env:TEST_CANDIDATE
+$script:ActivatedLauncher = $env:TEST_LAUNCHER
+if ($env:TEST_PATH_NOT_PERSISTED -eq '1') { $script:InstalledVibeCommand = $script:ActivatedLauncher }
+# Installation changes this process's PATH, not the caller's.
+$env:Path = (Split-Path -Parent $script:ActivatedLauncher) + ";" + $env:Path
+Write-NextSteps
+exit 0
+''',
+            encoding="utf-8-sig",
+        )
+
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        env.update(
+            USERPROFILE=str(home),
+            HOME=str(home),
+            TEST_CANDIDATE=str(candidate),
+            TEST_LAUNCHER=str(stable_launcher),
+            TEST_PATH_NOT_PERSISTED="1" if case == "running-path-not-persisted" else "0",
+            TEST_DESKTOP_PLAN_LOG=str(desktop_plan_log),
+            PYTHONPATH=str(tmp_path / "ignored-pythonpath"),
+            VIRTUAL_ENV=r"C:\should\be\cleared",
+        )
+        env["PATH"] = str(original_bin) + os.pathsep + env.get("PATH", "")
+        env.pop("AVIBE_DESKTOP_MANAGED_RUNTIME", None)
+        env.pop("PYTHONHOME", None)
+        env.pop("VIBE_TEST_DESKTOP_REFUSE", None)
+        if case == "desktop-refused":
+            env["VIBE_TEST_DESKTOP_REFUSE"] = "1"
+        if custom:
+            env["AVIBE_HOME"] = str(runtime_home.relative_to(tmp_path))
+        elif case == "other-home":
+            env["AVIBE_HOME"] = str(other_home)
+        else:
+            env.pop("AVIBE_HOME", None)
+
+        result = subprocess.run(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            env=env,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    finally:
+        if lock_fh is not None:
+            if locked:
+                os.lseek(lock_fh.fileno(), 1 << 30, os.SEEK_SET)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+            lock_fh.close()
+
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, combined
+    # PowerShell 5.1 wraps long Write-Warning lines at console width; normalize whitespace.
+    normalized = " ".join(combined.split())
+    command = "'vibe restart'"
+    if case in {"running-old-path", "running-path-not-persisted"} or custom:
+        launcher = str(stable_launcher).replace("'", "''")
+        command = f"& '{launcher}' restart"
+        if custom:
+            chosen_home = str(runtime_home).replace("'", "''")
+            command = f"$env:AVIBE_HOME = '{chosen_home}'; {command}"
+    notice = (
+        f"Avibe is still running. Run {command} to switch to the newly installed version. "
+        "This restarts Avibe once and briefly interrupts your tasks."
+    )
+    if case in running_cases:
+        assert normalized.count(notice) == 1, combined
+        assert "Run 'vibe' to start the setup wizard" not in normalized, combined
+        assert "Configure your Slack app tokens" not in normalized, combined
+        assert "Quick commands:" in normalized, combined
+    else:
+        assert "Avibe is still running." not in normalized, combined
+        assert "vibe restart" not in normalized, combined
+        assert "Run 'vibe' to start the setup wizard" in normalized, combined
+        assert "Configure your Slack app tokens" in normalized, combined
+        if case == "desktop-refused":
+            assert desktop_plan_log.read_text(encoding="utf-8").splitlines() == [str(stable_launcher)]
+        if case == "fresh":
+            assert not (runtime_home / "runtime" / "service.lock").exists()
+        if case == "other-home":
+            assert not (other_home / "runtime" / "service.lock").exists()
+
+
 @pytest.mark.parametrize("shell", SHELLS)
 def test_powershell_user_path_persistence_preserves_entries_respects_overrides_and_never_claims_false_success(
     tmp_path, shell
@@ -687,4 +904,3 @@ Write-NextSteps
             assert needle in mode_out, f"mode={mode} missing {needle!r}\n{mode_out}"
         for forbidden in must_not_contain:
             assert forbidden not in mode_out, f"mode={mode} unexpectedly contained {forbidden!r}\n{mode_out}"
-

@@ -515,6 +515,11 @@ open class MainActivity : Activity() {
         val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
         val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
         val avatar = if (compatibilityChrome) compatibilityAvatar(selected?.accountInitial) else null
+        var brandHeaderVisible = false
+        var webAccountActionAvailable = false
+        fun updateCompatibilityAvatar() {
+            avatar?.visibility = if (brandHeaderVisible && !webAccountActionAvailable) View.VISIBLE else View.GONE
+        }
         val accountBar = selected?.takeUnless { compatibilityChrome }?.let {
             LinearLayout(this).apply {
                 addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
@@ -543,10 +548,17 @@ open class MainActivity : Activity() {
             disableLocalNotifications = ::disableLocalNotifications,
             profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
-            setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
+            setAccountActionAvailable = { available ->
+                accountBar?.visibility = if (available) View.GONE else View.VISIBLE
+                webAccountActionAvailable = available
+                updateCompatibilityAvatar()
+            },
             instanceName = selected?.name,
             loading = loading,
-            onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            onBrandHeader = { visible ->
+                brandHeaderVisible = visible
+                updateCompatibilityAvatar()
+            },
             onDirectNavigation = { eligible ->
                 if (!eligible) directRuntime?.authenticationEnded()
                 else if (isForeground && onboarding == null) directRuntime?.foreground()

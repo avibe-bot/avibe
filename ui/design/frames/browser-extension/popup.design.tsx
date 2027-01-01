@@ -1,7 +1,7 @@
 // The Avibe extension's popup in Chrome (#4862, second round), one frame per state, at a Chrome popup's
 // width. Kit drafts: nothing here ships yet. Contract: docs/plans/device-browser-extension.md.
 import { frames, type FrameSpec } from '../../frame';
-import { BrowserKeyChangePopup, ExtensionPopup, ToolbarIcon, type PopupState } from '../../kit/browser-extension';
+import { BrowserKeyChangePopup, BrowserWaitsPopup, ExtensionPopup, ToolbarIcon, type PopupState } from '../../kit/browser-extension';
 import { REQUEST_MAX, REQUEST_ORG, type TabRequest } from '../../kit/browser-extension-data';
 import { workbenchFixtures } from '../workbench/fixtures';
 
@@ -28,6 +28,10 @@ const designFrames = frames([
     status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserKeyChangePopup expanded={false} /> },
   { name: 'key-change-confirm', title: 'Confirm before reconnecting to the instance', width: WIDTH, height: 470,
     status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserKeyChangePopup expanded /> },
+  { name: 'new-device-waits', title: '2d · 开着「新设备需要我确认」的实例：等确认，确认后自动连上', width: WIDTH, height: 330,
+    status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserWaitsPopup /> },
+  { name: 'link-ended', title: '2e · 实例那边拒绝了它，或者让它退出了：重新连接', width: WIDTH, height: 330,
+    status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserWaitsPopup ended /> },
   popup('not-connected', '3 · 选了「暂不」之后：再连接的入口', 360),
   popup('idle', '4 · 已连接、没有请求：点开插件的样子；「免确认使用这个浏览器」开关（默认关）；离线实例', 560),
   popup('direct-confirm', '4b · 打开免确认：一屏读完的 3 条（登录身份与网页误导；付款 / 改密码 / 两步验证停下等你，发送删除先问；随时可关）', 480),

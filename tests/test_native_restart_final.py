@@ -45,6 +45,42 @@ def test_claude_parallel_reads_require_the_whole_batch(tmp_path, monkeypatch, ca
     assert answer == ("both reads finished" if case == "closed" else None)
 
 
+@pytest.mark.parametrize("case", ["input", "call", "paired", "partial", "error", "later", "other", "question", "end", "torn"])
+def test_claude_cut_needs_an_unfinished_primary_chain(tmp_path, monkeypatch, case):
+    """No final alone cannot distinguish a cut from a question, a damaged file or another input."""
+    from modules.agents.native_sessions.claude import interrupted_steps, encode_project_path
+
+    rows = [json.loads(line) for line in (Path(__file__).parent / "fixtures/claude_parallel_reads.jsonl").read_bytes().splitlines()]
+    root = rows[3]
+    if case == "input":
+        rows = rows[:18]
+    elif case in {"call", "question", "torn"}:
+        rows = rows[:19]
+        rows[-1]["message"]["content"][0].update(
+            name="AskUserQuestion" if case == "question" else "Bash", input={"command": "/bin/echo private"},
+        )
+    elif case == "paired":
+        rows = rows[:22]
+    elif case == "partial":
+        rows[-1]["message"]["stop_reason"] = None
+    elif case == "error":
+        rows = rows[:22]
+        rows[-1]["isApiErrorMessage"] = True
+    elif case == "later":
+        rows = rows[:22]
+        rows.append(dict(root, uuid="later", parentUuid=rows[-1]["uuid"]))
+    elif case == "other":
+        rows = rows[:22]
+        rows[-1]["cwd"] = "/other"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    file = tmp_path / "projects" / encode_project_path(root["cwd"]) / (root["sessionId"] + ".jsonl")
+    file.parent.mkdir(parents=True)
+    file.write_text("".join(json.dumps(row) + "\n" for row in rows) + ("{" if case == "torn" else ""))
+    route = {"cwd": root["cwd"], "claude_input": root["uuid"]}
+    assert interrupted_steps(root["sessionId"], route) == {"input": (), "call": ("echo",), "paired": ()}.get(case)
+    assert interrupted_steps(root["sessionId"], dict(route, claude_input="missing")) is None
+
+
 def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
     home = tmp_path / "codex"
     home.mkdir()
@@ -231,7 +267,7 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     file.write_text(data[:-3] if case == "torn" else data)
 
 
-def _attach_run(original, tmp_path, backend):
+def _attach_run(original, tmp_path, backend, *, owner='agent_run'):
     from core.scheduled_tasks import TaskExecutionStore
     from storage.background import attach_agent_run_delivery_in_connection
     from tests.test_harness_failure_visibility import _drain_service
@@ -241,7 +277,20 @@ def _attach_run(original, tmp_path, backend):
     manager.controller.scheduled_task_service = _drain_service(
         tmp_path, manager.controller, store.sqlite_backend, store
     )
-    run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
+    if owner == 'watch':
+        run = store.enqueue_definition_run(
+            definition_id='test-watch', run_type='watch', source_kind='watch',
+            session_key='avibe::channel::' + sid, session_id=sid, post_to=None, deliver_key=None,
+            prompt='work', agent_name='worker', session_policy='existing',
+        )
+    elif owner == 'task':
+        from core.scheduled_tasks_models import ScheduledTask
+
+        definition = ScheduledTask(id='test-task', name='Tea', session_key='avibe::channel::' + sid,
+                                   session_id=sid, prompt='work', agent_name='worker', schedule_type='at')
+        run = store.enqueue_task_run(definition.id, task=definition)
+    else:
+        run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
     assert store.claim(run.id)
     with original.engine.begin() as conn:
         first = message_deliveries.delivery_for_turn(conn, original.turn_id)

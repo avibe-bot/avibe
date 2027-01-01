@@ -5,6 +5,14 @@ use tauri::AppHandle;
 use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupVerification {
+    Valid,
+    Invalid,
+    CouldNotCheck(&'static str),
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn install_fs_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     &LOCK
@@ -30,38 +38,56 @@ fn current_macos_bundle() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_bundle(bundle: &Path, version: &str, requirement: Option<&str>) -> Result<(), String> {
+fn verify_macos_bundle_checked(
+    bundle: &Path,
+    version: &str,
+    requirement: Option<&str>,
+) -> Result<(), (&'static str, bool)> {
     use std::process::Command;
-    let meta = std::fs::symlink_metadata(bundle).map_err(|e| e.to_string())?;
+    let Ok(meta) = std::fs::symlink_metadata(bundle) else {
+        return Err(("application bundle metadata unreadable", false));
+    };
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err("application bundle is not a real directory".into());
+        return Err(("application bundle is not a real directory", false));
     }
     let plist = bundle.join("Contents/Info.plist");
     for (field, expected) in [
         ("CFBundleIdentifier", "bot.avibe.desktop"),
         ("CFBundleShortVersionString", version),
     ] {
-        let out = Command::new("/usr/bin/plutil")
+        let Ok(out) = Command::new("/usr/bin/plutil")
             .args(["-extract", field, "raw", "-o", "-"])
             .arg(&plist)
             .output()
-            .map_err(|e| e.to_string())?;
+        else {
+            return Err(("plutil_spawn_failed", true));
+        };
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != expected {
-            return Err("replacement application identity mismatch".into());
+            return Err(("replacement application identity mismatch", false));
         }
     }
-    if !runs_on_this_mac(&bundle.join("Contents/MacOS/avibe-desktop")).map_err(|e| e.to_string())? {
-        return Err("replacement architecture mismatch".into());
+    if !runs_on_this_mac(&bundle.join("Contents/MacOS/avibe-desktop"))
+        .map_err(|_| ("replacement architecture check failed", false))?
+    {
+        return Err(("replacement architecture mismatch", false));
     }
     let mut cmd = Command::new("/usr/bin/codesign");
     cmd.args(["--verify", "--deep", "--strict"]);
     if let Some(req) = requirement {
         cmd.args(["-R", req]);
     }
-    if !cmd.arg(bundle).status().map_err(|e| e.to_string())?.success() {
-        return Err("replacement app seal is invalid".into());
+    let Ok(status) = cmd.arg(bundle).status() else {
+        return Err(("codesign_spawn_failed", true));
+    };
+    if !status.success() {
+        return Err(("replacement app seal is invalid", false));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_bundle(bundle: &Path, version: &str, requirement: Option<&str>) -> Result<(), String> {
+    verify_macos_bundle_checked(bundle, version, requirement).map_err(|(reason, _)| reason.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -209,13 +235,16 @@ pub(crate) fn rollback_runtime_dir(backup: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool {
-    verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ)).is_ok()
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn verify_rollback_backup(backup: &Path, version: &str, _expected_bundle_runtime_id: Option<&str>) -> bool {
-    verify_macos_rollback_bundle(backup, version)
+pub(crate) fn verify_rollback_backup(
+    backup: &Path,
+    version: &str,
+    _expected_bundle_runtime_id: Option<&str>,
+) -> BackupVerification {
+    match verify_macos_bundle_checked(backup, version, Some(ROLLBACK_CODESIGN_REQ)) {
+        Ok(()) => BackupVerification::Valid,
+        Err((reason, true)) => BackupVerification::CouldNotCheck(reason),
+        Err((_, false)) => BackupVerification::Invalid,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -362,7 +391,7 @@ pub fn install_with_before_exit(
             }
             after_drain()?;
             if let Some(attempt) = drain.as_mut() {
-                if optional_update_ticket(app, attempt.publish(version, &executable, false)).is_none() {
+                if optional_update_ticket(app, attempt.publish(version, &executable)).is_none() {
                     drop(drain.take());
                 }
             }
@@ -541,20 +570,20 @@ pub fn install_with_before_exit(
     }
     // The helper can spend minutes preparing its backup. A busy Runtime or a
     // superseded install request at this final boundary leaves the app running.
-    let prepare = || {
+    let pin_before_exit = || {
         before_install()?;
         if let Some(attempt) = drain.as_mut() {
-            attempt.prepare();
+            attempt.pin_for_cut();
         }
         after_drain()?;
         if let Some(attempt) = drain.as_mut() {
-            if optional_update_ticket(app, attempt.publish(version, &current, true)).is_none() {
+            if optional_update_ticket(app, attempt.publish(version, &current)).is_none() {
                 drop(drain.take());
             }
         }
         Ok::<(), String>(())
     };
-    if let Err(error) = prepare() {
+    if let Err(error) = pin_before_exit() {
         child
             .kill()
             .map_err(|failure| format!("installer cancellation failed: {failure}"))?;
@@ -630,15 +659,24 @@ fn windows_powershell_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_powershell_command() -> Result<std::process::Command, String> {
+    let mut cmd = std::process::Command::new(windows_powershell_path()?);
+    // PowerShell 7 exports PSModulePath in the process environment; Windows
+    // PowerShell 5.1 inherits it and fails to load Get-AuthenticodeSignature.
+    cmd.env_remove("PSModulePath");
+    Ok(cmd)
+}
+
+#[cfg(target_os = "windows")]
 fn spawn_windows_update_helper(
     script: &Path,
     request: &Path,
     payload: &serde_json::Value,
 ) -> Result<std::process::Child, String> {
-    use std::{os::windows::process::CommandExt, process::Command};
+    use std::os::windows::process::CommandExt;
     std::fs::write(script, include_str!("update_windows.ps1")).map_err(|e| e.to_string())?;
     std::fs::write(request, serde_json::to_vec(payload).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Command::new(windows_powershell_path()?)
+    windows_powershell_command()?
         .current_dir(std::env::temp_dir())
         .creation_flags(0x08000000) // CREATE_NO_WINDOW; errors use the native dialog.
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
@@ -705,68 +743,74 @@ pub(crate) fn rollback_runtime_dir(backup: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn verify_windows_rollback_backup_at(
+fn verify_windows_rollback_backup_with_command(
     current_exe: &Path,
     backup: &Path,
     expected_version: &str,
     expected_bundle_runtime_id: Option<&str>,
-) -> bool {
+    mut cmd: std::process::Command,
+) -> BackupVerification {
     use std::{
         os::windows::process::CommandExt,
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, Instant},
     };
     let Some(expected_rt_id) = expected_bundle_runtime_id.filter(|id| !id.is_empty()) else {
-        return false;
+        return BackupVerification::Invalid;
     };
     let Some(current_dir) = current_exe.parent() else {
-        return false;
+        return BackupVerification::Invalid;
     };
     let Some(backup_exe) = current_exe.file_name().map(|n| backup.join(n)) else {
-        return false;
+        return BackupVerification::Invalid;
     };
     if !is_real_windows_entry(current_dir, true)
         || !is_real_windows_entry(current_exe, false)
         || !is_real_windows_entry(backup, true)
         || !is_real_windows_entry(&backup_exe, false)
     {
-        return false;
+        return BackupVerification::Invalid;
     }
     if !avibe_runtime_host::private_runtime::verify_bundle_runtime_id(&backup.join("runtime"), expected_rt_id) {
-        return false;
+        return BackupVerification::Invalid;
     }
     let backup_cu_dir = backup.join("computer-use");
     if std::fs::symlink_metadata(&backup_cu_dir).is_ok() && !is_real_windows_entry(&backup_cu_dir, true) {
-        return false;
+        return BackupVerification::Invalid;
     }
     let backup_driver = backup_cu_dir.join("cua-driver.exe");
-    let current_driver = current_dir.join("computer-use").join("cua-driver.exe");
-    let need_driver =
-        std::fs::symlink_metadata(&backup_driver).is_ok() || std::fs::symlink_metadata(&current_driver).is_ok();
-    if need_driver && !is_real_windows_entry(&backup_driver, false) {
-        return false;
-    }
-    let Ok(powershell) = windows_powershell_path() else {
-        return false;
+    // Computer Use is optional (e.g. antivirus may have removed the old driver
+    // before the update): absence in the backup never blocks rollback, while any
+    // entry present at backup_driver must be a real, signed executable.
+    let verify_backup_driver = match std::fs::symlink_metadata(&backup_driver) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) => {
+            if !is_real_windows_entry(&backup_driver, false) {
+                return BackupVerification::Invalid;
+            }
+            true
+        }
+        Err(_) => return BackupVerification::Invalid,
     };
     // Fail-closed Authenticode verification pinned to our publisher SimpleName +
     // code-signing EKU (no issuer/expiry/thumbprint pin so certificate rotation works).
+    // Exit 2 distinguishes a completed negative verification from a runtime/module
+    // failure (exit 1 or other non-2 code), which means the signature could not be checked.
     let script = concat!(
         "$ErrorActionPreference='Stop';",
         "function Verify-Pe([string]$p){",
         "$s=Get-AuthenticodeSignature -LiteralPath $p;",
-        "if($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or $null -eq $s.SignerCertificate){exit 1};",
+        "if($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or $null -eq $s.SignerCertificate){exit 2};",
         "$c=$s.SignerCertificate;",
-        "if($c.GetNameInfo('SimpleName',$false) -cne 'YUHAO CHEN'){exit 1};",
+        "if($c.GetNameInfo('SimpleName',$false) -cne 'YUHAO CHEN'){exit 2};",
         "$e=@($c.Extensions|Where-Object{$_.Oid.Value -eq '2.5.29.37'}|ForEach-Object{$_.EnhancedKeyUsages}|Where-Object{$_.Value -eq '1.3.6.1.5.5.7.3.3'});",
-        "if($e.Count -eq 0){exit 1}};",
+        "if($e.Count -eq 0){exit 2}};",
         "$i=[System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:AVIBE_RB_BACKUP_EXE);",
-        "if($i.ProductName -cne 'Avibe' -or $i.ProductVersion -cne $env:AVIBE_RB_VERSION){exit 1};",
+        "if($i.ProductName -cne 'Avibe' -or $i.ProductVersion -cne $env:AVIBE_RB_VERSION){exit 2};",
         "Verify-Pe $env:AVIBE_RB_CURRENT_EXE;",
         "Verify-Pe $env:AVIBE_RB_BACKUP_EXE;",
         "if(-not [string]::IsNullOrEmpty($env:AVIBE_RB_BACKUP_DRIVER)){Verify-Pe $env:AVIBE_RB_BACKUP_DRIVER}",
     );
-    let mut cmd = Command::new(powershell);
     cmd.current_dir(std::env::temp_dir())
         .creation_flags(0x08000000)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -781,7 +825,7 @@ fn verify_windows_rollback_backup_at(
         .env("AVIBE_RB_VERSION", expected_version)
         .env(
             "AVIBE_RB_BACKUP_DRIVER",
-            if need_driver {
+            if verify_backup_driver {
                 strip_windows_verbatim(&backup_driver.to_string_lossy())
             } else {
                 String::new()
@@ -791,20 +835,44 @@ fn verify_windows_rollback_backup_at(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
-        return false;
+        return BackupVerification::CouldNotCheck("powershell_spawn_failed");
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => BackupVerification::Valid,
+                    Some(2) => BackupVerification::Invalid,
+                    _ => BackupVerification::CouldNotCheck("signature_check_failed"),
+                };
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return BackupVerification::CouldNotCheck("powershell_timeout");
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return BackupVerification::CouldNotCheck("powershell_wait_failed");
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn verify_windows_rollback_backup_at(
+    current_exe: &Path,
+    backup: &Path,
+    expected_version: &str,
+    expected_bundle_runtime_id: Option<&str>,
+) -> BackupVerification {
+    let Ok(cmd) = windows_powershell_command() else {
+        return BackupVerification::CouldNotCheck("powershell_missing");
+    };
+    verify_windows_rollback_backup_with_command(current_exe, backup, expected_version, expected_bundle_runtime_id, cmd)
 }
 
 #[cfg(target_os = "windows")]
@@ -812,10 +880,11 @@ pub(crate) fn verify_rollback_backup(
     backup: &Path,
     expected_version: &str,
     expected_bundle_runtime_id: Option<&str>,
-) -> bool {
-    std::env::current_exe().ok().is_some_and(|cur| {
-        verify_windows_rollback_backup_at(&cur, backup, expected_version, expected_bundle_runtime_id)
-    })
+) -> BackupVerification {
+    let Ok(cur) = std::env::current_exe() else {
+        return BackupVerification::CouldNotCheck("current_exe_missing");
+    };
+    verify_windows_rollback_backup_at(&cur, backup, expected_version, expected_bundle_runtime_id)
 }
 
 /// Caller holds `install_fs_lock()`.
@@ -832,8 +901,12 @@ pub(crate) fn rollback_and_restart(
     let expected_rt_id = expected_bundle_runtime_id
         .filter(|id| !id.is_empty())
         .ok_or("missing expected rollback runtime identity")?;
-    if !verify_rollback_backup(backup, version, Some(expected_rt_id)) {
-        return Err("rollback backup verification failed".into());
+    match verify_rollback_backup(backup, version, Some(expected_rt_id)) {
+        BackupVerification::Valid => {}
+        BackupVerification::Invalid => return Err("rollback backup verification failed".into()),
+        BackupVerification::CouldNotCheck(reason) => {
+            return Err(format!("could not check rollback backup signature ({reason})"));
+        }
     }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = current.parent().ok_or("missing installation directory")?;
@@ -1125,8 +1198,9 @@ mod tests {
             .unwrap()
             .success());
         assert!(verify_macos_bundle(&bundle, "3.2.15", None).is_ok());
-        assert!(
-            !verify_macos_rollback_bundle(&bundle, "3.2.15"),
+        assert_eq!(
+            verify_rollback_backup(&bundle, "3.2.15", None),
+            BackupVerification::Invalid,
             "ad-hoc-signed bundle in rollback slot must be refused by Developer ID -R requirement"
         );
     }
@@ -1230,26 +1304,100 @@ mod tests {
             payload_sha
         ));
 
-        // Missing or mismatched runtime id fails closed.
-        assert!(!verify_windows_rollback_backup_at(
-            &cur_exe,
-            &backup_dir,
-            "3.2.15",
-            None
-        ));
-        assert!(!verify_windows_rollback_backup_at(
-            &cur_exe,
-            &backup_dir,
-            "3.2.15",
-            Some(&"0".repeat(64))
-        ));
-        // Valid runtime id + unsigned binaries fail closed at Authenticode verification.
-        assert!(!verify_windows_rollback_backup_at(
-            &cur_exe,
-            &backup_dir,
-            "3.2.15",
-            Some(payload_sha)
-        ));
+        // Missing or mismatched runtime id fails closed as Invalid.
+        assert_eq!(
+            verify_windows_rollback_backup_at(&cur_exe, &backup_dir, "3.2.15", None),
+            BackupVerification::Invalid
+        );
+        assert_eq!(
+            verify_windows_rollback_backup_at(&cur_exe, &backup_dir, "3.2.15", Some(&"0".repeat(64))),
+            BackupVerification::Invalid
+        );
+        // Valid runtime id + unsigned binaries fail closed at Authenticode verification as Invalid.
+        assert_eq!(
+            verify_windows_rollback_backup_at(&cur_exe, &backup_dir, "3.2.15", Some(payload_sha)),
+            BackupVerification::Invalid
+        );
+        // Unspawnable PowerShell reports CouldNotCheck, not Invalid.
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(root.path().join("missing-powershell.exe")),
+            ),
+            BackupVerification::CouldNotCheck("powershell_spawn_failed")
+        );
+        // A failing PowerShell runtime (exit 1, e.g. module load failure) reports CouldNotCheck, not Invalid.
+        let fail_script = root.path().join("fail-check.cmd");
+        std::fs::write(&fail_script, "@exit /b 1\r\n").unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&fail_script),
+            ),
+            BackupVerification::CouldNotCheck("signature_check_failed")
+        );
+        // An explicit verification mismatch (exit 2) reports Invalid.
+        let invalid_script = root.path().join("invalid-check.cmd");
+        std::fs::write(&invalid_script, "@exit /b 2\r\n").unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&invalid_script),
+            ),
+            BackupVerification::Invalid
+        );
+        // Absence of optional cua-driver.exe in the backup does not block rollback even when the
+        // new app has one; AVIBE_RB_BACKUP_DRIVER stays empty until a backup driver actually exists.
+        std::fs::create_dir_all(current_dir.join("computer-use")).unwrap();
+        std::fs::write(current_dir.join("computer-use/cua-driver.exe"), b"new-driver").unwrap();
+        let ok_if_no_driver = root.path().join("ok-if-no-driver.cmd");
+        std::fs::write(
+            &ok_if_no_driver,
+            "@if defined AVIBE_RB_BACKUP_DRIVER (if not \"%AVIBE_RB_BACKUP_DRIVER%\"==\"\" exit /b 2)\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&ok_if_no_driver),
+            ),
+            BackupVerification::Valid
+        );
+        // Once a driver file exists in the backup, it must be passed to Authenticode verification.
+        std::fs::create_dir_all(backup_dir.join("computer-use")).unwrap();
+        std::fs::write(backup_dir.join("computer-use/cua-driver.exe"), b"backup-driver").unwrap();
+        assert_eq!(
+            verify_windows_rollback_backup_with_command(
+                &cur_exe,
+                &backup_dir,
+                "3.2.15",
+                Some(payload_sha),
+                std::process::Command::new(&ok_if_no_driver),
+            ),
+            BackupVerification::Invalid
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_powershell_command_removes_inherited_psmodulepath() {
+        let cmd = windows_powershell_command().expect("windows powershell command");
+        let ps_module_path = cmd
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PSModulePath"));
+        assert_eq!(ps_module_path, Some((std::ffi::OsStr::new("PSModulePath"), None)));
     }
 
     #[cfg(target_os = "macos")]

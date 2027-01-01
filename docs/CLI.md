@@ -149,17 +149,10 @@ vibe who --q quota            # search visible Bots and Sessions active in the l
 vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
 vibe who qa@harbor --label Client --unlabel Friend   # give a contact one label and take another off; a Bot (product) the same way
-vibe who set 'Waiting for review on PR 4539'   # this Session's own line
-vibe who set - <<'MSG_END'                         # the same line, read from stdin
-Waiting for `vibe agent run` reviewers on PR 4539
-MSG_END
-vibe who set --clear
-vibe who set --when - <<'MSG_END'                  # when others should wake this Session and when a message can wait (<= 200 chars; empty removes it)
-now if something is broken, else later
-MSG_END
 ```
 
-A Session's `doing:` is its own line when it has set one recently. Otherwise it
+A Session's `doing:` is its own line, made of what stands under `doing` in the closing
+slip that ends its Turn, when it has written one recently. Otherwise it
 shows `last asked:` (one quoted, cut line of the message that started the Session
 or last redirected it, omitted when no message backs it). An own line is current until the Session has done three
 more Turns or two more hours of activity. After that `last asked:` is shown again
@@ -168,9 +161,6 @@ latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessio
 it dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
-When a Session or Bot has set a `--when` card, `when:` appears on explicit address
-lookups (`vibe who ADDRESS`, `--bot`, `--session-id`, or `ADDRESS/NUMBER`) and
-never in lists or `--q` search.
 
 `--bot HANDLE` and `--session-id ID` remain accepted as aliases for positional
 `ADDRESS` (an existing Session id shadows a Bot handle of the same spelling).
@@ -187,9 +177,8 @@ matters) — never latest replies, raw message history, or private topics.
 `yours`, `live`, `recent_6h`, `recent`) come with `--all` or when there is no
 caller Session. Each Session row carries `backend`.
 
-`vibe who set` writes only the caller Session's own line; a line is what a Session
-says about itself. Like the other Bot commands, `vibe who` is available to whoever
-manages the instance.
+Like the other Bot commands, `vibe who` is available to whoever manages the instance.
+`vibe who set` is gone: it changes nothing and says where the line comes from now.
 
 For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
@@ -885,6 +874,7 @@ vibe session update --session-id sesk8m4q2p7x --speed fast   # or --speed standa
 vibe session queue list --session-id sesk8m4q2p7x            # queued messages in FIFO order
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # promote the exact queue head
+vibe session condense                                        # an Agent turns its own conversation into memory
 ```
 
 Session list rows are lean and include `id`, title/project/agent fields when
@@ -1297,9 +1287,7 @@ MSG_END
   what is known). Failures use the CLI's standard JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
-  50414` when answering). If the receiver has set a `--when` card (shown once
-  per pair and again after a change), the next line prints
-  `product's when: ...`. If older messages from your Session are still waiting
+  50414` when answering). If older messages from your Session are still waiting
   at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
   `vibe send --withdraw ADDRESS/NUMBER`. Refusals (`Not sent: ...`) and uncertain
@@ -1575,9 +1563,7 @@ shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`when` carries the receiver's `--when` card on the first message from your
-Session to that receiver and again after the card changes. `waiting` lists older
-messages from your Session still waiting at that receiver (`number`, `at`) when any exist.
+`waiting` lists older messages from your Session still waiting at that receiver (`number`, `at`) when any exist.
 
 A result comes as a letter: the new Session's input tells it to write to the
 sender with `vibe send` when the work is done, it needs a decision, or a problem

@@ -279,6 +279,7 @@
     "modelHubDisabled": "本实例已停用模型网关，{backend}没有可用的模型。",
     "modelGatewayOff": "模型网关已关闭，{backend}没有可用的模型。请前往「模型」页点击「重试」，然后选择模型。",
     "modelSourceRequired": "{backend}还没有模型供应商。请在「模型」页添加 API Key 或订阅。",
+    "sentOnceThereIsAModel": "{refusal}接上以后，这条消息会自动发送。",
     "modelsNextStepImUrl": "管理这个 Avibe 的人可以在「模型」页处理：{url}",
     "modelsNextStepIm": "管理这个 Avibe 的人可以在 Avibe 工作台的「模型」页处理。",
     "opencodeModelProviderRequired": "请在 Avibe 中选择带供应商的 OpenCode 模型，或配置它的 Model Hub 路由。",
@@ -430,6 +431,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch 生命周期已到期，但后续 Run {run_id} 仍在执行；Watch 已停止，且没有再创建另一个 Run。",
       "jobExitedWithCode": "命令以退出码 {code} 结束。",
       "jobTimedOut": "命令到达超时时间，已被停止。",
+      "jobProcessLimit": "命令同时运行的进程太多，已被停止。",
+      "jobMemoryLimit": "命令占用的内存太多，已被停止。",
+      "jobLimitUnconfirmed": "命令达到资源上限，Avibe 已尝试停止它，但部分进程可能仍在运行。",
       "jobStoppedByVibeStop": "命令已被 `vibe stop` 停止。",
       "jobStoppedAtLifetime": "Watch 到达生命周期上限，命令已被停止。",
       "jobEndedWithoutExitCode": "命令已结束，但没有留下退出码。",
@@ -1258,6 +1262,7 @@
       "timedOut": "{backend} 登录修复已超时，请重新发起 setup 再试一次。",
       "success": "{backend} 已重新登录，可继续使用。",
       "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
+      "loginFinishing": "上一次登录还在收尾，那个文件夹没有回应。请稍后再试。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",
@@ -1368,6 +1373,7 @@
       "error": {
         "cannotReadArgsJson": "无法读取 --args-json 文件：{error}",
         "argsJsonObject": "--args-json 必须包含 JSON 对象",
+        "argsJsonObjectWindows": "--args-json 必须包含 JSON 对象。在 Windows 上，shell 可能去掉了引号，请改用 --arg name=value。",
         "argNameValue": "--arg 的值必须使用 name=value 格式",
         "sessionArgumentForbidden": "Computer Use session 已绑定调用方 Avibe Session，不能通过 --args-json 或 --arg 提供。",
         "outputArgumentConflict": "请在 --output 和 --args-json 中的 screenshot_out_file 之间二选一，不能同时提供。",
@@ -1735,6 +1741,7 @@
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
       "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engine_is_replaced": "正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。",
       "engine_has_no_room": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
       "engine_missing_long": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
@@ -1778,7 +1785,7 @@
   },
   "remote_access": {
     "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
-    "browser_extension_device_name": "浏览器扩展",
+    "browser_extension_device_name": "浏览器插件",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },

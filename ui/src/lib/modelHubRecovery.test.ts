@@ -83,6 +83,16 @@ describe('quiet Model Hub recovery label', () => {
     });
   });
 
+  it('says that the engine is being replaced, and that it takes longer once it does', async () => {
+    const { result } = mount([progress({ reason: 'engine_is_replaced', next_eligible_at: null })]);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current.label).toBe('Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.');
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(result.current.label).toBe('正在更换模型要用的组件，一般几分钟，换好以后会自动回复这条消息。');
+    act(() => vi.advanceTimersByTime(10 * 60 * 1000));
+    expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
+  });
+
   it('names a full disk from the first word on, and the download again once there is room', async () => {
     const { result, rerender } = mount([progress({ reason: 'engine_has_no_room', next_eligible_at: null })]);
     act(() => vi.advanceTimersByTime(5000));

@@ -816,7 +816,14 @@ def test_mh_claude_launch_001_settings_cannot_bypass_the_configured_route(
         assert all(_request_credential(item) == SYNTHETIC_API_KEY for item in captured)
         assert result is not None, app.diagnostics()
         assert result["text"] == "mock response"
-        provenance = app.client.get(f"/api/models/turns/{result['metadata']['turn_id']}/provenance")
+        # The answer is shown a moment before Avibe has settled which Source gave it. It waits 2 s for that itself, which a
+        # loaded machine can exceed; what this test is about is the route, so it asks again for a while.
+        settled_by = time.monotonic() + 15
+        while True:
+            provenance = app.client.get(f"/api/models/turns/{result['metadata']['turn_id']}/provenance")
+            if provenance.status == 200 or time.monotonic() >= settled_by:
+                break
+            time.sleep(0.2)
         assert provenance.status == 200, provenance.json()
         attribution = provenance.json()["provenance"]
         assert attribution["requested_model_id"] == menu_model

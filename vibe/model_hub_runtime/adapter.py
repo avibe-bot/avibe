@@ -128,6 +128,10 @@ _ENGINE_ROUTINE_DRAIN_SECONDS = 30.0
 # requests until the running ones have ended; after an update that would be every conversation of everybody.
 _ENGINE_QUIET_MOMENT_SECONDS = 240.0
 _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
+# How often the list of engines is read. It is most of the time in which a bad engine goes on serving after it is taken back.
+_ENGINE_LOOK_SECONDS = (240.0, 360.0)
+# A line that never brings an engine down whole would fetch its 50 MB from the beginning all day.
+_ENGINE_FETCH_REST_SECONDS = 3600.0
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
 # names each one answers to on the way through it:
@@ -1546,7 +1550,7 @@ def _fetch_subscription_quota(
         if last or not isinstance(status, int) or not (status in _QUOTA_FALLBACK_STATUSES or status >= 500):
             break
     if status in {401, 403}:
-        raise SubscriptionQuotaError("auth_expired")
+        raise SubscriptionQuotaError("auth_expired", status=status)
     if status == 429:
         raise SubscriptionQuotaError(
             "rate_limited",
@@ -1763,6 +1767,8 @@ class CLIProxyEngineAdapter:
         self.withdrawn = self._engine_admission.withdrawn
         self._lifecycle_recovery_lock = asyncio.Lock()
         self._engine_update_lock = asyncio.Lock()
+        self._engine_fetch_lock = asyncio.Lock()
+        self._engine_fetch_failed: tuple[Any, float] | None = None
         self._lifecycle_stop = asyncio.Event()
         self._lifecycle_task: asyncio.Task | None = None
         self._engine_operation_task: asyncio.Task | None = None
@@ -1872,7 +1878,7 @@ class CLIProxyEngineAdapter:
                 await self._reconcile_engine(explicit=False)
                 if self.predecessor_serves:
                     await self._succeed_predecessor()
-                delay = random.uniform(720, 1080)
+                delay = random.uniform(*_ENGINE_LOOK_SECONDS)
                 if self.lifecycle._status.get("state") == "deferred":
                     delay = 300
             except asyncio.CancelledError:
@@ -1937,10 +1943,11 @@ class CLIProxyEngineAdapter:
             if update:
                 await self._reconcile_engine(explicit=True)
             else:
+                listed = await run_owned_in_thread(self.lifecycle.read_list)
                 async with self._engine_update_lock:
-                    await run_owned_in_thread(self.lifecycle.check)
+                    await run_owned_in_thread(self.lifecycle.check, listed=listed)
                 if self.lifecycle.withdrawn_current:
-                    await self._reconcile_engine(explicit=False, withdrawal_only=True)
+                    await self._reconcile_as_listed(listed, None, explicit=False, withdrawal_only=True)
         except Exception:
             failed = True
             logger.exception("Model Hub engine operation failed")
@@ -2051,21 +2058,42 @@ class CLIProxyEngineAdapter:
             changed = await self._select_staged(generation)
         return EngineEnsureResult(status=await self.status(), changed=changed)
 
-    async def _reconcile_engine(self, *, explicit: bool, decision=None, withdrawal_only: bool = False) -> None:
+    async def _reconcile_engine(self, *, explicit: bool, withdrawal_only: bool = False) -> None:
+        """Every request needs the update lock. What waits for the net comes before it: the list, and a newer engine."""
+        listed, fetched = await run_owned_in_thread(self.lifecycle.read_list), None
+        while (newer := await self._reconcile_as_listed(
+            listed, fetched, explicit=explicit, withdrawal_only=withdrawal_only,
+        )) is not None:
+            rests = self._engine_fetch_failed
+            if not explicit and rests and rests[0] == newer.target and time.monotonic() - rests[1] < _ENGINE_FETCH_REST_SECONDS:
+                return
+            try:
+                async with self._engine_fetch_lock:
+                    await run_owned_in_thread(self.lifecycle.fetch, newer)
+            except Exception as exc:
+                self._engine_fetch_failed = newer.target, time.monotonic()
+                if explicit:
+                    raise
+                logger.warning("Model Hub engine %s was not fetched: %s; once more in an hour", newer.target.asset_release_tag, exc)
+                return
+            # On a slow line that took minutes, in which it may have been taken back.
+            listed, fetched = await run_owned_in_thread(self.lifecycle.read_list), newer.target
+
+    async def _reconcile_as_listed(self, listed, fetched, *, explicit: bool, withdrawal_only: bool):
+        """Settle on the engine the list names. Returns the decision for a newer one that has to be fetched first."""
         from core.model_hub_engine_channel import ResolutionAction
 
         async with self._engine_update_lock:
-            # A decision supplied by an earlier caller may have waited behind
-            # the scheduler. Revalidate it under the lock before any drain,
-            # stop, or fallback action; the committed generation is the
-            # snapshot that makes the decision current.
+            # Decided under the lock, before any drain, stop, or fallback
+            # action: the committed generation is the snapshot that makes the
+            # decision current.
             decision = await run_owned_in_thread(
-                self.lifecycle.check, retry=explicit, allow_adoption=explicit or await asyncio.to_thread(self._routine_adoption),
+                self.lifecycle.check, listed=listed, retry=explicit, allow_adoption=explicit or await asyncio.to_thread(self._routine_adoption),
             )
             self._gate_known_withdrawal()
             withdrawn = decision.action in {ResolutionAction.WITHDRAW, ResolutionAction.BLOCKED}
             if withdrawal_only and not withdrawn:
-                return  # a metadata-only check must not adopt if its earlier recall is already settled
+                return None  # a metadata-only check must not adopt if its earlier recall is already settled
             if withdrawn:
                 self._engine_admission.close("engine_withdrawn")
                 if self._withdrawal_deadline is None:
@@ -2077,18 +2105,20 @@ class CLIProxyEngineAdapter:
                 await self._drain_engine(withdrawal=True)
                 await run_owned_in_thread(self.lifecycle.pause_withdrawn)
                 if not self._engine_admission.idle.is_set():
-                    return  # mutable cancelled workers must join before start
+                    return None  # mutable cancelled workers must join before start
             elif self._withdrawal_deadline is not None:
                 # Simple state loss may reopen an old withdrawal. The current
                 # authenticated history, never the pause journal, decides that.
                 if not await self._drain_engine(withdrawal=True):
-                    return
+                    return None
                 await run_owned_in_thread(self.lifecycle.recover)
                 if self.lifecycle._ready:
                     self._engine_admission.reopen()
                     self._withdrawal_deadline = None
             if decision.action is ResolutionAction.BLOCKED:
-                return
+                return None
+            if decision.target is not None and not withdrawn and decision.target != fetched:
+                return decision
             if decision.target is not None:
                 try:
                     generation = await run_owned_in_thread(self.lifecycle.stage_decision, decision)
@@ -2100,7 +2130,7 @@ class CLIProxyEngineAdapter:
                     raise
             elif await run_owned_in_thread(self.lifecycle.package_transition_required):
                 if self.predecessor_serves and not explicit:
-                    return  # ``_succeed_predecessor`` does it, without holding this lock for minutes.
+                    return None  # ``_succeed_predecessor`` does it, without holding this lock for minutes.
                 generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
                 await self._select_staged(generation, reason="package")
             else:
@@ -4109,7 +4139,8 @@ class CLIProxyEngineAdapter:
             else:
                 renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
                 if expires or renewed or inferred:
-                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
+                    trouble = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,48}", code) else None
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred, trouble)
         return failures
 
     @engine_operation

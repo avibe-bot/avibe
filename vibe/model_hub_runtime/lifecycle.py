@@ -1063,14 +1063,20 @@ class EngineLifecycle:
             self._save(value)
             self._preflight_passed.discard(generation)
 
-    def check(self, *, refresh: bool = True, allow_adoption: bool = True, retry: bool = False):
-        """Metadata-only operation: no engine start or selected-generation write."""
+    def read_list(self):
+        """Ask for the list of engines. It takes as long as the net does, so nobody holds a lock meanwhile."""
+        return self.channel.refresh()
+
+    def check(self, *, listed=None, allow_adoption: bool = True, retry: bool = False):
+        """What the recorded list says now. No net, no engine start, no selected-generation write.
+
+        ``listed`` is what the last ``read_list`` came to, for the page.
+        """
         from dataclasses import asdict, replace
         from datetime import datetime, timezone
 
         from core.model_hub_engine_channel import ResolutionAction
 
-        channel_status = self.channel.refresh() if refresh else None
         value = self._load() or self.journal.empty()
         bundled = self.manager.bundled_manifest()
         current = value["active"]["asset_release_tag"] if value["active"] else (
@@ -1094,7 +1100,7 @@ class EngineLifecycle:
                    "blocked" if decision.action.value == "blocked" else "up_to_date"),
             available=offered.asset_release_tag if offered else None,
             min_avibe_version=offered.min_avibe_version if offered else decision.unmet_minimum,
-            channel=asdict(channel_status) if channel_status else None,
+            channel=asdict(listed) if listed else None,
             last_checked_at=datetime.now(timezone.utc).isoformat(),
             reason="requires_avibe_update" if decision.unmet_minimum else decision.reason,
         )
@@ -1144,6 +1150,13 @@ class EngineLifecycle:
         if not result.get("ok"):
             raise JournalError(str(result.get("reason") or "engine_stage_failed"))
         return EngineGeneration.read(result["generation"], self.manager.runtime_dir)
+
+    def fetch(self, decision) -> None:
+        """Bring a newer engine onto the disk, without a lock. Whether it is taken is decided again afterwards."""
+        fetcher = self.manager if decision.download_authorized else self.manager.offline_copy()
+        result = fetcher.fetch_listed_archive(decision.target.manifest_bytes)
+        if result not in {"ready", "installed"}:
+            raise JournalError(result)
 
     def stage_decision(self, decision) -> EngineGeneration | None:
         if decision.target is None:

@@ -81,6 +81,9 @@ _DATABASE = ("storage/alembic", "storage/models.py", "storage/migrations.py", "s
 _SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
 _SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
+#: The owner's GitHub account, which everybody merges with. Its number is the same for every reader; the
+#: comment's `author_association` is not: a private membership shows as MEMBER to members only, never to this workflow.
+_MERGES_AS = 5381613
 _CONSENT_RE = re.compile(r"program-layer consent ([0-9a-f]{40}) ((?:deputy|steward) [0-9]+(?: (?:deputy|steward) [0-9]+)?)")
 
 _PACKAGES = frozenset({"vibe", "core", "config", "modules", "storage", "avibe_device"})
@@ -240,7 +243,7 @@ def _consent(api: Any, merge: Merge, number: int, head_sha: str, merged_at: Any)
         found = _CONSENT_RE.fullmatch(str(comment.get("body", "")).strip())
         if (
             found and found[1] == head_sha
-            and comment.get("author_association") in {"OWNER", "MEMBER"}
+            and (comment.get("user") or {}).get("id") == _MERGES_AS
             and comment.get("created_at") == comment.get("updated_at")
             and backstop._timestamp(comment.get("created_at"), context="comment time") <= merged_at
         ):

@@ -95,8 +95,6 @@ def _session(row, *, full=False, show_waits=True):
             lines.append(f"  last: {_quote(row['last'])}")
         if own:
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
-    if full and isinstance(row.get("when"), str) and row["when"].strip():
-        lines.append(f"  when: {_clean(row['when'], 200)}")
     if show_waits and (full or row["waits"]):
         lines.append("  waits: " + (" · ".join(row["waits"]) or "—"))
     if full:
@@ -430,8 +428,6 @@ def render(snapshot):
     if "bot" in snapshot:
         bot = snapshot["bot"]
         lines = [_bot(bot), *(f"  in hand: {held}" for held in _in_hand(bot, f"{bot['handle']}/")), *_letter_lines(bot.get("letters"))]
-        if isinstance(bot.get("when"), str) and bot["when"].strip():
-            lines.append(f"  when: {_clean(bot['when'], 200)}")
         if labels := _his_labels(bot):
             lines.append(f"  {labels}")
         if bot["matters"]:

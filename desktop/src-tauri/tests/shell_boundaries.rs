@@ -88,7 +88,16 @@ fn nsis_prepares_after_copy_and_fails_without_dialogs_in_unattended_modes() {
     assert_eq!(nsis["installerHooks"], "./windows/hooks.nsh");
     assert_eq!(nsis["languages"], serde_json::json!(["English", "SimpChinese"]));
     let hook = shipping_source(nsis["installerHooks"].as_str().unwrap());
+    assert!(hook.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hook.contains("!macro NSIS_HOOK_POSTINSTALL"));
+    assert!(hook.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+    assert!(!hook.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+    assert!(hook.contains("Function .onInstFailed"));
+    assert!(
+        hook.contains(r#"Rename "$INSTDIR\computer-use\cua-driver.exe" "$INSTDIR\computer-use\cua-driver.old.$1.exe""#)
+    );
+    assert!(hook.contains(r#"cua-driver.stale"#));
+    assert!(!hook.contains("taskkill") && !hook.contains("Stop-Process"));
     assert!(hook.contains(r#"ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --prepare-runtime' $0"#));
     assert!(hook.contains("ClearErrors") && hook.contains("${If} ${Errors}"));
     assert!(hook.contains("${If} $0 != 0"));
@@ -1698,9 +1707,11 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
     let wait_for_marker = windows_installer
         .find("while !staging.path().join(\"ready\").exists() && !requires_host.exists()")
         .expect("Rust waits for ready or requires-host");
-    let handoff_gate = windows_installer.find("let prepare = ||").expect("fresh handoff gate");
+    let handoff_gate = windows_installer
+        .find("let pin_before_exit = ||")
+        .expect("fresh handoff gate");
     let rejected = windows_installer
-        .find("if let Err(error) = prepare()")
+        .find("if let Err(error) = pin_before_exit()")
         .expect("cancel rejected handoff");
     let before_exit = windows_installer.find("before_exit();").expect("pre-exit receipt");
     assert!(wait_for_marker < handoff_gate && handoff_gate < rejected && rejected < before_exit);
@@ -1709,8 +1720,9 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
         .find("before_install()?")
         .expect("recheck installation eligibility");
     let prepare = prepare_handoff
-        .find("attempt.prepare()")
-        .expect("prepare optional handoff");
+        .find("attempt.pin_for_cut()")
+        .expect("capture the original Controller without stopping dispatch");
+    assert!(!prepare_handoff.contains("attempt.prepare()"));
     assert!(recheck < prepare);
     let declined_handoff: String = windows_installer[rejected..before_exit].split_whitespace().collect();
     assert!(declined_handoff.contains("child.kill()") && declined_handoff.contains("child.wait()"));

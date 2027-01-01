@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from typing import Any, Optional
 
 from core.mcp_hub.errors import McpHubError
@@ -188,7 +189,10 @@ def parse_tool_argv(
     try:
         value = json.loads(payload)
     except (TypeError, ValueError) as exc:
-        raise _usage(f"{mode} is not valid JSON: {exc}") from None
+        message = f"{mode} is not valid JSON: {exc}"
+        if sys.platform == "win32" and mode == "--args-json":
+            message += ". On Windows, the shell may have stripped the quotes; use --args-file <path>, --args-stdin, or flags instead."
+        raise _usage(message) from None
     if not isinstance(value, dict):
         raise _usage(f"{mode} must be a JSON object.")
     return value

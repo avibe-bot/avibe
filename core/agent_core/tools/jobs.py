@@ -140,7 +140,7 @@ _WINDOWS = os.name == "nt"
 _WRAPPER = FrozenScript(
     *(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
-        for name in ("job_wrapper.py", "windows_job.py", "windows_files.py")
+        for name in ("job_wrapper.py", "windows_job.py", "windows_files.py", "job_resources.py")
     )
 )
 #: How long past the deadline the host leaves a live wrapper to decide (its poll interval, its
@@ -158,6 +158,10 @@ _STATE_FILE_CHARS = 4096
 _SURROGATE = re.compile("[\ud800-\udfff]")
 # The host's own meta.json holds the command, which a shell cannot even take past ARG_MAX (1 MiB here).
 _META_CHARS = 4 * 1024 * 1024
+
+
+#: Where nobody can say why.
+DID_NOT_START = "The command did not start."
 
 
 class JobStartError(RuntimeError):
@@ -288,6 +292,14 @@ def _real_python() -> Optional[str]:
     return None
 
 
+def resource_stop(reason: str | None) -> tuple[str, int, int] | None:
+    # Never echo arbitrary text from a command-writable stop file.
+    match = re.fullmatch(r'(processes|memory):([1-9][0-9]{0,18}):([1-9][0-9]{0,18})', reason or '')
+    if match and int(match[2]) > int(match[3]):
+        return match[1], int(match[2]), int(match[3])
+    return None
+
+
 def _call_job_id(call: CallInstance) -> str:
     # The committed response is the call's start boundary. Address its single possible job
     # directly, rather than inferring recency from filesystem timestamps or listing order.
@@ -407,6 +419,7 @@ class LocalJobHost:
         # Wrappers this host spawned. Each has a reaper thread, so a finished wrapper never lingers
         # as a zombie (which would keep its process group alive), and an unreaped pid cannot be recycled.
         self._children: dict[str, subprocess.Popen] = {}
+        self._late_scan = None
 
     @property
     def shell(self) -> Shell:
@@ -593,7 +606,7 @@ class LocalJobHost:
         # No await between publishing go and transferring ownership to the caller.
         decision = self._record_and_decide(job_id, meta, identity)
         if decision != _GO:
-            raise JobStartError("The command did not start.")
+            raise JobStartError(DID_NOT_START)
         return job_id
 
     def _spawn(
@@ -755,7 +768,11 @@ class LocalJobHost:
             return JobStatus("exited", exit_code)
         if self._decision(job_id) != _GO:
             return JobStatus("gone")
-        if self._alive(job_id) or self._orphaned_group_runs(job_id):
+        if self._alive(job_id):
+            return JobStatus("running")
+        # Once the wrapper attempted a resource stop, report the result even
+        # if an orphan survives. Do not leave the caller waiting on that orphan.
+        if self._orphaned_group_runs(job_id) and not resource_stop(self.stop_reason(job_id)):
             return JobStatus("running")
         # The wrapper writes `exit` before it exits, so look once more.
         exit_code = self._exit_code(job_id)
@@ -918,6 +935,83 @@ class LocalJobHost:
     def stop_reason(self, job_id: str) -> Optional[str]:
         """Why the host killed the job (``"timeout"``, or the caller's reason), if it did."""
         return _read_text(self._path(job_id, "stopped"))
+
+    def unconfirmed_stop(self, job_id: str, reason: str | None) -> bool:
+        """Off-loop, observation only. A recorded attempt is not proof of exit."""
+        if not resource_stop(reason):
+            return False
+        try:
+            identity = self._identity(job_id)
+            if _WINDOWS or identity is None or identity.pid <= 1:
+                return True
+            # Give kernel exit teardown a bounded interval, not a signal grace.
+            # The group number is not authority to send another signal.
+            end = time.monotonic() + 0.3
+            checked_members = False
+            while True:
+                exists = _group_exists(identity.pid)
+                left = end - time.monotonic()
+                if left <= 0:
+                    return True
+                if not exists:
+                    return False
+                if sys.platform == "linux" and not checked_members and left <= 0.1:
+                    # Use the tail of the same budget, only for a lingering group.
+                    checked_members = True
+                    if _only_dead_members(identity.pid, end):
+                        return False
+                    continue
+                time.sleep(min(0.02, left))
+        except (OSError, KeyError, ValueError, OverflowError):
+            return True
+
+    def late_stops(self) -> dict[Path, tuple[dict[str, Any], str]]:
+        """Bounded outbox of late breaches, not a scan of job history.
+
+        A link is only a hint. Require the actual stop record, immutable shell
+        result, and the original call identity before routing anything.
+        """
+        from core.agent_core.tools.job_limit_copy import limit_line
+
+        stops = {}
+        # Retain the directory cursor across bounded batches. A damaged or
+        # stale page must not starve later notices, even if it cannot be removed.
+        if self._late_scan is None:
+            try:
+                self._late_scan = os.scandir(Path(self._jobs_dir, 'limits'))
+            except FileNotFoundError:
+                return stops
+        try:
+            entries = list(islice(self._late_scan, 16))
+        except OSError:
+            self._late_scan.close()
+            self._late_scan = None
+            raise
+        if len(entries) < 16:
+            self._late_scan.close()
+            self._late_scan = None
+        for entry in entries:
+            job_id = entry.name
+            try:
+                if not _JOB_ID.fullmatch(job_id) or not entry.is_file(follow_symlinks=False):
+                    continue
+                meta = self.meta(job_id)
+                call = call_instance(meta)
+                if not call or _call_job_id(call) != job_id or meta.get('job_id') != job_id:
+                    continue
+                if not os.path.samefile(entry.path, self._path(job_id, 'stopped')):
+                    continue
+                code = self._exit_code(job_id)
+                reason = self.stop_reason(job_id)
+                breach = resource_stop(reason)
+                if code is None or not breach:
+                    continue
+                uncertain = self.unconfirmed_stop(job_id, reason)
+                line = limit_line(*breach, exit_code=code, uncertain=uncertain)
+                stops[Path(entry.path)] = meta, line
+            except (OSError, KeyError, ValueError, RecursionError):
+                continue
+        return stops
 
     def never_began(self, job_id: str) -> bool:
         """Whether its wrapper has noted that the shell could not be started."""
@@ -1300,6 +1394,56 @@ async def _terminate_job(
         return True
     finally:
         windows_job.close_handle(job)
+
+
+def _only_dead_members(pgid: int, end: float) -> bool:
+    """Linux report only: a signal-zero probe can find a group of unreaped exits.
+
+    Never infer absence from an empty/filtered list, an unreadable member or
+    a zombie thread leader with other threads. Include the wrapper itself.
+    """
+    try:
+        if os.readlink('/proc/self') != str(os.getpid()):
+            return False
+        with open('/proc/self/mountinfo', 'rb') as mounts:
+            for line in mounts:
+                if time.monotonic() >= end:
+                    return False
+                fields = line.split()
+                if fields[4] == b'/proc':
+                    if fields[3] != b'/' or fields[-3] != b'proc' or b'hidepid=' in line:
+                        return False
+                    break
+            else:
+                return False
+
+        def snapshot() -> set[tuple[int, int]]:
+            dead = set()
+            with os.scandir('/proc') as entries:
+                for entry in entries:
+                    if time.monotonic() >= end:
+                        return set()
+                    if not entry.name.isdecimal():
+                        continue
+                    pid = int(entry.name)
+                    try:
+                        if os.getpgid(pid) != pgid:
+                            continue
+                    except ProcessLookupError:
+                        continue
+                    with open(f'/proc/{pid}/stat', 'rb', buffering=0) as stream:
+                        # comm may contain parentheses and newlines. Fields 3, 5, 6, 20 and 22.
+                        fields = stream.read(4096).rsplit(b') ', 1)[1].split()
+                    if (fields[0] not in (b'Z', b'X') or int(fields[2]) != pgid
+                            or int(fields[3]) != pgid or fields[17] != b'1'):
+                        return set()
+                    dead.add((pid, int(fields[19])))
+            return dead
+
+        members = snapshot()
+        return bool(members) and members == snapshot() and time.monotonic() < end
+    except (OSError, IndexError, ValueError, OverflowError):
+        return False
 
 
 def _group_exists(pgid: int) -> bool:

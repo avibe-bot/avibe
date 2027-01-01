@@ -1216,6 +1216,11 @@ class VibeyAgent(BaseAgent):
         runtime = self._runtimes.get(self._session_id(context) or "")
         return True if runtime is not None and runtime.run is not None else None
 
+    def condense(self, session_id: str) -> Optional[bool]:
+        """``Agent.condense`` for the Turn this Session is in; None outside one."""
+        run = self._run_for(session_id, None)
+        return run.agent.condense() if run is not None and run.agent is not None and not run.settled else None
+
     # --- steering (core.agent_steering) --------------------------------------
 
     def steering_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
@@ -2563,6 +2568,10 @@ class VibeyAgent(BaseAgent):
         return row.author_name, metadata.get("turn_id"), metadata.get(RECOVERY_MARKER) is True, metadata.get(_CALL_JOB_SLOT) is True
 
     def _job_route(self, meta: Mapping[str, Any]) -> dict[str, Any]:
+        return self.job_route_for(self._engine, meta)
+
+    @classmethod
+    def job_route_for(cls, engine, meta: Mapping[str, Any]) -> dict[str, Any]:
         """A job Watch's Agent and authorization, from the job's owning Turn (fail closed).
 
         The same rule for every hand-over, in a Turn or at startup: the owning response
@@ -2583,7 +2592,7 @@ class VibeyAgent(BaseAgent):
         if call is None:
             return {"unverifiable_remote": True}
         session_id = call.session_id
-        with self._engine.connect() as conn:
+        with engine.connect() as conn:
             owner = conn.execute(
                 select(messages.c.author_name, messages.c.metadata_json).where(
                     messages.c.id == call.response_id,
@@ -2591,7 +2600,7 @@ class VibeyAgent(BaseAgent):
                     messages.c.context_seq == call.response_seq,
                 )
             ).first()
-            origin = self._turn_initial_input(
+            origin = cls._turn_initial_input(
                 conn, session_id, call.response_seq, turn_id=_json_object(owner.metadata_json).get("turn_id")
             ) if owner else None
         if owner is None or origin is None:
@@ -3873,9 +3882,10 @@ class VibeyAgent(BaseAgent):
                 sql_text(
                     # Initial batches come from one Session's FIFO/request; steer
                     # acceptance checks Turn ownership; both use that Session's
-                    # snapshot. Seek distinct (state, session_id) prefixes rather
-                    # than walking completed Turns or hydrating their deliveries.
-                    """with recursive states(state) as (
+                    # snapshot. For each Turn state jump from one owner to the
+                    # next possible input, then to the first owner at or beyond
+                    # it. No matching Session can lie in either skipped gap.
+                    f"""with recursive states(state) as (
                         select min(state) from session_turns indexed by ix_session_turns_recovery_owner
                         where backend = :backend
                         union all
@@ -3889,7 +3899,11 @@ class VibeyAgent(BaseAgent):
                         union all
                         select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
                                        where backend = :backend and state = owners.state
-                                       and session_id > owners.session_id)
+                                       and session_id >= (
+                                           select min(session_id) from messages indexed by ix_messages_vibey_recovery_input
+                                           where {VIBEY_RECOVERY_INPUT_PREDICATE}
+                                             and session_id > owners.session_id
+                                       ))
                         from owners where session_id is not null
                     ), vibey_sessions as materialized (
                         select distinct session_id from owners where session_id is not null

@@ -928,12 +928,12 @@ def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | Non
             f"SELECT context_seq, content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND +session_id = :sid AND +author = 'agent' "
             "AND context_seq IS NOT NULL AND instr(content_json, 'vibe') ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).all():
         for call in message_from_dict(json.loads(row.content_json)["model"]["message"]).tool_calls:
-            command = str(call.arguments.get("command") or "")
-            said = said_in(command)
-            to_him = [words for reader, words in said or () if reader and not here.isdisjoint((reader, reader.rpartition("/")[0])) and strip_silent_blocks(words).strip()]
             # Another response of the same Turn may give its call the same id: the first result behind this one is its own.
+            result = next((each for each in results if each.call == call.id and each.context_seq > row.context_seq), None)
+            said = said_in(str(call.arguments.get("command") or ""), ran=not (result and result.never))
+            to_him = [words for reader, words in said or () if reader and not here.isdisjoint((reader, reader.rpartition("/")[0])) and strip_silent_blocks(words).strip()]
             # Where a command says several things, that line can be about one of them, and the next was heard and refused.
-            if not next((result.never or result.away and len(said or ()) == 1 for result in results if result.call == call.id and result.context_seq > row.context_seq), None):
+            if not (result and (result.never or result.away and len(said or ()) == 1)):
                 if said is None or to_him:
                     return None
             elif to_him:
@@ -1177,7 +1177,7 @@ def _who(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, An
     elif "doing" in facts:
         line = facts["doing"]
     elif not _writes_before(conn, session_id, turn_id):
-        line = ""  # What ``vibe who set`` said before its first slip is older than all it says now (Product, 2026-12-29).
+        line = ""  # What ``vibe who set``, gone since, said before its first slip is older than all it says now (Product, 2026-12-29).
     else:
         return
     line = "".join(c for c in line if c.isprintable()).strip()

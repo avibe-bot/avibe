@@ -1252,7 +1252,10 @@ def _pid_alive_windows(pid: int) -> bool:
         return False
 
 
-def _terminate_process_windows(pid: int, timeout: float = 5, *, process: psutil.Process | None = None) -> bool:
+def _terminate_process_windows(
+    pid: int, timeout: float = 5, *, process: psutil.Process | None = None,
+    verify: Callable[[], bool] | None = None,
+) -> bool:
     if pid <= 0:
         return False
 
@@ -1278,6 +1281,8 @@ def _terminate_process_windows(pid: int, timeout: float = 5, *, process: psutil.
             # selected generation *after* opening it, before terminating it.
             if process is not None and not process.is_running():
                 return True
+            if verify is not None and not verify():
+                return False
             if not kernel32.TerminateProcess(handle, 1):
                 return False
 
@@ -2523,6 +2528,20 @@ def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5, 
     if token is None and require_readable:
         raise OSError('Cannot check live process start')
     return token == record.start_token
+
+
+def recorded_pid_reused(path: Path, pid: int, *, timeout_seconds: float = 0.05) -> bool:
+    """Whether another program has this number by now: both starts are known, and they differ. What cannot be compared is not."""
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds)
+    except (MigrationLockTimeout, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+    if record is None or record.pid != pid or not isinstance(record.start_token, str):
+        return False
+    token = process_start_token(pid)
+    return token is not None and token != record.start_token
 
 
 def _verified_service_stop_lock(pid: int) -> bool:

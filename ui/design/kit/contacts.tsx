@@ -529,7 +529,7 @@ function Own({ own }: { own: OwnLine }) {
 }
 
 /** A partner's entry: who it is, what it is doing now (its line of `vibe who`), what may interrupt it, in
- *  its own words (`vibe who set --when`), and whom outside it writes with. Read only: the words are the
+ *  its own words, and whom outside it writes with. Read only: the words are the
  *  partner's, so he changes them by telling it. A section with nothing to say is not drawn; the one about
  *  interrupting always is, because it is the one he may want to ask for. */
 export function PartnerEntry({

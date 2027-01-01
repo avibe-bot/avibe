@@ -62,6 +62,9 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+# False takes long conversations back to ordinary HTTP for everybody, in this one place.
+SEND_ONLY_WHAT_IS_NEW = True
+
 MODEL_HUB_STARTUP_TIMEOUT_SECONDS = 30.0
 MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS = 5.0
 # Soft Go runtime heap limit for the managed cli-proxy-api daemon so idle
@@ -553,6 +556,8 @@ class EngineSupervisor:
 
     @property
     def native_responses_enabled(self) -> bool:
+        if not SEND_ONLY_WHAT_IS_NEW:
+            return False
         # Require the actual managed engine generation. No version or manifest grants support.
         # An older one may serve; what this road asks of an engine is this Avibe's own.
         generation = self._generation

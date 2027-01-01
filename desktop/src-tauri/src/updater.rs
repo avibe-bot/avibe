@@ -887,17 +887,30 @@ pub(crate) async fn handle_launch_failure(
             backup: &Path,
             version: &str,
             expected_bundle_runtime_id: Option<&str>,
-        ) -> Option<DatabaseRevisionCheck> {
-            super::update_install::verify_rollback_backup(backup, version, expected_bundle_runtime_id).then(|| {
-                current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
-                    check_bundle_database_compatibility_for_rollback(
-                        &super::update_install::rollback_runtime_dir(backup),
-                        &self.data_dir.join("runtime"),
-                        &self.data_dir.join("backends"),
-                        &home,
-                    )
-                })
-            })
+        ) -> BackupCheckOutcome {
+            match super::update_install::verify_rollback_backup(backup, version, expected_bundle_runtime_id) {
+                super::update_install::BackupVerification::Valid => {
+                    let db = current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
+                        check_bundle_database_compatibility_for_rollback(
+                            &super::update_install::rollback_runtime_dir(backup),
+                            &self.data_dir.join("runtime"),
+                            &self.data_dir.join("backends"),
+                            &home,
+                        )
+                    });
+                    BackupCheckOutcome::Valid(db)
+                }
+                super::update_install::BackupVerification::Invalid => BackupCheckOutcome::Invalid,
+                super::update_install::BackupVerification::CouldNotCheck(reason) => {
+                    if let Some(shell) = self.app.try_state::<super::Shell>() {
+                        shell.diagnostics.record(
+                            "update.rollback.backup_check",
+                            &[("result", "could_not_check".to_owned()), ("reason", reason.to_owned())],
+                        );
+                    }
+                    BackupCheckOutcome::CouldNotCheck
+                }
+            }
         }
         fn stop_new_runtime(&self, allowed: Option<&str>, backup: &Path) -> RollbackStopOutcome {
             let (old_rt, data) = (
@@ -1052,10 +1065,6 @@ fn label(phase: Phase, c: &Catalog) -> &str {
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let c = catalog();
     let channel_path = app.path().app_local_data_dir()?.join("update-channel.json");
-    let channel = std::fs::read(&channel_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| Channel::for_version(&app.package_info().version));
     // Beside `computer-use.json`, where the Runtime already finds desktop state.
     #[cfg(target_os = "macos")]
     let status_dir = super::computer_use::state_dir(app)?;
@@ -1063,6 +1072,11 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let status_dir = app.path().app_data_dir()?;
     let status = UpdateStatusStore::new(status_dir.join(UPDATE_STATUS_FILE));
     let previous = status.read().ok().flatten();
+    let channel = starting_channel(
+        &channel_path,
+        Channel::for_version(&app.package_info().version),
+        previous.as_ref(),
+    );
     let remote_request = previous.as_ref().and_then(|record| record.remote_request.clone());
     let control_request = previous
         .as_ref()
@@ -1131,6 +1145,7 @@ fn automatic_install_due(offered: Option<&str>, version: &str, skipped: Option<&
 async fn auto_update_loop(app: AppHandle) {
     let mut idle_since = Instant::now();
     let mut next_check = Instant::now() + AUTO_UPDATE_IDLE_WINDOW;
+    let mut next_look = Instant::now() + AUTO_UPDATE_CHECK_INTERVAL;
     let mut offered = None::<String>;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1140,6 +1155,10 @@ async fn auto_update_loop(app: AppHandle) {
             idle_since = now;
             next_check = now + AUTO_UPDATE_CHECK_INTERVAL;
             offered = None;
+            if now >= next_look {
+                hourly_look(&app).await;
+                next_look = Instant::now() + AUTO_UPDATE_CHECK_INTERVAL;
+            }
             continue;
         }
         if crate::instance_client::presentation_busy(&app) {
@@ -1156,6 +1175,59 @@ async fn auto_update_loop(app: AppHandle) {
         auto_update_tick(&app, &mut offered).await;
         next_check = Instant::now() + AUTO_UPDATE_CHECK_INTERVAL;
     }
+}
+
+/// With automatic updates off the App still looks once an hour, so that the button is there when there is
+/// something to install; it installs nothing. Nobody asked for this look, so it stays out of the way: it does not
+/// show as a check, holds no gate while it reads, and when it fails it changes nothing.
+async fn hourly_look(app: &AppHandle) {
+    if KEY.trim().is_empty() || TARGET == "unsupported" {
+        return;
+    }
+    let updater = app.state::<Updater>();
+    let channel = updater.state.lock().expect("updater state").channel;
+    let found = match find_update(app, channel, Discovery::Hourly).await {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("desktop hourly update check: {error}");
+            return;
+        }
+    };
+    let concluded = conclude_hourly_look(
+        &mut updater.state.lock().expect("updater state"),
+        &updater.busy,
+        channel,
+        found,
+    );
+    if concluded {
+        publish_check(app);
+        settle_update(app, None, Settlement::Completed);
+    }
+}
+
+/// Puts what the look found into the state, and takes the gate for whoever publishes it. An answer to a question
+/// that no longer stands, or that comes while something else is at work, is dropped, and the gate left alone.
+/// An offer already shown gives way only to a newer one, since the person may have found it with a check of
+/// their own, which sees releases this look does not (`Discovery`).
+fn conclude_hourly_look(state: &mut State, busy: &AtomicBool, channel: Channel, found: Option<Manifest>) -> bool {
+    if state.auto_update || state.channel != channel || busy.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let shown = state.manifest.as_ref().filter(|_| state.phase == Phase::Available);
+    match (found, shown) {
+        (Some(manifest), Some(shown)) if !manifest.is_newer_than(shown) => {}
+        (Some(manifest), _) => {
+            state.availability_interactive = false;
+            apply_available(state, manifest);
+        }
+        (None, Some(_)) => {}
+        (None, None) => {
+            state.phase = Phase::Current;
+            state.latest = None;
+            state.manifest = None;
+        }
+    }
+    true
 }
 
 async fn auto_update_tick(app: &AppHandle, offered: &mut Option<String>) {
@@ -1300,6 +1372,26 @@ fn set_available(app: &AppHandle, manifest: Manifest) {
     set_state(app, Phase::Available, latest);
     emit_state(app);
 }
+/// The channel the App starts on: the one the person has set, else previews for whoever runs one or comes from one
+/// (`previous`, the last check of the App that ran before), else stable. Previews found that way are written down,
+/// so that taking a stable release does not end them. Stable is not: whoever then installs a preview by hand goes
+/// on getting previews.
+fn starting_channel(path: &Path, own: Channel, previous: Option<&UpdateStatusRecord>) -> Channel {
+    if let Some(chosen) = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        return chosen;
+    }
+    if own == Channel::Stable && previous.is_none_or(|record| record.channel == Channel::Stable) {
+        return Channel::Stable;
+    }
+    if let Err(error) = persist_channel(path, Channel::Test) {
+        eprintln!("desktop update channel: {error}");
+    }
+    Channel::Test
+}
+
 fn persist_channel(path: &Path, channel: Channel) -> io::Result<()> {
     let parent = path
         .parent()
@@ -1564,15 +1656,17 @@ async fn releases(client: &reqwest::Client) -> Result<Vec<Release>, String> {
     Err("release history exceeds discovery bound".into())
 }
 /// Who started a check. A silent release (`update-notification=none`,
-/// docs/release.md) is not announced: automatic checks (startup and the
-/// auto-update tick) never see it, so they neither offer nor install it, and
-/// still find the newest announced release. An explicit check (the user's own
+/// docs/release.md) is not announced: automatic checks (startup, the
+/// auto-update tick and the hourly look while automatic updates are off) never
+/// see it, so they neither offer nor install it, and still find the newest
+/// announced release. An explicit check (the user's own
 /// check or channel switch, or a manager's check) sees every release. A
 /// manager's install request sees a silent release only when it names it, so
 /// it resolves to whichever offer the manager was shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Discovery<'a> {
     Automatic,
+    Hourly,
     Explicit,
     Requested(&'a str),
 }
@@ -1590,7 +1684,7 @@ impl Discovery<'_> {
         releases
             .into_iter()
             .filter(|release| match self {
-                Self::Automatic => !release.silent,
+                Self::Automatic | Self::Hourly => !release.silent,
                 Self::Explicit => true,
                 Self::Requested(target) => {
                     !release.silent
@@ -1610,7 +1704,7 @@ fn version_blocked_by_rollback(
     rollback: Option<&avibe_runtime_host::update_rollback::UpdateRollbackRecord>,
 ) -> bool {
     use avibe_runtime_host::update_rollback::UpdateRollbackState as S;
-    matches!(discovery, Discovery::Automatic)
+    matches!(discovery, Discovery::Automatic | Discovery::Hourly)
         && rollback.is_some_and(|rec| {
             matches!(rec.state, S::RolledBack | S::Swapping)
                 && rec.from_version == current
@@ -1630,7 +1724,7 @@ async fn find_update(app: &AppHandle, channel: Channel, discovery: Discovery<'_>
     if version <= app.package_info().version {
         return Ok(None);
     }
-    if matches!(discovery, Discovery::Automatic) {
+    if matches!(discovery, Discovery::Automatic | Discovery::Hourly) {
         use avibe_runtime_host::update_rollback::{UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
         let rollback = app.path().app_local_data_dir().ok().and_then(|dir| {
             UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE))
@@ -1647,7 +1741,9 @@ async fn find_update(app: &AppHandle, channel: Channel, discovery: Discovery<'_>
             return Ok(None);
         }
     }
-    set_state(app, Phase::Checking, Some(version.to_string()));
+    if discovery != Discovery::Hourly {
+        set_state(app, Phase::Checking, Some(version.to_string()));
+    }
     let name = update::manifest_name(TARGET);
     let signature = format!("{name}.sig");
     if !release.assets.contains(&name) || !release.assets.contains(&signature) {
@@ -2754,6 +2850,7 @@ mod tests {
         // Automatic checks never see a silent release, so there is nothing to
         // offer or install, and an announced release below it is still found.
         assert_eq!(latest(Discovery::Automatic, std::slice::from_ref(&silent_rc)), None);
+        assert_eq!(latest(Discovery::Hourly, std::slice::from_ref(&silent_rc)), None);
         assert_eq!(
             latest(Discovery::Automatic, &[silent_rc.clone(), announced.clone()]).as_deref(),
             Some("v3.2.7")
@@ -2803,6 +2900,52 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_never_changes_which_releases_are_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-channel.json");
+        let checked = |current: &str, channel: Channel| {
+            UpdateStatusRecord::new(
+                UpdateStatusPhase::Current,
+                current,
+                None,
+                channel,
+                SystemTime::UNIX_EPOCH,
+            )
+        };
+        let own = |tag: &str| Channel::of(tag.starts_with("gh-"));
+
+        // A stable App nobody has touched stays on stable, over its updates, and nothing is written down.
+        assert_eq!(starting_channel(&path, own("v3.3.0"), None), Channel::Stable);
+        let stable = checked("3.3.0", Channel::Stable);
+        assert_eq!(starting_channel(&path, own("v3.3.1"), Some(&stable)), Channel::Stable);
+        assert!(!path.exists());
+
+        // A preview from before this rule left no file, only its last check. The stable that follows goes on
+        // offering previews, also once its own checks are the last ones.
+        let preview = checked("3.3.0-rc.13", Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.0"), Some(&preview)), Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.0"), None), Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.1"), Some(&stable)), Channel::Test);
+
+        // What the person sets counts, whatever runs and whatever ran.
+        persist_channel(&path, Channel::Stable).unwrap();
+        assert_eq!(
+            starting_channel(&path, own("gh-v3.3.2rc1"), Some(&preview)),
+            Channel::Stable
+        );
+
+        // A preview writes itself down at its first start, as one that cannot read the file does.
+        for unreadable in [None, Some("{")] {
+            let _ = fs::remove_file(&path);
+            if let Some(text) = unreadable {
+                fs::write(&path, text).unwrap();
+            }
+            assert_eq!(starting_channel(&path, own("gh-v3.3.1rc2"), None), Channel::Test);
+            assert_eq!(starting_channel(&path, own("v3.3.1"), None), Channel::Test);
+        }
+    }
+
+    #[test]
     fn malformed_automatic_update_preference_fails_closed_to_the_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-auto.json");
@@ -2824,6 +2967,59 @@ mod tests {
             start,
             start + AUTO_UPDATE_CHECK_INTERVAL,
         ));
+    }
+
+    #[test]
+    fn hourly_look_offers_what_is_new_and_never_takes_away_what_is_shown() {
+        let busy = AtomicBool::new(false);
+        // Whether it said something and holds the gate to publish it; the gate is given back for the next one.
+        let look = |state: &mut State, found: Option<&str>| {
+            let told = conclude_hourly_look(state, &busy, Channel::Stable, found.map(discovered_manifest));
+            assert_eq!(busy.swap(false, Ordering::SeqCst), told);
+            let shown = state.manifest.as_ref().map(|manifest| manifest.version.clone());
+            (told, state.phase, shown)
+        };
+        let some = |version: &str| Some(version.to_owned());
+
+        // Nothing was offered: a release puts the button there, and the next newer one takes its place.
+        let mut state = state_with_manifest();
+        state.auto_update = false;
+        for phase in [Phase::Idle, Phase::Current, Phase::Error] {
+            (state.phase, state.manifest, state.latest) = (phase, None, None);
+            assert_eq!(look(&mut state, Some("3.2.7")), (true, Phase::Available, some("3.2.7")));
+        }
+        assert_eq!(state.latest.as_deref(), Some("3.2.7"));
+        assert_eq!(look(&mut state, Some("3.2.8")), (true, Phase::Available, some("3.2.8")));
+        assert_eq!(state.latest.as_deref(), Some("3.2.8"));
+        assert!(!state.availability_interactive);
+
+        // The person's own check found a release this look cannot see: it stays, and stays theirs.
+        state.availability_interactive = true;
+        for found in [None, Some("3.2.7"), Some("3.2.8")] {
+            assert_eq!(look(&mut state, found), (true, Phase::Available, some("3.2.8")));
+            assert!(state.availability_interactive);
+        }
+
+        // Nothing to offer and nothing shown: up to date, also after a check that had failed.
+        (state.phase, state.manifest) = (Phase::Error, None);
+        assert_eq!(look(&mut state, None), (true, Phase::Current, None));
+
+        // The channel or the setting was changed while it read: it says nothing and takes no gate.
+        state.channel = Channel::Test;
+        assert_eq!(look(&mut state, Some("3.2.9")), (false, Phase::Current, None));
+        (state.channel, state.auto_update) = (Channel::Stable, true);
+        assert_eq!(look(&mut state, Some("3.2.9")), (false, Phase::Current, None));
+        // Something else is at work, a check or an install: that keeps the gate and the state.
+        state.auto_update = false;
+        busy.store(true, Ordering::SeqCst);
+        assert!(!conclude_hourly_look(
+            &mut state,
+            &busy,
+            Channel::Stable,
+            Some(discovered_manifest("3.2.9"))
+        ));
+        assert!(busy.load(Ordering::SeqCst));
+        assert_eq!((state.phase, state.manifest.is_none()), (Phase::Current, true));
     }
 
     #[test]

@@ -9,6 +9,7 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import bot.avibe.android.direct.WorkbenchRouteReady
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
@@ -38,10 +39,8 @@ internal class NativeBridge(
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
-        if (!compatibility) {
-            put("app", 1).put("badge", 1)
-            if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
-        }
+        if (!compatibility) put("app", 1).put("badge", 1)
+        if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -55,6 +54,7 @@ internal class NativeBridge(
     private var compatibilitySource: String? = null
     private var compatibilityDocument: String? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
+    private var workbenchRoute: WorkbenchRouteReady? = null
     private var document = 0L
     private var lastHaptic = -100L
 
@@ -98,10 +98,26 @@ internal class NativeBridge(
         document++
         compatibilityDocument = null
         replyToDocument = null
+        clearWorkbenchRouteReady()
     }
 
     fun emit(event: String, payload: Any = JSONObject.NULL) {
         replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", payload).toString())
+    }
+
+    fun workbenchRouteReady(ready: WorkbenchRouteReady) {
+        workbenchRoute = ready
+        emitWorkbenchRouteReady()
+    }
+
+    fun clearWorkbenchRouteReady() {
+        workbenchRoute = null
+    }
+
+    private fun emitWorkbenchRouteReady() {
+        val ready = workbenchRoute ?: return
+        if (!isForegroundInstance() || !ready.isCurrent()) return
+        emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
     }
 
     fun close() {
@@ -137,6 +153,7 @@ internal class NativeBridge(
         }
         if (request.length() == 1 && request.opt("subscribe") == true) {
             replyToDocument = reply
+            emitWorkbenchRouteReady()
             return
         }
         val method = request.opt("method") as? String
@@ -175,8 +192,11 @@ internal class NativeBridge(
     }
 
     private fun answer(method: String, params: JSONObject): JSONObject = when (method) {
-        "app.info" -> if (params.length() == 0) success(metadata)
-        else error("invalid_argument", "app.info takes no parameters.")
+        "app.info" -> when {
+            params.length() != 0 -> error("invalid_argument", "app.info takes no parameters.")
+            compatibility && showAccount == null -> unsupported()
+            else -> success(metadata)
+        }
         "app.openExternal" -> {
             val url = params.opt("url") as? String
             when {
@@ -302,6 +322,7 @@ internal class NativeBridge(
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
         val documentSaveMethods = setOf("documentSave.begin", "documentSave.append", "documentSave.finish", "documentSave.cancel")
         val compatibilityMethods = documentSaveMethods + setOf(
+            "app.info", "app.setAccountActionAvailable", "app.showAccount", "app.showInstances",
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
             "localNotifications.status", "localNotifications.enable",

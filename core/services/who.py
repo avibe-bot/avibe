@@ -150,13 +150,6 @@ class WhoNotFound(ValueError):
     """No visible Bot or Session for this lookup."""
 
 
-def set_when(conn: Connection, session_id: str, line: str) -> None:
-    from storage.message_when import set_when as store_when
-
-    _check_line_owner(conn, session_id)
-    store_when(conn, session_id, line)
-
-
 def _check_line_owner(conn: Connection, session_id: str) -> None:
     if is_partner_topic(session_id):
         raise WhoNotFound(session_id)
@@ -1430,7 +1423,7 @@ class Roster:
                 recent_hours=hours,
                 recent=[self.detail(i, _batch=detail_batch) for i in shown_recent if self.session(i)],
             )
-            return self._with_when(out, sid)
+            return out
         return out
 
     def _activity_sets(self, cutoff: str):
@@ -1508,12 +1501,6 @@ class Roster:
             self._activity_sets_cache.clear()
             self._children_cache.clear()
 
-    def _with_when(self, detail, sid):
-        line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (sid,)).scalar()
-        if line:
-            detail['when'] = line
-        return detail
-
     def _snapshot(self, *, session_id, handle, address, query, all_rows):
         if query is not None and query.strip():
             return self.search(query.strip(), all_rows=all_rows)
@@ -1535,7 +1522,7 @@ class Roster:
             if not self.hidden(address) and self.session(address):
                 if all_rows:
                     raise ValueError("--all cannot be used with a Session id.")
-                return {"session": self._with_when(self.detail(address), address)}
+                return {"session": self.detail(address)}
             bot = next((b for b in self.bots.values() if b.handle == address), None)
             if bot is not None:
                 return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
@@ -1549,7 +1536,7 @@ class Roster:
                 except (LookupError, PermissionError):
                     raise WhoNotFound(session_id) from None
                 return {"session": dict(self.detail(session_id), partner=topic["partner"])}
-            return {"session": self._with_when(self.detail(session_id), session_id)}
+            return {"session": self.detail(session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:

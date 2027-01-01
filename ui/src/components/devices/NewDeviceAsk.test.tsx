@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../../i18n';
 import { announceDevicesWaiting } from '../../lib/devicesWaiting';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
+import { DevicesApiError } from './api';
 import { NewDeviceAsk, NO_ANSWER_MS } from './NewDeviceAsk';
 import type { Device } from './types';
 
 const api = vi.hoisted(() => ({ waiting: vi.fn(), answerWaiting: vi.fn() }));
-vi.mock('./api', () => ({ devicesApi: api }));
+vi.mock('./api', async (original) => ({ ...await original<typeof import('./api')>(), devicesApi: api }));
 
 const knock = (id: string, more: Partial<Device> = {}): Device => ({
   id, group: 'mine', kind: 'browser', name: `Safari ${id}`, client: { kind: 'browser' }, functions: [], account: 'max@example.test',
@@ -40,6 +41,41 @@ describe('the question about a new device, on whatever page is open', () => {
     expect(api.answerWaiting).toHaveBeenCalledWith('a', true);
     await act(async () => { await vi.advanceTimersByTimeAsync(2_700); });
     expect(card()).toBeNull();
+  });
+
+  it('comes also when the first answers to who waits are lost', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValueOnce(new Error('busy')).mockRejectedValueOnce(new Error('busy'));
+    render(<NewDeviceAsk />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+    expect([api.waiting.mock.calls.length, card()]).toEqual([2, null]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+    expect(card()).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(api.waiting).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks a home that stays silent less and less often, and at once when it speaks', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValue(new DevicesApiError(503, 'unavailable', {}));
+    render(<NewDeviceAsk />);
+    for (let second = 0; second < 600; second += 1) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(api.waiting.mock.calls.length).toBeLessThan(16);
+    const before = api.waiting.mock.calls.length;
+    await act(async () => { announceDevicesWaiting(); });
+    expect(api.waiting).toHaveBeenCalledTimes(before + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_200); });
+    expect(api.waiting).toHaveBeenCalledTimes(before + 2);
+  });
+
+  it('takes a refusal for an answer', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValue(new DevicesApiError(403, 'device_access_forbidden', {}));
+    render(<NewDeviceAsk />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect([api.waiting.mock.calls.length, card()]).toEqual([1, null]);
   });
 
   it('keeps what to do next after a no until it is put away', async () => {
@@ -92,19 +128,80 @@ describe('the question about a new device, on whatever page is open', () => {
   });
 
   it('takes no answer from a finger that was already on its way, for the next device neither', async () => {
+    // The clock stands still between the steps: on a busy machine finding the button alone may take longer than the card waits.
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const press = () => fireEvent.click(screen.getByRole('button', { name: '是我' }));
     list = [knock('a'), knock('b')];
     render(<NewDeviceAsk />);
-    fireEvent.click(await screen.findByRole('button', { name: '是我' }));
+    await pass(0);
+    press();
+    await pass(NO_ANSWER_MS - 1);
+    press();
     expect(api.answerWaiting).not.toHaveBeenCalled();
-    await settled();
+    await pass(1);
     list = [knock('b')];  // Answered elsewhere: the next one stands in the same place.
     act(() => announceDevicesWaiting());
-    await screen.findByText('Safari b');
-    fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    await pass(0);
+    expect(screen.getByText('Safari b')).toBeTruthy();
+    press();
+    await pass(NO_ANSWER_MS - 1);
+    press();
     expect(api.answerWaiting).not.toHaveBeenCalled();
+    await pass(1);
+    press();
+    expect(api.answerWaiting).toHaveBeenCalledExactlyOnceWith('b', true);
+    await pass(0);
+  });
+
+  it('is never for a moment ready for the next device because it was for the one before', async () => {
+    list = [knock('a'), knock('b')];
+    render(<NewDeviceAsk />);
+    await screen.findByText('Safari a');
     await settled();
-    fireEvent.click(screen.getByRole('button', { name: '是我' }));
-    await waitFor(() => expect(api.answerWaiting).toHaveBeenCalledWith('b', true));
+    // A finger that comes down in the very moment the next one stands there.
+    const pressed = new Promise<void>((done) => {
+      const seen = new MutationObserver(() => {
+        if (!card()?.textContent?.includes('Safari b')) return;
+        seen.disconnect();
+        [...card()!.querySelectorAll('button')].find((each) => each.textContent === '是我')!.click();
+        done();
+      });
+      seen.observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    list = [knock('b')];
+    announceDevicesWaiting();
+    await pressed;
+    expect(api.answerWaiting).not.toHaveBeenCalled();
+    await act(async () => {});
+  });
+
+  it('begins to wait anew when he comes back to the page', async () => {
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const press = () => fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    const seen = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const look = (state: DocumentVisibilityState) => { seen.mockReturnValue(state); act(() => { document.dispatchEvent(new Event('visibilitychange')); }); };
+    try {
+      list = [knock('a'), knock('b')];
+      render(<NewDeviceAsk />);
+      await pass(NO_ANSWER_MS);
+      look('hidden');
+      list = [knock('b')];
+      act(() => announceDevicesWaiting());
+      await pass(0);
+      expect(screen.getByText('Safari b')).toBeTruthy();
+      await pass(60_000);
+      look('visible');
+      press();
+      await pass(NO_ANSWER_MS - 1);
+      press();
+      expect(api.answerWaiting).not.toHaveBeenCalled();
+      await pass(1);
+      press();
+      expect(api.answerWaiting).toHaveBeenCalledExactlyOnceWith('b', true);
+      await pass(0);
+    } finally { seen.mockRestore(); }
   });
 
   it('says aloud that it is here and what became of it, and takes no focus', async () => {

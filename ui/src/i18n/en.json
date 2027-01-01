@@ -3279,7 +3279,18 @@
           "opencode": "OpenCode configuration"
         },
         "detailsLabel": "What an import does",
-        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called."
+        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called.",
+        "silentProjects": {
+          "one": "\"{{name}}\" didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
+          "many_one": "{{count}} project didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
+          "many_other": "{{count}} projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+          "scanMany_one": "Avibe can't read the folder of {{count}} project right now.",
+          "scanMany_other": "Avibe can't read the folders of {{count}} projects right now.",
+          "shellKeptOne": "The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.",
+          "shellKeptMany": "The key in your shell startup file was left in place, because those projects may still use it. Once those projects are back, all of them are listed again and you can clean them up then.",
+          "show": "Show projects",
+          "hide": "Hide projects"
+        }
       },
       "sourceTest": {
         "open": "Test",
@@ -6541,6 +6552,7 @@
       "background": "Background",
       "hue": "Hue {{hue}}",
       "defaultHint": "Optional: by default it shows the name's first character on a color the name decides.",
+      "contactsSee": "Contacts who use Avibe and exchange letters with it see this avatar too.",
       "dropHint": "Drop an image here, or click to choose",
       "formats": "PNG, JPG, or WebP, cropped to a circle",
       "unsupported": "Choose a PNG, JPG, or WebP image.",
@@ -7368,6 +7380,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineIsReplaced": "Avibe is replacing a component the models need. This usually takes a few minutes, and your message is answered by itself afterwards.",
       "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
@@ -7873,7 +7886,9 @@
       "retryHint": "Automatic startup retries stopped after failure. Your input is retained. Resolve the error, then use Send now or Retry on the failure notice.",
       "retryHintAgentUnavailable": "The Agent can't run, so your input is kept. Use Continue on Vibey on the failure notice, or Send now once the Agent is back.",
       "waitingForModel": "Waiting for a model · {{count}}",
+      "waitsForModelHint": "Sent by itself once a model is connected. Until then you can recall or remove it.",
       "retryHintNoModel": "Connect a model, then send.",
+      "leftoverHint": "Work from before the restart is still running. Your message is handled when it ends. To not wait, open ⋯ above and choose Stop now.",
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",
@@ -9725,6 +9740,7 @@
     },
     "noText": "No words yet",
     "liveUnavailable": "Live transcript unavailable; the whole take is transcribed when you release",
+    "weakConnection": "Weak connection: your words will be recognized when you finish",
     "pending": {
       "title": "Voice not transcribed yet",
       "ready": "Voice transcribed",
@@ -10005,6 +10021,13 @@
         "title": "Couldn't change the setting",
         "detail": "The computer running Avibe didn't accept the change. You can try again."
       },
+      "pythonVersion": {
+        "reasonOnly": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works.",
+        "posix": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
+        "powershell": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
+        "posixRestartWarning": "This restarts Avibe once and briefly interrupts your tasks.",
+        "venvHint": "If you're in a virtual environment, deactivate it first."
+      },
       "disk-full": {
         "title": "Not enough free space to update",
         "detail": "Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update."
@@ -10148,6 +10171,7 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "refused": "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it.",
       "held": {
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
@@ -10643,6 +10667,14 @@
       "action": "Go to Bind again",
       "bodySupport": "{{host}} was not set from this computer; someone may have its device key. Contact <mail>{{email}}</mail>."
     },
+    "renewedElsewhere": {
+      "title": "The remote access key here is out of date",
+      "body": "This Avibe's key has been renewed, and the one here is the old one. There are two usual reasons: an earlier backup was restored here, or the same Avibe is also on another computer. Once remote access here disconnects, it cannot come back.",
+      "atComputer": "To go on using this computer, bind again here. If the copy on another computer was not made by you, bind again right away too: its remote access then stops.",
+      "fromElsewhere": "To go on using this one, go to the computer it runs on, open Connection under Devices, and bind again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "organization": "To go on using this one, the owner of this Avibe opens a terminal on the computer it runs on, runs vibe remote login, and binds it again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "rebindLine": "The remote access key here is out of date; once it disconnects it cannot come back. Bind again; if there is another copy, its remote access stops."
+    },
     "rebind": {
       "title": "Bind remote access again",
       "hint": "For when you suspect someone changed this computer's remote access: the old device key stops working.",
@@ -10775,7 +10807,7 @@
         "account": "Account",
         "time": "Time",
         "from": "From",
-        "firstCame": "First came",
+        "firstCame": "First sign-in",
         "yes": "Confirmed"
       },
       "seen": {
@@ -10804,6 +10836,7 @@
         "noScreen": "If that computer has no screen, run <command>vibe remote allow</command> in its terminal.",
         "listening": "Waiting for you to confirm",
         "listeningOwner": "Waiting for the owner to allow it",
+        "opening": "Confirmed. Opening…",
         "until": "Valid until {{time}}",
         "signOut": "Sign out",
         "refused": "This device was not let into this Avibe.",
@@ -10915,6 +10948,8 @@
     "takenBack": "Taken back",
     "keptTabs": "The tabs stay with you.",
     "done": "Done",
+    "newDeviceWaits": "This browser is a new device. It connects by itself once it is confirmed in Avibe.",
+    "linkEnded": "The instance disconnected this browser. You can connect it again if you need to.",
     "identityFailed": "The instance’s identity could not be verified.",
     "instanceKeyChanged": "Instance security key changed.",
     "reconnectConfirmationTitle": "Confirm before reconnecting",

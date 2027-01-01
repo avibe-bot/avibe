@@ -4667,7 +4667,7 @@ mod tests {
                 _: &Path,
                 _: &str,
                 _: Option<&str>,
-            ) -> Option<crate::migration::DatabaseRevisionCheck> {
+            ) -> crate::update_rollback::BackupCheckOutcome {
                 panic!("must not enter rollback exchange")
             }
             fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {

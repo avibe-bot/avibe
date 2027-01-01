@@ -5,12 +5,16 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import http.client
+import json
 import logging
 import math
+import re
 import statistics
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
@@ -54,6 +58,33 @@ class MetricsSample:
     timeout_packet_loss_by_connection: tuple[tuple[str, float], ...] = ()
     # None means unknown; the Prometheus dialing gauge cannot prove a disconnected tunnel.
     registered_connections: int | None = None
+    # Indexed separately from the sorted display aggregates. Missing or ambiguous
+    # labels are unknown, never matched by sample order.
+    lines: tuple[tuple[str | None, float | None], ...] = ()
+    # QUIC gauges can outlive the connection that produced them. Require
+    # receive-counter progress per slot before deciding from those gauges.
+    quic_receive_bytes: tuple[float | None, ...] = ()
+
+
+def _indexed_quic(values: dict[str, list[Any]], name: str, *, maximum: float) -> tuple[float | None, ...]:
+    slots: dict[str, float | None] = {}
+    for sample in values.get(name, []):
+        slot = sample.labels.get('conn_index')
+        if slot in ('0', '1', '2', '3'):
+            slots[slot] = float(sample.value) if slot not in slots and 0 < sample.value <= maximum else None
+    return tuple(slots.get(str(i)) for i in range(4))
+
+
+def _line_metrics(values: dict[str, list[Any]]) -> tuple[tuple[str | None, float | None], ...]:
+    edges: dict[str, str | None] = {}
+    for sample in values.get('cloudflared_tunnel_server_locations', []):
+        slot = sample.labels.get('connection_id')
+        if slot not in ('0', '1', '2', '3') or sample.value == 0:
+            continue
+        edge = sample.labels.get('edge_location', '')
+        edges[slot] = (edge.lower() if slot not in edges and sample.value == 1
+                       and re.fullmatch('[a-zA-Z]{3}[0-9]{1,3}', edge) else None)
+    return tuple(zip((edges.get(str(i)) for i in range(4)), _indexed_quic(values, 'quic_client_smoothed_rtt', maximum=60000)))
 
 
 @dataclass(frozen=True)
@@ -193,6 +224,11 @@ def parse_metrics(
         ),
         timeout_packet_loss_by_connection=tuple(sorted(timeout_losses.items())),
         registered_connections=registered_connections,
+        lines=_line_metrics(values),
+        quic_receive_bytes=_indexed_quic(
+            values, 'quic_client_receive_bytes_total' if 'quic_client_receive_bytes_total' in values
+            else 'quic_client_receive_bytes', maximum=2**53 - 1,
+        ),
     )
 
 
@@ -203,7 +239,29 @@ def local_get(url: str, *, timeout: float) -> requests.Response:
         return session.get(url, timeout=timeout)
 
 
-def scrape_metrics(metrics_url: str, *, timeout: float = 0.5, now: float | None = None) -> MetricsSample:
+def scrape_metrics(metrics_url: str, *, timeout: float = 0.5, now: float | None = None, local: bool = False) -> MetricsSample:
+    if local:
+        # A proxy, redirect or shared hostname cannot establish which replica answered.
+        port = urlsplit(metrics_url).port
+        if not port or metrics_url != f'http://127.0.0.1:{port}':
+            raise ValueError('invalid_local_metrics_endpoint')
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        try:
+            conn.request('GET', '/ready')
+            ready = conn.getresponse()
+            if ready.status not in (200, 503):
+                raise ValueError('unexpected_readiness_status')
+            body = json.loads(ready.read(4096))
+            count = body.get('readyConnections') if isinstance(body, dict) else None
+            conn.request('GET', '/metrics')
+            metrics = conn.getresponse()
+            text = metrics.read(1024 * 1024 + 1)
+            if metrics.status != 200 or len(text) > 1024 * 1024:
+                raise ValueError('invalid_metrics_response')
+            return parse_metrics(text.decode(), ready=ready.status == 200, now=now,
+                                 registered_connections=count if type(count) is int and count >= 0 else None)
+        finally:
+            conn.close()
     base_url = metrics_url.rstrip("/")
     ready_response = local_get(f"{base_url}/ready", timeout=timeout)
     metrics_response = local_get(f"{base_url}/metrics", timeout=timeout)
@@ -778,6 +836,14 @@ class QualityEvaluator:
 
     def reset_request_window(self) -> None:
         self._request_samples.clear()
+
+    def reset_after_recovery(self) -> None:
+        # A recovered original has the same PID, so the normal generation reset
+        # does not run. Preserve long-term baselines, not the preceding outage.
+        self.reset_request_window()
+        self._counter_samples.clear()
+        self._partial_samples = self._confirmed_partial_samples = 0
+        self._loss_windows = self._error_windows = self._latency_bad_samples = 0
 
     def export_state(self) -> dict[str, Any]:
         return {

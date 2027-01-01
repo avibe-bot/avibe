@@ -37,7 +37,17 @@ describe('a new device that waits', () => {
     stand = { state: 'in', device };
     await later();
     expect(replaced).toEqual(['/auth/login?next=%2Finbox']);
+    // That way takes seconds: until the next page is there, this one no longer says that it waits.
+    expect(screen.getByRole('heading').textContent).toBe('已确认，正在打开…');
+    expect(screen.queryByRole('button')).toBeNull();
     await later();
+    expect(replaced).toHaveLength(1);
+  });
+
+  it('is not empty when the first answer is already a yes', async () => {
+    stand = { state: 'in', device };
+    render(<NewDeviceWaitPage />);
+    expect(await screen.findByText('已确认，正在打开…')).toBeTruthy();
     expect(replaced).toHaveLength(1);
   });
 

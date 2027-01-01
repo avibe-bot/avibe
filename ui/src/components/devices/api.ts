@@ -214,7 +214,7 @@ export const devicesApi = {
   },
   /** Who waits for this viewer's answer, for the card on whatever page is open. */
   waiting: async (): Promise<Device[]> => {
-    const body = await get<Record<string, unknown>>('/api/devices/waiting');
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/waiting', { signal }));
     return (Array.isArray(body.waiting) ? body.waiting : []).map(waitingFromWire).filter((each): each is Device => each !== null);
   },
   /** How it stands afterwards: somebody else may have answered, or nobody in time. */

@@ -22,7 +22,11 @@ struct TurnLiveActivity: Widget {
                         .padding(.horizontal, 8).padding(.bottom, 4)
                 }
             } compactLeading: {
-                TurnActivityFace(attributes: context.attributes, size: 22)
+                TurnActivityFace(
+                    attributes: context.attributes,
+                    size: 22,
+                    accessibilityName: context.attributes.agentName
+                )
             } compactTrailing: {
                 if shown.runsTimer && context.state.phase == .working {
                     TurnActivityClock(state: context.state)
@@ -111,8 +115,28 @@ struct TurnActivityShown {
 struct TurnActivityFace: View {
     let attributes: TurnActivityAttributes
     let size: CGFloat
+    var accessibilityName: String? = nil
 
     var body: some View {
+        face
+            .modifier(CompactFaceAccessibility(name: accessibilityName, identifier: faceAccessibilityIdentifier))
+    }
+
+    private var faceAccessibilityIdentifier: String {
+        guard attributes.isPartner, let avatar = attributes.partnerAvatar else {
+            return "TurnActivityFace.mark"
+        }
+        switch avatar {
+        case .mascot: return "TurnActivityFace.mascot"
+        case .emoji: return "TurnActivityFace.emoji"
+        case .initial: return "TurnActivityFace.initial"
+        case .image(let data):
+            return UIImage(data: data, scale: 3) != nil ? "TurnActivityFace.image" : "TurnActivityFace.mark"
+        }
+    }
+
+    @ViewBuilder
+    private var face: some View {
         if attributes.isPartner, let avatar = attributes.partnerAvatar {
             switch avatar {
             case .mascot:
@@ -168,6 +192,21 @@ struct TurnActivityFace: View {
     }
 }
 
+private struct CompactFaceAccessibility: ViewModifier {
+    let name: String?
+    let identifier: String
+    func body(content: Content) -> some View {
+        if let name {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(name))
+                .accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
+    }
+}
+
 struct TurnActivityGlyph: View {
     let shown: TurnActivityShown
     var body: some View {
@@ -205,18 +244,13 @@ struct TurnActivityCard: View {
     let isStale: Bool
     var body: some View {
         let shown = TurnActivityShown(state: state, isStale: isStale, isPartner: attributes.isPartner)
-        let title = attributes.isPartner ? nil : attributes.sessionTitle
         let detail = shown.detail(locale: locale)
         HStack(alignment: .top, spacing: 12) {
             TurnActivityFace(attributes: attributes, size: 36)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title ?? attributes.agentName)
+                Text(attributes.agentName)
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                if title != nil {
-                    Text(attributes.agentName).font(.system(size: 13)).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.tail)
-                }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     // One width for every state's symbol, so the words start
                     // at the same place after a dot, a tick or a hand.

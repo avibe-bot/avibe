@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import contact_labels, mail, mail_comes_down, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import contact_labels, mail, mail_comes_down, mail_faces, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -317,11 +317,12 @@ def _one(conn, book, instance, name=None):
     # No history aggregation under the writer: the settings read fills it in.
     names, beside = _partners(conn), one and one.also
     entry = _beside(one, names, {instance: date}, {}) if beside else _entry(row, names, {instance: date}, {})
-    return _labelled(entry, contact_labels.one(conn, book.scope, f"{(name if beside else row.name) or ''}@{instance}"))
+    who = f"{(name if beside else row.name) or ''}@{instance}"
+    return _labelled(entry, contact_labels.one(conn, book.scope, who), mail_faces.shown(conn, book.scope).get(who))
 
 
-def _labelled(entry, labels):
-    return dict(entry, labels=labels) if labels else entry
+def _labelled(entry, labels, face=None):
+    return dict(entry, **(dict(labels=labels) if labels else {}), **(dict(avatar=face) if face else {}))
 
 
 def _beside(one, names, dates, history):
@@ -356,6 +357,7 @@ def read(conn, book: Friends, *, count: bool, is_owner: bool = True) -> dict:
     dealings = _dealings(conn, book, names, [row.instance_id for row in rows if not row.blocked_at and row.state in ("friend", "stopped")])
     result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, dealings)) if found)
     refused, labels = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO))), contact_labels.of(conn, book.scope)
+    faces = mail_faces.shown(conn, book.scope)
     for row in rows:
         if row.added_by == mail_own.OWN:
             continue
@@ -364,8 +366,8 @@ def read(conn, book: Friends, *, count: bool, is_owner: bool = True) -> dict:
                                           name=row.nickname or row.display_name, at=row.blocked_at, was="friend",
                                           quiet=quiet.get(row.instance_id, 0)))
             continue
-        result["friends"].append(_labelled(_entry(row, names, dates, dealings), labels.get(f"{row.name or ''}@{row.instance_id}")))
-    result["friends"].extend(_labelled(_beside(one, names, dates, dealings), labels.get(f"{one.name}@{one.row.instance_id}")) for one in grants.contacts(conn, book.scope).values() if one.also and not one.row.blocked_at)
+        result["friends"].append(_labelled(_entry(row, names, dates, dealings), labels.get(f"{row.name or ''}@{row.instance_id}"), faces.get(f"{row.name}@{row.instance_id}")))
+    result["friends"].extend(_labelled(_beside(one, names, dates, dealings), labels.get(f"{one.name}@{one.row.instance_id}"), faces.get(f"{one.name}@{one.row.instance_id}")) for one in grants.contacts(conn, book.scope).values() if one.also and not one.row.blocked_at)
     if mail_names.outside_released(conn):
         result["friends"].extend(mail_people.listed(conn, book.scope, names))
         if mail_names.outside_word(conn) == "open":

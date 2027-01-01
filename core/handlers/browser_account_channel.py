@@ -16,7 +16,7 @@ from core.handlers.browser_channel import (
     ACCOUNT_ACTIVE_MAX_AGE, ACCOUNT_OPERATION_MAX_AGE, Admission, _touch_link, account_checked_at,
 )
 from core.mobile_health_contract import MobileError
-from storage import browser_account_links, device_channel_registry as registry
+from storage import browser_account_links, device_channel_registry as registry, device_guard
 from storage.models import browser_account_links as account_links
 from vibe.authorization import AuthorizationContext
 from vibe.browser_account_authority import check_browser_account
@@ -28,6 +28,7 @@ from vibe.browser_channel_identity import (
     require_current_registration,
     verify_browser_link_assertion,
 )
+from vibe.i18n import t
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,13 @@ class BrowserLinkRevoked(MobileError):
 
     def __init__(self):
         super().__init__("invalid_link", 403)
+
+
+class BrowserWaitsForOwner(MobileError):
+    """New devices need a yes, and this one has none yet. Its credential stays good. ``asks``: it was written down just now."""
+
+    def __init__(self, asks=False):
+        super().__init__("new_device_asks" if asks else "new_device_waits", 403)
 
 
 def require_admission_current(
@@ -90,6 +98,11 @@ def require_admission_current(
 
     if admission is not None:
         _require_link_current(db, admission, registration.binding_id, account_session_id)
+        # Whoever is connected asks with every operation; whoever only comes is asked in `authenticate_browser_link`.
+        if admission.account is not None and not device_guard.link_admits(
+                db, binding=admission.owner.binding, subject=admission.link.account_id, link_epoch=admission.link.link_epoch,
+                now=int(devices.time.time())):
+            raise BrowserLinkRevoked
     if observation is not None:
         devices._require_current_observation(db, observation)
     if checked_at is not None and max_age is not None and not 0 <= account_checked_at() - checked_at < max_age:
@@ -198,7 +211,19 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
     with admission_writer(scope=admission.scope, decision=decision, registration=registration, admission=admission,
                           account_session_id=account_session_id, observation=observation, checked_at=checked_at,
                           max_age=ACCOUNT_ACTIVE_MAX_AGE) as (db, _):
-        _touch_link(db, admission, int(devices.time.time()))
+        now, link = int(devices.time.time()), admission.link
+        comes = device_guard.link_comes(
+            db, binding=admission.owner.binding, identity={"sub": link.account_id, "email": authority.email or ""}, device_id=link.device_id,
+            name=t("remote_access.browser_extension_device_name", registration.config.language), link_epoch=link.link_epoch, epoch=admission.owner.pairing_epoch, now=now,
+        )
+        if comes == "over":
+            revoke_current_link(db, admission)
+        else:
+            _touch_link(db, admission, now)
+    if comes == "over":
+        raise BrowserLinkRevoked
+    if comes != "in":
+        raise BrowserWaitsForOwner(comes == "asks")
     return BrowserAccountAdmission(admission, authority, account_session_id, checked_at)
 
 

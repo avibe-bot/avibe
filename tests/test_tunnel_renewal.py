@@ -7,7 +7,7 @@ tests/fixtures/tunnel-token-renewal (only the captured placeholder is filled).
 """
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import http.client
 import http.server
@@ -16,6 +16,7 @@ import multiprocessing
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ import requests
 
 from config import paths
 from config.v2_config import V2Config
+from tests.process_reaper import Warden
 from tests.test_remote_system_credentials import paired  # noqa: F401
 from tests.test_system_secrets import custody  # noqa: F401
 from tests.test_system_secrets_migration import owner  # noqa: F401
@@ -51,10 +53,47 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+_check_alive = {}  # The fixture and its proof thread share the actual child handles.
+
+
 def get(slot, path):
+    def target():
+        record = remote._state_connector(slot) or {}
+        return record.get('pid'), record.get('metrics_url')
+
+    def listening(pid, url):
+        # The child's own socket, not four registered lines: zero lines is also evidence.
+        try:
+            sockets = psutil.Process(pid).net_connections(kind='tcp')
+        except psutil.NoSuchProcess:
+            return False
+        return any(c.status == psutil.CONN_LISTEN and url == f'http://{c.laddr.ip}:{c.laddr.port}' for c in sockets)
+
+    deadline = time.monotonic() + 5
     with requests.Session() as client:
         client.trust_env = False
-        return client.get(remote._state_connector(slot)['metrics_url'] + path, timeout=3)
+        while (remaining := deadline - time.monotonic()) > 0:
+            pid, url = target()
+            bound = pid is not None and listening(pid, url)
+            if target() != (pid, url):
+                continue
+            if pid is not None:
+                _check_alive[pid](deadline)
+            if not bound:
+                time.sleep(min(.02, remaining))
+                continue
+            try:
+                response = client.get(url + path, timeout=min(3, remaining), allow_redirects=False)
+            except requests.ConnectionError:
+                if target() == (pid, url):
+                    _check_alive[pid](deadline)
+                    raise
+            else:
+                if target() == (pid, url):
+                    return response
+            if path not in ('/digest', '/ready'):
+                pytest.fail(f'{slot} changed during {path}')  # Never replay a visit.
+    pytest.fail(f'{slot} connector pid={pid} at {url} did not listen within 5s')
 
 
 def wait_for(check):
@@ -66,10 +105,19 @@ def wait_for(check):
     pytest.fail('child did not reach the expected state')
 
 
-@pytest.fixture
-def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
+@pytest.fixture(scope='module')
+def connector_warden():
+    # A module-wide reap_processes would also reap multiprocessing's shared
+    # resource tracker in the two-UI test. Record just this fixture's children.
     if sys.platform == 'win32':
         pytest.skip('real POSIX connector children')
+    warden = Warden()
+    yield warden
+    warden.close()
+
+
+@pytest.fixture
+def home(tmp_path, owner, paired, monkeypatch, caplog, capfd, connector_warden):
     runtime.mark_service_instance_started()
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     monkeypatch.setattr(remote, '_report_runtime_status_async', lambda *a, **kw: None)
@@ -94,6 +142,43 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
         {item.key: getattr(cloud, item.field) for item in system.REMOTE_FIELDS})
     peer = _Peer(old=old, new=new, requests=[], responses=[], probes=0, visit='candidate', callback=None)
 
+    connectors, sinks = [], []
+    spawn, sink = runtime._spawn_owned_process, runtime._spawn_runtime_log_sink
+
+    def record(child):
+        if (created := runtime.process_create_time(child.pid)) is not None:
+            connector_warden.record(child.pid, created, founded_group=False)
+        return child
+
+    def start_sink(path):
+        child = record(sink(path))
+        sinks.append((path, child))
+        return child
+
+    def start_child(args, stdout_name, stderr_name, *a, **kw):
+        child = record(spawn(args, stdout_name, stderr_name, *a, **kw))
+        connectors.append(child)
+
+        def check_alive(deadline):
+            if child.poll() is None:
+                return
+            logs = [runtime._log_path(name) for name in (stdout_name, stderr_name)]
+            for path, writer in sinks:
+                if path in logs:
+                    with suppress(subprocess.TimeoutExpired):
+                        writer.wait(timeout=max(0, deadline - time.monotonic()))
+            output = [remote._read_text_tail(path, 1024) or '' for path in logs]
+            detail = f'stdout={output[0]!r} stderr={output[1]!r}'
+            for secret in [old, new, *(r['operation_id'] for r in peer.requests)]:
+                detail = detail.replace(secret, '<redacted>')
+            pytest.fail(f'connector pid={child.pid} exited with code {child.returncode}: {detail}', pytrace=False)
+
+        monkeypatch.setitem(_check_alive, child.pid, check_alive)
+        return child
+
+    monkeypatch.setattr(runtime, '_spawn_runtime_log_sink', start_sink)
+    monkeypatch.setattr(runtime, '_spawn_owned_process', start_child)
+
     class Peer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             assert self.path == '/api/v1/instances/inst_1234/tunnel-token/renew'
@@ -103,8 +188,6 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
             assert len(base64.urlsafe_b64decode(body['operation_id'] + '=')) == 32
             peer.requests.append(body)
             name = peer.responses.pop(0)
-            if name == 'by_step':
-                name = {'renew': 'token', 'done': 'finished'}[body['step']]
             if peer.callback:
                 peer.callback()
             if name == 'lost':
@@ -151,10 +234,23 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
         peer.lines = tmp_path / (peer.active['metrics_url'].split(':')[-1] + '.lines')
         yield peer
     finally:
-        remote.stop_connector()
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
+        try:
+            remote.stop_connector()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+            for child in connectors:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)
+            for _, writer in sinks:
+                try:
+                    writer.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.wait(timeout=2)
+            connector_warden.settle()
         captured = capfd.readouterr()
         artifacts = [p.read_bytes() for p in tmp_path.rglob('*') if p.is_file() and not p.is_symlink()]
         artifacts.extend(s.encode() for s in (caplog.text, captured.out, captured.err, json.dumps(remote.status())))
@@ -288,17 +384,32 @@ def test_monitor_off_does_not_enter_the_worker_or_touch_the_journal(home, monkey
     assert not (paths.get_runtime_dir() / 'remote-access-renewal.lock').exists()
 
 
-def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
-    # A real monitor tick can win the lifecycle try-lock. Replay the same
-    # fixture on an idempotent retry instead of consuming the next step's reply.
-    live.responses.extend(['by_step'] * 5)
-    quality = remote._quality_state_path()
-    end = time.monotonic() + 24
+def observe_worker_pause(monitor, monkeypatch):
+    paused = threading.Event()
+    wait = monitor.wake.wait
 
-    def path():
-        if time.monotonic() >= end or status() == 'renewed':
-            return quality.with_suffix('.ended')
-        return quality
+    def between_attempts(delay):
+        if delay:
+            paused.set()
+        return wait(delay)
+
+    monkeypatch.setattr(monitor.wake, 'wait', between_attempts)
+    return paused
+
+
+def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
+    live.responses.extend(['token', 'finished'])
+    quality = remote._quality_state_path()
+    tick = live.monitor.tick
+    paused = observe_worker_pause(live.monitor, monkeypatch)
+
+    def renew_before_sampling_continues(*args):
+        # The rest of this same tick writes the snapshot under the lifecycle
+        # lock. Let the real worker finish before that competing try-lock.
+        tick(*args)
+        assert paused.wait(24)
+
+    monkeypatch.setattr(live.monitor, 'tick', renew_before_sampling_continues)
 
     # Only disable the unrelated background probes. The metric scrape, tick,
     # renewal worker, public proof through Probe, and shutdown are real.
@@ -306,7 +417,7 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
     monkeypatch.setattr(remote, '_QUALITY_EVALUATOR', remote.tunnel_quality.QualityEvaluator())
     monkeypatch.setattr(remote, '_QUALITY_CONTEXT', None)
     monkeypatch.setattr(remote, '_QUALITY_MONITOR_STARTED', True)
-    monkeypatch.setattr(remote, '_quality_state_path', path)
+    monkeypatch.setattr(remote, '_quality_state_path', lambda: quality.with_suffix('.ended') if paused.is_set() else quality)
     monkeypatch.setattr(renew, 'Monitor', lambda: live.monitor)
     assert status() == 'none'
     try:
@@ -332,21 +443,98 @@ def test_no_sealing_on_windows_even_with_a_moved_home(paired, monkeypatch):
     assert monitor.worker is None and not renew._path().exists()
 
 
+@pytest.mark.parametrize('path', ['renewal', 'availability'])
+def test_first_candidate_survives_initially_empty_command_line(live, monkeypatch, path):
+    # RA-TQ-004: the child is alive but its argv is not yet visible after exec.
+    command = runtime.get_process_command
+    hidden = []
+
+    def during_exec(pid):
+        if pid == remote._read_pid_file(remote._candidate_pid_path()) and len(hidden) < 3:
+            hidden.append(pid)
+            return None
+        return command(pid)
+
+    def measure(url, **kwargs):
+        # One real sample instead of the whole comparison window.
+        sample = remote.tunnel_quality.scrape_metrics(url)
+        return remote.tunnel_quality.QualityEvaluator().update(sample, connector_count=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, 'get_process_command', during_exec)
+        if path == 'renewal':
+            advance(live, 'token')
+            advance(live)
+            advance(live, 'finished')
+            assert status() == 'renewed' and get('active', '/digest').text == digest(live.new)
+        else:
+            live.lines.write_text('0')
+            patch.setattr(remote, '_candidate_average_snapshot', measure)
+            remote._run_route_optimization(V2Config.load(), 'availability', {'ha_connections': 0})
+            assert get('active', '/ready').json()['readyConnections'] == 4
+    assert hidden == [remote._read_pid()] * 3 and not runtime.pid_alive(live.pid)
+    assert not remote._state_connector('candidate') and not remote._candidate_pid_path().exists()
+
+
+def test_candidate_dead_at_spawn_does_not_wait_or_keep_the_slot(live, monkeypatch):
+    # RA-TQ-034: reap an immediately exiting child before handing its PID back.
+    spawn = runtime.spawn_background
+    spawned = []
+
+    def exited(args, *a, **kw):
+        pid = spawn([args[0], '-c', 'pass'], *a, **kw)
+        spawned.append(pid)
+        wait_for(lambda: not runtime.pid_alive(pid))
+        return pid
+
+    advance(live, 'token')
+    monkeypatch.setattr(runtime, 'spawn_background', exited)
+    clock = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=lambda _: pytest.fail('waited for a dead child'))
+    monkeypatch.setattr(remote, 'time', clock)
+    with pytest.raises(renew._Retry):
+        advance(live)
+    assert len(spawned) == 1 and not runtime.pid_alive(spawned[0]) and remote._read_pid() == live.pid
+    assert not remote._state_connector('candidate') and not remote._candidate_pid_path().exists()
+
+
+def test_unknown_child_is_not_assumed_to_be_ours_at_the_deadline(live, monkeypatch):
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert seconds > 0
+        elapsed += seconds
+        assert elapsed <= 2
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, 'time', SimpleNamespace(monotonic=lambda: elapsed, time=time.time, sleep=sleep))
+        patch.setattr(runtime, 'get_process_command', lambda pid: None)
+        config = V2Config.load()
+        with remote._connector_lifecycle():
+            pid, url = remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto')
+        remote._discard_candidate_connector(pid, expected_url=url)
+        assert elapsed == 2 and runtime.pid_alive(pid) and remote._state_connector('candidate')['pid'] == pid
+    # Virtual time can run out before the real exec finishes. Let teardown identify the child.
+    wait_for(lambda: remote._is_cloudflared_pid(pid))
+
+
 def test_monitor_owns_attempts_and_a_lost_reply_never_changes_the_id(live, monkeypatch):
     sample = SimpleNamespace(ready=True, registered_connections=4)
     live.responses.extend(['lost', 'token', 'finished'])
     monitor = live.monitor
+    paused = observe_worker_pause(monitor, monkeypatch)
     try:
         monkeypatch.setenv('AVIBE_REMOTE_RENEWAL', 'off')
         monitor.tick(V2Config.load(), live.active, sample)
         assert monitor.worker is None and not live.requests and not renew._path().exists()
         monkeypatch.delenv('AVIBE_REMOTE_RENEWAL')
         monitor.tick(V2Config.load(), live.active, sample)
-        wait_for(lambda: monitor.attempt == 1)
+        assert paused.wait(5) and monitor.attempt == 1
         assert status() == 'open_before_token' and remote._RECOVERY_THREAD is None
         assert 0 < monitor.due - time.monotonic() <= 5
+        paused.clear()
         monitor.wake.set()
-        wait_for(lambda: status() == 'renewed')
+        assert paused.wait(10) and status() == 'renewed'
         assert len(live.requests) == 3 and len({r['operation_id'] for r in live.requests}) == 1
     finally:
         monitor.close()
@@ -793,7 +981,7 @@ def test_availability_recovery_starts_while_renew_waits_for_the_issuer(live, mon
         except renew._Retry:
             deferred.append(True)
 
-    def evaluate(url):
+    def evaluate(url, **kw):
         # Only pause the comparison after ordinary recovery started a real child.
         evaluating.set()
         finish.wait(10)
@@ -1274,7 +1462,7 @@ def test_interrupted_candidate_is_reconciled_before_solo_start(live):
     assert status() == 'renewed' and live.probes == 0
 
 
-def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(live, monkeypatch):
+def test_restore_without_a_monitor_uses_what_is_stored(live, monkeypatch):
     with pytest.raises(renew._Retry):
         advance(live, 'lost')
     assert remote.stop_connector()['ok']
@@ -1283,16 +1471,107 @@ def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(liv
     assert remote.restore_connector()['ok']
     assert time.monotonic() - start >= .2 and len(live.requests) == 1
     assert get('active', '/digest').text == digest(live.old)
+
+
+@pytest.mark.parametrize('collision', ['none', 'dispatch', 'commit'])
+def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(live, monkeypatch, collision):
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
     assert remote.stop_connector()['ok']
-    monkeypatch.setattr(renew, '_RESTORE_SECONDS', 5)
     live.responses.append('token')
     monitor = renew.Monitor()
-    monitor.tick(V2Config.load(), {}, None)
+    config = V2Config.load()
+    lifecycle, wait = remote._connector_lifecycle, renew.wait_before_restore
+    busy, release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def ordered(**kwargs):
+        try:
+            with lifecycle(**kwargs):
+                if not kwargs and not busy.is_set() and collision != 'none':
+                    # Restore owns L for its first look at saved intent.
+                    if collision == 'dispatch':
+                        monitor.tick(config, {}, None)
+                    else:
+                        release.set()  # The peer can now return the token.
+                    assert busy.wait(5)
+                yield
+        except remote._ConnectorLifecycleBusy:
+            busy.set()
+            raise
+
+    def after_intent():
+        if collision == 'none':
+            monitor.tick(config, {}, None)
+        wait()
+
+    monkeypatch.setattr(remote, '_connector_lifecycle', ordered)
+    monkeypatch.setattr(renew, 'wait_before_restore', after_intent)
+    # A normal backoff must not rescue a missed replay at the grace boundary.
+    monkeypatch.setattr(monitor.wake, 'wait', lambda delay: monitor.stop.wait(15))
     try:
+        if collision == 'commit':
+            live.callback = lambda: release.wait(5)
+            monitor.tick(config, {}, None)
+            wait_for(lambda: len(live.requests) == 2)
         assert remote.restore_connector()['ok']
         assert get('active', '/digest').text == digest(live.new)
-        assert live.requests[0] == live.requests[1]
+        assert len(live.requests) == 2 and live.requests[0] == live.requests[1]
     finally:
+        release.set()
+        monitor.close()
+        if monitor.worker:
+            monitor.worker.join(5)
+
+
+@pytest.mark.parametrize('outcome', ['deadline', 'stop'])
+def test_busy_replay_yields_to_pairing_and_cannot_outlast_restore(live, monkeypatch, outcome):
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    assert remote.stop_connector()['ok']
+    monitor = renew.Monitor()
+    start = now = time.monotonic()
+    gap, resume = threading.Event(), threading.Event()
+    attempts, pauses = [], []
+    admitted = binding_admission.admitted
+
+    def observe(kind):
+        if kind == 'credential_migration':
+            attempts.append(now)
+        return admitted(kind)
+
+    def pause(delay):
+        pauses.append(delay)
+        if len(pauses) == 2:
+            gap.set()
+            resume.wait(5)
+        return monitor.stop.is_set()
+
+    def restore_sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(binding_admission, 'admitted', observe)
+    monkeypatch.setattr(monitor.stop, 'wait', pause)
+    monkeypatch.setattr(renew, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=restore_sleep))
+    try:
+        with remote._connector_lifecycle():
+            monitor.tick(V2Config.load(), {}, None)
+            assert gap.wait(5)
+            with binding_admission.admitted('pairing'):
+                assert len(attempts) == 2
+            if outcome == 'deadline':
+                # Only restore advances the clock; the replay wakes at its original deadline.
+                assert remote.restore_connector()['ok'] and now == start + 5
+                assert get('active', '/digest').text == digest(live.old)
+            else:
+                monitor.close()
+            resume.set()
+            wait_for(lambda: monitor.attempt == 1)
+            assert attempts == [start, start] and pauses == [.1, .1]
+            assert len(live.requests) == 1 and status() == 'open_before_token'
+    finally:
+        resume.set()
         monitor.close()
         monitor.worker.join(5)
 

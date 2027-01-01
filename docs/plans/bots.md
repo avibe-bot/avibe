@@ -322,7 +322,9 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   bubble. A hidden input that is held for an explicit retry (no model, a failed
   start) keeps its text hidden, but the strip still shows its reason, Send now
   and Open Models when nothing else is drawn there or the user's message waits
-  behind it (owner decision, 2026-12-23): it is stuck, not busy. Off, Harness messages, queued or not, and the banner show, and the
+  behind it (owner decision, 2026-12-23): it is stuck, not busy. What waits only
+  for a model goes by itself once there is one and has no Send now (Product,
+  2027-01-01); an input an older Avibe held keeps it. Off, Harness messages, queued or not, and the banner show, and the
   execution process shows when the Settings switch "Show Agent Activity" is also
   on. The Bot's own replies always
   show, including its answers to hidden Harness input: a Bot reporting a Watch
@@ -559,8 +561,7 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   prints the same order.
 - When a `user` message is accepted into a Bot's Session, the controller
   publishes `bots.changed` with `order_only: true` for that Bot, so every open
-  client reads the order again while keeping cached routes warm (`vibe who set`
-  uses the same flag when updating a Bot's status line). An IM binding (D6)
+  client reads the order again while keeping cached routes warm. An IM binding (D6)
   inherits this, since its messages are accepted the same way.
 - One order everywhere Bots are listed on the Web: the desktop strip, the
   phone's Workbench strip, the switch sheet, the `@` list, the Agents page, and
@@ -633,7 +634,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--ask` for an answer, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--ask` for an answer, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.

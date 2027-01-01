@@ -130,9 +130,14 @@ export const isSilentFolderScanError = (error: unknown): boolean => {
   return candidate.code === 'migration_item_conflict' || candidate.responseStatus === 409;
 };
 
-/** Whether a partial migration scan carries a silent/unreadable project folder blocker. */
+/** Names of projects whose folder did not answer this scan. */
+export const scanSilentProjects = (scan: MigrationScan | null | undefined): string[] =>
+  (scan?.silent_projects ?? []).map((name) => name.trim()).filter(Boolean);
+
+/** Whether a partial migration scan left at least one silent project folder out. */
 export const scanHasSilentFolder = (scan: MigrationScan | null | undefined): boolean =>
-  Boolean(scan?.items.some((item) => item.notes_key?.endsWith('.blocked.silent')));
+  scanSilentProjects(scan).length > 0
+  || Boolean(scan?.items.some((item) => item.notes_key?.endsWith('.blocked.silent')));
 
 /**
  * The verdict a failed listing or replacement carries, once a guard refusal has been
@@ -619,10 +624,20 @@ export function toggleSlotSelection(
   return [...next];
 }
 
+/** Non-blocking marker emitted for a project folder that did not answer. */
+const isSilentProjectMarker = (item: MigrationItem): boolean =>
+  Boolean(item.notes_key?.endsWith('.blocked.silent')) && item.config_blocker !== true;
+
 /** A backend's rows as an order-independent identity, so two scans can be asked
- *  whether they describe the same credentials rather than merely the same names. */
+ *  whether they describe the same credentials rather than merely the same names.
+ *  Non-blocking silent-project markers carry no credential and must not un-tick
+ *  answering rows when an unrelated project goes silent or comes back. */
 const backendRowIdentity = (items: readonly MigrationItem[], backend: AgentBackend): string =>
-  items.filter((item) => item.backend === backend).map((item) => item.id).sort().join('\n');
+  items
+    .filter((item) => item.backend === backend && !isSilentProjectMarker(item))
+    .map((item) => item.id)
+    .sort()
+    .join('\n');
 
 /**
  * Consent a fresh scan still supports.

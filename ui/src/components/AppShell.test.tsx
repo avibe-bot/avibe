@@ -1515,6 +1515,33 @@ describe('AppShell remote Apps access', () => {
     ]);
   });
 
+  it('leaves account presentation to the compatibility shell at desktop width', async () => {
+    viewport.isDesktop = true;
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const call = vi.fn(async () => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { accountPresentation: 2 }, call, on: vi.fn() },
+    });
+    try {
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="workbench-surface" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByTestId('workbench-surface');
+      expect(call.mock.calls).toEqual([['app.setAccountActionAvailable', { available: false }]]);
+    } finally {
+      cleanup();
+      Reflect.deleteProperty(window, 'avibeAndroidVoice');
+      userAgent.mockRestore();
+    }
+  });
+
   it('gives the mobile Show Page app the full viewport without duplicate shell chrome', async () => {
     render(
       <MemoryRouter initialEntries={['/apps/show/session-1']}>

@@ -143,7 +143,8 @@ layer key; what stops them is the reading of CODEOWNERS files, the steward's
 comparison of every signature with its pull request, and the root key. The key
 that writes to the mirror covers the whole bucket, the installers too, and not
 only `program/`; the same reading stands against its misuse. The consent
-comments can be written by anyone who can merge. A file on the mirror
+comments count from the owner's GitHub account alone, and everybody who
+merges uses it. A file on the mirror
 can be deleted by whoever holds the mirror's key; then nothing new comes.
 
 ## The loader

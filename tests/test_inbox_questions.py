@@ -76,9 +76,9 @@ def test_a_background_request_also_stands_in_the_chat_above_whatever_the_old_swi
         if setting is not None:
             conn.execute(state_meta.insert().values(key='experimental.session-whiteboard', value_json=setting, updated_at=_at(0)))
         origin, = vault_service.list_requests(conn, session='child')
-        assert origin['id'] == request['id'] and 'raised_by_session_id' not in origin
+        assert origin['id'] == request['id'] and 'raised_by_session_id' not in origin and 'from_elsewhere' not in origin
         above, = vault_service.list_requests(conn, session='parent')
-        assert above['id'] == request['id'] and above['raised_by_session_id'] == 'child'
+        assert above['id'] == request['id'] and above['raised_by_session_id'] == 'child' and above['from_elsewhere'] is True
 
 
 async def test_abandoned_human_input_no_longer_routes_a_child_vault_request_to_its_parent(engine, session, transcript):
@@ -89,7 +89,7 @@ async def test_abandoned_human_input_no_longer_routes_a_child_vault_request_to_i
         _run(conn, 'child', session, 'run')
         request = vault_service.create_provision_request(conn, 'TEST_KEY', requester={'session_id': 'child'})
         raised, = vault_service.list_requests(conn, session=session, user_context=MEMBER)
-        assert raised['id'] == request['id'] and raised['raised_by_session_id'] == 'child'
+        assert raised['id'] == request['id'] and raised['raised_by_session_id'] == 'child' and raised['from_elsewhere'] is True
 
     context_return.switch(engine, session, empty, save_present=True)
     with engine.begin() as conn:
@@ -146,7 +146,7 @@ def test_pending_vault_one_destination_and_original_approval(vault, case, expect
         assert vault_service.list_requests(conn) == [origin]
         for sid in ('parent', 'root', 'other'):
             listed = vault_service.list_requests(conn, session=sid, user_context=MEMBER)
-            assert listed == ([{**origin, 'raised_by_session_id': 'child'}] if sid == expected else [])
+            assert listed == ([{**origin, 'raised_by_session_id': 'child', 'from_elsewhere': True}] if sid == expected else [])
             assert not vault_service.list_requests(conn, status=None, session=sid)
         if expected:
             assert not vault_service.list_requests(conn, session=expected, user_context=VIEWER)

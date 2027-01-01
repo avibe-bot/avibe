@@ -122,3 +122,35 @@ def test_local_defs_ref_stays_validated():
     assert any(flag["key"] == "label" for flag in command["flags"])
     with pytest.raises(McpHubError):
         validate_arguments(tool, {"count": -1})
+
+
+def test_args_json_error_hints_windows_shell_quoting_only_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.mcp_hub.commands as mcp_commands
+
+    command = build_command(TOOL)
+
+    monkeypatch.setattr(mcp_commands.sys, "platform", "win32")
+    with pytest.raises(McpHubError) as win_exc:
+        parse_tool_argv(command, ["--args-json", "{query:async}"])
+    assert win_exc.value.usage
+    assert "Windows" in win_exc.value.message
+    assert "--args-file <path>" in win_exc.value.message
+    assert "--args-stdin" in win_exc.value.message
+    assert "flags" in win_exc.value.message
+
+    with pytest.raises(McpHubError) as file_exc:
+        parse_tool_argv(command, ["--args-file", "p"], read_file=lambda _path: "{bad}")
+    assert "Windows" not in file_exc.value.message
+
+    with pytest.raises(McpHubError) as stdin_exc:
+        parse_tool_argv(command, ["--args-stdin"], read_stdin=lambda: "{bad}")
+    assert "Windows" not in stdin_exc.value.message
+
+    for platform in ("darwin", "linux"):
+        monkeypatch.setattr(mcp_commands.sys, "platform", platform)
+        with pytest.raises(McpHubError) as other_exc:
+            parse_tool_argv(command, ["--args-json", "{query:async}"])
+        assert other_exc.value.usage
+        assert "Windows" not in other_exc.value.message

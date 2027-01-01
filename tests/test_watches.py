@@ -57,6 +57,7 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
     SQLiteBackgroundTaskStore,
 )
+from storage.harness_delivery import WITH_ITS_NOTE
 from tests.fake_pid_helpers import fake_pid
 
 # Pids no process can hold: a supervisor that never ran, and a recorded watch worker.
@@ -920,7 +921,7 @@ def test_managed_watch_service_once_success_enqueues_hook_and_disables(tmp_path:
     # ManagedWatchService enqueues with the dedicated "watch" run_type (core/watches.py),
     # which scheduled_tasks dispatches like a hook_send but tags as trigger_kind="watch".
     assert pending[0].request_type == "watch"
-    assert pending[0].prompt == "The waiter finished.\n\nwaiter output"
+    assert pending[0].prompt == "The waiter finished.\n\n[Printed by its command:]\nwaiter output"
     assert (
         pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY]
         == WATCH_HOOK_OUTCOME_EVENT
@@ -3294,23 +3295,34 @@ def test_managed_watch_service_start_keeps_recovery_off_event_loop(
         request_store=TaskExecutionStore(tmp_path / "task_requests"),
         runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
-    def inspect_stale_workers() -> _StaleWorkerRecovery:
-        time.sleep(0.15)
-        return _StaleWorkerRecovery(True)
-
-    monkeypatch.setattr(service, "_inspect_stale_workers", inspect_stale_workers)
-    monkeypatch.setattr(service, "reconcile_watches", lambda: False)
 
     async def _run() -> None:
-        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def inspect_stale_workers() -> _StaleWorkerRecovery:
+            loop.call_soon_threadsafe(entered.set)
+            if release.wait(timeout=5):
+                finished.set()
+            return _StaleWorkerRecovery(True)
+
+        monkeypatch.setattr(service, "_inspect_stale_workers", inspect_stale_workers)
+        monkeypatch.setattr(service, "reconcile_watches", lambda: False)
         service.start()
-        assert time.monotonic() - started < 0.05
-        startup_task = service._startup_task
-        assert startup_task is not None
-        await asyncio.sleep(0.01)
-        assert not startup_task.done()
-        await startup_task
-        await service.stop()
+        try:
+            startup_task = service._startup_task
+            assert startup_task is not None
+            # Only the event loop can release the inspection, and only after it starts.
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not startup_task.done()
+            release.set()
+            await asyncio.wait_for(startup_task, timeout=5)
+            assert finished.is_set()
+        finally:
+            release.set()
+            await service.stop()
 
     asyncio.run(_run())
 
@@ -6005,13 +6017,15 @@ def test_a_watch_read_never_waits_for_a_writer_holding_sqlite_and_never_sees_its
 
     monkeypatch.setattr(store._sqlite, "upsert_watch", upsert)
     other_writer_holds, release_other_writer = threading.Event(), threading.Event()
+    released_by_reader = threading.Event()
 
     def another_process_holds_the_writer() -> None:
         holder = sqlite3.connect(str(store._sqlite.db_path), timeout=10)
         try:
             holder.execute("BEGIN IMMEDIATE")
             other_writer_holds.set()
-            release_other_writer.wait(1.0)
+            if release_other_writer.wait(5):
+                released_by_reader.set()
             holder.rollback()
         finally:
             holder.close()
@@ -6023,18 +6037,17 @@ def test_a_watch_read_never_waits_for_a_writer_holding_sqlite_and_never_sees_its
     worker.start()
     try:
         assert writer_writing.wait(5)
-        time.sleep(0.1)  # the worker's write now waits for SQLite's writer, holding the mirror lock
-        started = time.monotonic()
+        # The worker has entered upsert under the mirror lock. Only these reads can
+        # release the other writer, so neither can wait for the worker's commit.
         current = store.get_watch(watch.id)
-        # Read now: a landed write later updates this same entry, by design.
         read_enabled = (current.enabled if current is not None else None, [item.enabled for item in store.list_watches()])
-        waited = time.monotonic() - started
     finally:
         release_other_writer.set()
         holder.join(5)
         worker.join(5)
 
-    assert waited < 0.05, f"a watch read waited {waited:.2f}s for a writer holding SQLite"
+    assert not holder.is_alive() and not worker.is_alive()
+    assert released_by_reader.is_set(), "the writer timed out before both reads finished"
     assert read_enabled == (True, [True]), "a reader saw the writer's unwritten edit"
     assert store.get_watch(watch.id).enabled is False, "the landed write was never published"
 
@@ -6180,7 +6193,8 @@ def test_a_pending_retrying_notice_never_fences_the_next_report(tmp_path: Path) 
     finally:
         inbox_events.bus.unsubscribe(subscription)
     assert events and type(events[-1]) is dict  # real outbox work, not local bookkeeping
-    assert request_store.get_run("wrn_stable_1") is not None
+    # Avibe's own words: its note did not go along, so the line above them names no writer.
+    assert request_store.get_run("wrn_stable_1")["metadata"][WITH_ITS_NOTE] is False
     assert request_store.get_unsettled_watch_run(watch.id) is None
     assert request_store.unsettled_watch_run_id(watch.id) is None
     assert request_store.watch_fence_run("missing") is None
@@ -6563,7 +6577,7 @@ async def test_stateless_poll_wait_uses_requested_delay_without_retrying_notice(
 
     assert delays == [30, 90.0, 90.0]
     pending = request_store.list_pending()
-    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #1"]
+    assert [req.prompt for req in pending] == ["PR update\n\n[Printed by its command:]\nPR comment #1"]
     saved = store.get_watch(watch.id)
     assert saved is not None
     assert saved.metadata.get("watch_retrying_since") is None
@@ -6805,7 +6819,7 @@ async def test_stateless_poll_wait_github_outage_over_one_hour_sends_no_notice_t
 
     assert ticks == 6
     pending = request_store.list_pending()
-    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #99 after recovery"]
+    assert [req.prompt for req in pending] == ["PR update\n\n[Printed by its command:]\nPR comment #99 after recovery"]
     saved = store.get_watch(watch.id)
     assert saved is not None
     assert saved.metadata.get("watch_retrying_since") is None
@@ -7132,6 +7146,7 @@ def test_once_watch_failure_puts_what_happened_first_and_marks_event_message_las
     else:
         assert not any(line.startswith("Error:") for line in lines)
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 @pytest.mark.parametrize("exit_code", [-1, -1073741510, 143, 9009, 3221225786])
@@ -7201,6 +7216,7 @@ def test_lifetime_timeout_puts_reason_first_and_marks_event_message_last(
         f"Watch 'PR 493' ended {expected_phrase}: it reached its lifetime of 259200 s."
     )
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 @pytest.mark.parametrize(
@@ -7280,6 +7296,7 @@ def test_once_watch_lifetime_expiry_mid_cycle_reports_full_lifetime(
     assert prompt.splitlines()[0] == expected_first_line
     assert "after 3 s" not in prompt
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 def test_once_watch_startup_exception_and_legacy_prefix_preserve_order(
@@ -7371,6 +7388,7 @@ def test_job_watch_missing_record_puts_report_before_watch_message(tmp_path: Pat
     )
 
 
+@pytest.mark.parametrize("message", ["#493 is no longer an open draft at that head (line below).", None])
 @pytest.mark.parametrize(
     ("mode", "cycle"),
     [
@@ -7387,15 +7405,15 @@ def test_job_watch_missing_record_puts_report_before_watch_message(tmp_path: Pat
     ],
     ids=["event_exit_0", "forever_done_with_event"],
 )
-def test_real_watch_event_input_is_unchanged_byte_for_byte(
+def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_printed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     cycle: _CycleResult,
+    message: str | None,
 ) -> None:
-    """Real Watch events keep the exact byte-for-byte prompt shape (<message>\\n\\n<stdout>)."""
+    """To the byte: whoever reads it tells the note, which the line above names a writer for, from what anybody can have written."""
 
-    event_message = "#493 is no longer an open draft at that head (line below)."
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     watch = store.add_watch(
@@ -7404,7 +7422,7 @@ def test_real_watch_event_input_is_unchanged_byte_for_byte(
         command=[sys.executable, "wait.py"],
         shell_command=None,
         prefix=None,
-        message=event_message,
+        message=message,
         cwd=None,
         mode=mode,
         timeout_seconds=60,
@@ -7431,4 +7449,6 @@ def test_real_watch_event_input_is_unchanged_byte_for_byte(
 
     pending = request_store.list_pending()
     assert len(pending) == 1
-    assert pending[0].prompt == f"{event_message}\n\n{cycle.stdout}"
+    assert pending[0].prompt == (f"{message}\n\n[Printed by its command:]\n{cycle.stdout}" if message else f"[Printed by its command:]\n{cycle.stdout}")
+    # Without a note there is no writer to name, and what anybody can have written still says so.
+    assert pending[0].metadata[WITH_ITS_NOTE] is bool(message)

@@ -48,6 +48,7 @@ export function ComposerHoldActiveCard({
       reason={hold.interruptReason ?? 'dropped'}
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
+      weakConnection={hold.weakConnection}
       captureState={hold.captureState}
       starting={hold.micStarting}
       onCancel={hold.cancelSettling}

@@ -10,12 +10,12 @@ import json
 import os
 import shutil
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 
 from sqlalchemy import and_, select
 
-from core import mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own
+from core import mail, mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own
 from core.mail_fetch import LargeFiles, Never, Rests, Road, _Bad, _open
 from core.private_fs import ensure_private_directory
 from storage.models import mail_friends as friends, mail_letters as letters, mail_peer_refs as refs, mail_sending as sending
@@ -180,10 +180,33 @@ class FromAvibes(LargeFiles):
             raise _Bad
         return data
 
-    def _drop(self, later: dict, item: dict) -> None:
-        """It is here, whole and looked at. avibe.bot ends what nobody ends there after seven days."""
+    def _owe(self, later: dict, item: dict, wanted: dict) -> None:
+        # Whoever sent it is told after seven days which files nobody has said to have. Unsaid, one that lies here whole would be among them.
+        now = mail._now()
+        wanted.setdefault("owed", []).append(dict(n=item["n"], sender=later["sender"][0], letter=later["letter"], key=later["key"], tries=0, at=now.isoformat(),
+                                                  until=(datetime.fromisoformat(later["until"]) + timedelta(days=1)).isoformat()))
+
+    def _drop(self, uid: str, later: dict, item: dict) -> None:
+        self._say_done(uid, dict(n=item["n"], sender=later["sender"][0], letter=later["letter"], key=later["key"]))
+
+    def _say_done(self, uid: str, one: dict) -> None:
+        """It is here, whole and looked at. Said until avibe.bot has heard it; twice is as true as once."""
+        said = True
         try:
             relay, _, key_id = self._line()
-            relay.done_files(key_id, later["sender"][0], later["letter"], item["n"])
+            if key_id == one["key"]:  # Under another pair it is not ours any more there.
+                relay.done_files(key_id, one["sender"], one["letter"], one["n"])
         except Exception as exc:
-            mail_fetch.logger.info("The pieces of a file that is here were not dropped: %s", type(exc).__name__)
+            mail_fetch.logger.info("avibe.bot has not heard yet that a file is here: %s", type(exc).__name__)
+            said = False
+
+        def noted(facts, wanted):
+            for each in [each for each in wanted.get("owed", ()) if each["n"] == one["n"]]:
+                if said:
+                    wanted["owed"].remove(each)
+                else:
+                    each["tries"] = min(each["tries"] + 1, 10)
+                    each["at"] = (mail._now() + timedelta(seconds=min(mail_fetch._LONGEST, 30 * 2 ** each["tries"]))).isoformat()
+            return mail_fetch._next(facts, wanted)
+
+        self._write(uid, noted)

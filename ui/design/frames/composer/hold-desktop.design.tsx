@@ -12,7 +12,7 @@ import { stillVoiceLevel } from '@/lib/voiceLevel';
 import { frames } from '../../frame';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
-import { HeldComposer, TextPressLayer, type HeldTarget } from '../../shell/HeldComposer';
+import { HeldComposer, TapWeakConnectionLayer, TextPressLayer, type HeldTarget } from '../../shell/HeldComposer';
 import { speakingMeter } from '../../shell/meter';
 import { csoFixtures, csoSentMessages, said, saidLong, saidSession, sessionFixtures, staged, typed } from './fixtures';
 
@@ -45,6 +45,7 @@ const designFrames = frames([
   frame('d-recording', '4 · 录音中（按在输入框左侧三分之一处）：卡片与按钮跟手锚定在按下横坐标，松开发送', hold(recording)),
   frame('d-recording-reduced', '4d · 系统开了「减少动态效果」：只有一条静态音量条', hold({ ...recording, level: stillVoiceLevel(speakingMeter, { reducedMotion: true }) })),
   frame('d-recording-no-live', '4e · 实时转写连不上（或说了几秒话却一直没出字）：卡片安静地说明，松手后整段识别，说的话都留着', hold({ phase: 'recording', seconds: 23, liveUnavailable: true })),
+  frame('d-tap-weak-connection', '4h · 点按 / ⌥Z 弱网无回音：状态行显示在输入框上方，不写进草稿', () => <DesktopScreen overlay={<TapWeakConnectionLayer />} />),
   frame('d-recording-long', '4b · 说得很长：转写区滚动，停在最新一行，不限时长', hold({ phase: 'recording', text: saidLong.text, stash: saidLong.stash, seconds: 48 })),
   frame('d-recording-attachment', '4c · 只放了附件、没有文字：照样按住录音，附件和语音一起发', hold(recording, { attachments: [staged] })),
   frame('e-armed', '5 · 指针移出输入框与弧形按钮区：波形压平变红，松开取消（移回来继续说；按 Esc 直接取消）', hold({ ...recording, phase: 'armed', over: 'away', seconds: 7 })),

@@ -94,7 +94,8 @@ def master(tmp_path, monkeypatch):
 
     def consent(sha, **changes):
         comments["7"] = [{
-            "body": f"program-layer consent {sha[::-1]} steward 2", "author_association": "OWNER",
+            "body": f"program-layer consent {sha[::-1]} steward 2", "user": {"id": 5381613},
+            "author_association": "COLLABORATOR",  # As the workflow reads it: the membership is private.
             "created_at": MERGED, "updated_at": MERGED, **changes,
         }]
 
@@ -185,7 +186,8 @@ def test_what_needs_a_persons_yes_waits_for_it(master, path, text, kind):
         {"body": f"program-layer consent {touching[::-1]}"},
         {"updated_at": late},
         {"created_at": late, "updated_at": late},
-        {"author_association": "NONE"},
+        {"user": {"id": 1}, "author_association": "MEMBER"},
+        {"user": None},
     ):
         master.consent(touching, **wrong)
         refused(master, later, "carries no consent")
@@ -551,3 +553,11 @@ def test_the_workflow_takes_what_a_job_made_by_its_id_and_gives_the_key_to_the_s
     assert {jobs[name]["environment"] for name in holders} == {"program-layer-signer"}
     assert not any("secrets." in json.dumps(jobs[name]) for name in ("admit", "check"))
     assert "program_layer_check" not in json.dumps([jobs[name] for name in holders])  # What runs the layer.
+
+
+def test_the_root_key_of_this_checkout_signed_its_list_of_layer_keys():
+    assert publisher.layer_keys()[1]
+    envelope = json.loads((publisher.SEAL / "keys.json").read_bytes())
+    envelope["signature"] = envelope["signature"][:-2] + ("01" if envelope["signature"].endswith("00") else "00")
+    with pytest.raises(publisher.LayerError):
+        publisher.layer_keys(json.dumps(envelope).encode())
