@@ -86,11 +86,17 @@ export function loadReadAloud(): Promise<void> {
   return coming;
 }
 
+/** A film or a recording of the page begins to sound. (The player itself stands in no document.) */
+export const anotherPlays = (event: Event) => {
+  if (event.target instanceof HTMLMediaElement && !event.target.muted) stopAloud();
+};
+
 /** The press that waits for that part. */
 let press: object | null = null;
 function letGo(): void {
   press = null;
   leaveSound(stopAloud);
+  document.removeEventListener('play', anotherPlays, true);
 }
 
 export function stopAloud(): void {
@@ -114,6 +120,7 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
   stopAloud();
   const mine = (press = {});
   takeSound(stopAloud);
+  document.addEventListener('play', anotherPlays, true);
   // While he is recording nothing is opened beside it.
   if (!isAnyVoiceCaptureActive()) playNothing();
   unsay();

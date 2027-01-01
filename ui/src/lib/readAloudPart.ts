@@ -4,7 +4,7 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { apiFetch } from './apiFetch';
 import { leaveSound, takeSound } from './oneSound';
-import { openPlayer, player, playNothing, reading, say, show, unsay, type AloudPhase, type AloudTrouble } from './readAloud';
+import { anotherPlays, openPlayer, player, playNothing, reading, say, show, unsay, type AloudPhase, type AloudTrouble } from './readAloud';
 import { openSoundFlow, soundsOf, type SoundFlow } from './soundFlow';
 import { isAnyVoiceCaptureActive } from './voiceRuntimeLoader';
 import {
@@ -95,11 +95,6 @@ async function askFor(room: string, id: string, n: number, signal: AbortSignal):
 }
 
 // ----- Reading -----
-
-/** A film or a recording of the page begins to sound. (The player itself stands in no document.) */
-const anotherPlays = (event: Event) => {
-  if (event.target instanceof HTMLMediaElement && !event.target.muted) stopAloud();
-};
 
 export function stopAloud(): void {
   turn += 1;

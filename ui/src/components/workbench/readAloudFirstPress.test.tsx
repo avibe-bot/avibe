@@ -112,6 +112,11 @@ describe('a press before the part that reads is here', () => {
     ['a stop', () => aloud.stopAloud()],
     ['another sound of the page', () => sound.takeSound(vi.fn())],
     ['the microphone', () => voice.claimVoiceCapture(() => {}).release()],
+    ['a film or a recording in a message, by its own button', () => {
+      const film = document.body.appendChild(document.createElement('audio'));
+      film.dispatchEvent(new Event('play'));
+      film.remove();
+    }],
   ])('%s meanwhile ends it: nothing is asked for and nothing sounds when the part comes', async (_what, ends) => {
     tap();
     act(ends);
