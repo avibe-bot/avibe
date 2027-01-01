@@ -2751,11 +2751,10 @@ final class DirectRendezvousWebViewSource {
             // around its listener, by cause.
             let publicFaults = DirectPublicFaults.shared.pending
             let fallbacks = DirectRouteFallbacks.shared.pending
-            // Completed foreground-return visits are best effort and attempted
-            // at most once: atomically claimed before suspension so an
-            // overlapping replacement fetch cannot duplicate them and a failed
-            // or cancelled fetch never reattaches them.
-            let returns = DirectPathUse.shared.takePendingReturns(for: scope)
+            // Completed foreground-return visits wait for the answer like
+            // the rest: a request that fails or is broken off by the next
+            // background reports them again with the next.
+            let returns = DirectPathUse.shared.pendingReturns(for: scope)
             let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
             // And why dials ended without a link, by one fixed word each.
             let dialFaults = DirectDialFaults.shared.pending
@@ -2781,7 +2780,7 @@ final class DirectRendezvousWebViewSource {
                 publicFaults: publicFaults.map(\.json),
                 routeFallbacks: fallbacks.map(\.json),
                 pathGuard: pathGuard.json,
-                returns: returns,
+                returns: returns.map(\.json),
                 turnCard: turnCard
             )
             self?.faultReport.answered(faults)
@@ -2792,6 +2791,7 @@ final class DirectRendezvousWebViewSource {
             DirectPathUse.shared.answered(use)
             DirectPathUse.shared.answered(handovers)
             DirectPathUse.shared.answered(pathGuard)
+            DirectPathUse.shared.answered(returns: returns)
             DirectDialFaults.shared.answered(dialFaults)
             DirectMemoryReturns.shared.answered(memoryReturns)
             return answer
