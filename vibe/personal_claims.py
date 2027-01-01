@@ -129,6 +129,13 @@ class _BoundSource(_Source):
         return ConstrainedClaimsClient(self.backend, self.instance, self.secret)
 
 
+def link_to(url: str, instance: str) -> str:
+    """The link of a claim, leading to one Avibe: avibe.bot knows which one this computer had only if a claim told it once.
+
+    A signpost for the page and no proof of anything, for whoever likes can write one. Without it the link works as well."""
+    return f"{url}?avibe={quote(instance, safe='')}"
+
+
 def unanswered(record) -> bool:
     """An ordinary key was sent and its answer never came. It cannot be sent again; a new link or key takes its place."""
     return bool(record and record["phase"] == "prepared" and not record.get("redeem_request") and not record.get("desktop_enrollment"))
@@ -393,9 +400,7 @@ class _Flow:
             self.mode = OLDER_MODE[self.mode]
             ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
         if self.own:
-            # avibe.bot cannot know which Avibe this computer had, unless a claim told it. So the link says it, for the page alone:
-            # it opens at that Avibe and offers no other. An older avibe.bot overlooks it, and the same link without it works as well.
-            ticket = replace(ticket, url=f"{ticket.url}?avibe={quote(source.instance, safe='')}")
+            ticket = replace(ticket, url=link_to(ticket.url, source.instance))
         self.ticket = ticket
         self._cleanup_client = client
         self._check_time()

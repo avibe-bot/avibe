@@ -208,8 +208,8 @@ def current_binding() -> Binding | None:
             binding = _binding_from_config(settings_service.load_config())
         except RemoteCredentialUnavailable as exc:
             # A state that every page and command names by itself. Below a warning, which would stand in the terminal of whoever mends it.
-            if _binding_failure_logged != signature:
-                _binding_failure_logged = signature
+            if _binding_failure_logged != (signature, str(exc)):
+                _binding_failure_logged = (signature, str(exc))  # Of its own: a real fault of the same file is still said.
                 logger.info("instance address: %s", exc)
             return None
         except Exception:
