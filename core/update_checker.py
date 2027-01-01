@@ -843,10 +843,9 @@ class UpdateChecker:
 
     def _waits_for_the_engine(self) -> bool:
         """Whether all that runs waits for a Model Hub engine that does not start. A new version may bring one that does."""
-        from core.model_hub_progress import waits_for_the_engine
+        from core.model_hub_progress import only_waits_for_the_engine, waits_for_the_engine
 
-        running = waits_for_the_engine(self.controller)
-        return bool(running) and all(running.values())
+        return bool(waits_for_the_engine(self.controller)) and only_waits_for_the_engine(self.controller)
 
     def _quiet_for_idle_window(self) -> bool:
         """Check that no message has arrived within ``idle_minutes``."""

@@ -1169,6 +1169,8 @@ def test_a_page_that_starts_the_engine_by_itself_never_takes_avibe_down_again(tm
     adapter.retry_locked_engine = AsyncMock()
     asyncio.run(service.runtime_start(automatic=True))
     assert adapter.retry_locked_engine.await_count == tried
+    asyncio.run(service.runtime_start(automatic=True))  # A second tab opens, or he comes back to the page.
+    assert adapter.retry_locked_engine.await_count == tried
     asyncio.run(service.runtime_start())  # He presses.
     assert adapter.retry_locked_engine.await_count == tried + 1
 

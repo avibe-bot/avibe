@@ -12,6 +12,7 @@ import pytest
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.model_hub_progress import (
+    only_waits_for_the_engine,
     publish_recovery_changed,
     recovery_snapshot,
     recovery_status_text,
@@ -126,6 +127,10 @@ def test_a_try_that_could_take_avibe_down_sees_whose_work_it_would_interrupt(rea
     controller.session_turns = SimpleNamespace(in_flight={"ses-1": turn})
     assert waits_for_the_engine(controller) == {"ses-1": only}
     assert UpdateChecker._waits_for_the_engine(checker) is only  # The new version may bring an engine that starts.
+    controller.scheduled_task_service = SimpleNamespace(commands_running=1)  # A backup.
+    assert not UpdateChecker._waits_for_the_engine(checker) and not only_waits_for_the_engine(controller)
+    controller.scheduled_task_service.commands_running = 0
+    assert only_waits_for_the_engine(controller) is only
     turn.task.done = lambda: True
     assert waits_for_the_engine(controller) == {}
 

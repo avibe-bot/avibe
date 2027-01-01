@@ -39,6 +39,13 @@ def waits_for_the_engine(controller: Any) -> dict[str, bool]:
     }
 
 
+def only_waits_for_the_engine(controller: Any) -> bool:
+    """Whether a restart would interrupt nobody's work: no command of a Task runs, and no Turn but those that wait."""
+
+    scheduler = getattr(controller, "scheduled_task_service", None)
+    return not getattr(scheduler, "commands_running", 0) and all(waits_for_the_engine(controller).values())
+
+
 def publish_recovery_changed(controller: Any, turn_id: str) -> None:
     """Invalidate the existing Session read projection, without chat delivery."""
 
