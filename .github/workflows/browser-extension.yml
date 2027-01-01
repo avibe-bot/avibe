@@ -68,7 +68,8 @@ jobs:
         run: |
           npm run build
           cp -R .output/chrome-mv3 "$RUNNER_TEMP/extension"
-          (cd "$RUNNER_TEMP/extension" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | tee "$RUNNER_TEMP/SHA256SUMS"
+          (cd "$RUNNER_TEMP/extension" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
+          cat "$RUNNER_TEMP/SHA256SUMS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-extension-production
