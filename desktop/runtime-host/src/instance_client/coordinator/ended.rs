@@ -8,30 +8,32 @@ use super::*;
 /// An instance that refuses a sign-in this soon after it was made is not
 /// signed in to again by itself: the list says so, and the person decides.
 const AGAIN: Duration = Duration::from_secs(60);
-const LONGEST_PAUSE: Duration = Duration::from_secs(15);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 impl Coordinator {
-    /// Whether the committed instance refuses the sign-in its document holds.
-    /// The document says so by asking for its sign-in page, as anything in it
-    /// could; only the instance's own answer counts. While there is none, it
-    /// is asked again: a line that broke is not a sign-in that ended.
-    pub async fn sign_in_refused(&self) -> bool {
-        let (session, instance) = {
+    /// The committed view (`committed_view_generation`) whose instance refuses
+    /// the sign-in it holds. Its document says so by asking for the sign-in
+    /// page, as anything in it could; only the instance's own answer counts.
+    /// While there is none, it is asked again: a line that broke is not a
+    /// sign-in that ended.
+    pub async fn sign_in_refused(&self) -> Option<u64> {
+        let (session, instance, view) = {
             let inner = self.inner.lock().expect("client state");
-            let Some(session) = inner.update_session.clone() else {
-                return false;
-            };
-            (session, inner.state.current_instance.clone())
+            (
+                inner.update_session.clone()?,
+                inner.state.current_instance.clone(),
+                inner.committed_view_generation?,
+            )
         };
         // No longer the account's: opening it again says why.
-        let Some(instance) = instance else { return true };
+        let Some(instance) = instance else { return Some(view) };
         let mut pause = Duration::from_secs(1);
         loop {
             let epoch = self.epoch();
             // The document's cookies, which its instance may have renewed
             // since, are the ones in question.
-            let (view, checked, origin) = (self.view.clone(), epoch.clone(), session.origin());
-            let cookies = tokio::task::spawn_blocking(move || view.instance_cookies(&checked, &origin)).await;
+            let (native, checked, origin) = (self.view.clone(), epoch.clone(), session.origin());
+            let cookies = tokio::task::spawn_blocking(move || native.instance_cookies(&checked, &origin)).await;
             if let Ok(Some(cookies)) = cookies {
                 session.adopt(cookies);
             }
@@ -40,35 +42,39 @@ impl Coordinator {
             let answer = Selection::resumed(instance.clone(), asked).recheck(&self.state()).await;
             let open = self.inner.lock().expect("client state").update_session.clone();
             if open.is_none_or(|open| !Arc::ptr_eq(&open, &session)) {
-                return false;
+                return None;
             }
             match answer {
-                Recheck::Ready => return false,
-                Recheck::Refused => return true,
+                Recheck::Ready => return None,
+                Recheck::Refused => return Some(view),
                 Recheck::Unavailable(_) => sleep(pause).await,
             }
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
     }
 
-    /// Leaves the committed instance for this computer, so that nothing opened
-    /// with the ended sign-in can be seen or returned to, and opens it again as
+    /// Leaves the instance of this committed view for this computer, so that
+    /// nothing opened with the ended sign-in can be seen or returned to, and
+    /// opens it again as
     /// if chosen from the list: every way that can go (signed in, a question, a
     /// device to confirm, a failure and its Retry) is an ordinary opening's.
     /// An account that ended as well is signed out here, as in any opening.
-    pub async fn open_again(&self) -> Result<(), ClientError> {
+    pub async fn open_again(&self, view: u64) -> Result<(), ClientError> {
+        // Held to the end: the view this opens may be refused before that, and
+        // has to find that it was just opened.
+        let mut reopened = self.reopened.lock().await;
         let (owner, generation, instance_id, name) = {
             let inner = self.inner.lock().expect("client state");
             let ClientTarget::Remote { instance_id, name, .. } = &inner.state.connection.committed else {
                 return Err(ClientError::new("stale_generation"));
             };
+            if inner.committed_view_generation != Some(view) {
+                return Err(ClientError::new("stale_generation"));
+            }
             let owner = self.action_generation.load(Ordering::SeqCst);
             (owner, inner.state.generation, instance_id.clone(), name.clone())
         };
-        let just_opened = self
-            .reopened
-            .lock()
-            .expect("reopened instance")
+        let just_opened = reopened
             .take()
             .is_some_and(|(id, at)| id == instance_id && at.elapsed() < AGAIN);
         let operation = self.show_operation(false, None);
@@ -107,7 +113,7 @@ impl Coordinator {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
-            *self.reopened.lock().expect("reopened instance") = Some((instance_id, Instant::now()));
+            *reopened = Some((instance_id, Instant::now()));
             return error.map_or(Ok(()), Err);
         }
     }

@@ -8,6 +8,7 @@ admission/cleanup execute. This does not claim a live provider or installed app.
 
 import http.server
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -302,23 +303,34 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         process.stdin.write(json.dumps(command) + "\n")
         process.stdin.flush()
 
-    def wait(kind, predicate=lambda _: True, timeout=20):
+    def wait(kind, predicate=lambda _: True, timeout=20, required=True):
         deadline = time.monotonic() + timeout
         while True:
             try:
                 value = events.get(timeout=max(.01, deadline - time.monotonic()))
             except queue.Empty:
+                if not required:
+                    return None
                 pytest.fail(f"native {kind} timeout; evidence {tmp_path}")
             if value.get("event") == "fixture_guard_limit":
                 pytest.fail(f"native guard loop exceeded {value['limit']} events; evidence {tmp_path}")
             if value.get("event") == kind and predicate(value):
                 return value
 
-    def js(script, label=None):
-        send(action="eval", label=label, script="Promise.resolve().then(async()=>{" + script
-             + "}).then(value=>location='fixture-result://probe?value='+encodeURIComponent(JSON.stringify(value)))"
-             + ".catch(error=>location='fixture-result://probe?value='+encodeURIComponent(JSON.stringify({error:String(error)})))")
-        return wait("javascript")["value"]
+    asked = itertools.count(1)
+
+    def js(script, label=None, reads=False):
+        # The answer is a navigation, which a page that is just mounting can
+        # cancel with one of its own. `reads` changes nothing: ask it again.
+        for attempt in range(4 if reads else 1):
+            number = next(asked)
+            send(action="eval", label=label, script="Promise.resolve().then(async()=>{" + script
+                 + f"}}).then(value=>value,error=>({{error:String(error)}})).then(value=>location="
+                 + f"'fixture-result://probe?value='+encodeURIComponent(JSON.stringify({{asked:{number},value}})))")
+            answer = wait("javascript", lambda event: isinstance(event["value"], dict) and event["value"].get("asked") == number,
+                          timeout=10 if reads else 20, required=not reads or attempt == 3)
+            if answer:
+                return answer["value"].get("value")
 
     def state():
         send(action="state")
@@ -357,7 +369,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                   "const poll=setInterval(()=>{if(document.querySelector('h1')){"
                   "clearInterval(poll);clearTimeout(timeout);resolve(true);}},20);"
                   "const timeout=setTimeout(()=>{clearInterval(poll);resolve(false);},8000);"
-                  "});"), "actual AccountApp has not rendered"
+                  "});", reads=True), "actual AccountApp has not rendered"
         if options.get("apps") or options.get("actual_ui"):
             send(action="presentation_snapshot")
             snapshot = wait("presentation_snapshot")
@@ -2055,7 +2067,7 @@ def w1_body(f, label):
 def w1_dom(f, expression, label=None):
     deadline = time.monotonic() + 20
     while True:
-        value = f["js"]("return Boolean(" + expression + ");", label)
+        value = f["js"]("return Boolean(" + expression + ");", label, reads=True)
         assert not (isinstance(value, dict) and "error" in value), value
         if value is True:
             return value
@@ -2140,7 +2152,7 @@ def test_w1_remote_session_is_projected_to_disposable_app_and_direct_close_compl
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True}], indirect=True)
-@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still"])
+@pytest.mark.parametrize("outcome", ["again", "account", "waits", "late", "still", "window_stays_owed"])
 def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_native, outcome):
     """AUTH-SETUP-176: the instance ended this app's sign-in (signed out from its
     list of devices, or run out). Its page asks for the sign-in page, as the real
@@ -2157,7 +2169,11 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         "waits": {"sign_in_ended": True, "new_device_waits": True},
         "late": {"unreachable": True},
         "still": {},
+        "window_stays_owed": {"sign_in_ended": True},
     }[outcome])
+    if outcome == "window_stays_owed":
+        # What its windows still owe (a locked directory on Windows) keeps no ended document.
+        w1_control(f, "fail", phase="destroy-app-windows")
     f["send"](action="eval", label=remote,
               script="location='/auth/login?next='+encodeURIComponent('/sessions/kept?tab=files');")
 
@@ -2175,7 +2191,10 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     gone = lambda state: all(view["label"] != remote for view in state["views"])
     eventually(f, gone, timeout=10)
     left = time.monotonic() - started
-    assert w1_windows(f) == [], "a window of the ended sign-in is still there"
+    if outcome == "window_stays_owed":
+        assert all(window["retired"] and not window["visible"] for window in w1_windows(f))
+    else:
+        assert w1_windows(f) == [], "a window of the ended sign-in is still there"
 
     committed = lambda state: state["state"]["connection"]["committed"]["kind"]
     if outcome == "account":
@@ -2196,6 +2215,12 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
         eventually(f, lambda state: committed(state) == "remote")
         eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept?tab=files")
         assert sign_ins() == before + (2 if outcome == "waits" else 1)
+    if outcome == "window_stays_owed":
+        assert w1_windows(f), "what the window owes was forgotten"
+        w1_control(f, "fail", phase="none")
+        f["send"](action="app_control", operation="cleanup")
+        assert all(result == {"Ok": None} for _, result in f["wait"]("app_cleanup")["results"])
+        assert w1_windows(f) == []
     (f["root"] / "ended-sign-in.json").write_text(json.dumps({
         "outcome": outcome, "left_after_seconds": round(left, 2),
         "settled_after_seconds": round(time.monotonic() - started, 2), "shown": active(f)["url"],

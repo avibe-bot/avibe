@@ -215,7 +215,7 @@ pub struct Coordinator {
     /// Instance sessions opened in this run (`kept.rs`).
     kept: Mutex<KeptSessions>,
     /// The instance opened again after its sign-in ended, and when (`ended.rs`).
-    reopened: Mutex<Option<(String, tokio::time::Instant)>>,
+    reopened: tokio::sync::Mutex<Option<(String, tokio::time::Instant)>>,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     store: ConnectionStore,
@@ -299,7 +299,7 @@ impl Coordinator {
             sign_in_shown: AtomicU64::new(0),
             upgrading: AtomicBool::new(false),
             kept: Mutex::default(),
-            reopened: Mutex::default(),
+            reopened: Default::default(),
             transport,
             credentials,
             store,

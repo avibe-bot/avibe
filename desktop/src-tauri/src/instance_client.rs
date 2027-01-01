@@ -16,9 +16,9 @@ use avibe_runtime_host::{
     },
     LoopbackOrigin,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager, Webview};
 use url::Url;
@@ -37,8 +37,9 @@ pub(crate) struct Client {
     pub coordinator: Arc<Coordinator>,
     view: Arc<NativeView>,
     presentations: Mutex<PresentationQueue>,
-    /// One ended sign-in is followed at a time (`sign_in_ended`).
-    following: AtomicBool,
+    /// The documents whose ended sign-in is being followed, each with the
+    /// request it made again meanwhile (`sign_in_ended`).
+    following: Mutex<HashMap<String, Option<Url>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,7 +918,7 @@ pub fn attach(
         coordinator: coordinator.clone(),
         view,
         presentations: Mutex::new(PresentationQueue::default()),
-        following: AtomicBool::new(false),
+        following: Mutex::default(),
     });
     // The selected instance's section is reread every few seconds while the
     // popup shows it, or while an action sent from this shell is unsettled.
@@ -3130,16 +3131,32 @@ fn sign_in_ended(app: &AppHandle, label: &str, asked: &Url) {
     let Some(client) = app.try_state::<Client>() else {
         return;
     };
-    if client.following.swap(true, Ordering::SeqCst) {
-        return;
+    // A page asks only once, so no request is dropped: not the next document's
+    // while this one's is finished, nor this one's while an earlier is checked.
+    {
+        let mut following = client.following.lock().expect("ended sign-ins");
+        if let Some(again) = following.get_mut(label) {
+            *again = Some(asked.clone());
+            return;
+        }
+        following.insert(label.to_owned(), None);
     }
-    let (app, label, place) = (app.clone(), label.to_owned(), place_after_sign_in(asked));
+    let (app, label, mut asked) = (app.clone(), label.to_owned(), asked.clone());
     tauri::async_runtime::spawn(async move {
         let client = app.state::<Client>();
-        if let Err(error) = follow_ended_sign_in(&app, &client, &label, place).await {
-            eprintln!("desktop instance sign-in ended: {}", error.code);
+        loop {
+            if let Err(error) = follow_ended_sign_in(&app, &client, &label, place_after_sign_in(&asked)).await {
+                eprintln!("desktop instance sign-in ended: {}", error.code);
+            }
+            let mut following = client.following.lock().expect("ended sign-ins");
+            match following.get_mut(&label).and_then(Option::take) {
+                Some(again) => asked = again,
+                None => {
+                    following.remove(&label);
+                    return;
+                }
+            }
         }
-        client.following.store(false, Ordering::SeqCst);
     });
 }
 
@@ -3149,9 +3166,6 @@ async fn follow_ended_sign_in(
     label: &str,
     place: Option<Url>,
 ) -> Result<(), ClientError> {
-    if !client.coordinator.sign_in_refused().await {
-        return Ok(());
-    }
     let open = || {
         let views = client.view.views.lock().expect("views");
         views
@@ -3160,13 +3174,20 @@ async fn follow_ended_sign_in(
             .filter(|runtime| runtime.label == label)
             .map(|runtime| runtime.window)
     };
+    if open().is_none() {
+        return Ok(());
+    }
+    let Some(view) = client.coordinator.sign_in_refused().await else {
+        return Ok(());
+    };
     let Some(window) = open() else { return Ok(()) };
-    // Show Pages in windows of their own hold the same sign-in.
+    // Show Pages in windows of their own hold the same sign-in. What one of
+    // them still owes is kept and retried there; it holds nothing up here.
     {
         let _windows = client.view.windows.lock().await;
-        crate::app_windows::close_runtime_completed(app, label, window)
-            .await
-            .map_err(failure)?;
+        if let Err(error) = crate::app_windows::close_runtime_completed(app, label, window).await {
+            eprintln!("desktop windows of an ended sign-in: {error}");
+        }
     }
     // The App's lock covers the ended document. So does an account page, which
     // may hold something the person has to finish there. Both are waited for.
@@ -3182,7 +3203,7 @@ async fn follow_ended_sign_in(
         ClientTarget::Remote { instance_id, .. } => place.map(|place| (instance_id, place)),
         ClientTarget::Local { .. } => None,
     };
-    let result = client.coordinator.open_again().await;
+    let result = client.coordinator.open_again(view).await;
     // Whoever chose something else meanwhile is where they want to be.
     if !result.as_ref().is_err_and(|error| error.code == "stale_generation") {
         let state = client.coordinator.state();
@@ -3643,9 +3664,11 @@ impl NativeView {
     }
     async fn retire_runtime_in_place(&self, role: &mut RuntimeDocument) -> Result<(), ClientError> {
         drop(role.direct.take());
-        crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
+        // Windows opened from it go first. What one of them still owes keeps
+        // this role owed (`views.retired`), never its document alive.
+        let windows = crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
             .await
-            .map_err(failure)?;
+            .map_err(failure);
         let app = self.app.clone();
         let label = role.label.clone();
         let disposable = role.disposable;
@@ -3687,6 +3710,7 @@ impl NativeView {
             crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
         )
         .await
+        .and(windows)
     }
     async fn discard_candidate(&self) -> Result<(), ClientError> {
         let role = self.views.lock().expect("views").candidate.take();
@@ -3961,7 +3985,8 @@ impl NativeView {
     }
     /// Called with the windows lock. The list covers the ended document at once;
     /// this computer's Workbench then takes its place, and is what the list
-    /// leads back to. The document goes even when that Workbench does not load.
+    /// leads back to. The document goes whatever its windows or its store still
+    /// owe (`views.retired` keeps that), and also when the Workbench fails.
     async fn leave_signed_out(&self, owner: u64) -> Result<(), ClientError> {
         let locale = self.presentation.lock().expect("presentation").locale.clone();
         let list = account_url(&self.bundle, "instances", locale.as_deref()).ok_or_else(|| failure("account route"))?;
@@ -3969,10 +3994,17 @@ impl NativeView {
             .open_account(self.presentation_epoch(owner)?, list, None, None)
             .await
             .is_ok();
-        let replaced = self.replace_local(owner, covered).await;
+        let mut replaced = self.replace_local(owner, covered).await;
         if replaced.is_err() {
-            self.retire_current().await?;
+            let ended = self.views.lock().expect("views").runtime.take();
             self.presentation.lock().expect("presentation").remote = None;
+            if let Some(ended) = ended {
+                if let Some(view) = self.app.get_webview(&ended.label) {
+                    let _ = view.hide();
+                }
+                let _ = self.retire_runtime(ended).await;
+                replaced = self.replace_local(owner, covered).await;
+            }
         }
         let views = &mut *self.views.lock().expect("views");
         if let (Some(account), Some(runtime)) = (views.account.as_mut(), views.runtime.as_ref()) {

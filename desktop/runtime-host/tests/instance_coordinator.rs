@@ -5262,6 +5262,11 @@ fn ended() -> Reply {
     ok(json!({"remote": true, "authenticated": false}))
 }
 
+/// As the shell does, for the view that is open now.
+async fn open_again(f: &Fixture) -> Result<(), ClientError> {
+    f.client.open_again(f.client.committed_view_generation().unwrap()).await
+}
+
 /// `one` is open and has ended this app's sign-in; nothing was asked yet.
 async fn open_and_ended() -> (Fixture, Value) {
     (selected_for_update().await, catalog("account-a", &["one"]))
@@ -5274,7 +5279,7 @@ async fn open_and_ended() -> (Fixture, Value) {
 async fn an_ended_sign_in_is_made_again_after_its_document_was_left() {
     let (f, session) = open_and_ended().await;
     f.http.replies.lock().unwrap().push_back(("/api/session", ended()));
-    assert!(f.client.sign_in_refused().await);
+    assert_eq!(f.client.sign_in_refused().await, f.client.committed_view_generation());
 
     let committed = f.view.committed.lock().unwrap().len();
     let remembered = Arc::new(Mutex::new(None));
@@ -5293,7 +5298,7 @@ async fn an_ended_sign_in_is_made_again_after_its_document_was_left() {
             .skip(1),
     );
     f.http.replies.lock().unwrap().extend(replies);
-    f.client.open_again().await.unwrap();
+    open_again(&f).await.unwrap();
 
     assert_eq!(*f.view.destinations.lock().unwrap(), [RestoreDestination::SignedOut]);
     assert!(f.view.restored.lock().unwrap()[0].is_local());
@@ -5317,7 +5322,7 @@ async fn only_the_instances_own_answer_ends_a_sign_in() {
         ("/api/session", Reply::Ready(response(530, json!("tunnel"), None))),
         ("/api/session", Reply::Ready(ready("account-a", "one"))),
     ]);
-    assert!(!f.client.sign_in_refused().await);
+    assert!(f.client.sign_in_refused().await.is_none());
     assert!(f.http.replies.lock().unwrap().is_empty());
 
     // Silent first, then ended: it is followed once the instance can say so.
@@ -5326,7 +5331,7 @@ async fn only_the_instances_own_answer_ends_a_sign_in() {
         .lock()
         .unwrap()
         .extend([("/api/session", Reply::Failure), ("/api/session", ended())]);
-    assert!(f.client.sign_in_refused().await);
+    assert_eq!(f.client.sign_in_refused().await, f.client.committed_view_generation());
     assert!(f.view.restored.lock().unwrap().is_empty());
 
     // Left meanwhile by the person: the question is over.
@@ -5342,9 +5347,9 @@ async fn only_the_instances_own_answer_ends_a_sign_in() {
     entered.notified().await;
     assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
     drop(release);
-    assert!(!asking.await.unwrap());
-    assert!(!f.client.sign_in_refused().await);
-    assert!(f.client.open_again().await.is_err());
+    assert!(asking.await.unwrap().is_none());
+    assert!(f.client.sign_in_refused().await.is_none());
+    assert!(open_again(&f).await.is_err());
 }
 
 /// Signed out from the list of devices: the account's sign-in ends with it, at
@@ -5368,11 +5373,7 @@ async fn a_device_signed_out_from_the_list_ends_signed_out_of_the_account() {
         }
         replies.push(("/api/mobile/session", account_ended()));
         f.http.replies.lock().unwrap().extend(replies);
-        assert_eq!(
-            f.client.open_again().await.unwrap_err().code,
-            "signed_out",
-            "late: {late}"
-        );
+        assert_eq!(open_again(&f).await.unwrap_err().code, "signed_out", "late: {late}");
         let state = f.client.state();
         assert_eq!(state.account.status, AccountStatus::SignedOut);
         assert!(state.connection.committed.is_local() && state.instance_switch.is_none());
@@ -5394,7 +5395,7 @@ async fn a_refused_callback_alone_signs_nobody_out() {
     replies.push(("/auth/callback", Reply::Ready(response(403, json!("<html>"), None))));
     replies.extend((0..3).map(|_| ("/api/mobile/session", ok(session.clone()))));
     f.http.replies.lock().unwrap().extend(replies);
-    assert!(f.client.open_again().await.is_err());
+    assert!(open_again(&f).await.is_err());
     let state = f.client.state();
     assert_eq!(state.account.status, AccountStatus::SignedIn);
     assert!(!f.private.0.lock().unwrap().is_empty());
@@ -5417,7 +5418,7 @@ async fn an_ended_sign_in_that_has_to_be_confirmed_says_so_and_can_be_tried_agai
     replies.extend(asked.into_iter().skip(1));
     replies.push(("/auth/callback", Reply::Ready(waits)));
     f.http.replies.lock().unwrap().extend(replies);
-    assert_eq!(f.client.open_again().await.unwrap_err().code, "new_device_waits");
+    assert_eq!(open_again(&f).await.unwrap_err().code, "new_device_waits");
     let state = f.client.state();
     assert!(state.connection.committed.is_local());
     assert_eq!(
@@ -5450,10 +5451,10 @@ async fn a_sign_in_that_ends_at_once_again_is_not_made_in_a_circle() {
         replies
     };
     f.http.replies.lock().unwrap().extend(again());
-    f.client.open_again().await.unwrap();
+    open_again(&f).await.unwrap();
     let from = f.http.calls.lock().unwrap().len();
 
-    f.client.open_again().await.unwrap();
+    open_again(&f).await.unwrap();
     assert!(since(&f, from).0.is_empty());
     let state = f.client.state();
     assert!(state.connection.committed.is_local());
@@ -5467,6 +5468,57 @@ async fn a_sign_in_that_ends_at_once_again_is_not_made_in_a_circle() {
     assert!(action(&f.client, ClientAction::RetryInstanceSwitch).await.ok);
     tokio::time::advance(std::time::Duration::from_secs(61)).await;
     f.http.replies.lock().unwrap().extend(again());
-    f.client.open_again().await.unwrap();
+    open_again(&f).await.unwrap();
+    assert!(!f.client.state().connection.committed.is_local());
+}
+
+/// The view just opened can be refused before its own opening is finished. It
+/// is then told as such, and not opened once more; and an end that was noticed
+/// in an earlier view never leaves the one opened since.
+#[tokio::test]
+async fn an_end_noticed_while_the_instance_is_just_being_opened_is_not_lost() {
+    let (f, session) = open_and_ended().await;
+    let first = f.client.committed_view_generation().unwrap();
+    let mut replies = vec![("/api/mobile/session", ok(session.clone())), ("/api/session", ended())];
+    replies.extend(
+        selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+            .into_iter()
+            .skip(1),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    // The first opening has shown its view and is held in the cleanup after it.
+    let (release, held) = oneshot::channel();
+    let cleaning = Arc::new(Notify::new());
+    let mut hold = Some((cleaning.clone(), held));
+    let (client, view) = (f.client.clone(), f.view.clone());
+    *f.view.on_changed.lock().unwrap() = Some(Box::new(move |_| {
+        if client.committed_view_generation() == Some(first) {
+            return false;
+        }
+        *view.settlement.lock().unwrap() = hold.take();
+        true
+    }));
+    let client = f.client.clone();
+    let opening = tokio::spawn(async move { client.open_again(first).await });
+    cleaning.notified().await;
+    let (client, second) = (f.client.clone(), f.client.committed_view_generation().unwrap());
+    assert_ne!(second, first);
+    let refused = tokio::spawn(async move { client.open_again(second).await });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    release.send(()).unwrap();
+    opening.await.unwrap().unwrap();
+    refused.await.unwrap().unwrap();
+    let state = f.client.state();
+    assert!(state.connection.committed.is_local());
+    assert!(state.instance_switch.unwrap().error_code.is_some());
+
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(session)),
+        ("/api/session", Reply::Ready(ready("account-a", "one"))),
+    ]);
+    assert!(action(&f.client, ClientAction::RetryInstanceSwitch).await.ok);
+    assert_eq!(f.client.open_again(first).await.unwrap_err().code, "stale_generation");
     assert!(!f.client.state().connection.committed.is_local());
 }
