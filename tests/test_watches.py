@@ -3295,23 +3295,34 @@ def test_managed_watch_service_start_keeps_recovery_off_event_loop(
         request_store=TaskExecutionStore(tmp_path / "task_requests"),
         runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
-    def inspect_stale_workers() -> _StaleWorkerRecovery:
-        time.sleep(0.15)
-        return _StaleWorkerRecovery(True)
-
-    monkeypatch.setattr(service, "_inspect_stale_workers", inspect_stale_workers)
-    monkeypatch.setattr(service, "reconcile_watches", lambda: False)
 
     async def _run() -> None:
-        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def inspect_stale_workers() -> _StaleWorkerRecovery:
+            loop.call_soon_threadsafe(entered.set)
+            if release.wait(timeout=5):
+                finished.set()
+            return _StaleWorkerRecovery(True)
+
+        monkeypatch.setattr(service, "_inspect_stale_workers", inspect_stale_workers)
+        monkeypatch.setattr(service, "reconcile_watches", lambda: False)
         service.start()
-        assert time.monotonic() - started < 0.05
-        startup_task = service._startup_task
-        assert startup_task is not None
-        await asyncio.sleep(0.01)
-        assert not startup_task.done()
-        await startup_task
-        await service.stop()
+        try:
+            startup_task = service._startup_task
+            assert startup_task is not None
+            # Only the event loop can release the inspection, and only after it starts.
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not startup_task.done()
+            release.set()
+            await asyncio.wait_for(startup_task, timeout=5)
+            assert finished.is_set()
+        finally:
+            release.set()
+            await service.stop()
 
     asyncio.run(_run())
 
