@@ -170,6 +170,41 @@ for backend in [] if FIRST else list(chats):
     except SystemExit:
         print(f"    {backend} does not answer here, left out:", rows(backend), flush=True)
         chats.pop(backend), late.pop(backend)
+if "restarts" in sys.argv:  # A healthy engine: how long does a message take that comes right after a start?
+    took = {backend: [] for backend in chats}
+    for n in range(8):
+        s.vibe("restart")
+        s.until(lambda: s.api("version")["current"], 120, "the service answers again")
+        sent, shown = {}, {backend: set() for backend in chats}
+        for number, backend in enumerate(chats):
+            for _ in range(40):  # It may not take a message in its very first moment.
+                try:
+                    s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}{n + 2 if n < 7 else 9}")
+                    break
+                except (OSError, RuntimeError):
+                    time.sleep(0.1)
+            sent[backend] = time.time()
+        while time.time() - min(sent.values()) < 120 and len(sent) > sum(len(each) > n for each in took.values()):
+            for backend in chats:
+                if len(took[backend]) > n:
+                    continue
+                try:
+                    shown[backend] |= {wait.get("reason") for wait in s.api(f"sessions/{chats[backend]}/turn-state").get("model_recovery") or []}
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    pass
+                if answers(backend, f"{backend.upper()}{n + 2 if n < 7 else 9}-OK"):
+                    took[backend].append(round(time.time() - sent[backend], 1))
+            time.sleep(0.1)
+        print(f"    start {n}: {[(backend, took[backend][-1] if len(took[backend]) > n else None, sorted(map(str, shown[backend]))) for backend in chats]}", flush=True)
+        for backend in chats:
+            must(len(took[backend]) > n, f"{backend}: answered after start {n}")
+            if len(took[backend]) <= n:
+                took[backend].append(120.0)
+    for backend, each in took.items():
+        print(f"RESULT {backend}: middle {sorted(each)[len(each) // 2]} s, all {each}", flush=True)
+    s.stop()
+    print("RED: " + "; ".join(bad) if bad else "ALL GREEN", flush=True)
+    sys.exit(bool(bad))
 if not FIRST:
     (STATE / "mode").write_text("fails")
     subprocess.run(["pkill", "-9", "-f", f"{STATE}/real"])
