@@ -675,24 +675,24 @@ def surviving_steps(route: dict, steps: tuple[str, ...]) -> frozenset[str] | Non
     return frozenset(found)
 
 
-def stop_leftover_writer(writer: dict, written_at: float | None) -> bool:
-    """Off-loop, only for a deliberate Stop after controller loss.
+def leftover_commands(writer: dict, written_at: float | None) -> list[dict]:
+    """Snapshot marked commands before Stop reparents them."""
+    from core.process_isolation import capture_writer_command, writer_state
 
-    Capture this writer's commands before they are reparented. Other processes
-    with its inherited marker (e.g. an earlier server) are not targets.
-    """
-    from core.process_isolation import capture_writer_command, signal_orphan, writer_state
-
-    state = writer_state(writer)
-    if state != "alive":
-        return state == "gone"
+    if not isinstance(written_at, (float, int)) or written_at <= 0 or writer_state(writer) != "alive":
+        return []
     try:
-        cli = psutil.Process(writer["pid"])
-        children = _commands_under([cli], after=written_at) if isinstance(written_at, (float, int)) and written_at > 0 else []
-        commands = [target for child in children if (target := capture_writer_command(writer, child))]
-    except (psutil.Error, OSError):
-        return writer_state(writer) == "gone"
-    if not signal_orphan(writer, signal.SIGTERM) and writer_state(writer) != "gone":
+        children = _commands_under([psutil.Process(writer["pid"])], after=written_at)
+        return [target for child in children if (target := capture_writer_command(writer, child))]
+    except psutil.NoSuchProcess:
+        return []
+
+
+def stop_leftover_writer(writer: dict, commands: list[dict]) -> bool:
+    """Deliberate Stop only. A second press can still reach a reparented command."""
+    from core.process_isolation import signal_orphan, writer_state
+
+    if writer_state(writer) != "gone" and not signal_orphan(writer, signal.SIGTERM) and writer_state(writer) != "gone":
         return False
     targets = [writer, *reversed(commands)]
     for first, sig in ((True, signal.SIGTERM), (False, KILL_SIGNAL)):

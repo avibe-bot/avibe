@@ -59,7 +59,8 @@ def test_stop_leftover_takes_only_commands_of_the_verified_orphan(monkeypatch, c
     monkeypatch.setattr(claude_process_reaper.psutil, "process_iter", lambda _: list(live.values()))
     monkeypatch.setattr(isolation, "_open_process_identity", identity)
     monkeypatch.setattr(isolation, "signal_orphan", signal_target)
-    assert claude_process_reaper.stop_leftover_writer(owner, 41.5) is (case != "refused")
+    commands = claude_process_reaper.leftover_commands(owner, 41.5)
+    assert claude_process_reaper.stop_leftover_writer(owner, commands) is (case != "refused")
     assert signals == {"refused": [], "exited": [42], "stop": [41, 42]}[case]
     assert {43, 44, 45, 46, 47} <= live.keys()
 

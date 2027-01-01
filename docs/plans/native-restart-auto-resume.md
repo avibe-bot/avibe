@@ -124,15 +124,17 @@ Record its process identity with the primary input. While this writer is
 verified alive, keep the Turn open across restarts. Recheck without signaling.
 Expose the time the hold began in the running Session's turn state, not as a
 chat message. Notify the queue on each transition, including a continuation
-that does not end the Turn. If identity becomes unreadable, interrupt instead;
-keep never-written inputs and their Run links in order for explicit retry.
+that does not end the Turn. Retry timed-out reads after 5, 30 and 120 seconds.
+An unverifiable writer takes the existing path: look for the exact final,
+otherwise interrupt and release queued work. Never continue that Turn.
 
 A deliberate Stop pins the original Turn and attempt. Verify the writer's
 birth, launch marker and old controller's absence before signaling. Capture
 only marked commands under this writer since this input, excluding earlier
 servers and their children. Check inside a pidfd on Linux or an opened handle
 on Windows. On macOS the final check precedes the PID signal, not an atomic
-operation. A failed Stop cannot authorize a second writer. Test reuse on all
+operation. Save the command identities before signaling; until all have exited,
+a failed Stop cannot authorize a second writer. Test reuse on all
 three paths, the writer exiting during Stop, and two concurrent presses.
 
 Take the exact final first. Otherwise only an unambiguous unfinished

@@ -2093,11 +2093,6 @@ def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
                          values={"start_receipt_json": _canonical_json(receipt)}))
 
 
-def waiting_behind_writer(conn: Connection, session_id: str) -> list[dict[str, Any]]:
-    with _ordering_rows(conn, session_id) as rows:
-        return [dict(row) for row in rows.mappings() if row["state"] in ("reserved", "queued", "pending_steer")]
-
-
 def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
     """The first input of a new conversation learns its thread at SDK init."""
     turn = get_turn(conn, turn_id)
@@ -2962,9 +2957,7 @@ def record_definitive_attempt(
     if next_state == "retired":
         values["retired_at"] = utc_now_iso()
     history_kind = str(delivery.get("current_attempt_kind") or "")
-    if outcome == "not_written" and (receipt or {}).get("reason") == "writer_unconfirmed":
-        history_kind = "start"
-    elif not history_kind:
+    if not history_kind:
         if delivery.get("state") == "claimed":
             history_kind = "start"
         elif delivery.get("state") == "pending_steer":
