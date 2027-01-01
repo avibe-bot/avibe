@@ -1160,14 +1160,19 @@ def test_request_faults_log_one_fixed_word_and_what_stood_each_and_change_nothin
         caplog.clear()
         assert _post(client, {**_body(), "request_faults": bad}).get_json()["status"] == "ready"
         assert [r for r in caplog.records if "request_fault" in r.getMessage()] == []
-    # Every word the App has, with everything that can stand, is one the instance takes.
-    from vibe.direct_rendezvous import _REQUEST_FAULT_STANDING, _REQUEST_FAULT_WORDS
-    for standing in _REQUEST_FAULT_STANDING:
-        for start in range(0, len(_REQUEST_FAULT_WORDS), 8):
-            batch = [{"word": word, "with": standing, "count": 1} for word in _REQUEST_FAULT_WORDS[start:start + 8]]
+    # Every word the App sends (`DirectRequestFault`, `DirectRequestStanding` in
+    # ios/Avibe/DirectHomeKeys.swift), written out here and not taken from the
+    # validator: a word that goes missing there would drop the App's whole list.
+    words = ("page_not_ready", "refused_401", "refused_403", "refused", "controlled", "failed", "timed_out",
+             "cancelled", "stale", "rejected", "other")
+    for standing in ("path", "dial", "none"):
+        for start in range(0, len(words), 8):
+            batch = [{"word": word, "with": standing, "count": 1} for word in words[start:start + 8]]
             caplog.clear()
             assert _post(client, {**_body(), "request_faults": batch}).get_json()["status"] == "ready"
-            assert len([r for r in caplog.records if "request_fault" in r.getMessage()]) == len(batch)
+            assert [r.getMessage() for r in caplog.records if "request_fault" in r.getMessage()] == [
+                f"direct rendezvous request_fault word={word} with={standing} count=1 client=ios"
+                for word in words[start:start + 8]]
 
 
 def test_startup_is_bounded_and_independent_of_the_offer_and_path_use(instance, caplog):
