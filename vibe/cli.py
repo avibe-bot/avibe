@@ -2387,8 +2387,8 @@ def _remote_pair_examples_text() -> str:
           Without a key, the CLI resumes a recoverable local pairing if one is pending.
           To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.
           Pairing saves the binding and starts the tunnel. On a computer that was already
-          bound it replaces that binding. If the address stays the same, devices that are
-          signed in reconnect by themselves; if it changes, open the new address on them.
+          bound it replaces that binding; phones and browsers may then have to sign in once
+          more. If the address changes, open the new one on them.
           If remote access was off there, it stays off.
           A pairing key works once. If it fails, a new one is needed.
 
@@ -2418,11 +2418,10 @@ def _remote_rebind_help_text() -> str:
           your own computer and open it there (5123 unless you changed the port):
               ssh -L 5123:127.0.0.1:5123 <user>@<this-server>
               http://127.0.0.1:5123
-          After binding again, devices that are signed in reconnect by themselves.
-          Pages open on this computer are not affected. It does not change the
-          tunnel credential.
-          If someone may have copied this computer's Avibe data as a whole, delete this
-          Avibe at avibe.bot, bind it again, then take your name back.
+          After binding again, phones and browsers may have to sign in once more.
+          Pages open on this computer are not affected.
+          If someone may have copied this computer's Avibe data as a whole, binding again
+          stops that copy's remote access.
 
         Bind as a new computer (this command)
           Deletes this computer's Avibe on avibe.bot first; its name stays with the

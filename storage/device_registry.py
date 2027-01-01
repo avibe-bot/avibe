@@ -113,6 +113,8 @@ def retire_every_binding(name, *, now, successor):
                 epochs.add(account.scope[2])
             epochs.add(registered_epoch())
         device_proofs.end(conn, now)
+    # Each call commits by itself. A stop between two of them is safe: the caller's
+    # journalled step runs again, whole, and what has been retired stays retired.
     for binding in sorted(filed) + [name]:
         retire_binding(binding, now=now)
     for epoch in epochs - {None, successor}:
