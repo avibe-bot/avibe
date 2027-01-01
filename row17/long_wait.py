@@ -101,7 +101,7 @@ for backend, model in MODELS.items():
             print(f"    {backend} to the Model Hub:", str(error)[:300], flush=True)
     have = s.api(f"models/agents/{backend}/models")["agent"].get("catalog_models") or []
     if model not in {each.get("id") for each in have}:
-        s.api(f"models/agents/{backend}/models", {"baseline": have, "models": [*have, {"id": model, "origin": "manual"}]}, "PUT")
+        s.api(f"models/agents/{backend}/models", {"baseline": have, "models": [*have, {"id": model, "origin": "manual", **({"native_protocol": "openai_responses"} if backend == "opencode" else {})}]}, "PUT")
     s.api(f"models/agents/{backend}/chain?model={model}", {"hops": [{"source_id": sources["anthropic" if backend == "claude" else "openai_responses"], "model_id": model}]}, "PUT")
     chats[backend] = s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": backend})["id"]
 
