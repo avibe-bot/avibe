@@ -360,7 +360,7 @@ LEFT_OUT = "[Messages {spans} did not fit when this was written: nothing of them
 LEFT_OUT_WORDS = " except the user's words shown above"  # Not all of them: the memo has its own budget (``fit_memo``).
 LEFT_OUT_LOOK = " Read them in the earlier record before you rely on that part."
 #: Read back from a stored summary, where only the harness can write a line right before ``<artifacts>`` (``_framed``).
-_LEFT_OUT = re.compile(r"^\[Messages (#\d+ to #\d+(?: and #\d+ to #\d+)*) did not fit .*\]\n<artifacts>$", re.MULTILINE)
+_LEFT_OUT = re.compile(r"^(\[Messages (#\d+ to #\d+(?: and #\d+ to #\d+)*) did not fit .*\]\n)<artifacts>$", re.MULTILINE)
 
 
 # --- what the adapter supplies ----------------------------------------------------
@@ -2090,6 +2090,12 @@ def carry_skills(
     return tuple(carried)
 
 
+def left_out_line(summary: str) -> str:
+    """The line a stored summary has right before ``<artifacts>``, with its line break, or nothing."""
+    found = _LEFT_OUT.search(summary)
+    return found[1] if found else ""
+
+
 def _left_out(view: ContextView, skipped: int) -> list[tuple[int, int]]:
     """The ``context_seq`` spans no memory holds after ``skipped`` units went unread, with those the previous memory
     named. Kept in the summary's text alone: an Avibe before this line cannot load a row with a field it does not know."""
@@ -2098,7 +2104,7 @@ def _left_out(view: ContextView, skipped: int) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     previous = view.compaction.payload if view.compaction is not None else {}
     if found := _LEFT_OUT.search(previous.get("summary", "")):
-        spans = [(int(first), int(last)) for first, last in re.findall(r"#(\d+) to #(\d+)", found[1])]
+        spans = [(int(first), int(last)) for first, last in re.findall(r"#(\d+) to #(\d+)", found[2])]
     first, last = view.units[view.pinned].seq, summarized_to_seq(view, skipped)
     if spans and spans[-1][1] == previous.get("summarized_to_seq"):  # nothing in between was ever read
         first = spans.pop()[0]

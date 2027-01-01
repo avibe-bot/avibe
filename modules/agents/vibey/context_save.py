@@ -14,7 +14,7 @@ import uuid
 
 from sqlalchemy import select
 
-from core.agent_core.harness.context import MemoItem, _framed, memo_text, messages_tokens, memo_item
+from core.agent_core.harness.context import MemoItem, _framed, left_out_line, memo_item, memo_text, messages_tokens
 from core.agent_core.harness.projection import context_view, is_reset_payload, open_tool_calls
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage, message_to_dict, text
 from modules.agents.vibey.context_edit import ATTACHMENT_SUFFIX_RE, Block, Insertion, conversation, plan
@@ -176,7 +176,8 @@ def _remap_memo(payload, moved, deleted, changed):
     # user, mind or skill text. Fail closed on an unrecognized old format.
     prior = _framed(memo_text([MemoItem(**item) for item in payload['memo']]))
     revised = _framed(memo_text([MemoItem(**item) for item in memo]))
-    tail = '\n\n' + (_framed(payload['checkpoint']) + '\n\n' if payload['checkpoint'] else '') + '<artifacts>'
+    tail = ('\n\n' + (_framed(payload['checkpoint']) + '\n\n' if payload['checkpoint'] else '')
+            + left_out_line(payload['summary']) + '<artifacts>')
     prefix, marker, rest = payload['summary'].partition(prior + tail)
     if not marker:
         raise PointError('unavailable')
