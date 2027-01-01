@@ -127,10 +127,14 @@ async function verifyLink() {
         (target) => target.type === 'service_worker' && target.url === worker.url(),
       );
       assert.ok(active, 'The extension service worker was not running');
-      assert.equal((await session.send('Target.closeTarget', { targetId: active.targetId })).success, true);
-      await expect.poll(async () => (await session.send('Target.getTargets')).targetInfos.some(
+      const running = async () => (await session.send('Target.getTargets')).targetInfos.some(
         ({ targetId }) => targetId === active.targetId,
-      )).toBe(false);
+      );
+      // An event that is already on its way can start it again at once under the same id. Then it is stopped again, until it is seen gone.
+      await expect(async () => {
+        if (await running()) await session.send('Target.closeTarget', { targetId: active.targetId });
+        await expect.poll(running, { timeout: 1_500 }).toBe(false);
+      }).toPass({ timeout: 15_000 });
     } finally { await session.detach(); }
   }
   async function duringRestore(action) {
