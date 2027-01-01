@@ -15997,11 +15997,10 @@ def cmd_upgrade():
         return 1
     if info["error"]:
         print("Attempting update anyway...")
-    print("\nUpdating. This can take a few minutes.")
     if plan.preflight_error:
         print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
-    print(f"Using {plan.method}: {' '.join(plan.command)}", flush=True)
+    print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
     if runtime_was_running:
         from vibe.restart_supervisor import remote_restart_refusal
@@ -16031,6 +16030,7 @@ def cmd_upgrade():
                 print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
             plan = record_install_locked(info.get("latest"), plan, safe_cwd)
+            print("\nUpdating. This can take a few minutes.", flush=True)
             with _say_that_it_goes_on("Still updating."):
                 result = execute_upgrade_plan(
                     plan,
@@ -16105,7 +16105,8 @@ def cmd_upgrade():
                     logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
-                # What matters first. What follows is about single tools, and none of it undoes the update.
+                # What matters first. What follows is about single tools, and none of it undoes the update, nor does an error in it.
+                activation_committed = True
                 print("\033[32mUpdate successful!\033[0m", flush=True)
                 _prepare_show_runtime_after_install(current_vibe_path)
             if activation_postcommit_error:
@@ -16489,11 +16490,11 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
     )
 
     if should_skip_show_runtime_prepare():
-        print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
+        print("\033[33mSkipping the tools that come with Avibe, because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
         return
     executable = vibe_path or shutil.which("vibe")
     if not executable:
-        print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
+        print("\033[33mThe tools that come with Avibe were not prepared, because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
     env = os.environ.copy()
@@ -16513,12 +16514,16 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
                 check=False,
             )
     except Exception as exc:
-        print(f"\033[33mShow Runtime preparation skipped: {exc}\033[0m")
-        return
-    if result.returncode == 0:
-        return
-    detail = (result.stderr or result.stdout).strip()
-    print("\033[33mAvibe is updated, but not all of its tools are ready:\033[0m")
+        said = "preparing its tools did not finish"
+        detail = "It took longer than 10 minutes." if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+    else:
+        said = "not all of its tools are ready"
+        # Only the Show Runtime and Git decide the exit code. The others say on a line of their own that they are missing.
+        detail = ((result.stderr or result.stdout).strip() if result.returncode else
+                  "\n".join(line for line in (result.stderr or "").splitlines() if " not ready: " in line))
+        if not result.returncode and not detail:
+            return
+    print(f"\033[33mAvibe is updated, but {said}:\033[0m")
     if detail:
         print(detail)
     print("To try again: vibe runtime prepare")

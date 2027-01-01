@@ -1389,9 +1389,29 @@ def test_cmd_upgrade_prepares_show_runtime_before_activation_notice(monkeypatch,
     assert events == ["activate", "prepare", "notice"]
 
 
-@pytest.mark.parametrize("ready", [True, False])
-def test_cmd_upgrade_says_first_that_it_is_done_and_then_what_is_not_ready(monkeypatch, tmp_path, capsys, ready):
+NOT_READY = ["not all of its tools are ready", "no space left", "vibe runtime prepare"]
+
+
+@pytest.mark.parametrize("tools,hints", [
+    ((0, ""), []),
+    ((0, "a warning of some library"), []),
+    # The exit code is that of the Show Runtime and Git alone.
+    ((0, "a warning of some library\naskill not ready: no space left"), NOT_READY),
+    ((1, "git runtime not ready: no space left"), NOT_READY),
+    (subprocess.TimeoutExpired("vibe", 600), ["preparing its tools did not finish", "longer than 10 minutes", "vibe runtime prepare"]),
+    (OSError("no such program"), ["preparing its tools did not finish", "no such program", "vibe runtime prepare"]),
+])
+def test_cmd_upgrade_says_first_that_it_is_done_and_then_what_is_not_ready(monkeypatch, tmp_path, capsys, tools, hints):
     """Avibe does not run: the update, its tools, and one sentence about the next start. In that order, and each only if it holds."""
+    _upgrade_while_stopped(monkeypatch, tmp_path, tools)
+    assert cli.cmd_upgrade() == 0
+    said = capsys.readouterr().out
+    order = ["This can take a few minutes", "Update successful!", "Preparing the tools", *hints, "Avibe was not running"]
+    assert [said.index(each) for each in order] == sorted(said.index(each) for each in order)
+    assert "failed" not in said and "a warning of some library" not in said and ("Avibe is updated, but" in said) is bool(hints)
+
+
+def _upgrade_while_stopped(monkeypatch, tmp_path, tools):
     monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
     plan = UpgradePlan(command=["pip", "install"], env=None, method="pip")
     monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": "2.2.0"})
@@ -1402,16 +1422,32 @@ def test_cmd_upgrade_says_first_that_it_is_done_and_then_what_is_not_ready(monke
     monkeypatch.setattr("core.install_integrity.verify_python_environment", lambda _python: SimpleNamespace(ok=True, detail=""))
 
     def run(command, **_kwargs):
-        prepares = "prepare" in command
-        return subprocess.CompletedProcess(command, int(prepares and not ready), stdout="", stderr="" if ready else "git runtime not ready: no space left")
+        if "prepare" not in command:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if isinstance(tools, Exception):
+            raise tools
+        return subprocess.CompletedProcess(command, tools[0], stdout="", stderr=tools[1])
 
     monkeypatch.setattr(cli.subprocess, "run", run)
+
+
+def test_cmd_upgrade_never_takes_back_that_it_is_done(monkeypatch, tmp_path, capsys):
+    _upgrade_while_stopped(monkeypatch, tmp_path, (0, ""))
+
+    def breaks(_path):
+        raise UnicodeEncodeError("ascii", "é", 0, 1, "ordinal not in range")
+
+    monkeypatch.setattr(cli, "_prepare_show_runtime_after_install", breaks)
     assert cli.cmd_upgrade() == 0
-    said = capsys.readouterr().out
-    order = ["This can take a few minutes", "Update successful!", "Preparing the tools"] + (
-        [] if ready else ["not all of its tools are ready", "git runtime not ready: no space left", "vibe runtime prepare"]) + ["Avibe was not running"]
-    assert [said.index(each) for each in order] == sorted(said.index(each) for each in order)
-    assert "failed" not in said and ("not all of its tools" in said) is not ready
+    said = capsys.readouterr()
+    assert "Update successful!" in said.out and "Update failed" not in said.out + said.err
+
+
+def test_cmd_upgrade_does_not_say_that_it_updates_where_it_refuses(monkeypatch, tmp_path, capsys):
+    _upgrade_while_stopped(monkeypatch, tmp_path, (0, ""))
+    monkeypatch.setattr(vibe.upgrade, "restart_is_pending", lambda: True)
+    assert cli.cmd_upgrade() == 1
+    assert "Updating." not in capsys.readouterr().out
 
 
 def test_a_long_wait_says_that_it_goes_on_and_then_falls_silent(capsys):
