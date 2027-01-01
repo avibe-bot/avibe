@@ -503,7 +503,8 @@ def seal(kind: str, payload: Mapping[str, Any], *, key_id: str, keys: dict[str, 
 
 
 def root_statement(version: int, keys: Mapping[str, str], *, root: str, signature: str | None) -> bytes:
-    """`keys.json`, or without a signature what the root key has to sign: the digest, in hex.
+    """`keys.json`, or without a signature what the root key has to sign: the bytes themselves, so that whoever
+    signs sees the list and not its digest.
 
     The keys named here are all the keys there are: a key left out is thrown out
     on every computer that reads the statement.
@@ -513,7 +514,10 @@ def root_statement(version: int, keys: Mapping[str, str], *, root: str, signatur
     if signature is not None:
         return seal("keys", payload, key_id=root, keys=_roots(), sign=lambda _digest: signature)
     raw = json.dumps({"schema_version": 1, "kind": "keys", **payload}, sort_keys=True, separators=(",", ":")).encode()
-    return loader.digest_to_sign("keys", raw).hex().encode()
+    content = b"avibe:program-layer:keys:v1\n" + raw
+    if hashlib.sha256(content).digest() != loader.digest_to_sign("keys", raw):
+        raise LayerError("the app's loader checks other bytes than these")
+    return content
 
 
 @contextlib.contextmanager
@@ -754,7 +758,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     step.add_argument("--version", type=int, required=True)
     step.add_argument("--key", action="append", required=True, metavar="ID=PUBLIC_KEY")
     step.add_argument("--root", required=True, help="the root key's ID in roots.json")
-    step.add_argument("--signature", help="the root key's signature of the printed digest; writes keys.json")
+    what = step.add_mutually_exclusive_group(required=True)
+    what.add_argument("--to-sign", type=Path, metavar="FILE", help="writes what the root key has to sign, and prints its SHA-256")
+    what.add_argument("--signature", help="the root key's signature of that file; writes keys.json")
     commands.add_parser("touches").add_argument("paths", nargs="*")
     args = parser.parse_args(argv)
 
@@ -765,7 +771,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "keys":
         made = root_statement(args.version, dict(item.split("=", 1) for item in args.key), root=args.root, signature=args.signature)
         if args.signature is None:
-            print(made.decode())
+            args.to_sign.write_bytes(made)
+            print(hashlib.sha256(made).hexdigest())
         else:
             (SEAL / "keys.json").write_bytes(made)
         return 0
