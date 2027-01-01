@@ -10272,6 +10272,8 @@ def desktop_local_instance_prepare():
     payload = request.json
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
+    if kept := _kept_for_the_person("prepare to bind"):  # It reserves this computer for one account.
+        return jsonify({"ok": False, "error": kept[0]}), kept[1]
     return _desktop_local_response(lambda: desktop_local_instance.prepare(
         payload.get("account_id"), payload.get("expected_binding_revision"),
     ))
@@ -10338,40 +10340,50 @@ def _direct_rebind_denial():
     return None
 
 
-#: How long a request waits for the look at who sent it. Longer, and it counts as his own.
+#: A look at who sent a request is given up after this, and he counts as the person.
 _CALLER_LOOK_SECONDS = 2.0
+#: Two looks at a time. Waiting for a place is no look: who finds none is told to come again, so that a crowd hides nobody.
+_CALLER_PLACE_SECONDS = 10.0
+_CALLER_PLACES = threading.BoundedSemaphore(2)
 _CALLER_LOOKS = DaemonPool(2, thread_name_prefix="binding-caller")
 
 
-def _an_agent_asks(step: str) -> bool:
-    """Whether a program that Avibe started asks for what the person at this computer decides: to bind it, or to take a binding away.
+def _kept_for_the_person(step: str) -> tuple[str, int] | None:
+    """Why this request does not get ``step``, which only the person at this computer takes: to bind it, or to take a binding away.
 
-    True for one that was seen to be such a program, and for one that left before the look: nobody is there to read the answer, and a
+    Refused is a program that was seen to be started by Avibe, and one that has left: nobody is there to read the answer, and a
     person who closed the page presses again. Whoever else cannot be looked at counts as the person, as somebody at another computer
     does: a wrong refusal shuts a new user out. What a request says of its way here (headers, address) is its own word and spares
     nobody the look; only who has signed in is not looked at. Reads processes, so never on the event loop.
     """
-    from vibe.local_caller import HIDES, local_caller
+    from vibe.local_caller import ANOTHER_USER, HIDES, local_caller
 
     if getattr(_request_authorization_context(), "is_remote", False):
-        return False
+        return None
     scope = request._request.scope
+    if not _CALLER_PLACES.acquire(timeout=_CALLER_PLACE_SECONDS):
+        logger.warning("Remote access: %s put off, too many ask at once", step)
+        return "rate_limited", 429
     try:
-        ends = tuple(scope["client"]), tuple(scope["server"])
-        caller = _CALLER_LOOKS.submit(lambda: local_caller(*ends)).result(_CALLER_LOOK_SECONDS)
-    except Exception as exc:
-        if left := local_origin.hung_up(scope):
-            logger.warning("Remote access: %s refused, whoever asked has left", step)
-        else:
-            logger.warning("Remote access: %s, who asks could not be seen: %s", step, type(exc).__name__)
-        return left
-    if not caller.agent or caller.agent == HIDES:
-        if caller.agent:
-            logger.warning("Remote access: %s, who asks could not be seen: %s", step, caller.agent)
-        return False
-    logger.warning("Remote access: %s refused, only the user does this: %s, %s, Session %s",
-                   step, caller.name, caller.agent, caller.session or "unknown")
-    return True
+        look = _CALLER_LOOKS.submit(lambda: local_caller(tuple(scope["client"]), tuple(scope["server"])))
+        try:
+            caller, unseen = look.result(_CALLER_LOOK_SECONDS), None
+        except Exception as exc:
+            look.cancel()
+            caller, unseen = None, type(exc).__name__
+    finally:
+        _CALLER_PLACES.release()
+    if caller and caller.agent and caller.agent != HIDES:
+        # Both words come from that program itself.
+        logger.warning("Remote access: %s refused, only the user does this: %.80r, %s, says it is of Session %.80r",
+                       step, caller.name, caller.agent, caller.session)
+        return "agent_opened_this", 403
+    if local_origin.hung_up(scope):
+        logger.warning("Remote access: %s refused, whoever asked has left", step)
+        return "agent_opened_this", 403
+    if unseen or caller.agent or caller.name == ANOTHER_USER:
+        logger.warning("Remote access: %s, who asks could not be seen: %s", step, unseen or caller.agent or caller.name)
+    return None
 
 
 def _claim_route(operation, *, constrained=False, step=None):
@@ -10395,8 +10407,8 @@ def _claim_route(operation, *, constrained=False, step=None):
     denied = _access_administration_forbidden()
     if denied is not None:
         return denied
-    if step and _an_agent_asks(step):
-        return jsonify({"state": "error", "code": "agent_opened_this"}), 403
+    if step and (kept := _kept_for_the_person(step)):
+        return jsonify({"state": "error", "code": kept[0]}), kept[1]
     try:
         return operation(rebind_claims if constrained else redirect_claims)
     except LocalInstanceError as exc:
@@ -10632,8 +10644,8 @@ def remote_access_vibe_cloud_pair():
             return jsonify({"ok": False, "error": "pairing_recovery_unavailable"}), 503
         # Check again under the writer lock, before any one-time redeem or keyless replay.
         desktop["unbound_only"] = True
-    if _an_agent_asks("bind with a key"):
-        return jsonify({"ok": False, "error": "agent_opened_this"}), 403
+    if kept := _kept_for_the_person("bind with a key"):
+        return jsonify({"ok": False, "error": kept[0]}), kept[1]
     result = remote_access.pair(
         payload.get("pairing_key", ""),
         payload.get("backend_url", "https://avibe.bot"),
@@ -12248,8 +12260,8 @@ def _unbind_request(*, preview, damaged=False):
     body = request.json
     if not isinstance(body, dict) or set(body) != (set() if preview else {'confirmation_id'}):
         return answer({'error': 'invalid_request'}, 400)
-    if _an_agent_asks('take the binding away'):
-        return answer({'error': 'agent_opened_this'}, 403)
+    if kept := _kept_for_the_person('take the binding away'):
+        return answer({'error': kept[0]}, kept[1])
     actor = (damaged, *viewer, origin, hashlib.sha256(csrf.encode()).digest())
     try:
         if preview:

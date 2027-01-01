@@ -28,6 +28,8 @@ class Caller(NamedTuple):
 
 #: Our own user's program, and it does not let us look. Not the same as seen to be an Agent's.
 HIDES = "hides from us"
+#: The system shows the connection, but not whose it is. Our Agents run as we do.
+ANOTHER_USER = "another user's program"
 
 
 class CallerGone(Exception):
@@ -43,7 +45,7 @@ def local_caller(client: tuple, server: tuple, *, require_identity: bool = False
                 raise CallerGone
             if _hides(client, server):
                 return Caller("a program that hides", HIDES)
-            return Caller("another user's program")  # Our Agents run as we do.
+            return Caller(ANOTHER_USER)
     except psutil.Error as exc:
         raise CallerGone from exc
     return caller_for_pid(pid)
