@@ -1192,7 +1192,7 @@
     "browserExtensionDecisionChanged": "The browser extension access setting changed. Refresh this page, then try again.",
     "browserExtensionSettingUnavailable": "The browser extension access setting is temporarily unavailable. Try again.",
     "browserExtensionPairingChanged": "Browser extension access is paused because this computer's binding changed. Turn it off before enabling it for the new binding.",
-    "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Bind this computer again in Devices to resume updates.",
+    "browserExtensionPublicationPairingRequired": "The browser extension can’t connect until you bind this computer again in Devices. Phones and browsers may then have to sign in once more. Everything else keeps working as it is.",
     "browserExtensionPublicationPairingVerifying": "Avibe is verifying the browser connection before updating its addresses.",
     "browserExtensionPaused": "Browser extension access is paused while Remote access is unavailable.",
     "browserExtensionUnpaired": "Bind this computer to use browser extension access. You can turn off the saved setting now.",

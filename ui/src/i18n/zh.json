@@ -1192,7 +1192,7 @@
     "browserExtensionDecisionChanged": "浏览器插件连接的设置已变化。请刷新此页后重试。",
     "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器插件连接的设置，请重试。",
     "browserExtensionPairingChanged": "这台电脑的绑定变了，浏览器插件连接已暂停。请先关闭，再为新的绑定开启。",
-    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「设备」页重新绑定这台电脑，以恢复更新。",
+    "browserExtensionPublicationPairingRequired": "要在「设备」页重新绑定这台电脑，浏览器插件才能再连上。手机和浏览器可能要重新登录一次。不绑定也可以，别的功能照常用。",
     "browserExtensionPublicationPairingVerifying": "Avibe 正在确认浏览器连接，确认后会更新连接地址。",
     "browserExtensionPaused": "远程访问不可用时，浏览器插件连接已暂停。",
     "browserExtensionUnpaired": "绑定这台电脑后才能使用浏览器插件连接。你现在仍可关闭已保存的设置。",
