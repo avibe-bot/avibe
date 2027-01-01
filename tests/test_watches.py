@@ -6017,13 +6017,15 @@ def test_a_watch_read_never_waits_for_a_writer_holding_sqlite_and_never_sees_its
 
     monkeypatch.setattr(store._sqlite, "upsert_watch", upsert)
     other_writer_holds, release_other_writer = threading.Event(), threading.Event()
+    released_by_reader = threading.Event()
 
     def another_process_holds_the_writer() -> None:
         holder = sqlite3.connect(str(store._sqlite.db_path), timeout=10)
         try:
             holder.execute("BEGIN IMMEDIATE")
             other_writer_holds.set()
-            release_other_writer.wait(1.0)
+            if release_other_writer.wait(5):
+                released_by_reader.set()
             holder.rollback()
         finally:
             holder.close()
@@ -6035,18 +6037,17 @@ def test_a_watch_read_never_waits_for_a_writer_holding_sqlite_and_never_sees_its
     worker.start()
     try:
         assert writer_writing.wait(5)
-        time.sleep(0.1)  # the worker's write now waits for SQLite's writer, holding the mirror lock
-        started = time.monotonic()
+        # The worker has entered upsert under the mirror lock. Only these reads can
+        # release the other writer, so neither can wait for the worker's commit.
         current = store.get_watch(watch.id)
-        # Read now: a landed write later updates this same entry, by design.
         read_enabled = (current.enabled if current is not None else None, [item.enabled for item in store.list_watches()])
-        waited = time.monotonic() - started
     finally:
         release_other_writer.set()
         holder.join(5)
         worker.join(5)
 
-    assert waited < 0.05, f"a watch read waited {waited:.2f}s for a writer holding SQLite"
+    assert not holder.is_alive() and not worker.is_alive()
+    assert released_by_reader.is_set(), "the writer timed out before both reads finished"
     assert read_enabled == (True, [True]), "a reader saw the writer's unwritten edit"
     assert store.get_watch(watch.id).enabled is False, "the landed write was never published"
 
