@@ -296,7 +296,7 @@ The native bridge method surface is fixed:
 | `push: 1` | `push.subscribe({vapidPublicKey, forceResubscribe?: boolean})` | `{endpoint, keys: {p256dh, auth}}`; `forceResubscribe` requests a concrete replacement even when one matching active registration exists; the Web UI submits this subscription through the existing instance API |
 | `push: 1` | `push.unsubscribe()` | `{revoked: boolean, revoke: "confirmed" | "pending" | "not_needed"}`; native confirms the concrete registration revoke, reports no scoped target, or retains a pending revoke for recovery |
 | `voice: 1` | `voice.permission()` | `{state: "granted" | "denied" | "prompt"}` without prompting |
-| `voicePermissionRequest: 1` | `voice.requestPermission()` | `{state: "granted" | "denied" | "prompt"}`; instance document with the voice-consent marker only (same gate as `voice.captureStart`), takes no parameters. Asks with `AVAudioApplication.requestRecordPermission` only when undetermined, the App is active in front, and App Lock is not covering the page; concurrent calls coalesce onto one system question and all receive the answer. |
+| `voicePermissionRequest: 1` | `voice.requestPermission()` | `{state: "granted" | "denied" | "prompt"}`; instance document with the voice-consent marker only (same gate as `voice.captureStart`), takes no parameters. Asks with `AVAudioApplication.requestRecordPermission` only when undetermined, the App is active in front, and App Lock is not covering the page; concurrent calls coalesce onto one system question and all receive the answer. If iOS itself drops the system callback while permission remains undetermined, subsequent callers wait until the App restarts. |
 | `voiceCapture: 2` | `voice.capturePrepare()`, `voice.captureStart({take})`, `voice.captureStop({take})`, `voice.captureKeepAwake({enabled})` | The in-App hold's microphone, instance document only (`NativeHoldCapture.swift`). Prepare sets the audio session's category and starts nothing; start activates it and answers `{sampleRate: 16000, activateMs, engineMs, haptics, inputPort}` once the input runs (`inputPort`: `built_in`, `bluetooth`, `wired`, or `other`), or fails `permission`, `busy` or with the step; `take` is 1–64 letters, digits, `-` or `_`. Audio arrives as `avibe:native:voice.capture` events `{take, pcm}` (base64 Int16 little-endian mono, the first at once, then about 100 ms each), and the take's end as `{take, ended: true, reason?}` after its last audio. The App ends a take itself when it goes to the background, its page goes, or the system interrupts or changes the input. Version 2 adds `voice.captureKeepAwake({enabled})` (`null`; requires a single boolean `enabled` key, else `invalid_argument`): suppresses the screen idle timer (`UIApplication.shared.isIdleTimerDisabled`) only while an adopted take owned by the calling WebView is running (enabling without one, or disabling from another WebView while another page's take runs, is a no-op), and always releases it on every take end and on `appWillResignActive` |
 | `voiceHold: 4` | `voice.holdSurfaces({surfaces, holdMs?})`, `voice.holdAdopt({take})`, `voice.holdReject({take})` | The App recognises a hold itself (`recognised` at the hold threshold) and sends `{phase: "live", take, surface}` once the first real (non-zero, post-restart) audio buffer has arrived at or after recognition (or 300 ms of exact zeros without a configuration change on a Bluetooth input); the vibration fires in the same turn while the finger is still down (on a locked take with the finger lifted, the page gives the vibration and `cueMs` stays empty). When the output route is not Bluetooth, the session omits `.allowBluetooth` during the take (and restores it on deactivation) so it opens the built-in microphone directly without an HFP detour; an interruption before the first real audio while the finger is down or the take is adopted restarts the input once. Version 4 adds `{phase: "live"}` and delays the vibration until audio is live. The page names up to eight surfaces `{id, x, y, width, height, start?, startAfterMs?, prepare?}` (the WebView's own points) where a hold may record now, and its hold threshold `holdMs` (100–500, default 200; any other is `invalid_argument`); an empty list ends it. Only a consent-marked document (as for `voice.captureStart`) names a surface: another gets `failed` `consent`. Only the instance's own WebView is watched: a popup gets `failed` `unwatched`, and the page goes on recognising its holds itself. One WebView's list at a time, and its calls count in the order the page made them: a list overtaken by a later call, or by its document going, gets `failed` `superseded`. A passive recogniser sees each touch (it cancels and delays nothing). On a surface, at touch-down the App prepares the input off the main thread (session and engine, nothing started) and starts it at the later of "prepared" and `startAfterMs` (0 to 500 ms; 50 when the page names none), and only if the touch, asked on the main thread once every touch event that reached the App has been handled, is still down and within the slop: **a lift before the input starts never opens the microphone**, and a stalled main thread starts nothing (a hold made then records from when it is free). `start: "recognition"` (or `avibe-diagnostics://voice/hold-quiet?on=1`) starts it with recognition instead; `prepare: "start"` prepares nothing before the start; when other audio plays or the route is Bluetooth nothing is prepared before the hold is recognised. A list with any other key or value is `invalid_argument`, so a page sends the new keys only from version 3. At the threshold (10 pt slop), once it has handled every touch event that reached it (a lift it had not yet heard of ends the press as a tap, with no cue; the touch itself is asked, since UIKit does not report the lift of a press the page took for itself), it dispatches `avibe:native:voice.hold` `{phase: "recognised", take, surface}`. When the input cannot start for a take no page has taken, the page gets `{phase: "failed", take, surface, step}` instead of audio: the App is not following that press, and the page goes on recognising it itself. The take's audio waits in memory until the page calls `voice.holdAdopt` (answer `{sampleRate, timings}`; the same consent-marked document), then arrives as `voice.capture` events, what was recorded since touch-down first; the page ends it with `voice.captureStop`, and gets `{phase: "timings", take, timings}`. A press whose surface the page takes back is counted as a tap when its touch, asked, has lifted (the tap that focuses the composer: the page takes it back before the App learns of the lift). When the touch is already gone by then (on a phone, once the keyboard is up), it is counted with the most it can have lasted instead of its length (`lost`, and per threshold `c…`: it surely ended before the input could start). Only a press taken back under a finger still down is kept as `withdrawn`. The audio of a touch that ends as a tap or a scroll is dropped when the touch ends and never leaves the App's memory (a touch shorter than the threshold by its own timestamps is a tap, even if its end was handled late); so is a take the page rejects or does not adopt within 1 s of recognition (`end=unadopted` in its timings), or whose input has passed on 2 s of audio before the page adopted it (the input counts this itself, on the thread its audio arrives on, and stops there: the bound holds while the main thread is stalled), and one cut off by App Lock, the background, an Action Button take or a withdrawn surface. After recognition the finger's slides are the page's: it gives the cancel haptics and decides what a release does (the App is not told of moves on a surface whose page took the press for itself, so at recognition it also asks the touch where it is, and gives none to a finger past the slop). Each hold's timings (numbers only, with how long the touch took to reach the App and when the input was asked to start), and counts of the touches that were not holds by duration (25 ms steps), with how many had the microphone started (`open`) and how many would have with a `startAfterMs` of 50, 80, 100 and 120 ms (`w50`…), are kept for the next Action Button message's `capture_earlier`; the counts since installation also ride in each hold's `timings` event (`taps`, in the form every page reads; `tapsLost` for the taps of unknown length). `avibe-diagnostics://voice/hold-quiet?on=1` (TestFlight and development builds) only prepares the input at touch-down and starts it at recognition. Version 1 (TestFlight 50.1 only) could give a tap the cue when the lift reached the App late; the page names surfaces from version 2. Version 2 (51.1) started the input at touch-down with no look at the finger, so a tap opened the microphone for a moment |
 | `viewport: 1` | `viewport.setOuterScrollLocked({locked})` | `null`; applies to the calling managed WebView |
@@ -1678,9 +1678,9 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 329 exact IDs: 8 `MAIN_PATH` + 321
+  RC-only trusted candidate proof (currently 340 exact IDs: 8 `MAIN_PATH` + 332
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
-  `rc_set_sha256`, with 19 dormant methods (18 `shipsV1` ones now in the set) guarded by `ios/ci/dormant-feature-rc.tsv`
+  `rc_set_sha256`, with all 19 dormant methods — 18 `shipsV1` + 1 `shipsLockScreenProgress` — now in the set, guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
   run across 4 shards on pinned Xcode 27.2 / iOS 27.2 / iPhone 18 Pro (`xcode-27`),
   adjudicated on Linux (`ios-gate-verdict`).
@@ -1964,14 +1964,18 @@ own defaults, `CA92.1`, and the shared App Group, `1C8F.1`) and no tracking;
 the app also declares system boot time (`35F9.1`), which the direct
 transport's deadlines read through `ProcessInfo.systemUptime`.
 The app also declares the data it collects, matching its App Privacy answers
-(owner-approved, 2026-11-17): the account's email address and user ID, the
-device's push token, which the avibe.bot relay stores (Device ID),
-hold-to-talk recordings, which avibe.bot relays to the speech service (Audio
-Data), and the voice usage records avibe.bot keeps (Other Usage Data). Each is linked to the user, for App Functionality only, and not used
-for tracking. The extension decrypts and shows notifications on the device and
-collects nothing. `verify-archive` checks that each manifest exists and
-declares no tracking; it does not compare the collected types with App Store
-Connect, so change both together.
+(updated 2026-12-30): the account's email address and user ID, the device's
+push token, which the avibe.bot relay stores (Device ID), hold-to-talk
+recordings, which avibe.bot relays to the speech service (Audio Data),
+HealthKit health and fitness records the user connects and syncs to their
+instance (Health, Fitness), messages and mail content exchanged through the
+instance (Emails or Text Messages), other user-provided content such as
+attachments and Show Page inputs (Other User Content), and the voice usage
+records avibe.bot keeps (Other Usage Data). Each is linked to the user, for
+App Functionality only, and not used for tracking. The extension decrypts and
+shows notifications on the device and collects nothing. `verify-archive` checks
+that each manifest exists and declares no tracking; it does not compare the
+collected types with App Store Connect, so change both together.
 
 `Info.plist` declares `ITSAppUsesNonExemptEncryption = false`: the app uses
 only the system's HTTPS and passkey cryptography, so builds need no export
@@ -2202,33 +2206,35 @@ production instance is used.
 
 ## Turn Live Activities
 
-`TurnActivityCoordinator.shipsLockScreenProgress` is the switch. **It is off
-again (11-28)** for the public build until the owner approves the card on his
-phone (off 11-26, on 11-27). Off, the shell does not announce
-`lockScreenProgress`, so no page shows the setting; the setting reads off (the
-user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
-when the App comes to the front. While off, the shell still announces
-`turnObservation: 1` for `liveActivity.observe` alone so leaving a conversation
-runs a dry-run start check and queues up to eight metadata-only `turn_card`
-records for the next direct rendezvous. Only a phone whose stored
-`avibe.liveActivities.enabled` setting is already on sends the read-only
-running-Turn lookup (on observation changes and foreground return); the dry run
-never calls `Activity.request`, registers, ends cards, or writes the setting or
-persisted ledger. Switching on again also means adding
-`lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
-card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
-layout UI test runs either way.
+`TurnActivityCoordinator.shipsLockScreenProgress` is the switch (**on, 12-31**).
+The shell announces `lockScreenProgress: 2` (and keeps `turnObservation: 1`):
+`liveActivity.setting`, `setSetting`, `observe`, and `openSettings`. Version-1
+`status`, `start`, and `stop` calls return `unsupported`, and the shell never
+announces `liveActivities`.
 
-When shipped, the shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
-`setSetting`, `observe`, and `openSettings`. Version-1 `status`, `start`, and
-`stop` calls return `unsupported`. The shell never announces `liveActivities`,
-so older Web bundles do not activate the retired entry's bridge observers. The
-new Web requires `lockScreenProgress`, so older TestFlight builds never show the
-setting or a conversation entry.
+The device-only setting defaults on once (`defaultLockScreenProgressEnabled = true`,
+keyed by `avibe.liveActivities.enabled.v2`) so users whose switch was forced off by
+builds 55.1 and 56.1 get it back automatically; any later toggle by the user is
+respected permanently. On launch with the setting off, earlier cards end locally and
+their tokens are forgotten without contacting an instance. Turning it off explicitly
+ends cards and sends best-effort DELETE `disabled`.
 
-The device-only setting defaults off. On launch with it off, earlier cards end
-locally and their tokens are forgotten without contacting an instance. Turning
-it off explicitly ends cards and sends best-effort DELETE `disabled`.
+For partner (Bot) conversations (main chat or any topic, confirmed by the home's
+`GET /turn` returning `partner: true`), the card follows the partner rather than a
+single Turn (`scope: "partner"` on PUT), displays the partner's own face (bundled
+mascot, native emoji/initial disc, or compressed <= 1.8 KB HEIC/JPEG thumbnail
+within ActivityKit's 4 KB attribute+state ceiling, falling back to `AvibeMark`),
+its name alone, and bare 「正在忙」 / "At work" without a clock; clean stops dismiss
+immediately with no last card, while 「等你处理」, 「中断了」, and 「已停止」 stay
+up to one hour. Temporary Agent cards keep their running clock and 「已完成」
+card; neither partners nor temporary Agents show chat titles on the Lock Screen.
+Against an older home that omits `partner`, a new App keeps the
+legacy 5-key PUT and Turn card.
+
+Every departure while a conversation is running records a metadata-only `turn_card`
+entry (`started`, `create_failed`, `already_starting`, or skip reason) persisted in
+`UserDefaults` on `DirectPathUse.shared` so records survive App suspension or
+termination and reach the home's log on the next direct rendezvous.
 
 `TurnActivityCoordinator` keeps the latest visible conversation observation and
 prefetches its running Turn on observation changes and foreground entry. Only
@@ -2239,11 +2245,17 @@ card and its observers intact. On success, displaced observers stop and the
 replacement is persisted before the callback returns. A UIKit background task
 then ends the old card, sends DELETE `replaced`, waits up to ten
 seconds for the new token, and PUTs. No conversation control, toast, or hint is
-rendered. Agent names and titles stay in immutable phone-local attributes.
+rendered. Agent names stay in immutable phone-local attributes; new cards omit
+chat titles.
 
 The persisted shown-Turn ledger survives dismissal, replacement, timeout,
-logout, and relaunch. A Turn cannot create another card; entries are retained
-for up to 30 days, including Turns that outlive ActivityKit's eight-hour limit.
+logout, and relaunch. For temporary Agents, a Turn cannot create another card;
+entries are retained for up to 30 days, including Turns that outlive
+ActivityKit's eight-hour limit. Partner cards follow the partner across main
+chat and topics (`partner:<session_id>`); only a confirmed user swipe (the home
+still reports `tracking` on `GET /<activity_id>`) suppresses that partner on
+that account and instance for one hour, while home-ended cards, replacement,
+timeouts, refused `PUT`s, and offline reconciles do not suppress.
 The registration ledger separately tracks requested_at and whether the current
 token received a successful PUT. Token rotation and foreground reconciliation
 follow the shared contract. A 503 or lost PUT response leaves an unregistered

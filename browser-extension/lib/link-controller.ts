@@ -18,6 +18,8 @@ interface SavedAccount {
   pendingSignOut?: AccountSession;
   pendingRevokes?: Record<string, PendingRevoke>;
   expectsConsent?: boolean;
+  /** Instances that ended this link: signed out there, refused, or access is over. Kept, for the link that could say so is gone. */
+  ended?: string[];
 }
 interface ConsentScope { pin: InstancePin; accountId: string; credentialDigest: string }
 interface Consent { scope: ConsentScope; nonce: string; groupId: number; tab: Tab }
@@ -41,6 +43,8 @@ const now = () => Date.now() / 1000;
 const refreshAlarm = 'avibe-browser-directory';
 const offerKey = (id: string, request: string) => JSON.stringify([id, request]);
 
+const WAITS_AGAIN_MS = 30_000;  // It may take a day until somebody answers.
+
 export class LinkController {
   private readonly account: AccountClient;
   private readonly group: BrowserGroup;
@@ -51,6 +55,8 @@ export class LinkController {
   private readonly live = new Map<string, BrowserChannel>();
   private readonly failed = new Set<string>();
   private readonly unreachable = new Set<string>();
+  /** New devices need a yes there, and this one has none yet. Its link stays, and it asks again by itself. */
+  private readonly waits = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryDelay = new Map<string, number>();
   private readonly offers = new Map<string, Offer>();
@@ -121,6 +127,11 @@ export class LinkController {
     const next = this.queue.then(operation);
     this.queue = next.catch(() => {});
     return next;
+  }
+
+  private setEnded(id: string, ended: boolean) {
+    const others = (this.saved.ended ?? []).filter((each) => each !== id);
+    this.saved.ended = ended ? [...others, id] : others;
   }
 
   private persist() { return chrome.storage.local.set({ avibeBrowserAccount: this.saved }); }
@@ -237,7 +248,7 @@ export class LinkController {
           confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
+            this.waits.has(row.id) ? 'waits' : this.saved.ended?.includes(row.id) ? 'link-ended' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
             this.unreachable.has(row.id) ? 'route-unavailable' : 'available' };
       })),
     };
@@ -302,6 +313,7 @@ export class LinkController {
     this.offers.clear();
     this.failed.clear();
     this.unreachable.clear();
+    this.waits.clear();
     for (const timeout of this.retry.values()) clearTimeout(timeout);
     this.retry.clear();
     this.retryDelay.clear();
@@ -435,6 +447,7 @@ export class LinkController {
     try {
       if (confirmed) this.resetRetry(pin.id);
       this.failed.delete(pin.id);
+      this.setEnded(pin.id, false);
       this.unreachable.delete(pin.id);
       let secret = Object.hasOwn(this.saved.links, pin.id) ? this.saved.links[pin.id] : undefined;
       if (secret?.bindingId !== pin.bindingId) secret = undefined;
@@ -453,6 +466,7 @@ export class LinkController {
         await channel.exchange({ type: 'link', assertion, credential: secret.credential }, 'linked');
       }
       await channel.exchange({ type: 'authenticate', credential: secret.credential }, 'ready');
+      this.waits.delete(pin.id);
       this.installLive(pin, channel);
       await this.reconcile(pin, channel);
       channel = undefined;
@@ -461,11 +475,18 @@ export class LinkController {
         if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
         delete this.saved.links[pin.id];
         this.resetRetry(pin.id);
+        if (['invalid_link', 'credential_retired'].includes(error.code)) this.setEnded(pin.id, true);
         await this.persist();
       }
-      if (error instanceof ChannelError && ['transport_unavailable', 'handshake_timeout'].includes(error.code)) {
+      if (error instanceof ChannelError && error.code === 'new_device_waits') {
+        this.waits.add(pin.id);
+        this.retryDelay.set(pin.id, WAITS_AGAIN_MS);
+      } else if (error instanceof ChannelError && ['transport_unavailable', 'handshake_timeout'].includes(error.code)) {
         this.unreachable.add(pin.id);
-      } else this.failed.add(pin.id);
+      } else {
+        this.waits.delete(pin.id);
+        if (!this.saved.ended?.includes(pin.id)) this.failed.add(pin.id);
+      }
       this.scheduleReconnect(pin.id);
     } finally { channel?.close(); this.changed(); }
   }
@@ -485,6 +506,7 @@ export class LinkController {
     this.retry.delete(id);
     this.retryDelay.delete(id);
     this.unreachable.delete(id);
+    this.waits.delete(id);
   }
 
   private async unlink(id: string, generation: string) {
@@ -672,6 +694,7 @@ export class LinkController {
         if (frame.code === 'invalid_link') {
           if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
           delete this.saved.links[pin.id];
+          this.setEnded(pin.id, true);
           await this.persist();
           channel.close('invalid_link');
         }

@@ -286,7 +286,7 @@ channel update is offered or adopted meanwhile. The journal names the package on
 its engine is activated, so a takeover that was cut short stays due over a restart; a
 packaged engine that failed here or was withdrawn leaves its predecessor serving. A repair
 or a check by hand tries one that failed again. Code that sends an
-engine something its predecessor refuses asks `predecessor_serves` first. Network, hashes,
+engine something an older one refuses asks `older_engine_serves` first; an older one also serves after a withdrawal. Network, hashes,
 filesystem work and process waits stay off the controller loop.
 
 Automatic checks run after startup and every **15 minutes ±20% jitter**, with
@@ -459,7 +459,8 @@ Extend the existing builder/guard and workflows; do not create a second builder.
 
 Extend backup/recovery coverage to all advertised and rollback targets, not just
 the packaged pin. Generic mirror/recovery jobs cannot promote releases or erase
-revocations. Withdraw via an owner-authorized dispatch that adds a permanent
+revocations. A list names the engine to go back to from the start (`shipped_in`,
+`docs/release.md`). Withdraw via an owner-authorized dispatch that adds a permanent
 signed tombstone, names a previously reviewed compatible rollback target, bumps
 sequence, writes the index and purges/revalidates its 60-second cache. Do not
 remove immutable assets or merely delete the entry. Normal updates remain

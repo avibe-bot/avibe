@@ -1007,11 +1007,12 @@ def _migration_project(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("the_old_way")
 async def test_stalled_models_scan_does_not_hold_another_folders_chat(
-    engine, session, tmp_path, published, monkeypatch,
+    engine, session, tmp_path, published, monkeypatch, guard_loop_folders,
 ):
-    from core.handlers.model_hub.rpc import ModelHubError, dispatch_model_hub_rpc
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 
     service, settings = _migration_project(tmp_path, monkeypatch)
+    guard_loop_folders(settings.parents[1], service.migration_home)
     partner = _Harness(engine, tmp_path, "avibe", [[Done(assistant("here"))]])
     request = partner.request("there?")
     request.working_path = str(tmp_path)
@@ -1030,9 +1031,10 @@ async def test_stalled_models_scan_does_not_hold_another_folders_chat(
     monkeypatch.setattr(Path, "open", park)
 
     async def scan():
-        with pytest.raises(ModelHubError) as error:
-            await dispatch_model_hub_rpc(service, "migration_scan", {})
-        assert (error.value.status, error.value.code) == (409, "migration_item_conflict")
+        # Named, never left out; and it holds nothing up.
+        found = await dispatch_model_hub_rpc(service, "migration_scan", {})
+        [lost] = [row for row in found["items"] if str(settings) in row["source_paths"]]
+        assert not lost["config_blocker"] and lost["proposed_action"] != "import" and found["silent_projects"] == ["project"]
 
     first = asyncio.create_task(scan())
     try:
@@ -1223,6 +1225,46 @@ async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
         await asyncio.sleep(0.01)
     await h.agent.handle_message(h.request("three"))
     assert len(observed) == 2 and h.provider.requests[2].system == original
+
+
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("error", ["timeout", "interrupted"])
+async def test_a_turn_begun_beside_a_silent_folder_has_its_tools_once_it_answers(
+    engine, session, tmp_path, published, monkeypatch, error,
+):
+    """It can go on for an hour after that, and its prompt says that rg is there."""
+    import os
+    import shutil
+    from core import git_runtime, ripgrep_runtime
+    from core.agent_core.tools.bash import BashTool
+    from core.folder_health import FolderTimeout
+    from modules.agents.vibey import agent as module
+
+    tools = tmp_path.parent / (tmp_path.name + "-managed")
+    tools.mkdir()
+    for name in ("git", "rg"):
+        (tools / (name + (".exe" if os.name == "nt" else ""))).touch(mode=0o755)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(git_runtime.GitRuntimeManager, "resolve_git_path", lambda self: tools / "git")
+    monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, "resolve_binary", lambda self: tools / "rg")
+    call = ToolCallBlock(id="which", name="bash", arguments={"command": "rg --version"})
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("", calls=(call,)))], [Done(assistant("done"))]])
+    shell, paths = BashTool(h.jobs), []
+    assert shell.spec.name == call.name
+    h.tools[:] = [shell]
+
+    async def capture(command, *, env, **kwargs):
+        paths.append(env["PATH"])
+        raise OSError("stop at the job boundary")
+
+    async def silent(root, operation, **kwargs):
+        raise FolderTimeout(str(root), started=True) if error == "timeout" else InterruptedError
+
+    monkeypatch.setattr(h.jobs, "start", capture)
+    monkeypatch.setattr(module, "read_folder", silent)
+    await h.agent.handle_message(h.request("look"))
+    assert "does not answer" in h.provider.requests[0].system
+    assert [Path(shutil.which(name, path=paths[0])).parent for name in ("git", "rg")] == [tools, tools]
 
 
 @pytest.mark.usefixtures("the_old_way")
@@ -7647,7 +7689,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                     clock.advance(0.5)
                 else:
                     clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
-                await asyncio.sleep(0.02)  # dispatch due timers and the peer close
+                # The first cut always comes here. A loaded machine needs longer than a moment to bring it.
+                await asyncio.sleep(0.02 if cancelled else 2)
                 if shape == 'always_400' or (shape in routes and prefix == thinker):
                     clock.advance(100)
                 else:

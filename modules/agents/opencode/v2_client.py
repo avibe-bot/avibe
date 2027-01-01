@@ -13,7 +13,7 @@ import shutil
 import time
 from importlib.resources import files as _package_files
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import quote as _url_quote
 
 import aiohttp
@@ -29,6 +29,7 @@ from .client import (
     PROTOCOL_V2,
     SUPPORTED_PROTOCOLS,
     OpenCodeDirectoryBootstrapTimeoutError,
+    OpenCodeImageAttachment,
     OpenCodePromptRejectedError,
     OpenCodeServerClient,
     _public_opencode_catalog,
@@ -857,6 +858,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         reasoning_effort: Optional[str] = None,
         system: Optional[str] = None,
         attempt_id: Optional[str] = None,
+        images: Optional[Sequence[OpenCodeImageAttachment]] = None,
         is_steer: bool = False,
         as_prompt_async: bool = False,
     ) -> Optional[Dict[str, Any]]:
@@ -871,6 +873,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 system=system,
             )
         body: Dict[str, Any] = {"text": text, "delivery": "steer"}
+        if images:
+            body["files"] = [image.to_v2_file() for image in images]
         msg_id: Optional[str] = None
         if attempt_id:
             msg_id = native_message_id_for_attempt(attempt_id)
@@ -894,9 +898,12 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         if as_prompt_async:
             return None
         data = result.get("data") if isinstance(result, dict) and isinstance(result.get("data"), dict) else {}
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+        for image in images or ():
+            parts.append(image.to_v1_part())
         return {
             "info": {"id": str(data.get("id") or msg_id or ""), "role": "user"},
-            "parts": [{"type": "text", "text": text}],
+            "parts": parts,
         }
 
     async def send_message(
@@ -907,6 +914,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         agent: Optional[str] = None,
         model: Optional[Dict[str, str]] = None,
         reasoning_effort: Optional[str] = None,
+        images: Optional[Sequence[OpenCodeImageAttachment]] = None,
         *,
         is_steer: bool = False,
     ) -> Dict[str, Any]:
@@ -918,6 +926,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 agent=agent,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                images=images,
                 is_steer=is_steer,
                 as_prompt_async=False,
             )
@@ -935,6 +944,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         reasoning_effort: Optional[str] = None,
         system: Optional[str] = None,
         tools: Optional[Dict[str, bool]] = None,
+        images: Optional[Sequence[OpenCodeImageAttachment]] = None,
         *,
         is_steer: bool = False,
     ) -> None:
@@ -948,6 +958,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             reasoning_effort=reasoning_effort,
             system=system,
             attempt_id=attempt_id,
+            images=images,
             is_steer=is_steer,
             as_prompt_async=True,
         )
@@ -1174,20 +1185,22 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     ) -> Optional[Dict[str, Any]]:
         target_directory = os.path.abspath(directory)
         try:
-            resp = await self._request_json(
-                "GET", f"/api/session/{session_id}", directory=target_directory, allow_404=True
+            status, resp = await self._request_json(
+                "GET", f"/api/session/{session_id}", directory=target_directory, allow_404=True, return_status=True
             )
-            if resp is None:
+            if status == 404:
                 return None
-            session = (
-                dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
-            )
+            if status not in (200, 201, 202, 204):
+                raise RuntimeError(f"OpenCode V2 GET /api/session/{session_id} failed: {resp}")
+            session = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+            if not (isinstance(session, dict) and session.get("id")):
+                raise RuntimeError(f"OpenCode V2 session {session_id}: no session in the answer")  # Not a 404.
             await _verify_canonical_directory(
                 target_directory,
                 _extract_session_directory(session),
                 context=f"OpenCode V2 session {session_id}",
             )
-            return session
+            return dict(session)
         except Exception:
             if raise_on_error:
                 raise

@@ -218,6 +218,7 @@ def _resolved_core_skills(*, manual_only: bool = False) -> list[SimpleNamespace]
             description=f"{name} workflow",
             directory=Path("/tmp") / name,
             disable_model_invocation=manual_only,
+            priority=(0,),
         )
         for name in ("use-show-pages", "use-avibe-vault", "use-avibe-harness")
     ]
@@ -247,7 +248,6 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("active Agent Session context", prompt)
         self.assertNotIn("context compaction removed the guidance", prompt)
         self.assertIn("## Send files", prompt)
-        self.assertIn("Avibe provides optional capabilities:", prompt)
         self.assertNotIn("If you generate an image with Codex", prompt)
         self.assertNotIn("## Quick-reply buttons", prompt)
         self.assertIn("## Project Context and History", prompt)
@@ -1781,7 +1781,8 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         skill = (Path(__file__).resolve().parents[1] / "skills" / "use-show-pages" / "SKILL.md").read_text()
         self.assertIn("`vibe show path`", skill)
         self.assertIn("`Accept: text/markdown`", skill)
-        self.assertIn("export async function GET(request)", skill)
+        self.assertIn("export async function GET(req, { session })", skill)
+        self.assertIn('join(session.workspace, "data")', skill)
         self.assertIn("[show-annotation]", skill)
         self.assertIn("vibe show mark", skill)
         self.assertIn("They include Show Page motion for changed text", skill)
@@ -1804,12 +1805,14 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
                 description="Show Page workflow",
                 directory=Path("/tmp/show-pages"),
                 disable_model_invocation=False,
+                priority=(1,),
             ),
             SimpleNamespace(
                 name="use-avibe-vault",
                 description="Vault workflow",
                 directory=Path("/tmp/vault"),
                 disable_model_invocation=False,
+                priority=(1,),
             ),
         ]
         with patch("core.managed_skills.resolve_skills", return_value=skills):

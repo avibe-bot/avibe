@@ -35,21 +35,28 @@ function Question({ id, lead, focused = false, error, children }: { id: string; 
   );
 }
 
-/** An Avibe in his account that nothing let in by itself: two answers and no third. */
-export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
+/** An Avibe in the owner's account that nothing let in by itself: only the owner can answer; Managers see it read-only. */
+export function OwnQuestion({ ask, now, pending, focused, isOwner = true, onAnswer }: {
   ask: OwnAvibeAsk;
   now: number;
   pending: boolean;
   focused?: boolean;
-  onAnswer: (answer: OwnAnswer) => Promise<FriendsActionResult<unknown>>;
+  isOwner?: boolean;
+  onAnswer?: (answer: OwnAnswer) => Promise<FriendsActionResult<unknown>>;
 }) {
   const { t } = useTranslation();
   const [error, setError] = useState<string | null>(null);
   const rel = formatRelativeTimestamp(ask.at, t, now);
-  const appeared = t(ask.friend ? 'contacts.own.ask.friendAppeared' : 'contacts.own.ask.appeared');
+  const appeared = t(
+    ask.friend
+      ? (isOwner ? 'contacts.own.ask.friendAppeared' : 'contacts.own.ask.friendAppearedManager')
+      : (isOwner ? 'contacts.own.ask.appeared' : 'contacts.own.ask.appearedManager'),
+  );
   // One that warns does not push "mine": under a gold line both answers are plain.
   const warned = Boolean(ask.said_by) || ask.new_key;
+  const canAnswer = isOwner && Boolean(onAnswer);
   const answer = async (given: OwnAnswer) => {
+    if (!onAnswer) return;
     setError(null);
     const res = await onAnswer(given);
     if (!res.ok) setError(formatFriendsRefusal(res.refusal, t, { context: 'decline', timedOut: res.timedOut }));
@@ -60,20 +67,40 @@ export function OwnQuestion({ ask, now, pending, focused, onAnswer }: {
         <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{ask.avibe}</span>
         <span className="text-xs text-muted">{rel ? t('contacts.own.ask.metaJoin', { first: appeared, second: rel }) : appeared}</span>
       </span>
-      {ask.said_by ? <p className="text-xs leading-relaxed text-gold-ink">{t('contacts.own.ask.saidElsewhere', { avibe: ask.said_by })}</p> : null}
-      {ask.new_key ? <p className="text-xs leading-relaxed text-gold-ink">{t('contacts.own.ask.newKey')}</p> : null}
-      <p className="text-sm leading-relaxed text-foreground">{t(ask.friend ? 'contacts.own.ask.friendQuestion' : 'contacts.own.ask.question')}</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" variant={warned ? 'secondary' : 'brand'} size="sm" className={CARD_BUTTON} disabled={pending} onClick={() => void answer('mine')}>
-          <Check aria-hidden="true" />
-          {t('contacts.own.mine')}
-        </Button>
-        <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={pending} onClick={() => void answer('not_mine')}>
-          <X aria-hidden="true" />
-          {t('contacts.own.notMine')}
-        </Button>
-      </div>
-      <p className="text-xs leading-relaxed text-muted">{t(ask.friend ? 'contacts.own.ask.friendUntil' : 'contacts.own.ask.until')}</p>
+      {ask.said_by ? (
+        <p className="text-xs leading-relaxed text-gold-ink">
+          {t(isOwner ? 'contacts.own.ask.saidElsewhere' : 'contacts.own.ask.saidElsewhereManager', { avibe: ask.said_by })}
+        </p>
+      ) : null}
+      {ask.new_key ? (
+        <p className="text-xs leading-relaxed text-gold-ink">
+          {t(isOwner ? 'contacts.own.ask.newKey' : 'contacts.own.ask.newKeyManager')}
+        </p>
+      ) : null}
+      {canAnswer ? (
+        <>
+          <p className="text-sm leading-relaxed text-foreground">{t(ask.friend ? 'contacts.own.ask.friendQuestion' : 'contacts.own.ask.question')}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant={warned ? 'secondary' : 'brand'} size="sm" className={CARD_BUTTON} disabled={pending} onClick={() => void answer('mine')}>
+              <Check aria-hidden="true" />
+              {t('contacts.own.mine')}
+            </Button>
+            <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={pending} onClick={() => void answer('not_mine')}>
+              <X aria-hidden="true" />
+              {t('contacts.own.notMine')}
+            </Button>
+          </div>
+        </>
+      ) : (
+        <p className="text-sm leading-relaxed text-foreground">{t('contacts.own.ask.ownerOnly')}</p>
+      )}
+      <p className="text-xs leading-relaxed text-muted">
+        {t(
+          ask.friend
+            ? (isOwner ? 'contacts.own.ask.friendUntil' : 'contacts.own.ask.friendUntilManager')
+            : (isOwner ? 'contacts.own.ask.until' : 'contacts.own.ask.untilManager'),
+        )}
+      </p>
     </Question>
   );
 }

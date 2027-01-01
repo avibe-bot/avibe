@@ -515,7 +515,7 @@ def test_after_the_wait_a_failure_or_that_it_is_idle_but_not_both(callers, mode)
 
 @pytest.mark.parametrize("wrote", [None, "before the cut", "while it waits", "after the wait", "but it never got through"])
 def test_a_letter_that_answers_can_hold_work_whose_failure_is_told(callers, wrote):
-    """It opens no debt, so none tells whether its sender still waits: only a word back does that he has taken in since."""
+    """It asks for an answer like any other, and a word back that he has taken in settles it."""
     h = callers
 
     def word_back(when):
@@ -527,7 +527,7 @@ def test_a_letter_that_answers_can_hold_work_whose_failure_is_told(callers, wrot
     turn = _accept(h, run, finish=False)
     word_back("before the cut")
     cut(h, turn)
-    assert not _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ([] if wrote == "before the cut" else ["sesA"])
+    assert _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ([] if wrote == "before the cut" else ["sesA"])
     word_back("while it waits")
     trial = claim(h)
     accept(h, trial)

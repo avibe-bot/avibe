@@ -337,25 +337,50 @@ def min_interval_for_unauthenticated(
 
 
 class ResponseCache:
-    """Per-URL ETag cache so an unchanged page costs nothing to re-check.
+    """Per-URL ETag cache for conditional REST reads.
 
-    GitHub answers a revalidated conditional request with 304 and does not charge
-    it against the rate limit, so a waiter that sits on a quiet PR can keep
-    polling indefinitely for free instead of re-downloading its whole history
-    every interval.
+    Authorized 304 responses save primary REST quota, not secondary limits
+    or the separate GraphQL cost.
 
     Stateless managed waiters optionally persist only the entries touched in the
     latest cycle via ``load_file`` / ``save_file`` so cross-cycle polls keep 304
     revalidation after releasing the waiter process between intervals.
     """
 
-    __slots__ = ("_entries", "_touched", "revalidated", "downloaded")
+    __slots__ = ("_entries", "_touched", "revalidated", "downloaded", "_low_core_until", "_empty_core_until")
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[str, Any]] = {}
         self._touched: set[str] = set()
         self.revalidated = 0
         self.downloaded = 0
+        self._low_core_until = 0
+        self._empty_core_until = 0
+
+    def observe_quota(self, headers: Any) -> None:
+        # Take the most constrained valid reading in this poll. Do not persist
+        # quota hints or issue a separate request for them.
+        fields = {k.lower(): v for k, v in (headers or {}).items()}
+        if fields.get("x-ratelimit-resource") != "core":
+            return
+        try:
+            limit = int(fields["x-ratelimit-limit"])
+            remaining = int(fields["x-ratelimit-remaining"])
+            reset = int(fields["x-ratelimit-reset"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if limit > 0 and 0 <= remaining * 4 <= limit and 0 < reset - time.time() <= MAX_QUOTA_WAIT:
+            self._low_core_until = max(self._low_core_until, reset)
+            if remaining == 0:
+                self._empty_core_until = max(self._empty_core_until, reset)
+
+    def quiet_interval(self, interval: float) -> float:
+        # Leave the last quarter of a shared hourly bucket more room for
+        # interactive requests; never shorten a caller's longer interval.
+        now = time.time()
+        if self._empty_core_until > now:
+            return max(interval, 120.0, self._empty_core_until - now + random.uniform(1, 5))
+        return max(interval, 120.0) if self._low_core_until > now else interval
 
     def etag_for(self, url: str) -> str | None:
         entry = self._entries.get(url)
@@ -519,6 +544,8 @@ def github_get(url: str, token: str | None, *, cache: ResponseCache | None = Non
             payload = json.loads(response.read().decode("utf-8"))
             if cache is not None:
                 cache.downloaded += 1
+                if token:
+                    cache.observe_quota(response.headers)
                 response_etag = response.headers.get("ETag")
                 if response_etag:
                     cache.store(url, response_etag, payload)
@@ -526,9 +553,11 @@ def github_get(url: str, token: str | None, *, cache: ResponseCache | None = Non
                     cache.evict(url)
             return payload
     except urllib.error.HTTPError as err:
-        if err.code == NOT_MODIFIED_STATUS and cache is not None:
+        if err.code == NOT_MODIFIED_STATUS and etag and cache is not None:
             payload = cache.payload_for(url)
             if payload is not _MISSING:
+                if token:
+                    cache.observe_quota(err.headers)
                 cache.revalidated += 1
                 return payload
         raise

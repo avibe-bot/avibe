@@ -3,7 +3,7 @@
 // The settings migration and setup's key-import entry share the same takeover
 // dialog. Rows the Hub cannot carry are hidden and stay native; every carried
 // row of a backend still migrates together.
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { I18nextProvider } from 'react-i18next';
@@ -1106,5 +1106,352 @@ describe('MigrationDialog — the setup scope', () => {
       within(dialog).getByText('This credential can be migrated, but not from here. Review it in Settings.'),
     ).toBeTruthy();
     expect(within(dialog).queryByText(/cannot be imported/)).toBeNull();
+  });
+});
+
+describe('MigrationDialog — silent projects left out', () => {
+  const SILENT_ROW: MigrationItem = {
+    id: 'mig_claude_silent',
+    backend: 'claude',
+    kind: 'api_key',
+    masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+    proposed_action: 'reauth',
+    selected: false,
+    config_blocker: false,
+    notes_key: 'settings.models.migration.blocked.silent',
+    source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+  };
+
+  it('imports answering rows while a project is silent, stays open with a neutral one-project notice, and closes only when the user closes it', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+    });
+    const onClose = vi.fn();
+    const onDecline = vi.fn();
+    const onApplied = vi.fn();
+    renderDialog({ onClose, onDecline, onApplied });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    // Requirement 1 & 3: before apply, the neutral box names the silent project with blocked.silent.
+    const preNotice = within(dialog).getByRole('status');
+    expect(within(preNotice).getByText('Archive')).toBeTruthy();
+    expect(within(preNotice).getByText("Avibe can't read this project's folder right now.")).toBeTruthy();
+    expect(within(dialog).queryByText(/didn't respond/)).toBeNull();
+
+    // Non-blocking silent row does not block or disable Start migration.
+    const start = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Start migration' });
+    expect(start.disabled).toBe(false);
+
+    await user.click(start);
+
+    // Requirement 3: after apply, the pre-import box is replaced by the post-import sentence — never both.
+    const notice = await within(dialog).findByRole('status');
+    expect(within(dialog).getAllByRole('status')).toHaveLength(1);
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    expect(within(dialog).queryByText("Avibe can't read this project's folder right now.")).toBeNull();
+    expect(notice.textContent).toBe(
+      '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.',
+    );
+    expect(onApplied).toHaveBeenCalledWith(1, ['Archive']);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).queryByRole('button', { name: 'Start migration' })).toBeNull();
+
+    // Check zh wording verbatim.
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(notice.textContent).toBe(
+      '「Archive」没有回应，里面的 Key 这次没有导入。它回来以后会重新列出来。',
+    );
+    await act(async () => { await i18n.changeLanguage('en'); });
+
+    // User closes the dialog themselves; onDecline is never called after a successful import.
+    await user.click(within(dialog).getAllByRole('button', { name: 'Close' }).at(-1)!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onDecline).not.toHaveBeenCalled();
+  });
+
+  it('shows the plural sentence for several silent projects and lets the user open and close the project list', async () => {
+    const silentProjects = ['Archive', 'Client Labs', 'Studio Backup'];
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: silentProjects,
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: silentProjects,
+    });
+    const onClose = vi.fn();
+    renderDialog({ onClose });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    const notice = await within(dialog).findByRole('status');
+    expect(notice.textContent).toContain(
+      "3 projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+    );
+    // List is collapsed by default.
+    const toggle = within(notice).getByRole('button', { name: 'Show projects' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(within(notice).queryByText('Archive')).toBeNull();
+
+    // Opening reveals all silent project names.
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle.textContent).toContain('Hide projects');
+    for (const name of silentProjects) {
+      expect(within(notice).getByText(name)).toBeTruthy();
+    }
+
+    // Check zh plural wording and toggle label.
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(notice.textContent).toContain(
+      '有 3 个项目没有回应，里面的 Key 这次没有导入。它们回来以后会重新列出来。',
+    );
+    expect(within(notice).getByRole('button', { name: '收起项目' })).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+
+    // Collapsing hides the list again.
+    await user.click(within(notice).getByRole('button', { name: 'Hide projects' }));
+    expect(within(notice).queryByText('Archive')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps existing behavior unchanged when apply returns no silent projects', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({ items: [CODEX_KEY] });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({ applied: 1, sources: [], silent_projects: [] });
+    const onClose = vi.fn();
+    renderDialog({ onClose });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows the silent-project notice inside the setup report after apply, and nothing without silent projects', async () => {
+    const apply = vi.spyOn(modelsApi, 'applyMigration')
+      .mockResolvedValueOnce({ applied: 1, sources: [], silent_projects: ['Archive', 'Client Labs'] });
+    renderSetup({ scan: [CODEX_KEY, SILENT_ROW], after: [[]] });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('checkbox', { name: /sk-…9f21/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    await within(dialog).findByText('Migrated 1 configuration item');
+    expect(within(dialog).getByText(
+      "2 projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+    )).toBeTruthy();
+    await user.click(within(dialog).getByRole('button', { name: 'Show projects' }));
+    expect(within(dialog).getByText('Archive')).toBeTruthy();
+    expect(within(dialog).getByText('Client Labs')).toBeTruthy();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('folds several silent projects before import in settings, and stays quiet before import in setup scope', async () => {
+    const silentProjects = ['Archive', 'Client Labs', 'Studio Backup'];
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: silentProjects,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    const notice = within(dialog).getByRole('status');
+    expect(within(notice).getByText("Avibe can't read the folders of 3 projects right now.")).toBeTruthy();
+    const toggle = within(notice).getByRole('button', { name: 'Show projects' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(within(notice).queryByText('Archive')).toBeNull();
+
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    for (const name of silentProjects) {
+      expect(within(notice).getByText(name)).toBeTruthy();
+    }
+
+    // Check zh plural copy before import as well.
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(notice).getByText('Avibe 现在读不到 3 个项目的文件夹。')).toBeTruthy();
+    expect(within(notice).getByRole('button', { name: '收起项目' })).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+
+    cleanup();
+
+    // Setup scope keeps its own quiet line on the setup screen and never shows the pre-import box here.
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MigrationDialog
+          open
+          scope="setup"
+          eligible={isImportableKey}
+          takeable={isImportableKey}
+          value={{ scan: { items: [CODEX_KEY, SILENT_ROW], silent_projects: silentProjects }, selectedBackends: [] }}
+          onClose={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    const setupDialog = await screen.findByRole('dialog');
+    expect(within(setupDialog).queryByText("Avibe can't read the folders of 3 projects right now.")).toBeNull();
+  });
+
+  it('shows the neutral silent-project box instead of the empty message when nothing is importable', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    renderDialog();
+
+    const dialog = await screen.findByRole('dialog');
+    const notice = await within(dialog).findByRole('status');
+    expect(within(notice).getByText('Archive')).toBeTruthy();
+    expect(within(notice).getByText("Avibe can't read this project's folder right now.")).toBeTruthy();
+    expect(within(dialog).queryByText('No configuration found to migrate.')).toBeNull();
+    expect((within(dialog).getByRole('button', { name: 'Start migration' }) as HTMLButtonElement).disabled).toBe(true);
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(notice).getByText('Avibe 现在读不到这个项目的文件夹。')).toBeTruthy();
+    expect(within(dialog).queryByText('没有检测到可迁移的配置。')).toBeNull();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
+
+  it('still names a silent project when the dialog is scoped to one assistant via eligible', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    renderDialog({ eligible: (item) => item.backend === 'codex' });
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    const notice = within(dialog).getByRole('status');
+    expect(within(notice).getByText('Archive')).toBeTruthy();
+    expect(within(notice).getByText("Avibe can't read this project's folder right now.")).toBeTruthy();
+  });
+
+  it('shows the shell-kept sentence directly inside the notice box for one silent project, in en and zh, and in the setup report', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+      shell_kept: true,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    const notice = await within(dialog).findByRole('status');
+    expect(within(notice).getByText(
+      '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.',
+    )).toBeTruthy();
+    expect(within(notice).getByText(
+      'The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.',
+    )).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(notice).getByText(
+      '你终端启动文件里的 Key 这次没有清理，因为那个项目可能还在用。项目回来以后会一起列出来，那时再清理。',
+    )).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
+
+  it('shows the plural shell-kept sentence for several silent projects in both settings dialog and setup report', async () => {
+    const silentProjects = ['Archive', 'Client Labs', 'Studio Backup'];
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: silentProjects,
+      shell_kept: true,
+    });
+    renderSetup({ scan: [CODEX_KEY, SILENT_ROW], after: [[]] });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('checkbox', { name: /sk-…9f21/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    await within(dialog).findByText('Migrated 1 configuration item');
+    expect(within(dialog).getByText(
+      'The key in your shell startup file was left in place, because those projects may still use it. Once those projects are back, all of them are listed again and you can clean them up then.',
+    )).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(dialog).getByText(
+      '你终端启动文件里的 Key 这次没有清理，因为这些项目可能还在用。项目回来以后会一起列出来，那时再清理。',
+    )).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
+
+  it('never shows the shell-kept sentence when shell_kept is false/missing or when there are no silent projects', async () => {
+    // 1. shell_kept: false with a silent project -> no shell-kept sentence.
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+      shell_kept: false,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    const notice = await within(dialog).findByRole('status');
+    expect(within(notice).queryByText(/shell startup file|终端启动文件/)).toBeNull();
+    cleanup();
+
+    // 2. shell_kept: true without any silent projects -> dialog closes normally in settings and shows nothing in setup.
+    const onClose = vi.fn();
+    vi.mocked(modelsApi.scanMigration).mockResolvedValue({ items: [CODEX_KEY] });
+    vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      silent_projects: [],
+      shell_kept: true,
+    });
+    renderDialog({ onClose });
+    const dialog2 = await screen.findByRole('dialog');
+    await within(dialog2).findByText('OpenAI');
+    await user.click(within(dialog2).getByRole('button', { name: 'Start migration' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    cleanup();
+
+    vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      shell_kept: true,
+    });
+    renderSetup({ scan: [CODEX_KEY], after: [[]] });
+    const setupDialog = await screen.findByRole('dialog');
+    await user.click(within(setupDialog).getByRole('checkbox', { name: /sk-…9f21/ }));
+    await user.click(within(setupDialog).getByRole('button', { name: 'Start migration' }));
+    await within(setupDialog).findByText('Migrated 1 configuration item');
+    expect(within(setupDialog).queryByText(/shell startup file|终端启动文件/)).toBeNull();
   });
 });

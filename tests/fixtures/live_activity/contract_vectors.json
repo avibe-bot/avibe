@@ -117,7 +117,7 @@
           "apns-push-type": "liveactivity",
           "apns-topic": "bot.avibe.ios.push-type.liveactivity",
           "apns-priority": "10",
-          "apns-expiration": "1795017220"
+          "apns-expiration": "1795046020"
         },
         "body_utf8": "{\"aps\":{\"timestamp\":1795002820,\"event\":\"end\",\"content-state\":{\"phase\":\"done\",\"startedAt\":1795000000,\"endedAt\":1795002820,\"confirmedAt\":1795002820},\"dismissal-date\":1795006420}}"
       }
@@ -141,7 +141,7 @@
           "apns-push-type": "liveactivity",
           "apns-topic": "bot.avibe.ios.push-type.liveactivity",
           "apns-priority": "10",
-          "apns-expiration": "1795015000"
+          "apns-expiration": "1795043800"
         },
         "body_utf8": "{\"aps\":{\"timestamp\":1795000600,\"event\":\"end\",\"content-state\":{\"phase\":\"failed\",\"startedAt\":1795000000,\"endedAt\":1795000600,\"confirmedAt\":1795000600},\"dismissal-date\":1795004200}}"
       }
@@ -165,7 +165,7 @@
           "apns-push-type": "liveactivity",
           "apns-topic": "bot.avibe.ios.push-type.liveactivity",
           "apns-priority": "10",
-          "apns-expiration": "1795015120"
+          "apns-expiration": "1795043920"
         },
         "body_utf8": "{\"aps\":{\"timestamp\":1795000720,\"event\":\"end\",\"content-state\":{\"phase\":\"stopped\",\"startedAt\":1795000000,\"endedAt\":1795000720,\"confirmedAt\":1795000720},\"dismissal-date\":1795004320}}"
       }

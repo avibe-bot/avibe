@@ -1849,6 +1849,11 @@ class CLIProxyEngineAdapter:
         """Whether the engine of the Avibe before this one still answers, because this one's is not here yet."""
         return self.lifecycle is not None and self.lifecycle.predecessor is not None
 
+    @property
+    def older_engine_serves(self) -> bool:
+        """Ask this before sending an engine what only this Avibe's own one understands."""
+        return self.lifecycle is not None and self.lifecycle.older_engine_serves
+
     def start_lifecycle_scheduler(self) -> None:
         if self.lifecycle is not None and self._lifecycle_task is None:
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle_scheduler(), name="model-hub-engine-channel")
@@ -2034,7 +2039,11 @@ class CLIProxyEngineAdapter:
             self.lifecycle.stage_required, offline=offline, force=force, expected_target=expected_target, on_resolved=on_resolved,
         )
         if not install.get("ok"):
-            raise self._install_failure(str(install.get("reason") or "engine_install_failed"))
+            raise self._install_failure(
+                str(install.get("reason") or "engine_install_failed"),
+                os_errno=install.get("os_errno"),
+                download_failure_cause=install.get("download_failure_cause"),
+            )
         generation = EngineGeneration.read(install["generation"], installer.runtime_dir)
         current = await run_owned_in_thread(self.lifecycle.journal.load)
         changed = current is None or current["active"] != generation.document()
@@ -2285,6 +2294,7 @@ class CLIProxyEngineAdapter:
                 listen_port=None,
                 error_key=None,
                 error_reason=None,
+                download_failure_cause=None,
             )
             loop.call_soon_threadsafe(self._resolve_install_admission, admission, installing)
 
@@ -2411,10 +2421,20 @@ class CLIProxyEngineAdapter:
         return "model_hub_engine_install_failed"
 
     @staticmethod
-    def _install_failure(reason: str, *, os_errno: int | None = None) -> Exception:
+    def _install_failure(
+        reason: str,
+        *,
+        os_errno: int | None = None,
+        download_failure_cause: str | None = None,
+    ) -> Exception:
         if reason == INSTALL_PLATFORM_UNSUPPORTED_REASON:
             return RuntimePlatformUnsupportedError()
-        return EngineUnavailableError("models.engine.install_failed", reason=reason, os_errno=os_errno)
+        return EngineUnavailableError(
+            "models.engine.install_failed",
+            reason=reason,
+            os_errno=os_errno,
+            download_failure_cause=download_failure_cause,
+        )
 
     async def ensure_installed(
         self,
@@ -2457,7 +2477,11 @@ class CLIProxyEngineAdapter:
                 )
             if not install.get("ok"):
                 reason = str(install.get("reason") or "engine_install_failed")
-                raise self._install_failure(reason, os_errno=install.get("os_errno"))
+                raise self._install_failure(
+                    reason,
+                    os_errno=install.get("os_errno"),
+                    download_failure_cause=install.get("download_failure_cause"),
+                )
             if install.get("changed"):
                 self._projection_epoch += 1
                 await self._transports_idle.wait()
@@ -2553,6 +2577,7 @@ class CLIProxyEngineAdapter:
             host_platform=raw.get("host_platform"),
             error_key=status.get("error_key"),
             error_reason=status.get("error_reason"),
+            download_failure_cause=status.get("download_failure_cause"),
             download_progress=status.get("download_progress"),
             manifest=raw.get("manifest"),
             committed_release=raw.get("committed_release"),
@@ -2568,6 +2593,7 @@ class CLIProxyEngineAdapter:
                 listen_port=None,
                 error_key=None,
                 error_reason=None,
+                download_failure_cause=None,
             )
         return projected
 

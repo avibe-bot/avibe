@@ -1,7 +1,7 @@
 """Who owes whom an answer: for each directed pair of Sessions the latest letter that opened something.
 
-Read from the letters (Product, 2026-12-28): one that wants an answer and does not itself answer opens a debt, any word
-back settles it. Runtime reports settle one without asking for anything in return.
+Read from the letters (Product, 2026-12-28 and -29): one that asks for an answer opens a debt, any word back settles it.
+Runtime reports settle one without asking for anything in return.
 """
 from __future__ import annotations
 
@@ -120,11 +120,9 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             if turn := run["callback_terminal_turn_id"]:  # What ``enqueue_callback_run`` knows the others of this Turn by.
                 stands_for.append(_json_fact(covered.c.metadata_json, "turn_id") == turn)
             reverse = reverse.where(exists(select(covered.c.id).where(covered.c.id == session_delegations.c.run_id, or_(*stands_for))))
-        answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
-        facts = _object(run["metadata_json"])
-        # A word back opens nothing, whether it names the letter it answers or only settles one. It can hold a question or be
-        # a mere thank-you: the record cannot tell, so nobody is said to owe an answer to it.
-        if run["source_kind"] != "agent" or facts.get("no_reply") is True or facts.get("answers") is not None or answered:
+        conn.execute(reverse.values(state="answered", updated_at=at))
+        # A letter opens something where its author asked for an answer, also one that answers. Nobody owes one to any other.
+        if run["source_kind"] != "agent" or _object(run["metadata_json"]).get("no_reply") is True:
             continue
 
         values = dict(
@@ -137,12 +135,13 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         ))
 
 
-def waited_for(conn: Connection, session_id: str, authors) -> set[str]:
-    """Those of ``authors`` from whom this Session waits for a word: the next one of theirs that it takes in settles it."""
-    return set(conn.scalars(select(session_delegations.c.recipient_session_id).where(
-        session_delegations.c.sender_session_id == session_id, session_delegations.c.recipient_session_id.in_(authors),
-        session_delegations.c.state.in_(("open", "notified")),
-    )).all())
+def opened_by_message_query(recipient: str, message_id: str):
+    """One accepted Message may open several pairs; one wake covers all of them."""
+    return select(session_delegations.c.run_id).where(
+        session_delegations.c.recipient_session_id == recipient,
+        session_delegations.c.message_id == message_id,
+        session_delegations.c.state == "open",
+    ).limit(1)
 
 
 def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozenset[str] = frozenset()):

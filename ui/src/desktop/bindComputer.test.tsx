@@ -1023,8 +1023,9 @@ describe('choose in browser (elsewhere)', () => {
       confirm: () => new Promise((resolve) => { settleConfirm = resolve; }),
       open_elsewhere: null,
     });
-    const confirmBtn = await screen.findByRole('button', { name: copy.confirm });
-    const elsewhereBtn = screen.getByRole('button', { name: copy.elsewhere });
+    // Last to come: the confirm button stands there greyed out while the answer is still being read.
+    const elsewhereBtn = await screen.findByRole('button', { name: copy.elsewhere });
+    const confirmBtn = screen.getByRole('button', { name: copy.confirm });
     fireEvent.click(confirmBtn);
     fireEvent.click(elsewhereBtn);
     expect(page.types()).toContain('confirm');

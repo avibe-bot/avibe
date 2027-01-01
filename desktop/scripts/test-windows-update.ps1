@@ -166,6 +166,8 @@ public class Installer {
 }
 '@ -OutputAssembly $installer -OutputType ConsoleApplication
 
+    & "$PSScriptRoot/test-windows-update-handoff.ps1" -Root $root -Old $old -Next $next -Installer $installer
+
     # --- Forward update fixtures (without sibling backup -> B3 in-place empty & copy) ---
     foreach ($mode in @('success', 'verbatim-success', 'deleted', 'partial', 'wrong-version')) {
         $failure = $mode -notin @('success', 'verbatim-success')

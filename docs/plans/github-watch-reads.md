@@ -1,0 +1,5 @@
+# Reducing PR Watch reads
+
+A combined PR/CI Watch already revalidates REST pages per credential and cursor. Different PRs have different URLs. Persisting another shared copy of review bodies would not address their repeated requests and could expose private comments. Instead, fetch the starting head and both GraphQL connections together, including independent continuation cursors. Keep the final REST head check after Actions; never treat an incomplete page, denial or stale snapshot as success. Anonymous CI still needs a separate head lookup. Do not change merge or release decisions.
+
+Validate one round trip for two first pages, uneven pagination, partial or non-advancing pages, head movement, conditional reads and delivery/replay. Existing tests for each independent connection do not detect a second first-page request or coupled cursors. A managed quiet Watch should leave room for interactive work when the shared REST budget is running low; test actual poll delay with and without pressure, including a larger caller interval. Do not back off by discarding a new event. No new persisted response store, credentials, or service.

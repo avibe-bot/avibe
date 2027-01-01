@@ -32,6 +32,7 @@ import type {
   NativeCliBackend,
   AgentSupply,
   MigrationItem,
+  MigrationScan,
   RuntimeDependency,
   RuntimeHealth,
   Source,
@@ -2886,5 +2887,714 @@ describe('ProvidersScreen — the engine', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('shows own providers, +, and Continue immediately without waiting for a hanging migration scan', async () => {
+    const existing = source({ id: 'src_tape', vendor: 'openai', display_name: 'OpenAI' });
+    serve({ sources: [existing] });
+    const hangingScan = deferred<MigrationScan>();
+    vi.mocked(modelsApi.scanMigration).mockReturnValue(hangingScan.promise);
+
+    const user = userEvent.setup();
+    renderScreen();
+
+    // Own providers render and Continue unlocks while scanMigration is still hanging.
+    await waitFor(() => expect(cardFor('openai').dataset.state).toBe('connected'));
+    await waitFor(() => expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false }));
+    expect(summary()?.dataset.tone).toBeUndefined();
+
+    // Pressing + opens AddSourceDialog immediately while the scan is still in flight.
+    await user.click(cardFor('anthropic'));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+
+    hangingScan.resolve({ items: [] });
+  });
+
+  it('shows a quiet non-red line with Retry on 409 silent folder scan, retries every 30s while visible, and clears on recovery', async () => {
+    vi.useFakeTimers();
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    try {
+      const existing = source({ id: 'src_tape', vendor: 'openai', display_name: 'OpenAI' });
+      serve({ sources: [existing] });
+      const conflict409 = new ApiCallError('migration_item_conflict', undefined, true, [], [], [], 409);
+      vi.mocked(modelsApi.scanMigration)
+        .mockRejectedValueOnce(conflict409)
+        .mockRejectedValueOnce(conflict409)
+        .mockResolvedValueOnce({ items: [] });
+
+      renderScreen();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Normal summary stays calm (not red), Continue stays enabled, and the quiet notice appears with Retry.
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(summary()?.textContent).toContain('1 provider added: OpenAI');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+      const notice = document.querySelector<HTMLElement>('.setup-scan-notice');
+      expect(notice).toBeTruthy();
+      expect(notice?.dataset.tone).toBeUndefined();
+      expect(within(notice!).getByText('A project folder cannot be read right now, so keys to import were not looked for.')).toBeTruthy();
+      expect(within(notice!).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+      await act(async () => { await i18n.changeLanguage('zh'); });
+      try {
+        expect(within(notice!).getByText('有个项目文件夹暂时读不到，没能查找可导入的 Key。')).toBeTruthy();
+      } finally {
+        await act(async () => { await i18n.changeLanguage('en'); });
+      }
+
+      // Clicking Retry re-runs scanMigration without hiding or re-reading own providers.
+      const listCallsBefore = vi.mocked(modelsApi.listSources).mock.calls.length;
+      fireEvent.click(within(notice!).getByRole('button', { name: 'Retry' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(modelsApi.listSources).mock.calls.length).toBe(listCallsBefore);
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+
+      // While hidden in the background, the 30s cadence pauses.
+      visibility = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+
+      // Returning to the foreground after >= 30s triggers the automatic retry, which succeeds and clears the notice.
+      visibility = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  // Previously (avibe#7333), partial silent scans suppressed every import offer because the
+  // server refused apply while any project did not answer. Now answering rows can be imported
+  // while the quiet notice and 30s calm retry stay, and recovered keys appear as a new offer
+  // without losing earlier ticks or importing by themselves.
+  it('shows offers and keeps ticks on partial silent scans while keeping the quiet notice and 30s retry until recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const existing = source({ id: 'src_existing', vendor: 'anthropic', display_name: 'Anthropic' });
+      const silentMarker: MigrationItem = {
+        id: 'mig_codex_silent',
+        backend: 'codex',
+        kind: 'api_key',
+        masked_detail: '~/.codex/config.toml',
+        proposed_action: 'reauth',
+        selected: false,
+        config_blocker: false,
+        notes_key: 'settings.models.migration.blocked.silent',
+        source_paths: ['/Volumes/SilentDisk/project/.codex/config.toml'],
+      };
+      const recoveredKey: MigrationItem = {
+        id: 'mig_opencode_recovered',
+        backend: 'opencode',
+        kind: 'opencode_provider',
+        masked_detail: 'sk-ds-…8a11',
+        masked_credential: 'sk-ds-…8a11',
+        proposed_action: 'import',
+        selected: true,
+        notes_key: null,
+        vendor: 'deepseek',
+        display_name: 'DeepSeek',
+        source_paths: ['/Volumes/SilentDisk/project/opencode.json'],
+      };
+      serve({ sources: [existing] });
+      vi.mocked(modelsApi.scanMigration)
+        .mockResolvedValueOnce({ items: [CODEX_KEY, silentMarker], silent_projects: ['SilentDisk'] })
+        .mockResolvedValueOnce({ items: [CODEX_KEY, recoveredKey], silent_projects: [] });
+
+      renderScreen();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Quiet notice stands, summary is NOT red, and answering CODEX_KEY is offered & ticked right away.
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 30s later, the silent project answers: notice disappears, earlier tick on OpenAI stays intact,
+      // and the recovered project's DeepSeek key appears as a new unticked offer (never auto-imported).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+      expect(modelsApi.applyMigration).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Updated from avibe#7333: partial silent scans no longer suppress offers or disable an open
+  // MigrationDialog (only 409 scans, where nothing at all could be read, suppress offers).
+  it('keeps offers and ticks across partial silent scans, suppresses only on 409, and restores ticks on recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const silentRows: MigrationItem[] = (['claude', 'codex', 'opencode'] as const).map((backend) => ({
+        id: `mig_${backend}_silent`,
+        backend,
+        kind: 'api_key',
+        masked_detail: `~/.${backend}/config`,
+        proposed_action: 'reauth',
+        selected: false,
+        config_blocker: false,
+        notes_key: 'settings.models.migration.blocked.silent',
+        source_paths: [`/Volumes/SilentDisk/project/.${backend}/config`],
+      }));
+      const conflict409 = new ApiCallError('migration_item_conflict', undefined, true, [], [], [], 409);
+      const pendingAutoRetry = deferred<MigrationScan>();
+      serve({ sources: [] });
+      vi.mocked(modelsApi.scanMigration)
+        .mockResolvedValueOnce({ items: [CODEX_KEY] })
+        .mockResolvedValueOnce({ items: [CODEX_KEY, ...silentRows], silent_projects: ['SilentDisk'] })
+        .mockReturnValueOnce(pendingAutoRetry.promise)
+        .mockRejectedValueOnce(conflict409)
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      const { show, handle } = renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 1. Initial whole scan: OpenAI detected card is ticked, summary names it, CTA offers Migrate 1 key.
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(summary()?.textContent).toContain('1 provider selected: OpenAI');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 2. A second scan (new runtime observation) returns a partial silent scan:
+      //    answering offers and ticks stay live while the quiet notice stands.
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.0.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(summary()?.textContent).toContain('1 provider selected: OpenAI');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 3. 30s automatic retry starts: Retry button stays enabled (not dimmed) during automatic scan,
+      //    and pressing Retry while it is in flight joins it and turns busy until it settles.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+      const retryBtn = within(document.querySelector<HTMLElement>('.setup-scan-notice')!)
+        .getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      expect(retryBtn.disabled).toBe(false);
+
+      fireEvent.click(retryBtn);
+      expect(retryBtn.disabled).toBe(true);
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+
+      // Resolve joined scan as whole: notice clears, OpenAI card is still ticked, import CTA stays!
+      await act(async () => {
+        pendingAutoRetry.resolve({ items: [CODEX_KEY] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(summary()?.textContent).toContain('1 provider selected: OpenAI');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 4. Whole -> 409 -> transient 5xx on manual Retry -> whole:
+      //    a 409 scan (nothing could be read) still suppresses offers, and a transient
+      //    error while suppressed never clears suppression or stops the 30s timer.
+      vi.mocked(modelsApi.scanMigration)
+        .mockReset()
+        .mockRejectedValueOnce(conflict409)
+        .mockRejectedValueOnce(new Error('temporary 503'))
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.1.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(cardFor('openai').dataset.state).toBe('empty');
+      expect(summary()?.textContent).toContain('No provider selected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      // Manual Retry hits a transient network/5xx error -> still suppressed, still quiet, timer still armed.
+      const retryBtn2 = within(document.querySelector<HTMLElement>('.setup-scan-notice')!)
+        .getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      fireEvent.click(retryBtn2);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(cardFor('openai').dataset.state).toBe('empty');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      // 30s later, automatic retry succeeds -> notice clears and ticks + import CTA return.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 5. Open migration review on a whole scan, then a partial silent rescan arrives while open:
+      //    the open MigrationDialog stays submittable (only a 409 disables submission).
+      vi.mocked(modelsApi.scanMigration)
+        .mockReset()
+        .mockResolvedValueOnce({ items: [CODEX_KEY, ...silentRows], silent_projects: ['SilentDisk'] })
+        .mockRejectedValueOnce(conflict409)
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      await activate(handle);
+      const importDialog = screen.getByRole('dialog');
+      const confirmBtn = within(importDialog).getByRole('button', { name: 'Start migration' }) as HTMLButtonElement;
+      expect(confirmBtn.disabled).toBe(false);
+
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.2.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(confirmBtn.disabled).toBe(false);
+
+      // A 409 scan while open still disables submission and re-enables on recovery.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(confirmBtn.disabled).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(confirmBtn.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('imports while a project is silent, shows the left-out sentence in the dialog and on setup, and lists the recovered project as a new unticked offer', async () => {
+    vi.useFakeTimers();
+    try {
+      const silentClaude: MigrationItem = {
+        id: 'mig_claude_silent',
+        backend: 'claude',
+        kind: 'api_key',
+        masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+        proposed_action: 'reauth',
+        selected: false,
+        config_blocker: false,
+        notes_key: 'settings.models.migration.blocked.silent',
+        source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+      };
+      const importedOpenAI = source({ id: 'src_openai_imported', vendor: 'openai', display_name: 'OpenAI' });
+      const recoveredClaude: MigrationItem = {
+        id: 'mig_claude_recovered',
+        backend: 'claude',
+        kind: 'api_key',
+        masked_detail: 'sk-ant-…4f2a',
+        masked_credential: 'sk-ant-…4f2a',
+        proposed_action: 'import',
+        selected: true,
+        notes_key: null,
+        vendor: 'anthropic',
+        display_name: 'Anthropic',
+        source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+      };
+
+      serve({ sources: [] });
+      vi.mocked(modelsApi.listSources)
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([importedOpenAI]);
+      vi.mocked(modelsApi.scanMigration)
+        .mockResolvedValueOnce({ items: [CODEX_KEY, silentClaude], silent_projects: ['Archive'] })
+        .mockResolvedValueOnce({ items: [silentClaude], silent_projects: ['Archive'] })
+        .mockResolvedValueOnce({ items: [recoveredClaude], silent_projects: [] });
+      vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+        applied: 1,
+        sources: [importedOpenAI],
+        silent_projects: ['Archive'],
+        shell_kept: true,
+      });
+
+      const { handle } = renderScreen();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open import dialog from the primary CTA and apply while Archive is silent.
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+      await activate(handle);
+      const dialog = screen.getByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Inside the setup dialog report, the neutral sentence names the left-out project
+      // and includes the shell-kept sentence when shell_kept is true.
+      const sentence = '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.';
+      expect(within(dialog).getByText(sentence)).toBeTruthy();
+      expect(within(dialog).getByText(
+        'The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.',
+      )).toBeTruthy();
+
+      // Close the dialog: the setup screen footer shows only the left-out sentence calmly with Retry (never shell_kept).
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(cardFor('openai').dataset.state).toBe('connected');
+      const notice = document.querySelector<HTMLElement>('.setup-scan-notice');
+      expect(notice).toBeTruthy();
+      expect(within(notice!).getByText(sentence)).toBeTruthy();
+      expect(within(notice!).queryByText(/shell startup file/)).toBeNull();
+      expect(within(notice!).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+      // 30s later, Archive comes back: the notice clears and its Anthropic key appears as
+      // a new unticked offer (never auto-imported).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('anthropic').dataset.state).toBe('detected');
+      expect(cardFor('anthropic').getAttribute('aria-pressed')).toBe('false');
+      expect(modelsApi.applyMigration).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the plural silent-project sentence with an expandable project list on setup after an import left several projects out', async () => {
+    const importedOpenAI = source({ id: 'src_openai_imported', vendor: 'openai', display_name: 'OpenAI' });
+    const silentProjects = ['Archive', 'Client Labs', 'Studio Backup'];
+    const silentMarker: MigrationItem = {
+      id: 'mig_claude_silent',
+      backend: 'claude',
+      kind: 'api_key',
+      masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+      proposed_action: 'reauth',
+      selected: false,
+      config_blocker: false,
+      notes_key: 'settings.models.migration.blocked.silent',
+      source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+    };
+
+    serve({ sources: [] });
+    vi.mocked(modelsApi.listSources)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([importedOpenAI]);
+    vi.mocked(modelsApi.scanMigration)
+      .mockResolvedValueOnce({ items: [CODEX_KEY, silentMarker], silent_projects: silentProjects })
+      .mockResolvedValue({ items: [silentMarker], silent_projects: silentProjects });
+    vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+      applied: 1,
+      sources: [importedOpenAI],
+      silent_projects: silentProjects,
+    });
+
+    const user = userEvent.setup();
+    const { handle } = renderScreen();
+    await waitFor(() => expect(lastAction()).toMatchObject({
+      labelKey: 'onboarding.providers.actionImport',
+      labelArgs: { count: 1 },
+    }));
+
+    await activate(handle);
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+    await within(dialog).findByText('Migrated 1 configuration item');
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+
+    const notice = document.querySelector<HTMLElement>('.setup-scan-notice')!;
+    expect(notice).toBeTruthy();
+    expect(within(notice).getByText(
+      "3 projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+    )).toBeTruthy();
+    const toggle = within(notice).getByRole('button', { name: 'Show projects' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    for (const name of silentProjects) {
+      expect(within(notice).getByText(name)).toBeTruthy();
+    }
+  });
+
+  it('distinguishes disk-full and other download failure causes on both the gateway card and the open dialog Subscription tab', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    serve({ runtime: diskFull, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('磁盘空间不够，下载没有成功。腾出空间以后会自动继续。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+
+    // Other cause (e.g. TLS cert or server refusal): card and open dialog Subscription tab share the same copy.
+    view.unmount();
+    const otherCause = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'other',
+        download_progress: null,
+      },
+    });
+    const otherErr = new ApiCallError('engine_down', 'down');
+    otherErr.reason = 'model_hub_engine_archive_download_failed';
+    otherErr.downloadFailureCause = 'other';
+    serve({ runtime: otherCause, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(otherErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(otherCause);
+
+    const user = userEvent.setup();
+    renderScreen({ runtimeRead: readyRegion(otherCause) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+
+    await user.click(cardFor('openai'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+    expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(dialog).getByText('下载没有成功，会自动再试。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('keeps + and Add open on disk_full while keeping Continue stopped until download progress resumes', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    const checkedKey = source({
+      id: 'src_checked_disk_full',
+      vendor: 'openai',
+      display_name: 'OpenAI',
+      masked_credential: 'sk-ok-…1234',
+      models: [modelOf('gpt-5')],
+    });
+    serve({ runtime: diskFull, sources: [checkedKey] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const user = userEvent.setup();
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    // Disk full keeps Continue stopped even with a checked key.
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+    // Pressing + still opens AddSourceDialog with the disk-full sentence on Subscription.
+    await user.click(cardFor('anthropic'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+    view.unmount();
+
+    // Once space is freed and the server reports live download_progress beside the prior disk_full cause,
+    // the card switches back to downloading progress, + works, and Continue unlocks for the checked key.
+    const retryingWithProgress = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    serve({ runtime: retryingWithProgress, sources: [checkedKey] });
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(retryingWithProgress);
+
+    renderScreen({ runtimeRead: readyRegion(retryingWithProgress) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+    await user.click(cardFor('anthropic'));
+    const resumedDialog = await screen.findByRole('dialog');
+    expect(within(resumedDialog).getByText(/23 of 54/)).toBeTruthy();
+  });
+
+  it('still checks a saved API key on disk_full (401 -> rejected, good -> connected while Continue stays stopped)', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+
+    // 1. Saved key refused with 401 -> card shows rejected (not a green tick) after 1 check.
+    const badKey = savedKey('src_bad_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [badKey],
+      listing: { src_bad_disk_full: rejectedListing(401) },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('rejected'));
+    expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(1);
+    expect(within(cardFor('openai')).getByText(/Key rejected \(401\)/)).toBeTruthy();
+    expect(summary()?.dataset.tone).toBe('error');
+    view.unmount();
+
+    // 2. Saved key passes listing -> card shows Connected, while Continue stays disabled on disk_full.
+    vi.clearAllMocks();
+    const goodKey = savedKey('src_good_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [goodKey],
+      listing: { src_good_disk_full: ['gpt-5'] },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('connected'));
+    expect(within(cardFor('openai')).getByText(/Connected/)).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
   });
 });

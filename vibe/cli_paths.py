@@ -265,6 +265,10 @@ def _candidate_cli_paths(
         if os.name == "nt":
             opencode_candidates = _windows_executable_candidates(opencode_candidates)
         candidates.extend(opencode_candidates)
+    elif os.name == "nt" and binary.lower() in {"codex", "codex.exe"}:
+        native_target = native_vendor_install_target("codex", home=home)
+        if native_target is not None:
+            candidates.append(native_target)
     elif binary == "agy" or (os.name == "nt" and binary.lower() in {"agy", "agy.exe"}):
         native_target = native_vendor_install_target("antigravity", home=home)
         if native_target is not None:

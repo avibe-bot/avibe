@@ -201,7 +201,7 @@ def test_failed_send_keeps_stdout_empty(run):
     invoke, submit = run
     submit.side_effect = internal_client.InternalServerUnavailable
     out, err = invoke("send", "product", stdin=RAW, code=1)
-    assert not out and "not running" in err
+    assert not out and err.startswith("Not sent: ")
 
 
 def test_vault_child_argv_is_opaque(run, monkeypatch):

@@ -78,7 +78,9 @@ def schedule_claimant(conn, viewer, now, context):
 
 def delivery_allowed():
     """An enrollment remains valid while delivery is paused; match its attested ownership."""
-    return (
+    from storage.device_guard import reaches
+
+    return reaches() & (
         ~select(settings.c.device_id)
         .select_from(
             attestations.join(

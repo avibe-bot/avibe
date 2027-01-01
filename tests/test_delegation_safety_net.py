@@ -22,7 +22,7 @@ from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations, vault_requests
 from storage.session_delegations import (
     _canceled_delivery_query, _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query,
-    dispatched_turn_query, own_work_queries, pending_return_queries,
+    dispatched_turn_query, opened_by_message_query, own_work_queries, pending_return_queries,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -791,7 +791,7 @@ def test_no_reply_delivery_provenance_survives_queued_merge_and_acceptance(harne
         {k: v for k, v in provenance[run.id]["platform_specific"].items() if k in HARNESS_SOURCE_FIELDS and v is not None}
         for run in runs
     ]
-    assert harness_hint(sources[0], receiver="sesB") == "No reply needed. If you do not do it, tell the sender."
+    assert harness_hint(sources[0], receiver="sesB") == ""
     assert f"`vibe send sesD/{runs[1].metadata['message_number']} <<'MSG_END'`" in harness_hint(sources[1], receiver="sesB")
     assert _pair(h) is None and _pair(h, sender="sesD") is not None
 
@@ -801,7 +801,7 @@ def test_any_progress_report_closes_reverse_pair_and_merged_senders_are_independ
     ab, db = _send(h), _send(h, sender="sesD")
     _accept(h, ab, db)
     to_a, to_d = _pair(h), _pair(h, sender="sesD")
-    report = _send(h, sender="sesB", recipient="sesA")
+    report = _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True})
     _accept(h, report)
     assert _pair(h)["state"] == "answered"
     assert _pair(h, sender="sesB", recipient="sesA") is None
@@ -817,7 +817,7 @@ def test_multipart_answers_stay_answers_until_dispatcher_sends_again(harness, me
     """Progress + final (including batching) cannot reintroduce reverse ping-pong."""
     h = harness
     _accept(h, _send(h))
-    reports = [_send(h, sender="sesB", recipient="sesA", metadata={"answers": 1}) for _ in range(2)]
+    reports = [_send(h, sender="sesB", recipient="sesA", metadata={"answers": 1, "no_reply": True}) for _ in range(2)]
     if merged:
         _accept(h, *reports)
     else:
@@ -940,25 +940,43 @@ def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
         assert h.lane._notify(_pair(h, sender=ring[1], recipient=ring[2])) is (ring[2] != "sesA")
 
 
-def test_a_word_back_without_a_number_asks_for_no_more_than_one_with_it(harness):
-    """54 reports a day on the owner's Mac name no letter. The line knows them as the record does: somebody waited for them.
-    The second one of the batch opens something, and says so."""
-    from core.handlers.message_handler import MessageHandler
-    from core.session_turns import SessionTurnManager
-    from tests.test_vibey_agent import _context
+def test_an_answer_can_ask_something_itself(harness):
+    """ "The second way, and tell me when it is out": until its author could say so, nobody was told when that work stopped."""
     h = harness
     _accept(h, _send(h))
-    report, more = (_send(h, sender="sesB", recipient="sesA") for _ in range(2))
-    batch = _accept(h, report, more, queue_only=True)
-    context = _context("avibe", "sesA", turn_id=None, delivery_id=batch[0]["id"])
-    SessionTurnManager()._hydrate_delivery_batch_context(context, batch)
-    facts = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
-    assert facts.render("Both done", SimpleNamespace(include_time_info=False, include_user_info=False)).splitlines()[0] == (
-        f"[Harness: agent run {report.id} from #<sesB>, write back if something is asked or still open; "
-        f"agent run {more.id} from #<sesB>, write back when done]")
-    with h.engine.begin() as conn:
-        _start_turn(conn, "turn_batch", [deliveries.get_delivery(conn, row["id"]) for row in batch])
-    assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["run_id"] == more.id
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"answers": 1}))
+    assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["state"] == "open"
+    assert h.lane._notify(_pair(h, sender="sesB", recipient="sesA"))
+    assert [row["session_id"] for row in _notices(h)] == ["sesB"]
+
+
+def test_an_answer_has_half_an_hour_to_come_by_itself(harness, monkeypatch):
+    """Of 23 such letters on the owner's instance 13 were answered within that time, mostly when an older Watch woke their reader."""
+    from core.handlers import delegation_safety_net as net
+
+    h, now = harness, [1000.0]
+    monkeypatch.setattr(net, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def due():
+        return [item.partition_key for item in h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] if not item.cursor_only]
+
+    asked = _send(h)
+    _accept(h, asked)
+    assert due() == []
+    now[0] += net.WAITS_SECONDS - 1
+    assert due() == []
+    # What its reader does for somebody else meanwhile holds the word back and does not begin the time anew.
+    news = _send(h, sender="sesD", metadata={"no_reply": True})
+    turn = _accept(h, news, finish=False)
+    now[0] += 60
+    assert due() == []
+    _finish(h, turn, [news])
+    assert due() == [asked.id]
+    # Answered: nothing is kept of it, and the next one has its own half hour.
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    assert due() == [] and h.lane._since == {}
+    _accept(h, _send(h))
+    assert due() == []
 
 
 def test_two_letters_to_the_same_one_are_measured_each_by_its_own_day(harness):
@@ -993,16 +1011,16 @@ def test_two_who_have_both_given_work_owe_like_any_other(harness):
     """The table used to forget it there: 279 of 1,071 such letters on the owner's Mac in a day."""
     h = harness
     _accept(h, _send(h, sender="sesB", recipient="sesA"))
-    _accept(h, _send(h, metadata={"answers": 1}))
+    _accept(h, _send(h, metadata={"answers": 1, "no_reply": True}))
     assert _pair(h, sender="sesB", recipient="sesA")["state"] == "answered" and _pair(h) is None
     _accept(h, _send(h))
     assert _pair(h)["state"] == "open"
     assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
-    # An answer opens nothing, also a late one, without a number, to somebody who has already read that he is idle.
+    # A word back settles it, also a late one, without a number, to somebody who has already read that he is idle.
     from core.scheduled_tasks import TaskExecutionRequest
     _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(_notices(h)[0]["id"])))
     assert _pair(h)["state"] == "notified"
-    _accept(h, _send(h, sender="sesB", recipient="sesA"))
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
     assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["state"] == "answered"
 
 
@@ -1511,8 +1529,8 @@ def test_unprompted_message_opens_but_chain_answers_never_reverse(harness):
     h = harness
     _accept(h, _send(h))
     _accept(h, _send(h, sender="sesB", recipient="sesC"))
-    _accept(h, _send(h, sender="sesC", recipient="sesB"))
-    _accept(h, _send(h, sender="sesB", recipient="sesA"))
+    _accept(h, _send(h, sender="sesC", recipient="sesB", metadata={"no_reply": True}))
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
     assert _pair(h)["state"] == "answered"
     assert _pair(h, sender="sesB", recipient="sesC")["state"] == "answered"
     assert _pair(h, sender="sesC", recipient="sesB") is None
@@ -1670,6 +1688,28 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert payload["result_withheld_reason"] == "person_input"
 
 
+def test_runs_show_takes_what_vibe_send_printed(harness, monkeypatch, capsys):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    number = h.requests.get_run(run.id)["metadata"]["message_number"]
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    monkeypatch.setattr(cli, "_live_session_runtime_for_run", lambda _: None)
+    monkeypatch.setattr("core.send_address.sender_address", lambda _conn, sid: {"sesB": "worker"}.get(sid, sid))
+    for printed in (f"worker/{number}", f"sesB/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 0
+        shown = json.loads(capsys.readouterr().out)["run"]
+        assert (shown["id"], shown["number"]) == (run.id, number) and shown["result_withheld_reason"] is None
+    # The number of somebody else, one that was never given, one without a Run, and what is no address.
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (900, 'sesA', 'sesB', 'later', 1, ?)", (NOW,))
+    for printed in (f"other/{number}", "worker/901", "worker/900", "worker/x", f"wang@harbor/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 1
+        said = capsys.readouterr()
+        assert json.loads(said.err or said.out)["error"] == f"run '{printed}' not found"
+
+
 def test_notice_marker_and_outbox_roll_back_together(harness, monkeypatch):
     import core.handlers.delegation_safety_net as implementation
     h = harness
@@ -1708,19 +1748,127 @@ def test_notice_header_is_single_sanitized_harness_line(harness, recipient):
 
 
 @pytest.mark.asyncio
-async def test_supervisor_startup_recovers_idle_pair_without_turn_end_event(harness):
+@pytest.mark.parametrize("recovery", ["startup", "orphan", "turn_last", "lost_wake", "callback", "outgoing", "bridge"])
+async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
+    """HFR-152/155: a dead worker wakes its sender now; a dropped hint takes one normal tick."""
+    from core import inbox_events
+    from core.session_turns import SessionTurnManager
+    from storage.background_turn_runs import _publish_run_rows_updated
+    from core.handlers import delegation_safety_net as net
+
+    now = [1000.0]
+    monkeypatch.setattr(net, "time", SimpleNamespace(monotonic=lambda: now[0]))
     h = harness
-    _accept(h, _send(h))
-    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
+    run = _send(h, armed=False)
+    tick = asyncio.Event()
+    intervals = []
+
+    async def wait(seconds):
+        intervals.append(seconds)
+        await tick.wait()
+        tick.clear()
+
+    supervisor = RuntimeWorkSupervisor(reconcile_wait=wait)
     h.service.controller.runtime_work_supervisor = supervisor
-    supervisor.register(RuntimeWorkLane.DELEGATION_SAFETY_NET, h.lane)
+    lane = RuntimeWorkLane.DELEGATION_SAFETY_NET
+    supervisor.register(lane, h.lane)
+    registration = supervisor._registrations[lane]
+    scans = []
+    scan = h.lane.scan
+
+    def observe(**kwargs):
+        items, more = scan(**kwargs)
+        scans.append([item.partition_key for item in items])
+        return items, more
+
+    monkeypatch.setattr(h.lane, "scan", observe)
+
+    async def drained():
+        # Flush call_soon_threadsafe before checking for an outstanding scan or notice.
+        await asyncio.sleep(0)
+        while registration.event.is_set() or registration.scan_started_at is not None or registration.workers:
+            await asyncio.sleep(0.001)
+
+    if recovery == "startup":
+        _accept(h, run)
     await supervisor.activate()
     try:
-        for _ in range(100):
-            if await asyncio.to_thread(_notices, h):
-                break
-            await asyncio.sleep(0.01)
-        assert len(_notices(h)) == 1
+        await asyncio.wait_for(drained(), 2)
+        if recovery != "startup":
+            if recovery == "bridge":
+                inbox_events.publish_run_updated(run_id="previous", session_id="sesD", status="canceled")
+                await asyncio.wait_for(drained(), 2)
+            assert scans == [[]]
+            turn = _accept(h, run, finish=False)
+            await SessionTurnManager(h.service.controller)._publish_materialized_delivery_async("msg_" + run.id)
+            await asyncio.wait_for(drained(), 2)
+            assert scans == [[], [run.id]] and not _notices(h)
+
+            # Neither an unrelated terminal Run nor queue or Watch traffic is a wake.
+            _publish_run_rows_updated([{
+                "id": "other", "session_id": "sesD", "run_type": "agent_run", "status": "succeeded",
+                "source_kind": "agent", "source_actor": "sesC",
+            }])
+            inbox_events.bus.publish("session.status", {"session_id": "sesD", "agent_status": "idle"})
+            inbox_events.bus.publish("queue.updated", {"session_id": "sesB"})
+            inbox_events.publish_definitions_updated(definition_type="watch")
+            await asyncio.wait_for(drained(), 2)
+            assert scans == [[], [run.id]]
+
+            if recovery == "orphan":
+                # The Turn ended, but the worker died before writing its Run result.
+                with h.engine.begin() as conn:
+                    deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by="restart",
+                                                evidence_kind="restart")
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(
+                        started_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                    ))
+                swept = h.requests.sweep_stale_runs(owned_run_ids=set(), error_texts={"orphaned": "gone"},
+                                                    orphan_grace_seconds=120, queued_ttl_seconds=60)
+                assert [s.run_id for s in swept] == [run.id]
+            elif recovery == "turn_last":
+                h.requests.complete(run, ok=True)
+                await asyncio.wait_for(drained(), 2)
+                assert not _notices(h)
+                with h.engine.begin() as conn:
+                    deliveries.terminalize_turn(conn, turn, outcome="completed", settled_by="terminal_result",
+                                                evidence_kind="terminal_result")
+                inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+            elif recovery in ("outgoing", "bridge", "callback"):
+                # A pending return or outbound letter blocks the notice even
+                # though its Run belongs to another Session. Cancel before acceptance.
+                if recovery == "callback":
+                    pending = h.requests.enqueue_agent_run(
+                        message="Callback", session_id="sesA", session_policy="existing", agent_backend="vibey",
+                        source_kind="callback", parent_run_id=run.id, source_actor=run.id,
+                        metadata={"source_session_id": "sesB"},
+                    )
+                else:
+                    pending = _send(h, sender="sesB", recipient="sesC")
+                _finish(h, turn, [run])
+                inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+                await asyncio.wait_for(drained(), 2)
+                assert scans[-1] == [run.id] and len(scans) == 3 and not _notices(h)
+                if recovery == "bridge":
+                    # The JSON bridge keeps the public payload, not the local subclass.
+                    publish = inbox_events.bus.publish
+                    monkeypatch.setattr(inbox_events.bus, "publish", lambda event, data: publish(event, dict(data)))
+                h.requests.cancel_run(pending.id)
+            else:
+                _finish(h, turn, [run])  # A durable commit with no event at all.
+                await asyncio.wait_for(drained(), 2)
+                assert not _notices(h) and intervals == [30]
+                tick.set()
+            await asyncio.wait_for(drained(), 2)
+        # The first eligible scan must start the existing answer grace period,
+        # not the next tick. At the deadline the real worker posts exactly once.
+        assert not _notices(h)
+        now[0] += net.WAITS_SECONDS
+        tick.set()
+        await asyncio.wait_for(drained(), 2)
+        assert [n["parent_run_id"] for n in _notices(h)] == [run.id]
+        assert _pair(h)["state"] == "notified"
     finally:
         await supervisor.stop()
 
@@ -1830,7 +1978,7 @@ def test_busy_dispatch_page_does_not_reprobe_every_pair(harness):
 
 def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
-    queries = [candidate_query(limit=32, cursor="old"), *own_work_queries("sesB", NOW),
+    queries = [opened_by_message_query("sesB", "msg1"), candidate_query(limit=32, cursor="old"), *own_work_queries("sesB", NOW),
                *pending_return_queries("sesA", "sesB"),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),
@@ -2188,8 +2336,9 @@ async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(h
     assert len(_notices(h)) == (not settles)
 
 
-def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness):
+def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness, monkeypatch):
     """Scanning open pairs with shared recipients reuses prefetched joins and a single-snapshot cache."""
+    monkeypatch.setattr("core.handlers.delegation_safety_net.WAITS_SECONDS", 0)
     from sqlalchemy import event
     from storage.session_delegations import eligible_pair
 

@@ -14,10 +14,37 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 
 
 logger = logging.getLogger(__name__)
+
+DOWNLOAD_FAILURE_CAUSES = frozenset({"offline", "disk_full", "other"})
+DISK_FULL_ERRNOS = frozenset(
+    code for code in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if isinstance(code, int)
+)
+_OFFLINE_DOWNLOAD_KINDS = frozenset({"dns", "network", "timeout"})
+
+
+def classify_download_failure_cause(
+    download_error: Mapping[str, Any] | None = None,
+    *,
+    os_errno: int | None = None,
+) -> str | None:
+    """Return one closed-list cause word for a failed download, never a path, URL, or error text."""
+
+    if isinstance(os_errno, int) and os_errno in DISK_FULL_ERRNOS:
+        return "disk_full"
+    if not isinstance(download_error, Mapping):
+        return None
+    kind = download_error.get("kind")
+    if kind == "disk":
+        return "disk_full"
+    if kind in _OFFLINE_DOWNLOAD_KINDS:
+        return "offline"
+    if isinstance(kind, str) and kind:
+        return "other"
+    return None
 
 
 @dataclass(frozen=True)
@@ -40,6 +67,7 @@ RELEASE_MIRRORS = {
     "https://github.com/avibe-bot/avault/releases/download/": "https://dl.avibe.bot/avault/releases/",
     "https://github.com/tmux/tmux-builds/releases/download/": "https://dl.avibe.bot/tmux/releases/",
     "https://github.com/BurntSushi/ripgrep/releases/download/": "https://dl.avibe.bot/ripgrep/releases/",
+    "https://nodejs.org/dist/": "https://dl.avibe.bot/node/releases/",
     "https://github.com/cloudflare/cloudflared/releases/download/": "https://dl.avibe.bot/cloudflared/releases/",
 }
 # Index into download_sources() of the source that last completed a download.
@@ -112,7 +140,7 @@ def dependency_error_details(exc: BaseException, url: str, *, attempts: int = 1)
         error.update(kind="timeout", message="Connection timed out", retryable=True)
     elif isinstance(root, PermissionError):
         error.update(kind="permission", message="Permission denied while storing the dependency")
-    elif isinstance(root, OSError) and root.errno == errno.ENOSPC:
+    elif isinstance(root, OSError) and root.errno in DISK_FULL_ERRNOS:
         error.update(kind="disk", message="No space left while storing the dependency")
     elif isinstance(root, (ConnectionError, http.client.IncompleteRead, http.client.RemoteDisconnected)):
         error.update(kind="network", message=f"Network request failed ({type(root).__name__})", retryable=True)
@@ -163,7 +191,7 @@ def fetch_bytes(
 
 
 def download_sources(url: str) -> list[str]:
-    """Download order for a URL: the mirror, then GitHub, for mirrored release assets.
+    """Download order for a URL: the mirror, then upstream, for mirrored release assets.
 
     The mirror holds ``<tag>/<asset>`` only, so a URL with a query stays on its
     own host. The mirror URL substitutes the prefix alone, which keeps

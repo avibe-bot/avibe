@@ -36,7 +36,7 @@ test.describe('with a mouse', () => {
     await page.waitForTimeout(1_200);
     await page.mouse.up();
     await expect.poll(() => posted(page)).toEqual([
-      { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice' } },
+      { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice', client_message_id: expect.any(String) } },
     ]);
     // Recognition heard it in the Product Bot's own conversation: its last reply, and what the
     // user last said there.
@@ -104,7 +104,7 @@ test('a take the system interrupts keeps its words, and Send posts them to that 
   expect(await posted(page)).toEqual([]);
   await page.getByRole('button', { name: en.voice.send }).click();
   await expect.poll(() => posted(page)).toEqual([
-    { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice' } },
+    { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice', client_message_id: expect.any(String) } },
   ]);
 });
 
@@ -135,7 +135,7 @@ test.describe('with a finger', () => {
 
     await touch(page, at, 1_200);
     await expect.poll(() => posted(page)).toEqual([
-      { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice' } },
+      { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice', client_message_id: expect.any(String) } },
     ]);
     await expect(page.getByRole('status').filter({ hasText: 'Sent to Product' })).toBeVisible();
 

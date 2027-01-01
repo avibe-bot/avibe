@@ -119,6 +119,7 @@ vibe who ses3eqbd6mtfe        # 一个 Session 的全部字段
 vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Session 中按关键词查找（匹配任意词）
 vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
+vibe who qa@harbor --label Client --unlabel Friend   # 给联系人加一个标签、去掉另一个；伙伴（product）同样
 vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
 vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
 Waiting for `vibe agent run` reviewers on PR 4539
@@ -152,8 +153,11 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
-列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼和备注；`vibe who --q WORD`
-会在所有联系人里找。`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
+列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼、备注和标签；`vibe who --q WORD`
+会在所有联系人里找。`vibe who ADDRESS --label WORD` 给伙伴或联系人加上用户的一个标签（已有的，或最多
+16 个字符的新标签），`--unlabel WORD` 把它去掉；两者都可以重复。标签在「联系人」页给列表分组，只留在这台
+Avibe 上：这里的伙伴能看到，对方看不到。能改联系人称呼和备注的人可以改它的标签，能给伙伴改名的人可以改伙伴的标签。
+`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
 100 个字符），`vibe who remove ADDRESS` 撤回自己的提议。
 
 ### 由服务执行的变更
@@ -534,7 +538,7 @@ vibe doctor repair tmux --yes
 - runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器是否选中了不同的已安装版本（失败时列出两边的路径和版本；`stable-launchers` 会把它们都指向最新版本；两个安装同为最后激活时不做任何改动）
 - 正在运行的服务是否比最近一次激活的安装更旧（警告）
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，Avibe 仅在首次使用 Show Page 或显式运行 `vibe runtime prepare` 时将官方 Node.js 22.24.0 私有下载到 `runtime/node` 仅供 Show 使用，不修改 `PATH`，无需 `npm`，不支持 Ubuntu 18.04、CentOS 7 或 `musl`；压缩包与解压目录均附带 `LICENSE`，详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - avault 一次性的 macOS 钥匙串授权（警告；Doctor 从不代为授权，见 `vibe vault key authorize`）
 - `vibe doctor --deep` 还会在不下载正文的情况下探测缺失依赖的精确地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试
@@ -625,7 +629,7 @@ Vault 页面、「设置 → 依赖」和 `vibe doctor` 都会提示。你可以
 vibe remote login
 ```
 
-在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。
+在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。在已经绑定的电脑上运行 `vibe remote login`，它会问要不要重新登录：答 `y`，这台电脑就重新登录，还是同一个 Avibe，它旧的登录凭证作废，手机和浏览器也要重新登录一次；直接按回车什么都不变。
 
 在 Organization 的保守发布版本中，远程工作台仍可用于 Organization 管理，以及按权限
 查看 Project、Session、消息和历史记录。Agent 对话与运行控制、Harness 定义修改与自主执行、
@@ -666,6 +670,14 @@ vibe remote rebind
 ```
 
 它会显示这台电脑绑定的是哪个 Avibe、绑定处于什么状态。继续绑定同一个 Avibe 要在浏览器里完成：用浏览器打开这台电脑本机地址上的 Avibe，进入「设备」页；命令会说明做法，包括没有浏览器的服务器如何用 SSH 端口转发。命令本身提供的是「作为一台新电脑重新绑定」：先列出会失去和会保留的东西，要求输入 `yes`，在 avibe.bot 上删除这台电脑的 Avibe（名字为拥有它的账号保留 30 天），然后给出一个链接，等你在 avibe.bot 上确认，再请你在终端里确认它显示的账号和地址。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 出现 `Binding:` 一行时，指的就是这条命令。命令的提示是英文。
+
+打开了「新设备需要我确认」（「设置 › 设备」），手边又没有已确认的设备时，可以在运行 Avibe 的电脑上确认：有屏幕就打开 Avibe，点「是我」；没有屏幕，就在它的终端里手动运行（SSH 登录也可以）：
+
+```bash
+vibe remote allow
+```
+
+它逐台列出在等的设备，写明账号、时间和来自哪里，由你输入 `yes` 或 `no`。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 会说有几台在等。命令的提示是英文。
 
 ### `vibe screenshot`
 
@@ -722,6 +734,7 @@ vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的�
 vibe runs list                         # 在 Avibe Agent shell 内查看调用方 Session 的 run
 vibe runs list --global --definition-id <task-or-watch-id>   # 跨每次运行各自的 Session 查看全部触发
 vibe runs show run_abc123
+vibe runs show main/57                 # 用 `vibe send` 打印的地址查看这条消息的 Run
 vibe runs show run_abc123 --brief      # 只看状态、时间、错误和回调字段
 vibe runs show                         # 在 Avibe Agent shell 内查看调用方 Run
 ```
@@ -732,8 +745,9 @@ vibe runs show                         # 在 Avibe Agent shell 内查看调用�
 时间、`error`、回调字段、发给 Agent 的文本 `message`、回复 `result_text`，以及 Run
 在哪里运行、从哪里来（Agent、Session、`source_kind`、`source_session_id`、
 `parent_run_id`）。最终回复之外送达的回复文本（例如回合中途发出的消息）在
-`other_outputs`；投递记账、turn 与进程 id，以及其他字段的副本都不输出。`--brief`
-只输出与 `vibe runs list` 相同的精简行，用于查看状态。
+`other_outputs`；投递记账、turn 与进程 id，以及其他字段的副本都不输出。同一回合里还有
+用户的消息时不输出回复：`result_withheld_reason` 为 `person_input`，尚不能确定时为
+`unknown`，没有隐藏时为 `null`。`--brief` 只输出与 `vibe runs list` 相同的精简行，用于查看状态。
 
 ### `vibe model-requests`
 
@@ -830,7 +844,7 @@ MSG_END
 vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
-vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send sesr3l8q5w2n7 --ask --text-file brief.md
 vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
@@ -847,11 +861,14 @@ MSG_END
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
   Session id 优先于同名伙伴 handle。对于已开启邮箱的伙伴，`qa@harbor`（或
   `qa@harbor/50433` 回复该信件）可向别的 Avibe 上的伙伴寄出加密信件；寄信不使用非 `now`
-  的 `--when` 与 `--no-reply`。
+  的 `--when` 与 `--ask`。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
   Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
-- `--no-reply` 标记通知类消息：不需要回复。
+- `--ask` 表示你要一个回答。对方的输入里会写明 `write back when done`；它闲了半小时还没回答，会
+  提醒你一次（见 `vibe agent run`）。不加就什么都不欠，也不会特别说明。不能和 `--when later`
+  一起用：那样的消息一直没人读，没回答也没法提醒你。`--no-reply` 说的是本来就
+  这样的事，仍可使用；只有不在任何 Session 里的脚本还用它说明自己不等最后的回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
   `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
@@ -956,7 +973,7 @@ vibe inbox read product/50414
   50 封；被拉黑的联系人的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
-  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
+  抬头包含 `, answers your NUMBER`，带 `--ask` 的消息包含 `, write back when done`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。对于有信件的伙伴，收到的信件会
   并入同一列表（被拉黑联系人的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
@@ -972,13 +989,14 @@ vibe outbox --all
 vibe outbox product --q 'report'
 ```
 
-- 默认 `vibe outbox [ADDRESS]` 显示等待中的消息，以及最近 7 天内投递失败（`not delivered`）
+- 默认 `vibe outbox [ADDRESS]` 显示等待中的消息和还在路上的信，以及最近 7 天内投递失败（`not delivered`）
   和结果不明确（`not certain`）的消息。`--all` 列出最近 30 天的全部已发消息（状态包括
-  `waiting`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
+  `waiting`、`on its way`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
   `--q WORDS` 在最近 30 天发出的消息中查找包含任意词的消息，不加 `--all` 同样生效。所有列表最多
   显示最新 50 行，超出时在末行提示未显示的条数。
 - 撤回消息请用 [`vibe send --withdraw`](#vibe-send)。对于有信件的伙伴，发出的信件也在同一列表中
-  （`not delivered` 与 `not certain` 下方会缩进显示原因）。
+  （`not delivered` 与 `not certain` 下方会缩进显示原因）。信还没离开时是 `waiting`；到了 avibe.bot、
+  对方的 Avibe 还没收到时是 `on its way`。
 
 ### `vibe agent run`
 
@@ -1025,16 +1043,16 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe send` 写给发送方。它的最后回复不会被带回；任何 Run 的已存储结果都可以用
 `vibe runs show` 读取。没能启动、失败、取消或中断的 Run 会立即通知调用方 Session。
 
-欠着你一个回答、又什么都不再做的 Session，会向你点名一次：
+欠着你一个回答、半小时里又什么都没再做的 Session，会向你点名一次：
 
 ```text
 [Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
 ```
 
-「欠着」是指：你的消息开了一件新事并且要回答，它已经收下，之后没有给你写过任何话。只要它
-还有轮次、排队的输入、用户还没给的批准，它自己的消息还在等别人回答，或者有收下你的消息之后
+「欠着」是指：你用 `vibe agent run` 请来了它，或者用 `--ask` 写给它，它已经收下，之后没有给你写过任何话。
+半小时从它第一次闲下来算起，Avibe 重启后重新算。只要它还有轮次、排队的输入、用户还没给的批准，它自己的消息还在等别人回答，或者有收下你的消息之后
 才建的后台工作、Watch 或一次性 Task，就不算闲着。周期性的 Task 和更早的 Watch 不算。三个或更多 Session
-围成一圈、只在等下一个时，每一个都算闲着。本身就是回答的消息不开新事。
+围成一圈、只在等下一个时，每一个都算闲着。
 
 下面这些是旧写法：
 

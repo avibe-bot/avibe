@@ -517,7 +517,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const firstLetters = rawFirstLetters ?? EMPTY_FIRST_LETTERS;
   const countsKnown = unreadLoaded ?? feedStatus === 'loaded';
   // Warm the conversations the reader is most likely to open next.
-  useChatPrefetch(inboxSessions, !loading);
+  useChatPrefetch(inboxSessions, !loading, unreadBySession);
 
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
   // unread, Unread stays open and says so. A visit opens on Unread, also one that comes to /inbox
@@ -672,8 +672,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
   // Rows from the device's snapshot can stand here before the counts, and the counts before the
   // rows they count: "all caught up" is said only when both have answered and agree.
+  // When an unread conversation lies beyond the currently loaded page (`hasMore` is true),
+  // keep the list/Load-more view reachable even when `feedStatus` is `failed` (offline paging).
   const nothingKnown = (inboxSessions.length === 0 && firstLetters.length === 0)
-    || (activeFilter === 'unread' && visibleItems.length === 0 && (!countsKnown || unreadSessions > 0));
+    || (activeFilter === 'unread' && visibleItems.length === 0 && !hasMore && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);

@@ -451,9 +451,10 @@ def browser_session_is_revoked(
 
 def _session_revoked(conn, session_id, now, binding, subject, auth_time, *, strict):
     """Whether this session is over. Only one in this instance's own register ever began."""
+    from storage.device_guard import holds
     from storage.device_registry import fenced, registered
 
-    if not registered(conn, binding, subject, session_id, now):
+    if not registered(conn, binding, subject, session_id, now) or not holds(conn, session_id):
         return True
     raw = conn.scalar(select(state_meta.c.value_json).where(
         state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + session_id

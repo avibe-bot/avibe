@@ -1,13 +1,17 @@
 // The Live Activity states the I5 frames draw (ui/design: ios/live-activity/*), in the frame's language.
+import { BotAvatar } from '@/components/ui/bot-avatar';
+
 import { useDraft } from '../../kit/draft';
 import { IslandCompact, IslandExpanded, IslandMinimal, LiveActivityCard, type TurnActivity } from '../../kit/live-activity';
 
 /** The states in the frame's language (kit copy is draft copy, written inline in both). */
 function useActivities() {
   const t = useDraft();
-  const agent = t('首席安全官', 'Security Lead');
-  const title = t('本周新增依赖的高危漏洞审计', 'Audit new dependencies for high-severity CVEs');
-  const base = { agent, title };
+  // A temporary Agent's conversation: its Agent name, status, and clock (no chat title on Lock Screen).
+  const agent = 'vibey';
+  const base = { agent };
+  // A partner's conversation, its main chat or one of its topics: the partner alone.
+  const partner = { agent: t('产品经理', 'Product Manager'), elapsed: '', partner: true };
   return {
     working: { ...base, phase: 'working', elapsed: '42:10' },
     needsYou: { ...base, phase: 'needsYou', elapsed: '43:02' },
@@ -15,7 +19,16 @@ function useActivities() {
     failed: { ...base, phase: 'failed', elapsed: '', took: t('10 分钟', '10 min') },
     stopped: { ...base, phase: 'stopped', elapsed: '', took: t('12 分钟', '12 min') },
     stale: { ...base, phase: 'working', elapsed: '42:10', staleSince: '9:31' },
-    botSession: { phase: 'working', agent, elapsed: '42:10' },
+    partnerWorking: { ...partner, phase: 'working', bare: true },
+    partnerNeedsYou: { ...partner, phase: 'needsYou' },
+    partnerInterrupted: { ...partner, phase: 'failed' },
+    partnerStopped: { ...partner, phase: 'stopped' },
+    partnerStale: { ...partner, phase: 'working', staleSince: '17:20' },
+    // The partner's own picture in the mark's place, its name, and the state alone (shown 2026-12-31).
+    partnerFaceWorking: {
+      agent: t('歪比', 'Vibey'), elapsed: '', partner: true, phase: 'working', bare: true,
+      face: (size: number) => <BotAvatar avatar={{ kind: 'mascot' }} name="Vibey" size={size} />,
+    },
   } satisfies Record<string, TurnActivity>;
 }
 export type StateName = keyof ReturnType<typeof useActivities>;

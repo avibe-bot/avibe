@@ -488,9 +488,10 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
-    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`).
-    asked_by_send = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")}
-    assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_send <= set(OPERATIONS.values())
+    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`),
+    # and `vibe who ADDRESS` (`--label`, `--unlabel`).
+    asked_by_option = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")} | {("who", "label")}
+    assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_option <= set(OPERATIONS.values())
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
     assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}
@@ -751,8 +752,10 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["session", "list"], ("session", "list"), True),
         ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
-        ("viewer", ["who"], ("who",), True),
-        ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
+        ("viewer", ["who"], ("who",), False),
+        ("viewer", ["who", "--all"], ("who",), False),
+        ("member", ["who"], ("who",), True),
+        ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), False),
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
         ("member", ["who", "set", "--clear"], ("who", "set"), True),

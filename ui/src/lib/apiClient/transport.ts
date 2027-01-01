@@ -37,11 +37,13 @@ export type ApiShowToast = (
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string | null;
-  constructor(message: string, status: number, code: string | null) {
+  readonly body: Record<string, unknown> | null;
+  constructor(message: string, status: number, code: string | null, body: Record<string, unknown> | null = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.body = body;
   }
 }
 
@@ -197,9 +199,13 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   ): Promise<never> => {
     let errorMessage = `Request failed: ${path} (${res.status})`;
     let errorCode: string | null = null;
+    let errorBody: Record<string, unknown> | null = null;
 
     try {
       const data = await res.json();
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        errorBody = data as Record<string, unknown>;
+      }
       const localized = parseServerLocalizedRejection(data);
       if (localized) {
         errorCode = localized.code;
@@ -256,7 +262,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       convergeSessionArchived(archivedSessionId);
     }
 
-    throw new ApiError(errorMessage, res.status, errorCode);
+    throw new ApiError(errorMessage, res.status, errorCode, errorBody);
   };
 
   const getJson = async <T = ApiJsonPayload>(
@@ -296,8 +302,12 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       if (opts?.handleError === false) {
         let errorMessage = `Request failed: ${path} (${res.status})`;
         let errorCode: string | null = null;
+        let errorBody: Record<string, unknown> | null = null;
         try {
           const data = await res.json();
+          if (data && typeof data === 'object' && !Array.isArray(data)) {
+            errorBody = data as Record<string, unknown>;
+          }
           const parsed = selectApiErrorFields(data, errorMessage);
           if (parsed) {
             errorCode = parsed.code;
@@ -306,7 +316,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
         } catch {
           errorMessage = `${path}: ${res.statusText || 'Unknown error'} (${res.status})`;
         }
-        throw new ApiError(errorMessage, res.status, errorCode);
+        throw new ApiError(errorMessage, res.status, errorCode, errorBody);
       }
       await handleApiError(res, path, { expectedCodes: ['not_found'] });
     }

@@ -318,6 +318,7 @@ def test_ra_tq_032_remote_status_keeps_page_fields_and_drops_host_internals(monk
         "running": True,
         "pid": 4711,
         "pid_state": "cloudflared",
+        "connector_presence": "running",
         "binary_found": True,
         "binary_path": "/usr/local/bin/cloudflared",
         "binary_version": "2024.1.0",
@@ -374,6 +375,7 @@ def test_ra_tq_032_remote_status_keeps_page_fields_and_drops_host_internals(monk
     assert remote_body["network_path"] == full_payload["network_path"]
     assert remote_body["settings"] == full_payload["settings"]
     assert remote_body["pid_state"] == "cloudflared"
+    assert remote_body["connector_presence"] == "running"
 
     assert local_response.status_code == 200
     assert local_response.get_json() == {**full_payload, "pending_pairing": None}
@@ -2984,6 +2986,48 @@ def test_cloudflared_pid_detection_rejects_non_cloudflared_paths(monkeypatch) ->
     assert remote_access._cloudflared_pid_state(fake_pid(123)) == "other"
 
 
+@pytest.mark.parametrize('case', ['empty', 'whitespace', 'malformed', 'unreadable', 'unlocked', 'unknown', 'active'])
+def test_ra_tq_034_stop_only_discards_a_confirmed_invalid_connector_pid(monkeypatch, tmp_path, case):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    config = _config()
+    path = remote_access._pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pid = fake_pid(42)
+    contents = {'whitespace': ' \n', 'malformed': 'not a pid', 'unknown': str(pid), 'unreadable': str(pid)}.get(case, '')
+    path.write_text(contents, encoding='utf-8')
+    monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('no identified process to signal'))
+    monkeypatch.setattr(runtime, 'pid_alive', lambda value: value == pid)
+    monkeypatch.setattr(runtime, 'get_process_command', lambda value: 'cloudflared tunnel run' if case == 'active' else None)
+    monkeypatch.setattr(remote_access, 'pid_belongs_to_another_home', lambda value: False)
+    if case == 'unlocked':
+        remote_access._connector_lifecycle_lock_path().mkdir()
+    elif case == 'unreadable':
+        read = type(path).read_text
+
+        def deny_marker(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), 'read_text', deny_marker)
+    elif case == 'active':
+        runtime.write_json(remote_access._state_path(), {'pid': pid, 'active': {'pid': pid}})
+
+    assert remote_access.status(config)['connector_presence'] == 'unknown'
+    assert path.read_bytes() == contents.encode()
+    result = remote_access.stop(config)
+    assert result['ok'] is (case != 'unknown')
+    assert result['stopped'] is False
+    if case in {'unreadable', 'unlocked', 'unknown'}:
+        assert path.read_bytes() == contents.encode()
+        expected = 'unknown'
+    else:
+        assert not path.exists()
+        expected = 'running' if case == 'active' else 'stopped'
+    assert result['connector_presence'] == remote_access.status(config)['connector_presence'] == expected
+
+
 def test_stop_preserves_pid_file_when_process_stop_fails(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     pid = fake_pid(123)
@@ -3046,8 +3090,71 @@ def test_status_preserves_pid_file_when_process_command_is_unknown(monkeypatch, 
     assert result["running"] is False
     assert result["pid"] == pid
     assert result["pid_state"] == "unknown"
+    assert result["connector_presence"] == "unknown"
     assert remote_access._pid_path().read_text(encoding="utf-8") == str(pid)
     assert remote_access._state_path().exists()
+
+
+@pytest.mark.parametrize('slot', ['candidate', 'draining'])
+@pytest.mark.parametrize(('command', 'expected'), [
+    ('cloudflared tunnel run', 'running'), (None, 'unknown'), ('unrelated', 'stopped'),
+])
+def test_connector_presence_when_active_exits_during_handover(monkeypatch, tmp_path, slot, command, expected):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    active, second = fake_pid(41), fake_pid(42)
+    remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
+    remote_access._pid_path().write_text(str(active))
+    runtime.write_json(remote_access._state_path(), {'pid': active, 'active': {'pid': active}, slot: {'pid': second}})
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: pid == second)
+    monkeypatch.setattr(runtime, 'get_process_command', lambda pid: command)
+    monkeypatch.setattr(remote_access, 'pid_belongs_to_another_home', lambda pid: False)
+    monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('status must not stop a connector'))
+
+    result = remote_access.status(_config())
+    assert (result['running'], result['pid'], result['pid_state']) == (False, None, 'dead')
+    assert result.get('connector_presence') == expected
+
+
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('absent', 'stopped'), ('active', 'running'), ('legacy', 'running'), ('pid_only', 'running'),
+    ('bad_pid', 'unknown'), ('bad_slot', 'unknown'), ('bad_json', 'unknown'), ('publishing', 'unknown'),
+    ('unreadable', 'unknown'), ('unknown_and_running', 'running'), ('exited', 'stopped'),
+])
+def test_connector_presence_requires_a_known_stop(monkeypatch, tmp_path, case, expected):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
+    pid = fake_pid(42)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda candidate: candidate == pid)
+    monkeypatch.setattr(runtime, 'get_process_command', lambda candidate: 'cloudflared tunnel run')
+    monkeypatch.setattr(remote_access, 'pid_belongs_to_another_home', lambda candidate: False)
+    if case == 'active':
+        remote_access._pid_path().write_text(str(pid))
+    elif case == 'legacy':
+        runtime.write_json(remote_access._state_path(), {'pid': pid})
+    elif case == 'pid_only':
+        remote_access._candidate_pid_path().write_text(str(pid))
+    elif case == 'bad_pid':
+        remote_access._candidate_pid_path().write_text('not a number')
+    elif case == 'bad_slot':
+        runtime.write_json(remote_access._state_path(), {'candidate': {'pid': True}})
+    elif case == 'bad_json':
+        remote_access._state_path().write_text('{')
+    elif case == 'unreadable':
+        remote_access._state_path().mkdir()
+    elif case == 'unknown_and_running':
+        remote_access._pid_path().write_text(str(fake_pid(41)))
+        monkeypatch.setattr(runtime, 'pid_alive', lambda candidate: candidate in (fake_pid(41), pid))
+        monkeypatch.setattr(runtime, 'get_process_command', lambda candidate: 'cloudflared tunnel run' if candidate == pid else None)
+        runtime.write_json(remote_access._state_path(), {'candidate': {'pid': pid}})
+    elif case == 'exited':
+        runtime.write_json(remote_access._state_path(), {'draining': {'pid': fake_pid(43)}})
+    elif case == 'publishing':
+        def busy(*, timeout, required):
+            assert timeout == 0 and required
+            raise remote_access._ConnectorLifecycleBusy
+        monkeypatch.setattr(remote_access, '_connector_lifecycle', busy)
+
+    assert remote_access.status(_config()).get('connector_presence') == expected
 
 
 def test_ra_tq_025_status_computes_network_path_only_for_local_api(monkeypatch, tmp_path) -> None:

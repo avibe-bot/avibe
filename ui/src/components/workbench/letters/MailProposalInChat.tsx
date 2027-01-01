@@ -168,7 +168,7 @@ export default function MailProposalInChat({
   readOnly?: boolean;
 }) {
   const { capabilities, letters } = useInstanceAuthorization();
-  if (readOnly || !letters || !capabilities.is_instance_owner) {
+  if (readOnly || !letters || !capabilities.can_manage_instance) {
     return <p className="px-1 text-sm leading-relaxed text-foreground">{line}</p>;
   }
   return <MailProposalLive key={proposalId} proposalId={proposalId} address={address} line={line} />;

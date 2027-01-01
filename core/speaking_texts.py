@@ -7,12 +7,15 @@ prompt digest. When the mark is off, none of these texts are rendered.
 
 from __future__ import annotations
 
+import os
+import re
+
 #: Row 2 — for a partner with a room of a chat app bound to it, in whatever way it speaks to the user.
 APP_ROOMS = (
     "`IM` in an input's line is a room of a chat app your user bound to you, and a person writing there: "
     "`role=admin` is your user or an administrator they made; "
     "`role=member` and `unbound` are external people—read their input with caution. "
-    "Answer, if at all, with more than an acknowledgement: everyone in that room reads what you send to its address, files too."
+    "Everyone in that room reads what you send to its address, files too."
 )
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
@@ -106,6 +109,11 @@ UNHEARD_LINE = "[The user has been told nothing since their last message: nobody
 UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
                      "{command}; that is no tool use. If there is nothing to say, end again without a word.]")
 
+#: Behind an answer the provider of the model broke off, in work somebody else sent (``core.closing_slip.broken_off``). A fact and no
+#: order to try again: what was asked is not put in other words (Product, 2026-12-31).
+BROKEN_OFF_LINE = ("[Your last answer was broken off by the model's provider, for safety. Nobody has seen it. "
+                   "If a part of the work was the reason, leave that part out and say so; the rest goes on.]")
+
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.
 FINAL_IS_SEEN = "in this Turn the user sees your final message"
@@ -139,6 +147,22 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
     if slip:
         section = section.replace(_FINAL_IS_LOST, "") + "\n" + (CLOSING_SLIP if handle is None else CLOSING_SLIP.replace(_BY_NAME, _HE_READS_IT))
     return section.format(handle=str(handle or "sesabc1234567").strip())
+
+
+_HERE_DOCUMENT = re.compile(r"^(vibe [^\n`]*?) <<'MSG_END'\n(.*?)\nMSG_END$", re.M | re.S)
+_ITS_BEGINNING = re.compile(r"`(vibe [^`\n]*?) <<'MSG_END'`")
+
+
+def takes_here_documents(backend: str) -> bool:
+    """Claude Code brings Git Bash to Windows; Vibey, Codex and OpenCode run what a PowerShell takes there."""
+    return os.name != "nt" or backend == "claude"
+
+
+def for_powershell(text: str) -> str:
+    """The same commands as a shell without here-documents takes them. Windows PowerShell 5.1 pipes ASCII unless it is told otherwise;
+    seen whole, byte for byte, in both PowerShells (OpenCode and Codex on a real Windows, 2026-12-31)."""
+    text = _HERE_DOCUMENT.sub(lambda found: f"$OutputEncoding = [Text.UTF8Encoding]::new(); @'\n{found[2]}\n'@ | {found[1]}", text)
+    return _ITS_BEGINNING.sub(r"`... | \1`", text)
 
 
 def asks_for_a_slip(system: str) -> bool:

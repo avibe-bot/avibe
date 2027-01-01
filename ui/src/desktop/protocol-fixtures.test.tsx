@@ -167,7 +167,7 @@ it('shows the current shared instance once, followed by native-ordered other ins
 
 // The old full-page transition and bottom error never kept the selected row visible.
 // Exercise AccountApp + the real bridge hook with a deferred native reply.
-it('keeps opening, failure and retry on the selected instance without replacing the list', async () => {
+it.each([['instance_upgrade_required', 'upgrade'], ['new_device_waits', 'newDevice']] as const)('keeps opening, failure and retry on the selected instance without replacing the list (%s)', async (code, said) => {
   let finish!: (value: unknown) => void;
   let pendingRequest!: DesktopClientRequest;
   const invoke = mount(states.signed_in, (request) => {
@@ -184,8 +184,8 @@ it('keeps opening, failure and retry on the selected instance without replacing 
   expect(within(row as HTMLElement).getByText('Opening…')).toBeTruthy();
   expect(document.querySelector('[data-instance-mask]')).toBeTruthy();
   for (const button of document.querySelectorAll('[data-instance-list] button')) expect((button as HTMLButtonElement).disabled).toBe(true);
-  await act(async () => finish({ ...replies.success, request_id: pendingRequest.request_id, ok: false, error: { code: 'instance_upgrade_required' } }));
-  expect(within(row as HTMLElement).getByRole('alert').textContent).toContain(en.desktopAccount.errors.upgrade);
+  await act(async () => finish({ ...replies.success, request_id: pendingRequest.request_id, ok: false, error: { code } }));
+  expect(within(row as HTMLElement).getByRole('alert').textContent).toContain(en.desktopAccount.errors[said]);
   expect(document.querySelector('[data-instance-mask]')).toBeNull();
   fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Retry' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));

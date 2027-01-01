@@ -398,6 +398,7 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
     owner.recover()
     assert owner.ensure_running() and supervisor.running["asset_release_tag"] == OLD_ENGINE
+    assert owner.older_engine_serves
     owner.restart_running()  # A changed setting restarts it as itself.
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.package_transition_required()
     with pytest.raises(JournalError):
@@ -407,12 +408,30 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     _the_net_is_back(away)
     owner.activate(owner.stage_package_baseline(), reason="package")
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
-    assert owner.predecessor is None and not owner.package_transition_required()
+    assert owner.predecessor is None and not owner.package_transition_required() and not owner.older_engine_serves
     supervisor.running = None
     owner.recover()
     assert owner.predecessor is None
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
+
+
+def test_the_way_back_after_a_withdrawal_is_an_older_engine_too(tmp_path, monkeypatch):
+    """It is not the engine of the Avibe before, and lacks the same things."""
+    from tests.engine_channel_support import release_entry, signed, tombstone
+
+    owner, supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    owner.ensure_running()
+    back, signer, manifest, _envelope = signed_candidate(owner, tmp_path)
+    withdrawn = signed(signer, sequence=2, releases=[release_entry(manifest)], revoked=[tombstone(OLD_ENGINE, back.asset_release_tag)])
+    owner.channel._fetch = lambda: withdrawn
+    assert owner.channel.refresh().state == "accepted"
+    packaged = fixture_manifest(tmp_path / "packaged", version="v8.0.70")
+    monkeypatch.setattr(owner.manager, "bundled_manifest_bytes", lambda: packaged)
+    assert not owner.is_older("model-hub-engine-v8.0.70-2") and not owner.is_older("model-hub-engine-v8.0.71-1")
+    owner.activate(back, reason="withdrawal")
+    assert supervisor.running["asset_release_tag"] == back.asset_release_tag
+    assert owner.predecessor is None and owner.older_engine_serves
 
 
 def test_a_second_start_without_a_net_and_the_way_back_find_the_same_engine(tmp_path, monkeypatch):
@@ -1710,3 +1729,58 @@ def test_recover_lifecycle_reopens_routine_admission_after_transient_avault_unav
         assert adapter._engine_admission.reason == "engine_withdrawn"
 
     asyncio.run(exercise())
+
+
+@pytest.mark.asyncio
+async def test_a_key_is_taken_while_the_first_engine_is_still_being_fetched(tmp_path, monkeypatch):
+    """The setup promises it: nobody waits for 54 MB to add a provider (#7239)."""
+    import asyncio
+
+    from aiohttp import web
+
+    from core import managed_runtime
+    from tests.test_model_hub_l3 import _service
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+    from vibe.model_hub_runtime.state import EngineStateStore
+    from vibe.model_hub_runtime.supervisor import EngineSupervisor
+
+    async def relay(request):
+        await request.read()
+        if request.path.endswith("/models"):
+            return web.json_response({"data": [{"id": "claude-opus-5-6", "type": "model", "display_name": "Opus"}], "has_more": False})
+        return web.json_response({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hi"}], "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+
+    fetching, let_go = threading.Event(), threading.Event()
+
+    def stands_still(*_args, **_kwargs):
+        fetching.set()
+        let_go.wait(30)
+        raise OSError("the line is cut")
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", stands_still)
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", relay)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    store = EngineStateStore(tmp_path / "state")
+    supervisor = EngineSupervisor(installer=EngineRuntimeManager(runtime_dir=tmp_path / "runtime"), state_store=store)
+    service = _service(tmp_path, sources=[])
+    service.adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    demand = asyncio.create_task(service._prepare_engine_for_demand(wait_for_resume=False))
+    try:
+        assert await asyncio.to_thread(fetching.wait, 20)
+        made = await asyncio.wait_for(service.create_source({
+            "kind": "api_key", "vendor": "custom", "protocol": "anthropic", "key": "inert-key-1234567890",
+            "base_url": f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}", "display_name": "Relay",
+        }), timeout=10)
+        assert made["source"]["models"] and not demand.done()
+    finally:
+        let_go.set()
+        await asyncio.gather(demand, return_exceptions=True)
+        await runner.cleanup()

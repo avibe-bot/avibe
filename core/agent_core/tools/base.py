@@ -123,6 +123,10 @@ class JobHost(Protocol):
         """Terminate the job's process tree, recording ``reason`` unless a stop reason was already recorded."""
         ...
 
+    def never_began(self, job_id: str) -> bool:
+        """Whether it is known that the shell could not be started: nothing of the command ran."""
+        ...
+
     def stop_reason(self, job_id: str) -> Optional[str]:
         """Why the job was stopped (``timeout``, ``aborted``, ``wrapper_error``, ``killed``), or ``None``.
 

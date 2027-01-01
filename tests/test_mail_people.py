@@ -283,8 +283,12 @@ def test_a_partner_finds_whom_its_user_means(homes, post, monkeypatch):  # noqa:
     monkeypatch.setattr(mail_box, "PEOPLE_SHOWN", 1)
     assert (len(read()["people"]), read()["people_more"]) == (1, 1) and read(["李工"])["people"] and "people_more" not in read(["李工"])
     assert "  and 1 more; `vibe who --q WORD`" in _people_section(read())
-    with invocation_authority(AuthorizationContext(is_remote=True, instance_role="member", instance_id="Two", subject="somebody")):
-        assert read() is None and read(["李工"]) is None  # Whoever acts for somebody else reads nothing of his Contacts.
+    with invocation_authority(AuthorizationContext(is_remote=True, instance_role="member", instance_id="Two", subject="somebody", instance_access_source="email")):
+        assert read() is not None and read(["李工"]) is not None
+    with invocation_authority(AuthorizationContext(is_remote=True, instance_role="viewer", instance_id="Two", subject="somebody", instance_access_source="email")):
+        assert read() is None and read(["李工"]) is None  # A viewer reads nothing of Contacts.
+    with invocation_authority(AuthorizationContext(is_remote=True, instance_role="owner", instance_id="Two", subject="support", instance_access_source="organization_group")):
+        assert read() is None and read(["李工"]) is None  # A delegated owner reads nothing of Contacts.
 
 
 def test_what_somebody_calls_himself_cannot_go_on_as_the_users_words():

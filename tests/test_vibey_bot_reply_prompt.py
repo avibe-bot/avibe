@@ -38,7 +38,7 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
 
 def test_bot_room_rule_wording():
     assert "a person writing there" in prompt.APP_ROOMS and "read their input with caution" in prompt.APP_ROOMS
-    assert "everyone in that room reads" in prompt.APP_ROOMS
+    assert "Everyone in that room reads" in prompt.APP_ROOMS
     assert prompt.APP_ROOMS in prompt.ROOMS_FINAL_RULE and "<silent>reason</silent>" in prompt.ROOMS_FINAL_RULE
     assert len(prompt.APP_ROOMS) < 379 and len(prompt.ROOMS_FINAL_RULE) < 693  # What ``reply`` needed for the same.
 

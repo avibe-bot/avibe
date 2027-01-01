@@ -384,7 +384,7 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
     });
     let private = Arc::new(Private::default());
     let view = Arc::new(View::default());
-    let client = Arc::new(Coordinator::new(
+    let client = Coordinator::new(
         state,
         record,
         store.clone(),
@@ -392,7 +392,11 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
         private.clone(),
         Arc::new(NoPasskeys),
         view.clone(),
-    ));
+    )
+    .with_device(Arc::new(|id, origin| {
+        Some(format!("this-app-for-{id}-at-{}", origin.host_str()?))
+    }));
+    let client = Arc::new(client);
     Fixture {
         client,
         http,
@@ -3935,6 +3939,69 @@ async fn opening_an_instance_again_in_one_run_goes_on_with_its_sign_in() {
     assert!(f.http.replies.lock().unwrap().is_empty());
 }
 
+/// The app saves nothing of an instance's sign-in, so it names itself to each
+/// instance at every new one. Where new devices are confirmed first, the
+/// instance gives no session until somebody did: that is said, and opening it
+/// again is the same device asking.
+#[tokio::test]
+async fn an_instance_that_has_new_devices_confirmed_knows_the_app_when_it_comes_again() {
+    let f = fixture(vec![]);
+    let session = catalog("account-a", &["one"]);
+    sign_in(&f, session.clone()).await;
+    let from = f.http.calls.lock().unwrap().len();
+    let mut waits = response(302, json!({}), None);
+    waits
+        .headers
+        .insert(LOCATION, "/new-device/wait?next=%2F".parse().unwrap());
+    let mut asked = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    asked.truncate(3);
+    asked.push(("/auth/callback", Reply::Ready(waits)));
+    f.http.replies.lock().unwrap().extend(asked);
+    let reply = select(&f, "one").await;
+    assert_eq!(reply.error.unwrap().code, "new_device_waits");
+    assert!(reply.state.connection.committed.is_local());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let (calls, cookies) = since(&f, from);
+    let named: Vec<_> = calls
+        .iter()
+        .zip(&cookies)
+        .filter(|(path, _)| matches!(path.as_str(), "/auth/login" | "/auth/callback"))
+        .map(|(_, sent)| sent.contains("__Host-vibe_oauth_device=this-app-for-one-at-one.avibe.bot"))
+        .collect();
+    assert_eq!(named, [true; 4], "{cookies:?}");
+
+    // avibe.bot lists the same instance at another address: what its own
+    // address knows this app by does not go there.
+    let from = f.http.calls.lock().unwrap().len();
+    let mut elsewhere = session.clone();
+    elsewhere["instances"][0]["host"] = json!("other.avibe.bot");
+    elsewhere["instances"][0]["url"] = json!("https://other.avibe.bot");
+    f.http.replies.lock().unwrap().extend(selection_at(
+        &elsewhere,
+        "other",
+        Reply::Ready(ready("account-a", "one")),
+    ));
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let (_, cookies) = since(&f, from);
+    assert!(
+        cookies
+            .iter()
+            .any(|sent| sent.contains("this-app-for-one-at-other.avibe.bot")),
+        "{cookies:?}"
+    );
+    assert!(
+        !cookies.iter().any(|sent| sent.contains("at-one.avibe.bot")),
+        "{cookies:?}"
+    );
+}
+
 /// A kept sign-in the instance no longer takes as this account's there (it
 /// expired or was signed out, the instance was bound again, or it answers for
 /// another account or instance) is let go, and the opening signs in anew;
@@ -5021,4 +5088,171 @@ async fn show_intent_prepare_show_retries_retirement_and_clean_settle_clears_ret
         f.client.prepare_show().await.err().unwrap().code,
         "entry_operation_interrupted"
     );
+}
+
+#[tokio::test]
+async fn startup_account_restoring_flag_is_additive_and_always_ends() {
+    // 1. Truly signed out at launch: `restoring` is false and omitted from both state and projection.
+    let signed_out = fixture(vec![]);
+    assert!(!signed_out.client.state().account.restoring);
+    assert!(signed_out.client.state().runtime_projection()["account"]
+        .get("restoring")
+        .is_none());
+    assert!(serde_json::to_value(signed_out.client.state()).unwrap()["account"]
+        .get("restoring")
+        .is_none());
+    signed_out.client.restore_account().await.unwrap();
+    assert!(!signed_out.client.state().account.restoring);
+
+    // 2. Stored account restoring at launch: true until restore finishes (signed in), then omitted.
+    let mut replies = first_factor();
+    replies.push(("/api/mobile/session", ok(signed_in())));
+    let seeded = fixture(replies);
+    assert!(
+        action(
+            &seeded.client,
+            ClientAction::RequestOtp {
+                email: "xiaoming@example.test".into(),
+            }
+        )
+        .await
+        .ok
+    );
+    assert!(
+        action(&seeded.client, ClientAction::VerifyOtp { code: "123456".into() })
+            .await
+            .ok
+    );
+    let record = seeded.store.load("小明的 Mac").unwrap();
+    assert!(record.account_id.is_some());
+
+    let (arrived, release) = (Arc::new(Notify::new()), oneshot::channel());
+    let http = Arc::new(Http {
+        replies: Mutex::new(vec![("/api/mobile/session", Reply::Held(release.1, arrived.clone()))].into()),
+        calls: Mutex::new(vec![]),
+        cookies: Mutex::new(vec![]),
+        logouts: Mutex::new(vec![]),
+        offline: AtomicBool::new(false),
+    });
+    let restoring_ok = Arc::new(Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record.clone(),
+        seeded.store.clone(),
+        http,
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        seeded.view.clone(),
+    ));
+    assert!(restoring_ok.state().account.restoring);
+    assert_eq!(
+        restoring_ok.state().runtime_projection()["account"]["restoring"],
+        json!(true)
+    );
+    let client = restoring_ok.clone();
+    let task = tokio::spawn(async move { client.restore_account().await });
+    arrived.notified().await;
+    // Still restoring while the network discovery request is in flight.
+    assert!(restoring_ok.state().account.restoring);
+    let _ = release.0.send(response(200, signed_in(), None));
+    task.await.unwrap().unwrap();
+    assert_eq!(restoring_ok.state().account.status, AccountStatus::SignedIn);
+    assert!(!restoring_ok.state().account.restoring);
+    assert!(restoring_ok.state().runtime_projection()["account"]
+        .get("restoring")
+        .is_none());
+
+    // 3. Stored account whose restore fails (network error):
+    // `restoring` starts true and clears to false (omitted) when restore ends.
+    let failing_http = Arc::new(Http {
+        replies: Mutex::new(vec![("/api/mobile/session", Reply::Failure)].into()),
+        calls: Mutex::new(vec![]),
+        cookies: Mutex::new(vec![]),
+        logouts: Mutex::new(vec![]),
+        offline: AtomicBool::new(false),
+    });
+    let restoring_err = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record.clone(),
+        seeded.store.clone(),
+        failing_http,
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        seeded.view.clone(),
+    );
+    assert!(restoring_err.state().account.restoring);
+    assert_eq!(
+        restoring_err.restore_account().await.unwrap_err().code,
+        "network_unavailable"
+    );
+    assert_eq!(restoring_err.state().account.status, AccountStatus::SignedOut);
+    assert!(!restoring_err.state().account.restoring);
+    assert!(restoring_err.state().runtime_projection()["account"]
+        .get("restoring")
+        .is_none());
+
+    // 4. Stored account where an explicit user action supersedes restore before it finishes:
+    // `restoring` clears immediately on user escape.
+    let empty_http = Arc::new(Http {
+        replies: Mutex::new(VecDeque::new()),
+        calls: Mutex::new(vec![]),
+        cookies: Mutex::new(vec![]),
+        logouts: Mutex::new(vec![]),
+        offline: AtomicBool::new(false),
+    });
+    let superseded = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record.clone(),
+        seeded.store.clone(),
+        empty_http.clone(),
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        seeded.view.clone(),
+    );
+    assert!(superseded.state().account.restoring);
+    assert!(action(&superseded, ClientAction::ReturnLocal).await.ok);
+    assert!(!superseded.state().account.restoring);
+    assert!(superseded.state().runtime_projection()["account"]
+        .get("restoring")
+        .is_none());
+
+    // 5. A user action entering `prepare_request` (e.g. RefreshInstances while signed out)
+    // clears `restoring`, bumps `revision`, and broadcasts `view.changed` even if the action fails.
+    let view_prepare = Arc::new(View::default());
+    let prepare_case = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record.clone(),
+        seeded.store.clone(),
+        empty_http.clone(),
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        view_prepare.clone(),
+    );
+    let initial_rev = prepare_case.state().revision;
+    assert!(prepare_case.state().account.restoring);
+    let refused = action(&prepare_case, ClientAction::RefreshInstances).await;
+    assert!(!refused.ok);
+    assert!(!prepare_case.state().account.restoring);
+    assert!(prepare_case.state().revision > initial_rev);
+    assert!(view_prepare
+        .states
+        .lock()
+        .unwrap()
+        .last()
+        .is_some_and(|s| !s.account.restoring && s.revision > initial_rev));
+
+    // 6. `window_destroyed` clears `restoring` and bumps `revision` atomically for synchronous shell sync.
+    let destroyed_case = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record,
+        seeded.store.clone(),
+        empty_http,
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        Arc::new(View::default()),
+    );
+    let rev_before_destroy = destroyed_case.state().revision;
+    assert!(destroyed_case.state().account.restoring);
+    destroyed_case.window_destroyed();
+    assert!(!destroyed_case.state().account.restoring);
+    assert!(destroyed_case.state().revision > rev_before_destroy);
 }

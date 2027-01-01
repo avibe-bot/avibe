@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from core.agent_core.cancel import CancelToken
-from core.agent_core.messages import ToolCallBlock
+from core.agent_core.messages import TextBlock, ToolCallBlock
 from core.agent_core.tools.args import (
     ToolInputError,
     error_result,
@@ -49,12 +49,15 @@ from core.agent_core.tools.jobs import (
     JobHandOverUnavailable,
     JobStartError,
     LocalJobHost,
+    resource_stop,
 )
+from core.agent_core.tools.job_limit_copy import limit_line
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.paths import folder_error, os_reason
 from core.folder_health import FolderTimeout, command_silence, read_folder
+from core.words_of_a_command import said_in, sends
 from core.agent_core.tools.output import FINISH_BYTES, JobOutput
-from core.agent_core.tools.shell import Shell, default_shell
+from core.agent_core.tools.shell import BLOCKED, Shell, default_shell
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,12 @@ DEFAULT_FOREGROUND_WINDOW_S = 120.0
 _MAX_TIMEOUT_S = 2_147_483.647
 _PROGRESS_INTERVAL_S = 0.1  # Pi's BASH_UPDATE_THROTTLE_MS
 _WATCH_GRACE_S = 0.5
+#: In the record of a command that never began: what it was to say has reached nobody (``core.closing_slip``).
+NEVER_RAN = {"never_ran": True}
+#: ... and what its writer reads of that. The words are shown once his Turn is over, where they can be read (``core.words_of_a_command``).
+NEVER_SAID = "If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."
+SAY_IT_ALONE = ("If any of it was to answer the user, send those words again, alone in one command, in single quotes or a quoted here-document: "
+                "then they are shown, even if that does not start either.")
 _PERSON_GRACE_S = 5.0
 _MOVED_ASIDE = (
     'Someone wrote to you, so this command was moved aside. It is still running, now as Watch {watch_id}; '
@@ -134,6 +143,8 @@ async def final_result(output: JobOutput, status: JobStatus, *, note: Optional[s
     if status.state == "exited" and status.exit_code == 0:
         return text_result(text, details=details)
     if status.state == "exited":
+        if "".join(BLOCKED.split()) in "".join(text[:2000].split()):  # Windows PowerShell breaks its errors into lines of the console.
+            details.update(NEVER_RAN)
         return error_result(_append_status(text, f"Command exited with code {status.exit_code}"), details=details)
     return error_result(_append_status(text, "Command terminated without an exit code"), details=details)
 
@@ -142,7 +153,10 @@ async def stopped_result(output: JobOutput, status_line: str) -> ToolResult:
     """The result of a job that was stopped: the output so far, then why it stopped (``_stopped_line``)."""
     await output.finish_off_loop()
     text, truncation = output.render("")
-    return error_result(_append_status(text, status_line), details=output.details(truncation))
+    details = output.details(truncation)
+    if status_line == WRAPPER_ERROR_LINE and output.never_began:
+        details = {**details, **NEVER_RAN}
+    return error_result(_append_status(text, status_line), details=details)
 
 
 def _timed_out_line(timeout_s: float) -> str:
@@ -160,13 +174,23 @@ WRAPPER_ERROR_LINE = "Command ended because the job wrapper running it failed"
 _RECORDED_REASON = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
-def _stopped_line(reason: Optional[str], timeout_s: Optional[float]) -> Optional[str]:
+async def _job_stop_line(jobs: JobHost, job_id: str, timeout_s: Optional[float]) -> Optional[str]:
+    reason = await asyncio.to_thread(jobs.stop_reason, job_id)
+    uncertain = False
+    if resource_stop(reason):
+        uncertain = not isinstance(jobs, LocalJobHost) or await asyncio.to_thread(jobs.unconfirmed_stop, job_id, reason)
+    return _stopped_line(reason, timeout_s, uncertain=uncertain)
+
+
+def _stopped_line(reason: Optional[str], timeout_s: Optional[float], *, uncertain: bool = False) -> Optional[str]:
     """The status line for a job someone stopped, from the reason recorded when it was stopped.
 
     Every recorded reason has one (``recovery.md`` T2); ``None`` means no stop was recorded.
     """
     if not reason:
         return None
+    if breach := resource_stop(reason):
+        return limit_line(*breach, uncertain=uncertain)
     if reason == STOP_TIMEOUT:
         return _timed_out_line(timeout_s) if timeout_s is not None else "Command timed out"
     if reason == STOP_ABORTED:
@@ -226,7 +250,7 @@ async def recovered_result(
         return await final_result(output, status)
     if status.state != "gone":
         return None
-    line = _stopped_line(jobs.stop_reason(job_id), jobs.meta(job_id).get("timeout_s"))
+    line = await _job_stop_line(jobs, job_id, (await asyncio.to_thread(jobs.meta, job_id)).get("timeout_s"))
     if line:
         return await stopped_result(output, line)
     if jobs.started(job_id):
@@ -343,6 +367,16 @@ class BashTool:
         return self._spec
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
+        result = await self._execute(arguments, ctx)
+        token, command = ctx.env.get("AVIBE_SPEECH_CALL") or "", str(arguments.get("command"))
+        # Where the token is for rooms alone, the user reads the final message (``core.speech_route.ROOMS_ONLY``).
+        if not result.details.get("never_ran") or not token or token.startswith("rooms:") or not sends(command):
+            return result
+        # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
+        said = said_in(command)
+        return replace(result, content=(*result.content, TextBlock(NEVER_SAID if said and said[-1][0] else SAY_IT_ALONE)))
+
+    async def _execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         try:
             command = str_arg(arguments, "command")
             if "\x00" in command:
@@ -355,7 +389,7 @@ class BashTool:
             exists, accessible = os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
             env = ctx.env
             if exists and accessible and ctx.defer_command_path:
-                # Reusing a prompt during writeback skipped the PATH check.
+                # A prompt made while the folder was busy or silent skipped the PATH check.
                 # Do it under this same folder deadline, before any launch.
                 from core.agent_path import prepend_managed_tools_to_path
                 env = dict(ctx.env)
@@ -365,12 +399,12 @@ class BashTool:
         try:
             exists, accessible, env = await read_folder(ctx.cwd, check_directory)
         except FolderTimeout as exc:
-            return folder_error(exc, folder_words.NOT_STARTED)
+            return replace(folder_error(exc, folder_words.NOT_STARTED), details=NEVER_RAN)
         if not exists:
-            return error_result(f"Working directory does not exist: {ctx.cwd}\nCannot execute {self._spec.name} commands.")
+            return error_result(f"Working directory does not exist: {ctx.cwd}\nCannot execute {self._spec.name} commands.", details=NEVER_RAN)
         if not accessible:
             return error_result(
-                f"Working directory is not accessible: {ctx.cwd}\nCannot execute {self._spec.name} commands."
+                f"Working directory is not accessible: {ctx.cwd}\nCannot execute {self._spec.name} commands.", details=NEVER_RAN
             )
         if ctx.cancel.cancelled:
             return error_result("Command aborted")
@@ -390,12 +424,13 @@ class BashTool:
             )
         except FolderTimeout as exc:
             # The wrapper cannot run the command without a go decision from start().
-            return folder_error(exc, folder_words.NOT_STARTED)
+            return replace(folder_error(exc, folder_words.NOT_STARTED), details=NEVER_RAN)
         except JobStartError as exc:
-            return error_result(str(exc))
+            # Where this call has a job already, that one may have run.
+            return error_result(str(exc), details=None if isinstance(exc.__cause__, FileExistsError) else NEVER_RAN)
         except OSError as exc:
             logger.warning("Could not start a bash job", exc_info=True)
-            return error_result(f"Could not start the command: {os_reason(exc)}.")
+            return error_result(f"Could not start the command: {os_reason(exc)}.", details=NEVER_RAN)
 
         # The handover clock starts once the command may run, so the launch never counts against it.
         output = JobOutput(self._jobs, job_id)
@@ -422,7 +457,7 @@ class BashTool:
                 release_shell(ctx.env)
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
-                line = _stopped_line(self._jobs.stop_reason(job_id), timeout)
+                line = await _job_stop_line(self._jobs, job_id, timeout)
                 if line:
                     return await stopped_result(output, line)
             if status is not None and status.state != "running":

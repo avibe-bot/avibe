@@ -1587,6 +1587,7 @@ def _no_live_runtime_processes(monkeypatch):
 #: Captured at import, before any test replaces it, for the tests that drive
 #: the real UI start underneath an otherwise stubbed `cmd_start`.
 _REAL_START_UI = runtime.start_ui
+_REAL_HAS_SCREEN, _REAL_PLATFORM = cli._has_screen, sys.platform
 _REAL_STOP_UI = runtime.stop_ui
 _REAL_START_SERVICE = runtime.start_service
 
@@ -1636,7 +1637,7 @@ def start_runtime(monkeypatch):
         ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=5123, open_browser=True),
     ))
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda url: opened.append(url) or True)
     monkeypatch.setattr(runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(runtime, "effective_ui_bind_host", lambda config: "127.0.0.1")
@@ -1653,6 +1654,7 @@ def start_runtime(monkeypatch):
     monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: [])
     monkeypatch.setattr(runtime, "wait_for_service_pid", lambda pid, timeout: True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
     monkeypatch.setattr(runtime, "spawn_service_background_process", spawn_service)
     monkeypatch.setattr(runtime, "spawn_background", spawn_ui)
     # A failed start rolls back the UI and then the service it spawned. The
@@ -1671,12 +1673,17 @@ def start_runtime(monkeypatch):
 def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     monkeypatch, capsys, start_runtime, reused, open_browser,
 ):
+    from core import program_layer
+
+    ready = []
+    monkeypatch.setattr(program_layer.ProgramLayers, "started", lambda self: ready.append(True))
     if reused:
         start_runtime.service_path.write_text("1234", encoding="utf-8")
         start_runtime.ui_path.write_text("5678", encoding="utf-8")
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: None if reused else 1234)
 
     assert cli.cmd_start(open_browser=open_browser) == 0
+    assert ready == [True]  # The loader counted this start of a layer, whoever started the service.
 
     output = capsys.readouterr().out
     assert start_runtime.spawned == ([] if reused else ["service", "ui"])
@@ -1687,6 +1694,66 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
         "  Run: vibe remote login\n"
         "  It prints a link. Sign in there and choose a name.\n\n"
     )
+
+
+@pytest.mark.parametrize("answers,ready,page,said", [
+    ([True], True, None, None), ([False, True], True, None, None), ([False, False], True, "not_answering", "not_answering"),
+    ([False, False], True, "not_running", "not_running"), ([False, False], True, "running", "still starting"),
+    ([False], False, None, "still starting"), ([None], False, None, "still starting")])
+@pytest.mark.parametrize("migrating", [True, False])
+def test_cmd_start_says_what_does_not_answer(monkeypatch, capsys, start_runtime, answers, ready, page, said, migrating):
+    left, waited = list(answers), []
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: pid if ready else None)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda _pid: migrating)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *how, **_limit: waited.append(how) or left.pop(0))
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: page)
+
+    assert cli.cmd_start(open_browser=False) == 0
+
+    assert waited == [(5678, 1234, "127.0.0.1", 5123)] * len(answers) and not left  # The page is ready only with the service.
+    shown = capsys.readouterr()
+    still = {"still starting": "Avibe: still starting. If this lasts, run: vibe restart"}
+    assert shown.err == ({**cli._AVIBE_BEHIND, **still}[said] + "\n" if said else "")
+    assert ("updating its database" in shown.out) is (migrating and answers[0] is False)
+
+
+@pytest.mark.parametrize("ends", ["it answers", "the page", "the service", "neither"])
+def test_a_page_and_its_service_are_waited_for_while_both_live(monkeypatch, ends):
+    asked, alive = [], {1: ends != "the page", 2: ends != "the service"}
+    monkeypatch.setattr(runtime, "ui_server_healthy", lambda *_how: asked.append(1) or (ends == "it answers" and len(asked) == 3))
+    monkeypatch.setattr(runtime, "pid_alive", alive.get)
+
+    assert runtime._wait_for_ui_and_service(1, 2, "127.0.0.1", 5123, timeout=0.5) is (ends == "it answers")
+    assert len(asked) == {"it answers": 3, "the page": 1, "the service": 1}.get(ends, len(asked)) and (ends != "neither" or len(asked) > 3)
+
+
+@pytest.mark.parametrize("platform,environment,screen", [
+    ("linux", {}, False), ("linux", {"DISPLAY": ":0"}, True), ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, True),
+    ("linux", {"WSL_DISTRO_NAME": "Ubuntu"}, True), ("linux", {"BROWSER": "/vscode/browser.sh"}, True), ("linux", {"DISPLAY": ":10", "SSH_CONNECTION": "a b"}, False),
+    ("darwin", {}, True), ("darwin", {"SSH_TTY": "/dev/ttys1"}, False), ("win32", {}, True)])
+def test_a_browser_is_opened_only_where_one_can_open(monkeypatch, capsys, start_runtime, platform, environment, screen):
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(cli, "_has_screen", _REAL_HAS_SCREEN)
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    assert cli._has_screen() is screen
+
+    monkeypatch.setattr(cli, "_has_screen", lambda: screen)
+    monkeypatch.setattr(cli, "_open_browser", lambda _url: False)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(cli.sys, "platform", _REAL_PLATFORM)
+    assert cli.cmd_start(show_local_address=screen) == 0
+    said = capsys.readouterr().out
+    assert ("Could not auto-open a browser" in said, "http://127.0.0.1:5123" in said) == (screen, screen)
+
+
+def test_prepare_asks_for_no_connector_on_a_computer_without_settings(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "new"))
+
+    assert cli._ensure_cloudflared_during_prepare() == {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
 
 
 def test_cmd_start_does_not_send_a_bound_computer_to_bind_again(monkeypatch, capsys, start_runtime):
@@ -2156,6 +2223,7 @@ def test_cmd_start_reuses_independent_ui_or_recovers_only_unhealthy_ui(monkeypat
     monkeypatch.setattr(runtime, "ui_server_compatible", lambda *args, **kwargs: ui_state == "healthy")
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 1789010100.0 + pid)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda *args: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
     monkeypatch.setattr(runtime, "current_service_launcher", lambda: SimpleNamespace(python="test-owned-python"))
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
 
@@ -2573,7 +2641,7 @@ def test_cmd_start_rolls_both_back_when_opening_the_browser_is_interrupted(monke
     """
 
     started = _ui_refuses_to_start(monkeypatch, reused=False, ui_outcome=5678)
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
 
     def interrupted_open(url):
         raise KeyboardInterrupt
@@ -2810,6 +2878,7 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
     # reached its entry point when rollback checks its home. Stub only HTTP.
     monkeypatch.setattr(runtime, "SERVICE_SLOW_START_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def stop_ui(**kwargs):
         started.calls.append("stop_ui")
@@ -3674,6 +3743,60 @@ def test_managed_dependencies_doctor_uses_one_status_contract(monkeypatch):
     assert next(item for item in items if item.get("code") == "dependencies.git-runtime.ready")["status"] == "pass"
     assert next(item for item in items if item.get("code") == "dependencies.tmux.not_ready")["status"] == "warn"
     assert next(item for item in items if item.get("code") == "dependencies.node.not_ready")["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    ("node_dep", "expected_code", "status_override", "expect_not_ready", "expect_repair"),
+    [
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True}, False, False),
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True, "install": {"state": "failed", "reason": "runtime_archive_download_failed"}, "reason": "runtime_archive_download_failed"}, True, True),
+        ({"id": "node", "required": True, "installed": False, "status": "unsupported", "reason": "runtime_platform_unsupported"}, "dependencies.node.platform_unsupported", {"node_managed_available": False, "reason": "runtime_platform_unsupported"}, True, False),
+    ],
+)
+def test_doctor_handles_managed_node_and_unsupported_linux(monkeypatch, node_dep, expected_code, status_override, expect_not_ready, expect_repair):
+    monkeypatch.setattr(vibe.api, "dependencies_status", lambda **_kw: {"deps": [node_dep, {"id": "git-runtime", "required": False, "installed": True, "status": "ready"}]})
+    dep_codes = [i.get("code") for i in cli._managed_dependencies_doctor_items(deep=False) if str(i.get("code") or "").startswith("dependencies.node.")]
+    assert dep_codes == ([] if expected_code is None else [expected_code])
+    status = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "manifest": {"runtime_version": "r"}, "archive": {"name": "r.tgz", "url": "https://example.test/r.tgz"}, "install": {"state": "absent", "install_dir": None}, **status_override}
+    monkeypatch.setattr("core.show_runtime.ShowRuntimeManager", lambda **_kw: SimpleNamespace(status=lambda: status, archive_cache_status=lambda: None))
+    items = cli._show_runtime_doctor_items(deep=False)
+    not_ready = next((i for i in items if i.get("code") == "show_runtime.not_ready"), None)
+    if not expect_not_ready:
+        assert not_ready is None and all(i["status"] == "pass" for i in items)
+    else:
+        assert not_ready is not None and not_ready["status"] == "fail"
+        assert (not_ready.get("repair", {}).get("target") == "show-runtime") is expect_repair
+        assert ("Node.js" not in not_ready["action"]) is expect_repair
+
+
+@pytest.mark.parametrize(
+    ("automatic_env", "force", "status_override", "expect_deferred"),
+    [("1", False, {}, True), (None, False, {}, False), ("1", True, {}, False), ("1", False, {"node_available": True, "node_supported": True}, False), ("1", False, {"node_managed_available": False}, False), ("1", False, {"explicit_command": "/custom/show"}, False)],
+)
+def test_runtime_prepare_automatic_deferral_matrix(monkeypatch, capsys, automatic_env, force, status_override, expect_deferred):
+    dep_calls, prepared = [], []
+    base = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "node_managed_available": True, "install": {"state": "absent", "reason": None}, **status_override}
+    mgr = SimpleNamespace(status=lambda *, offline=None: base, prepare=lambda **kw: prepared.append(kw) or {"ok": True, "policy": {"state": "allowed", "reason": None}, "install": {"state": "installed", "reason": None}, "runtime": {"state": "unchecked", "reason": None}, "status": {"install": {"state": "installed", "install_dir": "/r"}}})
+    monkeypatch.delenv("VIBE_RUNTIME_PREPARE_AUTOMATIC", raising=False) if automatic_env is None else monkeypatch.setenv("VIBE_RUNTIME_PREPARE_AUTOMATIC", automatic_env)
+    monkeypatch.setattr(cli, "_show_runtime_manager_from_args", lambda _a: mgr)
+    for name in ("askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"):
+        monkeypatch.setattr(cli, f"_ensure_{name}_during_prepare", lambda _n=name, **_kw: dep_calls.append(_n) or {"ok": True, "skipped": _n == "cloudflared"})
+    assert cli.cmd_runtime(SimpleNamespace(runtime_command="prepare", offline=False, force=force, json=False, strict=True)) == 0
+    out = capsys.readouterr()
+    assert dep_calls == ["askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"] and prepared == ([] if expect_deferred else [{"force": force, "offline": None}])
+    if expect_deferred:
+        assert "Show Runtime" not in out.out and out.err == ""
+
+
+def test_prepare_after_install_marker_and_runtime_status_managed(monkeypatch, tmp_path, capsys):
+    recorded = {}
+    monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: recorded.update(cmd=cmd, env=kw.get("env") or {}) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("vibe.upgrade.get_safe_cwd", lambda: str(tmp_path))
+    cli._prepare_show_runtime_after_install("/bin/vibe")
+    assert recorded["cmd"] == ["/bin/vibe", "runtime", "prepare", "--strict"] and recorded["env"].get("VIBE_RUNTIME_PREPARE_AUTOMATIC") == "1"
+    cli._print_runtime_status({"provider": "manifest-cache", "platform": "linux-x64", "node_available": False, "node_supported": False, "node_managed_available": True, "install": {"state": "absent"}})
+    assert "Node: managed" in capsys.readouterr().out
 
 
 def test_managed_dependencies_doctor_probes_model_hub_engine_archive(monkeypatch):
@@ -4867,7 +4990,7 @@ def test_desktop_start_waits_out_a_database_update_longer_than_its_budget(monkey
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -4912,7 +5035,7 @@ def test_desktop_receipt_start_shares_readiness_and_does_not_wait_twice(monkeypa
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -4967,7 +5090,7 @@ def test_desktop_receipt_budget_starts_after_configuration(monkeypatch):
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -5106,7 +5229,7 @@ def test_desktop_receipt_failure_after_commit_keeps_runtime(monkeypatch, capsys,
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: True)
+    monkeypatch.setattr(cli, "_has_screen", lambda: False)
     monkeypatch.setattr(vibe.runtime, "start_service", lambda **kwargs: 1234)
     monkeypatch.setattr(vibe.runtime, "start_ui", lambda host, port, **kwargs: 5678)
     monkeypatch.setattr(vibe.runtime, "wait_for_desktop_startup_ready", lambda *args, **kwargs: 1234)
@@ -5418,12 +5541,16 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
         assert "Direct paths enabled." in output
 
 
-@pytest.mark.parametrize("connected", [True, False])
-def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connected):
+@pytest.mark.parametrize("avibe,connected,closed,opens", [
+    ("running", True, None, "Open:"), ("running", False, "tunnel_not_connected", "Once it is connected, open:"),
+    ("not_running", True, "avibe_not_running", "Once Avibe runs, open:"),
+    ("not_answering", True, "avibe_not_answering", "Once Avibe answers, open:")])
+def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, avibe, connected, closed, opens):
     captured = {}
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: avibe)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
 
     def fake_pair(pairing_key: str, backend_url: str, device_name: str):
@@ -5459,11 +5586,11 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connec
         "device_name": "Mac Studio",
     }
     output = capsys.readouterr().out
-    # The process runs in both cases. Only a connection that Cloudflare has registered makes the address open.
-    assert ("Remote access is ready" in output) is connected
-    assert ("Tunnel: connected" in output) is connected
-    assert (remote_rebind.TEXT["tunnel_not_connected"] in output) is not connected
-    assert ("Once it is connected, open:" in output) is not connected
+    # The connector's process runs in all of them. The address opens only once Avibe answers behind it and Cloudflare
+    # has registered a connection.
+    assert ("Remote access is ready" in output) is ("Tunnel: connected" in output) is (closed is None)
+    assert [key for key in ("tunnel_not_connected", "avibe_not_running", "avibe_not_answering") if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
+    assert f"\n{opens}\n" in output
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
 
@@ -5483,6 +5610,7 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
         return SimpleNamespace(registered_connections=connections)
 
     monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", scrape)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     if command == "status":
         assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
     else:
@@ -5490,6 +5618,36 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
     out = capsys.readouterr().out
     assert ("Tunnel: running, not connected to Cloudflare" in out, "Tunnel: connected" in out) == (connections != 1, connections == 1)
     assert ("Once it is connected, open:" in out) is (command == "again" and connections != 1)
+
+
+@pytest.mark.parametrize("state", ["running", "not_answering", "not_running"])
+@pytest.mark.parametrize("tunnel", [True, False])
+def test_every_remote_command_says_when_avibe_itself_keeps_the_address_closed(monkeypatch, capsys, state, tunnel):
+    bound = {"ok": True, "paired": True, "enabled": True, "running": tunnel, "public_url": "https://alex.avibe.bot"}
+    monkeypatch.setattr(remote_access, "status", lambda config: dict(bound))
+    monkeypatch.setattr(remote_access, "start", lambda: dict(bound))
+    monkeypatch.setattr(remote_access, "live_direct_status", lambda config: None)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: state)
+
+    for command in (lambda: cli.cmd_remote_status(SimpleNamespace(json=False)), lambda: cli._print_remote_already_configured(bound),
+                    lambda: cli.cmd_remote_start(SimpleNamespace(json=False))):
+        assert not command()
+        out = capsys.readouterr().out
+        assert [key for key, line in cli._AVIBE_BEHIND.items() if line in out] == ([state] if state != "running" else [])
+    cli._print_remote_already_configured(bound)
+    assert ("\nOpen:\n" in capsys.readouterr().out) is (state == "running" and tunnel)
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["avibe"] == state
+
+
+@pytest.mark.parametrize("missing", ["paired", "enabled"])
+def test_the_status_asks_for_avibe_only_where_an_address_hangs_on_it(monkeypatch, capsys, missing):
+    status = {"ok": True, "paired": True, "enabled": True, "running": False, missing: False}
+    monkeypatch.setattr(remote_access, "status", lambda config: dict(status))
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: pytest.fail("asked"))
+
+    assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
+    assert "Avibe:" not in capsys.readouterr().out
 
 
 def test_the_connector_is_asked_directly_although_the_network_has_a_proxy(monkeypatch):
@@ -5840,6 +5998,7 @@ def test_start_ui_never_adopts_a_recorded_pid_it_cannot_identify(tmp_path, monke
     monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: ui_answers)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"a pid that cannot be identified should not be stopped: {pid}")
@@ -5864,6 +6023,7 @@ def test_start_ui_does_not_reuse_unrelated_pid_with_healthy_endpoint(tmp_path, m
     monkeypatch.setattr(runtime, "ui_server_healthy", lambda host, port: True)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: "/usr/bin/unrelated --work" if pid == 12345 else None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"unrelated pid should not be stopped: {pid}")
@@ -5924,7 +6084,8 @@ def test_second_start_waits_only_for_a_young_ui_with_its_starter(start_runtime, 
         assert now[0] == pytest.approx(.05 if case == 'timeout' else 0)
 
 
-def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_because", ["health check fails", "another program"])
+def test_start_ui_replaces_stale_live_pid(tmp_path, monkeypatch, stale_because):
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
     runtime.ensure_dirs()
     paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
@@ -5934,7 +6095,8 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
     # Adoption is decided by `ui_server_compatible`, which probes the real
     # listener. Stubbing only `ui_server_healthy` let this test reach whatever
     # answers on 127.0.0.1:5123 -- a developer's own running UI -- and adopt it.
-    monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: False)
+    monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: stale_because != "health check fails")
+    monkeypatch.setattr(runtime, "_ui_of_another_program", lambda pid: stale_because == "another program")
     monkeypatch.setattr(
         runtime,
         "get_process_command",
@@ -5947,6 +6109,7 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
     )
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fake_spawn(args, pid_path, stdout_name, stderr_name, env=None):
         assert args[3:] == ['127.0.0.1', '5123'] and runtime._is_ui_server_argv(args)
@@ -5970,6 +6133,7 @@ def test_start_ui_does_not_stop_unrelated_reused_pid(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "ui_server_healthy", lambda host, port: False)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: "/usr/bin/unrelated --work" if pid == 12345 else None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"unrelated pid should not be stopped: {pid}")

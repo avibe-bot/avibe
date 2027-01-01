@@ -1,6 +1,11 @@
 # Local Sync Store · Plan
 
-> **Status**: Approved by the owner 2026-11-05 14:38, with all nine
+> **Phase 2 is shelved.** The owner set it aside on 11 November 2026.
+> The 31 December 2026 count was 378,000 messages, an estimated 0.9 GB
+> on the phone for the full history. The server journal and sync API below
+> are design notes, not implementation instructions. Phase 1 stands.
+>
+> **Original approval**: Approved by the owner 2026-11-05 14:38, with all nine
 > recommendations in section 9 (D1-D9) as written. Phase 1 implementation
 > started:
 > 1. the store and its write-through (#3264);

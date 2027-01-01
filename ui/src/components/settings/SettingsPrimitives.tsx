@@ -105,6 +105,8 @@ type SettingsRowProps = {
   description?: React.ReactNode;
   meta?: React.ReactNode;
   control?: React.ReactNode;
+  /** Keep a compact control (e.g. an icon button) beside the text even on narrow viewports. */
+  inlineControl?: boolean;
   tone?: 'default' | 'success' | 'warning' | 'info';
 };
 
@@ -113,22 +115,26 @@ export const SettingsRow: React.FC<SettingsRowProps> = ({
   description,
   meta,
   control,
+  inlineControl = false,
   tone = 'default',
 }) => (
   <div
     className={clsx(
-      'flex flex-col gap-3 border-b border-border px-5 py-3 last:border-b-0 md:flex-row md:items-center md:justify-between',
+      'flex gap-3 border-b border-border px-5 py-3 last:border-b-0',
+      inlineControl
+        ? 'flex-row items-center justify-between'
+        : 'flex-col md:flex-row md:items-center md:justify-between',
       tone === 'success' && 'bg-mint/[0.05]',
       tone === 'warning' && 'bg-gold/[0.06]',
       tone === 'info' && 'bg-cyan/[0.06]'
     )}
   >
-    <div className="flex min-w-0 flex-col gap-0.5">
+    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
       <div className="text-[13px] font-medium text-foreground">{title}</div>
       {description && (
         <div className="max-w-2xl text-[11px] leading-relaxed text-muted">{description}</div>
       )}
-      {meta && <div className="font-mono text-[10px] text-muted">{meta}</div>}
+      {meta && <div className="break-words font-mono text-[10px] text-muted [overflow-wrap:anywhere]">{meta}</div>}
     </div>
     {control && <div className="shrink-0">{control}</div>}
   </div>

@@ -2290,6 +2290,7 @@ device_activity_events = Table(
     Column("device_id", String, nullable=False),
     Column("actor_id", String),
     Column("actor_subject", String),
+    Column("detail", Text),  # What a line says once the device is gone: its name, and from where it came.
     Index("ix_dae_time", "at"),
     Index("ix_dae_instance", "binding", "at"),
     Index("ix_dae_person", "binding", "subject", "at"),
@@ -2400,6 +2401,56 @@ remote_account_refs = Table(
     Column("reference", String),  # A live sibling needs only the known terminal outcome.
     Column("status", String),
     Column("reason", String),
+)
+
+# A device that signed in, for longer than any session: one browser (or app) of one account. ``browser`` is a hash of
+# the private cookie this instance gave it; ``recorded`` tells a first coming seen here from a device taken over.
+remote_known_devices = Table(
+    "remote_known_devices", metadata,
+    Column("key", String, primary_key=True),
+    Column("binding", String, nullable=False),
+    Column("subject", String, nullable=False),
+    Column("email", String, nullable=False),
+    Column("browser", String),
+    Column("session_id", String),
+    Column("device_id", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String),
+    Column("standing", String, nullable=False),
+    Column("recorded", Integer, nullable=False),
+    Column("first_at", Integer, nullable=False),
+    Column("last_seen", Integer, nullable=False),
+    Column("country", String),
+    Column("ip", String),
+    Column("via", String),
+    Column("link_hash", String, unique=True),
+    Column("link_until", Integer),
+    Column("link_used_at", Integer),
+    Column("waits_until", Integer),
+    Column("yes_by", String),
+    Column("yes_device", String),
+    Column("yes_at", Integer),
+    Index("ix_rkd_account_browser", "binding", "subject", "browser"),  # One row each: every write looks first, under the write lock.
+    Index("ix_rkd_session", "session_id"),
+    Index("ix_rkd_device", "binding", "device_id"),
+    Index("ix_rkd_seen", "last_seen"),
+    Index("ix_rkd_ended", "standing", "last_seen"),
+    Index("ix_rkd_waits", "binding", "standing", "waits_until"),
+    Index("ix_rkd_browser", "browser"),
+)
+
+# The mail and the notice still owed about a new device. ``token`` is the secret of the mail's link: here only until sent.
+remote_new_device_mails = Table(
+    "remote_new_device_mails", metadata,
+    Column("id", String, primary_key=True),
+    Column("device_key", String, nullable=False, index=True),
+    Column("epoch", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("token", String, nullable=False),
+    Column("rung", Integer, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("next_at", Integer, nullable=False, index=True),
 )
 
 remote_account_revocations = Table(
@@ -2847,6 +2898,9 @@ live_activity_trackings = Table(
         "owner_user_key", "session_id", "turn_id", "push_registration_id",
         "activity_token", "status", "last_phase",
     )],
+    Column("scope", String, nullable=False, server_default="turn"),
+    Column("last_busy_at", Integer),
+    Column("last_turn_id", String),
     Column("stop_reason", String),
     *[Column(name, Integer, nullable=False) for name in (
         "last_timestamp", "confirmed_at", "requested_at", "created_at", "updated_at", "expires_at", "started_at",

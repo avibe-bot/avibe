@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from core.controller import Controller
 from core.handlers.session_handler import SessionHandler
 from core.internal_server import _build_session_context
-from core.services.agent_run_target import resolve_agent_run_target
 from modules.agents.base import BaseAgent
 from storage import messages_service, projects_service, workbench_sessions_service as sessions
 from storage.db import get_cached_sqlite_engine
@@ -168,7 +168,7 @@ def _request(sid, backend):
     context = _build_session_context(sid)
     context.platform_specific.update(turn_token="logical-turn", agent_runtime_turn_token="runtime-token")
     controller = SimpleNamespace(sqlite_engine=get_cached_sqlite_engine())
-    controller.resolve_agent_run_target = partial(resolve_agent_run_target, controller=controller)
+    controller.resolve_agent_run_target = partial(Controller.resolve_agent_run_target, controller)
     handler = object.__new__(SessionHandler)
     handler.controller = controller
     anchor, cwd, key = handler.get_session_info(context)

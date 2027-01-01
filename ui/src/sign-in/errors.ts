@@ -2,6 +2,7 @@ import type { TranslationKey } from '@/i18n/types';
 
 import type { SignInError, SignInProvider, SignInStep } from './types';
 
+export type SignInPlatform = 'ios' | 'android' | 'desktop';
 export type SignInOperation = 'request' | 'verify' | 'password' | 'totp' | 'recovery' | 'passkey';
 
 /** What a step says when its call failed. */
@@ -22,6 +23,7 @@ export type SignInErrorKey =
   | 'mobileApp.errors.requestNewCode'
   | 'mobileApp.errors.enterNewFactor'
   | 'mobileApp.errors.localRecords'
+  | 'desktopAccount.errors.credentialsSignInBlocked'
   | ProviderErrorKey
   | PasskeySignInErrorKey;
 /** What a Google, GitHub or Apple sign-in that did not finish says on the first step. */
@@ -86,9 +88,13 @@ export const completesCode = (next: string, previous: string): boolean =>
 export const pageErrorKey = (
   error: SignInError,
   operation: SignInOperation | 'other',
+  platform?: SignInPlatform,
 ): SignInErrorKey => {
   if (error.code === 'local_state_unavailable' || error.code === 'local_state_write_failed') {
     return 'mobileApp.errors.localRecords';
+  }
+  if (error.code === 'credentials_unavailable' && platform === 'desktop') {
+    return 'desktopAccount.errors.credentialsSignInBlocked';
   }
   if (operation === 'password') {
     if (error.code === 'invalid_credentials') return 'mobileApp.password.invalid';
@@ -129,10 +135,14 @@ export const pageErrorKey = (
 export const providerErrorKey = (
   error: SignInError,
   provider: SignInProvider,
+  platform?: SignInPlatform,
 ): SignInErrorKey | null => {
   // The account signed in but this iPhone could not keep its records: retrying cannot help.
   if (error.code === 'local_state_unavailable' || error.code === 'local_state_write_failed') {
     return 'mobileApp.errors.localRecords';
+  }
+  if (error.code === 'credentials_unavailable' && platform === 'desktop') {
+    return 'desktopAccount.errors.credentialsSignInBlocked';
   }
   switch (error.code) {
     // A closed window says nothing; so does an attempt that an account change (a sign-out
@@ -173,11 +183,13 @@ export const providerErrorKey = (
  * Passkey sign-in with no email first, in avibe.bot's words for its own passkey card. A closed or
  * timed-out prompt is not a failure of the account, so it says the sign-in did not finish.
  */
-export const passkeySignInErrorKey = (error: SignInError): SignInErrorKey | null => {
+export const passkeySignInErrorKey = (error: SignInError, platform?: SignInPlatform): SignInErrorKey | null => {
   switch (error.code) {
     // An attempt an account change ended says nothing: the page follows that change.
     case 'stale_session':
       return null;
+    case 'credentials_unavailable':
+      return platform === 'desktop' ? 'desktopAccount.errors.credentialsSignInBlocked' : 'mobileApp.errors.network';
     case 'passkey_cancelled':
       return 'signIn.passkey.incomplete';
     case 'passkey_unavailable':

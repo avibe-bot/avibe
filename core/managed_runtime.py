@@ -27,6 +27,7 @@ from typing import IO, Any, Iterator
 
 from config.atomic_io import write_atomic
 from core.dependency_network import (
+    classify_download_failure_cause,
     dependency_error_details,
     dependency_error_message,
     fetch_bytes,
@@ -179,6 +180,7 @@ class ManagedRuntimeSpec:
     replace_invalid_target_on_repair: bool = False
     include_manifest_digest_in_install_fingerprint: bool = False
     require_current_manifest: bool = False
+    binary_and_license_only: bool = False
 
     @property
     def metadata_filename(self) -> str:
@@ -218,6 +220,7 @@ class ManagedRuntimeManager:
         self.manifest_url = manifest_url
         self.offline = offline
         self._install_failure = _ManagedRuntimeFailure(None)
+        self._last_install_failure = _ManagedRuntimeFailure(None)
         self._download_error: dict[str, Any] | None = None
         self._install_lock = install_lock_for(spec.runtime_id)
         self._install_file_lock_path = self.runtime_dir / ".install.lock"
@@ -369,11 +372,22 @@ class ManagedRuntimeManager:
                     archive=archive,
                 )
 
-            self.runtime_dir.mkdir(parents=True, exist_ok=True)
-            staging_dir = Path(tempfile.mkdtemp(prefix="install-", dir=self.runtime_dir))
+            try:
+                self.runtime_dir.mkdir(parents=True, exist_ok=True)
+                staging_dir = Path(tempfile.mkdtemp(prefix="install-", dir=self.runtime_dir))
+            except OSError as exc:
+                logger.exception("Failed to create staging directory for %s archive", self.spec.runtime_id)
+                return self._failure_for_install_exception(
+                    exc,
+                    manifest=manifest,
+                    archive=archive,
+                )
             candidate_install_dir: Path | None = None
             try:
-                stage_archive(archive_path, archive.format, staging_dir, bin_path=archive.bin_path)
+                stage_archive(
+                    archive_path, archive.format, staging_dir, bin_path=archive.bin_path,
+                    binary_and_license_only=self.spec.binary_and_license_only,
+                )
                 staged_binary = staging_dir / archive.bin_path
                 if not _is_regular_file(staged_binary):
                     return self._failure(
@@ -726,6 +740,11 @@ class ManagedRuntimeManager:
         if matches_manifest is not None and isinstance(pointer.get("install_dir"), str):
             with contextlib.suppress(Exception):  # noqa: BLE001
                 matches_manifest = self._verified_manifest_binary(Path(pointer["install_dir"]), manifest, archive) == binary
+        failure_cause = (
+            self._status_download_failure_cause()
+            if binary is None
+            else None
+        )
         return {
             "id": self.spec.runtime_id,
             "provider": self.spec.record_provider,
@@ -742,6 +761,7 @@ class ManagedRuntimeManager:
             "reason": self._install_reason if binary is None else None,
             "os_errno": self._install_failure.os_errno if binary is None else None,
             "download_error": self._download_error,
+            "download_failure_cause": failure_cause,
         }
 
     def probe_archive_reachability(self, *, timeout: float = 10.0) -> dict[str, Any]:
@@ -1953,8 +1973,8 @@ class ManagedRuntimeManager:
         if parsed.scheme not in {"https", "file"}:
             self._install_reason = self._reason("archive_url_unsupported")
             return None
-        cached.parent.mkdir(parents=True, exist_ok=True)
         try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
             fetch_to_path(
                 archive.url,
                 temporary,
@@ -2263,6 +2283,7 @@ class ManagedRuntimeManager:
         changed: bool,
     ) -> dict[str, Any]:
         self._download_error = None
+        self._last_install_failure = _ManagedRuntimeFailure(None)
         return {
             "ok": True,
             "installed": True,
@@ -2290,6 +2311,11 @@ class ManagedRuntimeManager:
             else self._install_failure
         )
         self._install_failure = failure
+        if not skipped:
+            self._last_install_failure = failure
+        failure_cause = classify_download_failure_cause(
+            self._download_error, os_errno=failure.os_errno,
+        )
         return {
             "ok": False,
             "installed": False,
@@ -2307,7 +2333,16 @@ class ManagedRuntimeManager:
             "path": None,
             "download_error": self._download_error,
             **({"os_errno": failure.os_errno} if failure.os_errno is not None else {}),
+            **({"download_failure_cause": failure_cause} if failure_cause is not None else {}),
         }
+
+    def _status_download_failure_cause(self) -> str | None:
+        os_errno = (
+            self._install_failure.os_errno
+            if self._install_failure.reason is not None
+            else self._last_install_failure.os_errno
+        )
+        return classify_download_failure_cause(self._download_error, os_errno=os_errno)
 
     def _reason(self, suffix: str) -> str:
         return f"{self.spec.runtime_id}_{suffix}"
@@ -2394,7 +2429,10 @@ def install_lock_for(runtime_id: str) -> threading.Lock:
 ARCHIVE_FORMATS = frozenset({"tar.gz", "zip", "binary"})
 
 
-def stage_archive(archive_path: Path, archive_format: str, staging_dir: Path, *, bin_path: str) -> None:
+def stage_archive(
+    archive_path: Path, archive_format: str, staging_dir: Path, *, bin_path: str,
+    binary_and_license_only: bool = False,
+) -> None:
     """Unpack a verified download into ``staging_dir``, one branch per archive format.
 
     ``bin_path`` is relative to ``staging_dir`` and was checked at manifest parse to
@@ -2402,12 +2440,15 @@ def stage_archive(archive_path: Path, archive_format: str, staging_dir: Path, *,
     ``bin_path``; archives place it there through their own layout.
     """
 
+    # A standalone tool inside a distribution needs neither its SDK nor its
+    # package manager. Keep its distribution's license next to it.
+    only = (bin_path, f"{bin_path.partition('/')[0]}/LICENSE") if binary_and_license_only else None
     if archive_format == "tar.gz":
         with tarfile.open(archive_path, "r:gz") as archive_file:
-            safe_extract_tar(archive_file, staging_dir)
+            safe_extract_tar(archive_file, staging_dir, only=only)
     elif archive_format == "zip":
         with zipfile.ZipFile(archive_path) as archive_file:
-            safe_extract_zip(archive_file, staging_dir)
+            safe_extract_zip(archive_file, staging_dir, only=only)
     elif archive_format == "binary":
         target = staging_dir / bin_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2416,7 +2457,7 @@ def stage_archive(archive_path: Path, archive_format: str, staging_dir: Path, *,
         raise ValueError(f"unsupported archive format: {archive_format}")
 
 
-def safe_extract_zip(archive: zipfile.ZipFile, destination: Path) -> None:
+def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, only: tuple[str, ...] | None = None) -> None:
     """Extract a zip of regular files and directories into ``destination``, refusing what ``safe_extract_tar``
     refuses: a path that leaves ``destination`` and a link (a zip records a symlink as a Unix file mode).
 
@@ -2426,7 +2467,8 @@ def safe_extract_zip(archive: zipfile.ZipFile, destination: Path) -> None:
     """
     destination_resolved = destination.resolve()
     planned: list[tuple[zipfile.ZipInfo, Path]] = []
-    for member in archive.infolist():
+    members = [archive.getinfo(name) for name in only] if only else archive.infolist()
+    for member in members:
         name = member.filename.replace("\\", "/")
         parts = PurePosixPath(name).parts
         if archive_path_is_unsafe(member.filename) or any(part != part.rstrip(" .") for part in parts):
@@ -2447,11 +2489,13 @@ def safe_extract_zip(archive: zipfile.ZipFile, destination: Path) -> None:
             shutil.copyfileobj(source, sink)
 
 
-def safe_extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
+def safe_extract_tar(archive: tarfile.TarFile, destination: Path, *, only: tuple[str, ...] | None = None) -> None:
     supports_data_filter = hasattr(tarfile, "data_filter")
     destination_resolved = destination.resolve()
-    members = archive.getmembers()
+    members = [archive.getmember(name) for name in only] if only else archive.getmembers()
     for member in members:
+        if only and not member.isfile():
+            raise ValueError(f"Expected a regular managed runtime file: {member.name}")
         if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
             raise ValueError(f"Unsupported managed runtime archive member: {member.name}")
         if archive_path_is_unsafe(member.name):
@@ -2476,7 +2520,7 @@ def safe_extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
             ):
                 raise ValueError(f"Unsafe managed runtime archive link target: {member.name}")
     if supports_data_filter:
-        archive.extractall(destination, filter="data")
+        archive.extractall(destination, members=members, filter="data")
     else:
         _extract_tar_without_filter(archive, destination, members)
 
