@@ -2059,6 +2059,26 @@ describe('Windows pip self-update block contract', () => {
     expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
   });
 
+  it('says that too many programs are running when POST /api/upgrade names process_limit', async () => {
+    api.getVersion.mockResolvedValueOnce(staleOffer);
+    api.doUpgrade.mockResolvedValueOnce({
+      ok: false,
+      message: 'Upgrade failed',
+      output: null,
+      restarting: false,
+      upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.2.12' },
+      install_failure: 'process_limit',
+    } as UpgradeResult);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+
+    expect(await screen.findByText(i18n.t('update.failure.process-limit.title'))).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+    expect(screen.getByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+  });
+
   it('hides the paused automatic-update note when toggled off and keeps it cleared when toggled back on', async () => {
     api.getVersion.mockResolvedValueOnce({
       current: '3.2.12',
