@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,7 @@ def test_invalidation_probe_uses_lightweight_readonly_connection_without_pool_ch
             assert raw.in_transaction is False
 
             # External raw sqlite3 connection write also bumps data_version.
-            with sqlite3.connect(db_path) as ext:
+            with closing(sqlite3.connect(db_path)) as ext:
                 ext.execute(
                     "INSERT INTO state_meta (key, value_json, updated_at) "
                     "VALUES ('probe_ext_write', '2', '2026-12-15T00:00:00Z')"
