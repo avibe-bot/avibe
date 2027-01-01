@@ -478,7 +478,8 @@ export const NO_ANSWER_MS = 700;
  *  those that count (the names he gave them there). Not drawn while the lines after the switch ask. */
 export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnable?: () => void }) {
   const { t } = useTranslation();
-  const shell = 'border-t border-border px-5 py-2.5 text-[12px] text-muted';
+  // With a button in it the row keeps the height it has without one.
+  const shell = 'border-t border-border px-5 text-[12px] text-muted';
   const label = <span className="shrink-0">{t('devices.guard.passkey.title')}</span>;
   if (passkey.state === 'none') {
     return (
@@ -487,7 +488,7 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
         href={SECURITY_URL}
         target="_blank"
         rel="noreferrer"
-        className={cn(shell, 'flex items-center justify-between gap-3 transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring')}
+        className={cn(shell, 'flex items-center justify-between gap-3 py-2.5 transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring')}
       >
         {label}
         <span className="flex items-center gap-1.5">
@@ -507,7 +508,7 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
   if (passkey.state === 'there' && passkey.stopped) {
     // Why it was turned off comes before the button that turns it on again: the sentence ends at the button.
     return (
-      <div data-passkey-row="stopped" className={cn(shell, 'flex items-end gap-3')}>
+      <div data-passkey-row="stopped" className={cn(shell, 'flex flex-col gap-2 py-2.5 md:flex-row md:items-end md:gap-3')}>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           {label}
           <p className="leading-relaxed text-foreground">
@@ -519,12 +520,13 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
           </p>
           {missed}
         </div>
-        {enable(t('devices.guard.passkey.enable'))}
+        <span className="self-end">{enable(t('devices.guard.passkey.enable'))}</span>
       </div>
     );
   }
+  const withButton = passkey.state === 'there' || passkey.more;
   return (
-    <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3')}>
+    <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3', withButton ? 'py-1.5' : 'py-2.5')}>
       {label}
       <span className="flex min-w-0 items-center gap-2.5">
         {missed || (passkey.state === 'counts'
