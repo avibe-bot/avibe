@@ -187,7 +187,21 @@ function Test-AvibeRollbackTree(
     # never blocks rollback, while any entry present at cua-driver.exe must be signed.
     $cuDriverPresent = [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)
     if (-not $cuDriverPresent) {
-        try { $null = [IO.File]::GetAttributes($cuDriver); $cuDriverPresent = $true } catch { }
+        try {
+            $null = [IO.File]::GetAttributes($cuDriver)
+            $cuDriverPresent = $true
+        } catch {
+            $ex = $_.Exception
+            $notFound = $false
+            while ($null -ne $ex) {
+                if ($ex -is [IO.FileNotFoundException] -or $ex -is [IO.DirectoryNotFoundException]) {
+                    $notFound = $true
+                    break
+                }
+                $ex = $ex.InnerException
+            }
+            if (-not $notFound) { throw }
+        }
     }
     if ($cuDriverPresent) {
         Test-AvibeAuthenticode $cuDriver
