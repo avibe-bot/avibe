@@ -461,7 +461,8 @@ def log_dial_faults(entries: Any) -> None:
 
 
 _MEMORY_RETURN_MS = ("asked_ms", "answered_ms", "dialled_ms", "carried_ms")
-_MEMORY_RETURN_WORDS = ("yes", "answer")
+# `ahead`: the path began to carry reads before the yes of that stay had come.
+_MEMORY_RETURN_WORDS = ("yes", "answer", "ahead")
 
 
 def log_memory_returns(entries: Any) -> None:

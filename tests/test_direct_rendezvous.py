@@ -1090,7 +1090,8 @@ def test_memory_returns_log_four_numbers_and_one_word_each_and_change_nothing(in
     caplog.set_level("INFO", logger="vibe.direct_rendezvous")
     caplog.clear()
     rows = [{"asked_ms": 3, "answered_ms": 1180, "dialled_ms": 95, "carried_ms": 1184, "word": "yes"},
-            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 120, "carried_ms": 640, "word": "answer"}]
+            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 120, "carried_ms": 640, "word": "answer"},
+            {"asked_ms": 2, "answered_ms": -1, "dialled_ms": 110, "carried_ms": 131, "word": "ahead"}]
     answer = _post(client, {**_body(), "memory_returns": rows}).get_json()
     assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
         k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
@@ -1098,6 +1099,7 @@ def test_memory_returns_log_four_numbers_and_one_word_each_and_change_nothing(in
     assert lines == [
         "direct rendezvous return_from_memory asked_ms=3 answered_ms=1180 dialled_ms=95 carried_ms=1184 word=yes client=ios",
         "direct rendezvous return_from_memory asked_ms=2 answered_ms=-1 dialled_ms=120 carried_ms=640 word=answer client=ios",
+        "direct rendezvous return_from_memory asked_ms=2 answered_ms=-1 dialled_ms=110 carried_ms=131 word=ahead client=ios",
     ]
     for bad in ([], rows * 5, [{**rows[0], "word": "192.168.1.20"}], [{**rows[0], "asked_ms": -2}],
                 [{**rows[0], "carried_ms": 600001}], [{**rows[0], "dialled_ms": True}], [{**rows[0], "host": "x"}],
