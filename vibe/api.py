@@ -7293,15 +7293,7 @@ def _sign_input_from_payload(payload: dict) -> tuple[str, str | None, str | None
             raise VaultApiError("signature scheme does not match the HD chain", code="invalid_hd_wallet", status=409)
         scheme = payload["scheme"] if payload.get("scheme") is not None else expected
     elif payload.get("scheme") is None and raw_context is not None:
-        if vault_arbitrary.is_exact_message_context(raw_context):
-            scheme = vault_solana.SCHEME
-        elif raw_context.get("kind") == vault_arbitrary.BITCOIN_MESSAGE_CONTEXT_KIND:
-            if raw_context.get("standard") == "bip137":
-                scheme = "ecdsa-secp256k1-recoverable"
-            elif raw_context.get("addressType") == "p2tr":
-                scheme = "schnorr-secp256k1-bip341-keypath"
-            else:
-                scheme = "ecdsa-secp256k1-der"
+        scheme = vault_arbitrary.default_scheme(raw_context)
     if new_bitcoin and (scheme != "ecdsa-secp256k1-der" or payload.get("message_hex") is not None):
         raise _new_bitcoin_pairing_error("new Bitcoin contexts require ecdsa-secp256k1-der with a digest")
     if scheme != vault_solana.SCHEME and payload.get("message_hex") is None:

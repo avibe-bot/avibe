@@ -5,7 +5,7 @@ import { VaultApprovalCard } from '@/components/ui/vault-approval-card';
 import type { VaultRequest } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
-import { signRequest, syntheticAddresses, vaultFixtures } from './fixtures';
+import { secret, signRequest, syntheticAddresses, vaultApi, vaultFixtures } from './fixtures';
 
 const digest = '9c2e4b7a1f30d58e6a4b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f';
 const contentHex = '61766962653a70726f6772616d2d6c617965723a6b6579733a76310a'.padEnd(380, '61');
@@ -87,6 +87,11 @@ const digestOnlyRequest: VaultRequest = {
   },
 };
 
+// The card reads a key's addresses from the list of entries.
+const keys = vaultFixtures(vaultApi({
+  secrets: ['PROGRAM_KEYS_ROOT', 'MAIN_WALLET'].map((name) => secret(name, { kind: 'keypair', protection: 'protected', signing_addresses: syntheticAddresses })),
+}));
+
 const noop = () => {};
 const renderCard = (request: VaultRequest) => () => (
   <div className="p-6">
@@ -95,10 +100,10 @@ const renderCard = (request: VaultRequest) => () => (
 );
 
 const designFrames = frames([
-  { name: 'content', title: '审批 · 保护档签任意内容 · 只说多长，内容在安全窗口里看', width: 640, height: 430, status: 'approved', fixtures: vaultFixtures(), render: renderCard(keyListRequest) },
-  { name: 'digest', title: '审批 · 保护档只有摘要 · 标准档今天的那句提醒', width: 640, height: 500, status: 'approved', fixtures: vaultFixtures(), render: renderCard(digestOnlyRequest) },
-  { name: 'content-phone', title: '审批 · 保护档签任意内容 · 手机', width: 390, height: 480, status: 'approved', fixtures: vaultFixtures(), render: renderCard(keyListRequest) },
-  { name: 'digest-phone', title: '审批 · 保护档只有摘要 · 手机', width: 390, height: 560, status: 'approved', fixtures: vaultFixtures(), render: renderCard(digestOnlyRequest) },
+  { name: 'content', title: '审批 · 保护档签任意内容 · 只说多长，内容在安全窗口里看', width: 640, height: 430, status: 'approved', fixtures: keys, render: renderCard(keyListRequest) },
+  { name: 'digest', title: '审批 · 保护档只有摘要 · 标准档今天的那句提醒', width: 640, height: 500, status: 'approved', fixtures: keys, render: renderCard(digestOnlyRequest) },
+  { name: 'content-phone', title: '审批 · 保护档签任意内容 · 手机', width: 390, height: 480, status: 'approved', fixtures: keys, render: renderCard(keyListRequest) },
+  { name: 'digest-phone', title: '审批 · 保护档只有摘要 · 手机', width: 390, height: 560, status: 'approved', fixtures: keys, render: renderCard(digestOnlyRequest) },
 ]);
 
 export default designFrames;

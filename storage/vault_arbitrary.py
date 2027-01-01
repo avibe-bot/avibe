@@ -83,6 +83,18 @@ def is_exact_message_context(context: Any) -> bool:
     return kind == ARBITRARY_CONTENT_CONTEXT_KIND and context.get("hashAlgorithm") == "raw-ed25519"
 
 
+def default_scheme(context: dict[str, Any]) -> str:
+    """The scheme an ordinary key signs this context with when the caller names none: what its receiver checks."""
+    if is_exact_message_context(context):
+        return vault_solana.SCHEME
+    kind = context.get("kind")
+    if kind == BITCOIN_MESSAGE_CONTEXT_KIND and context.get("standard") == "bip322-simple":
+        return vault_bitcoin.BITCOIN_SCHEME if context.get("addressType") == "p2tr" else vault_bitcoin.ECDSA_SCHEME
+    if kind == ARBITRARY_CONTENT_CONTEXT_KIND and context.get("hashAlgorithm") == "sha256":
+        return vault_bitcoin.ECDSA_SCHEME  # files and key lists; the secure window reads a key list under no other
+    return "ecdsa-secp256k1-recoverable"
+
+
 def _sha256(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
@@ -736,7 +748,8 @@ def build_cli_signing_inputs(
         scheme = explicit_scheme or (
             vault_bitcoin.BITCOIN_SCHEME if selection.get("chain") == "bitcoin" and selection.get("address_type", "p2tr") == "p2tr"
             else vault_bitcoin.ECDSA_SCHEME if selection.get("chain") == "bitcoin"
-            else "ecdsa-secp256k1-recoverable"
+            else "ecdsa-secp256k1-recoverable" if selection
+            else default_scheme(ctx)
         )
         return scheme, digest, None, ctx
 

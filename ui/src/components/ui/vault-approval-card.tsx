@@ -320,7 +320,7 @@ const SignMessage: React.FC<{ messageHex: string; scheme: string; address?: stri
 
 /** Content a Protected key signs (ui/design: vault/sign-any/*): how long it is, and that this press does not sign yet.
  *  It never says what the content is: the secure window alone reads it, so the two can never disagree. */
-const SignProtectedContent: React.FC<{ contentHex: string; scheme?: string }> = ({ contentHex, scheme }) => {
+const SignProtectedContent: React.FC<{ contentHex: string; scheme?: string; windowNext: boolean }> = ({ contentHex, scheme, windowNext }) => {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const bytes = Math.floor(contentHex.length / 2);
@@ -346,9 +346,7 @@ const SignProtectedContent: React.FC<{ contentHex: string; scheme?: string }> = 
         </button>
       ) : null}
       {scheme ? <Badge variant="secondary">{scheme}</Badge> : null}
-      <span className="w-full text-[12px] leading-snug text-muted">
-        {t('vaults.approval.contentReviewInWindow')}
-      </span>
+      {windowNext ? <span className="w-full text-[12px] leading-snug text-muted">{t('vaults.approval.contentReviewInWindow')}</span> : null}
     </DetailRow>
   );
 };
@@ -1007,7 +1005,7 @@ export const VaultApprovalCard: React.FC<{
           />
         ) : null}
         {signsContent && signsContent !== 'digest' ? (
-          <SignProtectedContent contentHex={signsContent.content} scheme={delivery.scheme} />
+          <SignProtectedContent contentHex={signsContent.content} scheme={delivery.scheme} windowNext={!approveInBrowser} />
         ) : isSign && signsMessage && typeof signInput === 'string' ? (
           <SignMessage messageHex={signInput} scheme={delivery.scheme ?? 'ed25519'} address={signingAddresses?.solana} />
         ) : isSign && typeof signInput === 'string' ? (

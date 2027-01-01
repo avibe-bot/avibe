@@ -445,6 +445,25 @@ def test_history_never_keeps_the_content_however_the_context_is_spelled(monkeypa
     assert json.loads(written[0])["content_sha256"] == context["digest"]
 
 
+@pytest.mark.parametrize("flags, scheme", [
+    ({"content_text": "a file"}, "ecdsa-secp256k1-der"),  # what release checks read, and the only one a key list is shown under
+    ({"content_text": "a file", "hash_algorithm": "keccak256"}, "ecdsa-secp256k1-recoverable"),
+    ({"content_text": "a file", "scheme": "ecdsa-secp256k1-recoverable"}, "ecdsa-secp256k1-recoverable"),
+    ({"content_text": "a file", "hash_algorithm": "raw-ed25519"}, "ed25519"),
+    ({"eip191_message": "hi"}, "ecdsa-secp256k1-recoverable"),
+    ({"bip137_message": "hi"}, "ecdsa-secp256k1-recoverable"),
+    ({"bip322_message": "hi"}, "schnorr-secp256k1-bip341-keypath"),
+    ({"bip322_message": "hi", "bitcoin_address_type": "p2wpkh"}, "ecdsa-secp256k1-der"),
+    ({"solana_message": "hi"}, "ed25519"),
+])
+def test_an_ordinary_key_signs_with_what_the_receiver_checks(flags, scheme):
+    built, digest, message_hex, context = vault_arbitrary.build_cli_signing_inputs(
+        argparse.Namespace(**flags), selection={}, get_compressed_public_key=lambda: BIP322_OFFICIAL_PUB)
+    assert built == scheme
+    if "scheme" not in flags:  # the same request as JSON, without a scheme
+        assert api._sign_input_from_payload({"digest": digest, "message_hex": message_hex, "signing_context": context})[0] == scheme
+
+
 @pytest.mark.parametrize("from_file", [False, True])
 def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(monkeypatch, tmp_path, capsys, from_file):
     from tests.test_vault_protected_hd import payload as hd_wallet

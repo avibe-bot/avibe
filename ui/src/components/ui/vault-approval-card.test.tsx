@@ -263,6 +263,18 @@ describe('VaultApprovalCard protected custody note', () => {
     expect(screen.getAllByText(en.vaults.approval.signNote)).toHaveLength(1);
     expect(Boolean(screen.queryByText(en.vaults.approval.browserNote))).toBe(desktop);
   });
+
+  // "After Sign you see the content" is untrue where the button hands over to the browser.
+  it.each([false, true])('speaks of the secure window only where it opens next (desktop: %s)', async (desktop) => {
+    if (desktop) Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+    const request = { ...protectedSign, delivery: { ...protectedSign.delivery, signing_context: { kind: 'arbitrary-content-v1', contentHex: '6869', hashAlgorithm: 'sha256', digest: '00'.repeat(32) } } } as unknown as VaultRequest;
+    await act(async () => {
+      render(<I18nextProvider i18n={i18n}><VaultApprovalCard request={request} onResolved={vi.fn()} onCancel={vi.fn()} /></I18nextProvider>);
+    });
+    expect(screen.getByText('2 bytes')).toBeTruthy();
+    expect(Boolean(screen.queryByText(en.vaults.approval.contentReviewInWindow))).toBe(!desktop);
+  });
 });
 
 describe('VaultApprovalCard protected signing completion', () => {

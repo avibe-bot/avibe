@@ -9524,7 +9524,8 @@ def cmd_vault_sign(args):
             needs_approval = vault_service.sign_needs_approval(conn, name, derivation=derivation)
             if meta.get("protection") == "protected" and signing_context is None:
                 raise TaskCliError(
-                    "protected signing requires a message/content flag (--eip191-message, --bip322-message, --bip137-message, --solana-message, --content-text/--content-file/--content-hex), --signing-context-json/--signing-context-file, or explicit --blind-digest",
+                    "A Protected key signs the content, not its digest: pass the message or content flag for it (see help), or --signing-context-file "
+                    "for a transaction. Only if the content cannot be had: --blind-digest; the user then sees the heaviest warning.",
                     code="missing_signing_context",
                     help_command=help_command,
                 )
