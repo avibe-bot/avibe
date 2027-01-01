@@ -419,6 +419,8 @@ def _message(body: bytes):
     (_message(bytes([0, 1, 2])), "arbitrary_content"),
     (_context_of(b"a note"), "arbitrary_content"),
     (_context_of(bytes(range(32))), "digest_only"),
+    (_context_of(b"thirty-two bytes that one reads."), "arbitrary_content"),  # the card showed the text
+    (_message(b"thirty-two bytes that one reads."), "arbitrary_content"),
     (_context_of(b"\x19\x01" + bytes(64)), "digest_only"),  # an order without its fields
     ({"kind": "solana-offchain-message-v1", "messageHex": vault_arbitrary.encode_solana_offchain_message("ab" * 32)}, "digest_only"),
     ({"kind": "evm-transaction"}, "understood"),
