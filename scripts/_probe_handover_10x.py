@@ -1350,6 +1350,28 @@ def main() -> int:
                 )
                 hop_rec["bound_home_up"] = b_up
                 bound_stops.append(b_up)
+            if hop == 1 and os.environ.get("ROW3_EXPECT_DAILY_COPY") == "1":
+                # Gate deputy 63501: with the root key in, the App keeps a daily clone of the database.
+                day_dir = avibe_home / "state" / "backups" / "daily"
+                began = time.monotonic()
+                found: list[str] = []
+                while time.monotonic() - began < 240:
+                    found = sorted(x.name for x in day_dir.glob("*.sqlite")) if day_dir.is_dir() else []
+                    if found:
+                        break
+                    time.sleep(3)
+                waited = round(time.monotonic() - began, 1)
+                bad: list[str] = []
+                for lf in sorted((avibe_home / "logs").glob("*.log")):
+                    for line in lf.read_text(errors="replace").splitlines():
+                        if ("program_layer" in line or "daily_backup" in line) and (
+                            " ERROR " in line or " WARNING " in line or "Traceback" in line
+                        ):
+                            bad.append(line[:220])
+                hop_rec["daily_copy"] = {"files": found, "waited_s": waited, "log": bad[:8]}
+                row3._log(f"[h10x] HOP {hop} DAILY COPY: {json.dumps(hop_rec['daily_copy'])}")
+                if not found:
+                    raise RuntimeError("hop1_no_daily_copy_within_240s")
             report["hops"].append(hop_rec)
 
             # Reset back to V1 via back.sh for next hop (if more hops remain)
