@@ -25,6 +25,7 @@ from core.computer_cli import (
     format_human_result,
     prepare_arguments_for_output,
     redact_desktop_image_data,
+    session_cli_arguments_allowed,
     tool_for_command,
     translate_computer_error,
     write_screenshot,
@@ -169,6 +170,15 @@ def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> N
         tool = tool_for_command(path)
         arguments = build_driver_arguments(args.args_json, args.arg)
         arguments = prepare_arguments_for_output(tool, arguments, args.output)
+        if tool == "select_file":
+            # This command is mediated by the Controller. Native proof is
+            # deliberately absent from its public example and CLI arguments.
+            assert session_cli_arguments_allowed(tool, arguments)
+            assert Path(arguments["path"]).is_absolute()
+            for private in ("picker", "file_identity", "policy_revision"):
+                assert not session_cli_arguments_allowed(tool, {**arguments, private: "forged"})
+            covered_tools.add(tool)
+            continue
         errors = sorted(
             Draft7Validator(schemas[tool]).iter_errors(
                 {**arguments, "session": "example"} if "session" in schemas[tool].get("properties", {}) else arguments

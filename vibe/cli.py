@@ -17286,6 +17286,7 @@ def build_parser(*, account_browser: bool = False):
         ("drag", "Drag an observed target"),
         ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
+        ("select-file", "Select one local file in an open macOS file picker"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
     ):
@@ -19942,6 +19943,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Desktop mode also requires the instance switch at Controller dispatch.
     ("computer", "observe", "desktop"): "member",
     ("computer", "desktop-input"): "member",
+    ("computer", "select-file"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",
