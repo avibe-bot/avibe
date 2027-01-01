@@ -432,6 +432,12 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   blobs with the raw GitHub URLs at the verified candidate SHA as stand-ins
   for the two public URLs. Neither the rehearsal nor RC publication reads or
   moves `install-stable`.
+- **Before raising `requires-python`:** The public stable installer at
+  `https://avibe.bot/install.sh` must already support `--restart` from a
+  previous stable release before publishing a release that raises
+  `requires-python`. Verify the published script and receipt against the
+  current `install-stable` pointer before raising the floor; never move
+  `install-stable` for an RC.
 - **PyPI:** In GitHub Settings → Environments and the two PyPI projects'
   publishing settings, verify the `pypi` (`avibe-os`) and `pypi-vibe-remote`
   (`vibe-remote`) trusted publishers match this repo, `publish.yml`, and their

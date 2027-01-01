@@ -1,4 +1,4 @@
-import type { UpdateSnapshot } from '../../../components/update/types';
+import type { PythonRequirement, UpdateSnapshot } from '../../../components/update/types';
 import type { DockDoc } from '../../../context/dockDoc';
 import type {
   ScopeKind,
@@ -380,6 +380,8 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   activation_notice?: string | null;
   restarting: boolean;
   upgrade_result?: UpdateSnapshot['upgrade_result'];
+  install_failure?: string | null;
+  python_requirement?: PythonRequirement | null;
   code?: string;
   error?: never;
 };

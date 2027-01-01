@@ -15874,6 +15874,7 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradePythonError,
         UpgradeSpaceError,
         package_space_detail,
         _candidate_python,
@@ -16085,6 +16086,17 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradePythonError as exc:
+        print(str(exc))
+        if exc.stable:
+            print("Your current version still works. To update, leave any virtual environment first.")
+            if os.name == "nt":
+                print("In PowerShell, run:")
+                print("irm https://avibe.bot/install.ps1 | iex")
+            else:
+                print("Avibe will restart once, briefly interrupting work in progress. Run:")
+                print("bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'")
+        return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
         if exc.cache_hint_eligible:

@@ -1396,7 +1396,12 @@ class UpdateChecker:
                     logger.warning("Upgrade completed without restart; manual restart required")
                 return result
             else:
-                logger.error("Upgrade failed: %s", result.get("install_failure") or result["message"])
+                reason = result.get("install_failure")
+                # This diagnostic contains just the required and current Python
+                # versions. Other installer details may include private paths.
+                if reason == "python_version":
+                    reason = result["message"]
+                logger.error("Upgrade failed: %s", reason or result["message"])
                 if result.get("output"):
                     logger.error(f"Output: {result['output']}")
                 self._remove_update_marker()
