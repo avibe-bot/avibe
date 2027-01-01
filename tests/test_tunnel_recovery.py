@@ -508,6 +508,69 @@ def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_
     assert remote_access._connector_can_start_in_monitor(config)
 
 
+def _restart_from_stale_drain():
+    """Run the monitor in a new interpreter, without an installer or external reporting."""
+    from unittest.mock import patch
+
+    config = V2Config.load()
+    home = Path(os.environ['AVIBE_HOME'])
+    drain = remote_access._state_connector('draining')
+    assert drain
+    # A reused PID with an unreadable command must be released on birth evidence alone.
+    if sys.argv[1] == 'reused_pid':
+        command = runtime.get_process_command
+        runtime.get_process_command = lambda pid: '' if pid == drain['pid'] else command(pid)
+        assert remote_access._cloudflared_pid_state(drain['pid']) == 'unknown'
+        assert runtime.process_create_time(drain['pid']) > drain['started_at']
+    else:
+        assert remote_access._cloudflared_pid_state(drain['pid']) == 'dead'
+    with (patch.object(runtime, 'get_working_dir', return_value=home),
+          patch.object(remote_access, '_ensure_cloudflared_pin', return_value=None),
+          patch.object(remote_access, '_version', return_value='fixture'),
+          patch.object(remote_access, '_report_runtime_status_async'),
+          patch.object(runtime, 'stop_pid', side_effect=AssertionError('unexpected stop'))):
+        schedule = remote_access._ConnectorRestartSchedule()
+        remote_access._reconcile_connector_lifecycle()
+        assert remote_access._state_connector('draining') is None, 'stale drain still reserves the lane'
+        assert not remote_access._restart_exited_connector(config, schedule, 1000)
+        assert remote_access._restart_exited_connector(config, schedule, 1000 + schedule.delay_seconds)
+        assert not remote_access._restart_exited_connector(config, schedule, 2000)
+        assert remote_access._cloudflared_pid_state(remote_access._read_pid()) == 'cloudflared'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
+@pytest.mark.parametrize('power_state', ['dead_drain', 'reused_pid', 'both_dead'])
+def test_ra_tq_042_stale_drain_after_power_loss(monkeypatch, tmp_path, request, power_state):
+    """A stale drain must neither signal a stranger nor prevent the one requested restart."""
+    config, original, url = _start_fixture_original(monkeypatch, tmp_path, True)
+    request.addfinalizer(lambda: remote_access.stop(config))
+    assert runtime.stop_pid(original, timeout=5)
+    assert remote_access._cloudflared_pid_state(original) == 'dead'
+    drain = {'pid': original, 'started_at': time.time() - 900, 'metrics_url': url}
+    if power_state == 'both_dead':
+        other = subprocess.run([sys.executable, '-c', 'import os; print(os.getpid())'],
+                               check=True, text=True, capture_output=True, timeout=5)
+        drain['pid'] = int(other.stdout)
+    else:
+        remote_access._replace_state_connector('active', None)
+        remote_access._pid_path().unlink(missing_ok=True)
+    with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']) as stranger:
+        try:
+            if power_state == 'reused_pid':
+                drain['pid'] = stranger.pid
+            remote_access._replace_state_connector('draining', drain)
+            result = subprocess.run([sys.executable, '-c',
+                                     'from tests.test_tunnel_recovery import _restart_from_stale_drain; '
+                                     '_restart_from_stale_drain()', power_state], cwd=Path(__file__).resolve().parents[1],
+                                    capture_output=True, text=True, timeout=25)
+            assert result.returncode == 0, result.stderr
+            assert stranger.poll() is None
+            assert remote_access._state_connector('draining') is None
+            assert list(map(int, (tmp_path / 'connector-starts').read_text().split())) == [original, remote_access._read_pid()]
+        finally:
+            stranger.terminate()
+
+
 def test_optimizer_renewal_busy_cannot_clear_another_candidate(monkeypatch, tmp_path):
     config, _, _, _ = _setup_recovery(monkeypatch, tmp_path, _quality(200))
     candidate = {'pid': 333, 'metrics_url': 'http://127.0.0.1:29003'}
