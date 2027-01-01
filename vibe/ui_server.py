@@ -4453,6 +4453,10 @@ class _SetupNetworkMiddleware:
             finally:
                 ui_liveness.loopback.reset(token)
             return
+        # A visitor can be using this generation even if this computer
+        # cannot reach its own public address. This is not an admission check.
+        if scope.get('path') != '/health' or not conn.headers.get(connector_delivery.CHALLENGE):
+            await connector_delivery.observe(scope)
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
         # take locality, host, or a port from this scheme hint.

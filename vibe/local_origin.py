@@ -711,7 +711,7 @@ def accepted_peer(scope, rows, port: int) -> bool:
     """Strict evidence for one specific process, not the local admission decision."""
     sock = scope['state'][_KEY].sock
     peer, listener = _endpoint(sock.getpeername()), _endpoint(sock.getsockname())
-    return (listener[1] == port and _probe(scope) and scope['path'] == '/health'
+    return (listener[1] == port and scope.get('type') in ('http', 'websocket')
             and any(row.status == psutil.CONN_ESTABLISHED and row.raddr
                     and _endpoint(row.laddr) == peer and _endpoint(row.raddr) == listener for row in rows)
             and _connected(sock))

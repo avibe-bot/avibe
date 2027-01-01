@@ -90,9 +90,16 @@ receive a fresh response from this UI through the confined connector. Verify
 the accepted connection against that process and recheck the active slot and
 launch identity before recording the stock version and policy number. An
 unrelated 200, a cached response or a reply through a different process is
-not proof. A network that hides this computer's own public address can
-prevent confirmation. Neither a pin nor a rule change resets the history.
-An unreadable success record is not evidence of a new installation.
+not proof. On a registered line, retry only with a recent gateway failure
+or a full response timeout after the HTTPS request was written. A stalled
+resolver or a failed proxy connection or handshake is not that evidence.
+A visitor's request on this launch's actual socket preserves the line even
+if this computer cannot reach its own public address. It does not establish
+that the visitor received a reply. If neither observation is possible, a
+registered but inaccessible line may remain so: first restore access to
+the public name from this computer. There is no manual policy bypass.
+Neither a pin nor a rule change resets the history. An unreadable success
+record is not evidence of a new installation.
 
 Before the next pin or policy change, ship the immediately preceding pair
 as well. After three unsuccessful attempts with the new pair, retry **only**

@@ -1,8 +1,8 @@
 """Witness one public round trip on the UI monitor's existing single-flight probe.
 
 The monitor and /health live in the same process. Only a locally outstanding
-question can trigger inspection. Neither the question nor its independent
-answer is a credential; no endpoint or process information leaves this UI.
+question can earn a receipt. Neither the question nor its independent answer
+is a credential; no endpoint or process information leaves this UI.
 """
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from dataclasses import dataclass
 import secrets
 import threading
 import time
-
-import requests
+from typing import TYPE_CHECKING
 
 from vibe import connector_policy as policy
+
+if TYPE_CHECKING:
+    import requests
 
 CHALLENGE = 'X-Avibe-Delivery-Challenge'
 ANSWER = 'X-Avibe-Delivery-Answer'
@@ -27,13 +29,21 @@ class Trial:
     since: float
     cancelled: bool = False
     returned: bool = False
+    failure_at: float | None = None
 
-    def cancel(self, *, unless_answered: bool = False) -> bool:
+    def cancel(self, *, unless_answered: bool = False, require_failure_within: float | None = None) -> bool:
         global _pending
         with _lock:
             pending = _pending if _pending and _pending.trial is self else None
-            if unless_answered and (self.returned or self.cancelled or (pending and time.monotonic() < pending.deadline)):
-                return False
+            if unless_answered:
+                now = time.monotonic()
+                if (self.returned or self.cancelled or (pending and now < pending.deadline)
+                        or _inspecting or _received == self.active):
+                    return False
+                if require_failure_within is not None and (
+                    self.failure_at is None or not 0 <= now - self.failure_at <= require_failure_within
+                ):
+                    return False
             self.cancelled = True
             if pending:
                 _pending = None
@@ -70,9 +80,65 @@ class _Question:
 
 _lock = threading.Lock()
 _pending: _Question | None = None
+# Visitors can precede the monitor's first tick or arrive while it is paused.
+# Keep their evidence across pauses, never across launch generations.
+_received: dict | None = None
+_inspecting = 0
+
+
+def carrying(active: dict) -> bool:
+    receipt = active.get('network_policy')
+    if not isinstance(receipt, dict) or receipt.get('state') != 'applied':
+        return False
+    with _lock:
+        return _received == active or bool(_inspecting)
+
+
+async def observe(scope) -> None:
+    """One-way traffic preserves service. It can never grant a permanent receipt."""
+    global _inspecting, _received
+    if policy.platform != 'darwin':
+        return
+    from vibe import local_origin
+
+    connection = scope.get('state', {}).get(local_origin._KEY)
+    if connection is None or getattr(connection, 'delivered', False):
+        return
+    with _lock:
+        if _inspecting >= 4:
+            return
+        _inspecting += 1
+
+    def inspect():
+        if not policy.first_use():
+            return {}  # No first-use decision for this transport to protect.
+        from vibe import remote_access as remote
+
+        active = remote._state_connector('active') or {}
+        if policy.owns_active(active, scope=scope):
+            return active
+        return None
+
+    try:
+        record = await asyncio.wait_for(asyncio.to_thread(inspect), .75)
+        if record:
+            with _lock:
+                _received = record
+        # This TCP connection cannot move to another process across launches.
+        # A failed inspection must still be retryable on the next request.
+        if record is not None:
+            connection.delivered = True
+    except Exception:
+        pass  # Never change admission or the response on an optional read failure.
+    finally:
+        with _lock:
+            _inspecting -= 1
 
 
 async def answer(scope, challenge: str) -> dict[str, str]:
+    if (scope.get('type') != 'http' or scope.get('method') != 'GET' or scope.get('path') != '/health'
+            or scope.get('raw_path', b'/health') != b'/health'):
+        return {}
     with _lock:
         q = _pending
         if q is None or q.claimed or challenge != q.nonce or time.monotonic() >= q.deadline:
@@ -127,22 +193,34 @@ class _Window:
         with _lock:
             if not trial.cancelled and not trial.returned and trial.url == url:
                 q = _Question(trial, secrets.token_hex(16), time.monotonic() + timeout)
+                trial.failure_at = None  # A stalled setup cannot reuse a prior gateway error.
                 _pending = q
             else:
                 q = None
         if q is None:
             return self.session.get(url, headers=headers, timeout=timeout, **kwargs)
-        verified = False
+        from vibe import tunnel_quality
+
+        verified = failed = False
         try:
             response = self.session.get(url, headers={**headers, CHALLENGE: q.nonce}, timeout=timeout, **kwargs)
             verified = bool(q.reply and response.status_code == 200 and response.headers.get(ANSWER) == q.reply)
+            # A gateway failure can identify an inaccessible origin. A proxy
+            # refusing CONNECT, TLS setup, a redirect or an unrelated 2xx cannot.
+            failed = 500 <= response.status_code < 600 and time.monotonic() < q.deadline
+        except tunnel_quality._HealthResponseTimeout as exc:
+            # Only the instrumented connection proves the request was written.
+            failed = exc.args[0] >= tunnel_quality.RECOVERY_RESPONSE_TIMEOUT_MS
+            raise
         finally:
             # A retry cannot pass between accepting an answer and publishing
-            # that fact. An expired or invalidated question has no effect.
+            # that fact. Discard a previous failure on inconclusive setup.
             with _lock:
                 if _pending is q:
                     _pending = None
-                    if verified and time.monotonic() < q.deadline:
+                    now = time.monotonic()
+                    trial.failure_at = now if failed else None
+                    if verified and now < q.deadline:
                         trial.returned = True
         if trial.returned:
             trial.confirm()
