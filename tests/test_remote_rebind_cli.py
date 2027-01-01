@@ -135,7 +135,7 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
                  "The Avibe on avibe.bot is not deleted.", "No credential is changed",
                  "whoever holds the copy can still use it", "This cannot be undone."):
         assert out.index(loss) < question, loss
-    # The browser way comes first and says what binding again does not do.
+    # The browser way comes first and says who may have to sign in once more.
     assert out.index("1. Bind remote access again") < out.index("2. Bind as a new computer") < question
     assert "ssh -L 5123:127.0.0.1:5123" in out and "phones and browsers may have to sign in once more." in out
     # The account and domain shown are the ones avibe.bot reported, before anything is accepted.

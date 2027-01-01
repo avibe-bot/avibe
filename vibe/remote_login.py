@@ -43,8 +43,8 @@ TEXT = {
     "again": (
         "The saved binding of this computer is damaged or missing. If its Avibe still exists on\n"
         "avibe.bot, you get it back by signing in with the account that owns it. The address, who\n"
-        "can open it, the workspace and the chats stay. Phones and browsers have to sign in once\n"
-        "more.\n"
+        "can open it, the workspace and the chats stay. Phones and browsers may have to sign in\n"
+        "once more.\n"
         "\n"
         "You will get a link. Open it on any device and sign in. Then come back here: this\n"
         "terminal shows the account and the address and asks you to confirm.\n"

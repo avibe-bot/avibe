@@ -1022,18 +1022,19 @@ To look again:
 `vibe remote rebind --help` and the changed lines of `vibe remote pair --help`
 are in `vibe/cli.py` (`_remote_rebind_help_text`, `_remote_pair_examples_text`).
 They carry the same sentences as C2, D1 and F1 in short form: the names say 30
-days, the browser way carries Product's sentence (signed-in devices reconnect by
-themselves), and the pair help says that pairing over a bound computer replaces
-the binding: if the address stays the same, signed-in devices reconnect by
-themselves; if it changes, the new address has to be opened on them; and remote
-access stays off where it was off (lead, November 24).
+days, the browser way carries Product's sentence (phones and browsers may have to sign
+in once more), and the pair help says that pairing over a bound computer replaces
+the binding: phones and browsers may then have to sign in once more; if the
+address changes, the new one has to be opened on them; and remote access stays
+off where it was off (lead, November 24; Product, January 1).
 
 ## What was decided, and what is open
 
 - **English only at the terminal**, written in code; no catalog entries, no
   `--lang` (Product).
 - **C2, D1, E3, F1, G4** decided by Product on November 21; **G1** and **B6**'s third sentence on November 22. D1 ends with the
-  "also delete the old Avibe" sentence; C2 keeps the original one. Names say 30
+  "also delete the old Avibe" sentence; C2 says since January 1 that binding
+  again stops the copy's remote access (Product). Names say 30
   days and never mention the margin.
 - **G2**: the offer of a new computer after the loopback refusal stays, as a
   separate choice that defaults to no. **G8**: an unexplained refusal infers
