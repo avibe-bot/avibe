@@ -534,7 +534,7 @@ class RuntimeWorkSupervisor:
             and self._active
             and not self._stopping
         ):
-            registration.rewind_requested = True
+            self._look_from_the_beginning(registration)
             registration.wake("timer_wakes")
 
     async def run_in_partition(
@@ -639,13 +639,18 @@ class RuntimeWorkSupervisor:
             return
         registration.rewind_after_partitions.remove(partition)
         if registration.live:
-            if registration.token.lane in _PAGE_DRIVEN and (
-                registration.scan_cursor is not None or registration.scan_started_at is not None
-            ):
-                registration.rewind_at_end = True
-            else:
-                registration.rewind_requested = True
+            RuntimeWorkSupervisor._look_from_the_beginning(registration)
             registration.wake()
+
+    @staticmethod
+    def _look_from_the_beginning(registration: _Registration) -> None:
+        """A page-driven scan under way reaches its end first. Else many that cannot go yet keep it from all behind them."""
+        if registration.token.lane in _PAGE_DRIVEN and (
+            registration.scan_cursor is not None or registration.scan_started_at is not None
+        ):
+            registration.rewind_at_end = True
+        else:
+            registration.rewind_requested = True
 
     async def run_sync(self, operation: Callable[[], _T]) -> _T:
         """Run blocking store work without abandoning its exact worker future."""

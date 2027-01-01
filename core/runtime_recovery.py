@@ -88,9 +88,9 @@ class SessionDeliveryRecoveryHandler:
             supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
             if supervisor is not None:
                 supervisor.notify_lane_after(RuntimeWorkLane.SESSION_DELIVERIES, OUTAGE_RECHECK_SECONDS)
-                # Rewind once after recording the hold so this partition can
-                # admit its runnable successor on the same clock tick.
-                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                # One more look after recording the hold, so that this partition
+                # can admit its runnable successor without waiting for the clock.
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES)
             return True
         return await self.manager.recover_runtime_delivery_observation(observation)
 
