@@ -305,6 +305,26 @@ async def test_a_renewal_while_the_provider_is_asked_counts(ended):
     assert ended.service.events.list() == []
 
 
+async def test_a_test_that_succeeds_while_the_provider_is_asked_counts(ended):
+    assert await ended.rounds(0, 5) == 'standby'
+
+    async def tested_meanwhile(*_):
+        assert (await ended.service.probe_source(ended.source.id, {'model': ended.model}))['reachable']
+        raise ended.refused
+
+    ended.adapter.subscription_quota.side_effect = tested_meanwhile
+    assert await ended.rounds(5) == 'standby'
+
+
+async def test_listing_the_models_again_does_not_reopen_an_ended_sign_in(ended):
+    """The engine lists them without asking the provider."""
+    assert await ended.rounds(0, 5, 5) == 'needs_action'
+    await ended.service.refresh_source(ended.source.id)
+    assert await ended.rounds(5) == 'needs_action'
+    ended.ends(hours=8)
+    assert await ended.rounds(5) == 'standby'
+
+
 async def test_opening_the_page_does_not_wait_for_a_provider_that_does_not_answer(ended):
     ended.adapter.subscription_quota = AsyncMock(side_effect=asyncio.Event().wait)
     for _ in range(3):

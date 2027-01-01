@@ -3915,6 +3915,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return False
         if not confirm and source.manual_test_identity == identity_digest(source):
             return False  # A manual recovery supersedes an older grant mark.
+        if (not confirm and not check_grant and source.state.detail_key == "models.source.needs_action.oauth_expired"
+                and "blocked_at" in source.subscription_times):
+            return True  # Ended without a refusal the engine can name: there is no mark, and only a renewal reopens it.
         if not confirm and not check_grant and (
             source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
         ):
@@ -4047,8 +4050,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             config = await asyncio.to_thread(self.store.load)
             current = next((s for s in config.sources if s.id == source.id), None)
-            if current is None or source_identity(current) != source_identity(source):
-                return
+            if (current is None or source_identity(current) != source_identity(source)
+                    or current.subscription_times != source.subscription_times):
+                return  # Another sign-in, or it has answered meanwhile, as in a Test.
             if await self._write_source_blocker_locked(
                 config, current, backend="system", model_id=None, reason="credential_expired",
                 detail_key="models.source.needs_action.oauth_expired",
