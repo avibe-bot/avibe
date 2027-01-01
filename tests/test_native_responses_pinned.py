@@ -198,7 +198,7 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
             last = json.loads((await r.read()).splitlines()[-1])
         assert 'ses_recheck' not in hub.gateway._native.pool._entries
         if stage == 'before_commit':
-            assert len(hub.frames) == 1 and last == {'disposition': 'unknown'}
+            assert len(hub.frames) == 1 and last['disposition'] == 'committed' and last['reusable'] is False
             return
         assert not hub.frames
         marker = gw.assert_http_handback(last)

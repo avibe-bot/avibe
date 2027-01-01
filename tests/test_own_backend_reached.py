@@ -96,7 +96,6 @@ def world(monkeypatch, tmp_path):
     for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CURL_CA_BUNDLE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("requests.utils.get_environ_proxies", lambda url, no_proxy=None: dict(made.proxies))
-    monkeypatch.setattr("vibe.system_secrets.resolve_remote_access", lambda config: (config.remote_access.vibe_cloud, SimpleNamespace(error=None, state="ready")))
     monkeypatch.setattr(binding_unbind, "valid_operation", lambda operation: True)
     made, connect = SimpleNamespace(proxies={}, dialled=[], servers=[]), socket.create_connection
 

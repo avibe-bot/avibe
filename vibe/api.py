@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import errno
 import hashlib
 import ipaddress
 import json
@@ -9848,7 +9849,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             plan = record_install_locked(version_info.get("latest"), plan, safe_cwd)
             result = execute_upgrade_plan(
                 plan,
-                run=subprocess.run,
+                run=_run_package_command,
                 capture_output=True,
                 text=True,
                 # A wheel install copies the complete candidate environment before
@@ -10084,12 +10085,31 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         }
 
 
+def _run_package_command(*args, **kwargs) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(*args, **kwargs)
+    except OSError as exc:
+        # Only the spawn boundary identifies a bare EAGAIN as process exhaustion.
+        if exc.errno == errno.EAGAIN:
+            raise RuntimeError("Cannot spawn process: EAGAIN") from exc
+        raise
+
+
 def _package_failure_code(*streams: str | None) -> str:
     # Only summarize diagnostics attributable to this invocation. Do not copy
     # raw installer output (including private index URLs) to persisted state.
     text = "\n".join(s for s in streams if s)
     if installer_no_space(text):
         return "enospc"
+    # EAGAIN alone also describes network I/O and lock contention. Look for
+    # the operation that failed, even when uv ends with a wheel read error.
+    if re.search(r"(?:can't|cannot|unable to) start (?:a )?new thread\b", text, re.I) or re.search(
+        r"\b(?:ThreadPoolBuildError|pthread_create|(?:v?fork|posix_spawnp?)|"
+        r"(?:spawn|start|create)(?: a)?(?: new| worker| os)? (?:thread|process))\b"
+        r"[\s\S]{0,512}?(?:resource temporarily unavailable|\bEAGAIN\b|os error 11\b)",
+        text, re.I,
+    ):
+        return "process_limit"
     if re.search(r"permission denied|\bEACCES\b", text, re.I):
         return "permission_denied"
     if re.search(r"connection (?:refused|reset)|temporary failure in name resolution|network is unreachable", text, re.I):

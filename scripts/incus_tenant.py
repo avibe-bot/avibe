@@ -62,6 +62,10 @@ class TenantSpec:
     backend: str
     install_package_spec: str | None
 
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", self.processes) or int(self.processes) < 4096:
+            raise TenantError("--processes must be an integer of at least 4096.")
+
     @property
     def project(self) -> str:
         return project_name(self.tenant)
@@ -257,6 +261,7 @@ def cloud_init_user_data(spec: TenantSpec) -> str:
         After=network-online.target
 
         [Service]
+        TasksMax=infinity
         Type=oneshot
         User={TENANT_USER}
         Group={TENANT_USER}
@@ -648,7 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--cpus", default="2", help="CPU limit, for example 2.")
     create.add_argument("--memory", default="4GiB", help="Memory limit, for example 4GiB.")
     create.add_argument("--disk", default="30GiB", help="Root disk limit, for example 30GiB.")
-    create.add_argument("--processes", default="4096", help="Process count limit.")
+    create.add_argument("--processes", default="4096", help="Tenant process and thread limit (minimum 4096).")
     create.add_argument("--storage-pool", default=DEFAULT_STORAGE_POOL, help="Incus storage pool.")
     create.add_argument("--network", default=DEFAULT_NETWORK, help="Incus managed bridge network.")
     create.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help="Tenant Web UI port inside the instance.")
