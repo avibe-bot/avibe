@@ -361,6 +361,7 @@ async def test_a_resumed_trimmed_checkpoint_that_is_refused_is_not_tried_once_mo
     harness.provider.scripts.extend([refused, [Done(assistant("answered"))]])
     await _turn(harness, "new input")
     assert _texts(harness, "result")[-1] == "answered" and len(harness.provider.requests) == before + 2
+    assert not any(row.kind == "compaction" for row in await harness.context_rows())  # It can still go out, so whole.
 
 
 @pytest.mark.parametrize("edit", [False, True])
