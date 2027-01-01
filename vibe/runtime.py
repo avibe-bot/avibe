@@ -215,6 +215,7 @@ _lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
+_LAST_UI_PROBE_TIMED_OUT = threading.local()
 # /ready can spend up to two seconds in the Controller health probe.
 UI_ADOPTION_PROBE_TIMEOUT_SECONDS = 3.0
 # Preserve the desktop host's DEFAULT_PROBE_TIMEOUT when Python owns the wait.
@@ -3803,9 +3804,13 @@ def _ui_health_urls(host: str, port: int) -> tuple[str, ...]:
     return tuple(urls)
 
 
-def _ui_ready_identity_state(response) -> bool | None:
+def _ui_ready_identity_state(response, *, propagate_timeout: bool = False) -> bool | None:
     try:
         payload = json.loads(response.read().decode("utf-8"))
+    except TimeoutError:
+        if propagate_timeout:
+            raise
+        return None
     except (AttributeError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
@@ -3858,20 +3863,51 @@ def _ui_ready_payload_state(status: int, payload) -> bool | None:
     return None
 
 
-def _ui_server_readiness(host: str, port: int, timeout: float = 0.5) -> bool | None:
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return True
+    return False
+
+
+def _ui_server_probe_status(host: str, port: int, timeout: float = 0.5) -> str:
     for health_url in _ui_health_urls(host, port):
         try:
             with urllib.request.urlopen(health_url, timeout=timeout) as response:
                 if health_url.endswith("/ready"):
-                    return _ui_ready_identity_state(response)
+                    state = _ui_ready_identity_state(response, propagate_timeout=True)
+                    if state is True:
+                        return "ready"
+                    if state is False:
+                        return "not_ready"
+                    return "incompatible"
                 if response.status != 200:
-                    return None
+                    return "incompatible"
         except urllib.error.HTTPError as exc:
             if health_url.endswith("/ready"):
-                return _ui_ready_identity_state(exc)
-            return None
-        except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-            return None
+                try:
+                    state = _ui_ready_identity_state(exc, propagate_timeout=True)
+                except TimeoutError:
+                    return "timed_out"
+                if state is True:
+                    return "ready"
+                if state is False:
+                    return "not_ready"
+                return "incompatible"
+            return "incompatible"
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+            return "timed_out" if _is_timeout_error(exc) else "incompatible"
+    return "incompatible"
+
+
+def _ui_server_readiness(host: str, port: int, timeout: float = 0.5) -> bool | None:
+    status = _ui_server_probe_status(host, port, timeout=timeout)
+    _LAST_UI_PROBE_TIMED_OUT.value = status == "timed_out"
+    if status == "ready":
+        return True
+    if status == "not_ready":
+        return False
     return None
 
 
@@ -4067,6 +4103,50 @@ def _macos_origin_owned(holder, owner, target, port):
 
 def _is_ui_server_command(command: str) -> bool:
     return "vibe.ui_server" in command and "run_ui_server" in command
+
+
+def _ui_command_target(argv: list[str] | None, command: str | None) -> tuple[str, str] | None:
+    if argv and len(argv) >= 5 and _is_ui_server_argv(argv):
+        return argv[3], argv[4]
+    if not command:
+        return None
+    try:
+        tokens = shlex.split(command, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = []
+    if len(tokens) >= 5 and _is_ui_server_argv(tokens):
+        return tokens[3], tokens[4]
+    if (
+        len(tokens) >= 5
+        and "run_ui_server(sys.argv[1], int(sys.argv[2]))" in command
+        and tokens[-1].isdigit()
+    ):
+        return tokens[-2], tokens[-1]
+    match = re.search(r"run_ui_server\(\s*['\"]([^'\"]+)['\"]\s*,\s*(\d+)\s*\)", command)
+    if match:
+        return match.group(1), match.group(2)
+    return None
+
+
+def _should_keep_unresponsive_ui() -> bool:
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+
+    return os.environ.get(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV) == "1"
+
+
+def _ui_pid_matches_target(pid: int, host: str, port: int) -> bool:
+    from vibe.desktop_runtime import _normalized_bind_host
+
+    argv: list[str] | None = None
+    try:
+        argv = psutil.Process(pid).cmdline()
+    except (psutil.Error, OSError, ValueError):
+        argv = None
+    target = _ui_command_target(argv, get_process_command(pid))
+    if target is None:
+        return False
+    observed_host, observed_port = target
+    return _normalized_bind_host(observed_host) == _normalized_bind_host(host) and observed_port == str(port)
 
 
 def _pid_matches_ui_server(pid: int) -> bool:
@@ -4401,7 +4481,30 @@ def start_ui(
         if existing_pid and pid_alive(existing_pid):
             is_ui_server = _claim_recorded_ui(existing_pid)
             foreign = is_ui_server and _ui_of_another_program(existing_pid)
+            _LAST_UI_PROBE_TIMED_OUT.value = False
             if is_ui_server and not foreign and ui_server_compatible(host, port):
+                if start_info is not None:
+                    start_info.capture(existing_pid, reused=True)
+                return existing_pid
+            if (
+                is_ui_server
+                and not foreign
+                and _should_keep_unresponsive_ui()
+                and getattr(_LAST_UI_PROBE_TIMED_OUT, "value", False)
+                and _ui_pid_matches_target(existing_pid, host, port)
+            ):
+                # Only the desktop shell's first automatic recovery sets
+                # AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI=1. While the service/disk
+                # is momentarily stalled, keeping the live UI for this exact
+                # address avoids killing open pages and spawning a replacement;
+                # Retry, terminal starts, and escalated recoveries leave the
+                # flag unset so a permanently hung UI is stopped and replaced.
+                logger.warning(
+                    "Keeping unresponsive live UI process pid=%s for %s:%s instead of replacing it",
+                    existing_pid,
+                    host,
+                    port,
+                )
                 if start_info is not None:
                     start_info.capture(existing_pid, reused=True)
                 return existing_pid

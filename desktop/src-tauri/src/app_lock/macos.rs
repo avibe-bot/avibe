@@ -329,10 +329,13 @@ fn change_policy(app: &AppHandle, policy: Policy, send: Reply) {
     sync_windows(app);
 }
 fn ensure_caller(window: &Webview) -> Result<(), String> {
-    if crate::pet::is_workbench(window) && window.url().is_ok_and(|url| !url.path().starts_with("/show/")) {
-        Ok(())
-    } else {
-        Err("App Lock settings require the main local Workbench.".into())
+    if !window.url().is_ok_and(|url| !url.path().starts_with("/show/")) {
+        return Err("App Lock settings require the main local Workbench.".into());
+    }
+    match crate::pet::ensure_workbench(window) {
+        Ok(()) => Ok(()),
+        Err(error) if error == crate::DESKTOP_SHELL_RECONNECTING_ERROR => Err(error),
+        Err(_) => Err("App Lock settings require the main local Workbench.".into()),
     }
 }
 fn authenticate(app: &AppHandle, purpose: Authentication, reply: Option<Reply>) {

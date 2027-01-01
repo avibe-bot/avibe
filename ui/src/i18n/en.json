@@ -630,6 +630,7 @@
     }
   },
   "common": {
+    "desktopShellReconnecting": "The desktop app is not connected to Avibe right now. It is reconnecting.",
     "back": "Back",
     "continue": "Continue",
     "save": "Save",

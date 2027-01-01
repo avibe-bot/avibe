@@ -9405,6 +9405,7 @@ async def _run_update_control(action: str, enabled: bool | None = None):
         expire_control_request,
     )
     from vibe.desktop_update_request import DesktopUpdateRequestError
+    from vibe.desktop_update_status import is_desktop_shell_reconnecting
     from vibe.sse_broker import broker
     from vibe.upgrade import is_desktop_managed_runtime
 
@@ -9432,6 +9433,9 @@ async def _run_update_control(action: str, enabled: bool | None = None):
             return jsonify({"ok": False, "error": "update_check_failed", "snapshot": snapshot}), 502
         return jsonify({"ok": True, "snapshot": snapshot})
 
+    if await asyncio.to_thread(is_desktop_shell_reconnecting):
+        return jsonify({"ok": False, "error": "desktop_shell_reconnecting"}), 503
+
     try:
         decision = await asyncio.to_thread(create_or_reuse_control_request, action, enabled)
     except DesktopUpdateRequestError as exc:
@@ -9452,7 +9456,12 @@ async def _run_update_control(action: str, enabled: bool | None = None):
         remaining = deadline - loop.time()
         if remaining <= 0:
             await asyncio.to_thread(expire_control_request, request_id)
-            return jsonify({"ok": False, "request_id": request_id, "error": "desktop_shell_unavailable"}), 503
+            error_code = (
+                "desktop_shell_reconnecting"
+                if await asyncio.to_thread(is_desktop_shell_reconnecting)
+                else "desktop_shell_unavailable"
+            )
+            return jsonify({"ok": False, "request_id": request_id, "error": error_code}), 503
         await asyncio.sleep(min(_DESKTOP_UPDATE_ACK_POLL_SECONDS, remaining))
 
 
@@ -9510,6 +9519,7 @@ async def desktop_update_request():
         expire_desktop_update_request,
         valid_target_version,
     )
+    from vibe.desktop_update_status import is_desktop_shell_reconnecting
     from vibe.sse_broker import broker
     from vibe.upgrade import is_desktop_managed_runtime
     from vibe.upgrade_interruptions import count_upgrade_interruptions
@@ -9538,6 +9548,12 @@ async def desktop_update_request():
     if not confirm_interrupt and interruptions.requires_confirmation:
         return _upgrade_confirmation_response(interruptions)
 
+    if await asyncio.to_thread(is_desktop_shell_reconnecting):
+        return (
+            jsonify({"ok": False, "error": "desktop_shell_reconnecting"}),
+            503,
+        )
+
     try:
         decision = await asyncio.to_thread(create_or_reuse_desktop_update_request, target)
     except DesktopUpdateRequestError as exc:
@@ -9553,8 +9569,13 @@ async def desktop_update_request():
     )
     if acknowledged is None:
         await asyncio.to_thread(expire_desktop_update_request, decision.request["request_id"])
+        error_code = (
+            "desktop_shell_reconnecting"
+            if await asyncio.to_thread(is_desktop_shell_reconnecting)
+            else "desktop_shell_unavailable"
+        )
         return (
-            jsonify({"ok": False, "error": "desktop_shell_unavailable"}),
+            jsonify({"ok": False, "error": error_code}),
             503,
         )
     status, remote = acknowledged

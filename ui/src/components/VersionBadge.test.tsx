@@ -2714,6 +2714,71 @@ describe('Windows pip self-update block contract', () => {
     expect(screen.getByText(notice)).toBeTruthy();
     expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
   });
+
+  it('shows the one-line reconnecting message when the desktop shell is detached (IPC and browser relay)', async () => {
+    // 1. Inside Desktop shell: IPC rejects with desktop_shell_reconnecting -> shows one-line message instead of nothing,
+    // and recovers cleanly when the user retries after the shell reattaches.
+    let detached = true;
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (detached && (command === 'desktop_update_state' || command === 'desktop_update_check')) {
+        throw new Error('desktop_shell_reconnecting');
+      }
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'current',
+          latest: null,
+          channel: 'stable',
+          prereleases: false,
+          autoUpdate: false,
+          hostActions: ['check', 'prereleases', 'auto_update', 'install'],
+          skippedVersion: null,
+          interactive: false,
+        };
+      }
+      return undefined;
+    });
+    renderInShell('3.3.0', '3.3.0', null, true, {
+      current: '3.3.0',
+      desktop_version: '3.3.0',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+      phase: 'current',
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+    });
+    fireEvent.click(await screen.findByTitle('v3.3.0'));
+    expect(await screen.findByText('The desktop app is not connected to Avibe right now. It is reconnecting.')).toBeTruthy();
+
+    // Once the shell reattaches, clicking Check for updates recovers immediately.
+    detached = false;
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_check'));
+    expect(await screen.findByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(screen.queryByText('The desktop app is not connected to Avibe right now. It is reconnecting.')).toBeNull();
+  });
+
+  it('shows the one-line reconnecting message in a browser when /api/update/check reports desktop_shell_reconnecting', async () => {
+    api.getVersion.mockResolvedValue({
+      current: '3.3.0',
+      desktop_version: '3.3.0',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+      phase: 'current',
+      checked_at: '2026-12-31T10:54:00Z',
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      control_request: null,
+      remote_request: null,
+    });
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: false, error: 'desktop_shell_reconnecting' });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    fireEvent.click(await screen.findByTitle('v3.3.0'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.check') }));
+    expect(await screen.findByText('The desktop app is not connected to Avibe right now. It is reconnecting.')).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(screen.getByText('桌面 App 暂时没连上 Avibe，正在重新连接。')).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
 });
 
 describe('standalone Python version upgrade requirement', () => {

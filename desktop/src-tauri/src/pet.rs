@@ -1187,12 +1187,43 @@ fn is_workbench_caller(label: &str, active: Option<&LoopbackOrigin>, url: &Url) 
     label == MAIN_WINDOW && active.is_some_and(|origin| origin.matches_url_origin(url))
 }
 
-fn ensure_workbench_page(window: &Webview) -> Result<(), String> {
+fn is_detached_reconnecting_caller(
+    reconnecting: bool,
+    active: Option<&LoopbackOrigin>,
+    last_known: Option<&LoopbackOrigin>,
+    url: &Url,
+) -> bool {
+    reconnecting && active.is_none() && last_known.is_some_and(|origin| origin.matches_url_origin(url))
+}
+
+pub(crate) fn is_detached_reconnecting_workbench(window: &Webview) -> bool {
+    window.try_state::<Shell>().is_some_and(|shell| {
+        let active = lock(&shell.active_origin).clone();
+        let last_known = shell.host.last_known_origin();
+        window.url().is_ok_and(|url| {
+            crate::instance_client::is_current_runtime(window)
+                && is_detached_reconnecting_caller(
+                    shell.reconnecting.load(Ordering::SeqCst),
+                    active.as_ref(),
+                    last_known.as_ref(),
+                    &url,
+                )
+        })
+    })
+}
+
+pub(crate) fn ensure_workbench(window: &Webview) -> Result<(), String> {
     if is_workbench(window) {
-        Ok(())
-    } else {
-        Err("This command is only available to the Avibe Workbench.".to_owned())
+        return Ok(());
     }
+    if is_detached_reconnecting_workbench(window) {
+        return Err(crate::DESKTOP_SHELL_RECONNECTING_ERROR.to_owned());
+    }
+    Err("This command is only available to the Avibe Workbench.".to_owned())
+}
+
+fn ensure_workbench_page(window: &Webview) -> Result<(), String> {
+    ensure_workbench(window)
 }
 
 #[tauri::command]
@@ -2180,6 +2211,49 @@ mod tests {
         ));
         assert!(!is_workbench_caller(MAIN_WINDOW, None, &url("http://127.0.0.1:5123/")));
         assert!(!is_workbench_caller(MAIN_WINDOW, Some(&a), &url("tauri://localhost/")));
+
+        assert!(is_detached_reconnecting_caller(
+            true,
+            None,
+            Some(&a),
+            &url("http://127.0.0.1:5123/settings/notifications")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            false,
+            None,
+            Some(&a),
+            &url("http://127.0.0.1:5123/")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            true,
+            Some(&a),
+            Some(&a),
+            &url("http://127.0.0.1:5123/")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            true,
+            None,
+            Some(&b),
+            &url("http://127.0.0.1:5123/")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            true,
+            None,
+            None,
+            &url("http://127.0.0.1:5123/")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            true,
+            None,
+            Some(&a),
+            &url("https://alex.avibe.bot/")
+        ));
+        assert!(!is_detached_reconnecting_caller(
+            true,
+            None,
+            Some(&a),
+            &url("tauri://localhost/")
+        ));
     }
 
     struct TestPetDirectory(PathBuf);

@@ -346,6 +346,7 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
+  | 'desktop_shell_reconnecting'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
