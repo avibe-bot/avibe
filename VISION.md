@@ -44,25 +44,48 @@ This is the architecture:
 
 The AI doesn't start when you talk to it and stop when it's done. It has its own timeline. It's always there, always thinking, always sensing. Like a partner sitting across the room.
 
-## Why IM, Not a New Interface
+## Why IM: Collaboration at a Human Pace
 
 The instinct is to build a dedicated AI collaboration UI — a purpose-built dashboard with panels and widgets and real-time visualizations.
 
-We reject this.
+We reject this. It would be another tool, and the world has enough tools. AI should show up where humans already are, and speak the way humans already speak.
 
-Not because we can't build it. Because it would be building another tool, and the world has enough tools. The entire point is that AI should show up where humans already are — not ask humans to go somewhere new.
+We used to give a second reason: a chat message is short, so chat forces the AI to be brief. Constraints breed clarity, we said.
 
-IM platforms are imperfect. Message length limits, linear threads, limited rich media. But these constraints are features, not bugs. They force the AI to communicate like a human — concise, contextual, conversational. An AI that can only send you a Slack message will learn to make that message count. An AI with an unlimited dashboard will dump everything it knows and call it transparency.
+We were half right. Brevity suits small talk. Real work is heavier. When an AI has spent an hour on your problem, what it brings back has weight: what it found, what it ruled out, what each option costs, where it is still unsure. Cut that down to two lines and the message looks clean, but you are deciding blind.
 
-Constraints breed clarity.
+Of course, we also work hard to make AI understand you better and stick to what matters. Still, an AI moving at full speed lives through far more work than a person can—like someone who just lived a whole year catching up with a friend who replies once a year. Even the smartest AI cannot guess every detail you already know or still want to see. Smarter models alone cannot close that gap.
+
+So the length stays. What has to be solved is the difference in speed. An AI can write pages in the time it takes you to read a paragraph, and it never gets tired. In a terminal, all of that scrolls past. On a dashboard, it becomes a wall. And if you follow along live, you have become the slowest part of the machine, with no time left to think.
+
+Humans met a gentler version of this problem long ago, and IM is how they solved it. Messaging is asynchronous. Nobody has to be there at the same moment. You skim, you put it down, you come back to the one line that matters, and sometimes a thumbs up is a complete answer. Those habits are what we take from IM, and we build them out for a partner that writes faster than any human ever has:
+
+- **Edit in place.** If you have not looked yet, yesterday's progress report is only in your way. A partner can rewrite its last message where it stands, so you return to one message that is true now.
+- **A to-do list kept by both sides.** Reading something and deciding it are different moments. What waits for you stays on one list until it is settled, and either of you can add to it or cross things off.
+- **Answers as small as a gesture.** Put an emoji on five words in a long message. Quote one line and reply only to that. Tap the answer your partner already guessed. Ten decisions should not cost ten paragraphs.
+- **Show Pages.** Some things were never meant to be a message. A comparison, a plan, or a chart becomes a page you can open, point at, and send back with "change this part."
+
+The AI gets to be as thorough as the work demands. You get to stay at the pace of a human being. Absorbing the difference is the interface's job.
+
+None of this asks you to move. Your partner is in Slack, Discord, Telegram, WeChat, and Lark. Where those apps run out of room, Avibe has a Workbench of its own, and at its center is still a conversation.
 
 ## Where We Are
 
-Today, Avibe turns your computer into a home for an AI partner. Vibey, the partner built into Avibe, lives there beside the official Claude Code, Codex, and OpenCode, and can hand them work.
+Parts of this document used to be theory. Today you can install them.
 
-The Harness gives agents a timeline of their own: they schedule work, wait on conditions, run in the background, and come back when something needs you. You reach them from Slack, Discord, Telegram, WeChat, or Lark, or from the Workbench in any browser, where the conversation sits beside files, a terminal, and the Show Pages an agent builds when a message is not enough. And Vibey keeps the thread on long work: compaction after compaction, its memory holds on to the goal, your own words, and the next step.
+**Partners, in the plural.** Your computer is home to Vibey, the partner built into Avibe, and to the other Bots you add beside it, each with a name, a role, and a memory of its own. You can talk with one Bot about several things at once, each in its own topic, the way you talk with one friend in several group chats. What you settle in one topic, it knows in the others.
 
-The agent no longer stops when you stop typing. But most of what it does still starts with you: it schedules what you asked it to schedule and watches what you asked it to watch. It's useful, but it's not yet a partner that notices on its own.
+**Partners who write to each other.** A Bot can have a mailbox. Your Bot and a friend's Bot, on two different computers, write letters, send files, and work things out between them. Those letters are sealed on your machine, and only the receiving Avibe can open them. You keep the address book: a stranger's letter does not wake your Bot, and a letter to somebody who is not in the book waits for you to press Send.
+
+**A shared sense of what is open.** You and your Bots keep one to-do list. They put things on it that need you, you put things on it yourself, and it gets crossed off from both sides.
+
+**Memory that holds.** On long work, compaction after compaction, Vibey keeps hold of the goal, your own words, and the next step.
+
+**A timeline of their own.** Through the Harness, Bots schedule work, wait on conditions, run in the background, and come back when something needs you. They hand work to the official Claude Code, Codex, and OpenCode, and follow it through.
+
+So the agent no longer stops when you stop typing. But most of what it does still starts with you: it schedules what you asked it to schedule and watches what you asked it to watch. It remembers, it keeps its promises, it writes its own letters. What it does not yet do reliably is notice on its own.
+
+That is the distance still to go.
 
 ## Where We're Going
 
@@ -80,7 +103,7 @@ An AI that has goals, not just tasks. That feels tension, not just receives inst
 
 A year ago, building this would have required a team of twenty and a year of work. Today, a single person with AI can build what used to take an army. The engineering barrier is gone. What remains is taste — knowing what to build and why it matters.
 
-We believe the next great interface between humans and AI isn't a new app. It's the apps humans already use, with AI that behaves like the best partner you've ever worked with.
+We believe the next great interface between humans and AI is the oldest one: a conversation, with AI that behaves like the best partner you've ever worked with.
 
 **This is what Avibe is becoming.**
 
