@@ -6,7 +6,11 @@ Nothing may be lost, and nothing may stand there for good: it goes by itself, or
 import json
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path[:0] = ["halfb", "row17"]
@@ -18,7 +22,48 @@ NEW = str(next(Path("new").glob("*.whl")))
 bad = []
 for name in ("WAIT", "SECOND"):
     tape.SCRIPT[f"M-{name}"] = [("text", f"{name}-OK")]
-tape.SCRIPT["M-FIRST"] = [("text", "".join(f"Line {n}. " for n in range(1, 900)) + "FIRST-OK")]
+tape.SCRIPT["M-FIRST"] = [("text", "FIRST-OK")]
+GO, CAME, T0 = threading.Event(), [], time.monotonic()
+
+
+class Front(BaseHTTPRequestHandler):
+    """Before the tape. Until GO it takes every question and says nothing, so that the one which goes first has no success yet."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.through(None)
+
+    def do_POST(self):
+        self.through(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+
+    def through(self, body):
+        if body is not None:
+            case = next((name for name in ("FIRST", "SECOND", "WAIT") if f"CASE-M-{name}".encode() in body), "?")
+            CAME.append((round(time.monotonic() - T0, 1), case, self.path, len(body)))
+            if case != "?" and not GO.wait(900):
+                return
+        asked = urllib.request.Request(f"http://127.0.0.1:{kit.PORT}{self.path}", body, {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "authorization", "accept")}, method=self.command)
+        try:
+            reply = urllib.request.urlopen(asked, timeout=90)
+        except urllib.error.HTTPError as error:
+            reply = error
+        try:
+            self.send_response(reply.status if hasattr(reply, "status") else reply.code)
+            self.send_header("Content-Type", reply.headers.get("Content-Type") or "application/json")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while piece := reply.read1(4096):
+                self.wfile.write(piece)
+                self.wfile.flush()
+        except OSError:
+            CAME.append((round(time.monotonic() - T0, 1), "the asker had gone", self.path, 0))
+        self.close_connection = True
+
+
+threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 18973), Front).serve_forever, daemon=True).start()
 
 
 def must(ok, what):
@@ -29,6 +74,8 @@ def must(ok, what):
 
 def install(what):
     s.vibe("stop")
+    print("    stopped; what came to the provider:", CAME, flush=True)
+    GO.set()
     subprocess.run(["uv", "pip", "install", "-q", "--python", f"{VENV}/bin/python", what], check=True)
     s.vibe("start")
     s.version = s.until(lambda: s.api("version")["current"], 240, f"{what} answers")
@@ -49,7 +96,7 @@ def done(name):
 
 
 def asked(name):
-    return sum(x["case"] == f"M-{name}" for x in tape.SEEN)
+    return sum(case == name for _, case, _, _ in CAME)
 
 
 s = kit.Service(VENV, WORK)
@@ -68,22 +115,20 @@ for name, chat in chats.items():
 time.sleep(8)
 print(f"== {s.version}:", {name: queue(name) for name in chats}, flush=True)
 must(all(row["waits_for_model"] for name in chats for row in queue(name)), "all three wait by themselves on the new version")
-tape.PACE[0] = 0.3
-source = s.api("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url=f"http://127.0.0.1:{kit.PORT}/v1", key="inert-6972-fixture"))["source"]
+source = s.api("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url="http://127.0.0.1:18973/v1", key="inert-6972-fixture"))["source"]
 have = s.api("models/agents/vibey/models")["agent"].get("catalog_models") or []
 if kit.MODEL not in {each.get("id") for each in have}:
     s.api("models/agents/vibey/models", {"baseline": have, "models": [*have, {"id": kit.MODEL, "origin": "manual"}]}, "PUT")
 s.until(lambda: asked("FIRST") or asked("SECOND"), 90, "one of them goes")
 if asked("SECOND"):
-    chats["FIRST"], chats["SECOND"] = chats["SECOND"], chats["FIRST"]
-time.sleep(7)
+    raise SystemExit("the later chat went first; the scene needs the earlier one")
+time.sleep(12)
 print("    one is being answered:", {name: asked(name) for name in chats}, "| SECOND:", queue("SECOND"), flush=True)
 in_window = bool(queue("SECOND")) and not queue("SECOND")[0]["requires_explicit_retry"]
 must(in_window, "SECOND has its model and stands behind FIRST")
 history = s.rows("SELECT delivery_history_json AS h FROM message_deliveries WHERE id=?", queue("SECOND")[0]["id"])[0]["h"]
 print("    its record:", history[-700:], flush=True)
 
-tape.PACE[0] = 0.01
 install(OLD)
 before = {name: asked(name) for name in chats}
 for after in (20, 40, 60):
@@ -110,6 +155,7 @@ for name, model in (("SECOND", None), ("WAIT", "gpt-of-nobody")):
 print("    at the end there:", {name: (queue(name), said(name)[-2:]) for name in chats}, flush=True)
 install(NEW)
 time.sleep(40)
+print("    what came to the provider:", CAME, flush=True)
 print("    updated again:", {name: (queue(name), asked(name), sum(f"{name}-OK" in text for _, text in said(name))) for name in chats}, flush=True)
 must(all(sum(f"{name}-OK" in text for _, text in said(name)) <= 1 for name in chats), "nothing is answered twice")
 must(all(done(name) for name in ("SECOND", "WAIT")), "after the next update nothing is left standing")
