@@ -234,7 +234,7 @@ def ended(hub, monkeypatch):
     hub.row.update(requires_sign_in=False, renewal_event=None, renewal_state='ok',
                    access_token_expires_at=(hub.now - timedelta(minutes=1)).isoformat(),
                    refresh_error={'code': 'network_error', 'message': 'private diagnostic'})
-    hub.refused = SubscriptionQuotaError('auth_expired', unauthorized=True)
+    hub.refused = SubscriptionQuotaError('auth_expired', status=401)
     hub.adapter.subscription_quota = AsyncMock(side_effect=hub.refused)
 
     async def rounds(*minutes):
@@ -281,7 +281,7 @@ async def test_the_ten_minutes_begin_anew_unless_it_is_refused_all_the_while(end
     else:
         ended.adapter.subscription_quota.side_effect = {
             'offline': SubscriptionQuotaError('unavailable'), 'limit': SubscriptionQuotaError('rate_limited'),
-            'region': SubscriptionQuotaError('auth_expired'),
+            'region': SubscriptionQuotaError('auth_expired', status=403),
         }.get(between)
         if between == 'renewed':
             ended.ends(hours=8)
@@ -291,6 +291,18 @@ async def test_the_ten_minutes_begin_anew_unless_it_is_refused_all_the_while(end
         assert await ended.rounds(5) == 'standby'
     assert await ended.rounds(5) == 'standby'
     assert await ended.rounds(5) == 'needs_action'
+
+
+async def test_a_renewal_while_the_provider_is_asked_counts(ended):
+    assert await ended.rounds(0, 5) == 'standby'
+
+    async def renewed_meanwhile(*_):
+        ended.ends(hours=8)
+        raise ended.refused
+
+    ended.adapter.subscription_quota.side_effect = renewed_meanwhile
+    assert await ended.rounds(5) == 'standby'
+    assert ended.service.events.list() == []
 
 
 async def test_opening_the_page_does_not_wait_for_a_provider_that_does_not_answer(ended):
