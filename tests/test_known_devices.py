@@ -38,14 +38,14 @@ def lapse(browser):
     browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="alex.avibe.bot")
 
 
-def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry="", status=302):
+def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry="", status=302, claims=None):
     """The whole way through /auth/login and /auth/callback; only avibe.bot's answer is made up.
 
     ``holding``: a session this browser got in another tab meanwhile, and proves at the callback."""
     lapse(browser)
     start = httpx.URL(browser.get("/auth/login?next=/inbox" + carry, base_url=ORIGIN).headers["Location"])
     monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
-        "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"]},
+        "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"], **(claims or {})},
         "session_claims": _session_claims(config, role=role)})
     if holding:
         browser.set_cookie(remote_access.SESSION_COOKIE_NAME, holding, domain="alex.avibe.bot")
