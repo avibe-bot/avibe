@@ -354,7 +354,11 @@ fn main() {
                             avibe_desktop_lib::updater::handle_remote_update_request(&handle);
                             emit(json!({"event":"remote_dispatched"}));
                         },
-                        "eval"=> { let window=command["label"].as_str().and_then(|label|handle.get_webview(label)).or_else(||instance_client::active_webview(&handle)).expect("active"); window.eval(command["script"].as_str().unwrap()).unwrap(); },
+                        "eval"=> match command["label"].as_str().and_then(|label|handle.get_webview(label)).or_else(||instance_client::active_webview(&handle)) {
+                            Some(window) => window.eval(command["script"].as_str().unwrap()).unwrap(),
+                            // Between two documents there is nobody to ask; the test asks again.
+                            None => emit(json!({"event":"eval_without_view"})),
+                        },
                         "present"=> { instance_client::present(&handle, match command["view"].as_str().unwrap() {
                             "instances"=>"instances","sign-out"=>"sign-out","account"=>"account","updates"=>"updates",_=>panic!("unsupported view"),
                         }); },

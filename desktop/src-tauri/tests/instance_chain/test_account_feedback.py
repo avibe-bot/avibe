@@ -330,15 +330,19 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
     asked = itertools.count(1)
 
     def js(script, label=None, reads=False):
-        # The answer is a navigation, which a page that is just mounting can
-        # cancel with one of its own. `reads` changes nothing: ask it again.
-        for attempt in range(4 if reads else 1):
-            number = next(asked)
-            send(action="eval", label=label, script="Promise.resolve().then(async()=>{" + script
-                 + f"}}).then(value=>value,error=>({{error:String(error)}})).then(value=>location="
-                 + f"'fixture-result://probe?value='+encodeURIComponent(JSON.stringify({{asked:{number},value}})))")
+        # The answer is a navigation, which the page can cancel with one of its
+        # own. So the page keeps it and is asked for it again. Only what `reads`
+        # may run anew, where another page has come up meanwhile.
+        number = next(asked)
+        run = (f"(window.fixtureAsked??={{}})[{number}]??=Promise.resolve().then(async()=>{{{script}}})"
+               ".catch(error=>({error:String(error)}));")
+        tell = (f"window.fixtureAsked?.[{number}]?.then(value=>location='fixture-result://probe?value='"
+                f"+encodeURIComponent(JSON.stringify({{asked:{number},value}})));")
+        attempts = 14 if reads else 7
+        for attempt in range(attempts):
+            send(action="eval", label=label, script=(run if reads or not attempt else "") + tell)
             answer = wait("javascript", lambda event: isinstance(event["value"], dict) and event["value"].get("asked") == number,
-                          timeout=10 if reads else 20, required=not reads or attempt == 3)
+                          timeout=3, required=attempt == attempts - 1)
             if answer:
                 return answer["value"].get("value")
 
@@ -2231,7 +2235,8 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
             assert "view=instances" in active(f)["url"]
             assert w1_dom(f, "document.querySelector('[data-instance-switch-progress] [role=alert] p + p')")
             f["policy"]["new_device_waits"] = False
-            f["js"]("document.querySelector('[data-instance-switch-progress] button').click();return true;")
+            # The press ends this page, so nobody waits for its answer.
+            f["send"](action="eval", script="document.querySelector('[data-instance-switch-progress] button').click();")
         # The same place, and no question on the way.
         eventually(f, lambda state: committed(state) == "remote")
         eventually(f, lambda _: active(f)["url"] == "https://studio.avibe.bot/sessions/kept?tab=files")
