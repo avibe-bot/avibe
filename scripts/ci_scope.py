@@ -921,7 +921,15 @@ def main() -> int:
             if tia.mode == "selected"
             else ""
         )
-        from scripts.ci_ui_vitest_tia import select_ui_vitest_tests
+        from scripts.ci_ui_vitest_tia import is_ui_vitest_path, select_ui_vitest_tests
+        # When unit shards skip, ui-checks runs the Python contracts instead.
+        # Use the diff, not the Vitest plan: a full run has no selected file list.
+        ui_vitest_guard = ""
+        if scope and dispatch['unit-test-shards'] == 'skip' and any(
+            path.startswith(("ui/src/", "ui/scripts/")) and is_ui_vitest_path(path.removeprefix("ui/"))
+            for path in scope.verified_paths or scope.paths
+        ):
+            ui_vitest_guard = "tests/test_ci_ui_vitest_tia.py"
         ui_tia = select_ui_vitest_tests(
             mode=mode,
             portfolio=portfolio,
@@ -952,6 +960,7 @@ def main() -> int:
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"unit_tia_mode={tia.mode}\nunit_tia_files={tia_files}\n")
                 stream.write(
+                    f"ui_vitest_guard={ui_vitest_guard}\n"
                     f"ui_test_mode={ui_tia.mode}\n"
                     f"ui_test_shards={json.dumps(ui_shards)}\n"
                     f"ui_test_selected_files={ui_selected_files}\n"

@@ -616,6 +616,33 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert "native_path_receipt" not in routed
 
 
+@pytest.mark.parametrize("with_tests", [True, False])
+def test_ui_python_fallback_selects_vitest_guard_for_pr7498(tmp_path, with_tests):
+    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
+
+    paths = ["ui/src/components/workbench/TerminalView.tsx", "ui/src/lib/native.ts", "ui/src/lib/pageConnections.ts"]
+    if with_tests:
+        paths.extend([
+            "ui/src/components/workbench/TerminalView.directTransport.test.tsx",
+            "ui/src/lib/native.directWindow.test.ts",
+            "ui/src/lib/native.holdUntilAnswered.test.ts",
+            "ui/src/lib/pageConnections.test.ts",
+            "ui/src/lib/pageWriteHoldInventory.test.ts",
+            "ui/src/lib/pageWriteUnderWay.test.ts",
+        ])
+    repo = make_repo(tmp_path / "repo")
+    event, sha = synthetic_pr(repo, writes(*paths))
+    payload, output = tmp_path / "event.json", tmp_path / "output"
+    payload.write_text(json.dumps(event))
+    env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/7498/merge",
+           "GITHUB_EVENT_PATH": str(payload), "GITHUB_SHA": sha, "GITHUB_OUTPUT": str(output), "FAST_PR_ENABLED": "true"}
+    subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, check=True)
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    jobs = json.loads(outputs["dispatch_jobs"])
+    assert jobs["ui-checks"] == "run" and jobs["unit-test-shards"] == "skip"
+    assert outputs.get("ui_vitest_guard", "") == ("tests/test_ci_ui_vitest_tia.py" if with_tests else "")
+
+
 def test_native_path_receipt_helper_rejects_mismatched_checkout_or_paths(tmp_path):
     from scripts.ci_fast_pr import native_path_receipt
     from scripts.ci_native_pr_tests import verified_merge_paths
@@ -2913,6 +2940,10 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
         "tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes",
     ):
         assert contract_test in ui_steps, contract_test
+    assert wf_jobs["changes"]["outputs"]["ui_vitest_guard"] == "${{ steps.scope.outputs.ui_vitest_guard }}"
+    fallback = next(step for step in wf_jobs["ui-checks"]["steps"] if "-m pytest" in step.get("run", ""))
+    assert fallback["env"]["UI_VITEST_GUARD"] == "${{ needs.changes.outputs.ui_vitest_guard }}"
+    assert '${UI_VITEST_GUARD:+"$UI_VITEST_GUARD"}' in fallback["run"]
     changes_steps = "\n".join(s.get("run", "") for s in wf_jobs["changes"]["steps"])
     assert "scripts/ci_scope.py --check-desktop-mobile-boundary" in changes_steps
 
