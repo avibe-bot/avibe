@@ -3892,6 +3892,38 @@ final class DirectIrohTransportTests: XCTestCase {
         }
     }
 
+    func testAStayWhosePathCarriedOnAnAnswerAloneOpensNoWindow() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.isClean = true
+        let harness = memoryHarness(memory)
+        try await endAStayThatCarried(memory, harness)
+
+        // The second stay: the page does not hold its writes, so the path is held; the
+        // rendezvous answer names its endpoint and lets it carry. The public name's own
+        // question gets no answer in this stay.
+        harness.clock.now += 60
+        let endpoint = try await comeBack(memory, harness)
+        _ = try await stand(endpoint, harness)
+        try await eventually("the request is made") { harness.rendezvous.requests.count == 2 }
+        harness.rendezvous.held[1].resolve(lastingAnswer)
+        try await eventually("the path carries on the answer") {
+            harness.reports.last == .usable(generation: "boot:1")
+        }
+        XCTAssertEqual(memory.returns.map(\.word), [.yes, .answer])
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+        // The third return, a minute later, inside ten minutes of the first stay's yes: that
+        // yes was not of the stay before. No wait, no window.
+        harness.clock.now += 60
+        let again = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("dialled again") { again.dials.count == 1 }
+        try await eventually("the request is made at once") { harness.rendezvous.requests.count == 3 }
+        XCTAssertFalse(harness.scheduler.pending.contains(0.3))
+        XCTAssertFalse(harness.reports.dropFirst(4).contains(.standing))
+    }
+
     func testAStayThatEndedWhileThePathStillReadAheadOpensNoWindow() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered

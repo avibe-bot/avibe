@@ -2519,7 +2519,11 @@ final class DirectIrohTransport {
         // The stay ends: a path that carries on a yes of this stay opens
         // the window of the next return; one that still read ahead, or
         // none, does not.
-        readAhead.stayEnded(carrying: session.flatMap { $0.isUsable ? $0.offer.endpointID : nil })
+        // "On a yes of this stay" is the public name's own yes: a path that
+        // carried on a rendezvous answer alone does not open the next window.
+        readAhead.stayEnded(
+            carrying: confirmedThisStay ? session.flatMap { $0.isUsable ? $0.offer.endpointID : nil } : nil
+        )
         aheadWait = false
         aheadWaitTimer?.cancel()
         aheadWaitTimer = nil

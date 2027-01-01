@@ -3412,6 +3412,11 @@ extension WebViewController: WKNavigationDelegate {
                 )
             )
             didStartLoading()
+        } else {
+            // A window the page opened begins a load: wherever it leads, it
+            // may come to show the instance, and it has given no word.
+            // Nothing reads ahead of the yes beside it.
+            directPreference?.writesHeld?(instanceOrigin, false)
         }
     }
 
