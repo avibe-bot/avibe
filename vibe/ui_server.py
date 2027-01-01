@@ -4644,6 +4644,24 @@ def _declared_route_template(scope: Any) -> str:
     return "none"
 
 
+def _first_write_answer_noted(send: Any, named: str) -> Any:
+    """``send``, which also logs the status of the first response start it passes on."""
+    from vibe.direct_rendezvous import log_first_write_answer
+
+    began = time.monotonic_ns()
+    noted = False
+
+    async def passing(message: Any) -> None:
+        nonlocal noted
+        if not noted and isinstance(message, dict) and message.get("type") == "http.response.start":
+            noted = True
+            with suppress(Exception):
+                log_first_write_answer(named, message.get("status"), (time.monotonic_ns() - began) // 1_000_000)
+        await send(message)
+
+    return passing
+
+
 class _DirectIngressLiveHostMiddleware:
     """Answer a direct-ingress request only for the instance's current hostname.
 
@@ -4666,8 +4684,11 @@ class _DirectIngressLiveHostMiddleware:
 
                     ua = next((v for k, v in scope.get("headers") or () if k == b"user-agent"), b"")
                     client = direct_path_use.client_from_user_agent(ua.decode("latin-1")) or "web"
-                    rendezvous.note_write(
+                    named = rendezvous.note_write(
                         scope[DIRECT_INGRESS_SCOPE_KEY]["peer"], client, lambda: _declared_route_template(scope))
+                    if named is not None:
+                        # A link's first write, once: its answer's status gets a line of its own.
+                        send = _first_write_answer_noted(send, named)
             host = next((value for key, value in scope.get("headers") or () if key == b"host"), b"")
             if not await ui_liveness.offload(_direct_ingress_host_is_current, host.decode("latin-1")):
                 if scope["type"] == "websocket":

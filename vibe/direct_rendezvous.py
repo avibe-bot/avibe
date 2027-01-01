@@ -695,6 +695,14 @@ PUBLIC_TRIAL_RELAYS = frozenset(f"https://{region}-1.relay.n0.iroh.link./" for r
 AdmissionListener = Callable[[str, int, int], None]
 # A route's template as the code declares it (``/api/sessions/{session_id}/read``), or one fixed word.
 _ROUTE_NAME = re.compile(r"[A-Za-z0-9_/{}.:\-]{1,120}")
+# The App's own request, made from inside its WebView: the page's hold does not hold it.
+RENDEZVOUS_ROUTE = "/api/direct/rendezvous"
+
+
+def log_first_write_answer(named: str, status: Any, after_ms: int) -> None:
+    """One line for how the instance answered a link's first write: the status and nothing of the answer."""
+    code = status if type(status) is int and 100 <= status <= 599 else 0
+    logger.info("direct first_write answered status=%d after_ms=%d%s", code, max(0, min(after_ms, 600000)), named)
 # V2 observers refresh unchanged paths at least every five seconds.
 _PATH_MAX_AGE = 10.0
 
@@ -1226,27 +1234,33 @@ class DirectRendezvous:
         with self._lock:
             self._first_writes.confirmed()
 
-    def note_write(self, peer: str, client: str, route: Callable[[], str] | None = None) -> None:
+    def note_write(self, peer: str, client: str, route: Callable[[], str] | None = None) -> str | None:
         """Log a link's first write. ``route`` names the request, asked only for that one.
 
         It is called after the lock is given back: under the lock nothing but memory.
-        Its answer is logged only as a route's own fixed template, never an address or a value.
+        Its answer is logged only as a route's own fixed template, never an address or a value,
+        and with it whether the request was the App's own rendezvous request. Returns what was
+        logged behind the line (for the line of its answer), or None when this was no first write.
         """
         with self._lock:
             sample = self._first_writes.take(peer)
-        if sample is not None:
-            name = ""
-            if route is not None:
-                try:
-                    found = route()
-                except Exception:
-                    found = "other"
-                name = " route=" + (found if isinstance(found, str) and _ROUTE_NAME.fullmatch(found) else "other")
-            logger.info(
-                "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
-                "word=%s word_before_write_ms=%d before_yes=%s%s",
-                client if client in ("ios", "desktop") else "web", *sample, name,
-            )
+        if sample is None:
+            return None
+        name = ""
+        if route is not None:
+            try:
+                found = route()
+            except Exception:
+                found = "other"
+            if not isinstance(found, str) or not _ROUTE_NAME.fullmatch(found):
+                found = "other"
+            name = f" route={found} rendezvous={'yes' if found == RENDEZVOUS_ROUTE else 'no'}"
+        logger.info(
+            "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
+            "word=%s word_before_write_ms=%d before_yes=%s%s",
+            client if client in ("ios", "desktop") else "web", *sample, name,
+        )
+        return name
 
     def clear_paths(self, *, publisher: object | None = None) -> None:
         with self._lock:

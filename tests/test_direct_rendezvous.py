@@ -1476,7 +1476,7 @@ def test_first_write_names_the_request_by_its_routes_template_and_nothing_else(f
     rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
     rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/vault/secrets/{name}/signing-policy"))
     rv.note_write(CLIENT_ENDPOINT, "ios", named("/api/second"))
-    assert lines() == [f"{head} before_yes=yes route=/api/vault/secrets/{{name}}/signing-policy"]
+    assert lines() == [f"{head} before_yes=yes route=/api/vault/secrets/{{name}}/signing-policy rendezvous=no"]
     assert asked == ["/api/vault/secrets/{name}/signing-policy"]
     # Anything that could carry an address, a value or a second line is one fixed word.
     for ordinal, bad in enumerate(("/api/x?token=abc", "/api/a b", "/api/a\nforged=1", "", "x" * 121, 7, None,
@@ -1484,11 +1484,48 @@ def test_first_write_names_the_request_by_its_routes_template_and_nothing_else(f
         rv.observe_path(CLIENT_ENDPOINT, 1, ordinal, "open", None)
         rv.observe_path(CLIENT_ENDPOINT, 1, ordinal - 1, "close", None)
         rv.note_write(CLIENT_ENDPOINT, "ios", named(bad))
-        assert lines()[-1].endswith(" route=other"), lines()[-1]
-    # Without a namer the line is as it was.
+        assert lines()[-1].endswith(" route=other rendezvous=no"), lines()[-1]
+    # The App's own request, which the page's hold does not hold, is named as such.
+    rv.observe_path(f"{8:064x}", 1, 1, "open", None)
+    assert rv.note_write(f"{8:064x}", "ios", named("/api/direct/rendezvous")) == " route=/api/direct/rendezvous rendezvous=yes"
+    assert lines()[-1].endswith(" route=/api/direct/rendezvous rendezvous=yes")
+    # Without a namer the line is as it was; a write that is not a link's first gives nothing back.
     rv.observe_path(f"{9:064x}", 1, 1, "open", None)
-    rv.note_write(f"{9:064x}", "ios")
+    assert rv.note_write(f"{9:064x}", "ios") == ""
     assert " route=" not in lines()[-1]
+    assert rv.note_write(f"{9:064x}", "ios", named("/api/second")) is None
+
+
+async def test_the_answer_to_a_links_first_write_gets_one_line_with_its_status_only(first_write, caplog):
+    from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+    from vibe.ui_server import _DirectIngressLiveHostMiddleware
+
+    rv, clock, _ = first_write
+    rv.observe_path(CLIENT_ENDPOINT, 1, 1, "open", None)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 403, "headers": [(b"set-cookie", b"secret=1")]})
+        await send({"type": "http.response.body", "body": b"private"})
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    def scope():
+        return {"type": "http", "method": "POST", "path": "/private", "root_path": "",
+                "headers": [(b"host", b"alex.avibe.bot"), (b"user-agent", b"AvibeiOS/56.1")],
+                DIRECT_INGRESS_SCOPE_KEY: {"peer": CLIENT_ENDPOINT}}
+
+    await _DirectIngressLiveHostMiddleware(inner)(scope(), None, send)
+    answered = [m for m in caplog.messages if m.startswith("direct first_write answered ")]
+    assert len(answered) == 1 and answered[0].startswith("direct first_write answered status=403 after_ms=")
+    assert answered[0].endswith(" route=none rendezvous=no")
+    assert "secret" not in answered[0] and "private" not in answered[0]
+    # Everything the route sent went on unchanged, and a later write of the link gets no line.
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body", "http.response.start"]
+    await _DirectIngressLiveHostMiddleware(inner)(scope(), None, send)
+    assert len([m for m in caplog.messages if m.startswith("direct first_write answered ")]) == 1
 
 
 def test_the_declared_route_template_never_repeats_what_was_asked_for():
@@ -1524,7 +1561,7 @@ async def test_first_write_sees_only_direct_http_and_the_first_public_yes(first_
     await _arrival("PUT")
     # Through the ingress the line names the request by its route's template; `/private` has none.
     assert lines() == ["direct first_write client=ios link=memory after_open_ms=180 asked_before_open_ms=-1 "
-                       "word=yes word_before_write_ms=80 before_yes=no route=none"]
+                       "word=yes word_before_write_ms=80 before_yes=no route=none rendezvous=no"]
 
 
 async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(first_write, instance):
@@ -1549,9 +1586,9 @@ async def test_first_write_counts_from_the_last_close_not_the_age_of_the_offer(f
     await _arrival("POST")
     assert lines() == [
         "direct first_write client=desktop link=asked after_open_ms=0 asked_before_open_ms=200 "
-        "word=none word_before_write_ms=-1 before_yes=na route=none",
+        "word=none word_before_write_ms=-1 before_yes=na route=none rendezvous=no",
         "direct first_write client=web link=memory after_open_ms=5 asked_before_open_ms=30000 "
-        "word=none word_before_write_ms=-1 before_yes=yes route=none",
+        "word=none word_before_write_ms=-1 before_yes=yes route=none rendezvous=no",
     ]
 
 
