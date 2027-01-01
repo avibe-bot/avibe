@@ -13673,7 +13673,7 @@ def cmd_start(
     from vibe import runtime
     from vibe.restart_supervisor import wait_for_a_change_of_program
 
-    wait_for_a_change_of_program()
+    wait_for_a_change_of_program(lambda: desktop_receipt or print("Avibe is being updated. Waiting until that is done.", flush=True))
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()

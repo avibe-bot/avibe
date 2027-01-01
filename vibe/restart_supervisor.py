@@ -1148,8 +1148,9 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
 #: a just-seeded one without a pid, or a live pid whose identity cannot be read.
 _SEED_GRACE_SECONDS = 60.0
 _CHANGE_POLL_SECONDS = 0.2
-# No change takes this long. A job that hangs must not keep Avibe from being started for good.
-_CHANGE_LIMIT_SECONDS = 30 * 60.0
+# Longer than every wait of a change and of its way back together. A job that hangs must not
+# keep Avibe from being started for good.
+_CHANGE_LIMIT_SECONDS = 10 * 60.0
 
 
 def restart_under_way() -> dict | None:
@@ -1184,8 +1185,10 @@ def _change_of_program_under_way() -> bool:
     return restart_under_way() is not None
 
 
-def wait_for_a_change_of_program() -> None:
+def wait_for_a_change_of_program(tell: Callable[[], None] = lambda: None) -> None:
     """Called by every `vibe start`: one that meets a change of program waits until its job has ended.
+
+    `tell` is called once when it has to wait.
 
     The desktop app starts Avibe by itself once nothing has answered for six
     seconds, which a change can take. That start is still the program being
@@ -1194,6 +1197,9 @@ def wait_for_a_change_of_program() -> None:
     the pages would be two programs until the next restart.
     """
 
+    if not _change_of_program_under_way():
+        return
+    tell()
     end = time.monotonic() + _CHANGE_LIMIT_SECONDS
     while time.monotonic() < end and _change_of_program_under_way():
         time.sleep(_CHANGE_POLL_SECONDS)
