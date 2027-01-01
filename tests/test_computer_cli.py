@@ -1706,3 +1706,37 @@ def test_computer_cli_renders_older_desktop_service_error(language, expected):
         code="desktop_older_than_service",
         message=expected,
     )
+
+
+def test_args_json_error_hints_windows_shell_quoting_only_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import core.computer_cli as computer_cli
+
+    monkeypatch.setattr(computer_cli.sys, "platform", "win32")
+    with pytest.raises(computer_cli.ComputerCliError) as win_exc:
+        build_driver_arguments("{on_screen_only:true}", None)
+    assert win_exc.value.key == "computer.cli.error.argsJsonObjectWindows"
+    en_msg = i18n_t(win_exc.value.key, "en")
+    zh_msg = i18n_t(win_exc.value.key, "zh")
+    assert "--arg name=value" in en_msg and "Windows" in en_msg
+    assert "--arg name=value" in zh_msg and "Windows" in zh_msg
+
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text("{bad}", encoding="utf-8")
+    with pytest.raises(computer_cli.ComputerCliError) as file_exc:
+        build_driver_arguments(f"@{bad_file}", None)
+    assert file_exc.value.key == "computer.cli.error.argsJsonObject"
+
+    with pytest.raises(computer_cli.ComputerCliError) as list_exc:
+        build_driver_arguments("[]", None)
+    assert list_exc.value.key == "computer.cli.error.argsJsonObject"
+
+    for platform in ("darwin", "linux"):
+        monkeypatch.setattr(computer_cli.sys, "platform", platform)
+        with pytest.raises(computer_cli.ComputerCliError) as other_exc:
+            build_driver_arguments("{on_screen_only:true}", None)
+        assert other_exc.value.key == "computer.cli.error.argsJsonObject"
+        assert "Windows" not in i18n_t(other_exc.value.key, "en")
+        assert "Windows" not in i18n_t(other_exc.value.key, "zh")

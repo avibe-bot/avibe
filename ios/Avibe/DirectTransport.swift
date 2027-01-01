@@ -917,6 +917,13 @@ protocol DirectTransporting: AnyObject, Sendable {
     /// that path is gone, and promptly when its task is cancelled.
     func openStream(for tag: DirectStreamTag) async throws -> any DirectByteStream
 
+    /// A path dialled from memory is connected or on its way and carries
+    /// nothing yet, because the public name has not said whether it still
+    /// leads to that endpoint: what the App sends by itself waits for it
+    /// (three seconds and a half at most).
+    @MainActor
+    var awaitsPublicWord: Bool { get }
+
     /// The path the live connection runs on, and the last attempts.
     @MainActor
     var pathDiagnostics: DirectPathDiagnostics { get }
@@ -978,5 +985,13 @@ extension DirectTransporting {
     @MainActor
     var pathDiagnostics: DirectPathDiagnostics {
         .empty
+    }
+}
+
+extension DirectTransporting {
+    /// A transport that remembers nothing never waits for the public name.
+    @MainActor
+    var awaitsPublicWord: Bool {
+        false
     }
 }

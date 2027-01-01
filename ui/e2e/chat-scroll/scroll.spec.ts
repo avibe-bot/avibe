@@ -152,10 +152,18 @@ test('the reading position holds within a pixel through every older page, the re
     const reference = await page.evaluate(() => window.__scrollLab.refTop());
     await expect.poll(() => loads(page)).toBe(before + 1);
     await expect(page.getByRole('status', { name: /older|更早/ })).toHaveCount(0);
-    // Let the new page's images arrive and lay out.
-    await page.waitForTimeout(300);
+    // Wait until the newly fetched page's rows actually mount and any images in view finish
+    // decoding (skipping offscreen loading="lazy" images that the browser defers above viewport).
+    await expect.poll(() => transcript(page).locator('[data-message-id]').count()).toBeGreaterThan(Math.min(rows, 299));
+    await expect.poll(() => transcript(page).evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return [...el.querySelectorAll('img')].filter((img) => {
+        const rect = img.getBoundingClientRect();
+        return rect.bottom > box.top && rect.top < box.bottom;
+      }).every((img) => img.complete);
+    })).toBe(true);
+    await nextFrames(page);
     const after = await page.evaluate(() => window.__scrollLab.refTop());
-    expect(await transcript(page).locator('[data-message-id]').count()).toBeGreaterThan(Math.min(rows, 299));
     // ChatTranscript's handleScroll takes a new anchor after its own write and so loses
     // the part of a pixel still owed; up to 1.23 px per loaded page, seen by nobody.
     expect(Math.abs(after! - reference!), `page ${page_ + 1}`).toBeLessThanOrEqual(1.5);

@@ -82,7 +82,9 @@ const liveBootstrap = params.get('liveBootstrap') === '1';
 const harnessTail = Math.max(0, Number(params.get('harnessTail') ?? 0));
 const reviseLatest = params.get('reviseLatest') === '1';
 const themeParam = params.get('theme') === 'dark' ? 'dark' : 'light';
-const langParam = params.get('lang');
+// Its conversation is Chinese, and so is the page around it unless a spec asks for another language: nobody here
+// owns the Avibe, so the page would keep the browser's (AppShell).
+const langParam = params.get('lang') ?? 'zh';
 const sessionTitleParam = params.get('sessionTitle');
 const botNameParam = params.get('botName');
 const botEmojiParam = params.get('botEmoji') ?? '⛵';
@@ -595,8 +597,4 @@ const mountApp = () => {
     </div>,
   );
 };
-if (langParam) {
-  void i18n.changeLanguage(langParam).then(mountApp);
-} else {
-  mountApp();
-}
+void i18n.changeLanguage(langParam).then(mountApp);

@@ -1371,6 +1371,7 @@
       "error": {
         "cannotReadArgsJson": "Cannot read the --args-json file: {error}",
         "argsJsonObject": "--args-json must contain a JSON object",
+        "argsJsonObjectWindows": "--args-json must contain a JSON object. On Windows, the shell may have stripped the quotes; use --arg name=value instead.",
         "argNameValue": "--arg values must use name=value",
         "sessionArgumentForbidden": "The Computer Use session is bound to the caller's Avibe Session and cannot be supplied through --args-json or --arg.",
         "outputArgumentConflict": "Use --output or screenshot_out_file in --args-json, not both.",

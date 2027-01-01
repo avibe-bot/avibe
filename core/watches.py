@@ -86,6 +86,7 @@ from storage.background import (
     watch_job_target,
     watch_metadata_after_resume,
 )
+from storage.harness_delivery import WITH_ITS_NOTE
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 
@@ -2394,7 +2395,7 @@ class ManagedWatchService:
             error=None,
             event_detected=True,
             disable=watch.mode == "once",
-            prompt=_build_prompt(watch.message or watch.prefix, result.stdout),
+            prompt=_build_prompt(watch.message or watch.prefix, result.stdout, printed=True),
             metadata_updates=metadata_updates,
             require_activation=require_activation,
         )
@@ -3064,7 +3065,7 @@ class ManagedWatchService:
                     error=None,
                     disable=True,
                     event_detected=event,
-                    prompt=_build_prompt(watch.message or watch.prefix, result.stdout) if event else None,
+                    prompt=_build_prompt(watch.message or watch.prefix, result.stdout, printed=True) if event else None,
                     metadata_updates=_end_retrying(watch),
                     require_activation=cycle_activation,
                 )
@@ -3434,6 +3435,7 @@ class ManagedWatchService:
         final_prompt = prompt or _build_prompt(prefix, body)
         if not final_prompt:
             return None
+        note = (watch.message or watch.prefix or "").strip()
         return self.request_store.build_hook_send(
             session_key=watch.session_key,
             session_id=watch.session_id,
@@ -3453,6 +3455,7 @@ class ManagedWatchService:
                     if event_detected
                     else WATCH_HOOK_OUTCOME_WAITER_FAILURE
                 ),
+                WITH_ITS_NOTE: bool(note) and f"\n{note}\n" in f"\n{final_prompt}\n",
             },
         )
 
@@ -3480,6 +3483,7 @@ class ManagedWatchService:
                 WATCH_HOOK_OUTCOME_METADATA_KEY: request.metadata.get(
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
+                WITH_ITS_NOTE: request.metadata.get(WITH_ITS_NOTE),
             }
             if device_channel_release.browser_account_channel_enabled():
                 from storage.browser_handover_grants import WATCH_CYCLE_KEY
@@ -4158,15 +4162,14 @@ def _end_retrying(watch: ManagedWatch) -> dict[str, Any] | None:
     return {RETRYING_SINCE_METADATA_KEY: None} if (watch.metadata or {}).get(RETRYING_SINCE_METADATA_KEY) else None
 
 
-def _build_prompt(prefix: Optional[str], body: Optional[str]) -> str:
-    parts = []
-    if prefix:
-        parts.append(prefix.strip())
-    if body:
-        body_text = body.strip()
-        if body_text:
-            parts.append(body_text)
-    return "\n\n".join(parts).strip()
+#: Between the note of whoever set the Watch, whom its line names, and what anybody can have written.
+PRINTED = "[Printed by its command:]"
+
+
+def _build_prompt(prefix: Optional[str], body: Optional[str], *, printed: bool = False) -> str:
+    """``printed``: the body is what the command of the Watch printed, and not a report of Avibe's own about it."""
+    note, text = (prefix or "").strip(), (body or "").strip()
+    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{text}" if printed and text else text)))
 
 
 def _is_quiet_cycle(result: "_CycleResult") -> bool:

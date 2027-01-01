@@ -8,6 +8,8 @@
 // an explicitly retired/taken-back Delivery, or a pre-commit 503 rollback) proves nothing was kept
 // or that id will be refused for good, so the next attempt uses a fresh `client_message_id`.
 
+import { ApiError } from './apiClient/transport';
+
 export type SendRefusalBody = {
   state?: unknown;
   dispatch_error?: unknown;
@@ -67,6 +69,25 @@ export function noteCertainSendRefusal(clientId: string | null | undefined): voi
     const oldest = refusedClientIds.values().next().value;
     if (oldest === undefined) break;
     refusedClientIds.delete(oldest);
+  }
+}
+
+/** A voice take's send through the API client: true once the Delivery is stored (a retired duplicate replay was stored
+ *  before), false otherwise, after noting a certain refusal of its `client_message_id`. */
+export async function sendVoiceTakeMessage(
+  send: () => Promise<unknown>,
+  metadata: Record<string, unknown>,
+): Promise<boolean> {
+  try {
+    await send();
+    return true;
+  } catch (err) {
+    const clientId = typeof metadata.client_message_id === 'string' ? metadata.client_message_id : undefined;
+    if (clientId && err instanceof ApiError) {
+      if (isRetiredDuplicateReplay(err.status, err.body)) return true;
+      if (isCertainSendRefusal(err.status, err.body)) noteCertainSendRefusal(clientId);
+    }
+    return false;
   }
 }
 

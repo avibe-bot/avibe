@@ -60,7 +60,7 @@ from tests.device_channel_fixture import accept_instance_account
 from tests.test_system_secrets import custody as system_custody  # noqa: F401 -- offline system envelopes
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import browser_channel_custody as custody
-from vibe import browser_channel_identity as identity, remote_access
+from vibe import account_session_revoke, browser_channel_identity as identity, remote_access
 from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
 from vibe import browser_publication_recovery as publication_recovery
 from vibe.browser_account_authority import check_browser_account
@@ -2197,6 +2197,10 @@ def _account_socket(link_assertion, monkeypatch, *, persisted):
     monkeypatch.setattr(devices, "live_owner", lambda _: {"id": cloud.instance_id, "owner_subject": "owner"})
     # App lifecycle callbacks can enqueue status reporting through a separate transport.
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
+    # So does the mail about the extension's first coming, which the app's own worker sends when it gets to it.
+    post_once = account_session_revoke.post_once
+    monkeypatch.setattr(account_session_revoke, "post_once", lambda credentials, suffix, *rest:
+                        (204, None) if suffix == "/new-device" else post_once(credentials, suffix, *rest))
     ensure_sqlite_state()
     state = SimpleNamespace(
         outcome=None, calls=[], authorization_reads=0, refresh_gate=None, refresh_started=threading.Event(),

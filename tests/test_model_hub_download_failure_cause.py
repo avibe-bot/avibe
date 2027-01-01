@@ -19,6 +19,7 @@ from core.dependency_network import (
     dependency_error_details,
 )
 from core.handlers.model_hub.adapter import EngineEnsureResult, EngineHealth, EngineStatus
+from core.handlers.model_hub.config_store import EngineUnavailableError as StoreEngineUnavailableError
 from core.handlers.model_hub.config_store import ModelHubConfig
 from core.handlers.model_hub.events import BoundedEventLog
 from core.handlers.model_hub.oauth import OAuthFlowRegistry
@@ -52,6 +53,43 @@ def test_classify_download_failure_cause_maps_to_closed_list_only(exc, expected)
     # Never leaks a path, address, or error message text.
     assert "secret.example" not in cause
     assert "/" not in cause
+
+
+class _StoreUnavailable(StoreEngineUnavailableError):
+    def __init__(self, reason, cause=None):
+        super().__init__("secret text")
+        self.reason, self.download_failure_cause = reason, cause
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "data"),
+    [
+        # The Hub's own unavailable error carries any reason; its cause is kept as given.
+        (_StoreUnavailable("engine_owner_busy", "offline"), {"reason": "engine_owner_busy", "download_failure_cause": "offline"}),
+        (_StoreUnavailable("engine_owner_busy"), {"reason": "engine_owner_busy"}),
+        # Any other error, the runtime's EngineUnavailableError too, names only a reason of ours.
+        (EngineUnavailableError("secret text", reason="engine_owner_busy", download_failure_cause="offline"),
+         {"download_failure_cause": "offline"}),
+        (EngineUnavailableError("secret text", reason="model_hub_engine_archive_download_failed"),
+         {"reason": "model_hub_engine_archive_download_failed"}),
+        (OSError(errno.ENOSPC, "No space left on /secret"), {"download_failure_cause": "disk_full"}),
+    ],
+)
+async def test_engine_down_names_only_its_reason_and_closed_list_cause(raised, data):
+    from core.handlers.model_hub.config_store import ModelHubError
+    from core.handlers.model_hub.service_usage_probe import ensure_runtime_dependency
+
+    class _Adapter:
+        async def ensure_installed(self, *, force=False, offline=False):
+            raise raised
+
+    with pytest.raises(ModelHubError) as caught:
+        await ensure_runtime_dependency(_Adapter())
+
+    assert (caught.value.code, caught.value.status, caught.value.data) == ("engine_down", 503, data)
+    assert "secret" not in repr(caught.value.data)
+    assert caught.value.__context__ is raised  # What tells a full disk later reads it there.
 
 
 def test_managed_runtime_failure_exposes_closed_list_cause_without_leaking_paths(tmp_path: Path):

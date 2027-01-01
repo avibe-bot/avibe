@@ -13642,27 +13642,39 @@ def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, 
     observed = desktop_update_controller_instance_sync()
     check_instance(observed)
     issued = data.get("issued_unix")
-    if (observed != instance or data.get("lease_confirmed") is not True
-            or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
+    if (observed != instance or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
         _log_desktop_update_unconfirmed()
         return None
     options = {"runtime_id": runtime_id, "holder": holder, "instance": instance}
-    renewed, matched = desktop_update_handoff_sync("renew", token, **options)
-    check_instance(matched)
-    check_instance(desktop_update_controller_instance_sync())
-    if renewed == Status.CONFIRMED:
-        return None
-    if renewed == Status.REFUSED and matched == instance:
-        # A cold launch may have lost its lease. Start one fresh grace only on
-        # the original Controller, and only if it could answer the renew.
+    if data.get("lease_confirmed") is True:
+        renewed, matched = desktop_update_handoff_sync("renew", token, **options)
+        check_instance(matched)
+        check_instance(desktop_update_controller_instance_sync())
+        if renewed == Status.CONFIRMED:
+            return None
+        if renewed != Status.REFUSED or matched != instance:
+            _log_desktop_update_unconfirmed()
+            return None
+        # The existing lease disappeared. Only the original answering peer
+        # may accept a new attempt.
         token = str(uuid4())
+    elif data.get("prepare_at_cut") is not True:
+        _log_desktop_update_unconfirmed()
+        return None
+    # A verified Windows install reaches here with an identity pin, not a
+    # lease. The existing prepare bounds grace for all work admitted so far.
+    confirmed = False
+    try:
         prepared, matched = desktop_update_handoff_sync("prepare", token, **options)
         check_instance(matched)
-        if prepared == Status.CONFIRMED:
-            check_instance(desktop_update_controller_instance_sync())
-            return token, holder, instance
-        desktop_update_handoff_sync("abort", token, **options)
         check_instance(desktop_update_controller_instance_sync())
+        if prepared == Status.CONFIRMED:
+            confirmed = True
+            return token, holder, instance
+    finally:
+        if not confirmed:
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                desktop_update_handoff_sync("abort", token, **options)
     _log_desktop_update_unconfirmed()
     return None
 
@@ -20310,7 +20322,7 @@ def _desktop_update_drain(argv: list[str]) -> int:
 
         if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
             return 3
-        if len(argv) not in (4, 5, 6) or argv[0] not in {"prepare", "renew", "abort"}:
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"identify", "prepare", "renew", "abort"}:
             return 3
         operation, token, expected_runtime_id, holder, *rest = argv
         instance = rest[0] if rest else None
@@ -20320,13 +20332,27 @@ def _desktop_update_drain(argv: list[str]) -> int:
                 return 3
         except ValueError:
             return 3
-        if (operation == "prepare" and rest) or (operation != "prepare" and not instance):
+        if (operation in {"identify", "prepare"} and rest) or (operation in {"renew", "abort"} and not instance):
             return 3
         if next_holder is not None and operation != "renew":
             return 3
         if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
             return 3
         from vibe import internal_client
+
+        if operation == "identify":
+            from vibe import runtime
+
+            # A descriptor alone is not proof of an owner. The same live
+            # service-lock process must bracket the read, with no mutating IPC.
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            generation = internal_client.desktop_update_controller_instance_sync()
+            if owner is None or generation is None:
+                return 5
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            # If the owner moved, keep the original pin for refusal at the
+            # cut but do not authorize a fresh grace period.
+            return 0 if runtime.desktop_update_controller_owner(expected_runtime_id) == owner else 5
 
         helper = getattr(internal_client, "desktop_update_handoff_sync", None)
         if helper is None:

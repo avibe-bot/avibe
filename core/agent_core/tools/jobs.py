@@ -160,6 +160,10 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 _META_CHARS = 4 * 1024 * 1024
 
 
+#: Where nobody can say why.
+DID_NOT_START = "The command did not start."
+
+
 class JobStartError(RuntimeError):
     """The command was not started; nothing ran."""
 
@@ -602,7 +606,7 @@ class LocalJobHost:
         # No await between publishing go and transferring ownership to the caller.
         decision = self._record_and_decide(job_id, meta, identity)
         if decision != _GO:
-            raise JobStartError("The command did not start.")
+            raise JobStartError(DID_NOT_START)
         return job_id
 
     def _spawn(

@@ -65,7 +65,7 @@ and a restart that recovers the batch renders the same line. The sources are:
 
 | Input | Line |
 | --- | --- |
-| Watch follow-up | `[Harness: Watch <watch id> "<name>"]` |
+| Watch follow-up | `[Harness: Watch <watch id> "<name>", noted by you 12-26 09:35]`, that only where a note goes along; what its command printed stands under `[Printed by its command:]` |
 | Scheduled Task message | `[Harness: Task <task id> "<name>", written by you 12-26 09:35, not by the user]`; the Session that wrote it, where it was another; neither where it was set at a terminal |
 | Task on-failure Agent turn | `[Harness: Task <task id> "<name>" on-failure]` |
 | Webhook | `[Harness: webhook <definition id> "<name>"]` |

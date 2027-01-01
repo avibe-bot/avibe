@@ -131,6 +131,11 @@ struct RuntimePageCacheAccess {
     let load: @MainActor () -> RuntimeCachedPage?
     let store: @MainActor (RuntimeCachedPage) -> Void
     var remove: @MainActor () -> Void = {}
+    /// Advances whenever stored pages were removed because what they hold
+    /// may not be the instance's (`AppModel.reloadPageAfterFormerEndpoint`).
+    /// A capture reads it when it begins and stores only if it has not
+    /// moved: one that was under way must not bring the page back.
+    var epoch: @MainActor () -> Int = { 0 }
 }
 
 /// Files under Application Support, protected until the first unlock after

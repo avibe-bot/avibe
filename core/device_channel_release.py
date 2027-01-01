@@ -11,11 +11,14 @@ if TYPE_CHECKING:
 SHIPS_V1 = True
 
 # Legacy browser tickets and WebSocket are not exposed by the owner setting.
+# They do not ask whether a new device is confirmed (storage/device_guard.py): before this goes on they must.
 SHIPS_BROWSER_CONNECTION = False
 
 # Existing isolated fixtures may opt in without publishing an owner decision.
 SHIPS_BROWSER_ACCOUNT_CHANNEL = False
 # Product release gate for first enable. It never bypasses the owner's decision.
+# Before it goes on: the package in the Chrome Web Store contains avibe#7445 (an older one calls waiting for the owner's yes a failed
+# identity check), and a real Chrome has walked with that package.
 SHIPS_BROWSER_EXTENSION_READY = False
 _browser_account_generation: str | bool | None = None
 
