@@ -4460,8 +4460,13 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         fn has_uncollected_launch(&self) -> bool {
             self.0.has_uncollected_launch()
         }
-        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
-            Some(DatabaseRevisionCheck::Compatible)
+        fn check_old_bundle_and_db(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> avibe_runtime_host::update_rollback::BackupCheckOutcome {
+            avibe_runtime_host::update_rollback::BackupCheckOutcome::Valid(DatabaseRevisionCheck::Compatible)
         }
         fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
             RollbackStopOutcome::Clear
@@ -4569,7 +4574,12 @@ async fn handover_code2_retries_once_without_failed_starts_and_checks_after_paus
         fn has_uncollected_launch(&self) -> bool {
             self.0.has_uncollected_launch()
         }
-        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
+        fn check_old_bundle_and_db(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> avibe_runtime_host::update_rollback::BackupCheckOutcome {
             panic!("must not enter rollback exchange")
         }
         fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {

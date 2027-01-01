@@ -887,17 +887,30 @@ pub(crate) async fn handle_launch_failure(
             backup: &Path,
             version: &str,
             expected_bundle_runtime_id: Option<&str>,
-        ) -> Option<DatabaseRevisionCheck> {
-            super::update_install::verify_rollback_backup(backup, version, expected_bundle_runtime_id).then(|| {
-                current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
-                    check_bundle_database_compatibility_for_rollback(
-                        &super::update_install::rollback_runtime_dir(backup),
-                        &self.data_dir.join("runtime"),
-                        &self.data_dir.join("backends"),
-                        &home,
-                    )
-                })
-            })
+        ) -> BackupCheckOutcome {
+            match super::update_install::verify_rollback_backup(backup, version, expected_bundle_runtime_id) {
+                super::update_install::BackupVerification::Valid => {
+                    let db = current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
+                        check_bundle_database_compatibility_for_rollback(
+                            &super::update_install::rollback_runtime_dir(backup),
+                            &self.data_dir.join("runtime"),
+                            &self.data_dir.join("backends"),
+                            &home,
+                        )
+                    });
+                    BackupCheckOutcome::Valid(db)
+                }
+                super::update_install::BackupVerification::Invalid => BackupCheckOutcome::Invalid,
+                super::update_install::BackupVerification::CouldNotCheck(reason) => {
+                    if let Some(shell) = self.app.try_state::<super::Shell>() {
+                        shell.diagnostics.record(
+                            "update.rollback.backup_check",
+                            &[("result", "could_not_check".to_owned()), ("reason", reason.to_owned())],
+                        );
+                    }
+                    BackupCheckOutcome::CouldNotCheck
+                }
+            }
         }
         fn stop_new_runtime(&self, allowed: Option<&str>, backup: &Path) -> RollbackStopOutcome {
             let (old_rt, data) = (
