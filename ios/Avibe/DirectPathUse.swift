@@ -143,12 +143,6 @@ struct DirectReturnRecord: Equatable, Sendable {
     let endMs: Int
     let result: Result
     let lack: Lack
-    /// How many connections waited for the remembered path of this return
-    /// (`DirectPathController.planAfterRememberedPath`), and the longest
-    /// wait in milliseconds; 0 and -1 when none did.
-    let waited: Int
-    let waitMs: Int
-    static let maxWaited = 99
 
     static func clampAgeSeconds(_ value: Int) -> Int {
         min(max(value, 0), maxAgeSeconds)
@@ -197,9 +191,7 @@ struct DirectReturnRecord: Equatable, Sendable {
         firstMs: Int = -1,
         endMs: Int = -1,
         result: Result,
-        lack: Lack = .none,
-        waited: Int = 0,
-        waitMs: Int = -1
+        lack: Lack = .none
     ) {
         self.ageSeconds = Self.clampAgeSeconds(ageSeconds)
         self.bg = bg
@@ -218,8 +210,6 @@ struct DirectReturnRecord: Equatable, Sendable {
         self.endMs = Self.clampMs(endMs)
         self.result = result
         self.lack = lack
-        self.waited = min(max(waited, 0), Self.maxWaited)
-        self.waitMs = Self.clampMs(waitMs)
     }
 
     var isValid: Bool {
@@ -238,12 +228,10 @@ struct DirectReturnRecord: Equatable, Sendable {
     }
 
     /// Fixed-order JSON matching `vibe/direct_rendezvous.py` `_return_fields`.
-    /// `lack` is sent only when something was missing, `waited` and
-    /// `wait_ms` only when a connection waited for the remembered path.
+    /// `lack` is sent only when something was missing.
     func json(app: String?) -> String {
         let appField = app.flatMap(Self.acceptedAppVersion).map { ",\"app\":\"\($0)\"" } ?? ""
         let lackField = lack == .none ? "" : ",\"lack\":\"\(lack.rawValue)\""
-        let waitField = waited > 0 ? ",\"waited\":\(waited),\"wait_ms\":\(Self.clampMs(waitMs))" : ""
         return "{\"client\":\"ios\""
             + ",\"age_s\":\(Self.clampAgeSeconds(ageSeconds))"
             + ",\"bg\":\"\(bg.rawValue)\""
@@ -262,7 +250,6 @@ struct DirectReturnRecord: Equatable, Sendable {
             + ",\"end_ms\":\(Self.clampMs(endMs))"
             + ",\"result\":\"\(result.rawValue)\""
             + lackField
-            + waitField
             + appField
             + "}"
     }

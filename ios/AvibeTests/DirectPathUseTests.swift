@@ -524,17 +524,6 @@ final class DirectPathUseTests: XCTestCase {
             ageSeconds: 3, bg: .off, usableMs: 700, prefMs: 700, endMs: 900, result: .direct
         ).json(app: "105.1")
         XCTAssertFalse(whole.contains("lack"), whole)
-        // A connection that waited for the remembered path is counted, with the longest wait;
-        // a row without one says nothing of it.
-        XCTAssertFalse(whole.contains("waited"), whole)
-        let waitedRow = DirectReturnRecord(
-            ageSeconds: 3, bg: .off, usableMs: 80, endMs: 900, result: .direct, waited: 2, waitMs: 61
-        ).json(app: "108.1")
-        XCTAssertTrue(waitedRow.hasSuffix(#","result":"direct","waited":2,"wait_ms":61,"app":"108.1"}"#), waitedRow)
-        let capped = DirectReturnRecord(
-            ageSeconds: 3, bg: .off, usableMs: 80, endMs: 900, result: .direct, waited: 500, waitMs: 61
-        ).json(app: "108.1")
-        XCTAssertTrue(capped.contains(#""waited":99,"#), capped)
     }
 
     func testReturnRecordsEncodeExactInstanceContractAndClampBounds() throws {
