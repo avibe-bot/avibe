@@ -235,11 +235,6 @@ pub(crate) fn rollback_runtime_dir(backup: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool {
-    verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ)).is_ok()
-}
-
-#[cfg(target_os = "macos")]
 pub(crate) fn verify_rollback_backup(
     backup: &Path,
     version: &str,
@@ -1196,8 +1191,9 @@ mod tests {
             .unwrap()
             .success());
         assert!(verify_macos_bundle(&bundle, "3.2.15", None).is_ok());
-        assert!(
-            !verify_macos_rollback_bundle(&bundle, "3.2.15"),
+        assert_eq!(
+            verify_rollback_backup(&bundle, "3.2.15", None),
+            BackupVerification::Invalid,
             "ad-hoc-signed bundle in rollback slot must be refused by Developer ID -R requirement"
         );
     }
