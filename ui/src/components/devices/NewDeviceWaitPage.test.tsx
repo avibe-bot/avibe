@@ -69,13 +69,13 @@ describe('a new device that waits', () => {
     expect(signedOutHere()).toBe(false);
   });
 
-  it('does not go on saying it where he is in again', async () => {
+  it.each(['pageshow', 'focus'])('does not go on saying it where he is in again (%s)', async (event) => {
     vi.stubGlobal('location', { ...window.location, search: '?left', replace: (to: string) => replaced.push(to) });
     stand = { remote: true, authenticated: false };
     render(<NewDeviceWaitPage />);
     await later();
     stand = { remote: true, authenticated: true };
-    act(() => { window.dispatchEvent(new Event('pageshow')); });
+    act(() => { window.dispatchEvent(new Event(event)); });
     await later();
     expect(replaced).toEqual(['/']);
   });

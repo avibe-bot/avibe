@@ -26,7 +26,8 @@ export function markSignedOut(on: boolean): void {
 
 // A page that was loaded with the mark and is in: he came back by another way than that button. One that was open before says
 // nothing: it may have asked while the sign-out was on its way.
-const before = typeof window !== 'undefined' && signedOutHere();
+let before = typeof window !== 'undefined' && signedOutHere();
 export function noteSignedIn(): void {
   if (before) markSignedOut(false);
+  before = false;  // Once: from now on this page is one that was open before.
 }

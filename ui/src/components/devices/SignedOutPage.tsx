@@ -15,10 +15,10 @@ export function SignedOutPage({ onAgain }: { onAgain: () => void }) {
     };
     void look();
     document.addEventListener('visibilitychange', look);
-    window.addEventListener('pageshow', look);
+    for (const event of ['pageshow', 'focus']) window.addEventListener(event, look);
     return () => {
       document.removeEventListener('visibilitychange', look);
-      window.removeEventListener('pageshow', look);
+      for (const event of ['pageshow', 'focus']) window.removeEventListener(event, look);
     };
   }, []);
   return <WaitingPage device={null} state="left" onAgain={() => { markSignedOut(false); onAgain(); }} />;

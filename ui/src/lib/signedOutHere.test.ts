@@ -15,4 +15,8 @@ it('is known in every tab, and ends where he came in by another way than the but
   later.noteSignedIn();
   expect(later.signedOutHere()).toBe(false);
   expect(window.localStorage.length).toBe(0);
+  // The next sign-out is no matter of that page's any more.
+  open.markSignedOut(true);
+  later.noteSignedIn();
+  expect(open.signedOutHere()).toBe(true);
 });
