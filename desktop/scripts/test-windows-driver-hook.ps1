@@ -197,13 +197,17 @@ OutFile "${OUTPUT}"
 RequestExecutionLevel user
 SilentInstall silent
 AutoCloseWindow true
-VIProductVersion "3.1.2.0"
-VIAddVersionKey "ProductName" "Avibe"
-VIAddVersionKey "ProductVersion" "3.1.2"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+VIProductVersion "3.1.2.0"
+VIFileVersion "3.1.2.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Avibe"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Avibe"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Fixture only"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "3.1.2"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "3.1.2"
 Function .onInit
   StrCpy $PassiveMode 0
   StrCpy $UpdateMode 1
@@ -242,6 +246,8 @@ SectionEnd
     Compile-FixtureInstaller $makensis $nsiScript $fixedInstaller $hooksNsh $shellV2 $driverV2 1 1 0
     Compile-FixtureInstaller $makensis $nsiScript $noDriverInstaller $hooksNsh $shellV2 $driverV2 1 0 0
     Compile-FixtureInstaller $makensis $nsiScript $abortInstaller $hooksNsh $shellV2 $driverV2 1 1 1
+    $fixedInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($fixedInstaller)
+    Assert-Hook ($fixedInfo.ProductName -eq 'Avibe' -and $fixedInfo.ProductVersion -eq '3.1.2') "Fixture installer PE metadata mismatch: ProductName='$($fixedInfo.ProductName)' ProductVersion='$($fixedInfo.ProductVersion)'"
 
     # --- 0. RED CONTROL (without hooks.nsh): running 3s driver is silently skipped, leaving old driver under new app ---
     $ctrlDir = Join-Path $hookRoot 'case0-control'
