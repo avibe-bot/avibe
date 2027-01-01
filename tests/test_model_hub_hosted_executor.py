@@ -1113,6 +1113,59 @@ async def test_an_address_that_does_not_give_the_pages_text_still_searches(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["subscription", "api_key"])
+@pytest.mark.parametrize("answers,served,itself", [
+    ("found", OPENAI, False),
+    ("refused", XAI, True),
+    ("overloaded", XAI, False),
+    ("only addresses", XAI, False),
+    ("nothing", XAI, False),
+])
+async def test_a_gpt_source_that_cannot_search_apart_costs_nobody_his_search(tmp_path, kind, answers, served, itself):
+    """The next one in the order answers this search. One that refuses the request at all searches by itself again, as
+    before, from the next turn on; a restart tries once more. Seen on no subscription yet (2027-01-02)."""
+    addresses = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "annotations": []}]}
+    nothing = {**WEB_CALL, "action": {"type": "search", "query": "q"}}
+    handle = {
+        "found": lambda: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=OPENAI), _responses(WEB_CALL, WEB_ANSWER)),
+        "refused": lambda: InvokeHandle(_refusal(400, "invalid_request_error", OPENAI, message="Unsupported parameter")),
+        "overloaded": lambda: InvokeHandle(_refusal(503, "server_error", OPENAI)),
+        "only addresses": lambda: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=OPENAI), _responses(WEB_CALL, addresses)),
+        "nothing": lambda: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=OPENAI), _responses(nothing, addresses)),
+    }[answers]
+    xai, openai = _sources()[:2]
+    openai.kind = kind
+    for model in openai.models:
+        model.provenance = "discovered"
+    # On a key the pages' text is asked for, and a refusal is asked once more without it.
+    tries = 2 if answers == "refused" and kind == "api_key" else 1
+    service = _vibey_service(tmp_path, [openai, xai], handles=[
+        *(handle() for _ in range(tries)), LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
+    ])
+    _chain(service, "web_search", (XAI, "grok-4.6"))
+    _EXECUTOR_MODELS["openai"] = ("gpt-6-luna",)
+    openai = next(item for item in service.store.config.sources if item.id == OPENAI)
+    openai.models.append(replace(openai.models[0], id="gpt-6-luna"))
+
+    def hop():
+        turn = service.freeze_turn_hosted_tools(service.store.config, primary_source_id=OPENAI, primary_model_id="gpt-6-astra")
+        return turn, service.hosted_tools_for_hop(openai, "gpt-6-astra", turn)["web_search"]
+
+    turn, before = hop()
+    assert (turn.executors["web_search"][0].model_id, before) == ("gpt-6-astra", {"native": "unsupported", "replay": "unsupported"})
+    status, answer = await _call(service, "web_search", {"arguments": {"query": "q"}})
+    assert (status, answer["record"]["status"], answer["execution"]["executor_source_id"]) == (200, "completed", served)
+    assert any(source.get("snippet") for source in answer["record"]["sources"])
+    assert [entry[0] for entry in service.adapter.invocations] == [OPENAI] * tries + ([XAI] if served == XAI else [])
+    turn, after = hop()
+    if itself:  # Word for word what is sent today.
+        assert after == {"native": "assumed", "replay": "assumed", "declaration": {"type": "web_search"}, "include": ["web_search_call.action.sources"]}
+        assert not any(slot.preferred for slot in turn.executors["web_search"])
+    else:
+        assert after == before and turn.executors["web_search"][0].preferred
+
+
+@pytest.mark.asyncio
 async def test_a_call_reports_the_source_as_its_final_admission_saw_it(tmp_path):
     """MH-HOSTED-GATEWAY-005: a Source edited while the engine is prepared runs and is billed as it now stands."""
 

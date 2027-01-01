@@ -148,6 +148,8 @@ class HostedEvidence:
     store: CapabilityEvidenceStore
     engine: str
     avibe: str
+    # Identities of Sources that refused to search apart (``_forgets_its_search``). In memory: a restart tries again.
+    searches_itself: frozenset[str] = frozenset()
 
     def wire_for(self, source: ModelHubSourceConfig, model_id: str) -> str:
         return wire_stamp(engine=self.engine, avibe=self.avibe, source=source, model_id=model_id)
@@ -670,13 +672,17 @@ def _model_uses_own_source_google_search(model_id: str | None) -> bool:
     return bool(model_id and model_id.strip())
 
 
-def _forgets_its_search(source: ModelHubSourceConfig, model_id: str, *, spec_for: SpecLookup) -> bool:
+def _forgets_its_search(
+    source: ModelHubSourceConfig, model_id: str, *, evidence: HostedEvidence, spec_for: SpecLookup,
+) -> bool:
     """Whether only the answer that searched sees what it found. OpenAI returns the pages' addresses and no content.
 
     The model then takes back what it has just said rightly, or searches again, as soon as it goes on working; and an
-    agent goes on after each search, for it speaks by a tool.
+    agent goes on after each search, for it speaks by a tool. A Source that refuses to search apart keeps its own.
     """
 
+    if evidence.searches_itself and identity_digest(source) in evidence.searches_itself:
+        return False
     spec = runs_on(source, model_id, "web_search", spec_for=spec_for)
     return spec is not None and not spec.results_in_history
 
@@ -697,7 +703,7 @@ def _own_source_executor(
             continue
         if _antigravity(candidate.source):
             return candidate
-        if _forgets_its_search(candidate.source, primary_model_id, spec_for=spec_for):
+        if _forgets_its_search(candidate.source, primary_model_id, evidence=evidence, spec_for=spec_for):
             # It searches with the model that would have searched. The light one brought an older version home as the
             # newest in three of six searches, this one in none, and the chat can only repeat what it is given.
             own = executor_candidate(candidate.source, primary_model_id, "web_search", evidence=evidence, spec_for=spec_for)
@@ -762,7 +768,7 @@ def hop_hosted_tools(
     # Searched apart, what was found stays in the conversation. With nothing to search with, its own is better than none.
     apart = turn.prefer_native is False or (
         any(slot.enabled for slot in turn.executors.get("web_search", ()))
-        and _forgets_its_search(source, model_id, spec_for=spec_for)
+        and _forgets_its_search(source, model_id, evidence=evidence, spec_for=spec_for)
     )
     for tool in sorted(turn.tools):
         facts = (
