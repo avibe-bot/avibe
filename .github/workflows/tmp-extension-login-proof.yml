@@ -21,7 +21,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 53130167411 -R "$GITHUB_REPOSITORY" -n browser-extension-production -D "$RUNNER_TEMP/package"
+          gh run download 53170566958 -R "$GITHUB_REPOSITORY" -n browser-extension-pull-request-7587 -D "$RUNNER_TEMP/package"
           (cd "$RUNNER_TEMP/package/extension" && sha256sum -c ../SHA256SUMS && sha256sum ../SHA256SUMS)
       - run: |
           npm ci --prefix browser-extension --no-audit --no-fund
