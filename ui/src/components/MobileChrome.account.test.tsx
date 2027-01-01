@@ -87,6 +87,24 @@ describe('MobileBrandHeader native account action', () => {
     await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
   });
 
+  it('does not sign out if a second compatibility tap arrives after the account sheet opens', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const call = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('not foreground'));
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { accountPresentation: 2 }, call, on: vi.fn() },
+    });
+    render(<MemoryRouter><MobileBrandHeader nativeAccountAction /></MemoryRouter>);
+
+    const button = screen.getByRole('button', { name: 'appShell.accountMenuLabel' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    expect(call.mock.calls).toEqual([['app.showAccount', {}], ['app.showAccount', {}]]);
+    expect(auth.signOut).not.toHaveBeenCalled();
+  });
+
   it('keeps ordinary browser headers unchanged', () => {
     render(
       <MemoryRouter>

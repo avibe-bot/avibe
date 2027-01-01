@@ -9,7 +9,7 @@ import { useStatus } from '../../context/StatusContext';
 import { formatStartupRefusalMessage } from '../../lib/startupRefusal';
 import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../../lib/useServiceReadiness';
 import { useAuthAccount } from '../../lib/useAuthAccount';
-import { nativeShowAccount } from '../../lib/native';
+import { isAndroidCompatibility, nativeShowAccount } from '../../lib/native';
 import { useNativePresentationCapability } from '../../lib/useNativePresentationCapability';
 import { accountDrawerAvatarClassName, accountInitialFor } from '../AccountAvatar';
 import { LanguageSwitcher } from '../LanguageSwitcher';
@@ -50,7 +50,7 @@ export const MoreAccountSection: React.FC = () => {
   if (!email) return null;
 
   const handleAccountAction = async () => {
-    if (!nativeAccount || !await nativeShowAccount()) {
+    if (!nativeAccount || (!await nativeShowAccount() && !isAndroidCompatibility())) {
       await signOut();
     }
   };

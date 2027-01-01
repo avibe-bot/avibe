@@ -5,7 +5,7 @@ import clsx from 'clsx';
 
 import { accountAvatarClassName, accountInitialFor } from './AccountAvatar';
 import { useAuthAccount } from '../lib/useAuthAccount';
-import { nativeShowAccount } from '../lib/native';
+import { isAndroidCompatibility, nativeShowAccount } from '../lib/native';
 import { useNativePresentationCapability } from '../lib/useNativePresentationCapability';
 
 export const AccountMenu: React.FC<{ openUpward?: boolean }> = ({ openUpward = false }) => {
@@ -42,7 +42,7 @@ export const AccountMenu: React.FC<{ openUpward?: boolean }> = ({ openUpward = f
   const accountLabel = t('appShell.accountMenuLabel', { email });
   const handleAccountAction = async () => {
     setIsOpen(false);
-    if (!nativeAccount || !await nativeShowAccount()) {
+    if (!nativeAccount || (!await nativeShowAccount() && !isAndroidCompatibility())) {
       await handleSignOut();
     }
   };
