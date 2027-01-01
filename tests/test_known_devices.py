@@ -38,7 +38,7 @@ def lapse(browser):
     browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="alex.avibe.bot")
 
 
-def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry=""):
+def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry="", status=302):
     """The whole way through /auth/login and /auth/callback; only avibe.bot's answer is made up.
 
     ``holding``: a session this browser got in another tab meanwhile, and proves at the callback."""
@@ -50,7 +50,7 @@ def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, ro
     if holding:
         browser.set_cookie(remote_access.SESSION_COOKIE_NAME, holding, domain="alex.avibe.bot")
     answer = browser.get(f"/auth/callback?code=ok&state={start.params['state']}", base_url=ORIGIN, headers={**SAFARI, **headers})
-    assert answer.status_code == 302, answer.status_code
+    assert answer.status_code == status, answer.status_code
     return answer
 
 

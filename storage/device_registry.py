@@ -437,6 +437,9 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                                        replaces=old["session_id"] if old is not None else None, now=locked_now):
                 if not known_as:
                     raise SessionNotRegistered('session_not_registered')
+                from storage.device_account_signout import refuse_ended
+                # Thrown out a moment ago, its page or App comes back at once: nobody is asked about it.
+                refuse_ended(conn, subject=subject, epoch=epoch, reference=reference)
                 device_guard.knock(conn, binding=binding, identity=identity, browser=known_as, device=reported,
                                    origin=origin or known_devices.Origin(), epoch=notify_epoch, now=locked_now)
                 return WAITS

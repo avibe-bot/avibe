@@ -32,12 +32,19 @@ class AccountSignInEnded(AccountSessionSignedOut):
     browser's old cookie is cleared."""
 
 
-def enroll(conn, *, sid, subject, binding, epoch, reference, expires_at):
+def refuse_ended(conn, *, subject, epoch, reference):
+    """Refuses an account session that was signed out here, whether avibe.bot has heard of it or not. Returns its digest."""
     if not reference or not epoch:
-        return
+        return None
     digest = hashlib.sha256(json.dumps([epoch, subject, reference]).encode()).hexdigest()
     if conn.scalar(select(jobs.c.digest).where(jobs.c.digest == digest)):
         raise AccountSessionSignedOut('account_session_signed_out')
+    return digest
+
+
+def enroll(conn, *, sid, subject, binding, epoch, reference, expires_at):
+    if (digest := refuse_ended(conn, subject=subject, epoch=epoch, reference=reference)) is None:
+        return
     conn.execute(refs.insert().values(sid=sid, cookie_binding=binding, epoch=epoch, digest=digest, reference=reference, expires_at=expires_at))
 
 
