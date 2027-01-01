@@ -208,41 +208,28 @@ final class RuntimePageCache {
 /// the tag the PUBLIC NAME last gave for it, from a rendezvous answer that
 /// came while no direct path stood and that no service worker and no cache
 /// could touch (`DirectIrohMemory.publicSignIn`; rendezvous contract,
-/// section 6a). Another sign-in at the public name, a sign-in asked for, or
-/// a no for an endpoint a path had carried to, and everything in the store
-/// that can hold code goes (`AppModel.cleanPage`). The instance's own change
-/// of its endpoint key leaves the tag as it was, and nothing happens.
+/// section 6a). Another sign-in at the public name, a sign-in asked for
+/// where a tag was held, or a no for an endpoint a path had carried to, and
+/// the instance is not clean. The instance's own change of its endpoint key
+/// leaves the tag as it was, and nothing happens.
 ///
-/// Kept in the App's preferences, by account and instance: the tag, or
-/// `notClean`. That is written before anything is removed and taken away
-/// only after a live load has finished, so a cleaning that was cut at any
-/// point is done once more, never once less.
+/// Not clean is written to the App's preferences at once, and taken away
+/// only when WebKit has confirmed the removal of everything that can hold
+/// code while no view of the instance was open
+/// (`AppModel.removeWhatHoldsCodeIfNotClean`, before the first load of every
+/// open). Nothing is watched of the page: not which document is in front,
+/// nor which load began when.
 struct PageSignIns {
-    enum Step: Equatable {
-        case nothing
-        /// What can hold code is removed; with `openingAgain` the page is
-        /// then opened anew.
-        case clean(openingAgain: Bool)
-    }
-
     static let notClean = "!"
 
     private let defaults: UserDefaults
     private let key: String
-    /// The cleanings of this process that still wait for their live load:
-    /// 0 while the removal runs, 1 once WebKit has confirmed it, 2 once a
-    /// live load of the instance has started after that.
-    private var stage: [String: Int] = [:]
-    /// The tag to keep once the cleaning has ended.
+    /// The tag to keep once the instance is clean again.
     private var toKeep: [String: String] = [:]
-    /// The turn of each instance's latest cleaning, and the last turn given.
-    private var turn: [String: Int] = [:]
-    private var turns = 0
-    /// Instances whose live load started while their removal still ran.
-    private var loadedEarly: Set<String> = []
-    /// Instances of which a live load has started since their removal was
-    /// confirmed, whether or not it finished.
-    private var loadedSince: Set<String> = []
+    /// Instances whose page has been opened anew for their cleaning in this
+    /// life of the App: once for each time an instance becomes not clean,
+    /// whatever WebKit then says. After that the next ordinary open tries.
+    private var openedAnew: Set<String> = []
 
     init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
         self.defaults = defaults
@@ -257,143 +244,87 @@ struct PageSignIns {
         (defaults.dictionary(forKey: key) as? [String: String])?[name]
     }
 
+    func isNotClean(_ name: String) -> Bool {
+        kept(name) == Self.notClean
+    }
+
     private func keep(_ tag: String?, as name: String) {
         var all = (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
         all[name] = tag
         defaults.set(all, forKey: key)
     }
 
+    private mutating func becomesNotClean(_ name: String) {
+        keep(Self.notClean, as: name)
+        openedAnew.remove(name)
+    }
+
     /// The public name named this sign-in, or answered without one. The
     /// tag that is kept changes nothing; the first is taken as it comes;
-    /// another one cleans. No tag is no other tag: an instance of before
-    /// sends none.
-    mutating func named(_ tag: String?, for name: String) -> Step {
-        let kept = kept(name)
-        if kept == Self.notClean {
-            let waited = toKeep[name]
-            if let tag {
-                toKeep[name] = tag
-            }
-            if stage[name] == nil {
-                // Not clean, and no cleaning of this process waits for its
-                // load: one was cut. Once more, with a tag or without.
-                return .clean(openingAgain: true)
-            }
-            if let tag, let waited, waited != tag, stage[name] != 0 {
-                // Yet another sign-in while a cleaning waits for its load:
-                // what was loaded since belongs to the one before.
-                return .clean(openingAgain: true)
-            }
-            return .nothing
-        }
+    /// another one makes the instance not clean. No tag is no other tag:
+    /// an instance of before sends none.
+    mutating func named(_ tag: String?, for name: String) {
         guard let tag else {
-            return .nothing
+            return
         }
-        guard let kept else {
-            keep(tag, as: name)
-            return .nothing
-        }
-        if kept != tag {
-            toKeep[name] = tag
-            return .clean(openingAgain: true)
-        }
-        return .nothing
-    }
-
-    /// The public name asked for a sign-in. Where a tag was held, what can
-    /// hold code goes at once, before the sign-in page and the way back
-    /// from it; asked again while that removal waits for its load, nothing
-    /// more. But once a live load has started since the removal was
-    /// confirmed (and failed, or was broken off), what it left belongs to
-    /// the sign-in before: then it is cleaned once more.
-    mutating func asked(for name: String) -> Step {
         guard let kept = kept(name) else {
-            return .nothing
+            keep(tag, as: name)
+            return
+        }
+        if kept == Self.notClean {
+            toKeep[name] = tag
+        } else if kept != tag {
+            toKeep[name] = tag
+            becomesNotClean(name)
+        }
+    }
+
+    /// The public name asked for a sign-in. Where a tag was held the
+    /// instance is not clean, and no tag is kept for after: so one lapse is
+    /// one cleaning, and asked again it changes nothing.
+    mutating func asked(for name: String) {
+        guard let kept = kept(name) else {
+            return
         }
         toKeep[name] = nil
-        if kept == Self.notClean, stage[name] != nil, !loadedSince.contains(name) {
-            return .nothing
+        if kept != Self.notClean {
+            becomesNotClean(name)
         }
-        return .clean(openingAgain: false)
     }
 
-    /// The public name said no for an endpoint a path had carried to: the
-    /// stores are cleaned at once, and no tag is kept for after (the next
-    /// one the public name gives is taken).
-    mutating func no(for name: String) -> Step {
+    /// The public name said no for an endpoint a path had carried to: not
+    /// clean, whether or not a tag was held, and none is kept for after.
+    /// Every such no is a cause of its own: the page that was talking to
+    /// that endpoint is opened anew for it, also where the instance was not
+    /// clean already. (A no needs a path that carried on a yes of its stay,
+    /// so it cannot follow itself.)
+    mutating func no(for name: String) {
         toKeep[name] = nil
-        return .clean(openingAgain: true)
+        becomesNotClean(name)
     }
 
-    /// Whether the instance is not clean and no cleaning of this process
-    /// waits for its load: one was cut, and is to be done once more.
-    func isCut(_ name: String) -> Bool {
-        kept(name) == Self.notClean && stage[name] == nil
-    }
-
-    /// A cleaning begins, and gets its turn: of two that overlap only the
-    /// later one may say that the removal is confirmed. `inFront`: the page
-    /// is the one in front and its removal starts now; otherwise it only
-    /// stays not clean.
-    mutating func begin(_ name: String, inFront: Bool) -> Int {
-        keep(Self.notClean, as: name)
-        turns += 1
-        turn[name] = turns
-        stage[name] = inFront ? 0 : nil
-        loadedEarly.remove(name)
-        loadedSince.remove(name)
-        return turns
-    }
-
-    /// WebKit has confirmed the removal of the cleaning that began at
-    /// `turn`. False when a later cleaning of the instance has begun
-    /// meanwhile: this one then moves nothing, and opens nothing.
-    mutating func removed(_ name: String, turn began: Int) -> Bool {
-        guard turn[name] == began, stage[name] == 0 else {
+    /// Whether the instance's page is to be opened anew now, so that its
+    /// stores are cleaned before its next load: it is not clean, it has not
+    /// been opened anew for that in this life of the App, its page is the
+    /// one in front, and no voice take is under way on it (`taking`: a
+    /// sentence he is speaking is not cut off; asked again when it is
+    /// written down). Answering yes counts as that one opening.
+    mutating func opensAnew(_ name: String, inFront: Bool, taking: Bool) -> Bool {
+        guard isNotClean(name), !openedAnew.contains(name), inFront, !taking else {
             return false
         }
-        stage[name] = 1
+        openedAnew.insert(name)
         return true
     }
 
-    /// The page could not be opened again after the removal: the cleaning
-    /// counts as cut, and the next answer or load does it once more.
-    mutating func cut(_ name: String, turn began: Int) {
-        if turn[name] == began {
-            stage[name] = nil
-        }
-    }
-
-    mutating func liveLoadStarted(_ name: String) {
-        if stage[name] == 0 {
-            loadedEarly.insert(name)
-        } else if stage[name] == 1 {
-            stage[name] = 2
-            loadedSince.insert(name)
-        }
-    }
-
-    /// A live load of the instance started while the removal still ran (a
-    /// quick way back from a sign-in): it may have been served by what was
-    /// removed too late, so the page is opened anew after the removal even
-    /// where the cleaning itself loads nothing.
-    func loadedWhileRemoving(_ name: String) -> Bool {
-        loadedEarly.contains(name)
-    }
-
-    /// The live load failed or was given up: the removal stands, and the
-    /// next live load of the instance is the one that counts.
-    mutating func liveLoadAbandoned(_ name: String) {
-        if stage[name] == 2 {
-            stage[name] = 1
-        }
-    }
-
-    mutating func liveLoadFinished(_ name: String) {
-        guard stage[name] == 2 else {
+    /// WebKit has confirmed the removal while no view of the instance was
+    /// open: clean, under the tag that was waiting, or under the next one
+    /// the public name gives.
+    mutating func cleaned(_ name: String) {
+        guard isNotClean(name) else {
             return
         }
-        stage[name] = nil
         keep(toKeep.removeValue(forKey: name), as: name)
+        openedAnew.remove(name)
     }
 }

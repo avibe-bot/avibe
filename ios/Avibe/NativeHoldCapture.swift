@@ -414,6 +414,13 @@ final class NativeHoldCapture {
     private var holdSeconds = NativeHoldCapture.defaultHoldSeconds
     /// The press being followed, until its take is adopted or it ends.
     private var hold: Hold?
+
+    /// A press is being followed, a take runs, or a stopped take's last
+    /// audio is still on its way to its page: closing that page now would
+    /// lose what he is saying (`AppModel.openPageAnewIfNotClean`).
+    var isTaking: Bool {
+        hold != nil || running != nil || !closing.isEmpty
+    }
     private let after: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> (() -> Void)
     private let onceTouchesAreHeard: @MainActor (@escaping @MainActor () -> Void) -> (() -> Void)
     private let uptimeMs: () -> Int
