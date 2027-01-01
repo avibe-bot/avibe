@@ -335,7 +335,12 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": reason,
         }
-    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
+    from core.computer_use import COMPUTER_USE_FILE_PICKER_PROFILE, COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256
+
+    approved = {profile[1]}
+    if host == "macos" and capabilities.get("computer_use_file_picker_profile") == COMPUTER_USE_FILE_PICKER_PROFILE:
+        approved.add(COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256)
+    if status.state is None or status.state.tool_snapshot.sha256 not in approved:
         return {
             "supported": True,
             "available": False,

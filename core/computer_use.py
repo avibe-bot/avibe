@@ -38,6 +38,8 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # pair. A Desktop shell selects that pair only on this exact marker.
 COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
 COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v2"
+COMPUTER_USE_FILE_PICKER_PROFILE = "mac-file-picker-v1"
+COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256 = "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd"
 COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
 _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256 = (
     "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
@@ -50,6 +52,7 @@ COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256 = "692c31dc71f6763b88085f4f7ffbc94d
 COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
     COMPUTER_USE_WINDOWS_DESKTOP_PROFILE: {"windows": COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256},
     COMPUTER_USE_DESKTOP_PROFILE: {"macos": COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256},
+    COMPUTER_USE_FILE_PICKER_PROFILE: {"macos": COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256},
     "mac-desktop-control-v1": {"macos": _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256},
     "session-display-v1": {
         "macos": "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4",
@@ -122,12 +125,16 @@ COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES = (
     "get_session_state",
 )
 # Driver tools an Agent must never call through Avibe, whatever pair it is in.
-COMPUTER_USE_AGENT_FORBIDDEN_TOOLS = frozenset({"set_agent_cursor_enabled"})
+COMPUTER_USE_AGENT_FORBIDDEN_TOOLS = frozenset({"set_agent_cursor_enabled", "select_file"})
 
 # Each approved snapshot digest and its exact tool set. A newer Runtime adopted
 # by an older desktop keeps its original surface, without menu invocation or
 # (for the oldest snapshot) window activation.
 COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
+    COMPUTER_USE_FILE_PICKER_SNAPSHOT_SHA256: frozenset((
+        *COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
+        "get_avibe_desktop_state", "avibe_desktop_input", "select_file",
+    )),
     COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: frozenset((
         *COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
         "get_avibe_desktop_state", "avibe_desktop_input",

@@ -441,3 +441,55 @@ Expected Windows tool-metadata differences from 0001 are `hotkey.description`,
 `idempotent=false`. Packaging must derive its snapshot from actual patched MCP
 `tools/list`; `dump-docs` alone is insufficient. Refresh packaging provenance and
 perform native/signed acceptance in the separate integration before activation.
+
+## macOS managed file picker
+
+`0011-macos-select-file.patch` adds the private `select_file` tool to the
+macOS `mac-file-picker-v1` profile. The macOS desktop v2 policy and snapshot
+stay frozen so old shells and Runtimes can still negotiate that pair. The
+Controller alone publishes the short-lived selection lease next to the
+full-desktop policy. The nonce binds the driver-visible session, original
+PID/window, exact picker, file identity and expiration. It does not store a
+pathname or a folder list. The full-desktop toggle does not grant file selection.
+
+The supported automated path is an AppKit remote Open panel whose client AX
+sheet leads to an Apple-signed service and whose selected AX file reference
+matches the admitted regular file identity. Missing ancestry, unusable AX
+rows, and unsupported picker views keep the manual continuation. A script
+should activate the original window before opening the picker; the driver
+checks live system AX focus and WindowServer foreground ownership and never
+activates an unknown input target. It resolves the Go To chord in the current
+keyboard layout on the AppKit main queue, using a bounded read before posting
+the paired events. The picker must be in the supported list view. The opening directory need
+not contain a regular file; the exact single selection and enabled Open are
+proved at commit. Readable original observations keep their ordinary elements,
+screenshot and action admission, with separate passive picker evidence. The driver's
+successful result verifies the handoff and clearance. App-specific readback
+confirms receipt separately. An ambiguous `AXPress` is never repeated. After
+revoking a lost-reply lease, the Controller may check the same daemon's actual
+desktop mutex via its private, output-free settlement query, even if the
+original driver session has retired. This does not revive the session; a
+cancelled waiter cannot release a still-running worker or its cleanup.
+
+The patch also fixes the shared #5844 clearance check to read the dictionary
+value of `kCGSessionOnConsoleKey` from `CGSession.h`. The macro expands to
+`kCGSSessionOnConsoleKey`, and the dictionary must explicitly identify the
+active console and a completed login. The native gate includes tests for
+missing, malformed, and locked session flags.
+
+For a non-GUI contract check against a local helper, run
+`node desktop/cua-driver/fixtures/select-file.mjs --settlement-only DRIVER SCRATCH_PARENT`.
+It exercises real daemon and proxy settlement for a retired session and verifies
+that ordinary calls, near matches and the older profile remain refused.
+
+For an already authorized isolated macOS GUI session, run
+`node desktop/cua-driver/fixtures/select-file.mjs --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT`.
+The parents are test-owned workspace locations on a local filesystem. The
+fixture creates and removes its own files, daemon state, and Chrome for Testing
+profile, enables both mock keychain flags, starts with a directory containing
+only subfolders, checks lease and picker identity refusals before input, and
+reads back the original HTML input after the genuine native picker closes.
+The driver accepts readable regular local files with no-follow component
+traversal and matching inode/device; hardlinks, network volumes and Finder aliases
+are refused. File visibility, names and shared directory modes impose no
+additional authorization rules.

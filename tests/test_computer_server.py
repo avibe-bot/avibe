@@ -995,6 +995,32 @@ async def test_legacy_and_windows_snapshots_never_forward_menu(
     assert upstream.calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["desktop-control", "file-picker"])
+async def test_file_picker_native_surface_stays_private(tmp_path, macos_menu_host, profile):
+    state_path, state = _state(
+        tmp_path, snapshot_source=Path(f"desktop/cua-driver/{profile}/tools-v0.31.0.json"),
+    )
+    upstream = FakeUpstream()
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+    assert "select_file" not in {tool["name"] for tool in await server.tools()}
+    target = {"session": "ses-picker", "pid": 41, "window_id": 9}
+    result = await server.call_tool("select_file", {**target, "path": "/fixture.txt"})
+    assert result["structuredContent"]["code"] == "unknown_tool"
+    for tree, screenshot in [(False, False), (True, False), (False, True), (True, True)]:
+        result = await server.call_tool("get_window_state", {
+            **target, "query": "avibe:file-picker-settlement:v1",
+            "include_accessibility_tree": tree, "include_screenshot": screenshot,
+        })
+        assert result["structuredContent"]["code"] == "invalid_arguments"
+        assert result["structuredContent"]["dispatched"] is False
+    assert not upstream.calls
+
+
 def test_snapshot_loader_rejects_changed_or_unapproved_bytes(tmp_path: Path) -> None:
     """The server owns the final digest check before advertising tools."""
 

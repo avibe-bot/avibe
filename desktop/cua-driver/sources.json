@@ -40,6 +40,10 @@
         {
           "file": "patches/0009-macos-desktop-typing.patch",
           "sha256": "171e61bb3e32ea366ac37de93a00a3e2685615e00ff7c2d75437e75047f48fac"
+        },
+        {
+          "file": "patches/0011-macos-select-file.patch",
+          "sha256": "78ec12ad649a21cd40f6cfe0924c795c9ad4579fb4c66bfa94e3585f1ad994e7"
         }
       ],
       "patch_order": [
@@ -49,13 +53,20 @@
         "patches/0005-macos-desktop-instance-consent.patch",
         "patches/0006-macos-dialog-continuation.patch",
         "patches/0008-macos-desktop-hit-test.patch",
-        "patches/0009-macos-desktop-typing.patch"
+        "patches/0009-macos-desktop-typing.patch",
+        "patches/0011-macos-select-file.patch"
       ],
       "desktop_control_profile": {
         "policy": "desktop-control/policy.yaml",
         "policy_sha256": "025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9",
         "tool_snapshot": "desktop-control/tools-v0.31.0.json",
         "tool_snapshot_sha256": "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
+      },
+      "file_picker_profile": {
+        "policy": "file-picker/policy.yaml",
+        "policy_sha256": "a81c68908404339517e0158c296cd37b5c51585b4af5a93054f0987baa62aea2",
+        "tool_snapshot": "file-picker/tools-v0.31.0.json",
+        "tool_snapshot_sha256": "8defec3b083a88d626ca322989cee6d9e762967a376cc4a4bbf195eae144b3fd"
       }
     },
     "windows": {

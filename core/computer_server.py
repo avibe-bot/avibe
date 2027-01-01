@@ -1656,9 +1656,14 @@ class ComputerUseServer:
         if (
             name == "get_window_state"
             and isinstance(query, str)
-            and query.startswith(_DIALOG_PROBE_PREFIX)
-            and arguments.get("include_accessibility_tree") is False
-            and arguments.get("include_screenshot") is False
+            and (
+                query == "avibe:file-picker-settlement:v1"
+                or (
+                    query.startswith(_DIALOG_PROBE_PREFIX)
+                    and arguments.get("include_accessibility_tree") is False
+                    and arguments.get("include_screenshot") is False
+                )
+            )
         ):
             return _error_result("invalid_arguments", dispatched=False)
         lock = self._session_locks.setdefault(session, asyncio.Lock())
