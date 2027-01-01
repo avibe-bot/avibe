@@ -452,4 +452,101 @@ describe('direct version 4 write-hold window', () => {
     expect(rawFetch).toHaveBeenCalledTimes(2);
     expect(rawFetch).toHaveBeenLastCalledWith('/api/write', { method: 'POST' });
   });
+
+  it('withdraws writes: held with one plain direct.status when a same-origin frame mounts during a write hold', async () => {
+    const shell = installShell({ direct: 4 });
+    const { native, connections, rawFetch } = await load();
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect');
+    expect(native.nativeDirectBaselineState()).toBe('pending');
+    await shell.answer(0, status(1, 'tunnel'));
+
+    // Same-origin frame added with no write hold open makes no status call.
+    const earlyFrame = document.createElement('iframe');
+    earlyFrame.setAttribute('src', '/show/early/');
+    document.body.appendChild(earlyFrame);
+    await settle();
+    expect(shell.calls).toHaveLength(1);
+    earlyFrame.remove();
+
+    // Enter a write hold.
+    hideAndShow();
+    const post = window.fetch('/api/write-during-frame', { method: 'POST' });
+    await shell.answer(1, status(2, 'direct', { yes: 'owed' }));
+    expect(connections.pageWritesHeld()).toBe(true);
+    expect(shell.calls).toHaveLength(2);
+
+    // A cross-origin frame added while held makes no withdrawal call.
+    const foreignFrame = document.createElement('iframe');
+    foreignFrame.setAttribute('src', 'https://sandbox.avibe.bot/frame');
+    document.body.appendChild(foreignFrame);
+    await settle();
+    expect(shell.calls).toHaveLength(2);
+    foreignFrame.remove();
+
+    // A same-origin frame added while held makes exactly one plain direct.status
+    // call (no params) and disconnects the observer; a second frame makes no extra call.
+    const showFrame1 = document.createElement('iframe');
+    showFrame1.setAttribute('src', '/show/s1/');
+    document.body.appendChild(showFrame1);
+    await settle();
+    expect(shell.calls).toHaveLength(3);
+    expect(shell.calls[2].hasParams).toBe(false);
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+
+    const showFrame2 = document.createElement('iframe');
+    showFrame2.setAttribute('src', '/show/s2/');
+    document.body.appendChild(showFrame2);
+    await settle();
+    expect(shell.calls).toHaveLength(3);
+
+    // Observing the withdrawal answer (higher sequence, tunnel, no yes: owed) ends the write hold.
+    await shell.answer(2, status(3, 'tunnel'));
+    await post;
+    expect(connections.pageWritesHeld()).toBe(false);
+    expect(rawFetch).toHaveBeenCalledTimes(1);
+    showFrame1.remove();
+    showFrame2.remove();
+
+    // Enter another write hold, then release normally: the observer is disconnected
+    // on release, and adding a same-origin frame afterward makes no status call.
+    hideAndShow();
+    await shell.answer(3, status(4, 'direct', { yes: 'owed' }));
+    expect(connections.pageWritesHeld()).toBe(true);
+    const disconnectsBeforeRelease = disconnectSpy.mock.calls.length;
+
+    shell.emit(status(5, 'direct'));
+    expect(connections.pageWritesHeld()).toBe(false);
+    expect(disconnectSpy.mock.calls.length).toBe(disconnectsBeforeRelease + 1);
+
+    const lateFrame = document.createElement('iframe');
+    lateFrame.setAttribute('src', '/show/after-release/');
+    document.body.appendChild(lateFrame);
+    await settle();
+    expect(shell.calls).toHaveLength(4);
+    lateFrame.remove();
+  });
+
+  it('withdraws immediately if a same-origin frame mounted while the return status was still pending', async () => {
+    const shell = installShell({ direct: 4 });
+    const { native, connections } = await load();
+    expect(native.nativeDirectBaselineState()).toBe('pending');
+    await shell.answer(0, status(1, 'tunnel'));
+
+    // Return read goes out with writes: held (no frame mounted yet).
+    hideAndShow();
+    expect(shell.calls[1].params).toEqual({ writes: 'held' });
+
+    // Frame mounts while direct.status is still in flight.
+    const frame = document.createElement('iframe');
+    frame.setAttribute('src', '/show/mid-return/');
+    document.body.appendChild(frame);
+
+    // Return answers yes: owed -> immediately sends one plain direct.status withdrawal.
+    await shell.answer(1, status(2, 'direct', { yes: 'owed' }));
+    expect(shell.calls).toHaveLength(3);
+    expect(shell.calls[2].hasParams).toBe(false);
+    await shell.answer(2, status(3, 'tunnel'));
+    expect(connections.pageWritesHeld()).toBe(false);
+    frame.remove();
+  });
 });

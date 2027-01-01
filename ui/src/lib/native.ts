@@ -1275,6 +1275,7 @@ type DirectWriteHold = {
   generation: number;
   release: () => void;
   timer: number | null;
+  observer: MutationObserver | null;
 };
 
 /**
@@ -1344,13 +1345,60 @@ function callDirectStatus(native: AvibeNative): Promise<unknown> {
   return native.call<unknown>('direct.status');
 }
 
+function disconnectWriteHoldObserver(active: DirectWriteHold): void {
+  if (!active.observer) return;
+  active.observer.disconnect();
+  active.observer = null;
+}
+
 function releaseDirectWriteHold(tracker: DirectTracker): void {
   const active = tracker.writeHold;
   if (!active) return;
   tracker.writeHold = null;
   tracker.writeHoldGeneration += 1;
   if (active.timer !== null) window.clearTimeout(active.timer);
+  disconnectWriteHoldObserver(active);
   active.release();
+}
+
+/**
+ * Watches for the page ceasing to be able to hold writes while a write hold is
+ * open (for example, a same-origin iframe mounting into the document) and
+ * sends one plain `direct.status` through `readDirectStatus` so the shell
+ * receives a call without `{ writes: 'held' }` and ends reading ahead.
+ */
+function watchWriteHoldWithdrawal(
+  native: AvibeNative,
+  tracker: DirectTracker,
+  active: DirectWriteHold,
+): void {
+  disconnectWriteHoldObserver(active);
+  const generation = active.generation;
+  let withdrawn = false;
+  const withdrawIfUnable = () => {
+    if (withdrawn || tracker.writeHold?.generation !== generation) return;
+    if (pageCanHoldWrites()) return;
+    withdrawn = true;
+    disconnectWriteHoldObserver(active);
+    void readDirectStatus(native).then((status) => {
+      if (status) observeDirectStatus(native, tracker, status, true);
+    });
+  };
+  if (!pageCanHoldWrites()) {
+    withdrawIfUnable();
+    return;
+  }
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+  const root = document.documentElement ?? document.body;
+  if (!root) return;
+  const observer = new MutationObserver(withdrawIfUnable);
+  active.observer = observer;
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['src'],
+  });
 }
 
 async function pollDirectStatusBounded(
@@ -1425,9 +1473,11 @@ function observeDirectWriteHold(
         generation,
         release: holdPageWrites(),
         timer: null,
+        observer: null,
       };
     }
     armDirectWriteHoldFallback(native, tracker, tracker.writeHold);
+    watchWriteHoldWithdrawal(native, tracker, tracker.writeHold);
     return;
   }
   releaseDirectWriteHold(tracker);
