@@ -58,7 +58,11 @@ export function hasDuplicateProjectBindings(bindings: ProjectBinding[]): boolean
 }
 
 export function projectMode(project: PermissionProject): ProjectAccessMode {
-  if (project.access.mode === 'restricted' && project.access.bindings.length === 0) {
+  if (
+    project.access.mode === 'restricted'
+    && project.access.bindings.length === 0
+    && project.access.bindings_redacted !== true
+  ) {
     return 'owner_only';
   }
   return project.access.mode;

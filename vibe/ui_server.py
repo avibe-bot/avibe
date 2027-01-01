@@ -3524,8 +3524,19 @@ async def current_instance_permissions_get(starlette_request: FastAPIRequest):
         if authorization_context is None or not authorization_context.can_read_instance:
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
-            result = await asyncio.to_thread(permissions.get_current_permissions)
-            response = jsonify(permissions.response_payload(result))
+            def _load_payload():
+                result = permissions.get_current_permissions()
+                if authorization_context.can_manage_instance:
+                    return permissions.response_payload(result)
+                with _projects_engine().connect() as conn:
+                    return permissions.response_payload(
+                        result,
+                        context=authorization_context,
+                        conn=conn,
+                    )
+
+            payload = await asyncio.to_thread(_load_payload)
+            response = jsonify(payload)
             response.headers["Cache-Control"] = "private, no-store"
             return response
         except Exception as error:
