@@ -742,7 +742,18 @@ class EngineLifecycle:
                 self.authorize(target, value=value)
                 if value["health"] == "preflight_only" or self.supervisor.is_running():
                     return self._activate_locked(target, value=value, run_intent=True, reason="confirmation")
-                return self._start(target)
+                try:
+                    return self._start(target)
+                except Exception as failure:
+                    from vibe.model_hub_runtime.state import EngineCredentialHelperUnavailableError
+
+                    if not self._infrastructure_failure(failure) and not isinstance(failure, EngineCredentialHelperUnavailableError):
+                        # It has worked before, so one failure is not held against it. The next start has to prove itself
+                        # again, or every request would start one that fails, without an end and without a word.
+                        value = self._load()
+                        value["health"] = "preflight_only"
+                        self._save(value)
+                    raise
 
     def restart_running(self, *, only_lost: bool = False) -> None:
         """Config/credential repair may restart only the committed generation.

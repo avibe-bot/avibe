@@ -1046,6 +1046,30 @@ def test_messages_wait_for_an_engine_that_does_not_start_and_go_by_themselves(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("second", ["comes up", "is given up"])
+def test_the_first_failure_of_an_engine_that_worked_is_not_told(tmp_path, at_once, second):
+    """Codex asks only once. The message it was asked for must not fail for an engine that is tried again anyway."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=False, comes_up=1)
+        asked, due, tried = [], engine.next_engine_try, engine.ensure_installed
+
+        async def next_engine_try():
+            return None if len(asked) < 2 or second == "comes up" else await due()
+
+        async def ensure_installed(**kwargs):
+            asked.append(1)
+            if second == "comes up" and len(asked) == 2:
+                return
+            await tried(**kwargs)
+
+        engine.service.adapter.next_engine_try, engine.service.adapter.ensure_installed = next_engine_try, ensure_installed
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert len(asked) == (2 if second == "comes up" else 4) and len(engine.service.adapter.invocations) == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("cut_off", [False, True])
 def test_what_a_waiting_message_says_and_what_the_next_one_brings(tmp_path, at_once, cut_off):
     async def run():

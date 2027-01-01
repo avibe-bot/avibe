@@ -1378,6 +1378,26 @@ def test_an_engine_that_takes_avibe_down_while_it_recovers_is_given_up_too(tmp_p
     assert owner.next_try().cut_off and supervisor.running is None
 
 
+def test_an_engine_that_had_worked_and_fails_twice_in_a_row_is_given_up(tmp_path, monkeypatch):
+    """Seen on an installed service: started 101 times in 150 seconds, and every message failed."""
+    from vibe.model_hub_runtime import lifecycle
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    for worked_between in (True, False):
+        owner.ensure_running()
+        assert owner.journal.load()["health"] == "confirmed"
+        supervisor.running, supervisor.fail_tag = None, baseline["generation"]["asset_release_tag"]
+        with pytest.raises(EngineUnavailableError):
+            owner.ensure_running()
+        assert owner.next_try() is None
+        if worked_between:
+            supervisor.fail_tag = None
+    with pytest.raises(EngineUnavailableError):
+        owner.ensure_running()
+    assert owner.journal.load()["blocked"] in lifecycle.LOCKED and not owner.next_try().cut_off
+
+
 def test_a_clock_that_is_set_back_does_not_keep_the_next_try_one_step_away_for_ever(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -10983,6 +10983,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
+        started_again = False
         try:
             while True:
                 try:
@@ -11018,9 +11019,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         unavailable = await self._read_unavailable_native_sources(self.store.load(), kwargs["backend"])
                         if self.recovery.may_ask(asking):
                             raise self._question_lost(asking, pending, unavailable, **kwargs) from exc
-                    if exc.code == "engine_down" and await self._next_engine_try() is not None:
-                        await self._wait_for_an_engine_that_does_not_start(recovery_observer)
-                        continue
+                    if exc.code == "engine_down" and exc.status == 503:  # No engine, so nothing was sent.
+                        if await self._next_engine_try() is not None:
+                            await self._wait_for_an_engine_that_does_not_start(recovery_observer)
+                            continue
+                        if not started_again:  # It may have worked until now. The second failure decides, before he hears of one.
+                            started_again = True
+                            continue
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
