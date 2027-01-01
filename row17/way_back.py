@@ -78,6 +78,8 @@ try:
     scene.tape.SCRIPT["M-LONG"] = [("text", "And this is the rest, from the engine that serves now. THE END.")]  # Whoever asks again.
     time.sleep(10)
     e.served, began = listed("second"), time.monotonic()
+    if ROUTINE and os.environ.get("PRESS") == "1":
+        a.api("/api/dependencies/model-hub-engine/check", {})
     if ROUTINE:
         e.until(lambda: a.row().get("update_state") not in ("applied", "up_to_date"), "the next look finds the withdrawal", 20 * 60)
         print(f"    found after {time.monotonic() - began:.0f} s, by itself: {json.dumps(a.facts())}", flush=True)
@@ -88,14 +90,21 @@ try:
     # He writes somewhere else while the long answer keeps the engine.
     known, wrote = {x["id"] for x in service.rows(chat)}, time.monotonic()
     service.say(chat, 7)
-    said, over = [], False
+    said, over, told, shots = [], False, None, [20, 90, 240]
     while time.monotonic() - wrote < 900 and not over:
         for x in service.rows(chat):
             if x["id"] not in known:
                 known.add(x["id"])
                 said.append((round(time.monotonic() - wrote, 1), x.get("type"), x["author"], (x.get("text") or "")[:200]))
                 print(f"    the other chat after {said[-1][0]} s: {said[-1][1:]}", flush=True)
-        over = service.call(f"sessions/{chat}/turn-state")["foreground"] == "idle" and any(who != "user" for _, _, who, _ in said)
+        state = service.call(f"sessions/{chat}/turn-state")
+        now = {k: state.get(k) for k in ("foreground", "in_flight", "pending_input_count", "model_recovery")}
+        if json.dumps(now) != told:
+            told = json.dumps(now)
+            print(f"    what the page of the other chat is told after {time.monotonic() - wrote:.0f} s: {told[:700]}", flush=True)
+        if shots and time.monotonic() - wrote > shots[0]:
+            __import__("subprocess").run([sys.executable, str(HERE / "shot_chat.py"), f"http://127.0.0.1:{e.PORT}/chat/{chat}", str(e.OUT / f"other-{shots.pop(0)}.png")], timeout=180)
+        over = state["foreground"] == "idle" and any(who != "user" for _, _, who, _ in said)
         time.sleep(0.5)
     print(f"    the engine then: {'older' if a.engine() == e.binary(OLD) else 'newer'}", flush=True)
     answered = any("Answer 7 of" in text for *_, text in said)
