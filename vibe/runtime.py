@@ -3961,6 +3961,10 @@ def wait_for_desktop_startup_ready(
     same 30-minute hard cap as ``wait_for_service_ready``. Giving up mid-update
     would roll the start back and kill the update, so every retry would begin the
     copy again and stop at the same point. The phase never counts as readiness.
+
+    It never gives up on a silence of its own: when the deadline passed while
+    nobody was asked (a stalled disk, a computer that slept), it asks once more.
+    Giving up rolls the start back and ends a service that may be answering.
     """
 
     # Start the budget before lazy imports so module loading cannot silently
@@ -4005,22 +4009,24 @@ def wait_for_desktop_startup_ready(
     async def wait(previous_tick: float, was_migrating: bool):
         nonlocal deadline
         current_pid = service_pid
+        asked_at = None
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
             while True:
                 now = time.monotonic()
                 # Charge the elapsed interval to the phase observed at its start.
                 if was_migrating:
                     deadline = min(hard_deadline, deadline + (now - previous_tick))
-                if now >= deadline:
-                    return None
                 previous_tick = now
                 was_migrating = migrating()
                 owner_pid = resolve_service_owner_pid(include_starting=False)
                 if owner_pid is not None:
                     current_pid = owner_pid
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                now = time.monotonic()
+                last = now >= deadline
+                # Normally a tenth of a second and the look-ups above lie between two questions.
+                if last and asked_at is not None and now - asked_at < 1.0:
                     return None
+                remaining = DESKTOP_READY_PROBE_TIMEOUT_SECONDS if last else deadline - now
                 try:
                     # Bound the entire request including headers and streamed
                     # body, not a fresh socket timeout for each received byte.
@@ -4029,10 +4035,11 @@ def wait_for_desktop_startup_ready(
                     )
                 except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, OSError):
                     ready = False
-                if ready and time.monotonic() < deadline:
+                asked_at = time.monotonic()
+                if ready:
                     if owner_pid is not None or service_instance_started(current_pid):
                         return current_pid
-                if not pid_alive(current_pid) and owner_pid is None:
+                if last or not pid_alive(current_pid) and owner_pid is None:
                     return None
                 await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
