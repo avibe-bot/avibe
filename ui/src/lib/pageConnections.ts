@@ -16,6 +16,13 @@ let installed = false;
  * while a return waits for the App's port. New requests wait for all of them.
  */
 const holds = new Set<Promise<void>>();
+/**
+ * Write-only holds (`direct` version 4, while confirmation over the public
+ * name is still owed): same-origin non-read requests (anything other than GET
+ * or HEAD) and new write-capable sockets wait until every write hold ends,
+ * while reads continue.
+ */
+const writeHolds = new Set<Promise<void>>();
 
 /** A body that has not moved for this long no longer keeps the page busy. */
 const BODY_IDLE_RELEASE_MS = 10_000;
@@ -52,6 +59,24 @@ function sameOrigin(input: RequestInfo | URL): boolean {
   } catch {
     return false;
   }
+}
+
+function requestMethod(input: RequestInfo | URL, init?: RequestInit): string {
+  if (typeof init?.method === 'string') return init.method;
+  if (
+    typeof input === 'object'
+    && input !== null
+    && !(input instanceof URL)
+    && typeof input.method === 'string'
+  ) {
+    return input.method;
+  }
+  return 'GET';
+}
+
+function isReadRequest(input: RequestInfo | URL, init?: RequestInit): boolean {
+  const method = requestMethod(input, init).trim().toUpperCase();
+  return method === 'GET' || method === 'HEAD';
 }
 
 /**
@@ -111,11 +136,16 @@ export function installPageFetchCounting(): void {
   const original = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (!sameOrigin(input)) return original(input, init);
-    // Sent only once no hold is open: after a hand-over in progress has
-    // finished, so it cannot reuse a connection the hand-over is about to
-    // close, and after a return's hold. With none open it is counted in the
-    // same turn it was made in.
-    if (holds.size > 0) await pageRequestsReleased();
+    const readOnly = isReadRequest(input, init);
+    // Sent only once every hold that applies to this request has ended:
+    // all-request holds (hand-over, return) hold reads and writes alike, while
+    // write holds hold only non-read requests. Re-checked in a loop so a hold
+    // opened while another ends is waited for too. With none open it is
+    // counted in the same turn it was made in.
+    while (holds.size > 0 || (!readOnly && writeHolds.size > 0)) {
+      if (holds.size > 0) await pageRequestsReleased();
+      if (!readOnly && writeHolds.size > 0) await pageWritesReleased();
+    }
     const done = beginPageRequest();
     const order = beginRequestVia();
     let response: Response;
@@ -157,6 +187,64 @@ export function holdPageRequests(): () => void {
   };
 }
 
+/**
+ * Resolves once no write hold is open, at once when none is. A write hold that
+ * opens while this waits is waited for too.
+ */
+export async function pageWritesReleased(): Promise<void> {
+  while (writeHolds.size > 0) await Promise.all(Array.from(writeHolds));
+}
+
+/** Whether a write hold is currently open. */
+export function pageWritesHeld(): boolean {
+  return writeHolds.size > 0;
+}
+
+/**
+ * Holds this document's new same-origin non-read requests (anything other than
+ * GET or HEAD) and new write-capable sockets until the returned function is
+ * called. Write holds compose independently with `holdPageRequests`.
+ */
+export function holdPageWrites(): () => void {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  writeHolds.add(held);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    writeHolds.delete(held);
+    release();
+  };
+}
+
+function pruneClosedSockets(): void {
+  for (const socket of Array.from(sockets)) {
+    if (socket.readyState === SOCKET_CLOSED) sockets.delete(socket);
+  }
+}
+
+function serviceWorkerControlled(): boolean {
+  return typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller);
+}
+
+/**
+ * Whether this document can guarantee that no same-origin non-read leaves
+ * while a write hold is active: the `window.fetch` wrapper is installed, no
+ * same-origin iframe is mounted, no tracked write-capable socket is open, and
+ * no service worker controls the document.
+ */
+export function pageCanHoldWrites(): boolean {
+  if (!installed) return false;
+  pruneClosedSockets();
+  if (sockets.size > 0) return false;
+  if (sameOriginFrameMounted()) return false;
+  if (serviceWorkerControlled()) return false;
+  return true;
+}
+
 function sameOriginFrameMounted(): boolean {
   if (typeof document === 'undefined') return false;
   for (const frame of Array.from(document.querySelectorAll('iframe'))) {
@@ -181,9 +269,7 @@ function sameOriginFrameMounted(): boolean {
  * Null when nothing does.
  */
 export function pageConnectionsHeldBy(): 'frame' | 'socket' | 'request' | null {
-  for (const socket of Array.from(sockets)) {
-    if (socket.readyState === SOCKET_CLOSED) sockets.delete(socket);
-  }
+  pruneClosedSockets();
   if (sameOriginFrameMounted()) return 'frame';
   if (sockets.size > 0) return 'socket';
   return inFlight > 0 ? 'request' : null;

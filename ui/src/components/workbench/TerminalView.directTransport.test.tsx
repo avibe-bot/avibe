@@ -491,4 +491,47 @@ describe('TerminalView when the native shell closes connections on a lost path',
     closeLostPath();
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
+
+  it('waits for an active write hold before opening its WebSocket', async () => {
+    vi.resetModules();
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endWrites = connections.holdPageWrites();
+
+    render(<TerminalView sessionId="term-held" />);
+    await act(async () => {
+      statusAnswers[0]({ preferred: 'direct', sequence, closure });
+    });
+    // Baseline is ready, yet the write hold keeps the terminal socket from opening.
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    await act(async () => {
+      endWrites();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-held');
+  });
+
+  it('does not open a WebSocket if unmounted while waiting on a write hold', async () => {
+    vi.resetModules();
+    const connections = await import('@/lib/pageConnections');
+    const { TerminalView } = await import('./TerminalView');
+    const endWrites = connections.holdPageWrites();
+
+    const view = render(<TerminalView sessionId="term-unmounted" />);
+    await act(async () => {
+      statusAnswers[0]({ preferred: 'direct', sequence, closure });
+    });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    view.unmount();
+    await act(async () => {
+      endWrites();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
 });

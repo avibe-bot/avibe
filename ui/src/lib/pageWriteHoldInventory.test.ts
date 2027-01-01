@@ -1,0 +1,345 @@
+/** @vitest-environment node */
+
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseSync } from 'oxc-parser';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Keeps the write-hold boundary shut (`direct` version 4).
+ *
+ * Every place in `ui/src` (outside tests) that can send without going through
+ * the page's wrapped `window.fetch` must either wait behind the write hold or
+ * be listed below with its one-line reason. Adding a new WebSocket, beacon,
+ * XHR, EventSource, form submit, non-wrapper fetch, or service worker
+ * registration turns this test red until it is placed behind the hold or
+ * audited here.
+ */
+
+type InventoryKind =
+  | 'new WebSocket'
+  | 'sendBeacon'
+  | 'XMLHttpRequest'
+  | 'new EventSource'
+  | 'form.submit'
+  | 'non-window fetch call'
+  | 'saved/indirect fetch'
+  | 'serviceWorker.register';
+
+type InventoryKey = `${string}::${InventoryKind}`;
+
+const ALLOWED_SITES: Record<InventoryKey, string> = {
+  'components/workbench/TerminalView.tsx::new WebSocket':
+    'Tracked by trackPageSocket (omits writes: held while open) and awaits pageWritesReleased() before opening.',
+  'lib/workbenchEventSource.ts::new WebSocket':
+    'Same-origin event stream; only sends "ping" liveness frames, never writes.',
+  'lib/workbenchEventSource.ts::new EventSource':
+    'Same-origin SSE fallback; read-only HTTP GET.',
+  'lib/avibeFetch.ts::new WebSocket':
+    'Connects to avibe.bot cloud voice endpoint, not the instance origin.',
+  'components/devices/claimFlow.ts::form.submit':
+    'Top-level form navigation to avibe.bot for device claim, not the instance origin.',
+  'components/onboarding/providers/gatewayBootstrap.ts::non-window fetch call':
+    'Injected deps.fetch parameter; production callers pass apiFetch (which calls window.fetch).',
+  'lib/pageConnections.ts::saved/indirect fetch':
+    'The fetch wrapper itself: binds and replaces window.fetch inside installPageFetchCounting().',
+  'lib/webPush.ts::serviceWorker.register':
+    'Registers /push-sw.js (which POSTs /api/web-push/subscriptions on pushsubscriptionchange) only when hasNativeCapability("push") is false; pageCanHoldWrites() also requires no active serviceWorker.controller.',
+  'lib/webPushBindingRepair.ts::serviceWorker.register':
+    'Registers /push-sw.js for loopback browser push repair only; never runs in the remote native shell, and pageCanHoldWrites() requires no active serviceWorker.controller.',
+};
+
+const SRC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
+const IGNORED_DIRS = new Set(['__tests__', '__fixtures__', 'node_modules']);
+
+function collectSourceFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_DIRS.has(entry.name)) collectSourceFiles(full, out);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (
+      entry.name.endsWith('.d.ts')
+      || /\.test\.[cm]?[jt]sx?$/.test(entry.name)
+      || /\.spec\.[cm]?[jt]sx?$/.test(entry.name)
+    ) {
+      continue;
+    }
+    const dot = entry.name.lastIndexOf('.');
+    if (dot !== -1 && SOURCE_EXTENSIONS.has(entry.name.slice(dot))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+type AstNode = Record<string, unknown> & { type: string };
+
+const WINDOW_GLOBALS = new Set(['window', 'globalThis', 'self']);
+const OTHER_REALM_OBJECTS = new Set(['contentWindow', 'parent', 'top', 'opener', 'frames']);
+
+function isNode(value: unknown): value is AstNode {
+  return typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string';
+}
+
+function unwrapChain(node: AstNode): AstNode {
+  return node.type === 'ChainExpression' && isNode(node.expression) ? node.expression : node;
+}
+
+function memberPropertyName(node: AstNode): string | null {
+  if (node.type !== 'MemberExpression') return null;
+  if (!node.computed && isNode(node.property) && node.property.type === 'Identifier') {
+    return String(node.property.name);
+  }
+  if (node.computed && isNode(node.property) && node.property.type === 'Literal' && typeof node.property.value === 'string') {
+    return node.property.value;
+  }
+  return null;
+}
+
+function isWindowGlobalExpr(node: AstNode): boolean {
+  return node.type === 'Identifier' && WINDOW_GLOBALS.has(String(node.name));
+}
+
+function isOtherRealmExpr(node: AstNode): boolean {
+  if (node.type === 'Identifier' && OTHER_REALM_OBJECTS.has(String(node.name))) return true;
+  if (node.type === 'MemberExpression') {
+    const prop = memberPropertyName(node);
+    if (prop !== null && OTHER_REALM_OBJECTS.has(prop)) return true;
+  }
+  return false;
+}
+
+function isTypeNode(type: string): boolean {
+  return type.startsWith('TS') && type !== 'TSAsExpression' && type !== 'TSSatisfiesExpression' && type !== 'TSNonNullExpression';
+}
+
+function collectPatternNames(pattern: unknown, out: Set<string>): void {
+  if (!isNode(pattern)) return;
+  switch (pattern.type) {
+    case 'Identifier':
+      out.add(String(pattern.name));
+      return;
+    case 'AssignmentPattern':
+      collectPatternNames(pattern.left, out);
+      return;
+    case 'RestElement':
+      collectPatternNames(pattern.argument, out);
+      return;
+    case 'ArrayPattern':
+      if (Array.isArray(pattern.elements)) {
+        for (const el of pattern.elements) collectPatternNames(el, out);
+      }
+      return;
+    case 'ObjectPattern':
+      if (Array.isArray(pattern.properties)) {
+        for (const prop of pattern.properties) {
+          if (!isNode(prop)) continue;
+          if (prop.type === 'RestElement') collectPatternNames(prop.argument, out);
+          else collectPatternNames(prop.value, out);
+        }
+      }
+      return;
+  }
+}
+
+// Fast pre-filter: a file without any of these tokens cannot contain a matching
+// AST construct (word boundaries also match string literals like `['fetch']`).
+const CANDIDATE_RE =
+  /\b(?:WebSocket|EventSource|XMLHttpRequest|sendBeacon|submit|requestSubmit|fetch|serviceWorker)\b/;
+
+function scanFile(filePath: string): Set<InventoryKind> {
+  const source = readFileSync(filePath, 'utf8');
+  if (!CANDIDATE_RE.test(source)) return new Set();
+  const parsed = parseSync(filePath, source);
+  if (parsed.errors.length > 0) {
+    throw new Error(`Failed to parse ${filePath}: ${parsed.errors[0].message}`);
+  }
+
+  const hits = new Set<InventoryKind>();
+
+  const visit = (
+    node: unknown,
+    parent: AstNode | null,
+    parentKey: string | null,
+    shadowedFetch: boolean,
+  ): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parent, parentKey, shadowedFetch);
+      return;
+    }
+    if (!isNode(node)) return;
+    if (isTypeNode(node.type)) return;
+
+    let nextShadowed = shadowedFetch;
+    if (
+      node.type === 'FunctionDeclaration'
+      || node.type === 'FunctionExpression'
+      || node.type === 'ArrowFunctionExpression'
+    ) {
+      const paramNames = new Set<string>();
+      if (Array.isArray(node.params)) {
+        for (const param of node.params) collectPatternNames(param, paramNames);
+      }
+      if (paramNames.has('fetch')) nextShadowed = true;
+    }
+
+    // 1. `new WebSocket(...)` and `new EventSource(...)` (direct or via window/globalThis/self)
+    if (node.type === 'NewExpression' && isNode(node.callee)) {
+      const callee = unwrapChain(node.callee);
+      const name = callee.type === 'Identifier'
+        ? String(callee.name)
+        : callee.type === 'MemberExpression'
+          ? memberPropertyName(callee)
+          : null;
+      if (name === 'WebSocket') hits.add('new WebSocket');
+      if (name === 'EventSource') hits.add('new EventSource');
+      if (name === 'XMLHttpRequest') hits.add('XMLHttpRequest');
+    }
+
+    // 2. `XMLHttpRequest` referenced as any runtime value
+    if (
+      node.type === 'Identifier'
+      && node.name === 'XMLHttpRequest'
+      && !(parent?.type === 'MemberExpression' && parentKey === 'property' && !parent.computed)
+      && !(parent?.type === 'Property' && parentKey === 'key' && !parent.computed)
+    ) {
+      hits.add('XMLHttpRequest');
+    }
+    if (node.type === 'MemberExpression' && memberPropertyName(node) === 'XMLHttpRequest') {
+      hits.add('XMLHttpRequest');
+    }
+
+    // 3. `sendBeacon` (navigator.sendBeacon or any member/identifier reference)
+    if (node.type === 'MemberExpression' && memberPropertyName(node) === 'sendBeacon') {
+      hits.add('sendBeacon');
+    }
+    if (
+      node.type === 'Identifier'
+      && node.name === 'sendBeacon'
+      && !(parent?.type === 'MemberExpression' && parentKey === 'property' && !parent.computed)
+      && !(parent?.type === 'Property' && parentKey === 'key' && !parent.computed)
+    ) {
+      hits.add('sendBeacon');
+    }
+
+    // 4. Call expressions: form submit, non-window fetch(), serviceWorker.register()
+    if (node.type === 'CallExpression' && isNode(node.callee)) {
+      const callee = unwrapChain(node.callee);
+      if (callee.type === 'MemberExpression' && isNode(callee.object)) {
+        const prop = memberPropertyName(callee);
+        if (prop === 'submit' || prop === 'requestSubmit') {
+          hits.add('form.submit');
+        }
+        if (prop === 'fetch' && !isWindowGlobalExpr(callee.object)) {
+          hits.add('non-window fetch call');
+        }
+        if (prop === 'register') {
+          const obj = unwrapChain(callee.object);
+          if (
+            (obj.type === 'Identifier' && obj.name === 'serviceWorker')
+            || (obj.type === 'MemberExpression' && memberPropertyName(obj) === 'serviceWorker')
+          ) {
+            hits.add('serviceWorker.register');
+          }
+        }
+      }
+    }
+
+    // 5. Saved/indirect references to `fetch` (could bypass the wrapper if captured before install
+    //    or taken from another realm). Direct calls `fetch(...)` and `window.fetch(...)` and
+    //    `typeof ...` checks are allowed.
+    if (
+      (node.type === 'VariableDeclarator' && isNode(node.id) && node.id.type === 'ObjectPattern' && isNode(node.init))
+      || (node.type === 'AssignmentExpression' && isNode(node.left) && node.left.type === 'ObjectPattern' && isNode(node.right))
+    ) {
+      const pattern = (node.type === 'VariableDeclarator' ? node.id : node.left) as AstNode;
+      const sourceExpr = unwrapChain((node.type === 'VariableDeclarator' ? node.init : node.right) as AstNode);
+      const fromWindowOrRealm = isWindowGlobalExpr(sourceExpr) || isOtherRealmExpr(sourceExpr);
+      const fromNavigator = sourceExpr.type === 'Identifier' && sourceExpr.name === 'navigator';
+      if (Array.isArray(pattern.properties)) {
+        for (const prop of pattern.properties) {
+          if (!isNode(prop) || prop.type !== 'Property' || !isNode(prop.key)) continue;
+          const keyName = !prop.computed && prop.key.type === 'Identifier'
+            ? String(prop.key.name)
+            : prop.computed && prop.key.type === 'Literal' && typeof prop.key.value === 'string'
+              ? prop.key.value
+              : null;
+          if (keyName === 'fetch' && fromWindowOrRealm) hits.add('saved/indirect fetch');
+          if (keyName === 'sendBeacon' && (fromNavigator || fromWindowOrRealm)) hits.add('sendBeacon');
+          if (keyName === 'XMLHttpRequest' && fromWindowOrRealm) hits.add('XMLHttpRequest');
+        }
+      }
+    }
+    if (node.type === 'MemberExpression' && isNode(node.object) && memberPropertyName(node) === 'fetch') {
+      const isDirectCall = parent?.type === 'CallExpression' && parentKey === 'callee';
+      const isTypeof = parent?.type === 'UnaryExpression' && parent.operator === 'typeof';
+      if (isOtherRealmExpr(node.object)) {
+        hits.add('saved/indirect fetch');
+      } else if (isWindowGlobalExpr(node.object) && !isDirectCall && !isTypeof) {
+        hits.add('saved/indirect fetch');
+      }
+    }
+    if (node.type === 'Identifier' && node.name === 'fetch' && !nextShadowed) {
+      const isDirectCall = parent?.type === 'CallExpression' && parentKey === 'callee';
+      const isTypeof = parent?.type === 'UnaryExpression' && parent.operator === 'typeof';
+      const isNonValuePosition =
+        (parent?.type === 'MemberExpression' && parentKey === 'property' && !parent.computed)
+        || (parent?.type === 'Property' && parentKey === 'key' && !parent.computed && !parent.shorthand)
+        || (parent?.type === 'MethodDefinition' && parentKey === 'key' && !parent.computed)
+        || (parent?.type === 'PropertyDefinition' && parentKey === 'key' && !parent.computed)
+        || (parent?.type === 'VariableDeclarator' && parentKey === 'id')
+        || (parent?.type === 'FunctionDeclaration' && parentKey === 'id')
+        || (parent?.type === 'FunctionExpression' && parentKey === 'id')
+        || (parent?.type === 'ImportSpecifier' || parent?.type === 'ImportDefaultSpecifier')
+        || (parent?.type === 'ExportSpecifier')
+        || (parent?.type === 'LabeledStatement' && parentKey === 'label');
+      if (!isDirectCall && !isTypeof && !isNonValuePosition) {
+        hits.add('saved/indirect fetch');
+      }
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'type' || key === 'start' || key === 'end' || key === 'span') continue;
+      visit(value, node, key, nextShadowed);
+    }
+  };
+
+  visit(parsed.program, null, null, false);
+  return hits;
+}
+
+describe('page write-hold send-channel inventory', () => {
+  it('accounts for every send path in ui/src that can bypass window.fetch', () => {
+    const found = new Set<InventoryKey>();
+    for (const file of collectSourceFiles(SRC_ROOT)) {
+      const rel = relative(SRC_ROOT, file).replace(/\\/g, '/');
+      for (const kind of scanFile(file)) {
+        found.add(`${rel}::${kind}`);
+      }
+    }
+
+    const expected = new Set(Object.keys(ALLOWED_SITES) as InventoryKey[]);
+    const unexpected = [...found].filter((entry) => !expected.has(entry)).sort();
+    const stale = [...expected].filter((entry) => !found.has(entry)).sort();
+
+    expect(
+      unexpected,
+      `Unlisted send path(s) found — place behind holdPageWrites/pageWritesReleased or document in ALLOWED_SITES: ${unexpected.join(', ')}`,
+    ).toEqual([]);
+    expect(
+      stale,
+      `Stale entry(s) in ALLOWED_SITES no longer present in ui/src: ${stale.join(', ')}`,
+    ).toEqual([]);
+  }, 15_000);
+
+  it('keeps TerminalView WebSocket gated on pageWritesReleased and tracked by trackPageSocket', () => {
+    const terminalSource = readFileSync(resolve(SRC_ROOT, 'components/workbench/TerminalView.tsx'), 'utf8');
+    expect(terminalSource).toContain('pageWritesReleased');
+    expect(terminalSource).toContain('trackPageSocket');
+  });
+});
