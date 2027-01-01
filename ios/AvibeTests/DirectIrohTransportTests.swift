@@ -3644,6 +3644,38 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
     }
 
+    /// A request that is broken off never reaches its own end: it is
+    /// counted where it is broken off, once, and one that was answered is not.
+    func testARequestThatIsBrokenOffIsCountedWhereItIsBrokenOff() async throws {
+        // Nothing stands: the request is under way when the App leaves.
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        harness.select()
+        try await eventually("the rendezvous is asked") { harness.rendezvous.held.count == 1 }
+        XCTAssertEqual(memory.requestFaults, [])
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        try await eventually("the broken-off request is counted") { memory.requestFaults == ["cancelled none"] }
+        // Its late end counts nothing more.
+        harness.rendezvous.held[0].fail(CancellationError())
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(memory.requestFaults, ["cancelled none"])
+
+        // A dial is under way: the refresh is under way when the App leaves.
+        let dialling = Memory()
+        let second = memoryHarness(dialling)
+        let endpoint = second.engine.prepare()
+        second.rendezvous.answer(DirectIrohFixtures.ready(client: Memory.kept.endpointID))
+        second.select()
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        // The request that was answered is not counted when the App leaves...
+        XCTAssertEqual(dialling.requestFaults, [])
+        XCTAssertTrue(second.scheduler.fire(240))
+        try await eventually("the refresh is under way") { second.rendezvous.held.count == 1 }
+        second.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        // ...and the one under way is, with the dial that stood.
+        try await eventually("the broken-off refresh is counted") { dialling.requestFaults == ["cancelled dial"] }
+    }
+
     func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {
         let other = String(repeating: "2e", count: 16)
         let memory = Memory()

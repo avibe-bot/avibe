@@ -1701,7 +1701,7 @@ final class DirectIrohTransport {
         // answer, and whether a path or a dial stood: which wait follows
         // depends on both. Counted for the instance's log as well.
         let word = Self.requestFault(for: error)
-        let standing: DirectRequestStanding = session != nil ? .path : dialStamp != nil ? .dial : .nothing
+        let standing = requestStanding
         if let rejection = error as? DirectRendezvousRejection {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
@@ -1861,9 +1861,25 @@ final class DirectIrohTransport {
     }
 
     private func cancelFetch() {
+        if fetchStamp != nil {
+            // A request under way is broken off here: the App left, the
+            // network changed, its path ended, or another request takes
+            // its place. Its task ends without a word of its own, so it is
+            // counted now, with what stands at this moment.
+            let standing = requestStanding
+            Self.logger.info(
+                "Direct transport: rendezvous request failed: cancelled with \(standing.rawValue, privacy: .public)"
+            )
+            memory?.requestFault(.cancelled, standing)
+        }
         fetchTask?.cancel()
         fetchTask = nil
         fetchStamp = nil
+    }
+
+    /// What stands for a rendezvous request at this moment.
+    private var requestStanding: DirectRequestStanding {
+        session != nil ? .path : dialStamp != nil ? .dial : .nothing
     }
 
     // MARK: Dial
