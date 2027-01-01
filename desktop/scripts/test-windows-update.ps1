@@ -707,6 +707,89 @@ try {
         if ($goodExit -ne 0) {
             throw "Expected PS 5.1 with PSModulePath removed to verify signature (got exit=$goodExit stderr=$goodErr)"
         }
+
+        # Prove explicit $PSHOME Security module import verifies signed/unsigned PEs quickly on a
+        # cold ModuleAnalysisCache without triggering module discovery, even with PS 7 PSModulePath.
+        function Invoke-Ps51Check([string]$Script, [string]$TargetPe, [string]$PsModulePath, [string]$CachePath) {
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+            $psi = [Diagnostics.ProcessStartInfo]::new($winPs51)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.Arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
+            $psi.EnvironmentVariables['AVIBE_CHECK_PE'] = $TargetPe
+            if ($null -eq $PsModulePath) {
+                $psi.EnvironmentVariables.Remove('PSModulePath')
+            } else {
+                $psi.EnvironmentVariables['PSModulePath'] = $PsModulePath
+            }
+            if (-not [string]::IsNullOrEmpty($CachePath)) {
+                $psi.EnvironmentVariables['PSModuleAnalysisCachePath'] = $CachePath
+            }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $proc = [Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $sw.Stop()
+            $result = @{
+                ExitCode = $proc.ExitCode
+                Stdout = $outTask.GetAwaiter().GetResult()
+                Stderr = $errTask.GetAwaiter().GetResult()
+                Seconds = $sw.Elapsed.TotalSeconds
+            }
+            $proc.Dispose()
+            return $result
+        }
+
+        $importCheckScript = '$ErrorActionPreference=''Stop''; try{Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"}catch{}; $s=Get-AuthenticodeSignature -LiteralPath $env:AVIBE_CHECK_PE; if ($s.Status -ne ''Valid'') { exit 2 }; exit 0'
+        $coldCacheClean = Join-Path $root 'cold-ps-cache-clean'
+        $fastClean = Invoke-Ps51Check $importCheckScript $old $null $coldCacheClean
+        Write-Output ("PS5.1-explicit-import-clean exit={0} elapsed={1:F2}s cache_created={2}" -f $fastClean.ExitCode, $fastClean.Seconds, (Test-Path -LiteralPath $coldCacheClean))
+        if ($fastClean.ExitCode -ne 0) { throw "Explicit Security import (clean PSModulePath) failed: exit=$($fastClean.ExitCode) stderr=$($fastClean.Stderr)" }
+        if ($fastClean.Seconds -ge 25.0) { throw "Explicit Security import took too long on cold cache ($($fastClean.Seconds)s)" }
+        if (Test-Path -LiteralPath $coldCacheClean) { throw 'Explicit Security import unexpectedly built ModuleAnalysisCache' }
+
+        $coldCachePs7 = Join-Path $root 'cold-ps-cache-ps7'
+        $fastPs7 = Invoke-Ps51Check $importCheckScript $old $ps7ModulePath $coldCachePs7
+        Write-Output ("PS5.1-explicit-import-ps7path exit={0} elapsed={1:F2}s cache_created={2}" -f $fastPs7.ExitCode, $fastPs7.Seconds, (Test-Path -LiteralPath $coldCachePs7))
+        if ($fastPs7.ExitCode -ne 0) { throw "Explicit Security import (PS7 PSModulePath) failed: exit=$($fastPs7.ExitCode) stderr=$($fastPs7.Stderr)" }
+        if ($fastPs7.Seconds -ge 25.0) { throw "Explicit Security import with PS7 PSModulePath took too long ($($fastPs7.Seconds)s)" }
+        if (Test-Path -LiteralPath $coldCachePs7) { throw 'Explicit Security import with PS7 PSModulePath unexpectedly built ModuleAnalysisCache' }
+
+        $fastBadSig = Invoke-Ps51Check $importCheckScript $oldUnsigned $null (Join-Path $root 'cold-ps-cache-badsig')
+        if ($fastBadSig.ExitCode -ne 2) { throw "Explicit Security import must refuse unsigned PE with exit 2 (got $($fastBadSig.ExitCode) stderr=$($fastBadSig.Stderr))" }
+
+        # Gate deputy 70235: if Import-Module fails to load the .psd1 file, both update_install.rs
+        # and update_windows.ps1 continue as before and let the signature alone give the verdict.
+        $fallbackCheckScript = '$ErrorActionPreference=''Stop''; try{Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Missing.psd1"}catch{}; $s=Get-AuthenticodeSignature -LiteralPath $env:AVIBE_CHECK_PE; if ($s.Status -ne ''Valid'') { exit 2 }; exit 0'
+        $fbGood = Invoke-Ps51Check $fallbackCheckScript $old $null $null
+        if ($fbGood.ExitCode -ne 0) { throw "Fallback after failed Security Import-Module should pass valid signature (got exit=$($fbGood.ExitCode) stderr=$($fbGood.Stderr))" }
+        $fbBad = Invoke-Ps51Check $fallbackCheckScript $oldUnsigned $null $null
+        if ($fbBad.ExitCode -ne 2) { throw "Fallback after failed Security Import-Module should refuse unsigned PE with exit 2 (got exit=$($fbBad.ExitCode) stderr=$($fbBad.Stderr))" }
+
+        # Exercise the real update_windows.ps1 script with broken .psd1 preload paths in a fresh PS 5.1 child.
+        $brokenPs1 = Join-Path $root 'update_windows_broken_preload.ps1'
+        $origPs1 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\src-tauri\src\update_windows.ps1'))
+        if (-not $origPs1.Contains('$avibePsModule.psd1')) { throw 'Expected $PSHOME module preload loop in update_windows.ps1' }
+        [IO.File]::WriteAllText($brokenPs1, $origPs1.Replace('$avibePsModule.psd1', '$avibePsModule.missing.psd1'))
+        $ps1GoodScript = "`$ErrorActionPreference='Stop'; . '$brokenPs1'; Test-AvibeAuthenticode `$env:AVIBE_CHECK_PE; exit 0"
+        $ps1Good = Invoke-Ps51Check $ps1GoodScript $old $null $null
+        if ($ps1Good.ExitCode -ne 0) { throw "update_windows.ps1 failed on valid signature after failed Import-Module preload: exit=$($ps1Good.ExitCode) stderr=$($ps1Good.Stderr)" }
+        $ps1Bad = Invoke-Ps51Check $ps1GoodScript $oldUnsigned $null $null
+        if ($ps1Bad.ExitCode -eq 0 -or ($ps1Bad.Stderr -notmatch 'Authenticode signature invalid')) {
+            throw "update_windows.ps1 did not refuse unsigned PE for signature after failed Import-Module preload: exit=$($ps1Bad.ExitCode) stderr=$($ps1Bad.Stderr)"
+        }
+
+        # Cold-cache run of unmodified update_windows.ps1 verifying all 3 preloaded modules stay fast without building ModuleAnalysisCache.
+        $coldCachePs1 = Join-Path $root 'cold-ps-cache-update-ps1'
+        $realPs1 = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src-tauri\src\update_windows.ps1'))
+        $ps1ColdScript = "`$ErrorActionPreference='Stop'; . '$realPs1'; `$null = Join-Path `$env:TEMP 'x'; `$null = '{}' | ConvertFrom-Json; Start-Sleep -Milliseconds 1; Test-AvibeAuthenticode `$env:AVIBE_CHECK_PE; `$null = (Get-FileHash -LiteralPath `$env:AVIBE_CHECK_PE -Algorithm SHA256).Hash; exit 0"
+        $ps1Cold = Invoke-Ps51Check $ps1ColdScript $old $null $coldCachePs1
+        Write-Output ("update_windows.ps1-cold-3modules exit={0} elapsed={1:F2}s cache_created={2}" -f $ps1Cold.ExitCode, $ps1Cold.Seconds, (Test-Path -LiteralPath $coldCachePs1))
+        if ($ps1Cold.ExitCode -ne 0) { throw "Cold-cache update_windows.ps1 3-module check failed: exit=$($ps1Cold.ExitCode) stderr=$($ps1Cold.Stderr)" }
+        if ($ps1Cold.Seconds -ge 25.0) { throw "Cold-cache update_windows.ps1 3-module check took too long ($($ps1Cold.Seconds)s)" }
+        if (Test-Path -LiteralPath $coldCachePs1) { throw 'update_windows.ps1 3-module preload unexpectedly built ModuleAnalysisCache' }
     }
 
     # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
