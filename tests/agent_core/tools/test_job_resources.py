@@ -129,7 +129,9 @@ def test_one_mac_footprint_not_the_sum_and_only_while_still_a_member(monkeypatch
     assert (usage.processes, usage.memory) == (2, 200)
 
 
-@pytest.mark.parametrize('case', ['dead', 'live', 'wrapper', 'threads', 'missing', 'denied', 'hidden', 'changed', 'late'])
+@pytest.mark.parametrize('case', [
+    'dead', 'live', 'wrapper', 'threads', 'missing', 'denied', 'hidden', 'changed', 'late', 'listing-error', 'delayed-exit',
+])
 def test_resource_report_distinguishes_dead_members_within_the_original_budget(monkeypatch, case):
     # A signal-zero probe can stay positive after all work is dead. The existing
     # end-to-end stop test doesn't control when the system reaps the children.
@@ -149,12 +151,16 @@ def test_resource_report_distinguishes_dead_members_within_the_original_budget(m
     def scan(path):
         assert path == '/proc'
         scans.append(clock.now)
+        if case == 'listing-error':
+            raise OSError('listing unavailable')
         if case == 'late':
             clock.now += 0.11
         return contextlib.nullcontext(SimpleNamespace(name=str(i)) for i in (42, 43, 51))
 
     def check_group(group, sig):
-        assert group == 42 and sig == 0  # the OS keeps answering, never send a real signal
+        assert group == 42 and sig == 0  # observation only, never retry the stop
+        if case == 'delayed-exit' and clock.now >= 0.4:
+            raise ProcessLookupError
 
     def read(path, *args, **kwargs):
         if path == '/proc/self/mountinfo':
@@ -163,7 +169,9 @@ def test_resource_report_distinguishes_dead_members_within_the_original_budget(m
         assert pid in (42, 43)
         if pid == 43 and case == 'denied':
             raise PermissionError
-        state = 'S' if (case == 'live' and pid == 43) or (case == 'wrapper' and pid == 42) else 'Z'
+        # The stop has been attempted; this member still hasn't exited at 300 ms.
+        live = case == 'live' or (case == 'delayed-exit' and clock.now < 0.4)
+        state = 'S' if (live and pid == 43) or (case == 'wrapper' and pid == 42) else 'Z'
         threads = 2 if case == 'threads' else 1
         birth = len(scans) if case == 'changed' else 123
         return io.BytesIO((f'{pid} (worker) \n) {state} 1 42 42 ' + '0 ' * 13 + f'{threads} 0 {birth} 0').encode())
@@ -171,8 +179,17 @@ def test_resource_report_distinguishes_dead_members_within_the_original_budget(m
     monkeypatch.setattr(jobs, 'open', read, raising=False)
     monkeypatch.setattr(jobs, 'os', SimpleNamespace(killpg=check_group, getpid=lambda: 7, readlink=lambda _: '7',
                         scandir=scan, getpgid=lambda pid: 51 if pid == 51 or case == 'missing' else 42))
-    assert host.unconfirmed_stop('job_1', 'processes:3:2') is (case != 'dead')
+    reason = 'processes:3:2'
+    uncertain = host.unconfirmed_stop('job_1', reason)
+    assert uncertain is (case != 'dead')
     assert len(scans) <= 2 and clock.now <= (0.34 if case == 'late' else 0.3)
+    if case in ('delayed-exit', 'listing-error'):
+        assert len(scans) == 1
+        assert 'Some processes may still be running.' in _stopped_line(reason, None, uncertain=uncertain)
+    if case == 'delayed-exit':
+        assert clock.now == pytest.approx(0.3) and jobs._group_exists(42)
+        clock.now = 0.4
+        assert not jobs._group_exists(42)
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux procfs')

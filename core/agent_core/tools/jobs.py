@@ -948,10 +948,13 @@ class LocalJobHost:
             # The group number is not authority to send another signal.
             end = time.monotonic() + 0.3
             checked_members = False
-            while _group_exists(identity.pid):
+            while True:
+                exists = _group_exists(identity.pid)
                 left = end - time.monotonic()
                 if left <= 0:
                     return True
+                if not exists:
+                    return False
                 if sys.platform == "linux" and not checked_members and left <= 0.1:
                     # Use the tail of the same budget, only for a lingering group.
                     checked_members = True
@@ -959,7 +962,6 @@ class LocalJobHost:
                         return False
                     continue
                 time.sleep(min(0.02, left))
-            return False
         except (OSError, KeyError, ValueError, OverflowError):
             return True
 
@@ -1395,7 +1397,7 @@ async def _terminate_job(
 
 
 def _only_dead_members(pgid: int, end: float) -> bool:
-    """Linux report only: killpg(0) can still find an entirely unreaped group.
+    """Linux report only: a signal-zero probe can find a group of unreaped exits.
 
     Never infer absence from an empty/filtered list, an unreadable member or
     a zombie thread leader with other threads. Include the wrapper itself.
