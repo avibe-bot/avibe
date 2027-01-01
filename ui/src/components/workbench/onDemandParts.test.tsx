@@ -25,13 +25,14 @@ import fixture from '../../lib/hostedActivity.fixture.json';
 import { ActivityChip } from './AgentActivityGroup';
 import { KeptListOnDemand } from './todo/LazyKeptList';
 
+const LINE = 'Web search “foo_bar [a] C:\\x”';
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({ lng: 'en', resources: { en: { translation: en } }, interpolation: { escapeValue: false } });
 const show = (node: React.ReactNode) => act(async () => { render(<MemoryRouter><I18nextProvider i18n={i18n}>{node}</I18nextProvider></MemoryRouter>); });
 const steps = () => show(<ActivityChip
   group={groupFromWire({
     id: 'turn', anchor_message_id: 'reply', anchor_position: 'before', open: false, status: 'done', steps: 1, duration_ms: 1000,
-    rows: [{ id: 'evt', kind: 'tool_call', text: 'the IM line', created_at: '2026-10-13T14:02:00Z', hosted: fixture.proxy_x_search }],
+    rows: [{ id: 'evt', kind: 'tool_call', text: 'Web search “foo\\_bar \\[a\\] C:\\\\x”', created_at: '2026-10-13T14:02:00Z', hosted: fixture.proxy_x_search }],
   })}
   expanded loading={false} onToggleGroup={() => {}} showToolCalls onToggleTools={() => {}}
 />);
@@ -48,17 +49,17 @@ const failsTwice = async () => {
 
 it('keeps the step as a line of text where its card cannot be fetched, and draws the card the next time', async () => {
   await steps();
-  expect(screen.getByText('the IM line')).toBeTruthy();
+  expect(screen.getByText(LINE)).toBeTruthy();
   await failsTwice();
   await waitFor(() => expect(console.error).toHaveBeenCalledWith(expect.stringContaining('ErrorBoundary'), expect.anything(), expect.anything()));
-  expect(screen.getByText('the IM line')).toBeTruthy();
+  expect(screen.getByText(LINE)).toBeTruthy();
   cleanup();
   await steps();
   await waitFor(() => expect(part.loads).toHaveLength(3));
-  expect(screen.getByText('the IM line')).toBeTruthy();
+  expect(screen.getByText(LINE)).toBeTruthy();
   await act(async () => part.loads[2].come());
   expect(await screen.findByText('the card')).toBeTruthy();
-  expect(screen.queryByText('the IM line')).toBeNull();
+  expect(screen.queryByText(LINE)).toBeNull();
 });
 
 it('says that the kept messages could not be read, and brings them on Retry', async () => {

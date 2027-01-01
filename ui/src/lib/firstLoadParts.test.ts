@@ -13,11 +13,14 @@ const fileOf = (from: string, specifier: string): string | undefined => {
   return base && ['', '.ts', '.tsx', '/index.ts', '/index.tsx'].map((end) => base + end).find((file) => /\.tsx?$/.test(file) && existsSync(file));
 };
 
+/** A quote or a semicolon in a comment inside the braces would hide the import. */
+const codeOf = (file: string) => readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+
 /** How each module the page loads at once is reached. */
 const firstLoad = (root: string) => {
   const via = new Map<string, string | null>([[join(SRC, root), null]]);
   for (const file of via.keys()) {
-    for (const [, specifier] of readFileSync(file, 'utf8').matchAll(STATIC_IMPORT)) {
+    for (const [, specifier] of codeOf(file).matchAll(STATIC_IMPORT)) {
       const next = fileOf(file, specifier);
       if (next && !via.has(next)) via.set(next, file);
     }
@@ -25,9 +28,13 @@ const firstLoad = (root: string) => {
   return via;
 };
 
-it.each(['main.tsx', 'components/workbench/ChatPage.tsx'])('%s loads on demand what its first screen does not draw', (root) => {
+it.each([
+  ['main.tsx', 300],
+  ['components/workbench/ChatPage.tsx', 300],
+  ['components/workbench/MentionEditor.tsx', 20],
+])('%s loads on demand what its first screen does not draw', (root, atLeast) => {
   const via = firstLoad(root);
-  expect(via.size).toBeGreaterThan(100);
+  expect(via.size).toBeGreaterThan(atLeast);
   const late = ['lib/voiceRecording.ts', 'lib/voiceTranscription.ts', 'components/workbench/HostedToolRow.tsx', 'components/workbench/todo/TodoTab.tsx'];
   expect(late.filter((file) => existsSync(join(SRC, file)))).toEqual(late);
   const back = late.filter((file) => via.has(join(SRC, file))).map((file) => `${file} by ${via.get(join(SRC, file))?.slice(SRC.length + 1)}`);

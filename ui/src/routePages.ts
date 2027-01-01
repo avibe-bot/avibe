@@ -227,8 +227,9 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
-  LazyHostedToolRow,
+  // Before the card: the App drops what it recorded since touch-down where the recording part is not here yet.
   VoiceHoldPrefetch,
+  LazyHostedToolRow,
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
