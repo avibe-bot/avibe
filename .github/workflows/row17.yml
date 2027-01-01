@@ -281,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        must: ${{ fromJSON(contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
+        must: ${{ fromJSON(contains(github.event.head_commit.message, '[both]') && '["after","more"]' || contains(github.event.head_commit.message, '[more]') && '["more"]' || '["before","after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

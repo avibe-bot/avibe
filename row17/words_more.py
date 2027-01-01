@@ -19,7 +19,7 @@ import tape  # noqa: E402
 
 WORK, VENV, WHEEL = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 bad = []
-for name in ("OLD", "BEHIND", "N1", "N2", "N3", "N4", "PIN", "RACE"):
+for name in ("OLD", "BEHIND", "N1", "N2", "N3", "N4", "PIN", "RACE", "OFF"):
     tape.SCRIPT[f"M-{name}"] = [("text", f"{name}-OK")]
 
 
@@ -166,6 +166,19 @@ time.sleep(13)
 print("    Send now:", s.api(f"sessions/{old}/queue/{queue(old)[0][3]}/send-now", {}), flush=True)
 s.until(lambda: said(old), 90, "the old words are answered after Send now")
 must(said(old) == ["OLD-OK"], "and go once he presses it")
+# The Hub is switched off while its source stands there. It must not be tried, and told, every few seconds.
+s.api("models/runtime/stop", {})
+time.sleep(4)
+off = new_chat("Off")
+s.say(off, "CASE-M-OFF")
+time.sleep(90)
+told = [(r.get("type"), (r.get("text") or "")[:170]) for r in s.page(off) if r["author"] != "user"]
+turns = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id=?", off)[0]["n"]
+print("    the Hub is off for 90 s:", queue(off), told, turns, "Turns", flush=True)
+must(len(told) <= 2 and turns <= 2 and [row[1:3] for row in queue(off)] == [(True, True)], "with the Hub switched off he is told once, and his words wait")
+s.api("models/runtime/start", {})
+s.until(lambda: said(off), 150, "his words go once the Hub is on again")
+must(said(off) == ["OFF-OK"], "and go by themselves once it is on again")
 pinned = new_chat("Pinned", model="gpt-of-nobody")
 s.say(pinned, "CASE-M-PIN")
 time.sleep(20)
