@@ -56,6 +56,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "session.update": ("session", "update"),
     "session.send-now": ("session", "send-now"),
     "session.reset": ("session", "reset"),
+    "session.condense": ("session", "condense"),
     "session.queue.remove": ("session", "queue", "remove"),
     "runs.cancel": ("runs", "cancel"),
 }
@@ -70,6 +71,7 @@ OPERATION_WAIT_SECONDS: dict[str, float | None] = {
     "runs.cancel": LIVE_OWNER_SECONDS,
     "session.send-now": LIVE_OWNER_SECONDS,
     "session.reset": LIVE_OWNER_SECONDS,
+    "session.condense": LIVE_OWNER_SECONDS,
     "letter.send": 90.0,
 }
 #: Response allowance for an admitted operation's own store work.

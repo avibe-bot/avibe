@@ -1216,6 +1216,11 @@ class VibeyAgent(BaseAgent):
         runtime = self._runtimes.get(self._session_id(context) or "")
         return True if runtime is not None and runtime.run is not None else None
 
+    def condense(self, session_id: str) -> Optional[bool]:
+        """``Agent.condense`` for the Turn this Session is in; None outside one."""
+        run = self._run_for(session_id, None)
+        return run.agent.condense() if run is not None and run.agent is not None and not run.settled else None
+
     # --- steering (core.agent_steering) --------------------------------------
 
     def steering_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:

@@ -3636,3 +3636,40 @@ async def test_on_a_small_route_a_checkpoint_leaves_the_context_much_smaller(tmp
     assert [item["seq"] for item in row.payload["memo"]] == [item.seq for item in memo]  # every message kept
     repair = model.checkpoint_requests[-1].messages[-1].content[0].text
     assert "mind.md is over its length limits" in repair and "at most 1,000" not in repair  # per section, scaled
+
+@pytest.mark.parametrize("read, asked", [(90_000, True), (5_000, False)])
+async def test_a_model_that_asks_for_it_gets_a_checkpoint_before_its_next_request_and_only_once(read, asked):
+    """``vibe session condense``: far below the threshold, in the middle of a Turn, and the Turn goes on."""
+    said = []
+
+    async def execute(arguments, ctx):
+        said.append(agent.condense())
+        return ToolResult((text("asked"),))
+
+    ask = replace(assistant(calls=[ToolCallBlock("ask", "bash", {"command": "condense"})]), usage=Usage(input_tokens=read))
+    script = [call("read", "old", path="f"), [Done(ask)],
+              call("read", "new", path="g"), [Done(assistant("done"))]]
+    model = Model(script, [[Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, tools=[sized_reader(read, 1_000), FakeTool("bash", execute=execute)], selection=MILLION, max_tokens=128_000)
+    assert agent.condense() is False  # Not in a run.
+    events = await run(agent)
+    assert said == [asked] and events[-1].reason == "completed"
+    assert len(model.checkpoint_requests) == int(asked)
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"] * asked
+    after = model.conversation_requests[2:]
+    assert len(after) == 2  # The Turn went on with its next step, and was not condensed again.
+    assert all(request_tokens(r.system, r.tools, r.messages) < 30_000 for r in after)
+
+
+async def test_a_wish_for_a_checkpoint_that_fails_is_spent_and_the_turn_goes_on():
+    async def execute(arguments, ctx):
+        assert agent.condense()
+        return ToolResult((text("asked"),))
+
+    ask = replace(assistant(calls=[ToolCallBlock("ask", "bash", {})]), usage=Usage(input_tokens=90_000))
+    model = Model([call("read", "old", path="f"), [Done(ask)], call("read", "new", path="g"), [Done(assistant("done"))]],
+                  [[Done(assistant("no block"))], [Done(assistant("no block"))]])
+    agent = make_agent(model, tools=[sized_reader(90_000, 1_000), FakeTool("bash", execute=execute)], selection=MILLION, max_tokens=128_000)
+    events = await run(agent)
+    assert events[-1].reason == "completed" and len(model.checkpoint_requests) == 2  # One try and its one repair.
+    assert len(model.conversation_requests) == 4
