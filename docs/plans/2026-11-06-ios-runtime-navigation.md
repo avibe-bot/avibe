@@ -59,7 +59,8 @@ New Web UI plus old app keeps the existing Web account behavior because
 capability 1 still admits only `app.showAccount()`. New app plus old Web UI
 shows the native fallback after the grace period. New app plus current Web UI
 uses the `MobileBrandHeader` Account avatar and shows no native bar. If native
-presentation rejects, the avatar falls back to the existing Web sign-out path.
+presentation rejects, nothing happens: a refusal never signs out. Only a shell
+without `accountPresentation` gets the Web sign-out.
 
 ## Account Over The Runtime (2026-11-08)
 

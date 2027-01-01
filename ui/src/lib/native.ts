@@ -645,6 +645,10 @@ export async function openNativeExternal(url: string): Promise<boolean> {
  * (`#sheet-account`) and the name opens the instances; older shells open their account sheet as
  * before. False where the shell lacks account presentation or the call fails.
  */
+/**
+ * Opens the shell's account over this page. False says only that it did not open, for instance
+ * because a second tap came while it already covers the page: never take that for a wish to sign out.
+ */
 export async function nativeShowAccount(): Promise<boolean> {
   try {
     if (!hasNativeCapability('accountPresentation')) return false;
