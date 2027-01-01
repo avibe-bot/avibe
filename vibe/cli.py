@@ -3052,11 +3052,11 @@ def _task_kind(task) -> str:
 
 
 def _task_on_failure(task) -> Optional[str]:
-    """Mirrors ``ScheduledTask.on_failure``. A message task has no such policy."""
+    """A message task has no such policy."""
+    from storage.background import command_failure_policy
+
     shell_command, command, metadata = _task_command_fields(task)
-    if not (shell_command or command):
-        return None
-    return "agent" if str(metadata.get("on_failure") or "").strip().lower() == "agent" else "auto"
+    return command_failure_policy(metadata) if shell_command or command else None
 
 
 def _task_command_preview(task) -> str:

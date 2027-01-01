@@ -453,10 +453,11 @@ async def test_callback_refresh_reinstalls_an_edited_cron(service):
 
 
 @pytest.mark.asyncio
-async def test_late_resume_is_not_recovered_or_silently_discarded(service, monkeypatch):
+@pytest.mark.parametrize('policy', [None, 'auto', 'none'])  # A stored none kept silent about a command that never began.
+async def test_late_resume_is_not_recovered_or_silently_discarded(service, monkeypatch, policy):
     from apscheduler.events import EVENT_JOB_MISSED
 
-    task = _add(service, cron=None)
+    task = _add(service, policy=policy, cron=None)
     service.store.set_enabled(task.id, False)
     monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso', lambda: LATE.isoformat())
     service.store.set_enabled(task.id, True)
@@ -582,7 +583,7 @@ async def test_claim_uses_highest_evidence_even_behind_manual_tail(service, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('policy,expected', [('none', 0), ('agent', 3), ('auto', 1)])
+@pytest.mark.parametrize('policy,expected', [('none', 1), ('agent', 3), ('auto', 1)])
 async def test_command_outages_are_incidents_not_executions(service, policy, expected, monkeypatch):
     _add(service, policy=policy, cron='0 * * * *')
     backend = service.request_store.sqlite_backend
@@ -599,7 +600,7 @@ async def test_command_outages_are_incidents_not_executions(service, policy, exp
             assert row['metadata']['cron_fire']['missed_count'] == 2 and row['error']
             assert not row['metadata'].get('owed_failure_notice')
         reports = [row for row in rows if row['run_type'] == 'task_escalation']
-        assert len(reports) == {'none': 0, 'agent': i + 1, 'auto': int(i >= 1)}[policy]
+        assert len(reports) == (i + 1 if policy == 'agent' else int(i >= 1))
         for report in reports:
             assert report['session_id'] == 'creator'
             assert any(f['id'] == report['parent_run_id'] and f['metadata']['escalation_run_id'] == report['id']
