@@ -111,8 +111,8 @@ def health(service):
 
 
 def own_way(home, config, roots):
-    """Claude Code on its own way: the program the App brings along, and the provider named in the person's own settings. The App is not running."""
-    program = next((each for root in roots for each in Path(root).rglob("claude.exe" if os.name == "nt" else "claude") if each.parent.name == "_bundled" and each.is_file()), None)
+    """Claude Code on its own way: installed as a person does, and the provider named in his own settings. The App is not running."""
+    program = next((each for root in (Path(__file__).resolve().parent, *roots) for each in Path(root).rglob("claude.exe" if os.name == "nt" else "claude") if each.parent.name == "_bundled" and each.is_file()), None)
     if program is None:
         return None
     (Path(home) / ".claude").mkdir(parents=True, exist_ok=True)

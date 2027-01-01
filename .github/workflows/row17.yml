@@ -800,6 +800,7 @@ jobs:
             GH_TOKEN=$GITHUB_TOKEN gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D signed
             export NEW_DMG=$(find "$PWD/signed" -name '*.dmg' | head -1); shasum -a 256 "$NEW_DMG"
           fi
+          if [ "$MODE" = locked ]; then npm install -g @anthropic-ai/claude-code > /dev/null; mkdir -p row17/_bundled; B=$(find "$(npm root -g)/@anthropic-ai" -type f \( -name claude -o -name claude.exe \) -size +20000k | head -1); cp "$B" row17/_bundled/claude; row17/_bundled/claude --version; fi
           python3 row17/end_mac.py "$RUNNER_TEMP/w" "$NEW_TAG" "$MODE"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -838,6 +839,7 @@ jobs:
           fi
           cat "$GITHUB_WORKSPACE"/row17/{hands_win,${SCENE:-end_win}}.py > way/leg3win.py
           cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,real_app.py,locked.py,config-3214.json,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
+          if [ "${SCENE:-}" = locked_win ]; then npm install -g @anthropic-ai/claude-code > /dev/null; mkdir -p way/_bundled; B=$(find "$(npm root -g)/@anthropic-ai" -type f \( -name claude -o -name claude.exe \) -size +20000k | head -1); cp "$B" way/_bundled/claude.exe; way/_bundled/claude.exe --version; fi
           uv python install 3.12; uv venv --python 3.12 --python-preference only-managed v; uv pip install -q --python v/Scripts/python.exe websocket-client
           echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
       - shell: pwsh
