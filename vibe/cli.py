@@ -12487,10 +12487,15 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
-    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+    if sys.platform in ("darwin", "win32") and private_desktop_runtime_root() is not None:
         # Both the service and the terminal trampoline prepend the private bin.
         # Only the remaining entries describe what a terminal can resolve.
-        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        in_terminal = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if in_terminal and is_desktop_trampoline(in_terminal[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=in_terminal[0]))
+            return items
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        vibe_paths = in_terminal
         if not vibe_paths and is_desktop_trampoline(preferred_vibe):
             _add_doctor_item(
                 items,
@@ -12499,9 +12504,6 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
                 i18n_t("doctor.action.desktopTerminalPath", language),
                 copy_action=True,
             )
-            return items
-        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
-            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
             return items
 
     active_vibe_path: Path | None = None
