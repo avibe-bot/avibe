@@ -1312,7 +1312,7 @@ def get_process_command(pid: int) -> str | None:
         argv = psutil.Process(pid).cmdline()
     except psutil.AccessDenied:
         return None if os.name == "nt" else _get_process_command_from_ps(pid)
-    except psutil.Error:
+    except (psutil.Error, OSError):
         return None
     if not argv:
         return None
@@ -1486,14 +1486,19 @@ def _safe_resolve_path(value: str | Path) -> Path | None:
 
 def _path_is_service_entry(path: Path, current_main: Path | None) -> bool:
     resolved = _safe_resolve_path(path)
-    if current_main is not None and resolved == current_main:
+    if resolved is None:
+        return False
+    if resolved == current_main:
         return True
-    if path.name == "service_main.py":
-        parent = resolved.parent if resolved is not None else path.parent
-        return parent.name == "vibe" and (parent / "runtime.py").exists()
-    if path.name == "main.py":
-        root = resolved.parent if resolved is not None else path.parent
-        return (root / "vibe" / "runtime.py").exists() and (root / "core" / "controller.py").exists()
+    root = resolved.parent
+    try:
+        if path.name == "service_main.py":
+            return root.name == "vibe" and (root / "runtime.py").exists()
+        if path.name == "main.py":
+            return (root / "vibe" / "runtime.py").exists() and (root / "core" / "controller.py").exists()
+    except OSError:
+        # The process list can show a script inside another user's private home.
+        return False
     return False
 
 
@@ -1549,12 +1554,14 @@ def _command_looks_like_service_entry(
     if not include_scope_wrapper and _systemd_scope_target_argv(args) is not None:
         return False
     current_main = _safe_resolve_path(get_service_main_path())
-    cwd_path = _safe_resolve_path(cwd) if cwd else None
     entry_arg = _service_entry_arg_from_argv(args)
     if not entry_arg:
         return False
     path = Path(entry_arg)
-    if not path.is_absolute() and cwd_path is not None:
+    if not path.is_absolute():
+        # Never substitute the inspector's working directory for an unreadable one.
+        if not cwd or not Path(cwd).is_absolute() or (cwd_path := _safe_resolve_path(cwd)) is None:
+            return False
         path = cwd_path / path
     return _path_is_service_entry(path, current_main)
 

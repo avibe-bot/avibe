@@ -435,11 +435,13 @@ enum DirectRendezvous {
     /// it still takes `path_use`.
     /// `lasting` asks that the key's admission be kept (section 4a): sent
     /// only with the App's kept key. `dialFaults` are rows of
-    /// `DirectDialFaults`, at most eight.
+    /// `DirectDialFaults`, `memoryReturns` of `DirectMemoryReturns`, at most
+    /// eight each.
     static func requestBody(
         clientEndpointID: DirectEndpointID,
         lasting: Bool = false,
         dialFaults: [String] = [],
+        memoryReturns: [String] = [],
         listenerFaults: [DirectListenerFailure],
         slowStoreRemovalsMs: [Int] = [],
         pathUse: [DirectPathUse.Report] = [],
@@ -466,6 +468,10 @@ enum DirectRendezvous {
         let dials = dialFaults.prefix(DirectDialFaults.limit)
         if !dials.isEmpty {
             body += ",\"dial_faults\":[" + dials.joined(separator: ",") + "]"
+        }
+        let memory = memoryReturns.suffix(DirectMemoryReturns.limit)
+        if !memory.isEmpty {
+            body += ",\"memory_returns\":[" + memory.joined(separator: ",") + "]"
         }
         if !faults.isEmpty {
             body += ",\"listener_faults\":[" + faults.joined(separator: ",") + "]"

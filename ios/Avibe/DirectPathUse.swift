@@ -114,6 +114,18 @@ struct DirectReturnRecord: Equatable, Sendable {
         case unknown = "unknown"
     }
 
+    /// What kept a path from being preferred at the moment it became usable
+    /// in this return. `none`: it was preferred then, or never became
+    /// usable. Raw values match the instance parser's `lack` alphabet.
+    enum Lack: String, Equatable, Sendable {
+        case none = "none"
+        case probation = "probation"
+        case account = "account"
+        case listener = "listener"
+        case route = "route"
+        case other = "other"
+    }
+
     let ageSeconds: Int
     let bg: BackgroundFailover
     let offMs: Int
@@ -130,6 +142,7 @@ struct DirectReturnRecord: Equatable, Sendable {
     let firstMs: Int
     let endMs: Int
     let result: Result
+    let lack: Lack
 
     static func clampAgeSeconds(_ value: Int) -> Int {
         min(max(value, 0), maxAgeSeconds)
@@ -177,7 +190,8 @@ struct DirectReturnRecord: Equatable, Sendable {
         backend: Backend = .none,
         firstMs: Int = -1,
         endMs: Int = -1,
-        result: Result
+        result: Result,
+        lack: Lack = .none
     ) {
         self.ageSeconds = Self.clampAgeSeconds(ageSeconds)
         self.bg = bg
@@ -195,6 +209,7 @@ struct DirectReturnRecord: Equatable, Sendable {
         self.firstMs = Self.clampMs(firstMs)
         self.endMs = Self.clampMs(endMs)
         self.result = result
+        self.lack = lack
     }
 
     var isValid: Bool {
@@ -213,8 +228,10 @@ struct DirectReturnRecord: Equatable, Sendable {
     }
 
     /// Fixed-order JSON matching `vibe/direct_rendezvous.py` `_return_fields`.
+    /// `lack` is sent only when something was missing.
     func json(app: String?) -> String {
         let appField = app.flatMap(Self.acceptedAppVersion).map { ",\"app\":\"\($0)\"" } ?? ""
+        let lackField = lack == .none ? "" : ",\"lack\":\"\(lack.rawValue)\""
         return "{\"client\":\"ios\""
             + ",\"age_s\":\(Self.clampAgeSeconds(ageSeconds))"
             + ",\"bg\":\"\(bg.rawValue)\""
@@ -232,6 +249,7 @@ struct DirectReturnRecord: Equatable, Sendable {
             + ",\"first_ms\":\(Self.clampMs(firstMs))"
             + ",\"end_ms\":\(Self.clampMs(endMs))"
             + ",\"result\":\"\(result.rawValue)\""
+            + lackField
             + appField
             + "}"
     }

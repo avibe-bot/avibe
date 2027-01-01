@@ -30,7 +30,7 @@ from vibe.authorization import (
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 from vibe.system_secrets import (
-    RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access,
+    RemoteCredentialUnavailable, remote_config_lock as config_file_lock, request_credentials, resolve_remote_access,
 )
 
 
@@ -160,7 +160,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             epoch = pairing_epoch(config)
             if not epoch:
                 raise MailError("later")
-            scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
+            scope = (request_credentials(cloud), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
             if expected is not None and expected != scope:
                 raise MailError("changed")
             yield conn, book, scope, epoch

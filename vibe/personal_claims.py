@@ -14,7 +14,7 @@ from typing import ClassVar
 
 from config import paths
 from config.atomic_io import write_atomic
-from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, instance_proof, remote_config_lock as config_file_lock, resolve_remote_access
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe.binding_admission import OperationBusy, admitted
 from vibe import desktop_local_instance as local, remote_access
@@ -118,11 +118,11 @@ class _BoundSource(_Source):
             cloud, status = resolve_remote_access(config)
             if status.error:
                 raise ClaimError(status.error)
-            if not all((cloud.backend_url, cloud.instance_id, cloud.instance_secret)):
+            if not (cloud.backend_url and cloud.instance_id and cloud.instance_secret):
                 raise ClaimError("local_binding_unavailable")
             installation = local.ensure_installation_id()
             return cls(installation, local.claim_revision(config, installation, pending), socket.gethostname(),
-                       cloud.backend_url, cloud.instance_id, cloud.instance_secret)
+                       cloud.backend_url, cloud.instance_id, instance_proof(cloud))
 
     def client(self):
         return ConstrainedClaimsClient(self.backend, self.instance, self.secret)

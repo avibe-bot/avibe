@@ -38,7 +38,7 @@ from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from core.process_isolation import pid_belongs_to_another_home
-from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
+from vibe.system_secrets import instance_proof, remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality, tunnel_renewal
 from vibe.authorization import is_personal_owner_grant, normalize_instance_role
@@ -1554,7 +1554,7 @@ def status(
 def connector_connects(*, within: float = 20.0) -> bool:
     """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
 
-    Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
+    Without one the address does not open. That the process runs says nothing of it: it goes on dialing for as long as it
     lives, also for a tunnel that Cloudflare does not know."""
     deadline = time.monotonic() + within
     while True:
@@ -1572,6 +1572,46 @@ def connector_connects(*, within: float = 20.0) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
+
+
+#: One question to the public address, and the pause before the next.
+_ADDRESS_QUESTION_SECONDS = 3.5
+_ADDRESS_PAUSE_SECONDS = 2.0
+
+
+def address_opens(*, within: float = 45.0) -> bool:
+    """Whether this computer's address answers whoever calls it from outside, waiting for that ``within`` seconds; 0 asks once.
+
+    Cloudflare registers a connection some seconds before all of its entrances know the way to it. Until then whoever
+    opens the address sees an error page of Cloudflare's. No is not a fault: this computer's own network may hide the answer."""
+    if not (url := _public_health_url(V2Config.load())):
+        return False
+    opens, over = threading.Event(), threading.Event()
+
+    def ask() -> None:
+        try:
+            with _public_probe_session() as session:
+                while not over.is_set():
+                    try:
+                        with session.get(url, timeout=_ADDRESS_QUESTION_SECONDS, allow_redirects=False,
+                                         headers={"Cache-Control": "no-cache"}) as answer:
+                            if 200 <= answer.status_code < 300:
+                                opens.set()
+                                return
+                    except Exception:
+                        logger.debug("The address does not answer yet", exc_info=True)
+                    if not within or over.wait(_ADDRESS_PAUSE_SECONDS):
+                        return
+        finally:
+            over.set()
+
+    # Of its own, for a name that the system looks up in vain can take longer than any limit given to the request.
+    threading.Thread(target=ask, name="address-opens", daemon=True).start()
+    try:
+        over.wait(max(within, _ADDRESS_QUESTION_SECONDS))
+        return opens.is_set()
+    finally:
+        over.set()
 
 
 def avibe_state(*, within: float = 0.0) -> str:
@@ -2176,7 +2216,7 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             )
         )
         payload = {
-            "instance_secret": cloud.instance_secret,
+            "instance_secret": instance_proof(cloud),
             **runtime_status_payload(config, event=event, last_error=last_error),
         }
         try:
@@ -2497,7 +2537,7 @@ def _mint_instance_cloud_token(
             f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{cloud.instance_id}/{endpoint}",
             payload,
             timeout=timeout,
-            headers={"X-Vibe-Device-Secret": cloud.instance_secret},
+            headers={"X-Vibe-Device-Secret": instance_proof(cloud)},
         )
     except (BackendRequestError, RuntimeError):
         return None
@@ -2659,7 +2699,7 @@ def _device_json_request(
     headers = {
         "Accept": "application/json",
         "User-Agent": "avibe/dev",
-        "X-Vibe-Device-Secret": str(require_remote_access(config).instance_secret),
+        "X-Vibe-Device-Secret": instance_proof(require_remote_access(config)),
         **notice_headers(notice_language),
     }
     try:

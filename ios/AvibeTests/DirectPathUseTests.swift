@@ -515,6 +515,17 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(use.pending(for: other), [])
     }
 
+    func testAReturnRowNamesWhatWasMissingOnlyWhenSomethingWas() {
+        let missing = DirectReturnRecord(
+            ageSeconds: 3, bg: .off, usableMs: 700, endMs: 900, result: .otherOnly, lack: .account
+        ).json(app: "105.1")
+        XCTAssertTrue(missing.hasSuffix(#","result":"other_only","lack":"account","app":"105.1"}"#), missing)
+        let whole = DirectReturnRecord(
+            ageSeconds: 3, bg: .off, usableMs: 700, prefMs: 700, endMs: 900, result: .direct
+        ).json(app: "105.1")
+        XCTAssertFalse(whole.contains("lack"), whole)
+    }
+
     func testReturnRecordsEncodeExactInstanceContractAndClampBounds() throws {
         let clock = DirectPathUseTestClock()
         let validAppUse = DirectPathUse(seconds: { clock.now }, app: "92.2")

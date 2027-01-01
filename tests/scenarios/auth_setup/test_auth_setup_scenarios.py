@@ -664,6 +664,44 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
 
 
+@pytest.mark.parametrize("address", ["opens late", "does not open", "Ctrl+C"])
+def test_a_fresh_server_is_bound_although_its_address_does_not_answer_yet(terminal, monkeypatch, capsys, address):
+    """AUTH-SETUP-972: a fresh server -> signed in, accepted, bound, Avibe started, connected -> Cloudflare still shows its
+    error page -> the terminal waits and says Ready once the address answers, or what to do when it has not. Bound in any
+    case, with exit code 0, and the address and the account are the last words."""
+    from config.v2_config import V2Config
+    from tests.test_pairing_recovery import address_answers
+    from vibe import cli, remote_access, remote_rebind, runtime
+
+    starts, waits = [], remote_access._ADDRESS_QUESTION_SECONDS
+    monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
+    monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
+    monkeypatch.setattr(cli, "_start_from_cli", lambda **_how: starts.append(True) or 0)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)
+    asked = address_answers(monkeypatch, 530, *([530, 200] if address == "opens late" else []))
+    if address != "opens late":
+        opens = remote_access.address_opens
+
+        def nothing(**how):  # The long wait, cut short by time or by him.
+            if not how and address == "Ctrl+C":
+                raise KeyboardInterrupt
+            return opens(within=how.get("within", waits / 10))
+
+        monkeypatch.setattr(remote_access, "address_opens", nothing)
+    terminal.answers = ["y"]
+    monkeypatch.setattr(sys, "argv", ["vibe", "remote", "login"])
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+
+    shown, late = capsys.readouterr(), address == "opens late"
+    assert stopped.value.code == 0 and not shown.err and starts == [True] and len(asked) >= (3 if late else 1)
+    assert V2Config.load().remote_access.vibe_cloud.is_runtime_paired() and not remote_access.pending_pairing_record_exists()
+    assert shown.out.index("Bound.") < shown.out.index("Starting Avibe") < shown.out.index(remote_rebind.TEXT["address_wait"])
+    assert ("Ready." in shown.out, remote_rebind.TEXT["address_soon"] in shown.out) == (late, not late)
+    assert shown.out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.")
+
+
 def test_a_bound_computer_signs_in_again_for_the_same_avibe(damaged, terminal, monkeypatch, capsys):
     """AUTH-SETUP-971: a computer that is bound -> its owner types `vibe remote login` and says that he wants to sign in
     again -> avibe.bot gives another Avibe: declined, the binding stands -> the next link gives the same one: new

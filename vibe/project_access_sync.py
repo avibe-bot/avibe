@@ -180,7 +180,7 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
     """Publish the local index, apply newer intents, and ACK exact revisions."""
 
     config = config or V2Config.load()
-    from vibe.system_secrets import resolve_remote_access
+    from vibe.system_secrets import instance_proof, resolve_remote_access
     cloud, _ = resolve_remote_access(config)
     if not (
         cloud.enabled
@@ -197,6 +197,7 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"ok": True, "skipped": "already_running", "poll_after_seconds": DEFAULT_POLL_SECONDS}
     try:
+        proof = instance_proof(cloud)
         base_url = cloud.backend_url.rstrip("/")
         base_endpoint = f"{base_url}/api/v1/instances/{cloud.instance_id}"
         descriptors = project_index_descriptors()
@@ -209,7 +210,7 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
             published = _request_json(
                 "PUT",
                 f"{base_endpoint}/project-index",
-                device_secret=cloud.instance_secret,
+                device_secret=proof,
                 payload={"projects": projects},
             )
             poll_seconds = _poll_seconds(published)
@@ -217,7 +218,7 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
         intent_payload = _request_json(
             "GET",
             f"{base_endpoint}/project-access-intents",
-            device_secret=cloud.instance_secret,
+            device_secret=proof,
         )
         poll_seconds = _poll_seconds(intent_payload)
         raw_intents = intent_payload.get("intents")
@@ -257,7 +258,7 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
                 try:
                     _acknowledge(
                         f"{base_endpoint}/project-access-acks",
-                        device_secret=cloud.instance_secret,
+                        device_secret=proof,
                         result=result,
                     )
                 except _DeviceRefused:

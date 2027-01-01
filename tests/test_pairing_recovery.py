@@ -47,6 +47,38 @@ def _response(instance_id="inst_A"):
     }
 
 
+_address_opens = remote_access.address_opens
+
+
+def address_answers(monkeypatch, *answers):
+    """The real question to the public address, with what Cloudflare answers, the last one from then on: a status, an
+    exception, or a call. ``pairing_host`` has it answer at once. Gives back the addresses that were asked."""
+    asked = []
+
+    class Outside:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def get(self, url, *, timeout, allow_redirects, headers):
+            assert 0 < timeout <= 5 and allow_redirects is False and headers == {"Cache-Control": "no-cache"}
+            asked.append(url)
+            answer = answers[min(len(asked), len(answers)) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            said = remote_access.requests.Response()
+            said.status_code = answer() if callable(answer) else answer
+            said.raw = SimpleNamespace(close=lambda: None, release_conn=lambda: None)
+            return said
+
+    monkeypatch.setattr(remote_access, "address_opens", _address_opens)
+    monkeypatch.setattr(remote_access, "_public_probe_session", Outside)
+    monkeypatch.setattr(remote_access, "_ADDRESS_PAUSE_SECONDS", 0.01)
+    return asked
+
+
 @pytest.fixture
 def pairing_host(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -70,6 +102,7 @@ def pairing_host(monkeypatch, tmp_path):
         lambda config=None, **kwargs: {"ok": True, "paired": True, "running": True},
     )
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "address_opens", lambda **_how: True)
     monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     return tmp_path, calls

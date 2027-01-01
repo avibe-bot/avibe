@@ -126,7 +126,7 @@ def _words(row, device, language):
 def run_once(load_config) -> None:
     from vibe.account_session_revoke import pairing_epoch, post_once
     from vibe.binding_admission import reset_in_progress
-    from vibe.system_secrets import remote_config_lock
+    from vibe.system_secrets import remote_config_lock, request_credentials
 
     now = int(time.time())
     # What another pairing left is dropped here: the config is read and the claim written on one side of its publication.
@@ -144,7 +144,7 @@ def run_once(load_config) -> None:
             _ring(device, row["kind"], config.language if config else "en")
         except Exception:
             logger.warning("the notice about a new device could not be sent", exc_info=True)
-    credentials = config.remote_access.vibe_cloud.runtime_credentials() if config and epoch == row["epoch"] else None
+    credentials = request_credentials(config.remote_access.vibe_cloud) if config and epoch == row["epoch"] else None
     if credentials:
         answer = post_once(credentials, "/new-device", _words(row, device, config.language),
                            lambda response: (response.status, response.getheader("Retry-After")))

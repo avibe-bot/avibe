@@ -903,49 +903,6 @@ class OpenCodeServerClient:
             logger.debug("Failed to read OpenCode runtime version: %s", err)
             return None
 
-    async def refuse_pending_permissions(self, session_id: str, directory: str, refused: set[str]) -> str | None:
-        """Return the failed permission, never a server body or the requested resources."""
-        v2 = self.protocol == PROTOCOL_V2
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
-            raise ValueError("Invalid OpenCode session ID")
-        path = f"/api/session/{session_id}/permission" if v2 else "/permission"
-        options: dict[str, Any] = {"directory": directory, "timeout": aiohttp.ClientTimeout(total=5)}
-        if not v2:
-            options["allow_redirects"] = False
-        response = await self._request_json("GET", path, **options)
-        rows = response["data"] if v2 else response
-        if not isinstance(rows, list):
-            raise ValueError("Invalid OpenCode permission list")
-        for row in rows:
-            # V1 returns the entire directory's requests, including other chats.
-            if row["sessionID"] != session_id:
-                continue
-            name = row.get("action" if v2 else "permission")
-            if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", name):
-                name = "permission"
-            rid = row.get("id")
-            if not isinstance(rid, str) or not re.fullmatch(r"per_[a-zA-Z0-9_-]+", rid) or rid in refused:
-                return name
-            key = "permissions" if v2 else "permission"
-            message = (
-                f"Refused: the user's OpenCode configuration asks a person before {name}, and nobody can "
-                f'answer here. The user can allow it under "{key}" in that configuration.'
-            )
-            payload = {"decision" if v2 else "reply": "reject", "message": message}
-            try:
-                url = f"{path}/{rid}/reply"
-                if v2:
-                    status, _ = await self._request_json("POST", url, json_body=payload, return_status=True, **options)
-                    accepted = status == 204
-                else:
-                    accepted = await self._request_json("POST", url, json_body=payload, **options)
-                if accepted is not True:
-                    return name
-            except Exception:
-                return name
-            refused.add(rid)
-        return None
-
     async def get_session_status(
         self,
         session_id: str,
