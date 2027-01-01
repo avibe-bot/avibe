@@ -3,7 +3,7 @@
 // same hue), deriving `--bot-hue` from the canonicalized ADDRESS rather than
 // the display name so renames never shift a person's colour and two people with
 // the same name stay distinct.
-import type { CSSProperties } from 'react';
+import { useState, type CSSProperties } from 'react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { nameInitial, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
@@ -31,7 +31,20 @@ export function ContactAvatar({
   inList?: boolean;
   className?: string;
 }) {
-  if (avatar) return <BotAvatar avatar={avatar} name={name} size={size} inList={inList} className={className} />;
+  // A picture that is gone or cannot be had just now: the letter, never an empty disc. Another picture has another address, and is tried.
+  const [lost, setLost] = useState<string | null>(null);
+  if (avatar && !(avatar.kind === 'image' && avatar.url === lost)) {
+    return (
+      <BotAvatar
+        avatar={avatar}
+        name={name}
+        size={size}
+        inList={inList}
+        onError={avatar.kind === 'image' ? () => setLost(avatar.url) : undefined}
+        className={className}
+      />
+    );
+  }
   const style: CSSProperties = {
     width: size,
     height: size,

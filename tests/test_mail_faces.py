@@ -113,6 +113,19 @@ def test_it_learns_of_no_partner_that_it_has_not_met(met):
     assert {slot for _, slot in _work(met, "Two")} == {"alice@One"}
 
 
+@pytest.mark.parametrize("lies, told", [(dict(), True), (dict(quiet="blocked"), False), (dict(stranger="avibe"), False)], ids=["came through", "in Junk", "with the strangers"])
+def test_only_a_letter_that_came_through_counts_as_having_met(met, lies, told):
+    """A letter of Two to Carol of One, who has never written there. In Contacts stands Alice alone, so it was written to her and is given to Carol here."""
+    assert met.use("Two").send("ses_bob", Address("alice", "one"), "subject", "hello").outcome == Outcome.ACCEPTED
+    met.relay.advance(5)
+    assert met.tick("One") == State.READY
+    c = models.mail_letters.c
+    with met.services["One"].engine.begin() as conn:
+        assert conn.execute(models.mail_letters.update().where(c.route == "incoming").values(to_bot="carol", to_addr="carol@one.avibe.email", **lies)).rowcount == 1
+    _rounds(met, 2)
+    assert (("face_told", "carol@Two") in _work(met, "One")) is told
+
+
 def test_it_goes_once_and_again_when_it_changes_and_after_thirty_days(met, monkeypatch):
     said, build = [], mail_faces.Faces.content
     monkeypatch.setattr(mail_faces.Faces, "content", lambda self, conn, kind, body, uid: said.append(json.loads(body)) or build(self, conn, kind, body, uid))
@@ -158,7 +171,7 @@ def test_a_picture_is_drawn_anew_on_both_sides_and_nothing_else_of_it_comes_alon
         at += size + 12
     assert set(chunks) <= {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND"}
     with Image.open(io.BytesIO(data)) as image:
-        assert image.size == (96, 96) and image.convert("RGBA").getpixel((40, 40))[0] > 190
+        assert image.size == (168, 168) and image.convert("RGBA").getpixel((40, 40))[0] > 190
     # A new picture has an address of its own, and the one before is nobody's any more.
     met.use("One")
     (alice.directory / AVATAR_FILENAME).write_bytes(_png((256, 256), (0, 0, 250, 255)))
@@ -173,12 +186,17 @@ def _noise():
     return Image.frombytes("RGBA", (256, 256), random.Random(1).randbytes(256 * 256 * 4))
 
 
-def test_the_worst_picture_of_ours_fits_into_one_letter():
-    out = io.BytesIO()
-    _noise().save(out, format="PNG")
-    drawn = mail_faces._drawn(out.getvalue(), theirs=False)
-    assert len(drawn) <= mail_faces.LARGEST
-    assert len(json.dumps(dict(name="n" * 32, face=_image(drawn)))) < mail.MAX_BODY_BYTES
+def test_every_picture_of_ours_fits_into_one_letter_as_sharp_as_it_can(tmp_path):
+    """Noise is the worst there is, and goes smaller. One plain colour goes at the size that a phone draws."""
+    for picture, side in ((_noise(), 128), (Image.new("RGBA", (256, 256), (9, 9, 90, 255)), 168)):
+        path = tmp_path / f"{side}.png"
+        picture.save(path)
+        png = mail_faces._small(str(path), 1, 1)
+        with Image.open(io.BytesIO(base64.b64decode(png))) as drawn:
+            assert drawn.size == (side, side)
+        body = json.dumps(dict(name="n" * 32, face=dict(kind="image", png=png)))
+        assert len(base64.b64decode(png)) <= mail_faces.LARGEST and len(body) < mail.MAX_BODY_BYTES
+        assert mail_faces._taken(json.loads(body)["face"])
 
 
 def _chunk(kind, data):
@@ -201,7 +219,7 @@ def _jpeg():
     dict(kind="emoji", emoji=" 🦊", hue=1), dict(kind="emoji", emoji="🦊" + "\ufe0f" * 8, hue=1), dict(kind="emoji", emoji="🦊" + "\U0001f3fb" * 3, hue=1), dict(kind="emoji", emoji="", hue=1),
     dict(kind="emoji", emoji="🦊", hue=360), dict(kind="emoji", emoji="🦊", hue=True), dict(kind="emoji", emoji="🦊"), dict(kind="emoji", emoji="🦊", hue=1, url="https://x.example"), dict(kind="emoji", emoji=["🦊"], hue=1),
     dict(kind="mascot", url="x"), dict(kind="image", url="https://x.example/a.png"), dict(kind="image", png="!!!!"), dict(kind="image", png=None), "mascot", 7, [], {},
-    _image(_png((95, 96))), _image(_png((256, 256))), _image(_jpeg()), _image(_png()[:-30]), _image(b""), _image(_png() + b"\0" * 20_000),
+    _image(_png((95, 96))), _image(_png((168, 96))), _image(_png((97, 97))), _image(_png((256, 256))), _image(_jpeg()), _image(_png()[:-30]), _image(b""), _image(_png() + b"\0" * 20_000),
     _image(_crafted(60_000, 60_000, zlib.compress(b"\0" * 1000))), _image(_crafted(96, 96, zlib.compress(b"\0" * 1000))), _image(_crafted(96, 96, b"no zlib")),
     _image(_crafted(96, 96, zlib.compress(b"\0" * (96 * 97 * 4)), _chunk(b"zTXt", b"a\0\0" + zlib.compress(b"\0" * 10_000_000)))),
 ], ids=lambda face: None)
@@ -241,7 +259,7 @@ def test_one_avibe_is_decoded_once_in_ten_minutes_and_the_newest_wins(met, monke
     """While the computer slept two came. Whoever sends a hundred costs one look."""
     _rounds(met, 1, 700)
     drawn, draw = [], mail_faces._drawn
-    monkeypatch.setattr(mail_faces, "_drawn", lambda data, **kw: drawn.append(1) or draw(data, **kw))
+    monkeypatch.setattr(mail_faces, "_drawn", lambda data, *side: drawn.append(1) or draw(data, *side))
     for shade in range(100):
         assert _say(met, _image(_png(colour=(shade, 0, 0, 255))))
     _rounds(met, 2)

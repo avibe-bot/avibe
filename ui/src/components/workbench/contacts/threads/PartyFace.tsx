@@ -2,8 +2,6 @@
 // stands in a chat, and must not bring the whole list along.
 import { QuestionMark, UserX } from 'lucide-react';
 
-import { BotAvatar } from '@/components/ui/bot-avatar';
-
 import { ContactAvatar } from '../ContactAvatar';
 import { partyName, type MailParty } from './threadsModel';
 
@@ -30,6 +28,5 @@ export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; 
       </span>
     );
   }
-  if (who.avatar) return <BotAvatar avatar={who.avatar} name={partyName(who)} size={size} inList={inList} />;
-  return <ContactAvatar name={partyName(who)} address={who.address} size={size} />;
+  return <ContactAvatar name={partyName(who)} address={who.address} avatar={who.avatar} size={size} inList={inList} />;
 }

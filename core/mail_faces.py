@@ -32,20 +32,22 @@ logger = logging.getLogger(__name__)
 #: In ``mail_friend_work``, each by "name@number": what they have from us of a name of ours; what has just come, as it came; what is shown of it; and
 #: its picture apart, so that a list reads none.
 TOLD, CAME, FACE, PICTURE = "face_told", "face_came", "face", "face_picture"
-MOST, SIDE, LARGEST = 20, 96, 16_384
+MOST, LARGEST = 20, 16_384
+SIDES = (168, 128, 96)  # The sharpest that fits. A card on a phone draws 168; the smallest always fits.
 SOONEST, TURNED_AWAY, ANEW, FORGOTTEN = timedelta(minutes=10), timedelta(hours=6), timedelta(days=30), timedelta(days=40)
 HOURLY = 6  # To one Avibe: of the thirty letters that it takes from us in an hour, his own come first.
 _MASCOT = {"kind": "mascot"}
 
 
-def _drawn(data: bytes, *, theirs: bool) -> bytes:
-    """The picture made anew from its points alone: nothing else of what it was made of comes along."""
+def _drawn(data: bytes, side: int | None = None) -> bytes:
+    """The picture made anew from its points alone: nothing else of what it was made of comes along. Without ``side`` it is somebody else's, and has
+    one of our sizes."""
     from PIL import Image
 
     with Image.open(io.BytesIO(data), formats=("PNG",)) as image:
-        if theirs and image.size != (SIDE, SIDE):
+        if side is None and image.size not in [(each, each) for each in SIDES]:
             raise ValueError
-        points = image.convert("RGBA").resize((SIDE, SIDE), Image.Resampling.LANCZOS)
+        points = image.convert("RGBA").resize((side, side) if side else image.size, Image.Resampling.LANCZOS)
     out = io.BytesIO()
     Image.frombytes("RGBA", points.size, points.tobytes()).quantize(256, method=Image.Quantize.FASTOCTREE).save(out, format="PNG", optimize=True)
     return out.getvalue()
@@ -54,7 +56,8 @@ def _drawn(data: bytes, *, theirs: bool) -> bytes:
 @lru_cache(maxsize=64)
 def _small(path: str, _written: int, _size: int) -> str | None:
     try:
-        return base64.b64encode(_drawn(Path(path).read_bytes(), theirs=False)).decode()
+        data = Path(path).read_bytes()
+        return base64.b64encode(next(png for side in SIDES if len(png := _drawn(data, side)) <= LARGEST)).decode()
     except Exception as exc:  # A file on his own disk that is no picture any more. He sees the letter, and so does everybody else.
         logger.warning("Contacts: a partner's own picture could not be read: %s", type(exc).__name__)
         return None
@@ -216,7 +219,7 @@ def _taken(face) -> dict | None:
         if face is None or face.keys() == {"kind", "emoji", "hue"} and face["kind"] == "emoji":
             return clean_emoji_avatar(dict(face, emoji=_emoji(face["emoji"]))) if face else None
         if face.keys() == {"kind", "png"} and face["kind"] == "image" and len(face["png"]) <= (LARGEST + 2) // 3 * 4:
-            return dict(kind="image", png=base64.b64encode(_drawn(base64.b64decode(face["png"], validate=True), theirs=True)).decode())
+            return dict(kind="image", png=base64.b64encode(_drawn(base64.b64decode(face["png"], validate=True))).decode())
     except Exception as exc:  # Whatever a picture from elsewhere does to the reader of pictures ends here, and the letters go on.
         logger.info("Contacts: a face from elsewhere was not taken: %s", type(exc).__name__)
     return None

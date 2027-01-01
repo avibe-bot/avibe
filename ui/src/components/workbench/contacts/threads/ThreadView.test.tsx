@@ -527,6 +527,16 @@ describe('a mail thread, open', () => {
     expect(container.querySelector('[data-party-face="unproven"]')).not.toBeNull();
   });
 
+  it('draws the coloured letter where a picture cannot be had, and tries another one', () => {
+    const face = (url: string) => <PartyFace who={{ ...chen, avatar: { kind: 'image', url } }} size={32} />;
+    const { container, rerender } = render(face('/api/mail/face?id=1'));
+    fireEvent.error(container.querySelector('img')!);
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('[data-contact-avatar]')?.textContent).toBe('陈');
+    rerender(face('/api/mail/face?id=2'));
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('/api/mail/face?id=2');
+  });
+
   it('canonicalizes contact addresses for hue derivation: lowercase, without +tag, and short name@avibe regardless of suffix or display name', () => {
     expect(canonicalContactAddress('QA@Harbor')).toBe('qa@harbor');
     expect(canonicalContactAddress('qa@harbor.avibe.email')).toBe('qa@harbor');
