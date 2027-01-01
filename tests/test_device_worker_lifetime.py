@@ -233,3 +233,66 @@ def test_device_cutover_worker_fast_path_loads_no_orm_or_pydantic(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout.strip()) == []
+
+
+def test_dev_state_guard_handles_partially_initialized_migrations_module(monkeypatch, tmp_path):
+    """A partially initialized storage.migrations entry in sys.modules must never raise AttributeError."""
+    import types
+    from storage import dev_state_guard
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(dev_state_guard.ALLOW_DEV_STATE_MIGRATION_ENV, raising=False)
+    partial = types.ModuleType("storage.migrations")
+    monkeypatch.setitem(sys.modules, "storage.migrations", partial)
+    dev_state_guard.guard_source_checkout_default_state_bootstrap()
+
+
+def test_legacy_attach_stage_paired_start_rejects_replaced_registry_before_writing(monkeypatch, tmp_path):
+    """Swapping the registry pathname during stage_items must fail before writing receipts to the replacement."""
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from config import paths
+    from storage import device_legacy_attach
+    from storage.db import create_sqlite_engine
+    from storage.models import metadata
+    from storage.registry_binding import IncompatibleDatabaseRevisionError
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    reg_path = paths.get_sqlite_state_path()
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    eng = create_sqlite_engine(reg_path)
+    try:
+        metadata.create_all(eng)
+    finally:
+        eng.dispose()
+    replacement = tmp_path / "replacement.sqlite"
+    shutil.copyfile(reg_path, replacement)
+
+    class _FakeMobileStore:
+        @contextlib.contextmanager
+        def transaction(self):
+            with closing(sqlite3.connect(":memory:")) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute(
+                    "CREATE TABLE channel_legacy_items(cut TEXT, outcome TEXT, binding TEXT, instance TEXT, "
+                    "subject TEXT, device TEXT, alias TEXT, since INTEGER)"
+                )
+                yield conn
+
+    fake_source = SimpleNamespace(cut="cut-1", main=reg_path, private=None, mobile_store=lambda: _FakeMobileStore())
+    monkeypatch.setattr("storage.device_cutover.open_paired_source", lambda _reg: fake_source)
+
+    def swap_registry(_source):
+        os.replace(replacement, reg_path)
+        return True
+
+    monkeypatch.setattr(device_legacy_attach, "stage_items", swap_registry)
+    with pytest.raises(IncompatibleDatabaseRevisionError):
+        device_legacy_attach.stage_paired_start(proof=None)
+
+    with closing(sqlite3.connect(reg_path)) as conn:
+        rows = conn.execute("SELECT key FROM state_meta WHERE key LIKE 'device.legacy.schedule.v1:%'").fetchall()
+    assert rows == []

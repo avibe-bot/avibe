@@ -35,11 +35,17 @@ def _get(reg, key):
 
 
 def _record(reg, key, value, now):
-    from sqlalchemy.dialects.sqlite import insert
-    from storage.models import state_meta
+    if isinstance(reg, sqlite3.Connection):
+        reg.execute(
+            'INSERT OR IGNORE INTO state_meta(key,value_json,updated_at) VALUES(?,?,?)',
+            (key, queue._json(value), queue._instant(now)),
+        )
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+        from storage.models import state_meta
 
-    reg.execute(insert(state_meta).values(key=key, value_json=queue._json(value), updated_at=queue._instant(now))
-                .on_conflict_do_nothing(index_elements=['key']))
+        reg.execute(insert(state_meta).values(key=key, value_json=queue._json(value), updated_at=queue._instant(now))
+                    .on_conflict_do_nothing(index_elements=['key']))
     require(_get(reg, key) == value)
 
 
@@ -88,13 +94,17 @@ def stage_paired_start(*, proof=None):
         finally:
             if reg.in_transaction:
                 reg.rollback()
-    prepare(source, None, int(time.time()))
+    def _open_bound_writer():
+        reg = binding.open_writer(sqlite3.connect, timeout=5.0, isolation_level=None)
+        reg.execute('PRAGMA busy_timeout = 5000')
+        return reg
+
+    prepare(source, None, int(time.time()), binding=binding, open_writer=_open_bound_writer)
     # Staging records debt only. Delivery and receipt reconciliation can retry
     # independently, and must never start the released callback producer.
     device_legacy_notice.stage(source)
     if signature is not None:
-        with closing(binding.open_writer(sqlite3.connect, timeout=5.0, isolation_level=None)) as reg:
-            reg.execute('PRAGMA busy_timeout = 5000')
+        with closing(_open_bound_writer()) as reg:
             reg.execute('BEGIN IMMEDIATE')
             try:
                 binding.check()
@@ -108,11 +118,11 @@ def stage_paired_start(*, proof=None):
                 raise
 
 
-def prepare(source: SealedSource, engine, now):
+def prepare(source: SealedSource, engine, now, *, binding=None, open_writer=None):
     """Service startup only, before serving. Never hold the registry writer during the scan."""
     if not stage_items(source):
         return  # A truly empty private root stays empty.
-    if engine is None:
+    if engine is None and open_writer is None:
         from storage.db import get_cached_sqlite_engine
 
         engine = get_cached_sqlite_engine()
@@ -131,10 +141,39 @@ def prepare(source: SealedSource, engine, now):
             count, since = groups.get(target, (0,staged['since']))
             groups[target] = count + 1, min(since,staged['since'])
     if not groups:
-        with engine.begin() as reg:
-            _record(reg, ROOT + 'no-targets', source.cut, now)
+        if open_writer is not None:
+            with closing(open_writer()) as reg:
+                reg.execute('BEGIN IMMEDIATE')
+                try:
+                    if binding is not None:
+                        binding.check()
+                    _record(reg, ROOT + 'no-targets', source.cut, now)
+                    reg.commit()
+                except BaseException:
+                    if reg.in_transaction:
+                        reg.rollback()
+                    raise
+        else:
+            with engine.begin() as reg:
+                _record(reg, ROOT + 'no-targets', source.cut, now)
         return
     identity = queue.install(store)
+    if open_writer is not None:
+        with closing(open_writer()) as reg:
+            reg.execute('BEGIN IMMEDIATE')
+            try:
+                if binding is not None:
+                    binding.check()
+                _record(reg, 'device_channel_queue_incarnation_v1', identity, now)
+                _record(reg, ROOT + 'cut', source.cut, now)
+                for target, (count, since) in groups.items():
+                    _record(reg, _key('target', *target), [source.cut, count, since], now)
+                reg.commit()
+            except BaseException:
+                if reg.in_transaction:
+                    reg.rollback()
+                raise
+        return
     with engine.begin() as reg:
         reg.exec_driver_sql('BEGIN IMMEDIATE')
         _record(reg, 'device_channel_queue_incarnation_v1', identity, now)

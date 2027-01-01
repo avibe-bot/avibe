@@ -1495,3 +1495,35 @@ def test_uninstall_recipes_point_to_the_installer(document, native_windows):
     powershell = "& ([scriptblock]::Create((irm https://avibe.bot/install.ps1))) -Uninstall"
     assert (f"{powershell}\n" in text and f"{powershell} -Purge\n" in text) is native_windows
     assert "uv tool uninstall" not in text and "rm -rf" not in text
+
+
+@posix_only
+def test_process_table_discards_partial_python_output_before_shell_fallback(tmp_path):
+    """A failing python3 fast-path must not leak partial stdout lines into the shell fallback."""
+    script = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    assert 'py_out="$(python3 -I -c' in script
+    harness = tmp_path / "probe.sh"
+    harness.write_text(
+        f"""#!/usr/bin/env bash
+set -u
+source <(sed -n '/^process_table()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
+source <(sed -n '/^blocking_processes()/,/^}}/p' {str(REPO_ROOT / 'install.sh')!r})
+# Simulate a python3 fast-path that emits an incomplete line then exits non-zero.
+python3() {{
+    printf '22 1 '
+    return 1
+}}
+# On Linux (/proc/self/cmdline readable), verify process_table still succeeds via fallback
+# without any corrupted partial line from the failed python3 call.
+if [ -r /proc/self/cmdline ]; then
+    out="$(process_table)"
+    case "$out" in
+        *"22 1 "*) exit 99 ;;
+    esac
+    [ -n "$out" ] || exit 98
+fi
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

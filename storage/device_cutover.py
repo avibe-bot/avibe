@@ -677,12 +677,15 @@ def _completed_main(db, main=None):
     record = _phase(db)
     _require(record['phase'] == 'paired')
     _check_file(main.resolve(strict=True))
-    migrations_mod = sys.modules.get('storage.migrations')
-    matched = (
-        migrations_mod._matches_startup_head(db, main)
-        if migrations_mod is not None
-        else matches_unpatched_startup_head(db, main)
-    )
+    matched = None
+    if 'storage.migrations' in sys.modules:
+        import storage.migrations as migrations_mod
+
+        match_fn = getattr(migrations_mod, '_matches_startup_head', None)
+        if match_fn is not None:
+            matched = match_fn(db, main)
+    if matched is None:
+        matched = matches_unpatched_startup_head(db, main)
     if matched:
         require_recognized_storage_epoch(HEAD_EPOCH)
     else:

@@ -164,7 +164,7 @@ def run_migrations_online() -> None:
                         raise RuntimeError("new migration unexpectedly entered with an open SQLite transaction")
                     fk_snapshot = tuple(
                         raw.execute(
-                            "SELECT name, sql FROM sqlite_master "
+                            "SELECT name, sql FROM main.sqlite_master "
                             "WHERE type = 'table' AND instr(upper(coalesce(sql, '')), 'REFERENCES') > 0 "
                             "ORDER BY name"
                         ).fetchall()
@@ -173,7 +173,7 @@ def run_migrations_online() -> None:
                         fk_cache_referenced = frozenset(
                             fk[2].casefold()
                             for (name, _sql) in fk_snapshot
-                            for fk in raw.execute('PRAGMA foreign_key_list("' + name.replace('"', '""') + '")')
+                            for fk in raw.execute('PRAGMA main.foreign_key_list("' + name.replace('"', '""') + '")')
                         )
                         fk_cache_snapshot = fk_snapshot
                     referenced_tables = fk_cache_referenced
