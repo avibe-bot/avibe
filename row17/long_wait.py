@@ -83,8 +83,6 @@ if "trace" in sys.argv:  # Why a request gives up. The product hides it, for it 
     hub.write_text(text.replace(down, '            logger.warning("DOWN %r reason=%s", exc, getattr(exc, "reason", None), exc_info=True)\n' + down))
 inside = next((each.split("=")[1] for each in sys.argv if each.startswith("inside=")), None)
 only = next((each.split("=")[1] for each in sys.argv if each.startswith("only=")), None)
-if only:
-    MODELS = {only: MODELS[only]}
 if inside:  # How a request of Claude Code ends at our limit: every request, the limit, the ending.
     hub = next(Path(VENV).glob("lib/python*/site-packages/core/handlers/model_hub"))
     for name, changes in {
@@ -117,6 +115,8 @@ for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_respon
     sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 120, f"the {protocol} provider is taken")
 chats, late = {}, {}
 for backend, model in MODELS.items():
+    if only and backend != only:
+        continue
     agent = next((each["name"] for each in s.api("agents")["agents"] if each["backend"] == backend), None)
     if agent is None:
         print(f"    no {backend} here", flush=True)
