@@ -1,4 +1,9 @@
 {
   "schema_version": 1,
-  "roots": []
+  "roots": [
+    {
+      "key_id": "program-layer-root-1",
+      "public_key": "038c1aac0604aa08334105f9ab2b4f15c1c1409d6a94a207309e300f86b73c2662"
+    }
+  ]
 }
