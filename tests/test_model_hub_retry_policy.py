@@ -1025,10 +1025,72 @@ class _GivenUp:
         if not self.up:
             raise EngineUnavailableError("models.engine.install_failed", reason="engine_quarantined")
 
-    def ask(self, seen):
+    def ask(self, seen, backend="codex"):
         return asyncio.create_task(self.service.resolve_with_recovery(
-            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
+            backend=backend, model_id="shared-model", request={}, recovery_observer=seen.append,
         ))
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+def test_work_inside_claude_code_ends_before_its_own_half_hour(tmp_path, at_once, backend):
+    """Seen after 28 minutes: "API Error: Stream idle timeout - no chunks received", with no word of the engine."""
+
+    async def run():
+        engine, seen = _GivenUp(tmp_path, cut_off=True, comes_up=3), []
+
+        async def sleep(seconds):
+            await asyncio.sleep(0.02)  # So that the one who waits looks at the clock in between.
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        asked = engine.ask(seen, backend)
+        if backend == "codex":  # It has no such limit.
+            assert (await asyncio.wait_for(asked, 20)).source_id == "src_recovery01"
+            return
+        with pytest.raises(ModelHubError, match="engine_down"):
+            await asyncio.wait_for(asked, 20)
+        assert 1200 <= (engine.clock.now() - engine.began).total_seconds() < 1500
+        assert engine.service.adapter.invocations == [] and engine.service._engine_waiters == 0
+        assert not seen or seen[-1] is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("goes", ["through the Hub", "by its own sign-in"])
+def test_a_message_waits_for_the_engine_before_it_is_handed_to_claude_code(tmp_path, at_once, goes):
+    """There the clock of the program has not begun, so it may take a night."""
+    from modules.agents.base import AgentRequest
+    from modules.agents.model_hub import wait_for_the_engine
+
+    async def run():
+        engine, shown = _GivenUp(tmp_path, cut_off=True, comes_up=6), []
+        service, hub = engine.service, goes == "through the Hub"
+        if not hub:
+            service.store.config.sources = [_source("src_native001", "Own sign-in", channel="native_cli", vendor="anthropic", protocol="anthropic")]
+        model = _canonicalize_fixed_test_routes(service)["claude"]
+        router = ModelHubRuntimeRouter(
+            service=service, turn_gateway=ModelHubTurnGateway(service), native_cli_ready=lambda _backend: not hub,
+        )
+        sleep = engine.sleep
+
+        async def look(seconds):
+            await asyncio.sleep(0.02)
+            shown.extend(wait["reason"] for wait in router.own_sign_in_waits.values())
+            await sleep(seconds)
+
+        service.recovery.sleep, began, bubble = look, engine.clock.now(), AsyncMock()
+        request = AgentRequest(
+            context=SimpleNamespace(platform_specific={"turn_token": "turn-1"}), message="", user_message="", working_path="",
+            base_session_id="", composite_session_id="", session_key="", vibe_agent_model=model,
+        )
+        controller = SimpleNamespace(model_hub_runtime=router, session_turns=SimpleNamespace(in_flight={}))
+        await asyncio.wait_for(wait_for_the_engine(controller, "claude", request, on_wait=bubble), 20)
+        waited = (engine.clock.now() - began).total_seconds()
+        assert (waited > 1800, set(shown), bubble.await_count) == (hub, {"engine_does_not_start"} if hub else set(), int(hub))
+        assert router.own_sign_in_waits == {} and service.adapter.invocations == []
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("cut_off,tries", [(False, [0, 600, 1200]), (True, [300, 900, 1500])])

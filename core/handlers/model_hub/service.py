@@ -305,6 +305,7 @@ from .retry import (
     ENGINE_MISSING_RETRY_SECONDS,
     ENGINE_SOON_SECONDS,
     ENGINE_TRIES_APART_SECONDS,
+    ENGINE_WAIT_INSIDE_CLAUDE_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -10913,7 +10914,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
             self._engine_asked = False  # Who came meanwhile shares this try.
 
-    async def _wait_for_an_engine_that_does_not_start(self, observer: Callable[[dict | None], None] | None) -> None:
+    async def wait_while_the_engine_is_given_up(self, observer: Callable[[dict | None], None] | None) -> None:
+        """For a message that has not been handed to its program yet."""
+        while await self._next_engine_try() is not None:
+            await self._wait_for_an_engine_that_does_not_start(observer)
+
+    async def _wait_for_an_engine_that_does_not_start(
+        self, observer: Callable[[dict | None], None] | None, *, until: float | None = None,
+    ) -> None:
         """As on a new machine: the request stays, says why, and goes on by itself. A Stop ends its waiting at once."""
         waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_DOES_NOT_START)
         waiting.start()
@@ -10930,6 +10938,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             else:
                 self.recovery.notify()
             while not (await asyncio.wait({trying}, timeout=ENGINE_SOON_SECONDS))[0]:
+                if until is not None and self.recovery.monotonic() >= until:
+                    raise ModelHubError("engine_down", status=503)
                 if (due := self._engine_next_try) is not None and due != said:
                     said = due
                     waiting.publish("waiting", next_eligible_at=datetime.fromtimestamp(due.at, timezone.utc).isoformat())
@@ -10986,6 +10996,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
         started_again, busy_since = False, None
+        until = self.recovery.monotonic() + ENGINE_WAIT_INSIDE_CLAUDE_SECONDS if kwargs.get("backend") == "claude" else None
         try:
             while True:
                 pending.sent = False
@@ -11024,7 +11035,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                             raise self._question_lost(asking, pending, unavailable, **kwargs) from exc
                     if exc.code == "engine_down" and not pending.sent:
                         if await self._next_engine_try() is not None:
-                            await self._wait_for_an_engine_that_does_not_start(recovery_observer)
+                            await self._wait_for_an_engine_that_does_not_start(recovery_observer, until=until)
                             pending.started = busy_since = None  # No provider was waited for meanwhile.
                             continue
                         if exc.data.get("reason") == ENGINE_INSTALL_ALREADY_RUNNING:
