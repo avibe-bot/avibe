@@ -267,7 +267,7 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     file.write_text(data[:-3] if case == "torn" else data)
 
 
-def _attach_run(original, tmp_path, backend):
+def _attach_run(original, tmp_path, backend, *, owner='agent_run'):
     from core.scheduled_tasks import TaskExecutionStore
     from storage.background import attach_agent_run_delivery_in_connection
     from tests.test_harness_failure_visibility import _drain_service
@@ -277,7 +277,20 @@ def _attach_run(original, tmp_path, backend):
     manager.controller.scheduled_task_service = _drain_service(
         tmp_path, manager.controller, store.sqlite_backend, store
     )
-    run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
+    if owner == 'watch':
+        run = store.enqueue_definition_run(
+            definition_id='test-watch', run_type='watch', source_kind='watch',
+            session_key='avibe::channel::' + sid, session_id=sid, post_to=None, deliver_key=None,
+            prompt='work', agent_name='worker', session_policy='existing',
+        )
+    elif owner == 'task':
+        from core.scheduled_tasks_models import ScheduledTask
+
+        definition = ScheduledTask(id='test-task', name='Tea', session_key='avibe::channel::' + sid,
+                                   session_id=sid, prompt='work', agent_name='worker', schedule_type='at')
+        run = store.enqueue_task_run(definition.id, task=definition)
+    else:
+        run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
     assert store.claim(run.id)
     with original.engine.begin() as conn:
         first = message_deliveries.delivery_for_turn(conn, original.turn_id)
