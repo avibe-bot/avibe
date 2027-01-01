@@ -177,7 +177,7 @@ async def test_only_the_recorded_reason_makes_a_gone_job_a_timeout(tmp_path, mak
     result = await asyncio.wait_for(running, timeout=10)
 
     assert host.stop_reason(job_id) == "wrapper_error"
-    assert result.is_error
+    assert result.is_error and "never_ran" not in result.details  # It ran: only what it wrote could not be kept.
     assert result_text(result).endswith("Command ended because the job wrapper running it failed")
 
 
@@ -212,6 +212,95 @@ async def test_a_command_that_cannot_start_has_a_defined_result(tmp_path, make_c
     }[failure]
     assert (result.is_error, result_text(result)) == (True, expected)
     assert not (tmp_path / "ran").exists()
+    assert result.details["never_ran"] is True  # What it was to say to somebody has reached nobody.
+
+
+SHOWN = "If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."
+ALONE = ("If any of it was to answer the user, send those words again, alone in one command, in single quotes or a quoted here-document: "
+         "then they are shown, even if that does not start either.")
+
+
+@pytest.mark.parametrize("command, token, told", [
+    ("vibe send main/1 <<'M'\nHi\nM", "call", SHOWN), ("vibe send main/1 <<'M'\nHi\nM", None, None), ("ls", "call", None),
+    # Nothing is promised that is not kept: these words are not read, and so not shown.
+    ("make && vibe send main/1 <<'M'\nBuilt.\nM", "call", ALONE), ("vibe send main/1 <<M\nHi $x\nM", "call", ALONE), ("vibe send --edit main/3 <<'M'\nHi\nM", "call", ALONE),
+    # There the user reads the final message.
+    ("vibe send main/1 <<'M'\nHi\nM", "rooms:call", None),
+])
+async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, make_ctx, command, token, told):
+    """Else it tries for ever: GPT-6.3 wrote the same greeting 28 times (2026-12-31)."""
+    ctx = make_ctx(cwd=str(tmp_path / "gone"))
+    ctx = replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": token} if token else {})})
+    result = await BashTool(_host(tmp_path)).execute({"command": command}, ctx)
+    assert [block.text for block in result.content][1:] == ([told] if told else [])
+
+
+NONE_STARTS = "No command starts on this machine now; reading and writing files still works."
+
+
+async def test_from_the_third_that_does_not_start_on_it_is_told_what_still_works(tmp_path, make_ctx):
+    """Else it digs on: GPT-6.3 tried 46 to 69 commands before it took the write tool (2026-12-31)."""
+    tool, n = BashTool(LocalJobHost(str(tmp_path / "jobs"), shell=Shell(str(tmp_path / "no-such-shell")))), iter(range(9))
+
+    async def run(command="ls", *, token=None):
+        ctx = make_ctx(tool_call_id=f"toolu_{next(n)}")
+        result = await tool.execute({"command": command}, replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": token} if token else {})}))
+        assert result.details["never_ran"] is True
+        return [block.text for block in result.content][1:]
+
+    assert [await run(), await run(), await run(), await run()] == [[], [], [NONE_STARTS], [NONE_STARTS]]
+    # In front of what becomes of his words, which is the last thing it reads.
+    assert await run("vibe send main/1 <<'M'\nHi\nM", token="call") == [NONE_STARTS, SHOWN]
+
+
+@pytest.mark.parametrize("said, told", [
+    (["The command did not start."] * 3, [False, False, True]),
+    # One that ran begins the count anew, whatever became of it; a wrong argument says nothing of the machine.
+    (["The command did not start."] * 2 + ["ran"] + ["The command did not start."] * 3, [False] * 5 + [True]),
+    (["The command did not start."] * 2 + ["Invalid timeout"] + ["The command did not start."], [False] * 3 + [True]),
+    # Where the reason stands there it can hold for files too: a full disk, a folder that is gone or silent.
+    (["Could not start the command: no space left on device."] * 4, [False] * 4), (["Working directory does not exist: /a\nCannot execute bash commands."] * 4, [False] * 4),
+])
+async def test_what_is_said_of_the_machine_is_said_only_where_it_is_true(tmp_path, make_ctx, monkeypatch, said, told):
+    from core.agent_core.tools.args import error_result
+    from core.agent_core.tools.bash import NEVER_RAN
+
+    tool, rest = BashTool(_host(tmp_path)), iter(said)
+
+    async def one(_arguments, _ctx):
+        text = next(rest)
+        return error_result(text, details={"exit_code": 1} if text == "ran" else None if text.startswith("Invalid") else NEVER_RAN)
+
+    monkeypatch.setattr(tool, "_execute", one)
+    assert [NONE_STARTS in [block.text for block in (await tool.execute({"command": "ls"}, make_ctx())).content] for _ in said] == told
+
+
+async def test_the_host_an_agent_gives_its_tools_knows_all_that_they_ask(tmp_path, make_ctx):
+    """It passes on only what it names. For want of one name a shell that could not start was a fault of the tool, and nobody was told."""
+    from core.agent_core.tools.base import JobHost
+
+    asked = {name for name, value in vars(JobHost).items() if callable(value) and not name.startswith("_")}
+    assert "never_began" in asked and not [name for name in asked if not callable(getattr(TrackingJobHost, name, None))]
+    host = TrackingJobHost(LocalJobHost(str(tmp_path / "jobs"), shell=Shell(str(tmp_path / "no-such-shell"))))
+    ctx = make_ctx()
+    result = await BashTool(host).execute({"command": "vibe send main/1 <<'M'\nHi\nM"}, replace(ctx, env={**ctx.env, "AVIBE_SPEECH_CALL": "call"}))
+    assert result.is_error and result.details["never_ran"] is True and result.content[-1].text == SHOWN
+
+
+async def test_a_call_that_has_a_job_already_may_have_run(tmp_path, make_ctx):
+    """As after a restart. The folder was there before it was asked for a second time."""
+    host = TrackingJobHost(_host(tmp_path))
+    first = await BashTool(host).execute({"command": "echo one"}, make_ctx())
+    again = await BashTool(host).execute({"command": "echo one"}, make_ctx())
+    assert not first.is_error and again.is_error and "already has a job" in result_text(again) and "never_ran" not in again.details
+
+
+async def test_a_powershell_that_policy_holds_back_ran_nothing(tmp_path, make_ctx):
+    """Its message comes in lines as wide as the console. A command that fails by itself did run."""
+    said = "Bootstrap : The powershell tool cannot\nrun here: this PowerShell is in\nConstrainedLanguage mode. Nothing was run."
+    for words, never_ran in ((said, True), ("The powershell tool is fine", None)):
+        result = await BashTool(_host(tmp_path / str(never_ran))).execute({"command": f"printf '%s' '{words}'; exit 1"}, make_ctx(tool_call_id=f"toolu_{never_ran}"))
+        assert result.is_error and result.details.get("never_ran") is never_ran
 
 
 async def test_stdin_is_closed(tmp_path, make_ctx):

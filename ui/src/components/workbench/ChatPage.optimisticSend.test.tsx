@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
     cancelSession: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
+    getSessionDraft: vi.fn(),
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
@@ -32,6 +33,7 @@ const mocks = vi.hoisted(() => ({
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
+    removeQueuedMessage: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
@@ -65,6 +67,7 @@ const mocks = vi.hoisted(() => ({
   restoreUnsent: vi.fn((_unsent: unknown) => true),
   canRestoreUnsent: vi.fn(() => true),
   withdrawUnsent: vi.fn((_unsent: unknown) => true),
+  appendText: vi.fn(),
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
 }));
 
@@ -175,6 +178,7 @@ vi.mock('./Composer', async () => {
         restoreUnsent: (unsent: unknown) => mocks.restoreUnsent(unsent),
         canRestoreUnsent: () => mocks.canRestoreUnsent(),
         withdrawUnsent: (unsent: unknown) => mocks.withdrawUnsent(unsent),
+        appendText: (...args: unknown[]) => mocks.appendText(...args),
       }));
       const [instance] = useState(() => {
         mocks.composerMounts += 1;
@@ -837,27 +841,32 @@ describe('ChatPage optimistic send', () => {
   });
 
   it('keeps a message the server holds until it can hand it over in the chat, and never in the queue', async () => {
-    await openChat();
-    const { post, result } = send('while nobody is there');
-    const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
-    mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
-    await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
-    await act(async () => result);
-    // Shown once, and as a row of the chat: the queue strip draws none of its own.
-    const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
-    expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
-    expect(rows()).toHaveLength(1);
-    // Nothing works on it yet.
-    expect(mocks.composer!.busy).toBe(false);
-    await new Promise((done) => setTimeout(done, 5_200));
-    expect([rows().length, eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([1, ['while nobody is there'], null]);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await openChat();
+      const { post, result } = send('while nobody is there');
+      const held = serverRow(post, 'd1', { type: null as never, state: 'reserved', ...ARRIVED });
+      mocks.api.listSessionQueue.mockResolvedValue({ queued: [held] });
+      await act(async () => post.reply.resolve(Response.json({ id: 'd1', delivery_id: 'd1', state: 'reserved', delivery_state: 'reserved', queued: true, dispatch_pending: true })));
+      await act(async () => result);
+      // Shown once, and as a row of the chat: the queue strip draws none of its own.
+      const rows = () => rowsOf('while nobody is there').filter((row) => row !== null);
+      expect(screen.getAllByText('while nobody is there')).toHaveLength(1);
+      expect(rows()).toHaveLength(1);
+      // Nothing works on it yet; advance past the 5s unconfirmed window deterministically.
+      expect(mocks.composer!.busy).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+      expect([rows().length, eyesOn(), document.querySelector('[data-undelivered]')]).toEqual([1, ['while nobody is there'], null]);
 
-    // Handed over: the row it becomes takes its place, also before the queue is read again.
-    act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
-    expect(document.querySelector('[data-undelivered]')).toBeNull();
-  }, 12_000);
+      // Handed over: the row it becomes takes its place, also before the queue is read again.
+      act(() => mocks.events!.onMessageNew(serverRow(post, 'm77')));
+      expect(rows()).toHaveLength(1);
+      expect(rows()[0]!.getAttribute('data-message-id')).toBe('m77');
+      expect(document.querySelector('[data-undelivered]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   // Owner, 2026-12-30: it queues, and he is not to notice.
   it('keeps a message that met a Turn just ending in the chat, and never in the queue', async () => {
@@ -940,6 +949,65 @@ describe('ChatPage optimistic send', () => {
     mocks.api.listSessionMessages.mockResolvedValue({ messages: [message('m1', 'earlier answer')], next_before_id: null });
     await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
     await waitFor(() => expect(screen.queryByText('one more thing')).toBeNull());
+  });
+
+  describe('recalling a message from the queue', () => {
+    const words = 'one more thing';
+    const queueIs = async (extra: Partial<WorkbenchMessage> = {}) => {
+      mocks.api.listSessionQueue.mockResolvedValue({
+        queued: [message('d1', words, { type: 'queued', author: 'user', source: 'user', state: 'queued', ...extra } as never)],
+      });
+      await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    };
+    const press = () => act(async () => fireEvent.click(screen.getByRole('button', { name: 'chat.queue.recall' })));
+
+    it('puts it back into the input', async () => {
+      await openChat();
+      await queueIs();
+      mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+      await press();
+      expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'd1', { recall: true });
+      expect(mocks.appendText.mock.calls.map(([text]) => text)).toEqual([words]);
+    });
+
+    it('gives nothing back when it was too late', async () => {
+      await openChat();
+      await queueIs();
+      mocks.api.removeQueuedMessage.mockResolvedValue({ removed: false });
+      await press();
+      expect(mocks.appendText).not.toHaveBeenCalled();
+    });
+
+    it('keeps the words in the draft of the chat he has left meanwhile', async () => {
+      await openChat();
+      await queueIs();
+      const answer = deferred<{ removed: boolean }>();
+      mocks.api.removeQueuedMessage.mockReturnValue(answer.promise);
+      mocks.api.getSessionDraft.mockResolvedValue({ text: 'begun' });
+      await press();
+      cleanup();
+      await act(async () => answer.resolve({ removed: true }));
+      expect(mocks.api.setSessionDraft).toHaveBeenLastCalledWith(SESSION, `begun ${words}`);
+      expect(mocks.appendText).not.toHaveBeenCalled();
+    });
+
+    it('takes nothing back while the input takes no words', async () => {
+      await openChat();
+      await queueIs();
+      mocks.canRestoreUnsent.mockReturnValue(false);
+      await press();
+      mocks.canRestoreUnsent.mockReturnValue(true);
+      expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+    });
+
+    // Owner, 2027-01-01.
+    it('is not offered on a message that waits in the chat', async () => {
+      await openChat();
+      await queueIs({ next_turn: true });
+      fireEvent.click(screen.getByText(words));
+      expect(screen.queryByRole('button', { name: 'chat.queue.recall' })).toBeNull();
+      expect(document.querySelector('[data-message-bar]')).toBeNull();
+    });
   });
 
   it('leaves a Turn alone that started before the answer said that the message waits', async () => {

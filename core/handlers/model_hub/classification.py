@@ -552,6 +552,9 @@ def classify_outcome(
             decision = replace(decision, reason="quota_exhausted", cooldown_seconds=300, retry_at=retry_at)
     if not outcome.stream_started:
         return decision
+    if decision.error_code == "engine_withdrawn":
+        # Another engine can serve in a moment. To the caller this is a connection that broke, and Vibey asks again.
+        return replace(decision, error_code="stream_interrupted")
     # Output already reached the caller, so replay is terminal. Retain a
     # fallback-class Source reason for settlement before the terminal response.
     if decision.action == "fallback":

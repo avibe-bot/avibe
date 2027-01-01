@@ -41,7 +41,7 @@
           },
           "config_blocker": {
             "type": "boolean",
-            "description": "The backend's native config cannot be parsed, so Hub mode would fail every launch. Blocks the row's whole consent group; apply refuses it."
+            "description": "The backend's native config cannot be parsed, so Hub mode would fail every launch. Blocks the row's whole consent group; apply refuses it. Never set for a project that does not answer (`silent_projects`)."
           },
           "may_hold_api_key": {
             "type": "boolean",
@@ -49,6 +49,11 @@
           }
         }
       }
+    },
+    "silent_projects": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Names of the projects whose folder does not answer now. Nothing in them is listed or can be imported; everything else can. They are listed again once they answer."
     }
   },
   "examples": [

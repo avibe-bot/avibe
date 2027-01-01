@@ -14,9 +14,9 @@ import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { botsInFixedOrder, type Bot } from '@/lib/bots';
-import { startPendingTopicCreate } from '@/lib/pendingTopicCreate';
+import { seedPendingTopicCarriedDraft, startPendingTopicCreate } from '@/lib/pendingTopicCreate';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
-import { carrySoftKeyboard } from '@/lib/softKeyboard';
+import { abandonCarriedKeyboard, carrySoftKeyboard } from '@/lib/softKeyboard';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 import { NeutralAgentFace } from './NeutralAgentFace';
@@ -51,8 +51,8 @@ export interface NewTopicPickerProps {
 /**
  * What a ＋ opens: with whom. The partners' faces, each at a place that never moves, then a
  * temporary Agent; one tap and he is in the topic. Nothing is preselected or remembered, and
- * nothing is left to choose on the page behind it. Where there is nobody to choose from (only
- * the owner opens topics with partners) the ＋ goes straight to the page.
+ * nothing is left to choose on the page behind it. Where there is nobody to choose from (only who
+ * manages the instance opens topics with partners) the ＋ goes straight to the page.
  */
 export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerProps>(function NewTopicPicker(
   { presentation, offerNewProject = false, onProjectCreated, onLeave, onOpenChange },
@@ -96,21 +96,35 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
       const authorization = authorizeRouteAction();
       if (!authorization) return;
       leavingRef.current = true;
-      // The sheet lets go of focus first, then the keyboard is up within the tap itself: iOS
-      // raises it at no other time, and the chat page's own input is not there yet.
+      // The sheet/popover lets go of focus first, then the shield + carrier takes focus within
+      // the tap itself: iOS raises the keyboard at no other time, and on every device it shields
+      // the old chat and buffers typed text until the new topic's input mounts.
       flushSync(() => setOpen(null));
-      carrySoftKeyboard();
-      onLeave?.();
-      const target = api
-        ? `/chat/${encodeURIComponent(startPendingTopicCreate({
+      const pending = api
+        ? startPendingTopicCreate({
             api,
             partner,
             projectId: project?.id ?? null,
             fallbackError: t('newSession.createFailed'),
             partnerGoneError: t('topics.new.partnerGone'),
-          }).id)}`
+          })
+        : null;
+      const target = pending
+        ? `/chat/${encodeURIComponent(pending.id)}`
         : newTopicPath({ partner, projectId: project?.id ?? null });
-      authorization.runNavigation(() => navigate(target));
+      carrySoftKeyboard({
+        targetKey: pending?.id ?? null,
+        onAbandon: pending
+          ? (text) => seedPendingTopicCarriedDraft(pending.id, text, api)
+          : undefined,
+      });
+      try {
+        onLeave?.();
+        authorization.runNavigation(() => navigate(target));
+      } catch (err) {
+        abandonCarriedKeyboard();
+        throw err;
+      }
     },
     [api, authorizeRouteAction, navigate, onLeave, setOpen, t],
   );

@@ -983,7 +983,7 @@ async def test_concurrent_stop_callers_join_the_same_blocked_scan() -> None:
 @pytest.mark.parametrize(
     ("event_type", "expected"),
     [
-        (QUEUE_UPDATED_EVENT, {RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET}),
+        (QUEUE_UPDATED_EVENT, {RuntimeWorkLane.SESSION_DELIVERIES}),
         (
             RUNS_UPDATED_EVENT,
             {
@@ -1001,7 +1001,6 @@ async def test_concurrent_stop_callers_join_the_same_blocked_scan() -> None:
             {
                 RuntimeWorkLane.TASK_DEFINITIONS,
                 RuntimeWorkLane.WATCH_DEFINITIONS,
-                RuntimeWorkLane.DELEGATION_SAFETY_NET,
             },
         ),
     ],
@@ -1274,11 +1273,9 @@ def test_run_update_hint_and_definition_type_route_only_owed_lanes(monkeypatch) 
     # Definition routing separates task vs watch while failing open on empty payload
     assert set(_lanes_for_definition_event(default_def_lanes, {"definition_type": "watch"})) == {
         RuntimeWorkLane.WATCH_DEFINITIONS,
-        RuntimeWorkLane.DELEGATION_SAFETY_NET,
     }
     assert set(_lanes_for_definition_event(default_def_lanes, {"definition_type": "task"})) == {
         RuntimeWorkLane.TASK_DEFINITIONS,
-        RuntimeWorkLane.DELEGATION_SAFETY_NET,
     }
     assert set(_lanes_for_definition_event(default_def_lanes, {})) == set(default_def_lanes)
 

@@ -94,7 +94,7 @@ def test_every_named_mutation_is_covered():
     # through the real controller, including its closed schema.
     assert set(_ARGV) | {"agent.run", "message.send", "room.react", "room.rewrite", "room.withdraw", "room.strike", "room.line", "inbox.list",
                          "inbox.read", "inbox.wait", "inbox.fetch", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
-                         "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
+                         "mail.propose", "who.label", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
 
 def _spoken_setting(args, response, capsys):

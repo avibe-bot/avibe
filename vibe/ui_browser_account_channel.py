@@ -60,8 +60,17 @@ _FRAME_TIMEOUT = 5
 _CHALLENGE_TTL = 60
 _SILENCE_TIMEOUT = 30
 _BOOTSTRAP_TIMEOUT = 90
-_LINK_ERRORS = {"invalid_assertion", "credential_reused", "credential_retired", "authorization_unavailable"}
+_LINK_ERRORS = {"invalid_assertion", "credential_reused", "credential_retired", "authorization_unavailable", "new_device_waits", "new_device_asks"}
 _INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
+
+
+def _tell_the_owner() -> None:
+    """The controller wrote down that somebody new waits. The open pages, the notice and the mail go out from this process."""
+    from vibe.new_device_notices import notify_committed
+    from vibe.ui_server import _tell_devices_waiting
+
+    _tell_devices_waiting()
+    notify_committed()
 
 
 def _require_browser_stream(registration, generation):
@@ -337,6 +346,9 @@ class _HttpTransport:
                 code = "authorization_unavailable"
             elif error.code in {"invalid_payload", "invalid_frame"}:
                 code = "invalid_frame"
+            elif code == "new_device_asks":
+                _tell_the_owner()
+                code = "new_device_waits"
             try:
                 await self.protected.send({"type": "error", "code": code})
             except (TimeoutError, BrokenResourceError, ClosedResourceError, InvalidBrowserTransport):

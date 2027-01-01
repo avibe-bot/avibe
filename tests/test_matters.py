@@ -152,8 +152,8 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('at_once', [False, True])
-@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', False)])
-async def test_who_wrote_news_or_an_answer_never_asked_for_what_was_named_then(h, letter, asked, at_once):
+@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', True), ('{"answers": 7, "no_reply": true}', False)])
+async def test_who_wrote_news_never_asked_for_what_was_named_then(h, letter, asked, at_once):
     """The first slip of a Session names all it has had in hand for days, whatever letter that Turn began with (2026-12-30)."""
     with h.engine.begin() as conn:
         turn(conn, LEAD, 'first', began=WRITER, letter=letter)
@@ -612,8 +612,6 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     for which, index in zip(closing_slip._NEWEST.values(), ('ix_session_turns_session_created', 'uq_messages_session_context_seq'), strict=True):
         statement, plan = _plan(h, lambda conn: conn.execute(text(which), {'sid': LEAD}).all())
         assert f'{index} (session_id=?' in plan and 'LIMIT' in statement and 'SCAN session_turns' not in plan, plan
-    with h.engine.begin() as conn:
-        turn_speech.set_slip(conn, False)  # With it on nothing is looked up.
     _, plan = _plan(h, lambda conn: closing_slip._writes_slips(conn, LEAD))
     assert 'SEARCH m USING INDEX ix_messages_turn_id' in plan, plan
     _, plan = _plan(h, lambda conn: matters._has_heard(conn, LEAD, DESIGN, '2026-12-29T09:00:00.123+00:00', 'n'))

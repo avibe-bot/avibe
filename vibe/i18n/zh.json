@@ -208,6 +208,13 @@
     "device_target_model": "请为设备指定的伙伴选择模型。",
     "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
   },
+  "newDevice": {
+    "asks": "一台新设备等你确认",
+    "signedIn": "一台新设备登录了",
+    "line": "{device}，{country}，{time}",
+    "linePlain": "{device}，{time}",
+    "unknown": "未知设备"
+  },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
@@ -423,6 +430,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch 生命周期已到期，但后续 Run {run_id} 仍在执行；Watch 已停止，且没有再创建另一个 Run。",
       "jobExitedWithCode": "命令以退出码 {code} 结束。",
       "jobTimedOut": "命令到达超时时间，已被停止。",
+      "jobProcessLimit": "命令同时运行的进程太多，已被停止。",
+      "jobMemoryLimit": "命令占用的内存太多，已被停止。",
+      "jobLimitUnconfirmed": "命令达到资源上限，Avibe 已尝试停止它，但部分进程可能仍在运行。",
       "jobStoppedByVibeStop": "命令已被 `vibe stop` 停止。",
       "jobStoppedAtLifetime": "Watch 到达生命周期上限，命令已被停止。",
       "jobEndedWithoutExitCode": "命令已结束，但没有留下退出码。",
@@ -858,6 +868,7 @@
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
       "bot_voice_invalid": "没有这个声音。",
+      "bot_labels_invalid": "一个标签最多 16 个字，一张名片最多 20 个标签。",
       "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
@@ -960,6 +971,7 @@
     "resultDeliveryFailed": "⚠️ 消息投递失败，内容可能过长或格式不兼容。你可以让我重新发送一次。",
     "fileAttachmentUploadFailedWithLink": "⚠️ {filename} 没能作为微信文件直接发送。你可以通过 Avibe 下载；如提示登录，请先登录：\n{url}",
     "fileAttachmentUploadFailedNoLink": "⚠️ {filename} 没能作为微信文件直接发送。请让我重新发送，或换一个渠道接收这个文件。",
+    "filesNotSent": "文件没发出来：{names}",
     "opencodeQuestionToolDisabled": "OpenCode 发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeQuestionToolDisabledRestored": "恢复中的 OpenCode 会话发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
@@ -1087,6 +1099,7 @@
     "howItWorksFooter": "直接输入消息即可与 {agent} 对话，无需特殊命令！",
     "genericTitle": "信息：{topic}",
     "genericFooter": "该功能即将上线！",
+    "goingOnFromRecord": "{backend} 那边的对话记录没有了，我按这里的聊天记录接着聊，前面的细节可能记不全。",
     "resultDeliveredAsAttachment": "⚠️ 这条消息无法以内联形式发送，所以我已将完整内容作为 `result.md` 发在上方。",
     "generatedImagesFallback": "已生成图片："
   },
@@ -1358,6 +1371,7 @@
       "error": {
         "cannotReadArgsJson": "无法读取 --args-json 文件：{error}",
         "argsJsonObject": "--args-json 必须包含 JSON 对象",
+        "argsJsonObjectWindows": "--args-json 必须包含 JSON 对象。在 Windows 上，shell 可能去掉了引号，请改用 --arg name=value。",
         "argNameValue": "--arg 的值必须使用 name=value 格式",
         "sessionArgumentForbidden": "Computer Use session 已绑定调用方 Avibe Session，不能通过 --args-json 或 --arg 提供。",
         "outputArgumentConflict": "请在 --output 和 --args-json 中的 screenshot_out_file 之间二选一，不能同时提供。",
@@ -1531,10 +1545,10 @@
     "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
-    "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
+    "versionMismatch": "预期安装 {backend} {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
     "installReadbackFailed": "安装程序已结束，但所选 CLI 仍然缺失或无法运行，尚未验证安装成功。请修复后重试。",
     "repairUnavailable": "Avibe 无法安全确定 {backend} 的原安装来源或修复方式。请使用原安装工具重新安装，或选择正确的 CLI 路径；本次未修改任何安装。",
-    "repairPathConflict": "修复环境中仍能找到另一个 OpenCode 命令，本次未开始修复。请移除冲突的 PATH 项，或使用原安装工具重新安装 OpenCode。"
+    "repairPathConflict": "另一个 {backend} 命令或残留文件挡住了这次操作，本次未做任何安装或修复。请移除该文件或对应的 PATH 项后重试，或使用原安装工具重新安装 {backend}。"
   },
   "agentInstall": {
     "installFailed": "无法安装 {backend}。",
@@ -1725,6 +1739,8 @@
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
       "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engine_has_no_room": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
+      "engine_missing_long": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
@@ -1766,7 +1782,7 @@
   },
   "remote_access": {
     "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
-    "browser_extension_device_name": "浏览器扩展",
+    "browser_extension_device_name": "浏览器插件",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },
@@ -2256,6 +2272,7 @@
     "error": {
       "refusal": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
       "safety": "模型出于安全原因停止了这次回复。",
+      "safetyForSender": "模型出于安全原因停止了这次回答。可以再发一条让它继续，或者交给另一个模型。",
       "emptyResponse": "模型返回了空回复。请重试，或换一种说法。",
       "interrupted": "{backend} 的运行在完成前被中断。",
       "contextExhausted": "这个对话对现在的模型来说太长了，整理过也放不下。换一个上下文更大的模型，就能接着聊。",

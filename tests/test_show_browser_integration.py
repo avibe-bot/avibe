@@ -587,6 +587,101 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         "workspace": str(limited_dir),
     }
 
+    # 14. Page whose api/ handler persists JSON under workspace-root data/ without
+    # reloading open tabs or losing half-typed form input, while src/ edits still update
+    # and direct HTTP access to data/ (private and shared) returns 404.
+    data_dir, _ = record("api_data_save", "sesdat14")
+    (data_dir / "api").mkdir(exist_ok=True)
+    (data_dir / "public/data").mkdir(parents=True, exist_ok=True)
+    (data_dir / "public/data/pub.json").write_text(json.dumps({"public": "pub-data-ok"}), encoding="utf-8")
+    (data_dir / "src/data").mkdir(parents=True, exist_ok=True)
+    (data_dir / "src/data/label.ts").write_text('export const title = "Data Save v1"\n', encoding="utf-8")
+    if os.name != "nt":
+        (data_dir / "public/leak-data.json").symlink_to("../data/notes.json")
+    (data_dir / "api/notes.ts").write_text(
+        textwrap.dedent(
+            """\
+            import { mkdir, readFile, writeFile } from "node:fs/promises"
+            import { join } from "node:path"
+
+            export async function GET(_request: Request, context: { session: { workspace: string } }) {
+              const file = join(context.session.workspace, "data", "notes.json")
+              try {
+                return new Response(await readFile(file, "utf8"), {
+                  headers: { "content-type": "application/json", "cache-control": "no-store" }
+                })
+              } catch {
+                return Response.json({ items: [] }, { headers: { "cache-control": "no-store" } })
+              }
+            }
+
+            export async function POST(request: Request, context: { session: { workspace: string } }) {
+              const dir = join(context.session.workspace, "data")
+              await mkdir(dir, { recursive: true })
+              const file = join(dir, "notes.json")
+              let items: string[] = []
+              try {
+                items = (JSON.parse(await readFile(file, "utf8")) as { items?: string[] }).items ?? []
+              } catch {}
+              const body = (await request.json()) as { item?: string }
+              if (typeof body.item === "string" && body.item.trim()) items.push(body.item.trim())
+              await writeFile(file, JSON.stringify({ items }), "utf8")
+              return Response.json({ items }, { headers: { "cache-control": "no-store" } })
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "src/pages/index.tsx").write_text(
+        textwrap.dedent(
+            """\
+            import { useEffect, useState } from "react"
+
+            export default function DataSavePage() {
+              const [draft, setDraft] = useState("")
+              const [items, setItems] = useState<string[]>([])
+
+              async function load() {
+                const res = await fetch("./api/notes")
+                const data = (await res.json()) as { items: string[] }
+                setItems(data.items)
+              }
+
+              useEffect(() => { void load() }, [])
+
+              async function save(item: string) {
+                await fetch("./api/notes", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ item })
+                })
+                await load()
+              }
+
+              return (
+                <main>
+                  <h1 id="data-heading">Data Save v1</h1>
+                  <input
+                    id="draft-input"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="Half-typed draft"
+                  />
+                  <button id="save-btn" type="button" onClick={() => void save("saved-from-page")}>
+                    Save
+                  </button>
+                  <button id="refresh-btn" type="button" onClick={() => void load()}>
+                    Refresh
+                  </button>
+                  <p id="saved-items">{items.join(",")}</p>
+                </main>
+              )
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+
     return pages
 
 

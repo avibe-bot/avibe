@@ -53,8 +53,10 @@ def _lines(book, bot):
             backend_origin="", local_instance_id=bot, kind="notice").order_by(c.c.due_at))]
 
 
-def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+def test_only_who_manages_the_instance_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
+    # Viewer and delegated remote owner stay 403; a Member on an organization Avibe reaches the
+    # organization not_offered guard (matching the owner on an organization Avibe).
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
         for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local",
                      "/api/mail/strangers", "/api/mail/strangers/stranger?id=local"):
@@ -62,6 +64,14 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
+    member = management_http("member")
+    for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local",
+                 "/api/mail/strangers", "/api/mail/strangers/stranger?id=local"):
+        assert member("GET", path).get_json().get("available") is not True, path
+    assert member("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 409
+    for verb in VERBS:
+        # POST /api/mail/friends/own stays Owner-only (OWNER_ONLY); other friend verbs reach not_offered (409).
+        assert member("POST", ROOT + "/" + verb, payload={}).status_code == (403 if verb == "own" else 409)
     stopped(get_cached_sqlite_engine(), "letters.preview")
     client = ui_server.app.test_client()
     headers = csrf_headers(client)
@@ -167,7 +177,10 @@ def test_his_yes_to_a_proposal_adds_at_once_tells_the_partner_and_nobody_there(h
                                        RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_FILES_DOWN,
                                        RuntimeWorkLane.MAIL_SENDING}
     assert can_receive_workbench_event(instance_owner_context(), topic)
+    assert can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member", subject="member-1", instance_access_source="email"), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
+    assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="viewer", subject="viewer-1", instance_access_source="email"), topic)
+    assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="owner", subject="support-1", instance_access_source="organization_group"), topic)
 
 
 def test_taken_out_and_added_again_it_has_his_name_and_remark(homes):
@@ -337,10 +350,11 @@ def test_count_and_used_are_two_bounded_indexed_reads_not_one_per_name(homes):
         friend, = _api(homes, "Two")["friends"]
     finally:
         event.remove(engine, "before_cursor_execute", capture)
-    history, = [plan for plan in plans if any("mail_letters" in step for step in plan)]
-    # Only the letters of this pairing, whichever side of the join SQLite starts from.
+    late, history = [plan for plan in plans if any("mail_letters" in step for step in plan)]
+    # Only open receipts for late counts, and only the letters of this pairing for history.
+    assert all(any(f"SEARCH {table}" in s for s in late) for table in ("mail_outbox", "mail_letters"))
     assert all(any(f"SEARCH {table}" in s for s in history) for table in ("mail_letters", "mail_peer_refs", "mail_outbox"))
-    assert not any("SCAN mail_" in s for s in history)
+    assert not any("SCAN mail_" in s for s in late + history)
     assert friend["with"] == [dict(bot="bob", name="bob", letters=2, last=friend["last"])] and friend["last"]
 
 
@@ -606,3 +620,129 @@ def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
     before = homes.relay.calls.copy()
     assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "no_own_mailbox"}
     assert homes.relay.calls == before
+
+
+def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monkeypatch):
+    from datetime import timedelta
+    from core import mail, mail_friend_settings
+    from core.mail import Address
+    from core.mail_exchange import Outcome
+
+    monkeypatch.setattr(mail, "PAIR_HOURLY", 50)
+    monkeypatch.setattr(mail, "SENDER_HOURLY", 50)
+
+    homes.start()
+    engine = homes.services["One"].engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(name="bob"))
+    _api(homes, "One", "add", address="carol@two")
+
+    def dealing(address="bob@two", bot="alice"):
+        card = next(each for each in _api(homes, "One")["friends"] if each["address"] == address)
+        return next(each for each in card["with"] if each["bot"] == bot)
+
+    # 1. Accepted on avibe.bot (other computer off): not late at 9m, late at 10m, gone once taken,
+    #    and receipt confirmation announces mail.friends.updated so an open card clears immediately.
+    events = []
+    monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(1))
+    first = homes.send("bob")
+    homes.relay.advance(9 * 60)
+    assert "late" not in dealing()
+    homes.relay.advance(60)
+    assert dealing()["late"] == 1
+    events.clear()
+    homes.tick("Two"), homes.tick("One")
+    assert homes.outcome("One", first.letter_id) == "taken"
+    assert events
+    assert "late" not in dealing()
+
+    # 2. All other receipt states, clock threshold, and contact/partner isolation.
+    # Send every letter before rewriting receipts so later sends never drain earlier "waiting" rows back to "accepted".
+    def send_accepted(to="bob", by="alice"):
+        homes.relay.advance(2)
+        sent = homes.use("One").send("ses_" + by, Address(to, "two"), "subject", "private message")
+        assert sent.outcome == Outcome.ACCEPTED and sent.letter_id
+        return sent.letter_id
+
+    def set_receipt(letter_id, **values):
+        with engine.begin() as conn:
+            conn.execute(models.mail_outbox.update().filter_by(letter_id=letter_id).values(**values))
+
+    late_waiting = send_accepted("bob")
+    late_files = send_accepted("bob")
+    late_held = send_accepted("bob")
+    other_road_waiting = send_accepted("bob")
+    pure_stranger_waiting = send_accepted("bob")
+    fresh_waiting = send_accepted("bob")
+    fresh_files = send_accepted("bob")
+    asks_state = send_accepted("bob")
+    asks_reason = send_accepted("bob")
+    uncertain = send_accepted("bob")
+    failed_refused = send_accepted("bob")
+    failed_taken_back = send_accepted("bob")
+    other_road_accepted = send_accepted("bob")
+    expired_accepted = send_accepted("bob")
+    to_carol = send_accepted("carol")
+    from_bob = send_accepted("bob", by="bob")
+
+    now = homes.relay.now
+    late_at = (now - mail_friend_settings.LATE_AFTER - timedelta(minutes=1)).isoformat()
+    fresh_at = (now - mail_friend_settings.LATE_AFTER + timedelta(minutes=1)).isoformat()
+    expired_at = (now - timedelta(days=14, minutes=1)).isoformat()
+
+    # Counted on bob@two for alice: late waiting, late files, late held, and late waiting on other_road (4 total).
+    set_receipt(late_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(late_files, state="files", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(late_held, state="held", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(other_road_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None, stranger=True)
+    # Not counted: pure stranger waiting (stranger=True and NOT in_his_threads).
+    set_receipt(pure_stranger_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None, stranger=True)
+    with engine.begin() as conn:
+        row_id = conn.scalar(select(models.mail_outbox.c.row_id).filter_by(letter_id=pure_stranger_waiting))
+        conn.execute(models.mail_peer_refs.delete().filter_by(row_id=row_id))
+    # Not counted: fresh waiting & fresh files (< 10m).
+    set_receipt(fresh_waiting, state="waiting", queued_at=fresh_at, waiting_since=fresh_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(fresh_files, state="files", queued_at=fresh_at, waiting_since=fresh_at, attempted_at=None, accepted_at=None, reason=None)
+    # Not counted: waits for user press on Send (state="asks" or reason="asks_*").
+    set_receipt(asks_state, state="asks", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="asks_stranger")
+    set_receipt(asks_reason, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="asks_stranger")
+    # Not counted: tried and got no answer (uncertain — may already have arrived).
+    set_receipt(uncertain, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=late_at, accepted_at=None, reason=None)
+    # Not counted: ended (refused, taken_back).
+    set_receipt(failed_refused, state="failed", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="refused")
+    set_receipt(failed_taken_back, state="failed", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="taken_back")
+    # Not counted: stranger receipt accepted on relay (even when in_his_threads, arrival is never told) and expired accepted (>= 14d).
+    set_receipt(other_road_accepted, state="accepted", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=late_at, stranger=True)
+    set_receipt(expired_accepted, state="accepted", queued_at=expired_at, waiting_since=expired_at, attempted_at=None, accepted_at=expired_at, stranger=None)
+    # Another contact on the same Avibe (carol@two): must not leak onto bob@two.
+    set_receipt(to_carol, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    # Another local partner (bob) writing to bob@two: counted on bob's row alone.
+    set_receipt(from_bob, state="accepted", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=late_at, stranger=None)
+
+    assert dealing("bob@two", "alice")["late"] == 4
+    assert dealing("bob@two", "bob")["late"] == 1
+    assert dealing("carol@two", "alice")["late"] == 1
+
+    # Once a tried letter is confirmed accepted by avibe.bot (and >10m old), it counts as late.
+    homes.store("One").finish(uncertain)
+    assert dealing("bob@two", "alice")["late"] == 5
+
+    # 3. Query plan reads open receipts via outbox state/accepted indexes, never scanning mail_letters.
+    book = Friends(homes.store("One"))
+    with engine.connect() as conn:
+        compiled = mail_friend_settings._late_query(book, ["Two"], mail._now()).compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True})
+        plan = "\n".join(str(row[-1]) for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {compiled}").all())
+    assert "SEARCH mail_outbox USING INDEX" in plan
+    assert "SCAN mail_outbox" not in plan
+    assert "SCAN mail_letters" not in plan
+
+    # 4. Legacy pre-12-24 friendships sum late counts cleanly and omit zero.
+    summed = mail_friend_settings._whoever({
+        ("Two", "bob"): [dict(bot="alice", name="Alice", letters=2, last="2026-12-31T10:00:00+00:00", late=1),
+                         dict(bot="bob", name="Bob", letters=1, last="2026-12-31T09:00:00+00:00")],
+        ("Two", "carol"): [dict(bot="alice", name="Alice", letters=3, last="2026-12-31T11:00:00+00:00", late=2)],
+    }, "Two")
+    assert summed == [
+        dict(bot="alice", name="Alice", letters=5, last="2026-12-31T11:00:00+00:00", late=3),
+        dict(bot="bob", name="Bob", letters=1, last="2026-12-31T09:00:00+00:00"),
+    ]

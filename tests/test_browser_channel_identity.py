@@ -60,7 +60,7 @@ from tests.device_channel_fixture import accept_instance_account
 from tests.test_system_secrets import custody as system_custody  # noqa: F401 -- offline system envelopes
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import browser_channel_custody as custody
-from vibe import browser_channel_identity as identity, remote_access
+from vibe import account_session_revoke, browser_channel_identity as identity, remote_access
 from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
 from vibe import browser_publication_recovery as publication_recovery
 from vibe.browser_account_authority import check_browser_account
@@ -2197,6 +2197,10 @@ def _account_socket(link_assertion, monkeypatch, *, persisted):
     monkeypatch.setattr(devices, "live_owner", lambda _: {"id": cloud.instance_id, "owner_subject": "owner"})
     # App lifecycle callbacks can enqueue status reporting through a separate transport.
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
+    # So does the mail about the extension's first coming, which the app's own worker sends when it gets to it.
+    post_once = account_session_revoke.post_once
+    monkeypatch.setattr(account_session_revoke, "post_once", lambda credentials, suffix, *rest:
+                        (204, None) if suffix == "/new-device" else post_once(credentials, suffix, *rest))
     ensure_sqlite_state()
     state = SimpleNamespace(
         outcome=None, calls=[], authorization_reads=0, refresh_gate=None, refresh_started=threading.Event(),
@@ -3664,7 +3668,7 @@ def test_local_handover_cannot_target_another_accounts_browser_on_personal_insta
 
 @pytest.mark.parametrize("can_read", [True, False], ids=["readable", "private"])
 def test_organization_handover_matches_running_account_and_projects_only_readable_title(
-    account_socket, tmp_path, can_read,
+    account_socket, tmp_project_folder, can_read,
 ):
     state = account_socket
     state.instance_role = "viewer"
@@ -3674,7 +3678,7 @@ def test_organization_handover_matches_running_account_and_projects_only_readabl
     title = "Synthetic browser chat"
     with settings_writer() as db:
         # An unscoped session on an organization instance is owner-only.
-        scope_id = projects_service.create_project(db, str(tmp_path))["scope_id"] if can_read else None
+        scope_id = projects_service.create_project(db, str(tmp_project_folder))["scope_id"] if can_read else None
         _create_session(db, caller.session_id, title=title, scope_id=scope_id)
     credential = _encoded(bytes(range(32)))
     with _connect_http(state) as stream:
@@ -4948,7 +4952,7 @@ def _recover(peer, **identifier):
 
 
 @pytest.mark.parametrize("mode", ["lost", "rerun", "waiting"])
-def test_handover_survives_replacement_of_the_controller_process(saved_socket, monkeypatch, tmp_path, mode):
+def test_handover_survives_replacement_of_the_controller_process(saved_socket, monkeypatch, tmp_path, tmp_project_folder, mode):
     from tests.browser_recovery_process import RestartableBrowserController
     from vibe import browser_channel_setting as setting
 
@@ -4968,7 +4972,7 @@ def test_handover_survives_replacement_of_the_controller_process(saved_socket, m
     assert opened.id == device_channel_release.browser_account_loaded_generation()
     accept_instance_account(state.claims["instance_id"], state.claims["sub"], "member", kind="organization")
     with settings_writer() as db:
-        project = projects_service.create_project(db, os.environ["AVIBE_HOME"])
+        project = projects_service.create_project(db, str(tmp_project_folder))
         _create_session(db, caller.session_id, scope_id=project["scope_id"])
         backend = "vibey" if mode == "rerun" else "codex"
         db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(agent_backend=backend))

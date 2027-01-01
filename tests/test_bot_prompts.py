@@ -136,7 +136,7 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
     assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 1
-    assert "vibe who --all" in examples and "vibe who set '<line>'" in examples
+    assert "vibe who --all" in examples and not any("who set" in example for example in examples)
     parser = cli.build_parser()
     for example in examples:
         argv = _argv(example)[1:]
@@ -168,7 +168,7 @@ def test_roster_prompt_matches_plan_drafts_and_teaches_one_reporting_mechanism()
     prompt = (root / "core/prompts/harness-agents.md").read_text()
     assert prompt == roster + "\n\n" + mentions + "\n"
     assert "--callback" not in prompt and "--no-callback" not in prompt
-    assert "read receipt" not in prompt and "--no-reply" in prompt
+    assert "read receipt" not in prompt and "--ask" in prompt
 
 
 @pytest.mark.parametrize("source,heading", [
@@ -231,8 +231,7 @@ def test_every_bot_keeps_the_record_based_memory_and_agreement_rules_once(bot):
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
-    """Owner-approved wording (2026-12-25): self-contained briefs, 24/7 async delivery without artificial holding,
-    and restraint on unprompted messages."""
+    """Owner-approved wording (2026-12-25): self-contained briefs and 24/7 async delivery without artificial holding."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
@@ -241,8 +240,7 @@ def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
         "When the user writes while you are working, prioritize answering them."
         " Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control"
         " interruption. Move work forward and deliver updates or questions as soon as they are ready, day or"
-        ' night—never hold them back for "office hours" or guess when the user is awake. When reaching out'
-        " unprompted, share only what genuinely merits their attention—not routine progress.",
+        ' night—never hold them back for "office hours" or guess when the user is awake.',
     ):
         assert bot_text.count(line) == 1 and line in shared
     if bot is _MAIN:
@@ -258,10 +256,10 @@ def test_every_bot_always_passes_a_model_and_effort(bot):
     assert "`delegate-work` helps; user preference comes first" in shared
 
 
-def test_a_bot_reads_of_no_reply_once():
+def test_a_bot_reads_once_how_to_ask():
     """The Bot section does not repeat what the roster says of it."""
     text = "".join(_blocks(enabled_agents=_ROSTER, bot=_CSO).values())
-    assert text.count("`--no-reply`") == 1 and "read receipt" not in text
+    assert text.count("`--ask`") == 1 and "--no-reply" not in text and "read receipt" not in text
 
 
 def test_bots_get_no_messaging_guidance_in_their_system_prompt():

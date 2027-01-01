@@ -616,7 +616,11 @@ export type MigrationItem = {
   may_hold_api_key?: boolean;
 };
 
-export type MigrationScan = { items: MigrationItem[] };
+export type MigrationScan = {
+  items: MigrationItem[];
+  /** Names of projects whose folder did not answer this scan. Other rows can still be imported. */
+  silent_projects?: string[];
+};
 
 // ── resolution-event.schema.json ────────────────────────────────────────
 export type ResolutionEventKind =
@@ -918,6 +922,8 @@ export type RuntimeManifest = {
   assets: RuntimeManifestAsset[];
 };
 
+export type RuntimeDownloadFailureCause = 'offline' | 'disk_full' | 'other';
+
 export type RuntimeDownloadProgress = {
   downloaded_bytes: number;
   total_bytes?: number;
@@ -940,6 +946,7 @@ export type RuntimeDependency = {
     last_check?: string | null;
     error_key?: 'settings.models.install.fail.detail' | null;
     error_reason?: string | null;
+    download_failure_cause?: RuntimeDownloadFailureCause | null;
     download_progress?: RuntimeDownloadProgress | null;
   };
 };
@@ -1745,4 +1752,8 @@ export type CustomModelCreate = {
 export type MigrationApplyResult = {
   applied: number;
   sources: Source[];
+  /** Projects this import left out because their folder did not answer. */
+  silent_projects?: string[];
+  /** True when API-key cleanup was requested and a shell startup line stayed in place for a silent project. */
+  shell_kept?: boolean;
 };

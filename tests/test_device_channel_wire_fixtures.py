@@ -39,6 +39,7 @@ from core import device_channel_release, inbox_events, web_push
 from core.handlers import device_health_service, device_health_transaction, device_schedule, devices
 from storage import (
     device_push_registry as pushes,
+    known_devices,
     mobile_read_proof,
     mobile_store,
     project_access_service,
@@ -233,6 +234,9 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
     with monkeypatch.context() as patch:
         enable_channel(patch)
         _deterministic_secrets(patch)
+        # What a remembered device draws is on no wire: its own source, so that it moves none of the values below.
+        patch.setattr(known_devices, "secrets", SimpleNamespace(token_hex=lambda n: os.urandom(n).hex(),
+                                                                token_urlsafe=lambda n: os.urandom(n).hex()))
         patch.setattr(inbox_events, "is_controller_process", lambda: True)
 
         # Pin wall clock and monotonic elapsed checks so every timestamp and lease is deterministic.

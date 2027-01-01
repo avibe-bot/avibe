@@ -393,8 +393,9 @@ asset-complete publication gates remain mandatory.
   stays on screen until the next check, a newer announced offer, a channel
   change, or a version change, and Update installs exactly the version shown.
 - The marker also silences the desktop app: its automatic checks (the startup
-  check and the auto-update tick) skip a silent release, so they neither offer
-  nor install it, while still finding any newer announced release. An explicit
+  check, the auto-update tick, and the hourly look while automatic updates are
+  off, which only offers) skip a silent release, so they neither offer nor
+  install it, while still finding any newer announced release. An explicit
   check, a channel switch, or a remote check still finds and offers it, and a
   remote install request that names it installs it. The shell reads the
   marker from the mirror index's `update_notification` field, or from the
@@ -794,6 +795,19 @@ upload never completed. Formatting the outer file does not change the signed pay
 
 For a new promotion set `rehearsals[asset_release_tag]` to `{"run": <id>, "attempt": <n>}`.
 The read-only preflight checks the hosted attempt and the original report, not the PR body.
+
+A withdrawal needs a second release in the list to go back to. List that one from the start, else a bad engine can
+neither be withdrawn nor unlisted before another one has been qualified. An older engine lacks what the newest Avibe's
+own tests ask for, so it cannot pass a rehearsal again; name the stable Avibe that ships it instead:
+`rehearsals[asset_release_tag]` is `{"shipped_in": "3.2.14"}`. The preflight reads the engine from that release's
+published wheel, compares every byte, and accepts it only beside a newer release for the same Avibe versions, or as the
+target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
+they may, so nobody moves to the older one by himself.
+
+One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
+the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
+therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.
+
 There is one reviewed producer revision at a time: commit the workflow, its tools and
 candidate record first; pin that revision in the later caller and its CI data checkout.
 The validator computes the expected digest from the pinned Git blobs (including the

@@ -975,7 +975,7 @@ def _send_now(args, caller_env) -> str:
     import shlex
 
     given = vars(args).get
-    words = ["vibe", "send", old_address(args, caller_env), *(("--when", "next") if given("queue") else ()), *(("--no-reply",) if given("no_reply") else ())]
+    words = ["vibe", "send", old_address(args, caller_env), *(("--when", "next") if given("queue") else ()), *(() if given("no_reply") else ("--ask",))]
     path = given("message_file")
     if path and path not in ("-", "/dev/stdin"):
         return f"`{shlex.join([*words, '--text-file', path])}`"
@@ -1380,8 +1380,6 @@ def _enqueue_agent_run(
                 }
             ),
         }
-        if line := getattr(request, 'message_when', None):
-            (payload if sending else payload['run'])['when'] = line
         if older := waiting(request.metadata.get('message_number')):
             (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields)

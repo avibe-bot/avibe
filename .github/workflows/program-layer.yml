@@ -1,0 +1,186 @@
+# One green commit of master becomes one signed program layer: docs/plans/program-layer.md.
+# Without a root key in desktop/program-layer/roots.json every run ends at `admit`.
+name: program-layer
+
+on:
+  workflow_run:
+    workflows: [lint]
+    types: [completed]
+    branches: [master]
+  push:
+    branches: [master]
+    paths: [desktop/program-layer/keys.json]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: stop offers nothing more, withdraw also takes a layer back from every Mac, resume begins again, rehearse signs layers and publishes none
+        type: choice
+        options: [stop, withdraw, resume, rehearse]
+        required: true
+      layer:
+        description: The layer to withdraw, as in 7301-0123456789ab
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer green commit replaces one that waits. A person's word waits for nothing.
+  group: program-layer-${{ github.event_name == 'workflow_run' && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    if: >-
+      github.repository == 'avibe-bot/avibe' && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'master' &&
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {actions: read, checks: read, contents: read, issues: read, pull-requests: read}
+    outputs:
+      name: ${{ steps.admit.outputs.name }}
+      base_tag: ${{ steps.admit.outputs.base_tag }}
+      # By its ID: a job that runs again finds what an earlier attempt made.
+      parts: ${{ steps.parts.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', fetch-depth: 0, persist-credentials: false}
+      - id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 -I scripts/program_layer.py admit --sha "$SOURCE_SHA" --plan "$RUNNER_TEMP/plan.json"
+      - name: Fetch the wheel this commit's full run tested and the released one
+        if: steps.admit.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/parts"
+          cp "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/parts/"
+          python3 -I scripts/program_layer.py fetch --plan "$RUNNER_TEMP/plan.json" --output "$RUNNER_TEMP/parts"
+      - id: parts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.admit.outputs.name != ''
+        with:
+          name: program-layer-parts-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts
+          if-no-files-found: error
+          retention-days: 3
+
+  check:
+    needs: admit
+    if: needs.admit.outputs.name != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.assemble.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: '3.12'}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with: {version: '0.13.7', enable-cache: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with: {artifact-ids: '${{ needs.admit.outputs.parts }}', merge-multiple: true, path: '${{ runner.temp }}/parts'}
+      - id: assemble
+        run: |
+          parts="$RUNNER_TEMP/parts"
+          python -I scripts/program_layer.py assemble --plan "$parts/plan.json" \
+            --wheel "$parts/wheel/"*.whl --base-wheel "$parts/base/"*.whl --output "$RUNNER_TEMP/layer.zip"
+      - name: A disk that can clone a file, as a Mac's can
+        run: |
+          sudo apt-get -qq install -y btrfs-progs >/dev/null
+          truncate -s 48G "$RUNNER_TEMP/disk.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
+          mkdir "$RUNNER_TEMP/disk"
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" "$RUNNER_TEMP/disk"
+          sudo chown "$USER" "$RUNNER_TEMP/disk"
+      - name: Lie the layer over the released app, use it, and go back
+        env:
+          BASE_TAG: ${{ needs.admit.outputs.base_tag }}
+        run: |
+          parts="$RUNNER_TEMP/parts"
+          mkdir "$RUNNER_TEMP/sealed"
+          git archive "$BASE_TAG" desktop/program-layer | tar -x -C "$RUNNER_TEMP/sealed"
+          python -I scripts/program_layer_check.py --plan "$parts/plan.json" --layer "$RUNNER_TEMP/layer.zip" \
+            --base-wheel "$parts/base/"*.whl --sealed-loader "$RUNNER_TEMP/sealed/desktop/program-layer" --work "$RUNNER_TEMP/disk/check"
+
+  sign:
+    needs: [admit, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: program-layer-signer
+    outputs:
+      signed: ${{ steps.signed.outputs.artifact-id }}
+    permissions: {actions: read, checks: read, contents: read, issues: read, pull-requests: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with: {artifact-ids: '${{ needs.admit.outputs.parts }}', merge-multiple: true, path: '${{ runner.temp }}/parts'}
+      - run: python -I scripts/ci_avault_verifier.py --output-dir "$RUNNER_TEMP/avault" > "$RUNNER_TEMP/verifier"
+      - name: Admit it again, compare it with Git, and sign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKED: ${{ needs.check.outputs.sha256 }}
+          PROGRAM_LAYER_SIGNING_BUNDLE: ${{ secrets.PROGRAM_LAYER_SIGNING_BUNDLE }}
+        run: |
+          parts="$RUNNER_TEMP/parts"
+          python -I scripts/program_layer.py sign --plan "$parts/plan.json" --wheel "$parts/wheel/"*.whl \
+            --base-wheel "$parts/base/"*.whl --checked "$CHECKED" \
+            --avault "$(cat "$RUNNER_TEMP/verifier")" --output "$RUNNER_TEMP/signed"
+      - id: signed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: 'program-layer-signed-${{ github.run_attempt }}', path: '${{ runner.temp }}/signed', if-no-files-found: error, retention-days: 14}
+
+  control:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: program-layer-signer
+    outputs:
+      signed: ${{ steps.signed.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - run: python3 -I scripts/ci_avault_verifier.py --output-dir "$RUNNER_TEMP/avault" > "$RUNNER_TEMP/verifier"
+      - name: Sign a person's word
+        env:
+          ACTION: ${{ inputs.action }}
+          LAYER: ${{ inputs.layer }}
+          PROGRAM_LAYER_SIGNING_BUNDLE: ${{ secrets.PROGRAM_LAYER_SIGNING_BUNDLE }}
+        run: |
+          python3 -I scripts/program_layer.py control --action "$ACTION" --name "$LAYER" \
+            --avault "$(cat "$RUNNER_TEMP/verifier")" --output "$RUNNER_TEMP/signed"
+      - id: signed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: 'program-layer-signed-${{ github.run_attempt }}', path: '${{ runner.temp }}/signed', if-no-files-found: error, retention-days: 14}
+
+  publish:
+    needs: [sign, control]
+    # A push changed the root's word alone: there is nothing newly signed to fetch, only keys.json to write.
+    if: >-
+      !cancelled() && github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master' &&
+      (needs.sign.result == 'success' || needs.control.result == 'success' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-mirror
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: github.event_name != 'push'
+        with: {artifact-ids: '${{ needs.sign.outputs.signed || needs.control.outputs.signed }}', merge-multiple: true, path: '${{ runner.temp }}/signed'}
+      - name: Write what was signed, and read it back as a Mac does
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: python3 -I scripts/program_layer.py publish --signed "$RUNNER_TEMP/signed"

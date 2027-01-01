@@ -1,0 +1,178 @@
+"""One copy of the database a day, made while Avibe runs, and one right before the program changes.
+
+A program layer (docs/plans/program-layer.md) is installed only over a day's
+copy. The copy is a clone of the file system, beside the database: 27 GB take
+under a second and, at first, no space, and the live database keeps working. It
+is a way back from a bad program, not from a broken disk. Where the file system
+cannot clone there is no copy, and so no layer; an ordinary app update is
+unaffected.
+
+`restore_sqlite_backup` and the migration backups are separate: nothing here
+restores anything, and pruning those does not touch these.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import date, datetime
+from pathlib import Path
+
+from config import paths
+from storage.backups import _clone_file
+from storage.lock import MigrationFileLock
+from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
+
+logger = logging.getLogger(__name__)
+
+KEEP_DAYS = 2
+_LOCK_SECONDS = 60.0
+#: Clones of the last program changes, beside the daily ones.
+KEEP_CHANGES = 2
+#: A clone keeps every block the live file changes since: about 3.5 GB a day on
+#: a database of 27 GB, and all of it when the database is rewritten whole.
+#: Below this much free space the oldest go first, down to the newest.
+KEEP_FREE_BYTES = 20 * 1024 * 1024 * 1024
+#: Below this not even the newest is kept and none is made: the disk is worth more to the live database.
+MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+_NOT_BACKED_UP = "com.apple.metadata:com_apple_backup_excludeItem"
+_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(\d{6})-before-[0-9a-z-]+)?\.sqlite")
+
+
+class DailyBackupError(RuntimeError):
+    """No copy could be made; the message says why."""
+
+
+def daily_backup_dir() -> Path:
+    return paths.get_state_backups_dir() / "daily"
+
+
+def _keep_out_of_time_machine(directory: Path) -> None:
+    """Mark the directory as macOS marks one a person excludes.
+
+    A clone takes no space here, but to a backup it is a new file of the
+    database's whole size, once a day and at every change of program. The live
+    database is backed up as before.
+    """
+
+    if sys.platform != "darwin":
+        return
+    import ctypes
+    import plistlib
+
+    value = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+    setxattr = ctypes.CDLL(None, use_errno=True).setxattr
+    setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    if setxattr(os.fsencode(directory), _NOT_BACKED_UP.encode(), value, len(value), 0, 0) != 0:
+        logger.warning("Time Machine may back up the database copies: %s", os.strerror(ctypes.get_errno()))
+
+
+def _copies(directory: Path) -> list[tuple[tuple[str, str], bool, Path]]:
+    """Every copy, oldest first. A day's own copy comes before the changes of that day."""
+
+    found = []
+    for path in directory.iterdir() if directory.is_dir() else ():
+        match = _NAME_RE.fullmatch(path.name)
+        if match and not path.is_symlink():
+            found.append(((match[1], match[2] or ""), match[2] is None, path))
+    return sorted(found)
+
+
+def has_copy_of(day: date) -> bool:
+    return (daily_backup_dir() / f"{day.isoformat()}.sqlite").is_file()
+
+
+def clone_live_database(source: Path, target: Path) -> None:
+    """Clone a database other connections are using, as of one committed moment.
+
+    A linked database has its WAL beside the file itself, not beside the link.
+    The write transaction keeps every other writer out, so the WAL can only be
+    copied back into the database meanwhile, never reset. The database is cloned
+    first and its WAL second: whatever a checkpoint moved in between is in both.
+    Opening the clone replays its WAL, as after a crash. The binding refuses a
+    database that was exchanged for another one meanwhile.
+    """
+    staged = target.with_name(f".{target.name}.partial")
+    wal = Path(f"{staged}-wal")
+    for path in (staged, wal, Path(f"{staged}-shm")):
+        path.unlink(missing_ok=True)
+    try:
+        binding = RegistryBinding(source)
+        with closing(binding.open_writer(sqlite3.connect, timeout=10, isolation_level=None)) as live:
+            live.execute("BEGIN IMMEDIATE")
+            try:
+                binding.check()
+                _clone_file(binding.path, staged)
+                if (written := Path(f"{binding.path}-wal")).exists():
+                    _clone_file(written, wal)
+            finally:
+                live.execute("ROLLBACK")
+        with closing(sqlite3.connect(staged)) as copy:
+            copy.execute("PRAGMA journal_mode = DELETE")
+            copy.execute("SELECT version_num FROM alembic_version").fetchone()
+        staged.replace(target)
+    except (OSError, sqlite3.Error, IncompatibleDatabaseRevisionError) as exc:
+        raise DailyBackupError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        for path in (staged, wal, Path(f"{staged}-shm"), Path(f"{staged}-journal")):
+            path.unlink(missing_ok=True)
+
+
+def make_copy(*, before: str | None = None, now: datetime | None = None, source: Path | None = None) -> Path:
+    """Make today's copy, or one more named after the program about to start. Then drop what is no longer kept."""
+
+    now = now or datetime.now()
+    directory = daily_backup_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    name = now.date().isoformat() + (f"-{now:%H%M%S}-before-{before}" if before else "")
+    target = directory / f"{name}.sqlite"
+    if sys.platform == "win32":
+        raise DailyBackupError("this file system cannot clone")
+    _keep_out_of_time_machine(directory)
+    # The service's daily copy and a change of program can want the same one at the same moment.
+    with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+        for left in directory.glob(".*.partial*"):
+            left.unlink(missing_ok=True)  # Of a copy that was cut off: it holds the blocks of a whole database.
+        if not target.exists():
+            prune()
+            if not has_room():
+                raise DailyBackupError(f"less than {MIN_FREE_BYTES >> 30} GB of the disk are free")
+            clone_live_database(source or paths.get_sqlite_state_path(), target)
+        prune(protect=target)
+    return target
+
+
+def has_room() -> bool:
+    """Whether a copy may be made now, and so whether the program may change."""
+
+    return shutil.disk_usage(paths.get_state_backups_dir().parent).free >= MIN_FREE_BYTES
+
+
+def keep_room() -> None:
+    """Give space back before the disk is full. Asked every minute, and nearly free while there is room."""
+
+    directory = daily_backup_dir()
+    if directory.is_dir() and shutil.disk_usage(directory).free < KEEP_FREE_BYTES:
+        with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+            prune()
+
+
+def prune(*, protect: Path | None = None) -> None:
+    copies = _copies(daily_backup_dir())
+    daily = [path for _, is_daily, path in copies if is_daily]
+    changes = [path for _, is_daily, path in copies if not is_daily]
+    drop = [*daily[:-KEEP_DAYS], *changes[:-KEEP_CHANGES]]
+    kept = [path for _, _, path in copies if path not in drop]
+    for path in drop:
+        if path != protect:
+            path.unlink(missing_ok=True)
+    while kept and shutil.disk_usage(kept[0].parent).free < (KEEP_FREE_BYTES if len(kept) > 1 else MIN_FREE_BYTES):
+        oldest = kept.pop(0)
+        if oldest != protect:
+            logger.warning("Dropping the database copy %s: the disk is nearly full", oldest.name)
+            oldest.unlink(missing_ok=True)

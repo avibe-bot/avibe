@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -1200,6 +1201,7 @@ def create_agent_session_row(
     metadata: dict[str, Any] | None = None,
     now: str | None = None,
     require_workdir: bool = True,
+    defer_workdir: bool = False,
 ) -> str:
     """Create the one public Session row used by every platform.
 
@@ -1233,9 +1235,15 @@ def create_agent_session_row(
         if agent_title is not None else (title or "").strip() or None
     )
     metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
+    if defer_workdir and SESSION_PROJECT_BASE_METADATA_KEY not in metadata_value:
+        # A first controller turn already owns the writer here. It can snapshot
+        # its exact cwd without resolving anything; never adopt a different
+        # scope as its parent. Skill/MCP discovery checks physical containment.
+        if scope_workdir:
+            metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = scope_workdir if scope_workdir == resolved_workdir else None
     # A Workbench move can explicitly snapshot *no* parent rules. A fork
     # inherits that absence, unlike a new chat with no snapshot at all.
-    if metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
+    elif metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
         project_base = normalize_session_project_base(
             resolved_workdir,
             metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
@@ -1447,6 +1455,87 @@ def insert_superseded_native_snapshot(
 #: While it stays, a bind of the replaced native or from another backend is refused.
 BACKEND_HANDOFF_METADATA_KEY = "backend_handoff"
 _BACKEND_HANDOFF_FIELDS = ("id", "from_backend", "from_native", "to_backend", "switched_at")
+
+
+#: Where a session's program keeps its native conversation: the folder in which it was seen (``native_store_identity``).
+NATIVE_STORE_METADATA_KEY = "native_store"
+
+
+def native_store_identity(folder: str | os.PathLike[str]) -> str:
+    """This very folder: another home has another path, and what stands where a disk is missing another number."""
+
+    return f"{os.path.realpath(folder)}|{os.stat(folder).st_ino}"
+
+
+def native_of(conn: Connection, session_id: str, backend: str) -> str:
+    return str(conn.scalar(select(agent_sessions.c.native_session_id).where(
+        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend)) or "")
+
+
+def keep_native_store(conn: Connection, session_id: str, backend: str, native_session_id: str, store: str) -> None:
+    """Only on the binding it was seen for. The caller holds the write lock."""
+
+    row = conn.execute(select(agent_sessions.c.metadata_json).where(
+        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend,
+        agent_sessions.c.native_session_id == native_session_id, agent_sessions.c.status != "archived")).first()
+    kept = {"native": native_session_id, "store": store}
+    metadata = decode_metadata_object(row[0]) if row is not None else None
+    if metadata is not None and metadata.get(NATIVE_STORE_METADATA_KEY) != kept:
+        _write_session_metadata(conn, session_id, metadata | {NATIVE_STORE_METADATA_KEY: kept})
+
+
+def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native_session_id: str, store: str) -> bool:
+    """Free a session of a native conversation its backend has lost, and owe the next turn Avibe's own record.
+
+    As a switch of the backend does, only that the backend stays. The lost binding is
+    kept in an archived row. Refused, and nothing is changed, where that conversation was
+    not seen in ``store``, the row holds another native by now, or it is a partner's: a partner has its own memory and its own
+    way back. The caller holds the write lock.
+    """
+
+    row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == str(session_id))).mappings().first()
+    if (
+        row is None
+        or row["status"] == "archived"
+        or str(row["agent_backend"] or "") != backend
+        or not native_session_id
+        or row["native_session_id"] != native_session_id
+        or decode_metadata_object(row["metadata_json"]).get(NATIVE_STORE_METADATA_KEY) != {"native": native_session_id, "store": store}
+        or is_bot_session(conn, session_id)
+    ):
+        return False
+    now = utc_now_iso()
+    insert_superseded_native_snapshot(
+        conn, row, now=now,
+        binding={"active_session_id": str(session_id), "replaced_at": now, "reason": "native_history_gone", "to_backend": backend},
+    )
+    metadata = decode_metadata_object(row["metadata_json"])
+    # Spent when the lost native was bound; on a row without one they would fork again. And what Codex' old thread
+    # was told belongs to that thread.
+    for spent in ("fork_source_native_session_id", "fork_source_backend", "codex_prompt_strategy", NATIVE_STORE_METADATA_KEY):
+        metadata.pop(spent, None)
+    metadata[BACKEND_HANDOFF_METADATA_KEY] = {
+        "id": uuid.uuid4().hex, "from_backend": backend, "from_native": native_session_id, "to_backend": backend,
+        "switched_at": now,
+    }
+    conn.execute(
+        update(agent_sessions)
+        .where(agent_sessions.c.id == str(session_id))
+        .values(native_session_id="", updated_at=now,
+                metadata_json=json.dumps(metadata, separators=(",", ":"), ensure_ascii=False))
+    )
+    return True
+
+
+def not_left_behind(native_session_id: str) -> Any:
+    """For the UPDATE that binds: the row has not left this very native meanwhile. A read before it reserves nothing."""
+
+    metadata = agent_sessions.c.metadata_json
+    left = case(
+        (func.json_valid(metadata) == 1, func.json_extract(metadata, f"$.{BACKEND_HANDOFF_METADATA_KEY}.from_native")),
+        else_=None,
+    )
+    return func.coalesce(left, "") != native_session_id
 
 
 def pending_backend_handoff(metadata: Any) -> dict[str, Any] | None:

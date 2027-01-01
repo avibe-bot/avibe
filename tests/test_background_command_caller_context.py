@@ -168,3 +168,54 @@ def test_hfr_486_watch_carries_definition_authority_not_service_authority(tmp_pa
     assert child["session"] == session_id
     assert child["context"]["AVIBE_CALLER_REMOTE"] == "1"
     assert json.loads(child["context"]["AVIBE_CALLER_RESOURCE_CONTEXT"]) == snapshot
+
+
+_WHICH = "import json, shutil; print(json.dumps([shutil.which(name) for name in ('git', 'rg')]))"
+
+
+@pytest.fixture
+def managed_tools(tmp_path, monkeypatch):
+    """Avibe's own git and rg, and a service PATH; nothing of this machine is found."""
+    from core import git_runtime, ripgrep_runtime
+
+    def directory(name):
+        (tmp_path / name).mkdir()
+        for tool in ("git", "rg"):
+            (tmp_path / name / (tool + (".exe" if os.name == "nt" else ""))).touch(mode=0o755)
+        return tmp_path / name
+
+    managed = directory("managed")
+    suffix = ".exe" if os.name == "nt" else ""
+    monkeypatch.setattr(git_runtime.GitRuntimeManager, "resolve_git_path", lambda self: managed / f"git{suffix}")
+    monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, "resolve_binary", lambda self: managed / f"rg{suffix}")
+    (tmp_path / "nothing").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
+    return directory
+
+
+def _found(output):
+    return [Path(path).parent.name if path else None for path in json.loads(output)]
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_watch_finds_the_tools_its_agent_was_told_of(tmp_path, monkeypatch, managed_tools, own):
+    if own:  # A person's own ones stay in front.
+        monkeypatch.setenv("PATH", str(managed_tools("own")))
+    service, watch = _watch(tmp_path, session_id="ses_first")
+    watch.command = [sys.executable, "-c", _WHICH]
+    result = asyncio.run(service._run_cycle(watch, timeout_seconds=30))
+    assert result.exit_code == 0, result.stderr
+    assert _found(result.stdout) == ["own" if own else "managed"] * 2
+
+
+def test_a_watch_runs_when_the_tools_cannot_be_looked_up(tmp_path, monkeypatch, managed_tools):
+    from core import git_runtime
+
+    def broken(self):
+        raise OSError("no runtime directory")
+
+    monkeypatch.setattr(git_runtime.GitRuntimeManager, "resolve_git_path", broken)
+    service, watch = _watch(tmp_path, session_id="ses_first")
+    watch.command = [sys.executable, "-c", _WHICH]
+    result = asyncio.run(service._run_cycle(watch, timeout_seconds=30))
+    assert result.exit_code == 0 and _found(result.stdout) == [None, None]

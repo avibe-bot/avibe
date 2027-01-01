@@ -1,6 +1,8 @@
 import ActivityKit
 import Foundation
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 
 @MainActor
 protocol TurnActivityHandle: AnyObject {
@@ -71,19 +73,66 @@ final class TurnActivityCoordinator {
         let requestedAt: Int
         var registeredAt: Date?
         var observedToken: Data?
+        var isPartner: Bool
+
+        init(
+            id: String,
+            target: Target,
+            sessionID: String,
+            turnID: String,
+            registrationID: String,
+            requestedAt: Int,
+            registeredAt: Date? = nil,
+            observedToken: Data? = nil,
+            isPartner: Bool = false
+        ) {
+            self.id = id
+            self.target = target
+            self.sessionID = sessionID
+            self.turnID = turnID
+            self.registrationID = registrationID
+            self.requestedAt = requestedAt
+            self.registeredAt = registeredAt
+            self.observedToken = observedToken
+            self.isPartner = isPartner
+        }
+
+        enum CodingKeys: CodingKey {
+            case id, target, sessionID, turnID, registrationID, requestedAt, registeredAt, observedToken, isPartner
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(String.self, forKey: .id)
+            target = try values.decode(Target.self, forKey: .target)
+            sessionID = try values.decode(String.self, forKey: .sessionID)
+            turnID = try values.decode(String.self, forKey: .turnID)
+            registrationID = try values.decode(String.self, forKey: .registrationID)
+            requestedAt = try values.decode(Int.self, forKey: .requestedAt)
+            registeredAt = try values.decodeIfPresent(Date.self, forKey: .registeredAt)
+            observedToken = try values.decodeIfPresent(Data.self, forKey: .observedToken)
+            isPartner = try values.decodeIfPresent(Bool.self, forKey: .isPartner) ?? false
+        }
     }
     private struct Ledger: Codable {
         var records: [String: Record] = [:]
         var shownTurns: [String: Int] = [:]
-        enum CodingKeys: CodingKey { case records, shownTurns }
+        var dismissedPartners: [String: Int] = [:]
+        enum CodingKeys: CodingKey { case records, shownTurns, dismissedPartners }
         init() {}
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             records = try values.decode([String: Record].self, forKey: .records)
             shownTurns = try values.decodeIfPresent([String: Int].self, forKey: .shownTurns) ?? [:]
-            // An older build's surviving cards count as already shown, too.
-            for record in records.values { shownTurns[record.turnID] = record.requestedAt }
+            dismissedPartners = try values.decodeIfPresent([String: Int].self, forKey: .dismissedPartners) ?? [:]
+            // An older build's surviving temporary-Agent cards count as already shown, too.
+            for record in records.values where !record.isPartner { shownTurns[record.turnID] = record.requestedAt }
         }
+    }
+    enum ObservationAvatar: Equatable {
+        case mascot
+        case emoji(String, hue: Int)
+        case imageURL(String)
     }
     struct Observation: Equatable {
         let sessionID: String
@@ -91,10 +140,36 @@ final class TurnActivityCoordinator {
         let sessionTitle: String?
         let running: Bool
         let target: Target
+        let partner: Bool
+        let avatar: ObservationAvatar?
+
+        init(
+            sessionID: String,
+            agentName: String,
+            sessionTitle: String?,
+            running: Bool,
+            target: Target,
+            partner: Bool = false,
+            avatar: ObservationAvatar? = nil
+        ) {
+            self.sessionID = sessionID
+            self.agentName = agentName
+            self.sessionTitle = sessionTitle
+            self.running = running
+            self.target = target
+            self.partner = partner
+            self.avatar = avatar
+        }
     }
     private struct PrefetchedTurn {
         let id: String
         let content: TurnActivityAttributes.ContentState
+        let serverPartner: Bool
+    }
+    private struct CachedAvatar {
+        let target: Target
+        let url: String
+        let thumbnailData: Data
     }
     private enum LookupState: Equatable {
         case none
@@ -106,26 +181,38 @@ final class TurnActivityCoordinator {
         case skip(TurnCardRecord.Outcome)
     }
     typealias BackgroundTask = @MainActor (@escaping @MainActor () -> Void) -> (@MainActor () -> Void)
+    typealias FetchImage = @MainActor (Target, String) async throws -> Data?
     private var observation: Observation?
     private var prefetched: PrefetchedTurn?
+    private var cachedAvatar: CachedAvatar?
     private var runningSince: Date?
     private var lookupState: LookupState = .none
     private var dryRunShownTurns: [String: Int] = [:]
+    private var pendingPartnerDismissalChecks: Set<String> = []
+    private var dismissalCheckingIDs: Set<String> = []
     private static let dryRunShownLimit = 128
+    private static let partnerDismissalTTL: TimeInterval = 3600
     private var observationRevision = 0
+    private var prefetchRetryTask: Task<Void, Never>?
+    private var avatarFetchTask: Task<Void, Never>?
     private var departureTask: Task<Void, Never>?
     private let beginBackgroundTask: BackgroundTask
     private let isActive: @MainActor () -> Bool
     private let pathUse: DirectPathUse
+    private let prefetchRetryDelay: TimeInterval
     private static let settingKey = "avibe.liveActivities.enabled"
-    /// Lock Screen and Dynamic Island progress is switched off again (11-28)
-    /// for the public build, until the owner approves the card on his phone
-    /// (it was off 11-26, on 11-27). Off, the setting reads off (the user's
-    /// stored choice is kept for a later switched-on build), nothing starts a
-    /// card, and a card an earlier build left ends at launch and whenever the
-    /// App comes to the front. Switching on again also means
-    /// adding `lockScreenProgress: 1` to NativeShellMetadata.capabilities.
-    static let shipsLockScreenProgress = false
+    /// One-time migration marker restoring devices forced off by builds 55.1
+    /// and 56.1 (when the settings row was hidden) and setting the initial
+    /// default; after this runs once, the user's own toggle is law.
+    private static let settingMigratedKey = "avibe.liveActivities.enabled.v2"
+    /// One-line default for Lock Screen and Dynamic Island progress.
+    static let defaultLockScreenProgressEnabled = true
+    /// Lock Screen and Dynamic Island progress ships switched on (12-31,
+    /// partner conversation card + temporary Agent card). Off, the setting
+    /// reads off (the user's stored choice is kept for a later switched-on
+    /// build), nothing starts a card, and a card an earlier build left ends
+    /// at launch and whenever the App comes to the front.
+    static let shipsLockScreenProgress = true
     private let available: Bool
     private var storedEnabled: Bool { defaults.bool(forKey: Self.settingKey) }
     var deviceEnabled: Bool { available && storedEnabled }
@@ -139,6 +226,7 @@ final class TurnActivityCoordinator {
     private let activities: @MainActor () -> [any TurnActivityHandle]
     private let create: Create
     private let requestOverride: Request?
+    private let fetchImageOverride: FetchImage?
     /// Whether a request may go to a record's instance now: the session
     /// lists that address for that account, and avibe.bot confirmed the
     /// session within its lifetime (`MobileSessionConfirmation`). A row
@@ -165,6 +253,7 @@ final class TurnActivityCoordinator {
              SystemTurnActivity(try Activity.request(attributes: attributes,
                  content: ActivityContent(state: state, staleDate: state.staleDate), pushType: .token))
          }, request: Request? = nil,
+         fetchImage: FetchImage? = nil,
          mayRequest: @escaping @MainActor (Target) -> Bool,
          available: Bool = TurnActivityCoordinator.shipsLockScreenProgress,
          isActive: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active },
@@ -172,21 +261,25 @@ final class TurnActivityCoordinator {
              let lease = TurnActivityBackgroundLease(expiration: expiration)
              return { lease.end() }
          },
-         pathUse: DirectPathUse = .shared) {
+         pathUse: DirectPathUse = .shared,
+         prefetchRetryDelay: TimeInterval = 1.5) {
         self.isActive = isActive
         self.beginBackgroundTask = beginBackgroundTask
         self.pathUse = pathUse
+        self.prefetchRetryDelay = prefetchRetryDelay
         self.defaults = defaults
         self.available = available
-        // Switched off, the stored setting is left as the user set it:
-        // `deviceEnabled` reads off meanwhile, and a later switched-on build
-        // finds the user's own choice.
+        if available, !defaults.bool(forKey: Self.settingMigratedKey) {
+            defaults.set(Self.defaultLockScreenProgressEnabled, forKey: Self.settingKey)
+            defaults.set(true, forKey: Self.settingMigratedKey)
+        }
         self.mayRequest = mayRequest
         self.now = now
         self.enabled = enabled
         self.activities = activities
         self.create = create
         requestOverride = request
+        fetchImageOverride = fetchImage
         ledger = defaults.data(forKey: Self.ledgerKey).flatMap {
             try? JSONDecoder().decode(Ledger.self, from: $0)
         } ?? Ledger()
@@ -204,6 +297,8 @@ final class TurnActivityCoordinator {
 
     deinit {
         authorizationTask?.cancel()
+        prefetchRetryTask?.cancel()
+        avatarFetchTask?.cancel()
         tokenTasks.values.forEach { $0.cancel() }
         stateTasks.values.forEach { $0.cancel() }
     }
@@ -215,6 +310,7 @@ final class TurnActivityCoordinator {
     func setSetting(_ value: Bool) async {
         // Switched off: no page shows the row; store nothing, start nothing.
         guard available else { await endAll(reason: "disabled"); return }
+        defaults.set(true, forKey: Self.settingMigratedKey)
         defaults.set(value, forKey: Self.settingKey)
         if !value { await endAll(reason: "disabled") }
     }
@@ -237,9 +333,23 @@ final class TurnActivityCoordinator {
         // only so a departure can record `setting_off`, and make no request.
         guard available || storedEnabled else {
             observationRevision += 1
+            prefetchRetryTask?.cancel()
+            avatarFetchTask?.cancel()
             prefetched = nil
             lookupState = .none
             return
+        }
+        // If switched on and device setting is explicitly off, avoid prefetching.
+        guard !available || deviceEnabled else {
+            observationRevision += 1
+            prefetchRetryTask?.cancel()
+            avatarFetchTask?.cancel()
+            prefetched = nil
+            lookupState = .none
+            return
+        }
+        if let value, value.running, value.partner, case .imageURL(let path) = value.avatar {
+            prefetchAvatar(target: value.target, path: path)
         }
         await refreshObservation()
     }
@@ -249,6 +359,10 @@ final class TurnActivityCoordinator {
         prefetched = nil
         runningSince = nil
         lookupState = .none
+        prefetchRetryTask?.cancel()
+        prefetchRetryTask = nil
+        avatarFetchTask?.cancel()
+        avatarFetchTask = nil
         observationRevision += 1
     }
 
@@ -260,7 +374,9 @@ final class TurnActivityCoordinator {
         return TurnCardRecord.clampMs(Int((delta * 1000.0).rounded()))
     }
 
-    private func refreshObservation() async {
+    private func refreshObservation(allowRetry: Bool = true) async {
+        prefetchRetryTask?.cancel()
+        prefetchRetryTask = nil
         observationRevision += 1
         let revision = observationRevision
         prefetched = nil
@@ -269,7 +385,11 @@ final class TurnActivityCoordinator {
         let startedAt = now()
         lookupState = .pending(startedAt)
         var query = URLComponents()
-        query.queryItems = [URLQueryItem(name: "session_id", value: observation.sessionID)]
+        var items = [URLQueryItem(name: "session_id", value: observation.sessionID)]
+        if observation.partner {
+            items.append(URLQueryItem(name: "scope", value: "partner"))
+        }
+        query.queryItems = items
         do {
             let response = try await request(observation.target, "GET", Self.base + "/turn?" + (query.percentEncodedQuery ?? ""), nil)
             guard revision == observationRevision else { return }
@@ -282,7 +402,8 @@ final class TurnActivityCoordinator {
                 if let turn = response.json?["turn"] as? [String: Any],
                    let id = turn["turn_id"] as? String, !id.isEmpty,
                    let content = Self.content(turn), content.phase.isRunning {
-                    prefetched = PrefetchedTurn(id: id, content: content)
+                    let serverPartner = turn["partner"] as? Bool ?? false
+                    prefetched = PrefetchedTurn(id: id, content: content, serverPartner: serverPartner)
                     lookupState = .finished(.ok, durationMs)
                 } else {
                     lookupState = .finished(.badAnswer, durationMs)
@@ -291,6 +412,7 @@ final class TurnActivityCoordinator {
             }
             if response.status == 409, response.errorCode == "no_active_turn" {
                 lookupState = .finished(.noActiveTurn, durationMs)
+                if allowRetry { schedulePrefetchRetry(revision: revision) }
                 return
             }
             if response.status == 0
@@ -299,6 +421,7 @@ final class TurnActivityCoordinator {
                 || response.status == 504
                 || (520...599).contains(response.status) {
                 lookupState = .finished(.noAnswer, durationMs)
+                if allowRetry { schedulePrefetchRetry(revision: revision) }
                 return
             }
             if (400..<500).contains(response.status) {
@@ -324,6 +447,123 @@ final class TurnActivityCoordinator {
                 result = .noAnswer
             }
             lookupState = .finished(result, durationMs)
+            if allowRetry && result == .noAnswer { schedulePrefetchRetry(revision: revision) }
+        }
+    }
+
+    /// One bounded retry when a Turn was still entering `starting` or the first
+    /// lookup transiently missed while the conversation remained running.
+    private func schedulePrefetchRetry(revision: Int) {
+        guard available, prefetchRetryDelay > 0 else { return }
+        prefetchRetryTask = Task { [weak self] in
+            let nanos = UInt64((self?.prefetchRetryDelay ?? 1.5) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self, !Task.isCancelled, self.observationRevision == revision,
+                  self.prefetched == nil, self.observation?.running == true else { return }
+            await self.refreshObservation(allowRetry: false)
+        }
+    }
+
+    private func prefetchAvatar(target: Target, path: String) {
+        if let cached = cachedAvatar, cached.target == target, cached.url == path { return }
+        avatarFetchTask?.cancel()
+        avatarFetchTask = Task { [weak self] in
+            guard let self else { return }
+            guard let raw = try? await self.fetchImageData(target, path),
+                  !Task.isCancelled,
+                  let thumb = Self.encodeAvatarThumbnail(raw) else { return }
+            self.cachedAvatar = CachedAvatar(target: target, url: path, thumbnailData: thumb)
+        }
+    }
+
+    private func fetchImageData(_ target: Target, _ path: String) async throws -> Data? {
+        guard mayRequest(target) else { return nil }
+        if let fetchImageOverride { return try await fetchImageOverride(target, path) }
+        guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { return nil }
+        let id = UUID()
+        let client = VoiceCaptureInstanceClient(target: VoiceCaptureTarget(accountID: target.accountID,
+            instanceID: "", origin: origin, storeIdentifier: target.storeID))
+        clients[id] = client
+        defer { client.close(); clients.removeValue(forKey: id) }
+        return try await client.fetchBinary(path)
+    }
+
+    /// Compresses a fetched partner photo to a small square HEIC (falling back
+    /// to JPEG) thumbnail strictly within `maxRawBytes` so base64-encoded
+    /// ActivityAttributes + ContentState stay comfortably under Apple's 4 KB ceiling.
+    /// Uses `CGImageSourceCreateThumbnailAtIndex` capped at 84 px so arbitrarily
+    /// large uploads never decode full-resolution bitmaps into memory.
+    static func encodeAvatarThumbnail(_ raw: Data, maxRawBytes: Int = 1800) -> Data? {
+        guard let source = CGImageSourceCreateWithData(raw as CFData, nil) else { return nil }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 84,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let attempts: [(Int, CGFloat)] = [(84, 0.60), (84, 0.45), (84, 0.30), (64, 0.45), (64, 0.30)]
+        let utis: [CFString] = [UTType.heic.identifier as CFString, UTType.jpeg.identifier as CFString]
+        for (px, quality) in attempts {
+            guard let cropped = squareThumb(cgImage, size: px) else { continue }
+            for uti in utis {
+                let out = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(out, uti, 1, nil) else { continue }
+                let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+                CGImageDestinationAddImage(dest, cropped, options as CFDictionary)
+                if CGImageDestinationFinalize(dest), out.length > 0, out.length <= maxRawBytes {
+                    return out as Data
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func squareThumb(_ image: CGImage, size: Int) -> CGImage? {
+        let side = min(image.width, image.height)
+        guard side > 0 else { return nil }
+        let cropRect = CGRect(
+            x: (image.width - side) / 2,
+            y: (image.height - side) / 2,
+            width: side,
+            height: side
+        )
+        let square = image.cropping(to: cropRect) ?? image
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        // Fill an opaque neutral ground first so transparent PNG logos never
+        // composite onto an uninitialized black canvas.
+        ctx.setFillColor(UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        ctx.draw(square, in: CGRect(x: 0, y: 0, width: size, height: size))
+        return ctx.makeImage()
+    }
+
+    private func resolvedPartnerAvatar(for observation: Observation) -> TurnActivityAttributes.PartnerAvatar? {
+        switch observation.avatar {
+        case .mascot:
+            return .mascot
+        case .emoji(let emoji, let hue):
+            return .emoji(emoji, hue: hue)
+        case .imageURL(let path):
+            if let cached = cachedAvatar, cached.target == observation.target, cached.url == path {
+                return .image(cached.thumbnailData)
+            }
+            // Picture missing or still loading: AvibeMark stands in its place.
+            return nil
+        case nil:
+            return .initial(hue: TurnActivityAttributes.nameHue(observation.agentName))
         }
     }
 
@@ -336,8 +576,18 @@ final class TurnActivityCoordinator {
             return
         }
         guard target == selectedTarget else { return }
-        await refreshObservation()
+        if deviceEnabled {
+            if let observation, observation.running, observation.partner,
+               case .imageURL(let path) = observation.avatar {
+                prefetchAvatar(target: observation.target, path: path)
+            }
+            await refreshObservation()
+        }
         await reconcile(target: target)
+    }
+
+    private static func partnerSuppressionKey(accountID: String, instanceOrigin: String, turnID: String) -> String {
+        "\(accountID)\u{1F}\(instanceOrigin)\u{1F}\(turnID)"
     }
 
     /// Shared start-condition check for both the real start and the switched-off
@@ -361,12 +611,35 @@ final class TurnActivityCoordinator {
         let timestamp = now().timeIntervalSince1970
         if available {
             ledger.shownTurns = ledger.shownTurns.filter { timestamp - Double($0.value) < 30 * 86400 }
+            ledger.dismissedPartners = ledger.dismissedPartners.filter { timestamp - Double($0.value) < Self.partnerDismissalTTL }
         } else {
             dryRunShownTurns = dryRunShownTurns.filter { timestamp - Double($0.value) < 30 * 86400 }
         }
         guard let turn = prefetched else { return .skip(.noTurn) }
-        let shownInLedger = ledger.shownTurns[turn.id].map { timestamp - Double($0) < 30 * 86400 } == true
-        let alreadyShown = available ? shownInLedger : (shownInLedger || dryRunShownTurns[turn.id] != nil)
+        let alreadyShown: Bool
+        if turn.serverPartner {
+            let key = Self.partnerSuppressionKey(
+                accountID: observation.target.accountID,
+                instanceOrigin: observation.target.instanceOrigin,
+                turnID: turn.id
+            )
+            let dismissedRecently = ledger.dismissedPartners[key].map { timestamp - Double($0) < Self.partnerDismissalTTL } == true
+            let checkingDismissal = pendingPartnerDismissalChecks.contains(key)
+            let standingSamePartner = activities().contains {
+                $0.attributes.accountID == observation.target.accountID
+                    && $0.attributes.instanceOrigin == observation.target.instanceOrigin
+                    && $0.attributes.turnID == turn.id
+                    && ($0.state == .active || $0.state == .stale)
+            }
+            alreadyShown = available
+                ? (dismissedRecently || checkingDismissal || standingSamePartner)
+                : (dismissedRecently || dryRunShownTurns[key] != nil)
+        } else {
+            let shownInLedger = ledger.shownTurns[turn.id].map { timestamp - Double($0) < 30 * 86400 } == true
+            alreadyShown = available
+                ? shownInLedger
+                : (shownInLedger || dryRunShownTurns[turn.id] != nil)
+        }
         guard !alreadyShown else { return .skip(.alreadyShown) }
         guard let registrationID else { return .skip(.noPushRegistration) }
         return .start(turn, registrationID)
@@ -380,7 +653,7 @@ final class TurnActivityCoordinator {
         }
     }
 
-    private func recordDryRun(outcome: TurnCardRecord.Outcome, observation: Observation, target: Target?) {
+    private func recordDeparture(outcome: TurnCardRecord.Outcome, observation: Observation, target: Target?) {
         let timestamp = now()
         let lookup: TurnCardRecord.Lookup
         let lookupMs: Int
@@ -426,7 +699,13 @@ final class TurnActivityCoordinator {
         target: Target? = nil,
         confirmed: Bool = true
     ) -> Task<Void, Never>? {
-        guard !starting, let observation else { return nil }
+        guard let observation else { return nil }
+        if starting {
+            if observation.running {
+                recordDeparture(outcome: .alreadyStarting, observation: observation, target: target)
+            }
+            return nil
+        }
         let decision = evaluateStart(
             observation: observation,
             registrationID: registrationID,
@@ -438,30 +717,61 @@ final class TurnActivityCoordinator {
             switch decision {
             case .start(let turn, _):
                 outcome = .wouldStart
-                recordDryRunShownTurn(turn.id)
+                let dryRunKey = turn.serverPartner
+                    ? Self.partnerSuppressionKey(
+                        accountID: observation.target.accountID,
+                        instanceOrigin: observation.target.instanceOrigin,
+                        turnID: turn.id
+                    )
+                    : turn.id
+                recordDryRunShownTurn(dryRunKey)
             case .skip(let reason):
                 outcome = reason
             }
-            recordDryRun(outcome: outcome, observation: observation, target: target)
+            recordDeparture(outcome: outcome, observation: observation, target: target)
             return nil
         }
-        guard case .start(let turn, let registrationID) = decision else { return nil }
+        guard case .start(let turn, let registrationID) = decision else {
+            if case .skip(let reason) = decision, observation.running {
+                recordDeparture(outcome: reason, observation: observation, target: target)
+            }
+            return nil
+        }
         starting = true
         let generation = epoch
         let displaced = activities()
-        let oldRecords = Array(ledger.records.values)
+        let displacedIDs = Set(displaced.map(\.id))
+        // Leave already-missing partner rows (whether mid-GET or waiting to retry
+        // an offline/5xx swipe check) untouched so starting another partner never
+        // overwrites a pending swipe check with `DELETE replaced`.
+        let oldRecords = ledger.records.values.filter {
+            !($0.isPartner && (dismissalCheckingIDs.contains($0.id) || !displacedIDs.contains($0.id)))
+        }
         let activity: any TurnActivityHandle
         let requestedAt = Int(now().timeIntervalSince1970)
+        // Authoritative partner mode requires the home to confirm `partner: true`
+        // so a new App against an older home keeps today's Turn card cleanly.
+        let isPartner = turn.serverPartner
+        let avatar = isPartner ? resolvedPartnerAvatar(for: observation) : nil
+        var attributes = TurnActivityAttributes(
+            agentName: TurnActivityAttributes.displayName(observation.agentName, limit: 40),
+            sessionTitle: nil,
+            accountID: observation.target.accountID, instanceOrigin: observation.target.instanceOrigin,
+            sessionID: observation.sessionID, turnID: turn.id,
+            isPartner: isPartner, partnerAvatar: avatar
+        )
+        if attributes.partnerAvatar != nil,
+           !TurnActivityAttributes.fitsActivityBudget(attributes: attributes, state: turn.content) {
+            attributes.partnerAvatar = nil
+        }
         do {
-            activity = try create(TurnActivityAttributes(
-                agentName: TurnActivityAttributes.displayName(observation.agentName, limit: 40),
-                sessionTitle: TurnActivityAttributes.displayTitle(observation.sessionTitle, agentName: observation.agentName),
-                accountID: observation.target.accountID, instanceOrigin: observation.target.instanceOrigin,
-                sessionID: observation.sessionID, turnID: turn.id), turn.content)
+            activity = try create(attributes, turn.content)
         } catch {
             starting = false
+            recordDeparture(outcome: .createFailed, observation: observation, target: target)
             return nil // The previous card and its observers remain untouched.
         }
+        recordDeparture(outcome: .started, observation: observation, target: target)
         for old in displaced {
             locallyEnding.insert(old.id)
             tokenTasks.removeValue(forKey: old.id)?.cancel()
@@ -469,12 +779,22 @@ final class TurnActivityCoordinator {
         }
         // Persist retirement together with the replacement. Even if the process
         // exits before end(), an old card cannot register or accept a suspended
-        // GET; its captured row is only used for best-effort DELETE.
-        ledger.records.removeAll()
+        // GET; its captured row is only used for best-effort DELETE. Retained
+        // partner swipe-check rows stay in the ledger for their next retry.
+        for old in oldRecords {
+            ledger.records.removeValue(forKey: old.id)
+        }
         let record = Record(id: activity.id, target: observation.target, sessionID: observation.sessionID,
-                            turnID: turn.id, registrationID: registrationID, requestedAt: requestedAt)
+                            turnID: turn.id, registrationID: registrationID, requestedAt: requestedAt,
+                            isPartner: isPartner)
         ledger.records[record.id] = record
-        ledger.shownTurns[turn.id] = requestedAt
+        // Temporary Agents keep "one Turn, one card". For partners, only a
+        // confirmed user swipe suppresses that partner (per account+instance)
+        // for one hour; replacement, token timeout, refused PUT, setting toggle,
+        // and home/system ends leave the way free unless a card stands.
+        if !isPartner {
+            ledger.shownTurns[turn.id] = requestedAt
+        }
         save()
         let endBackgroundTask = beginBackgroundTask { [weak self] in self?.departureTask?.cancel() }
         let task = Task { @MainActor in
@@ -528,7 +848,7 @@ final class TurnActivityCoordinator {
         tokenTasks.removeAll()
         stateTasks.values.forEach { $0.cancel() }
         stateTasks.removeAll()
-        for activity in activities() {
+        for activity in activities() where !activity.attributes.isPartner {
             ledger.shownTurns[activity.attributes.turnID] = ledger.shownTurns[activity.attributes.turnID] ?? Int(now().timeIntervalSince1970)
         }
         ledger.records.removeAll()
@@ -553,6 +873,7 @@ final class TurnActivityCoordinator {
     func selectTarget(_ target: Target?) {
         guard selectedTarget != target else { return }
         selectedTarget = target
+        cachedAvatar = nil
         clearObservation()
         epoch += 1
         tokenTasks.values.forEach { $0.cancel() }
@@ -566,7 +887,15 @@ final class TurnActivityCoordinator {
         let generation = epoch
         let current = activities()
         for record in Array(ledger.records.values) where !current.contains(where: { $0.id == record.id }) {
-            await remove(record, reason: "dismissed")
+            if record.isPartner {
+                if now().timeIntervalSince1970 >= Double(record.requestedAt + 28800 - 60) {
+                    await remove(record, reason: "system_ended")
+                } else {
+                    await handleExternalPartnerDismissal(record)
+                }
+            } else {
+                await remove(record, reason: "dismissed")
+            }
         }
         for activity in current {
             guard generation == epoch else { return }
@@ -581,7 +910,15 @@ final class TurnActivityCoordinator {
                 continue
             }
             if activity.state == .dismissed {
-                await remove(record, reason: "dismissed")
+                if record.isPartner {
+                    if now().timeIntervalSince1970 >= Double(record.requestedAt + 28800 - 60) {
+                        await remove(record, reason: "system_ended")
+                    } else {
+                        await handleExternalPartnerDismissal(record)
+                    }
+                } else {
+                    await remove(record, reason: "dismissed")
+                }
                 continue
             }
             if activity.state != .ended {
@@ -618,8 +955,11 @@ final class TurnActivityCoordinator {
     /// Actual logout cleanup runs in the account coordinator's awaited push hook.
     func invalidateRequests() -> [WebsiteDataStoreReleaseBarrier] {
         selectedTarget = nil
+        cachedAvatar = nil
         clearObservation()
         dryRunShownTurns.removeAll()
+        pendingPartnerDismissalChecks.removeAll()
+        dismissalCheckingIDs.removeAll()
         departureTask?.cancel()
         epoch += 1
         tokenTasks.values.forEach { $0.cancel() }
@@ -729,7 +1069,11 @@ final class TurnActivityCoordinator {
                 guard let self, !Task.isCancelled else { return }
                 if state == .dismissed || state == .ended {
                     if !self.locallyEnding.contains(record.id) {
-                        await self.remove(record, reason: state == .dismissed ? "dismissed" : "system_ended", keepCard: state == .ended)
+                        if state == .dismissed && record.isPartner {
+                            await self.handleExternalPartnerDismissal(record)
+                        } else {
+                            await self.remove(record, reason: state == .dismissed ? "dismissed" : "system_ended", keepCard: state == .ended)
+                        }
                     }
                     return
                 }
@@ -761,17 +1105,35 @@ final class TurnActivityCoordinator {
         // no duplicate registration for the same token.
         guard ledger.records[record.id]?.observedToken == token else { return true }
         if ledger.records[record.id]?.registeredAt != nil { return true }
+        var body: [String: Any] = [
+            "session_id": record.sessionID, "turn_id": record.turnID,
+            "push_registration_id": record.registrationID, "requested_at": record.requestedAt,
+            "activity_token": token.map { String(format: "%02x", $0) }.joined(),
+        ]
+        if record.isPartner {
+            body["scope"] = "partner"
+        }
         let response: VoiceCaptureInstanceClient.Response
         do {
-            response = try await request(record.target, "PUT", Self.base + "/" + record.id, [
-                "session_id": record.sessionID, "turn_id": record.turnID,
-                "push_registration_id": record.registrationID, "requested_at": record.requestedAt,
-                "activity_token": token.map { String(format: "%02x", $0) }.joined(),
-            ])
+            response = try await request(record.target, "PUT", Self.base + "/" + record.id, body)
         } catch { throw Failure.unavailable }
-        guard generation == epoch, ledger.records[record.id] != nil, !locallyEnding.contains(record.id) else {
+        guard generation == epoch, ledger.records[record.id] != nil,
+              !locallyEnding.contains(record.id), !dismissalCheckingIDs.contains(record.id) else {
             // A PUT may have reached the instance after a concurrent DELETE.
-            if selectedTarget == record.target {
+            // If a partner dismissal check is already verifying this activity,
+            // leave the row untouched so handleExternalPartnerDismissal observes
+            // `tracking` and sends DELETE `dismissed` itself.
+            let dismissalChecking = record.isPartner && (
+                dismissalCheckingIDs.contains(record.id)
+                    || pendingPartnerDismissalChecks.contains(
+                        Self.partnerSuppressionKey(
+                            accountID: record.target.accountID,
+                            instanceOrigin: record.target.instanceOrigin,
+                            turnID: record.turnID
+                        )
+                    )
+            )
+            if selectedTarget == record.target && !dismissalChecking {
                 _ = try? await request(record.target, "DELETE", Self.base + "/" + record.id, ["reason": "system_ended"])
             }
             return false
@@ -781,7 +1143,9 @@ final class TurnActivityCoordinator {
         guard ledger.records[record.id]?.observedToken == token,
               activity.token == nil || activity.token == token else { return true }
         if response.status == 503 || response.status == 0 && !response.redirected { throw Failure.unavailable }
-        if [400, 403, 404].contains(response.status) || response.status == 409 && ["activity_conflict", "activity_expired"].contains(response.errorCode ?? "") {
+        if [400, 403, 404].contains(response.status)
+            || (response.status == 409 && ["activity_conflict", "activity_expired"].contains(response.errorCode ?? ""))
+            || (response.status == 409 && response.errorCode == "turn_not_active" && (response.json?["activity"] as? [String: Any]) == nil) {
             // Retire locally here; remove() awaits this mutation and would deadlock.
             await retire(activity, record: record)
             throw Failure.rejected(response.status == 403 ? "push_unavailable" : "failed")
@@ -805,6 +1169,11 @@ final class TurnActivityCoordinator {
         }
         guard let content = Self.content(body), content.confirmedAt >= activity.content.confirmedAt else { return }
         if !content.phase.isRunning {
+            if activity.attributes.isPartner && content.phase == .done {
+                // Partner stopped cleanly: gone immediately, no last picture.
+                await retire(activity, record: record)
+                return
+            }
             locallyEnding.insert(record.id)
             tokenTasks.removeValue(forKey: record.id)?.cancel()
             await activity.end(content, immediately: false)
@@ -826,6 +1195,61 @@ final class TurnActivityCoordinator {
         stateTasks.removeValue(forKey: activity.id)?.cancel()
         await activity.end(nil, immediately: true)
         if let record { await remove(record, reason: reason) }
+    }
+    private func handleExternalPartnerDismissal(_ record: Record) async {
+        // Guard against observeState and reconcile racing on the same dismissal.
+        // Keep the ledger row until the home answers so an app suspension or
+        // offline error retries the check on the next foreground instead of
+        // silently losing a user swipe.
+        guard let current = ledger.records[record.id], !dismissalCheckingIDs.contains(current.id) else { return }
+        tokenTasks.removeValue(forKey: current.id)?.cancel()
+        // Remove without cancelling: when invoked from observeState, this IS the running task.
+        stateTasks.removeValue(forKey: current.id)
+        let key = Self.partnerSuppressionKey(
+            accountID: current.target.accountID,
+            instanceOrigin: current.target.instanceOrigin,
+            turnID: current.turnID
+        )
+        dismissalCheckingIDs.insert(current.id)
+        pendingPartnerDismissalChecks.insert(key)
+        let endBackgroundTask = beginBackgroundTask {}
+        defer {
+            endBackgroundTask()
+            dismissalCheckingIDs.remove(current.id)
+            pendingPartnerDismissalChecks.remove(key)
+        }
+        _ = try? await mutations[current.id]?.value
+        // Always check with the home before treating a missing/dismissed partner
+        // card as a user swipe, even when `registeredAt` is nil (a lost PUT
+        // response or token rotation clears `registeredAt` while the home can
+        // still end the card via APNs). Only a real answer (`404`, or `200` with
+        // `activity.status`) retires the ledger row: `tracking` or `404`
+        // suppresses for one hour; `ended`/`stopped` clears without suppressing.
+        // Thrown errors, WebKit status `0`, `401`, `5xx`/tunnel errors, or
+        // malformed answers keep the row so the next foreground retries (bounded
+        // by `reconcile`'s 8-hour ceiling).
+        guard let response = try? await request(current.target, "GET", Self.base + "/" + current.id, nil) else {
+            return
+        }
+        if response.status == 404 {
+            ledger.records.removeValue(forKey: current.id)
+            ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
+            save()
+            return
+        }
+        guard response.status == 200,
+              let activity = response.json?["activity"] as? [String: Any],
+              let status = activity["status"] as? String else {
+            return
+        }
+        ledger.records.removeValue(forKey: current.id)
+        guard status == "tracking" else {
+            save()
+            return
+        }
+        ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
+        save()
+        _ = try? await request(current.target, "DELETE", Self.base + "/" + current.id, ["reason": "dismissed"])
     }
     private func remove(_ record: Record, reason: String, keepCard: Bool = false) async {
         tokenTasks.removeValue(forKey: record.id)?.cancel()

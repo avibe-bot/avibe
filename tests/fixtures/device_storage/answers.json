@@ -35,7 +35,12 @@
         "health_history": false,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       },
       "zh": {
         "mine": [
@@ -71,7 +76,12 @@
         "health_history": false,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       }
     },
     "device_list": {
@@ -131,7 +141,12 @@
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       },
       "zh": {
         "mine": [
@@ -165,7 +180,12 @@
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       }
     },
     "device_list": {
@@ -230,7 +250,12 @@
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       },
       "zh": {
         "mine": [
@@ -267,7 +292,12 @@
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       }
     },
     "device_list": {
@@ -327,7 +357,12 @@
         "device_clear_action": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       },
       "zh": {
         "mine": [
@@ -359,7 +394,12 @@
         "device_clear_action": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null
+        "bulk_action": null,
+        "guard": {
+          "on": false,
+          "can_change": false
+        },
+        "waiting": []
       }
     },
     "device_list": {

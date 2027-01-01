@@ -32,6 +32,7 @@
 		1B0000000000000000000A01 /* HealthRequestClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B0000000000000000000A01 /* HealthRequestClaims.swift */; };
 		100000000000000000000165 /* DirectPathUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000165 /* DirectPathUse.swift */; };
 		100000000000000000000167 /* DirectProbation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000167 /* DirectProbation.swift */; };
+		1000000000000000000001F3 /* DirectHomeKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F3 /* DirectHomeKeys.swift */; };
 		10000000000000000000016A /* InstanceSessionCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016A /* InstanceSessionCopy.swift */; };
 		10000000000000000000016C /* AwaitingUserDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016C /* AwaitingUserDiagnostics.swift */; };
 		1000000000000000000000F2 /* DirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F2 /* DirectTransport.swift */; };
@@ -45,6 +46,8 @@
 		1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */; };
 		100000000000000000000166 /* DirectPathUseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000166 /* DirectPathUseTests.swift */; };
 		100000000000000000000168 /* DirectProbationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000168 /* DirectProbationTests.swift */; };
+		1000000000000000000001F4 /* DirectHomeKeysTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F4 /* DirectHomeKeysTests.swift */; };
+		1000000000000000000001F5 /* DirectHomeMemoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000001F5 /* DirectHomeMemoryTests.swift */; };
 		10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000016B /* InstanceSessionCopyTests.swift */; };
 		100000000000000000000169 /* direct_probation_cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000169 /* direct_probation_cases.json */; };
 		1000000000000000000000F5 /* DirectPathAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000F5 /* DirectPathAppTests.swift */; };
@@ -297,6 +300,7 @@
 		2B0000000000000000000A01 /* HealthRequestClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRequestClaims.swift; sourceTree = "<group>"; };
 		200000000000000000000165 /* DirectPathUse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUse.swift; sourceTree = "<group>"; };
 		200000000000000000000167 /* DirectProbation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbation.swift; sourceTree = "<group>"; };
+		2000000000000000000001F3 /* DirectHomeKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHomeKeys.swift; sourceTree = "<group>"; };
 		20000000000000000000016A /* InstanceSessionCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopy.swift; sourceTree = "<group>"; };
 		20000000000000000000016C /* AwaitingUserDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwaitingUserDiagnostics.swift; sourceTree = "<group>"; };
 		2000000000000000000000F2 /* DirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectTransport.swift; sourceTree = "<group>"; };
@@ -310,6 +314,8 @@
 		2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScheduleClaimsTests.swift; sourceTree = "<group>"; };
 		200000000000000000000166 /* DirectPathUseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathUseTests.swift; sourceTree = "<group>"; };
 		200000000000000000000168 /* DirectProbationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectProbationTests.swift; sourceTree = "<group>"; };
+		2000000000000000000001F4 /* DirectHomeKeysTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHomeKeysTests.swift; sourceTree = "<group>"; };
+		2000000000000000000001F5 /* DirectHomeMemoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHomeMemoryTests.swift; sourceTree = "<group>"; };
 		20000000000000000000016B /* InstanceSessionCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSessionCopyTests.swift; sourceTree = "<group>"; };
 		200000000000000000000169 /* direct_probation_cases.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/direct_probation_cases.json"; sourceTree = "<group>"; };
 		2000000000000000000000F5 /* DirectPathAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathAppTests.swift; sourceTree = "<group>"; };
@@ -590,6 +596,7 @@
 				2B0000000000000000000A01 /* HealthRequestClaims.swift */,
 				200000000000000000000165 /* DirectPathUse.swift */,
 				200000000000000000000167 /* DirectProbation.swift */,
+				2000000000000000000001F3 /* DirectHomeKeys.swift */,
 				20000000000000000000016A /* InstanceSessionCopy.swift */,
 				20000000000000000000016C /* AwaitingUserDiagnostics.swift */,
 				2000000000000000000000F6 /* DirectPublicBackend.swift */,
@@ -688,6 +695,8 @@
 				2D0000000000000000000006 /* SystemScheduleClaimsTests.swift */,
 				200000000000000000000166 /* DirectPathUseTests.swift */,
 				200000000000000000000168 /* DirectProbationTests.swift */,
+				2000000000000000000001F4 /* DirectHomeKeysTests.swift */,
+				2000000000000000000001F5 /* DirectHomeMemoryTests.swift */,
 				20000000000000000000016B /* InstanceSessionCopyTests.swift */,
 				2000000000000000000000F7 /* DirectPublicBackendTests.swift */,
 				2000000000000000000000FA /* DeviceDescriptionTests.swift */,
@@ -1305,6 +1314,7 @@
 				1B0000000000000000000A01 /* HealthRequestClaims.swift in Sources */,
 				100000000000000000000165 /* DirectPathUse.swift in Sources */,
 				100000000000000000000167 /* DirectProbation.swift in Sources */,
+				1000000000000000000001F3 /* DirectHomeKeys.swift in Sources */,
 				10000000000000000000016A /* InstanceSessionCopy.swift in Sources */,
 				10000000000000000000016C /* AwaitingUserDiagnostics.swift in Sources */,
 				1000000000000000000000F6 /* DirectPublicBackend.swift in Sources */,
@@ -1388,6 +1398,8 @@
 				1D0000000000000000000006 /* SystemScheduleClaimsTests.swift in Sources */,
 				100000000000000000000166 /* DirectPathUseTests.swift in Sources */,
 				100000000000000000000168 /* DirectProbationTests.swift in Sources */,
+				1000000000000000000001F4 /* DirectHomeKeysTests.swift in Sources */,
+				1000000000000000000001F5 /* DirectHomeMemoryTests.swift in Sources */,
 				10000000000000000000016B /* InstanceSessionCopyTests.swift in Sources */,
 				1000000000000000000000F7 /* DirectPublicBackendTests.swift in Sources */,
 				1000000000000000000000FA /* DeviceDescriptionTests.swift in Sources */,

@@ -1857,6 +1857,45 @@ def test_dependencies_status_node_unsupported_not_ready(monkeypatch):
     assert by["node"]["installed"] is False and by["node"]["status"] == "missing"
 
 
+@pytest.mark.parametrize(
+    ("status_override", "node_status", "node_required", "show_status", "action_class", "reconcile_ok"),
+    [
+        ({"node_managed_available": True, "provider": "manifest-cache", "platform": "linux-x64"}, "not_required", False, "missing", "repairable", True),
+        ({"node_managed_available": False, "reason": "runtime_platform_unsupported"}, "unsupported", True, "unsupported", "operator_only", False),
+    ],
+)
+def test_dependencies_and_startup_reconcile_handle_managed_node_and_old_linux(
+    monkeypatch, status_override, node_status, node_required, show_status, action_class, reconcile_ok
+):
+    _stub_dependency_status_neighbors(monkeypatch)
+    monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
+    _stub_tmux_install(monkeypatch)
+    for fn in ("ensure_askill_installed", "ensure_avault_installed", "ensure_model_hub_engine_installed"):
+        monkeypatch.setattr(api, fn, lambda force=False: {"ok": True, "installed": True})
+    import core.show_runtime as srt_mod
+
+    payload = {"install": {"state": "absent", "reason": None}, "manifest": {"runtime_version": "1.4.0"}, "node_available": False, "node_supported": False, "node_version": None, **status_override}
+    mgr = SimpleNamespace(status=lambda *, offline=False: payload, prepare=lambda **_kw: pytest.fail("must not prepare Show without usable Node"))
+    monkeypatch.setattr(srt_mod, "get_show_runtime_manager", lambda: mgr)
+    by = {d["id"]: d for d in api.dependencies_status()["deps"]}
+    assert (by["node"]["status"], by["node"]["required"]) == (node_status, node_required)
+    assert (by["show-runtime"]["status"], by["show-runtime"]["action_class"]) == (show_status, action_class)
+    out = api.reconcile_startup_dependencies()
+    assert out["ok"] is reconcile_ok and out["node"]["status"] == node_status
+    if reconcile_ok:
+        assert out["show_runtime"]["status"] == "skipped" and out["show_runtime"]["deferred"] is True and out["show_runtime"]["policy"]["reason"] == "awaiting_first_use"
+    else:
+        assert out["show_runtime"]["status"] == "failed" and out["show_runtime"]["install"]["reason"] == "runtime_platform_unsupported"
+
+
+def test_prepare_show_runtime_after_upgrade_sets_automatic_marker(monkeypatch, tmp_path):
+    recorded = {}
+    monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
+    monkeypatch.setattr(api.subprocess, "run", lambda cmd, **kw: recorded.update(cmd=cmd, env=kw.get("env") or {}) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    assert api._prepare_show_runtime_after_upgrade("/bin/vibe", str(tmp_path)) == "Show Runtime prepared."
+    assert recorded["cmd"] == ["/bin/vibe", "runtime", "prepare", "--strict"] and recorded["env"].get("VIBE_RUNTIME_PREPARE_AUTOMATIC") == "1"
+
+
 def test_reconcile_startup_dependencies_reports_runtime_install_failure_without_node(monkeypatch):
     monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
     _stub_tmux_install(monkeypatch)

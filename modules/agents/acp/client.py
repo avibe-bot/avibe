@@ -218,6 +218,12 @@ class AcpClient:
         self._reader_task = asyncio.create_task(self._reader_loop())
         self._notify_task = asyncio.create_task(self._notify_worker())
 
+    def close_input(self) -> None:
+        """Request EOF shutdown without interrupting already received notifications."""
+        proc = self._process
+        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+            proc.stdin.close()
+
     async def close(
         self, *, graceful_timeout: float = 5.0, terminate_timeout: float = 3.0, require_reap: bool = False
     ) -> None:
@@ -226,8 +232,7 @@ class AcpClient:
 
         proc = self._process
         if proc is not None and proc.returncode is None:
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                proc.stdin.close()
+            self.close_input()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=graceful_timeout)
             except asyncio.TimeoutError:
@@ -292,6 +297,10 @@ class AcpClient:
         if self._reader_task is not None and self._reader_task.done():
             return False
         return True
+
+    @property
+    def process_identity(self) -> PersistedProcessIdentity | None:
+        return self._process_identity
 
     @property
     def pid(self) -> int | None:
@@ -365,6 +374,16 @@ class AcpClient:
     # ------------------------------------------------------------------
     # Callbacks
     # ------------------------------------------------------------------
+
+    @property
+    def received(self) -> int:
+        """How many notifications have come in. They are handled one after the other, and one can take its time."""
+        return self._notify_enqueued
+
+    @property
+    def handled(self) -> int:
+        """How many of them are done with. While one is handled, those before it."""
+        return self._notify_completed
 
     def on_notification(self, callback: NotificationCallback | None) -> None:
         """Register the async callback for server notifications (e.g. ``session/update``)."""
@@ -494,8 +513,9 @@ class AcpClient:
         prompt: Sequence[Mapping[str, Any]],
         *,
         timeout: float | None = None,
-        before_write: Callable[[], None] | None = None,
+        before_write: Callable[[], Awaitable[None] | None] | None = None,
         on_response: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "sessionId": session_id,
@@ -507,6 +527,7 @@ class AcpClient:
             timeout=timeout,
             before_write=before_write,
             on_response=on_response,
+            on_written=on_written,
         )
 
     async def session_cancel(self, session_id: str) -> None:
@@ -535,8 +556,9 @@ class AcpClient:
         params: Mapping[str, Any] | None = None,
         *,
         timeout: float | None = None,
-        before_write: Callable[[], None] | None = None,
+        before_write: Callable[[], Awaitable[None] | None] | None = None,
         on_response: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Send a request; ``before_write`` may reject it under the write lock before any bytes."""
         if not self.is_alive:
@@ -554,7 +576,7 @@ class AcpClient:
         self._pending[req_id] = (fut, on_response)
 
         try:
-            await self._write_message(msg, before_write=before_write)
+            await self._write_message(msg, before_write=before_write, on_written=on_written)
         except BaseException:
             self._pending.pop(req_id, None)
             if not fut.done():
@@ -597,7 +619,8 @@ class AcpClient:
         await self._write_message(msg)
 
     async def _write_message(
-        self, msg: dict[str, Any], *, before_write: Callable[[], None] | None = None
+        self, msg: dict[str, Any], *, before_write: Callable[[], Awaitable[None] | None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         proc = self._process
         if proc is None or proc.stdin is None or proc.stdin.is_closing():
@@ -606,8 +629,14 @@ class AcpClient:
         try:
             async with self._write_lock:
                 if before_write is not None:
-                    before_write()
+                    check = before_write()
+                    if check is not None:
+                        await check
+                    if self._process is not proc or proc.stdin.is_closing():
+                        raise AcpTransportError("ACP process changed before write")
                 proc.stdin.write(payload)
+                if on_written is not None:
+                    on_written()
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             raise AcpTransportError(f"Failed to write to ACP server stdin: {exc}") from exc

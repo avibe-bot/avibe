@@ -39,6 +39,9 @@
 /scripts/model_hub_hosted_wire_gate.py @cyhhao
 /scripts/model_hub_minimum_diagnostic.json @cyhhao
 /scripts/prepare_legacy_pypi_shim.py @cyhhao
+/scripts/program_layer.py @cyhhao
+/scripts/program_layer_check.py @cyhhao
+/scripts/ipc_row/agent.py @cyhhao
 /scripts/prepare_local_show_runtime_manifest.py @cyhhao
 /scripts/release_asset_download.py @cyhhao
 /scripts/release_dependency_constraints.py @cyhhao
@@ -94,6 +97,8 @@
 # Desktop packaging, signing, entitlements, and scripts (also covers desktop/scripts/acceptance-pushers.json & acceptance_build_run.py from PR #4976)
 /desktop/scripts/ @cyhhao
 /desktop/entitlements/ @cyhhao
+# The loader in every interpreter of the sealed Runtime, and the root keys program layers depend on
+/desktop/program-layer/ @cyhhao
 /desktop/src-tauri/Entitlements.plist @cyhhao
 /desktop/src-tauri/Info.plist @cyhhao
 /desktop/src-tauri/capabilities/ @cyhhao

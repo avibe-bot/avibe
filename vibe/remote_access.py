@@ -40,7 +40,7 @@ from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from core.process_isolation import pid_belongs_to_another_home
 from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
-from vibe import instance_address, tunnel_quality
+from vibe import instance_address, tunnel_quality, tunnel_renewal
 from vibe.authorization import is_personal_owner_grant, normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
 from vibe.i18n import notice_headers
@@ -371,6 +371,7 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
     tick repeats, and record cleanups that nothing repeats wait
     ``CLEANUP_LOCK_WAIT_SECONDS``. A lock file that cannot be opened leaves
     only the per-process locks unless the caller requires the shared lock.
+    The yielded flag says whether cross-process exclusion was obtained.
     """
 
     # Import lazily because storage's package initializer imports V2Config.
@@ -388,10 +389,10 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
         if required:
             raise
         logger.warning("Tunnel connector lifecycle lock is unavailable", exc_info=True)
-        yield
+        yield False
         return
     try:
-        yield
+        yield True
     finally:
         lock.release()
 
@@ -740,7 +741,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
 
 
 def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
-    return runtime.spawn_background(
+    pid = runtime.spawn_background(
         command,
         _candidate_pid_path() if candidate else _pid_path(),
         _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
@@ -748,6 +749,15 @@ def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, can
         env=_connector_environment(config, protocol),
         bind_process_home=True,
     )
+    # Linux can briefly expose an empty command line after exec. Give only
+    # this new child time to become identifiable before its first readiness check.
+    deadline = time.monotonic() + 2.0
+    while _cloudflared_pid_state(pid) == "unknown":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+    return pid
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:
@@ -1283,15 +1293,15 @@ def _pending_tail_rollback() -> dict[str, Any] | None:
     return pending
 
 
-def _connector_lane_reserved_locked() -> bool:
-    """Return whether recovery or connector lifecycle state owns the candidate lane.
+def _connector_lane_reserved_locked(*, owner: threading.Thread | None = None) -> bool:
+    """Check the candidate lane, optionally rechecking an existing reservation.
 
     Callers must hold ``_RECOVERY_LOCK``. Connector state and the candidate PID
     file are checked under ``_CONNECTOR_LOCK`` so settings and recovery observe
     one ownership boundary.
     """
 
-    if _RECOVERY_THREAD is not None:
+    if _RECOVERY_THREAD is not owner:
         return True
     with _CONNECTOR_LOCK:
         return any(
@@ -1423,6 +1433,44 @@ def _live_network_edge_locations(active: dict[str, Any], pid: int | None) -> lis
     return list(sample.edge_locations)
 
 
+def _connector_presence(pid: int | None, pid_state: str) -> str:
+    """Any tracked connector can serve during handover. This is not a readiness check."""
+    if pid_state == 'cloudflared':
+        return 'running'
+    try:
+        # Do not infer absence between spawn and publication. The ordinary
+        # best-effort readers conflate unreadable records with missing ones.
+        with _connector_lifecycle(timeout=0, required=True):
+            recorded = []
+            for path in (_pid_path(), _candidate_pid_path()):
+                try:
+                    recorded.append(int(path.read_text(encoding='utf-8')))
+                except FileNotFoundError:
+                    pass
+            try:
+                state = json.loads(_state_path().read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                return 'unknown'
+            if 'pid' in state:  # Also covers records predating the active slot.
+                recorded.append(state['pid'])
+            for slot in ('active', 'candidate', 'draining'):
+                record = state.get(slot)
+                if record is not None:
+                    recorded.append(record['pid'])
+            if any(type(value) is not int or value <= 0 for value in recorded):
+                return 'unknown'
+            states = {pid_state}
+            for other in set(recorded) - {pid}:
+                states.add(_cloudflared_pid_state(other))
+            if 'cloudflared' in states:
+                return 'running'
+            return 'stopped' if states <= {'dead', 'other'} else 'unknown'
+    except (_ConnectorLifecycleBusy, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return 'unknown'
+
+
 def status(
     config: V2Config | None = None,
     *,
@@ -1437,6 +1485,7 @@ def status(
     pid = _read_pid()
     pid_state = _cloudflared_pid_state(pid)
     running = pid_state == "cloudflared"
+    presence = _connector_presence(pid, pid_state)
     if pid and pid_state in {"dead", "other"}:
         _discard_exited_connector_records(pid)
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None) if config else None
@@ -1450,6 +1499,7 @@ def status(
         "running": running,
         "pid": pid if running or pid_state == "unknown" else None,
         "pid_state": pid_state,
+        "connector_presence": presence,
         "binary_found": bool(binary),
         "binary_path": binary,
         "binary_version": _version(binary) if binary else None,
@@ -1478,6 +1528,8 @@ def status(
     quality = tunnel_quality_snapshot()
     if quality is not None:
         result["tunnel_quality"] = quality
+    if tunnel_renewal.ENABLED and include_network_path:
+        tunnel_renewal.reporting(config, result)
     if running and include_network_path:
         active = _state_connector("active") or {}
         result["network_path"] = cloudflare_network.network_path_snapshot(
@@ -1510,6 +1562,23 @@ def connector_connects(*, within: float = 20.0) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
+
+
+def avibe_state(*, within: float = 0.0) -> str:
+    """How this computer's own Avibe is: ``running``, ``not_answering`` or ``not_running``.
+
+    Behind a connected tunnel only the first opens. One that starts is waited for ``within`` seconds. The process
+    record decides whether it runs, for another program may answer on its port."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + within
+    while not runtime.recorded_ui_is_gone():
+        if _local_ui_healthy(None):
+            return "running"
+        if time.monotonic() >= deadline:
+            return "not_answering"
+        time.sleep(0.5)
+    return "not_running"
 
 
 def _discard_exited_connector_records(pid: int) -> None:
@@ -2009,9 +2078,9 @@ def live_direct_status(config: V2Config, *, wait_for_setting: bool = False) -> d
             time.sleep(0.05)
 
 
-def _local_ui_healthy(config: V2Config) -> bool:
+def _local_ui_healthy(config: V2Config | None) -> bool:
     try:
-        response = requests.get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
+        response = tunnel_quality.local_get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
         return response.ok
     except Exception:
         return False
@@ -2030,6 +2099,8 @@ def _reported_local_version() -> str:
 def runtime_status_payload(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
     config = config or V2Config.load()
     current = status(config)
+    if tunnel_renewal.ENABLED:
+        last_error = tunnel_renewal.reporting(config, current, last_error)
     observed_origin_service = _observed_cloudflared_origin_service()
     payload = {
         "event": event,
@@ -2124,10 +2195,14 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             raise
         _clear_availability_cooldown(source="runtime_status")
         try:
-            if direct_lifecycle is not None:
+            # Only the backend's own answer decides: its ``ok`` is true, and a
+            # missing or false ``direct_access_allowed`` in it is a no. Anything
+            # else that came back as 200 (a portal's page, another service) is
+            # silence, like no answer at all.
+            if direct_lifecycle is not None and isinstance(result, dict) and result.get("ok") is True:
                 direct_lifecycle.accept_runtime_status_response(
                     runtime_status_ticket,
-                    {"ok": True, **result},
+                    {**result},
                 )
         except Exception:
             logger.debug("Direct runtime-status response handoff failed")
@@ -3625,10 +3700,12 @@ def _recovery_refusal_locked(*, manual: bool, emergency: bool, now: float) -> st
     return None
 
 
-def _reserve_recovery(thread: threading.Thread, *, manual: bool, emergency: bool, now: float) -> str | None:
+def _reserve_recovery(thread: threading.Thread, *, manual: bool, emergency: bool, now: float, renewal: bool = False) -> str | None:
     global _RECOVERY_THREAD
     with _RECOVERY_LOCK:
         refusal = _recovery_refusal_locked(manual=manual, emergency=emergency, now=now)
+        if renewal and refusal == 'route_optimization_auto_wait':
+            refusal = None  # Optimization debt is not lane ownership.
         if refusal is None:
             _RECOVERY_THREAD = thread
         return refusal
@@ -4029,10 +4106,12 @@ def _start_candidate_connector(
     requested_protocol: str,
     *,
     pin_attempt: str | None = None,
+    renewal: bool = False,
 ) -> tuple[int, str]:
     from vibe.binding_health import connector_start_denial
     if reason := connector_start_denial(config):
         raise RuntimeError(reason)
+    digest = tunnel_renewal.candidate_hash(config, renewal=renewal) if tunnel_renewal.ENABLED else None
     metrics_url = _allocate_metrics_url()
     candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
     candidate = _connector_record(
@@ -4042,6 +4121,8 @@ def _start_candidate_connector(
         stderr_path=_candidate_cloudflared_stderr_path(),
         requested_protocol=requested_protocol,
     )
+    if digest:
+        candidate['tunnel_token_sha256'] = digest
     if pin_attempt:
         candidate['pin_attempt'] = pin_attempt  # replica ownership, not an authorization token
     _replace_state_connector("candidate", candidate)
@@ -4105,7 +4186,9 @@ def _promote_candidate_connector(
         state["draining"] = active if isinstance(old_pid, int) and old_pid != pid else None
         state["pending_tail_rollback"] = pending_tail_rollback
         state["pid"] = pid
-        if runtime_signature is not None:
+        if tunnel_renewal.ENABLED:
+            tunnel_renewal.promoted(state, runtime_signature)
+        elif runtime_signature is not None:
             state.update(runtime_signature)
         runtime.write_json(_state_path(), state)
         _pid_path().write_text(str(pid), encoding="utf-8")
@@ -4577,6 +4660,8 @@ def _run_route_optimization(
             state["candidate"] = None
             state["draining"] = active if isinstance(old_pid, int) and old_pid != candidate_pid else None
             state["pid"] = candidate_pid
+            if tunnel_renewal.ENABLED:
+                tunnel_renewal.promoted(state)
             runtime.write_json(_state_path(), state)
             _pid_path().write_text(str(candidate_pid), encoding="utf-8")
             _candidate_pid_path().unlink(missing_ok=True)
@@ -4619,8 +4704,11 @@ def _run_route_optimization(
             previous_p95=previous_p95,
             previous_p99=previous_p99,
         )
-    except Exception:
-        logger.warning("Tunnel route optimization failed", exc_info=True)
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and exc.args in (('binding_rejected',), ('reset_in_progress',)):
+            logger.info("Tunnel route optimization deferred: %s", exc)
+        else:
+            logger.warning("Tunnel route optimization failed", exc_info=True)
         _finish_recovery(
             trigger=recovery_trigger,
             manual=manual,
@@ -4756,9 +4844,10 @@ def _quality_monitor_loop(
 ) -> None:
     global _QUALITY_MONITOR_STARTED
     last_report_at = 0.0
-    from vibe import connection_runtime, connection_settings
+    from vibe import binding_health, connection_runtime, connection_settings
 
     pin_window = connection_settings.PinFailureWindow()
+    renewal = tunnel_renewal.Monitor() if tunnel_renewal.ENABLED else None
     previous_probe_tick = 0.0
     restart_schedule = _ConnectorRestartSchedule()
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
@@ -4767,6 +4856,7 @@ def _quality_monitor_loop(
     origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
     origin_target = _OriginControlTarget()
     matched = tunnel_quality.MatchedRouteWindow()
+    rejected = False
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
             started_at = time.monotonic()
@@ -4797,6 +4887,8 @@ def _quality_monitor_loop(
                 loaded = V2Config.load()
             except Exception:
                 loaded = None
+            if renewal is not None:
+                renewal.tick(loaded, active, sample)
             if sample is not None and sample.ready:
                 restart_schedule = _ConnectorRestartSchedule()
             configured_protocol = _configured_protocol(loaded) if loaded is not None else "auto"
@@ -4804,8 +4896,16 @@ def _quality_monitor_loop(
             _normalize_recovery_schedule(legacy=False, now=time.time())
             recovery_state = _recovery_payload().get("state")
             public_health_url = _public_health_url(loaded) if loaded is not None else None
+            # The scheduled revision read owns rejection and re-admission. Keep
+            # local samples and lifecycle cleanup running throughout the pause.
+            if loaded is not None:
+                paused = binding_health.rejected_at(loaded) is not None
+                if paused and not rejected:
+                    logger.info('Tunnel recovery paused: binding_rejected')
+                rejected = paused
             probe_allowed = (
-                running
+                not rejected
+                and running
                 and public_health_url is not None
                 and not _is_cloudflared_pid(candidate.get("pid"))
                 and not _is_cloudflared_pid(draining.get("pid"))
@@ -4820,7 +4920,8 @@ def _quality_monitor_loop(
             # public window fails, slows, or the configured policy suspects the route.
             suspect = (request_path_sample and (not all(request_path_sample.successes)
                                                or max(request_path_sample.latency_ms, default=0) >= 250))
-            automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
+            automatic = (not rejected and loaded is not None and loaded.remote_access.vibe_cloud.enabled
+                         and _automatic_recovery_enabled(loaded))
             profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
             cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
             def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
@@ -4833,7 +4934,7 @@ def _quality_monitor_loop(
                 connection_runtime.observe_pins(
                     pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
                     sample=sample, interval_seconds=interval_seconds,
-                    allow_trial=not running or tunnel_quality.fast_origin(origin_sample, time.monotonic()),
+                    allow_trial=not rejected and (not running or tunnel_quality.fast_origin(origin_sample, time.monotonic())),
                 )
             except _ConnectorLifecycleBusy:
                 pass
@@ -4898,6 +4999,8 @@ def _quality_monitor_loop(
                 last_report_at = now
             time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
     finally:
+        if renewal is not None:
+            renewal.close()
         # Never join a resolver that outlives this monitor.
         origin_probe.close()
         request_probe.close()
@@ -4957,6 +5060,8 @@ def _restore_tracked_rollback_connector(
         state["draining"] = active
         state["pending_tail_rollback"] = None
         state["pid"] = rollback_pid
+        if tunnel_renewal.ENABLED:
+            tunnel_renewal.promoted(state)
         runtime.write_json(_state_path(), state)
         _pid_path().write_text(str(rollback_pid), encoding="utf-8")
     _drain_tracked_connector(active)
@@ -5040,11 +5145,42 @@ def _reconcile_pending_tail_rollback() -> None:
     _finish_reconciled_recovery("failed", result_protocol=previous_protocol)
 
 
+def _reconcile_exited_candidate() -> None:
+    """Release a candidate left behind when its cleanup couldn't take the lock.
+
+    A settings change can be testing a live child outside the lock with no
+    recovery thread. Unlike startup reconciliation, never stop or adopt it.
+    """
+    candidate = _state_connector('candidate')
+    if not candidate or 'pin_attempt' in candidate:
+        return
+    pid = candidate.get('pid')
+    if type(pid) is not int or pid <= 0 or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+        return
+
+    from vibe.connection_settings import journal
+    with _connector_lifecycle(timeout=0, required=True), _RECOVERY_LOCK, _CONNECTOR_LOCK:
+        if _RECOVERY_THREAD is not None or (tunnel_renewal.ENABLED and tunnel_renewal.lane_busy(unknown_is_busy=True)):
+            return
+        if journal.owns_connector_lane():
+            return
+        state = _read_state()
+        if not state or state.get('candidate') != candidate or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+            return
+        path = _candidate_pid_path()
+        if _read_pid_file(path) == pid:
+            path.unlink(missing_ok=True)
+        state['candidate'] = None
+        runtime.write_json(_state_path(), state)
+
+
 def _reconcile_connector_lifecycle() -> None:
     try:
         _reconcile_pending_tail_rollback()
         if _pending_tail_rollback() is None:
             _reconcile_draining_connector()
+        # Only this step requires the shared lock even when opening it fails.
+        _reconcile_exited_candidate()
     except _ConnectorLifecycleBusy:
         logger.debug("Tunnel connector lifecycle is busy; reconciling on a later tick")
     except Exception:
@@ -5126,7 +5262,7 @@ def _reconcile_orphan_candidate() -> bool:
                 return True
             metrics_url = candidate.get("metrics_url")
             try:
-                ready = isinstance(metrics_url, str) and requests.get(
+                ready = isinstance(metrics_url, str) and tunnel_quality.local_get(
                     f"{metrics_url.rstrip('/')}/ready",
                     timeout=0.5,
                 ).ok
@@ -5138,6 +5274,8 @@ def _reconcile_orphan_candidate() -> bool:
                     state["active"] = candidate
                     state["candidate"] = None
                     state["pid"] = candidate_pid
+                    if tunnel_renewal.ENABLED:
+                        tunnel_renewal.promoted(state)
                     runtime.write_json(_state_path(), state)
                     _pid_path().write_text(str(candidate_pid), encoding="utf-8")
                     _candidate_pid_path().unlink(missing_ok=True)
@@ -5175,7 +5313,7 @@ def _reconcile_orphan_candidate_when_free(*, before_listen: bool = False) -> boo
         with _connector_lifecycle(timeout=0):
             with _RECOVERY_LOCK:
                 recovery_running = _RECOVERY_THREAD is not None
-            if recovery_running:
+            if recovery_running or (tunnel_renewal.ENABLED and tunnel_renewal.lane_busy()):
                 return False
             if before_listen and (_state_connector('candidate') or {}).get('pin_attempt'):
                 # A registered comparison may carry streams. Preserve the full
@@ -5319,12 +5457,30 @@ def _write_device_access_switch(config, enabled):
                                binding=binding,subject=subject,device=device,now=int(time.time()))
 
 
+def _discard_invalid_pid_marker() -> None:
+    """Under the lifecycle lock, distinguish a torn PID from a failed read."""
+    path = _pid_path()
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return
+    try:
+        int(text.strip())
+    except ValueError:
+        # An interrupted write can leave an empty file. Never infer anything
+        # about a process from it; the independent slot records still count.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning('Could not remove invalid tunnel PID marker', exc_info=True)
+
+
 def stop(config: V2Config | None = None) -> dict[str, Any]:
     """Stop the connector and withdraw the request that keeps one running."""
 
     from vibe import binding_admission as gate
     try:
-        with _connector_lifecycle():
+        with _connector_lifecycle() as locked:
             if gate.reset_in_progress() and not gate.owns_reset_admission():
                 return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
@@ -5337,6 +5493,8 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
                 logger.warning("Could not withdraw the tunnel connector request", exc_info=True)
                 result = _stop_connector(config)
                 return {**result, "ok": False, "error": "remote_access_request_withdraw_failed", "detail": str(exc)}
+            if locked:
+                _discard_invalid_pid_marker()
             result = _stop_connector(config)
             if requested and result.get('ok'):
                 _record_device_access_switch(config, False)
@@ -5592,7 +5750,9 @@ def _start(
             running_sig = _running_signature(current.get("pid"))
             desired_sig = _runtime_signature(config, binary)
             from vibe.connection_runtime import keep_temporary_connector
-            if ((running_sig == desired_sig or keep_temporary_connector(config, binary, running_sig))
+            if ((running_sig == desired_sig or keep_temporary_connector(config, binary, running_sig)
+                 or (tunnel_renewal.ENABLED and tunnel_renewal.keep_running(
+                     config, running_sig, desired_sig, explicit=record_request)))
                     and _running_connector_has_metrics(current.get("pid"))):
                 _retire_legacy_cloudflared(config, binary)
                 _report_runtime_status_async(config, event="start")
@@ -5696,6 +5856,8 @@ def restore_connector() -> dict[str, Any]:
                 _finish_intent_upgrade()
             if not enabled or not request.is_file():
                 return _stop_connector(config)
+        if tunnel_renewal.ENABLED:
+            tunnel_renewal.wait_before_restore()
         # Downloads must not hold the lifecycle lock. An explicit Stop can win
         # in between, so check the request again in the same lock as the spawn.
         install_failure = _ensure_cloudflared_pin(config)
@@ -7162,12 +7324,14 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None, plain: bool = False, damaged: bool = False) -> dict[str, Any]:
+                        binding_disposition: str | None = None, plain: bool = False, same_avibe: bool = False,
+                        damaged: bool = False) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop.
 
     ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
     who and what it was for, but neither the key nor a request to repeat.
-    ``damaged``: this computer's binding has lost its credentials and gets back the same Avibe, never another.
+    ``same_avibe``: this computer is bound and gets the same Avibe again, never another; ``damaged``: its binding has
+    lost its credentials.
     """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
@@ -7176,7 +7340,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     _run_pending_deferred_context_migration()
     _check_pairing_home()
     ensure_sqlite_state()
-    with _pairing_persist_lock(fresh=damaged):
+    with _pairing_persist_lock(fresh=same_avibe):
         config, identity, pending = local._config(), local._installation_id(), local._pending()
         if identity != installation or local.claim_revision(config, identity, pending) != revision:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7188,9 +7352,10 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
                     or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
-        elif damaged:
+        elif same_avibe:
             cloud = config.remote_access.vibe_cloud
-            if not plain or instance_id != cloud.instance_id or resolve_remote_access(cloud)[1].state != "needs_reentry":
+            if (not plain or instance_id != cloud.instance_id
+                    or resolve_remote_access(cloud)[1].state != ("needs_reentry" if damaged else "ok")):
                 return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7638,8 +7803,12 @@ def _persist_pairing_impl(
     if prepared:
         try:
             prepared = store.prepare_live(prepared)
-        except Exception:
-            return {'ok': False, 'error': 'pairing_save_failed_after_redeem', 'pairing': {'recoverable': True}}
+        except Exception as exc:
+            # As without avault: a computer that keeps nothing sealed is bound all the same, and the service seals it
+            # once that works. In place of sealed credentials the publication below refuses this. Not a warning: a
+            # terminal would print it right above "Binding saved".
+            logger.info('Remote access credentials could not be sealed while binding: %s', type(exc).__name__)
+            prepared = {}
     with _pairing_persist_lock():
         if _read_pending_pairing_record() != (record, None):
             return {'ok': False, 'error': 'pairing_superseded_after_redeem', 'status': 409}
@@ -7816,6 +7985,11 @@ def _persist_pairing_impl(
         from vibe.binding_health import clear_after_publication
         from vibe.binding_unbind import clear_result
         _check_pairing_home()
+        if tunnel_renewal.ENABLED:
+            try:
+                tunnel_renewal.retire()
+            except OSError:
+                pass  # A leftover from the previous pairing is fenced by its epoch.
         try:
             clear_after_publication()
             clear_result()  # A later local-only reset must not revive the old unbind result.
@@ -8115,9 +8289,12 @@ def make_session_cookie(
     account_enroll_before: int | None = None,
     previous: Mapping[str, Any] | None = None,
     owner_signed_out: Mapping[str, Any] | None = None,
+    browser: str | None = None,
+    origin: Any = None,
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
-    browser already holds; the new one takes over its device row and it is signed out."""
+    browser already holds; the new one takes over its device row and it is signed out. ``browser`` is
+    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``)."""
     cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -8160,13 +8337,15 @@ def make_session_cookie(
         "auth_time": issued_at,
         "claims_issued_at": issued_at,
         "device_registered": True,
+        # Written down with its device, so no request of it ever does that again.
+        **({"device_known": True} if browser else {}),
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
     cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
-                            previous=previous, owner_signed_out=owner_signed_out)
+                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin)
     return cookie
 
 
@@ -8177,8 +8356,12 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
+class NewDeviceWaits(Exception):
+    """Signed in correctly, and not confirmed here yet: written down, and without a session."""
+
+
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
-                            account_enroll_before=None, previous=None, owner_signed_out=None):
+                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
@@ -8186,13 +8369,22 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
 
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
+    notify_epoch = pairing_epoch(config) if browser else None
+    if browser and not notify_epoch:
+        logger.warning("a sign-in without a device secret: a new device would be recorded and no mail sent")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
         account_enroll_before=account_enroll_before, previous=previous,
-        owner_signed_out=owner_signed_out,
+        owner_signed_out=owner_signed_out, browser=browser, origin=origin,
+        notify_epoch=notify_epoch,
     )
+    if browser:
+        from vibe.new_device_notices import notify_committed as new_device_committed
+        new_device_committed()
+    if replaced == device_registry.WAITS:
+        raise NewDeviceWaits
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed
@@ -8203,6 +8395,39 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
         old_sid, pending = replaced
         publish_browser_session_revoked(old_sid)
         device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
+
+
+def sign_out_as_host(config, binding, device_id, *, actor=None, prepare=None) -> list[str]:
+    """Sign one device out as this computer itself does, avibe.bot's sign-in of it included. Returns the sessions it ended."""
+    from core import device_channel_release
+    from storage import device_registry
+    from vibe.account_session_revoke import pairing_epoch
+
+    epoch, retired, selection = pairing_epoch(config), None, {}
+    if device_channel_release.SHIPS_V1:
+        from storage.device_cutover import open_paired_source
+
+        retired, selection = set(), {"open_source": open_paired_source}
+    ids, _, _, _ = device_registry.sign_out(
+        binding, None, owner=True, caller=None, device_id=device_id, now=int(time.time()),
+        lifetime=SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
+        by_owner=True, prepare=prepare, actor=actor, retired_channel_devices=retired, **selection)
+    return ids
+
+
+def end_confirmed_device(config, binding, key, *, actor) -> list[str]:
+    """A no that came after a yes: the device is in already, so it is signed out, under whatever id the list has for it now."""
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+
+    for _ in range(3):
+        with get_cached_sqlite_engine().connect() as conn:
+            row = device_guard.by_key(conn, binding, key)
+        if row is None or not row["session_id"]:
+            return []
+        if ids := sign_out_as_host(config, binding, row["device_id"], actor=actor):
+            return ids
+    raise RuntimeError("the device could not be signed out")
 
 
 def signed_out_session(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:
@@ -8339,6 +8564,14 @@ def revoke_browser_session_with_cleanup(
 
 def publish_browser_session_revoked(session_id: str) -> None:
     try:
+        # The transport's door closes with the session, not at its next renewal:
+        # the sidecar ends that device's connection and every stream in it.
+        from vibe import direct_rendezvous
+
+        direct_rendezvous.rendezvous.end_session(session_id)
+    except Exception:
+        logger.debug("failed to end a revoked session's direct admission", exc_info=True)
+    try:
         from vibe.sse_broker import broker
 
         broker.publish(
@@ -8465,8 +8698,9 @@ def parse_session_identity(
     claims_issued_at = _positive_int(payload.get("claims_issued_at"))
     if claims_issued_at is not None:
         cleaned["claims_issued_at"] = claims_issued_at
-    if payload.get("device_registered") is True:
-        cleaned["device_registered"] = True
+    for flag in ("device_registered", "device_known"):
+        if payload.get(flag) is True:
+            cleaned[flag] = True
     if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
         return None
     return cleaned
@@ -9189,6 +9423,41 @@ def resolve_current_authorization(
     return AuthorizationResolution("unavailable", reason="instance_kind_unavailable")
 
 
+def session_counts_without_asking(config: V2Config, identity: Mapping[str, Any]) -> tuple[bool | None, bool]:
+    """Whether a session would be accepted now, looked at and not used.
+
+    For the renewal of a lasting direct admission. It is the check a request
+    passes (``resolve_current_authorization``: the sign-out register, the
+    binding, the authorization record) on the identity that session last
+    showed, with three differences, all of them "less": it asks avibe.bot
+    nothing and schedules no refresh; it renews no cookie; and it notes no
+    activity. Returns ``(counts, is_owner)``; ``counts`` is ``None`` when it
+    cannot tell without asking: an authorization that has to be refreshed, or
+    one a request would only be let through on for the length of an outage.
+    """
+    now = int(time.time())
+    try:
+        if now >= _session_identity_deadline(config, identity):
+            return False, False
+        resolution = resolve_current_authorization(config, identity, now=now, allow_refresh=False)
+    except Exception:
+        logger.debug("lasting direct admission: session check failed", exc_info=True)
+        return None, False
+    if resolution.state == "unavailable":
+        return None, False
+    if not resolution.current:
+        return False, False
+    if resolution.reason == "authorization_grace":
+        # A request would ask avibe.bot here (the claims are due, or the
+        # authorization revision moved or is unknown) and is let through on the
+        # outage grace only when no answer comes. Without asking, that is not
+        # known: a session that was removed or demoted an hour ago looks the same.
+        return None, False
+    from vibe.authorization import context_from_session_payload
+
+    return True, context_from_session_payload(resolution.payload).has_role("owner")
+
+
 async def resolve_current_authorization_async(
     config: V2Config,
     identity: Mapping[str, Any],
@@ -9239,7 +9508,7 @@ def renew_session_cookie(
         "exp": expires_at,
         "auth_time": auth_time,
         "claims_issued_at": int(payload.get("claims_issued_at", payload.get("iat", current))),
-        **({'device_registered': True} if payload.get('device_registered') else {}),
+        **{flag: True for flag in ('device_registered', 'device_known') if payload.get(flag)},
         _SESSION_BROWSER_ID_KEY: browser_session_id,
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }

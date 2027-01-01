@@ -545,12 +545,13 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       return options?.cache === false ? getJson(path) : getCachedJson(path);
     },
     // `quiet`: tidying up after something that is done already, so a failure is the caller's alone.
+    // `recall`: the words are to be used again, so one the Agent may have got is not removed.
     removeQueuedMessage: async (
       sessionId: string,
       messageId: string,
-      options?: { quiet?: boolean },
+      options?: { quiet?: boolean; recall?: boolean },
     ): Promise<{ removed: boolean }> => {
-      const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`;
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}${options?.recall ? '?recall=1' : ''}`;
       if (!options?.quiet) return deleteJson(path);
       const { res, payloadJson } = await requestJson<{ removed: boolean }>(path, { method: 'DELETE' }, path, { handleError: false });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

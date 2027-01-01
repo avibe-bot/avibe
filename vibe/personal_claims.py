@@ -10,6 +10,7 @@ import secrets
 import socket
 import threading
 import time
+from typing import ClassVar
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -75,22 +76,28 @@ class _Source:
 
 
 @dataclass(frozen=True, repr=False)
-class _DamagedSource(_Source):
-    """A binding that has lost its credentials. It gets back the Avibe it names, and nothing is cleared first."""
+class SameAvibeSource(_Source):
+    """A computer that has an Avibe signs in again: it gets that one or nothing, and nothing is cleared first."""
     instance: str
+    damaged: ClassVar[bool] = False
 
     @classmethod
     def load(cls):
         with config_file_lock(fresh=True):
             config, pending = local._config(), local._pending()
             cloud = config.remote_access.vibe_cloud
-            if resolve_remote_access(config)[1].state != "needs_reentry" or not cloud.instance_id:
+            if not cloud.instance_id or resolve_remote_access(config)[1].state != ("needs_reentry" if cls.damaged else "ok"):
                 raise ClaimError("local_binding_changed")
             if pending is not None and not unanswered(pending) and not remote_access._issuer_replay_refused(pending):
                 raise ClaimError("pairing_recovery_required")
             installation = local.ensure_installation_id()
             return cls(installation, local.claim_revision(config, installation, pending), socket.gethostname(),
                        cloud.backend_url, cloud.instance_id)
+
+
+class DamagedSource(SameAvibeSource):
+    """The same for a binding that has lost its credentials."""
+    damaged = True
 
 
 @dataclass(frozen=True, repr=False)
@@ -126,11 +133,15 @@ def unanswered(record) -> bool:
     return bool(record and record["phase"] == "prepared" and not record.get("redeem_request") and not record.get("desktop_enrollment"))
 
 
-def login_may_replace() -> bool:
-    """This computer is unbound but for such a record: the one unfinished state in which a new link loses nothing."""
+def login_may_replace(*, bound: bool = False) -> bool:
+    """This computer has nothing unfinished but such a record: the one state in which a new link loses nothing.
+
+    ``bound``: it has an Avibe beside it, so that only the owner at a terminal goes on, for that same Avibe.
+    """
     with config_file_lock():
         cloud, pending = local._config().remote_access.vibe_cloud, local._pending()
-        return unanswered(pending) and not any((cloud.instance_id, cloud.client_id, cloud.has_any_credential()))
+        here = any((cloud.instance_id, cloud.client_id, cloud.has_any_credential()))
+        return unanswered(pending) and (bool(cloud.instance_id) if bound else not here)
 
 
 def _recover_before_start(on_bound, home):
@@ -259,9 +270,9 @@ def _health_connected() -> bool:
 
 class _Flow:
     constrained = False
-    def __init__(self, mode, locale, *, damaged=False, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, begin=None, confirm=None, show=None, on_bound=None):
+    def __init__(self, mode, locale, *, own=None, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, begin=None, confirm=None, show=None, on_bound=None):
         self.on_bound = on_bound
-        self.damaged = damaged
+        self.own: type[SameAvibeSource] | None = own
         self._home: ClaimHome | None = None
         self.previous_expiry = None
         self.admitted_owner = admitted_owner
@@ -354,10 +365,10 @@ class _Flow:
             with _claim_config_lock(self._home):
                 if local._config().remote_access.vibe_cloud.backend_url not in ("https://avibe.bot", "https://avibe.bot/"):
                     raise ClaimError("invalid_backend")
-        if self.damaged and self.mode != "login":
+        if self.own and self.mode != "login":
             raise ClaimError("sign_in_unavailable")
         source = (_BoundSource.load(self.on_bound) if self.constrained else
-                  _DamagedSource.load() if self.damaged else _Source.load(self.on_bound, self._home))
+                  self.own.load() if self.own else _Source.load(self.on_bound, self._home))
         if self.mode == "desktop" and source.backend not in ("https://avibe.bot", "https://avibe.bot/"):
             raise ClaimError("invalid_backend")
         self.previous_expiry = _outcome().get("expires_at") if not self.constrained else None
@@ -376,7 +387,7 @@ class _Flow:
         except ClaimError as exc:
             if exc.code != "mode_refused":
                 raise
-            if self.damaged:  # Only the new word brings the same Avibe back.
+            if self.own:  # Only the new word brings the same Avibe back.
                 raise ClaimError("sign_in_unavailable") from None
             self.mode = OLDER_MODE[self.mode]
             ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
@@ -465,7 +476,7 @@ class _Flow:
                         self._wait(result.delay, interrupt=False)
                         raise ClaimError("invalid_return")
                     if isinstance(result, Grant):
-                        if self.damaged:
+                        if self.own:
                             # Only the owner of this very Avibe can give it, and it opened this computer before: nothing is
                             # left to ask, unless somebody is at a terminal.
                             other = result.instance != source.instance
@@ -520,17 +531,17 @@ class _Flow:
                             or self._target.existing_id is None and result.binding_disposition == "existing"
                         ):
                             raise ClaimError("fresh_claim_required")
-                        if self.damaged and result.instance_id != source.instance:
+                        if self.own and result.instance_id != source.instance:
                             raise ClaimError("fresh_claim_required")
                         self.update("pairing")
-                        health = self.damaged and _health_connected()
+                        health = self.own is not None and _health_connected()
                         paired = remote_access.pair_personal_claim(
                             key=result.key, backend_url=client.base, device=source.device, revision=source.revision,
                             installation=source.installation, subject=grant.subject, claim_id=ticket.id,
                             instance_id=result.instance_id, hostname=grant.hostname,
                             **({"binding_disposition": result.binding_disposition} if self.constrained else {}),
                             **({"plain": True} if result.plain else {}),
-                            **({"damaged": True} if self.damaged else {}),
+                            **({"same_avibe": True, "damaged": source.damaged} if self.own else {}),
                         )
                         self._check_home()
                         if not paired.get("ok"):
@@ -671,15 +682,15 @@ def binding_from(claim_id: str) -> bool | None:
 
 
 def run_link(*, show_link: Callable[[str], None], expected_subject: str | None = None,
-             confirm: Callable[..., bool] | None = None, locale="en", damaged: bool = False) -> dict:
+             confirm: Callable[..., bool] | None = None, locale="en", own: type[SameAvibeSource] | None = None) -> dict:
     """Supply either a predeclared stable subject or a trusted interactive confirmation adapter.
 
-    ``damaged``: this computer has lost the credentials of its binding, and only the Avibe it names is taken.
+    ``own``: this computer has an Avibe already, with or without its credentials, and only that one is taken.
     """
     if ((expected_subject is None) == (confirm is None) or expected_subject is not None and not text(expected_subject, 200)
             or confirm is not None and not callable(confirm) or not callable(show_link)):
         return {"state": "error", "code": "link_confirmation_required"}
-    return _Flow("login", locale, damaged=damaged, expected=expected_subject, confirm=confirm, show=show_link).run()
+    return _Flow("login", locale, own=own, expected=expected_subject, confirm=confirm, show=show_link).run()
 
 
 @dataclass(frozen=True, repr=False)
@@ -913,7 +924,7 @@ class SignInClaims(RedirectClaims):
                     ticket = self._flow.ticket
                     raise ClaimError("claim_in_progress", 0 if ticket else 1,
                                      claim_id=ticket.id if ticket else None, expires_at=ticket.expiry if ticket else None)
-            flow = self._flow = _Flow("login", locale, damaged=True, on_bound=on_bound)
+            flow = self._flow = _Flow("login", locale, own=DamagedSource, on_bound=on_bound)
             threading.Thread(target=flow.run, name="personal-claim", daemon=True).start()
         flow.ready.wait()
         with flow.lock:
@@ -935,6 +946,33 @@ class SignInClaims(RedirectClaims):
             return None
         view = self.state(flow.ticket.id)
         return view if view["state"] not in ended else None
+
+
+def tunnel_renewed_elsewhere(config) -> bool:
+    """True only when this computer's current binding was refused renewal as renewed elsewhere.
+
+    Local and read-only: never raises and never asks the network.
+    """
+    if config is None:
+        return False
+    try:
+        from vibe import binding_health, tunnel_renewal
+        from vibe.binding_admission import reset_in_progress
+
+        if reset_in_progress():
+            return False
+        pending = local._pending()
+        if pending is not None and not remote_access._issuer_replay_refused(pending):
+            return False
+        cloud = config.remote_access.vibe_cloud
+        if not (cloud.instance_id and cloud.has_credential('instance_secret') and cloud.backend_url):
+            return False
+        if binding_health.rejected_at(config) is not None:
+            return False
+        status = tunnel_renewal.status(config)
+        return status.get('renewal') == 'refused' and status.get('renewal_reason') == 'renewed_elsewhere'
+    except Exception:
+        return False
 
 
 class RebindClaims(RedirectClaims):
@@ -1066,6 +1104,7 @@ class RebindClaims(RedirectClaims):
             if not bound and any((cloud.instance_id, cloud.client_id, cloud.has_any_credential())):
                 raise ClaimError("local_binding_unavailable")
             local._installation_id()  # A damaged correlation file is not an unpaired computer.
+            renewed_elsewhere = state == "bound" and tunnel_renewed_elsewhere(cfg)
         with self._lock:
             flow = self._flow
             claim_id = flow.ticket.id if flow and flow.ticket else None
@@ -1078,7 +1117,8 @@ class RebindClaims(RedirectClaims):
         return {"binding_state": state, "connector_still_running": remote_access._is_cloudflared_pid(remote_access._read_pid()),
                 "can_start": unavailable is None, "unavailable_reason": unavailable, "attempt": attempt,
                 "next_action": "confirm_as_new" if eligible else "rebind" if unavailable is None else None,
-                "reason_code": (attempt or {}).get("reason_code") or ('issuer_replay_refused' if refused else None)}
+                "reason_code": (attempt or {}).get("reason_code") or ('issuer_replay_refused' if refused else None),
+                **({"tunnel_renewed_elsewhere": True} if renewed_elsewhere else {})}
 
 
 redirect_claims = RedirectClaims()

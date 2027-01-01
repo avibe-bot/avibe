@@ -599,6 +599,11 @@ export class ShowPageVoiceDictation {
     this.keeper?.retarget(sessionId);
   }
 
+  /** Record or clear the `client_message_id` of an in-flight / uncertain send on this take. */
+  setSendClientId(clientMessageId: string | undefined): void {
+    this.keeper?.setClientMessageId(clientMessageId);
+  }
+
   /**
    * The surface holding this take is gone (unmounted, navigated away). Nothing is sent from it,
    * but nothing is lost either: a take still recording finishes (what was heard is kept), one

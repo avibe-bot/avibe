@@ -31,17 +31,18 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
 import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
+import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
-import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
+import { functionOffNeedsConfirm, remoteDevices, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, GuardState, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute, WaitingAnswer,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { useRebindOffered } from './useRebindOffered';
-import { claimProblem, rebindRefusal, tunnelFromStatus, type DevicesSnapshot } from './wire';
+import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
 /** A follow reads again this long after the read before it answered: soon at first, then less often. */
@@ -88,6 +89,8 @@ export function DevicesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { showToast } = useToast();
+  /** The switch for new devices, from the press until the page has read how it stands, and the lines after turning it on. */
+  const [guardChange, setGuardChange] = useState<GuardState | null>(null);
   const { remote, capabilities, instanceKind, letters } = useInstanceAuthorization();
   const rebindOffered = useRebindOffered();
   // The instance's owner, not everyone who may operate it: only the owner is answered on what
@@ -101,6 +104,7 @@ export function DevicesPage() {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [credentialsDamaged, setCredentialsDamaged] = useState(false);
+  const [bindingRejected, setBindingRejected] = useState(false);
   const [damagedRebind, setDamagedRebind] = useState<Extract<RebindState, { state: 'damaged' }> | null>(null);
   /** Tracks whether `GET /api/remote-access/rebind` has answered since credentials became damaged,
    *  so the old clearing fallback never flashes while the overview is still in flight or unreachable. */
@@ -128,6 +132,8 @@ export function DevicesPage() {
   const names = useRef<(id: string | undefined) => string | null>(() => null);
   const [unrecognizedChange, setUnrecognizedChange] = useState<{ hostname: string } | undefined>();
   const [detail, setDetail] = useState<string | undefined>();
+  const [answering, setAnswering] = useState<WaitingAnswer | null>(null);
+  const detailRef = useLatestRef(detail);
   const [confirm, setConfirm] = useState<DevicesConfirm | undefined>();
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
@@ -166,6 +172,18 @@ export function DevicesPage() {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
     if (localOwner) {
+      const rebindPromise = api.rebind();
+      void rebindPromise
+        .then((rebindState) => {
+          if (!current()) return;
+          setBindingRejected('rejected' in rebindState && rebindState.rejected === true);
+        })
+        .catch((error) => {
+          if (!current()) return;
+          if (error instanceof DevicesApiError && (error.status === 404 || rebindUnavailable(error.code) !== null)) {
+            setBindingRejected(false);
+          }
+        });
       void api.remoteCredentialsDamaged()
         .then((next) => {
           if (!current() || next === null) return;
@@ -175,7 +193,7 @@ export function DevicesPage() {
             setDamagedOverviewMode('pending');
             return;
           }
-          void api.rebind()
+          void rebindPromise
             .then((rebindState) => {
               if (!current()) return;
               if (rebindState.state === 'damaged' && rebindState.canSignIn === true) {
@@ -237,7 +255,9 @@ export function DevicesPage() {
         setStatusRead('known');
         // Read again through a tunnel that was supposed to be gone: it was not turned off after
         // all. What is known is only that the answer was lost.
-        if (nextStatus.running) setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
+        if (nextStatus.running || connectorPresenceNotStopped(nextStatus)) {
+          setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
+        }
       } else if (!closingFromAfar.current && !restrictingFromAfar.current) {
         setStatusRead('unknown');
       }
@@ -342,6 +362,12 @@ export function DevicesPage() {
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const damaged = localOwner && credentialsDamaged;
+  const connectorStopped = statusRead === 'known' && connectorConfirmedStopped(status);
+  const refused = localOwner && bindingRejected && !damaged && connectorStopped;
+  const connectorUnconfirmed = statusRead === 'known'
+    && status !== null
+    && !status.running
+    && (connectorPresenceNotStopped(status) || (localOwner && bindingRejected && !damaged && !connectorStopped));
   const damagedCanSignIn = damaged && damagedOverviewMode === 'signIn';
   const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
     reportRemoteAuthorizationState('changed');
@@ -358,10 +384,10 @@ export function DevicesPage() {
     onBound: handleDamagedSignInBound,
   });
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
-  const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
-  // An unbinding the instance carries on with is followed too, until it settles.
+  const connecting = !refused && (startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting'));
+  // An unbinding the instance carries on with, or a passing unknown connector presence, is followed too.
   const unbinding = snapshot.unbind?.state === 'unbinding';
-  const following = recovering || connecting || unbinding;
+  const following = recovering || connecting || unbinding || connectorUnconfirmed;
   useEffect(() => {
     if (!following) return undefined;
     // One read at a time, the next timed from the answer. On a fixed 2 s interval a list that
@@ -525,6 +551,7 @@ export function DevicesPage() {
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    if (refused) return { state: 'refused', host, account: owner ? selfAccount : undefined };
     const organization = instanceKind === 'organization';
     // Show the sign-in row only while sign-in is offered or a claim is actively running. If the
     // overview stops offering sign-in after a refusal, fall back to the Connection row with the
@@ -543,14 +570,14 @@ export function DevicesPage() {
         ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}),
       }
       : undefined;
-    if (statusRunning || statusPidState === 'unknown') {
+    if (statusRunning || statusPidState === 'unknown' || connectorUnconfirmed) {
       return {
         state: 'on',
         host,
         // The owner's own account, where this session carries one (at the computer itself it does not).
         account: owner ? selfAccount : undefined,
-        tunnel: liveTunnelState ?? 'unknown',
-        ms: liveTunnelMs,
+        tunnel: connectorUnconfirmed ? 'unknown' : (liveTunnelState ?? 'unknown'),
+        ms: connectorUnconfirmed ? undefined : liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
         ...damagedFlags,
@@ -560,6 +587,7 @@ export function DevicesPage() {
   }, [
     claimIssue,
     claimRequest.requested,
+    connectorUnconfirmed,
     damaged,
     damagedCanSignIn,
     damagedOverviewMode,
@@ -574,6 +602,7 @@ export function DevicesPage() {
     liveTunnelMs,
     liveTunnelState,
     owner,
+    refused,
     selfAccount,
     startingStill,
     statusDirectOn,
@@ -639,7 +668,7 @@ export function DevicesPage() {
       setSwitching(false);
       setConfirm(undefined);
       if (!read.readable) setProblem(outcome === 'done' ? 'closedFromAfar' : 'offFromAfar');
-      else if (!read.status?.running) setProblem('closedFromAfar');
+      else if (!(read.status?.running || connectorPresenceNotStopped(read.status))) setProblem('closedFromAfar');
       else if (outcome === 'done') setProblem('closedFromAfar');
       else if (outcome === 'refused') refused();
       else setProblem('lost');
@@ -958,13 +987,63 @@ export function DevicesPage() {
     else setConfirm('this-computer-only');
   }, [devicesRef, restrictToThisComputer]);
   const handleOpenDevice = useCallback((id: string) => setDetail(id), []);
-  const handleCloseDevice = useCallback(() => setDetail(undefined), []);
+  const handleCloseDevice = useCallback(() => { setDetail(undefined); setAnswering(null); }, []);
   const handleSignOutDevice = useCallback((id: string) => {
     const device = devicesRef.current.find((each) => each.id === id);
     if (!device) return;
     setDetail(id);
     void signOut(device);
   }, [devicesRef, signOut]);
+  useEffect(() => {
+    const again = () => void load();
+    window.addEventListener(DEVICES_WAITING_EVENT, again);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, again);
+  }, [load]);
+  const handleGuardChange = useCallback((on: boolean) => {
+    setGuardChange({ on, busy: true });
+    void api.setGuard(on).then(
+      async (known) => {
+        await load();
+        setGuardChange(on && known > 0 ? { on, justOn: { known } } : null);
+      },
+      async () => {
+        // The change or only its answer was lost: how it stands is read, and `guard` says which.
+        await load();
+        setGuardChange({ on, failed: true });
+      },
+    );
+  }, [load]);
+  const handleDismissGuardNote = useCallback(() => setGuardChange(null), []);
+  const handleAnswerWaiting = useCallback((id: string, yes: boolean) => {
+    const device = devicesRef.current.find((each) => each.id === id);
+    if (!device) return;
+    setAnswering({ device, answer: 'busy' });
+    void api.answerWaiting(id, yes).then(
+      (state) => {
+        // Refused, it stays open: what he should do next stands there.
+        if (state === 'no' && detailRef.current === id) return setAnswering({ device, answer: 'no' });
+        setAnswering(null);
+        if (state === 'no') return showToast(t('devices.guard.card.keptOut'), 'success');
+        setDetail((current) => (current === id ? undefined : current));
+        const letIn = device.group === 'others' ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn';
+        return showToast(t(state === 'yes' ? letIn : 'devices.guard.card.expired'), state === 'yes' ? 'success' : 'warning');
+      },
+      () => {
+        setAnswering(null);
+        showToast(t('devices.guard.card.failed'), 'error');
+      },
+    ).finally(() => void load());
+  }, [detailRef, devicesRef, load, showToast, t]);
+  // Between the press and its answer the switch stands where he put it; otherwise it shows what this Avibe last said.
+  const guard = useMemo<GuardState | undefined>(() => {
+    if (!snapshot.guard?.canChange) return undefined;
+    const { on } = snapshot.guard;
+    if (guardChange?.busy) return { on: guardChange.on, busy: true };
+    const lost = guardChange?.failed === true;
+    // It went through after all, and nobody said how many that are: whoever is signed in was confirmed with it.
+    const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
+    return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
+  }, [guardChange, snapshot.devices, snapshot.guard]);
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1032,6 +1111,9 @@ export function DevicesPage() {
       unlinkedHealth={snapshot.unlinkedHealth}
       healthHistory={snapshot.healthHistory}
       unrecognizedChange={unrecognizedChange}
+      tunnelRenewedElsewhere={snapshot.tunnelRenewedElsewhere}
+      remote={remote}
+      organization={instanceKind === 'organization'}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
       unbind={unbindProp}
@@ -1072,6 +1154,12 @@ export function DevicesPage() {
       onCloseDevice={handleCloseDevice}
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
+      guard={guard}
+      answering={answering ?? undefined}
+      guardOn={snapshot.guard?.on}
+      onGuardChange={handleGuardChange}
+      onDismissGuardNote={handleDismissGuardNote}
+      onAnswerWaiting={handleAnswerWaiting}
       onSignOutOthers={handleSignOutOthers}
       onDisconnectHealth={handleDisconnectHealth}
       onClearHealth={handleClearHealth}

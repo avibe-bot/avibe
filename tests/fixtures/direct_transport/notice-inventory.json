@@ -2352,11 +2352,11 @@
     },
     {
       "name": "tokio",
-      "version": "1.55.0",
-      "crate_sha256": "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e",
+      "version": "1.55.1",
+      "crate_sha256": "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec",
       "license": "MIT",
       "bundled_notices": [
-        "tokio-1.55.0/LICENSE"
+        "tokio-1.55.1/LICENSE"
       ],
       "license_file": null
     },
@@ -2984,5 +2984,5 @@
     }
   ],
   "source_sha": "0e0fdaae76f7e317af8f3707a0123e71f372f822",
-  "lockfile_sha256": "959b0b12bcd1234b8bf01045079f60da2a8c65befa03c0f51fe33803b1c46447"
+  "lockfile_sha256": "ca4ba54a60b2288dc61bda1a5ff85b930b3ba815775386dde8294c8d3efa70f3"
 }

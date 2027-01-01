@@ -505,6 +505,7 @@ class Agent:
         self._discard_blank_final = discard_blank_final
         # Asked once a response would end the run: an input here goes on with it, as a follow-up would.
         # ``closed``: it is the last that came in. The host's work was done by then, so a request is asked once.
+        # Behind an answer broken off for safety it was not done: that input is work like any other.
         self._closing = closing
         self.closed = False
         self._speaks_by_send = speaks_by_send
@@ -1731,7 +1732,7 @@ class Agent:
             if not discard:
                 row = await self._response(message, final=final, replied=replied, superseded=superseded)
             for item in pending:
-                await self._consume_queued(queue, item)
+                await self._consume_queued(queue, item, closes=message.stop_reason != "safety")
                 if queue is self._steers:
                     consumed.append(item)
         finally:
@@ -2042,7 +2043,7 @@ class Agent:
             if steerable:
                 await self._drain_steers(emit)
 
-    async def _consume_queued(self, queue: Optional[deque[AgentInput]], item: AgentInput) -> None:
+    async def _consume_queued(self, queue: Optional[deque[AgentInput]], item: AgentInput, *, closes: bool = True) -> None:
         # Only the worker removes heads; admission only appends. Leave the head in place on
         # failure, and join a successful write through acknowledgement even if a concurrent
         # steer holds the lock for its admission callback when the consumer closes.
@@ -2052,7 +2053,7 @@ class Agent:
                 if queue is not None:
                     assert queue[0] is item
                     queue.popleft()
-                elif not self._steers and not self._follow_ups:
+                elif closes and not self._steers and not self._follow_ups:
                     self.closed = True
 
         await self._scope.call(commit, interruptible=False)
@@ -3580,6 +3581,10 @@ class Agent:
                             reply = SideReply(message, rounds, total_usage(), left, closed)
                             await save_step(checked=left, complete=True)
                             break
+                        # The stored audit leaves ``messages`` out. Without the beginning of what was refused nobody could say why
+                        # GPT had given 7 tokens in place of its memory (2026-12-31), nor see it where the follow-up healed it.
+                        refused = checkpoint_text(message)
+                        finished.setdefault("refused", []).append({"text": refused[:300], "characters": len(refused)})
                         if repaired is not None or turn.repair is None:
                             # Its text stays in the audit only; the caller's context is untouched.
                             error = f"The {turn.purpose} turn's reply is not a {turn.purpose}: {problem}."

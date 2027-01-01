@@ -182,7 +182,7 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "Watch waiter contract" in body
     assert "`--when next` lets that Turn finish first" in body
     assert "`vibe send sesabc1234567 <<'MSG_END'`" in body
-    assert "`vibe who set - <<'MSG_END'`" in body
+    assert "vibe who set" not in body
     assert "Use `--at` only for real clock constraints" in body
     assert "hand off on completion, or use a `Watch`" in body
     # The resident roster (core/prompts/harness-agents.md) owns the live Bot/Agent tables
@@ -312,7 +312,7 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
             raise AssertionError(f"agent-prompt-audit teaches an unparseable command: {example!r}") from exc
 
 
-def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> None:
+def test_guidance_teaches_letters_that_ask_and_not_results_carried_back() -> None:
     """bots.md D4, changed 2026-12-28: a result is a letter; no callback, no receipt with the last reply, no waiting inline."""
     stale = (
         "return through callbacks",
@@ -341,7 +341,7 @@ def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> Non
     assert "--callback" not in roster and "--no-callback" not in roster
     for path in ("core/prompts/harness-agents.md", "skills/use-avibe-harness/SKILL.md"):
         body = _read(path)
-        assert "--no-reply" in body
+        assert "--ask" in body and "--no-reply" not in body
 
 
 def test_built_in_shell_examples_single_quote_free_text() -> None:

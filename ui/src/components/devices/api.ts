@@ -5,10 +5,10 @@ import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, signInAttemptFromWire, type DevicesSnapshot,
+  signedOutFromWire, signInAttemptFromWire, waitingFromWire, type DevicesSnapshot,
 } from './wire';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
+  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
   SignedOutDevice, SignInAttempt,
 } from './types';
 
@@ -37,6 +37,8 @@ export class LostAnswer extends Error {
   }
 }
 
+/** An answer about a new device, and its switch: then the page says that it did not go through, and looks how it stands. */
+const GUARD_DEADLINE_MS = 20_000;
 const PREVIEW_DEADLINE_MS = 10_000;
 
 async function postWithDeadline(path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -209,6 +211,22 @@ export const devicesApi = {
         .filter((each): each is DeviceActivity => each !== null),
       nextCursor: typeof body.next_cursor === 'string' && body.next_cursor ? body.next_cursor : null,
     };
+  },
+  /** Who waits for this viewer's answer, for the card on whatever page is open. */
+  waiting: async (): Promise<Device[]> => {
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/waiting', { signal }));
+    return (Array.isArray(body.waiting) ? body.waiting : []).map(waitingFromWire).filter((each): each is Device => each !== null);
+  },
+  /** How it stands afterwards: somebody else may have answered, or nobody in time. */
+  answerWaiting: async (id: string, yes: boolean): Promise<'yes' | 'no' | 'expired' | 'gone'> => {
+    const { state } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post(`/api/devices/waiting/${encodeURIComponent(id)}`, { yes }, signal));
+    if (state === 'yes' || state === 'no' || state === 'expired' || state === 'gone') return state;
+    throw new DevicesApiError(200, 'unknown_answer', {});
+  },
+  /** Answers how many devices count as confirmed from now. */
+  setGuard: async (on: boolean): Promise<number> => {
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
+    return typeof body.known === 'number' ? body.known : 0;
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
   signOutOthers: async () => signOutAnswer(await post('/api/devices/sign-out-others')),

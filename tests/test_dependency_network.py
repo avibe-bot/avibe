@@ -254,7 +254,10 @@ def test_dependency_error_message_reports_exhausted_attempts() -> None:
 
 @pytest.mark.parametrize(("repository", "root"), sorted(release_mirror.REPOSITORIES.items()))
 def test_release_assets_of_every_mirrored_repository_try_the_mirror_first(repository, root) -> None:
-    url = f"https://github.com/{repository}/releases/download/v1.0.0/tool_1.0.0%2Bbuild.tar.gz"
+    base = "https://nodejs.org/dist" if repository == release_mirror.NODE_REPOSITORY else (
+        f"https://github.com/{repository}/releases/download"
+    )
+    url = f"{base}/v1.0.0/tool_1.0.0%2Bbuild.tar.gz"
 
     assert dependency_network.download_sources(url) == [
         f"https://dl.avibe.bot/{root}releases/v1.0.0/tool_1.0.0%2Bbuild.tar.gz",

@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
@@ -3277,7 +3278,18 @@
           "opencode": "OpenCode 配置"
         },
         "detailsLabel": "导入时会做什么",
-        "details": "订阅登录转交模型网关托管；API Key 直接复制导入，原配置默认保留。导入时不联网检查 Key，也不拉取模型列表，Key 能不能用要等实际调用时才知道。"
+        "details": "订阅登录转交模型网关托管；API Key 直接复制导入，原配置默认保留。导入时不联网检查 Key，也不拉取模型列表，Key 能不能用要等实际调用时才知道。",
+        "silentProjects": {
+          "one": "「{{name}}」没有回应，里面的 Key 这次没有导入。它回来以后会重新列出来。",
+          "many_one": "有 {{count}} 个项目没有回应，里面的 Key 这次没有导入。它回来以后会重新列出来。",
+          "many_other": "有 {{count}} 个项目没有回应，里面的 Key 这次没有导入。它们回来以后会重新列出来。",
+          "scanMany_one": "Avibe 现在读不到 {{count}} 个项目的文件夹。",
+          "scanMany_other": "Avibe 现在读不到 {{count}} 个项目的文件夹。",
+          "shellKeptOne": "你终端启动文件里的 Key 这次没有清理，因为那个项目可能还在用。项目回来以后会一起列出来，那时再清理。",
+          "shellKeptMany": "你终端启动文件里的 Key 这次没有清理，因为这些项目可能还在用。项目回来以后会一起列出来，那时再清理。",
+          "show": "查看项目",
+          "hide": "收起项目"
+        }
       },
       "sourceTest": {
         "open": "测试",
@@ -6885,8 +6897,6 @@
       "source": "来源",
       "parentRun": "父 Run",
       "callback": "回传",
-      "replyPolicy": "回复方式",
-      "noReply": "无需回复",
       "notifyOnFailure": "失败时通知",
       "effort": "推理 {{value}}",
       "waitingSince": "开始等待",
@@ -7044,6 +7054,8 @@
     },
     "runsRow": "运行记录",
     "emptyWaiting": "现在没有在等的事。",
+    "emptyPaused": "没有暂停的。",
+    "emptyFinished": "没有已结束的。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7366,6 +7378,8 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineHasNoRoom": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
+      "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -9136,7 +9150,7 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
-      "memberDoes": "能做的和你一样：看所有项目、展示页面，还有你和伙伴说过的每一句话，让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员、解绑或转让这台 Avibe。",
+      "memberDoes": "能做的和你一样：能看所有项目、展示页面、你和伙伴说过的每一句话，还有伙伴往来的信；能以伙伴的名义寄信和邮件；能让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员，也不能解绑或转让这台 Avibe。",
       "reads": {
         "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。"
       },
@@ -9409,6 +9423,8 @@
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
       "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
+      "gatewayDownloadDiskFull": "磁盘空间不够，下载没有成功。腾出空间以后会自动继续。",
+      "gatewayDownloadFailedOther": "下载没有成功，会自动再试。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -9458,6 +9474,7 @@
       "summaryAdded_one": "已添加 {{count}} 个供应商：{{names}}",
       "summaryAdded_other": "已添加 {{count}} 个供应商：{{names}}",
       "summaryError": "连接未完成，请检查配置后重试",
+      "scanSilentFolder": "有个项目文件夹暂时读不到，没能查找可导入的 Key。",
       "actionImport_one": "迁移 {{count}} 个 Key 并继续",
       "actionImport_other": "迁移 {{count}} 个 Key 并继续",
       "actionRetryImport_one": "查看 {{count}} 项迁移状态",
@@ -9919,6 +9936,9 @@
       "availableDetail": "更新后 Avibe 会重新启动，对话和设置都会保留。",
       "availableInstanceDetail": "更新时 {{name}} 会重新启动，通常一两分钟，正在进行的工作可能中断。",
       "availableAppDetail": "更新时这台电脑上的 Avibe 会重新启动，{{name}} 不受影响。",
+      "layerAvailableDetail_one": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
+      "layerAvailableDetail_other": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
+      "layerTouches": "{{detail}}这次改到了{{what}}，更新前会先备份数据库。",
       "instanceUnauthorized": "这里读不到 {{name}} 的更新状态。",
       "notChecked": "还没有检查过更新",
       "disabled": "这个版本不能自动更新",
@@ -9938,6 +9958,10 @@
       "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
       "rolledBack": "Avibe {{version}} 没能启动，已自动换回现在这个版本，没有删除任何数据。",
+      "layerFailed": "没能换到 Avibe {{version}}，已自动换回现在这个版本，没有删除任何数据。",
+      "layerFailedNoVersion": "没能换到新版本，已自动换回现在这个版本，没有删除任何数据。",
+      "withdrawn": "Avibe {{version}} 被撤回了，已自动换回现在这个版本，没有删除任何数据。",
+      "withdrawnNoVersion": "新版本被撤回了，已自动换回现在这个版本，没有删除任何数据。",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
       "updatedNamed": "{{name}} 已更新",
@@ -9991,6 +10015,10 @@
       "setting": {
         "title": "设置没有更改成功",
         "detail": "运行 Avibe 的电脑没有接受这次更改，可以重试。"
+      },
+      "disk-full": {
+        "title": "电脑空间不够，先不更新",
+        "detail": "可用空间不到 10 GB，更新前没法备份数据库。腾出一些空间后再点「更新」。"
       }
     },
     "action": {
@@ -10000,6 +10028,10 @@
       "refreshBuild": "刷新构建信息",
       "updateNamed": "更新 {{name}}",
       "updateApp": "更新桌面应用"
+    },
+    "layerTouch": {
+      "vault": "保险库",
+      "signIn": "登录"
     },
     "setting": {
       "prereleases": "接收预览版",
@@ -10127,6 +10159,7 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "refused": "远程访问没有连上：这台电脑的绑定已经失效。重新绑定就能恢复。",
       "held": {
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
@@ -10297,7 +10330,8 @@
     "ownAvibes": {
       "two": "{{first}} 和 {{second}}",
       "more": "{{first}}、{{second}} 等 {{count}} 台",
-      "stay": "通讯录里你的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。"
+      "stay": "通讯录里你的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。",
+      "stayManager": "通讯录里所有者的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。"
     },
     "confirm": {
       "turnOffTitle": "关闭远程访问？",
@@ -10401,7 +10435,7 @@
       "changeDomain": "更改域名",
       "unavailable": "现在读不准连接方式的状态，先不显示这些设置。稍后再试。",
       "stateUnknown": "未知",
-      "notConnected": "没连上",
+      "notConnected": "未连接",
       "directOffWarning": "关掉直连后，只能靠直连连上的手机会断开，换到能连 Cloudflare 的网络才恢复。",
       "refusedDirect": "没有改：现在确认不了 Cloudflare 隧道是通的，关掉可能让你断开。稍后再试。",
       "refusedRelay": "没有改：现在确认不了 Cloudflare 隧道是通的，改了可能让你断开。稍后再试。",
@@ -10621,10 +10655,20 @@
       "action": "去重新绑定",
       "bodySupport": "现在的 {{host}} 不是在这台电脑上改的，可能有人拿到了它的设备密钥。请联系 <mail>{{email}}</mail>。"
     },
+    "renewedElsewhere": {
+      "title": "这里的远程访问钥匙已经过时",
+      "body": "这个 Avibe 的钥匙已经换过新的，这里还是旧的。常见的原因有两种：这里恢复过以前的备份，或者同一个 Avibe 还在另一台电脑上。远程访问只要断开一次，这里就连不回来了。",
+      "atComputer": "要继续用这一台，请在这里重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上重新绑定，它的远程访问就会停止。",
+      "fromElsewhere": "要继续用这一台，请到运行它的电脑上打开「设备」里的「连接方式」，重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上这样做，它的远程访问就会停止。",
+      "organization": "要继续用这一台，请这个 Avibe 的所有者在它所在的电脑上打开终端，运行 vibe remote login，重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上这样做，它的远程访问就会停止。",
+      "rebindLine": "这里的远程访问钥匙已经过时，断开一次就连不回来。重新绑定就好；别处如果还有一份，它的远程访问会停止。"
+    },
     "rebind": {
       "title": "重新绑定远程访问",
       "hint": "怀疑有人动过这台电脑的远程访问时用：旧的设备密钥会作废。",
       "action": "重新绑定",
+      "organization": "这个 Avibe 属于一个组织，要在终端里重新绑定：在运行 Avibe 的那台电脑上打开终端，运行 vibe remote login，用拥有这个 Avibe 的账号登录。",
+      "organizationKeeps": "地址、能打开它的人和对话都不变；手机和浏览器要重新登录一次。",
       "fromComputer": "重新绑定远程访问要在运行 Avibe 的那台电脑上做：在那台电脑上打开 Avibe，进入「设备」的「连接方式」。",
       "rejected": "avibe.bot 已经连续至少两次拒绝这台电脑的绑定。这个 Avibe 可能在 avibe.bot 上被删除了，也可能被另一台电脑重新绑定了；这台电脑看不出原因。",
       "rejectedTunnelRunning": "avibe.bot 已经连续至少两次拒绝这台电脑的绑定。这个 Avibe 可能在 avibe.bot 上被删除了，也可能被另一台电脑重新绑定了；这台电脑看不出原因。隧道还在运行，但这不代表绑定仍然被接受。",
@@ -10718,6 +10762,117 @@
       "done": "这台电脑已解除绑定",
       "notChanged": "没有解除绑定，什么都没变。avibe.bot 不允许在这里解除这个 Avibe 的绑定；远程访问的开关恢复到了按下之前。",
       "thatComputer": "运行 Avibe 的那台电脑"
+    },
+    "guard": {
+      "title": "新设备需要我确认",
+      "lead": "没见过的设备登录后，需要你点「是我」才能进入。",
+      "lastWay": "其他设备都用不了时，只能在运行 Avibe 的电脑上确认新设备。",
+      "desktopFirst": "其他电脑上的 Avibe 桌面应用要先更新，才能再打开这台。",
+      "justOn_one": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
+      "justOn_other": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
+      "justOnDismiss": "知道了",
+      "failed": "没有完成，请再试一次。",
+      "waiting": "等你确认",
+      "card": {
+        "title": "一台新设备等你确认",
+        "titleOther": "{{account}} 的一台新设备等你确认",
+        "yes": "是我",
+        "no": "不是我",
+        "yesOther": "允许",
+        "noOther": "不允许",
+        "close": "收起",
+        "letIn": "已确认。",
+        "letInOther": "已允许。",
+        "keptOut": "已拒绝。",
+        "then": "有人在用你的账号登录。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "expired": "这个请求已过期。",
+        "failed": "没有完成，请再试一次。",
+        "more_one": "还有 {{count}} 台等你确认",
+        "more_other": "还有 {{count}} 台等你确认"
+      },
+      "facts": {
+        "device": "设备",
+        "account": "账号",
+        "time": "时间",
+        "from": "来自",
+        "firstCame": "首次登录",
+        "yes": "确认"
+      },
+      "seen": {
+        "direct": "直连，由这台 Avibe 直接记录",
+        "tunnel": "经隧道，由 Cloudflare 提供"
+      },
+      "yesBy": {
+        "device": "在 {{device}} 上",
+        "host": "在运行 Avibe 的电脑上",
+        "guardOn": "打开开关时已登录"
+      },
+      "wait": {
+        "title": "这是一台新设备",
+        "lead": "需要你确认，它才能打开这个 Avibe。",
+        "leadInvited": "需要所有者允许，它才能打开这个 Avibe。",
+        "owner": "这个 Avibe 的所有者",
+        "ownerHow": "请对方打开 Avibe，点「允许」",
+        "full": "等待确认的新设备太多了，这一台暂时进不来。请先在常用的设备上，或者在运行 Avibe 的电脑上处理它们，然后重新登录。",
+        "thisDevice": "这台设备",
+        "ways": "下面任何一种方式都可以",
+        "known": "常用的设备",
+        "knownHow": "打开 Avibe，点「是我」",
+        "knownNone": "还没有",
+        "host": "运行 Avibe 的电脑",
+        "hostHow": "打开 Avibe，点「是我」",
+        "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
+        "listening": "在等你确认",
+        "listeningOwner": "在等所有者允许",
+        "opening": "已确认，正在打开…",
+        "until": "{{time}} 前有效",
+        "signOut": "退出登录",
+        "refused": "这台设备没有获准进入这个 Avibe。",
+        "expired": "这个请求已过期，没有人确认。",
+        "left": "这台设备已退出登录。",
+        "again": "重新登录",
+        "offline": "无法连接。恢复连接后，这一页会自动更新。"
+      },
+      "strike": {
+        "titleIn": "让这台设备退出？",
+        "leadIn": "退出以后，它不能再打开你的 Avibe。",
+        "actionIn": "让它退出",
+        "doneIn": "已退出。",
+        "then": "有人用你的账号登录过。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "used": "这个链接已经用过了。",
+        "expired": "这个链接已经过期。",
+        "expiredLead": "要退出一台设备，请打开 Avibe 的「设置 › 设备」。",
+        "unread": "现在连不上，这个链接还没读到。",
+        "gone": "这台设备已经不在了。",
+        "failed": "没有完成，请再试一次。",
+        "titleWaiting": "拒绝这台设备？",
+        "leadWaiting": "它还没有进来。拒绝以后，它这一次登录失效。",
+        "actionWaiting": "拒绝它",
+        "doneWaiting": "已拒绝。"
+      },
+      "activity": {
+        "firstSignedIn": "{{device}} 首次登录",
+        "from": "{{said}} · {{from}}",
+        "formerFirstSignedIn": "一台已不在列表里的设备首次登录",
+        "signedOutLink": "{{device}} 已被退出 · 由邮件里的链接操作",
+        "formerSignedOutLink": "一台已不在列表里的设备已被退出 · 由邮件里的链接操作",
+        "asked": "{{device}} 等待确认",
+        "letIn": "{{device}} 已确认",
+        "letInBy": "{{device}} 已确认 · 由 {{actor}} 操作",
+        "keptOut": "{{device}} 已被拒绝",
+        "keptOutBy": "{{device}} 已被拒绝 · 由 {{actor}} 操作",
+        "keptOutLink": "{{device}} 已被拒绝 · 由邮件里的链接操作",
+        "on": "「新设备需要我确认」已打开",
+        "off": "「新设备需要我确认」已关闭",
+        "by": "{{said}} · 由 {{actor}} 操作"
+      },
+      "detail": {
+        "signOutOwn": "这台设备会退出 {{account}}，不能再打开你的 Avibe；它再登录时，需要你重新确认。",
+        "signOutMember": "这台设备会退出 {{account}}，不能再打开这个 Avibe；它再登录时，需要重新确认。",
+        "signOutPlain": "这台设备会退出，不能再打开这个 Avibe；它再登录时，需要重新确认。",
+        "signOutPerson": "只结束这台设备的访问。{{person}} 仍在访问名单里；这台设备再登录时，需要重新确认。",
+        "signOutPersonPlain": "只结束这台设备的访问。对方仍在访问名单里；这台设备再登录时，需要重新确认。"
+      }
     }
   },
   "domainField": {
@@ -10781,6 +10936,8 @@
     "takenBack": "已收回",
     "keptTabs": "标签页都还在你这里。",
     "done": "完成",
+    "newDeviceWaits": "这个浏览器是新设备，在 Avibe 里确认后会自动连上。",
+    "linkEnded": "实例断开了这个浏览器，需要时可以重新连接。",
     "identityFailed": "实例身份校验未通过。",
     "instanceKeyChanged": "实例安全密钥已变更。",
     "reconnectConfirmationTitle": "重新连接前请确认",
@@ -11100,6 +11257,10 @@
     "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
+    "labels": {
+      "title": "标签",
+      "new": "新标签"
+    },
     "title": "通讯录",
     "partnersHere": "本机伙伴",
     "myFriends": "联系人",
@@ -11142,34 +11303,48 @@
     },
     "own": {
       "section": "我的实例",
+      "sectionManager": "所有者的其他 Avibe",
       "mine": "是我的",
       "notMine": "不是我的",
       "kept": "好，它还在你的通讯录里。",
       "ask": {
         "appeared": "你账号里新出现的一台 Avibe",
+        "appearedManager": "所有者账号里新出现的一台 Avibe",
         "saidElsewhere": "你在 {{avibe}} 上说过，这台不是你的。",
+        "saidElsewhereManager": "所有者在 {{avibe}} 上说过，这台不是自己的。",
         "newKey": "这台以前是你的，现在钥匙换了。可能是你重装过它，也可能是有人在冒充。",
+        "newKeyManager": "这台以前是所有者的，现在钥匙换了。可能是所有者重装过它，也可能是有人在冒充。",
         "question": "这台是你的吗？是你的，它的伙伴和这里的伙伴就能互相写信。",
+        "ownerOnly": "它是不是所有者的，要由所有者自己确认。",
         "until": "你回答之前，它算陌生人：来信不叫醒伙伴。",
+        "untilManager": "所有者回答之前，它算陌生人：来信不叫醒伙伴。",
         "friendAppeared": "你的联系人，也在你的账号里",
+        "friendAppearedManager": "这里的联系人，也在所有者的账号里",
         "friendQuestion": "这台是你的吗？是你的，它就进「我的实例」。",
         "friendUntil": "你回答之前，它还是你的联系人。",
+        "friendUntilManager": "所有者回答之前，它还是这里的联系人。",
         "metaJoin": "{{first}} · {{second}}"
       },
       "card": {
         "kind": "你另一台 Avibe 上的伙伴 · {{avibe}}",
+        "kindManager": "所有者另一台 Avibe 上的伙伴 · {{avibe}}",
         "sinceLabel": "加入",
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
         "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
-        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。"
+        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。",
+        "keyChangedManager": "这台的钥匙换了，写给它的信停了。可能是所有者重装过它，也可能是有人在冒充。"
       },
       "gone": {
         "subtitle": "你说过，这台不是你的。",
+        "subtitleManager": "所有者说过，这台不是自己的。",
         "what": "它的信都进了垃圾箱，不能再写给这里的伙伴。读过它来信的伙伴，也已经告诉它们那不是你的 Avibe。",
+        "whatManager": "它的信都进了垃圾箱，不能再写给这里的伙伴。读过它来信的伙伴，也已经告诉它们那不是所有者的 Avibe。",
         "warning": "它在你的账号里，说明可能有别人登录了你的账号。",
+        "warningManager": "它在所有者的账号里，可能有别人登录了那个账号。请告诉所有者。",
         "seeAccount": "去看账号里的 Avibe",
         "fromNowOn": "以后新出现的 Avibe 都会先问你。",
+        "fromNowOnManager": "以后所有者账号里新出现的 Avibe 都会先问所有者。",
         "mistake": "弄错了，是我的"
       }
     },
@@ -11220,7 +11395,7 @@
         "sending": "正在发送…",
         "uncertain": "发到一半断了，不知道有没有发出去",
         "sent": "已发出",
-        "declined": "你没让发",
+        "declined": "没有同意发，没有发",
         "undecided": "七天没有人决定，没有发",
         "takenBack": "{{partner}}收回了，没有发",
         "dayFull": "没发：今天的 50 封用完了",
@@ -11294,6 +11469,7 @@
       "blockedSection": "已拉黑",
       "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
+      "ownerOtherAvibe": "所有者的另一台",
       "row": {
         "stopped": "它换了钥匙，写给它的信停了",
         "paused": "已暂停",
@@ -11306,6 +11482,7 @@
         "moreActions": "更多操作",
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
         "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
+        "kindOwnManager": "所有者另一台 Avibe 上的伙伴",
         "kindUnknown": "住在 {{avibe}}",
         "dealingsTitle": "谁在和它来往",
         "noDealings": "还没有来往",
@@ -11313,12 +11490,12 @@
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
         "keyStoppedShort": "它换了钥匙，写给它的信停了。",
-        "addedByOwner": "{{date}}，你加的",
+        "addedByOwner": "{{date}}加的",
         "addedByBot": "{{date}}，{{bot}}加的",
-        "addedByThem": "{{date}}，对方来加、你同意的",
-        "addedByOwnerNoDate": "你加的",
+        "addedByThem": "{{date}}，对方来加，已同意",
+        "addedByOwnerNoDate": "在这台 Avibe 上加的",
         "addedByBotNoDate": "{{bot}}加的",
-        "addedByThemNoDate": "对方来加、你同意的",
+        "addedByThemNoDate": "对方来加，已同意",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
         "stoppedNotice": "它换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就点「再加一次」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
         "addAgain": "再加一次",
@@ -11330,6 +11507,8 @@
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
         "dealingLetters_other": "{{count}} 封信",
+        "dealingNotArrived_one": "{{count}} 封还没送到",
+        "dealingNotArrived_other": "{{count}} 封还没送到",
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",
@@ -11350,8 +11529,8 @@
       },
       "blocked": {
         "rowLine": "已拉黑",
-        "subtitle": "已拉黑 · {{date}}，你拉黑的",
-        "subtitlePlain": "已拉黑 · 你拉黑的",
+        "subtitle": "已拉黑 · {{date}}",
+        "subtitlePlain": "已拉黑",
         "unblock": "取消拉黑",
         "unblockBoth": "都取消拉黑",
         "unblocking": "正在取消…",
@@ -11372,11 +11551,12 @@
         "findChecking": "正在查…",
         "findFound": "有 {{avibe}} 这台 Avibe。",
         "findOwn": "这是你的另一台 Avibe。",
+        "findOwnManager": "这是所有者的另一台 Avibe。",
         "findSelf": "这是这台 Avibe 自己。",
         "findNotFound": "没有找到 {{avibe}} 的邮箱。对方要先给一位伙伴开通邮箱，才能加。",
         "findNeedBothHalves": "地址要两半：名字@那台 Avibe。",
         "findKnownFriend": "它已经在通讯录里：{{name}}。",
-        "findKnownBlocked": "你拉黑了它。",
+        "findKnownBlocked": "它已经被拉黑了。",
         "findLater": "现在查不了，过一会儿再试。",
         "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再加。",
         "confirmOthers": "同一台 Avibe 上的 {{names}} 也跟着用新钥匙。",
@@ -11436,7 +11616,7 @@
         "rowLabel": "垃圾箱",
         "loadFailed": "暂时读不到垃圾箱，稍后再试。",
         "retry": "再试一次",
-        "reasonBlocked": "你拉黑的",
+        "reasonBlocked": "已拉黑",
         "letter": {
           "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
@@ -11462,7 +11642,7 @@
           "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
           "factsAdvertising": "看着像广告，没有告诉{{partner}}。是模型判断的，可能会错。",
           "factsScam": "看着像骗子，没有告诉{{partner}}。是模型判断的，可能会错。",
-          "factsBlockedOutside": "你拉黑的。",
+          "factsBlockedOutside": "已拉黑。",
           "notJunkHandOver": "不是垃圾，交给{{partner}}"
         },
         "nobody": " {{address}}",

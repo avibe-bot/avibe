@@ -277,7 +277,7 @@ def bots_set():
             bot = service.set_bot(
                 str(payload.get("agent_name") or ""),
                 display_name=payload.get("display_name"),
-                avatar=payload.get("avatar"),
+                avatar=payload.get("avatar", ...),
                 authorization_context=context,
             )
     except Exception as exc:
@@ -342,7 +342,7 @@ def bots_update(handle):
     from core.bots import BotService
 
     payload = request.json or {}
-    editable = ("display_name", "avatar", "hide_details", "voice")
+    editable = ("display_name", "avatar", "hide_details", "voice", "labels")
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:

@@ -6,8 +6,8 @@ Avibe 会把本地 AI 编码 agent 接到 Slack、Discord、Telegram、微信、
 
 ## 协助安装时的规则
 
-- 选择聊天平台、agent 后端、工作区、凭证值之前，先问用户。
-- 不要猜 token、API key、workspace ID、chat ID 等敏感配置。
+- 选择聊天平台、agent 后端、工作区、avibe.bot 账号或凭证值之前，先问用户。
+- 不要猜 token、API key、workspace ID、chat ID 或用户的 avibe.bot 账号（不要从 git、文件或网页里取邮箱）。
 - 优先使用运行 `vibe` 后打开的浏览器设置向导，不要手写配置文件。
 - 如果本机已经有 `vibe` 服务在运行，除非用户确认安全，否则不要重启。
 - 默认保持本地优先；除非平台本身要求，不要暴露公开 webhook。
@@ -58,7 +58,7 @@ vibe doctor
 
 ## 第 3 步：可选：添加编码 CLI
 
-新安装默认使用 Avibe 内置的 Vibey。它不需要任何 CLI，设置向导添加一个模型网关来源后（第 4 步）就能用。只有用户还想用
+新安装默认使用 Avibe 内置的 Vibey。它不需要任何 CLI，设置向导添加一个模型网关来源后（第 5 步）就能用。只有用户还想用
 Claude Code、Codex 或 OpenCode 时才需要安装：Avibe 会和 Vibey 一起运行它们，之后也可以在「Agent」页把其中一个设为新会话的默认。
 
 OpenCode：
@@ -75,16 +75,28 @@ curl -fsSL https://opencode.ai/install | bash
 }
 ```
 
-Claude Code：
+Claude Code（macOS / Linux / WSL）：
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex：
+Claude Code（Windows PowerShell）：
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex（macOS / Linux）：
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+```
+
+Codex（Windows PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
 验证所选 agent：
@@ -95,22 +107,53 @@ claude --version || true
 codex --version || true
 ```
 
-## 第 4 步：启动设置向导
+如果提示找不到命令，请在新终端里再检查一次；在 Linux 上请用登录 shell，例如 `bash -lc 'codex --version'`。Claude Code 的安装器不会修改 `PATH`：如果仍找不到 `claude`，请把 `~/.local/bin`（Windows 上是 `%USERPROFILE%\.local\bin`）加入 `PATH`。在 Windows 上，如果 Avibe 之前就在运行、又没有找到 Codex，请在用户确认后，从新的 PowerShell 窗口重启 Avibe。
 
-运行：
+## 第 4 步：配置远程 Web UI（无屏幕服务器必须在设置向导之前完成）
 
-```bash
-vibe
-```
+在没有屏幕的服务器上，**先**完成这一步再进设置向导：没有远程访问，谁都没法从别的设备打开向导。在有本地浏览器的电脑上，除非用户现在就需要远程访问，否则可以跳过这一步。
 
-这会启动本地服务并打开 Web UI 设置向导。如果浏览器没有自动打开，查看终端输出里的本地 URL。
+**如果你是 Avibe 之外的 Agent**（例如那台机器上的 Claude Code、Codex 或 OpenCode，且 Avibe 为 3.3.0 或更高版本）：
+
+1. 先问用户要用哪个 avibe.bot 账号（邮箱或账号 ID）拥有这个 Avibe。这个账号能打开它里面的一切。
+2. 为该账号生成登录链接：
+
+   ```bash
+   vibe remote login --account <邮箱>
+   ```
+
+   命令会打印链接并立即返回。只在当前对话里把链接给用户本人（不要发到群聊或工单）。请用户在 15 分钟内在任意设备上打开链接，用这个账号登录（或注册）并起个名字。只有这个账号能绑定这台电脑。
+3. 等待结果：
+
+   ```bash
+   vibe remote login --wait
+   ```
+
+   如果工具超时中断了命令，链接仍然有效，再运行一次 `vibe remote login --wait` 即可。要结束等待中的链接，运行 `vibe remote login --cancel`。绑定完成后，Avibe 会启动隧道并自行启动，并打印 `https://…` 地址。
+
+如果这台电脑已经绑定，或 avibe.bot 拒绝了它的旧绑定，`--account` 不会做任何改动。请告诉用户在那台电脑的终端里手动运行 `vibe remote login`（旧绑定被拒绝时）或 `vibe remote rebind`（替换已有绑定）。
+
+**如果你是 Avibe 里面的 Agent：** 不要运行 `vibe remote login`。告诉用户在这台电脑本机打开**设置 > 设备**开启远程访问，或者在这台电脑的终端里手动运行 `vibe remote login`（SSH 登录也可以）。
+
+远程访问只用于打开 Web UI，不是把 agent runtime 直接暴露到公网。
+
+## 第 5 步：完成设置向导
+
+- **已经在第 4 步绑定的服务器：** Avibe 已经启动。请告诉用户在自己的设备上打开第 4 步打印的 `https://…` 地址，用同一个 avibe.bot 账号登录并完成设置向导。
+- **有本地浏览器的机器（跳过了第 4 步）：** 运行：
+
+  ```bash
+  vibe
+  ```
+
+  这会启动本地服务并打开 Web UI 设置向导。如果浏览器没有自动打开，查看终端输出里的本地 URL。
 
 在向导里帮用户选择：
 
-1. 聊天平台：Slack、Discord、Telegram、微信、飞书 / Lark。
+1. 模型供应商：请用户自己用订阅登录或填入 API Key。
 2. Agent：新会话默认使用 Vibey；Claude Code、OpenCode、Codex 可选。
 3. 项目工作目录。
-4. 需要启用的频道或聊天范围。
+4. 聊天平台（可选）：Slack、Discord、Telegram、微信、飞书 / Lark，可在设置完成后到**设置 > 通讯平台**配置。
 
 平台文档：
 
@@ -119,16 +162,6 @@ vibe
 - Telegram: https://github.com/avibe-bot/avibe/blob/master/docs/TELEGRAM_SETUP_ZH.md
 - 微信：使用应用内向导。
 - 飞书 / Lark：使用应用内向导。
-
-## 第 5 步：可选的远程 Web UI
-
-如果用户想从手机、平板或远端机器打开本机 Web UI，运行：
-
-```bash
-vibe remote
-```
-
-它会引导用户登录 avibe.bot、完成绑定并启动安全 tunnel。这个能力用于访问 Web UI，不是把 agent runtime 直接暴露到公网。
 
 ## 第 6 步：冒烟测试
 
@@ -163,7 +196,7 @@ vibe doctor
 | Slack 没反应 | App 是否安装、Socket Mode token、bot token scopes、bot 是否被邀请进频道 |
 | Telegram 群里没反应 | Bot privacy mode、是否需要 @、聊天是否已被发现 |
 | Discord 没反应 | Bot token、服务器/频道选择、gateway intents |
-| 手机打不开 Web UI | 使用 `vibe remote`；localhost 只适合同一台机器 |
+| 手机打不开 Web UI | 请用户在那台电脑的终端里运行 `vibe remote login`（如果是在未绑定电脑上协助安装的外部 Agent，先问清用户的 avibe.bot 账号，运行 `vibe remote login --account <邮箱>` 再运行 `vibe remote login --wait`）；localhost 只适合同一台机器 |
 
 ## 卸载
 

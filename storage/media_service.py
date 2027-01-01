@@ -102,6 +102,25 @@ def _fingerprint(local_path):
     return None, None
 
 
+def prepare_inbound_file(local_path: str, kind: str, mime: str, *, expected=None) -> tuple:
+    """Like register, keep the original path, including for existing local files."""
+    size, mtime = _fingerprint(local_path)
+    path = Path(local_path)
+    before = path.stat(follow_symlinks=expected is None)
+    if expected is not None and (before.st_dev, before.st_ino, before.st_size) != (
+        expected.device, expected.inode, expected.size
+    ):
+        raise ValueError("Attachment no longer matches its lease")
+    content_type = mime or mimetypes.guess_type(local_path)[0] or "application/octet-stream"
+    dimensions = _probe_image_dimensions(kind, content_type, local_path)
+    after = path.stat(follow_symlinks=expected is None)
+    if (before.st_dev, before.st_ino, before.st_ctime_ns, size, mtime) != (
+        after.st_dev, after.st_ino, after.st_ctime_ns, after.st_size, after.st_mtime_ns
+    ):
+        raise ValueError("Attachment changed during registration")
+    return local_path, size, mtime, *dimensions
+
+
 def prepare_reply_file(local_path, kind, *, keep_unread=False):
     """Filesystem half of registration. The proxy revalidates at open."""
     safe = str(Path(local_path).resolve())

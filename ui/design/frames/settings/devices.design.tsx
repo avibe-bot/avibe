@@ -282,6 +282,18 @@ const designFrames = frames([
   frame('starting', '从 avibe.bot 自动回来：正在开启', at(640), { reach: { state: 'starting' }, devices: onlyHost }),
   frame('loading', '第一次读状态', at(600), { reach: { state: 'loading' }, devices: onlyHost }),
   frame('unknown', '读不到远程访问的状态：照实说，可以重试', at(640), { reach: { state: 'unknown' }, devices: onlyHost }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const copy = lang === 'en' ? { copy: copyFor(en) } : {};
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra = { themes: ['light', 'dark'] as ('light' | 'dark')[], fixtures: fixtures(copy) };
+    const refused: Reach = { state: 'refused', host };
+    return [
+      frame(`binding-refused${suffix}`, `绑定已失效：单一真实结果，不显示开关/复制/打开，按钮跳去重新绑定 · ${lang}`, at(720),
+        { reach: refused, devices: all('host'), activity }, extra),
+      frame(`binding-refused-phone${suffix}`, `绑定已失效 · 390 宽 · ${lang}`, PHONE_390,
+        { reach: refused, devices: all('host'), activity }, extra),
+    ];
+  }),
 
   // 2. Bound from a private-network address: this browser is no longer this computer.
   frame('moved', '从局域网另一台电脑绑定成功：请打开新地址（本机接口说过新地址）', at(640),
@@ -508,6 +520,43 @@ const designFrames = frames([
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: false }),
   frame('outside-change-rebind', '地址在别处被改了 · 实例有重新绑定：原来那句，加「去重新绑定」', at(1100),
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: true }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra = {
+      themes: ['light', 'dark'] as ('light' | 'dark')[],
+      fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
+    return [
+      frame(
+        `renewed-elsewhere${suffix}`,
+        `另一份拷贝接走了远程访问 · 在运行 Avibe 的电脑上：提示加「重新绑定」 · ${lang}`,
+        at(1120),
+        { reach: on, devices: all('host'), activity, tunnelRenewedElsewhere: true, rebindOffered: true },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-phone${suffix}`,
+        `另一份拷贝接走了远程访问 · 在手机或另一台电脑上：无按钮，说明要回到那台电脑做 · 375 宽 · ${lang}`,
+        { width: 375, height: 1460 },
+        { ...remote, devices: all('iphone'), activity, tunnelRenewedElsewhere: true, remote: true, rebindOffered: false },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-organization${suffix}`,
+        `另一份拷贝接走了远程访问 · 组织的 Avibe：由所有者在运行它的电脑上运行 vibe remote login 重新绑定，无按钮 · ${lang}`,
+        at(1120),
+        { reach: on, devices: all('host'), activity, tunnelRenewedElsewhere: true, organization: true, rebindOffered: true },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-organization-phone${suffix}`,
+        `另一份拷贝接走了远程访问 · 组织的 Avibe · 375 宽 · ${lang}`,
+        { width: 375, height: 1460 },
+        { ...remote, devices: all('iphone'), activity, tunnelRenewedElsewhere: true, remote: true, organization: true, rebindOffered: false },
+        extra,
+      ),
+    ];
+  }),
 
   // 7b. Service-first device storage states (all four states: ready, waiting, unusable with Clear, reset_pending + Clear confirm):
   // zh phone width first, then full en/zh + desktop/phone + light/dark set.

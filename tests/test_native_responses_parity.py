@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from core.agent_core.ai import responses_native
 from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
 from core.agent_core.ai.provider import Done, ProviderError, ThreadObservation
 from core.agent_core.cancel import CancelToken
@@ -56,7 +57,7 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
                 200, headers={"content-type": "application/x-ndjson"}, content=json.dumps(control).encode() + b"\n"
             )
         assert "x-avibe-responses-grant" not in packet.headers
-        assert packet.headers["x-avibe-responses-handback"] == "a" * 32
+        assert packet.headers.get("x-avibe-responses-handback") == ("a" * 32 if handoff else None)
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -66,7 +67,7 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         adapter = OpenAIResponsesAdapter(client=client, gateway=True)
         result = [event async for event in adapter.stream(req, CancelToken())][-1]
-    if handoff:
+    if handoff or disposition == "not_sent":  # Without an offer: the grant was stale.
         assert paths == ["/vibey/v1/responses/native", "/vibey/v1/responses"]
         assert bodies[1] == bodies[0]["request"] and "previous_response_id" not in bodies[1]
         assert isinstance(result, Done), result
@@ -74,7 +75,10 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
         assert [a.get("outcome") or a["reason"] for a in attempts] == [disposition, disposition]
     else:
         assert paths == ["/vibey/v1/responses/native"]
-        assert isinstance(result, ProviderError) and not result.retryable and not result.continuable
+        assert isinstance(result, ProviderError)
+        # This call sends nothing more: an answer may have begun. The Turn asks again, over HTTP.
+        assert result.retryable and result.continuable and result.kind == "network"
+        assert responses_native._parents.pop("session_handback", None) is responses_native._HTTP_NEXT
 
 
 @pytest.mark.asyncio
@@ -198,6 +202,7 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
         elif after_refusal == "settled":
             await settle(engine, hub.controller.model_hub_runtime, turn)
         elif after_refusal == "new-launch":
+            hub.gateway._native.resting.clear()  # A minute later.
             await launch(hub, ctx)
         elif after_refusal == "other-session":
             other = await launch(hub, claim(engine, "ses_other_handback", "turn_other_handback"))

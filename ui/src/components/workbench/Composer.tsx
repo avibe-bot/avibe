@@ -22,7 +22,7 @@ import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
 import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
-import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
+import { dismissSoftKeyboard, isKeyboardCarried, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
   actionShortcutMatches,
@@ -574,6 +574,9 @@ export interface ComposerProps {
    *  hold-to-talk and at the Send tap for a kept voice take. Surfaces showing no messages
    *  (such as the main-Bot home) leave it unset. */
   readHeldRevisions?: () => Record<string, unknown> | null;
+  /** Fires once the underlying input (MentionEditor or plain textarea) is mounted and ready to
+   *  take over a carried keyboard. */
+  onInputReady?: () => void;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -629,6 +632,11 @@ export interface ComposerHandle {
   handleVoiceShortcut: (event: KeyboardEvent, allowStart: boolean) => boolean;
   /** Return keyboard focus to the composer input (plain textarea or rich editor). */
   focusInput: () => void;
+  /** True once the underlying textarea or rich mention editor has mounted. */
+  isInputReady: () => boolean;
+  /** Take over text buffered by the keyboard carrier across a new-topic transition, focusing the
+   *  input with the caret behind it. */
+  receiveCarriedText: (text: string) => void;
   /** What stands in the box now. */
   readText: () => string;
   /** True when the user has typed text, staged attachments, voice capture, or an in-flight send. */
@@ -684,6 +692,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchSessions,
   readVoiceContext,
   readHeldRevisions,
+  onInputReady,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -793,6 +802,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const recordingTickerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unmountedRef = useRef(false);
   const disabledRef = useRef(disabled);
+  const onInputReadyRef = useLatestRef(onInputReady);
 
   const mediaEnabled = Boolean(sessionId) || stageMedia;
   const voiceDraftReadOnly = recordingStarting || recording || restoringRecording || transcribing;
@@ -854,11 +864,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // Desktop only: focus the textarea on mount so opening a chat (and — via the
   // per-session remount — switching sessions) lands the cursor in the input.
-  // Skipped on touch devices so it never pops the on-screen keyboard.
+  // Skipped on touch devices so it never pops the on-screen keyboard, and while a
+  // keyboard carrier stands (so the carrier owns the focus transfer and preserves IME).
   useEffect(() => {
-    if (!autoFocus || isTouchCapableDevice()) return;
-    textareaRef.current?.focus();
-  }, [autoFocus]);
+    if (useMentions) return;
+    if (autoFocus && !isTouchCapableDevice() && !isKeyboardCarried()) {
+      textareaRef.current?.focus();
+    }
+    onInputReadyRef.current?.();
+  }, [autoFocus, onInputReadyRef, useMentions]);
 
   // The mic button only appears when transcription is wired up (Vibe Cloud
   // paired + enabled), so it never dead-ends on click.
@@ -2593,6 +2607,33 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (disabledRef.current) return;
       focusInput();
     },
+    isInputReady: () => (useMentions ? mentionRef.current !== null : textareaRef.current !== null),
+    receiveCarriedText: (text: string) => {
+      if (disabledRef.current) return;
+      // Focus directly while the carrier is still mounted so a phone's soft keyboard never blinks.
+      if (useMentions) boxRef.current?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus({ preventScroll: true });
+      else textareaRef.current?.focus({ preventScroll: true });
+      if (text.length > 0 && !voiceDraftLocked()) {
+        const next = valueRef.current ? `${valueRef.current}${text}` : text;
+        draftEditedRef.current = true;
+        valueRef.current = next;
+        setHasText(next.trim().length > 0);
+        if (useMentions) {
+          mentionRef.current?.insertCarriedText(text);
+          mentionRef.current?.focus();
+        } else {
+          setValue(next);
+          if (textareaRef.current) {
+            textareaRef.current.value = next;
+            textareaRef.current.setSelectionRange(next.length, next.length);
+          }
+          seedFocusRef.current = true;
+        }
+        onDraftChange?.(next);
+      } else if (useMentions) {
+        mentionRef.current?.focus();
+      }
+    },
     readText: () => valueRef.current,
     hasUnsentContent: () =>
       valueRef.current.trim().length > 0
@@ -2959,6 +3000,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             // the paste event from reaching Lexical at all — this is the
             // explicit gate rather than a reliance on that.
             onPasteFiles={canPasteMentionFiles ? handleMentionPasteFiles : undefined}
+            onReady={() => onInputReadyRef.current?.()}
             onChange={handleMentionChange}
             onSubmit={handleMentionSubmit}
           />
@@ -2998,6 +3040,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             disabled={disabled}
             readOnly={voiceDraftReadOnly}
             placeholder={editorPlaceholder}
+            aria-label={editorPlaceholder}
             className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent py-2 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted"
           />
         )}

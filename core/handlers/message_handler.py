@@ -22,6 +22,7 @@ from core.backend_failure import (
     output_with_next_step,
 )
 from core.folder_health import read_folder
+from core.handlers.inbound_attachments import InboundAttachmentMaterializer, finish_attachment_cleanup
 from core.delivery_target import routed_delivery_context
 from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
@@ -514,6 +515,7 @@ class MessageHandler(BaseHandler):
             # semantics remain owned by channel routing.
             if (
                 context.platform == "avibe"
+                and not platform_payload.get("native_restart")
                 and isinstance(session_target, dict)
                 and session_target.get("id")
                 and (
@@ -565,6 +567,7 @@ class MessageHandler(BaseHandler):
             if durable_delivery_owned:
                 self._restore_reaction_target(context, delivery_context)
 
+            resume = platform_payload.get("native_restart")
             if restored_route is not None:
                 base_session_id = str(
                     restored_route.get("base_session_id") or base_session_id
@@ -582,7 +585,7 @@ class MessageHandler(BaseHandler):
                     spec = dict(context.platform_specific or {})
                     spec["routing_subagent"] = subagent_name
                     context.platform_specific = spec
-            elif agent_name in NATIVE_CLI_BACKENDS:
+            elif not resume and agent_name in NATIVE_CLI_BACKENDS:
                 from modules.agents.subagent_router import (
                     load_antigravity_subagent,
                     load_claude_subagent,
@@ -658,7 +661,7 @@ class MessageHandler(BaseHandler):
                         subagent_message = parsed.message
 
             namespaced_subagent_backend = _uses_namespaced_subagent_session(agent_name)
-            if restored_route is None:
+            if restored_route is None and not resume:
                 if subagent_name and subagent_message:
                     message = subagent_message
                     if namespaced_subagent_backend:
@@ -716,13 +719,7 @@ class MessageHandler(BaseHandler):
                     if isinstance(attachment, FileAttachment)
                     and attachment.local_path
                 }
-                try:
-                    attachment_batch = await self._materialize_file_attachments(
-                        context,
-                        working_path,
-                    )
-                except Exception:
-                    raise
+                attachment_batch = await self._materialize_file_attachments(context)
                 attachment_lease = attachment_batch.lease
                 processed_files = list(attachment_batch.attachments) or None
                 attachment_errors = list(attachment_batch.display_errors)
@@ -785,7 +782,7 @@ class MessageHandler(BaseHandler):
 
             if attachment_lease is not None:
                 attachment_lease.adopt()
-                attachment_lease.release()
+                await finish_attachment_cleanup(attachment_lease.release)
                 attachment_lease = None
 
             if is_human:
@@ -824,21 +821,31 @@ class MessageHandler(BaseHandler):
             # strips a matched ``name:`` prefix off ``message``, and the echo must show
             # the prompt as it was stored (which is what the Workbench row shows too),
             # including the prefix that names the requested subagent.
-            if source != self.TURN_SOURCE_HUMAN:
+            if source != self.TURN_SOURCE_HUMAN and not resume:
                 self._stage_harness_prompt_echo(context, control_message)
 
-            user_message = self._get_user_message(context, message)
-            # Bot IM audio was transcribed before admission, inside the sender's quote.
-            audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
-                context, processed_files or []
-            )
-            if audio_transcripts:
-                message = append_audio_transcripts_to_message(message, audio_transcripts)
-                user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
-                await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
+            if resume:
+                if (not vibe_agent or vibe_agent.id != resume["agent_id"] or agent_name != resume["backend"]
+                        or subagent_name or working_path != resume["cwd"]):
+                    raise RuntimeError("original native Turn route unavailable")
+                effective_model = inherited_model = resume.get("selection") or resume["model"]
+                effective_reasoning_effort = inherited_reasoning_effort = resume.get("reasoning_effort")
+                explicit_overrides = {"model", "reasoning_effort"}
+                input_metadata = None
+                user_message = message
+            else:
+                user_message = self._get_user_message(context, message)
+                # Bot IM audio was transcribed before admission, inside the sender's quote.
+                audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
+                    context, processed_files or []
+                )
+                if audio_transcripts:
+                    message = append_audio_transcripts_to_message(message, audio_transcripts)
+                    user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
+                    await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
 
-            message = self._append_attachment_errors(message, attachment_errors)
-            input_metadata = await self.prepare_input_metadata(context, human=is_human)
+                message = self._append_attachment_errors(message, attachment_errors)
+                input_metadata = await self.prepare_input_metadata(context, human=is_human)
 
             if vibe_agent:
                 spec = dict(context.platform_specific or {})
@@ -903,8 +910,9 @@ class MessageHandler(BaseHandler):
             )
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
-            await self._attach_backend_handoff(context, agent_name, request)
-            await self._attach_unread_count(context, request)
+            if not resume:
+                await self._attach_backend_handoff(context, agent_name, request)
+                await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True
@@ -988,7 +996,7 @@ class MessageHandler(BaseHandler):
             raise
         finally:
             if attachment_lease is not None:
-                attachment_lease.release()
+                await finish_attachment_cleanup(attachment_lease.release)
             if not agent_dispatched:
                 # Synchronous completion — no async agent reply is coming, so
                 # release any live streaming SSE waiter for this turn now
@@ -1166,13 +1174,12 @@ class MessageHandler(BaseHandler):
             logger.warning("Failed to send removed-Bot notice to %s", lookup_platform or "unknown", exc_info=True)
 
     async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
-        from core.bots import bot_directory
         from core.runtime_work import land_step
-        from .im_delivery import RemovedBotNotice, deliver_bot_input, reserve_bot_input
+        from .im_delivery import RemovedBotNotice, deliver_bot_input, prepare_im_files, reserve_bot_input
 
         manager = self.controller.session_turns
         sender, channel = await self._input_names(context)
-        batch = await self._materialize_file_attachments(context, str(bot_directory(handle))) if context.files else None
+        batch = await self._materialize_file_attachments(context) if context.files else None
         lease = batch.lease if batch else None
         try:
             files = list(batch.attachments) if batch else []
@@ -1180,9 +1187,10 @@ class MessageHandler(BaseHandler):
                 message = self._append_attachment_errors(message, list(batch.display_errors))
                 transcripts = await self._transcribe_audio_attachments(context, files)
                 message = append_audio_transcripts_to_message(message, transcripts)
+            prepared = await prepare_im_files(files, lease, for_bot=True)
             # Don't release downloaded files while the writer can still commit their tokens.
             step, cancelled = await land_step(asyncio.to_thread(
-                reserve_bot_input, context, handle, message, sender, files, channel_name=channel,
+                reserve_bot_input, context, handle, message, sender, prepared, channel_name=channel,
             ))
             row = step.result()
             if isinstance(row, dict) and lease:
@@ -1193,7 +1201,7 @@ class MessageHandler(BaseHandler):
                 return
         finally:
             if lease:
-                lease.release()
+                await finish_attachment_cleanup(lease.release)
         if isinstance(row, RemovedBotNotice):
             await self._send_removed_bot_notice(context, row.name)
             return
@@ -1245,7 +1253,7 @@ class MessageHandler(BaseHandler):
         from storage.agent_session_rows import reserve_write_lock
         from storage.db import get_cached_sqlite_engine
         from core.im_input import im_address, im_origin
-        from .im_delivery import register_im_files
+        from .im_delivery import prepare_im_files, register_im_files
 
         # The display copy also sets the length used when replaying a merged steer.
         display_text = message_deliveries.human_text(display_text)
@@ -1253,8 +1261,16 @@ class MessageHandler(BaseHandler):
         author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
+
+        async def discard_unowned() -> None:
+            if attachment_lease is not None:
+                await finish_attachment_cleanup(attachment_lease.release)
+            elif downloaded_attachment_paths:
+                await finish_attachment_cleanup(lambda: self._cleanup_unowned_attachment_paths(downloaded_attachment_paths))
+
         duplicate_delivery_id = None
         try:
+            prepared = await prepare_im_files(processed_files, attachment_lease)
             with get_cached_sqlite_engine().begin() as conn:
                 from core.message_mirror import _scope_id_for_session
 
@@ -1282,7 +1298,7 @@ class MessageHandler(BaseHandler):
                         duplicate_delivery_id = str(existing["id"])
 
                 if duplicate_delivery_id is None:
-                    attachment_refs = register_im_files(conn, session_id, scope_id, processed_files)
+                    attachment_refs = register_im_files(conn, session_id, scope_id, prepared)
 
                     if not message_deliveries.has_substantive_input(
                         dispatch_text,
@@ -1377,18 +1393,12 @@ class MessageHandler(BaseHandler):
                         ),
                         message_kind=envelope.message_kind,
                     )
-        except Exception:
-            if attachment_lease is not None:
-                attachment_lease.release()
-            else:
-                self._cleanup_unowned_attachment_paths(downloaded_attachment_paths)
+        except (Exception, asyncio.CancelledError):
+            await discard_unowned()
             raise
 
         if duplicate_delivery_id is not None:
-            if attachment_lease is not None:
-                attachment_lease.release()
-            else:
-                self._cleanup_unowned_attachment_paths(downloaded_attachment_paths)
+            await discard_unowned()
             if duplicate_delivery_id:
                 payload = dict(context.platform_specific or {})
                 payload["delivery_id"] = duplicate_delivery_id
@@ -1399,8 +1409,9 @@ class MessageHandler(BaseHandler):
             raise RuntimeError("Delivery reservation did not produce a request")
         if attachment_lease is not None:
             attachment_lease.adopt()
-            attachment_lease.release()
         context.resolve_inbound(received=True)
+        if attachment_lease is not None:
+            await finish_attachment_cleanup(attachment_lease.release)
         result = await manager.deliver(request, context=context)
         await self._report_im_admission(context, result, session_id)
         return True
@@ -2382,32 +2393,22 @@ class MessageHandler(BaseHandler):
     ) -> Tuple[Optional[List[FileAttachment]], List[str]]:
         """Materialize native files once and preserve ordinary Agent ownership."""
 
-        batch = await self._materialize_file_attachments(context, working_path)
+        batch = await self._materialize_file_attachments(context)
         batch.lease.adopt()
-        batch.lease.release()
+        await finish_attachment_cleanup(batch.lease.release)
         processed = list(batch.attachments)
         return (processed if processed else None), list(batch.display_errors)
 
-    async def _materialize_file_attachments(
-        self,
-        context: MessageContext,
-        working_path: str,
-    ):
+    async def _materialize_file_attachments(self, context: MessageContext):
         """Return an untransferred lease so admission decides final ownership."""
-
-        from config.paths import get_attachments_dir
-        from core.handlers.inbound_attachments import InboundAttachmentMaterializer
 
         if not context.files:
             raise ValueError("attachment materialization requires input files")
-        batch = await InboundAttachmentMaterializer(
-            attachments_root=get_attachments_dir(),
-        ).materialize(
+        return await InboundAttachmentMaterializer().materialize(
             context,
             self._get_im_client(context),
             language=self._get_lang(),
         )
-        return batch
 
     @staticmethod
     def _cleanup_partial_attachment(path) -> None:

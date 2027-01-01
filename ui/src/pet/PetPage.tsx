@@ -1301,7 +1301,7 @@ const PetSurface: React.FC = () => {
           )}
           </div>
         </div>
-        <AttachmentDownloads key={binding} hitRegion stackClassName={clsx(
+        <AttachmentDownloads scope={binding} hitRegion stackClassName={clsx(
           'inset-x-3 md:inset-x-3 md:w-auto',
           layout.panel_edge === 'top' && 'top-full bottom-auto',
         )}>

@@ -208,6 +208,13 @@
     "device_target_model": "Choose a model for the device Bot.",
     "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
   },
+  "newDevice": {
+    "asks": "A new device is waiting for you to confirm it",
+    "signedIn": "A new device signed in",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
+    "unknown": "Unknown device"
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
@@ -423,6 +430,9 @@
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",
+      "jobProcessLimit": "The command was stopped: it ran too many processes at once.",
+      "jobMemoryLimit": "The command was stopped: it used too much memory.",
+      "jobLimitUnconfirmed": "Avibe tried to stop the command after it hit a resource limit, but some processes may still be running.",
       "jobStoppedByVibeStop": "The command was stopped by `vibe stop`.",
       "jobStoppedAtLifetime": "The command was stopped when the Watch reached its lifetime.",
       "jobEndedWithoutExitCode": "The command ended without an exit code.",
@@ -858,6 +868,7 @@
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
       "bot_voice_invalid": "This voice is not available.",
+      "bot_labels_invalid": "A label has at most 16 characters, and a card at most 20 labels.",
       "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },
@@ -960,6 +971,7 @@
     "resultDeliveryFailed": "⚠️ Message delivery failed. The content may be too long or incompatible. Ask me to resend it.",
     "fileAttachmentUploadFailedWithLink": "⚠️ I could not deliver {filename} as a WeChat file. You can download it from Avibe after signing in if prompted:\n{url}",
     "fileAttachmentUploadFailedNoLink": "⚠️ I could not deliver {filename} as a WeChat file. Please ask me to resend it or use another channel.",
+    "filesNotSent": "File not sent: {names}",
     "opencodeQuestionToolDisabled": "OpenCode asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeQuestionToolDisabledRestored": "Restored OpenCode session asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeEmptyResponse": "OpenCode finished without a model reply. Provider: {provider}; model: {model}; reasoning: {variant}. OpenCode did not expose a provider error for this run.",
@@ -1087,6 +1099,7 @@
     "howItWorksFooter": "Just type to chat with {agent}. No special commands needed!",
     "genericTitle": "Info: {topic}",
     "genericFooter": "This feature is coming soon!",
+    "goingOnFromRecord": "{backend} no longer has its record of this chat. I am going on from the chat you see here, and may not remember every detail.",
     "resultDeliveredAsAttachment": "⚠️ The message could not be sent inline, so I sent it as `result.md` above.",
     "generatedImagesFallback": "Generated image:"
   },
@@ -1358,6 +1371,7 @@
       "error": {
         "cannotReadArgsJson": "Cannot read the --args-json file: {error}",
         "argsJsonObject": "--args-json must contain a JSON object",
+        "argsJsonObjectWindows": "--args-json must contain a JSON object. On Windows, the shell may have stripped the quotes; use --arg name=value instead.",
         "argNameValue": "--arg values must use name=value",
         "sessionArgumentForbidden": "The Computer Use session is bound to the caller's Avibe Session and cannot be supplied through --args-json or --arg.",
         "outputArgumentConflict": "Use --output or screenshot_out_file in --args-json, not both.",
@@ -1531,10 +1545,10 @@
     "restartRefused": "Nothing was restarted. Avibe Desktop manages this Avibe, and this command belongs to an older installation. Use {path} restart."
   },
   "cliHealth": {
-    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
+    "versionMismatch": "Expected {backend} {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
-    "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."
+    "repairPathConflict": "Another {backend} command or a leftover file is in the way, so nothing was installed or repaired. Remove that file or its PATH entry and try again, or reinstall {backend} with its original installer."
   },
   "agentInstall": {
     "installFailed": "Could not install {backend}.",
@@ -1725,6 +1739,8 @@
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
       "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engine_has_no_room": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
+      "engine_missing_long": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
@@ -2256,6 +2272,7 @@
     "error": {
       "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
+      "safetyForSender": "The model stopped this answer for safety reasons. Send another message to go on, or give it to another model.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
       "contextExhausted": "This chat is too long for the current model, even after condensing. Switch to a model with a larger context to go on.",

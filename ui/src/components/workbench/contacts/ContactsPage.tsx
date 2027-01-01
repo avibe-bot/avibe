@@ -20,6 +20,7 @@ import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { botSessionPath, nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { hasInAppBackEntry } from '@/lib/navigationHistory';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -48,6 +49,7 @@ import {
   type GatheredRefresh,
   type TimedBotCard,
 } from './contactsModel';
+import { LabelsDialog } from './ContactLabels';
 import { ContactsMail } from './ContactsMail';
 import { KeptInContacts, OwnQuestion, ProposedContact } from './ContactQuestions';
 import { ContactsPageView } from './ContactsPageView';
@@ -62,12 +64,14 @@ import {
   readOwnKey,
   resolveContactsHeaderState,
   resolvePartnerDisplayName,
+  shownFriendName,
   type FriendListRowModel,
   type OwnListRowModel,
 } from './friendsModel';
 import { mailPath, readMailSelection, type MailSelection } from './mailRoute';
 import { PartnerAddressesReadOnly } from './PartnerAddressesReadOnly';
 import { PartnerCardView } from './PartnerCardView';
+import { contactLabelled, partnerLabelled, useContactLabels, type LabelledOne } from './useContactLabels';
 import { CardWaitRow } from '../waits/CardWaitRow';
 
 type FriendsDetailSelection =
@@ -174,18 +178,20 @@ export function ContactsPage({
     displayName,
     holdOrder,
     refresh: refreshBots,
+    afterWrite: afterBotWrite,
   } = useBots();
   const minute = useMinute();
   const now = minute * 60_000;
+  const routeActive = useRouteSurfaceActive();
 
   const canManage = capabilities.can_manage_instance === true;
-  const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
+  const isOwner = capabilities.is_instance_owner === true;
   const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
-  const lettersEnabled = letters === true && isOwner;
+  const lettersEnabled = letters === true && canManage;
 
-  // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or non-owner.
+  // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or reader cannot manage.
   const friendsCountState = useFriendsCount();
   const friendsState = useFriends();
   const quietState = useQuietMail();
@@ -227,6 +233,20 @@ export function ContactsPage({
       activeFriendsDetailRef.current = null;
     };
   }, []);
+
+  // Refresh the friends snapshot on minute ticks while a contact's card is open and visible
+  // so the late-letter line appears once an outgoing letter crosses 10 minutes and clears if
+  // an event was missed. Never triggers an extra read on initial mount.
+  const friendCardVisible = lettersEnabled && activeFriendsDetail?.kind === 'friend' && routeActive;
+  const lastFriendCardMinuteRef = useRef(minute);
+  const refreshFriends = friendsState.refresh;
+  useEffect(() => {
+    if (!friendCardVisible) return;
+    if (minute === lastFriendCardMinuteRef.current) return;
+    lastFriendCardMinuteRef.current = minute;
+    if (isPageHidden()) return;
+    void refreshFriends();
+  }, [friendCardVisible, minute, refreshFriends]);
 
   // Hold the partners list order whenever a mouse pointer hovers or a finger touches it.
   const [pointerHeld, setPointerHeld] = useState(false);
@@ -725,6 +745,34 @@ export function ContactsPage({
     [botForHandle, displayName],
   );
 
+  const labels = useContactLabels({
+    bots,
+    rosterReadOrder,
+    afterBotWrite,
+    friends: friendsState.friends,
+    own: friendsState.own,
+    editFriend: friendsState.editFriend,
+  });
+  // Whose sheet is open, by the card it was opened on: with that card it is gone.
+  const [labelsOpenFor, setLabelsOpenFor] = useState<string | null>(null);
+  const openLabels = (key: string) => {
+    labels.forgetFailure();
+    setLabelsOpenFor(key);
+  };
+  const labelsSheet = (one: LabelledOne, name: string, note?: string) => (
+    <LabelsDialog
+      key={`labels:${one.key}`}
+      open={labelsOpenFor === one.key}
+      onOpenChange={(open) => (open ? openLabels(one.key) : setLabelsOpenFor(null))}
+      name={name}
+      all={labels.all}
+      given={labels.of[one.key] ?? []}
+      note={note}
+      error={labels.failedKey === one.key ? t('contacts.mailFriends.refusal.failedEdit') : null}
+      onChange={(word, on) => void labels.change(one, word, on)}
+    />
+  );
+
   // ----- Build pure view models -----
   const rosterUnavailable = canReadBots && botsLoaded && !botsListed;
   const listError = rosterUnavailable ? t('contacts.list.loadFailed') : null;
@@ -742,9 +790,9 @@ export function ContactsPage({
   const outsideFriends = useMemo(
     () =>
       lettersEnabled && friendsState.available
-        ? buildFriendRows(friendsState.friends, t, now, resolveBotName)
+        ? buildFriendRows(friendsState.friends, t, now, resolveBotName, isOwner)
         : [],
-    [lettersEnabled, friendsState.available, friendsState.friends, t, now, resolveBotName],
+    [lettersEnabled, friendsState.available, friendsState.friends, t, now, resolveBotName, isOwner],
   );
 
   const ownRows = useMemo(
@@ -767,7 +815,7 @@ export function ContactsPage({
     if (!lettersEnabled) return null;
     if (friendsState.loaded) {
       if (friendsState.available) {
-        return friendsState.proposals.length + friendsState.ownAsks.length;
+        return friendsState.proposals.length + (isOwner ? friendsState.ownAsks.length : 0);
       }
       if (friendsState.reason !== null) return 0;
     }
@@ -780,6 +828,7 @@ export function ContactsPage({
     return null;
   }, [
     lettersEnabled,
+    isOwner,
     friendsState.loaded,
     friendsState.available,
     friendsState.reason,
@@ -956,11 +1005,12 @@ export function ContactsPage({
   // An entry keeps ONE id (`friends` <-> `blocked`), so an open card follows it when a contact is blocked, or unblocked.
   let outsideKey: string | null = null;
   let detail = null;
+  let labelsOf = null;
   if (effectiveHandle) {
     let emailSlot = null;
     if (activePartner && !activeCardNotFound) {
       if (lettersEnabled) {
-        // Owner keeps reading `/api/mail/mailboxes` and ignores `card.addresses`.
+        // Managers keep reading `/api/mail/mailboxes` and ignore `card.addresses`.
         emailSlot = (
           <PartnerMailbox
             bot={activePartner.handle}
@@ -968,13 +1018,18 @@ export function ContactsPage({
             onNavigate={handleNavigate}
           />
         );
-      } else if (!isOwner && activeCardEntry?.card.addresses?.length) {
-        // Managers and viewers see and copy open addresses from `card.addresses`, nothing else.
+      } else if (!canManage && activeCardEntry?.card.addresses?.length) {
+        // Viewers see and copy open addresses from `card.addresses`, nothing else.
         emailSlot = <PartnerAddressesReadOnly addresses={activeCardEntry.card.addresses} />;
       }
     }
+    const labelled = partnerLabelled(effectiveHandle);
+    const canLabel = canManage && Boolean(activePartner) && !activeCardNotFound;
+    if (canLabel && activePartner) labelsOf = labelsSheet(labelled, displayName(activePartner));
     detail = (
       <PartnerCardView
+        labels={labels.of[labelled.key]}
+        onEditLabels={canLabel ? () => openLabels(labelled.key) : undefined}
         model={activeCardNotFound ? null : partnerCardModel}
         loading={activeCardLoading || (!botsLoaded && !activePartner)}
         notFound={activeCardNotFound || (botsListed && !activePartner)}
@@ -1012,9 +1067,14 @@ export function ContactsPage({
 
     outsideKey = ownMatch && effectiveKind === 'friend' ? ownKey(targetId, partnerName ?? '') : `${effectiveKind}:${targetId}`;
     if (effectiveKind === 'friend') {
+      // As his name and note: of his other Avibes each partner has its own.
+      const labelled = !friendMatch || (ownMatch && !partnerName) ? null : contactLabelled(targetId, ownMatch && partnerName ? partnerName : undefined);
+      if (labelled && friendMatch) labelsOf = labelsSheet(labelled, shownFriendName(friendMatch), t('contacts.mailFriends.edit.footnote'));
       detail = (
         <FriendCardView
           key={ownMatch ? outsideKey : targetId}
+          labels={labelled ? labels.of[labelled.key] : undefined}
+          onEditLabels={labelled ? () => openLabels(labelled.key) : undefined}
           friend={friendMatch}
           friends={friendsState.friends}
           own={
@@ -1022,8 +1082,12 @@ export function ContactsPage({
               ? {
                   avibe: ownMatch.avibe,
                   friend: ownMatch.friend,
-                  onNotMine: () => answerOwnCard(targetId, 'not_mine'),
-                  onMine: () => answerOwnCard(targetId, 'mine'),
+                  ...(isOwner
+                    ? {
+                        onNotMine: () => answerOwnCard(targetId, 'not_mine'),
+                        onMine: () => answerOwnCard(targetId, 'mine'),
+                      }
+                    : {}),
                 }
               : null
           }
@@ -1068,8 +1132,8 @@ export function ContactsPage({
           now={now}
           onOpenQuietBox={(senderId) => openMail({ tab: 'junk', card: senderId })}
           wasOwn={blockedMatch?.was === 'own'}
-          onMine={(id) => answerOwnCard(id, 'mine')}
-          accountHref={AVIBE_BOT_APP_URL}
+          onMine={isOwner ? (id) => answerOwnCard(id, 'mine') : undefined}
+          accountHref={isOwner ? AVIBE_BOT_APP_URL : null}
           onUnblock={handleUnblockFriend}
           onRetryRefresh={() => void friendsState.refresh()}
           onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
@@ -1088,7 +1152,15 @@ export function ContactsPage({
     waitsHere && friendsState.ownAsks.length + keptHere.length > 0 ? (
       <>
         {friendsState.ownAsks.map((ask) => (
-          <OwnQuestion key={ask.id} ask={ask} now={now} pending={friendsState.isPending(ask.id)} focused={askId === ask.id} onAnswer={(answer) => handleAnswerOwn(ask.id, answer)} />
+          <OwnQuestion
+            key={ask.id}
+            ask={ask}
+            now={now}
+            pending={friendsState.isPending(ask.id)}
+            focused={askId === ask.id}
+            isOwner={isOwner}
+            onAnswer={isOwner ? (answer) => handleAnswerOwn(ask.id, answer) : undefined}
+          />
         ))}
         {keptHere.map((item) => (
           <KeptInContacts key={item.id} id={item.id} avibe={item.avibe} accountHref={AVIBE_BOT_APP_URL} />
@@ -1146,10 +1218,12 @@ export function ContactsPage({
         topStrip={<CapabilityTabs />}
         headerState={headerState}
         headerActions={headerActions}
+        labels={{ of: labels.of, all: labels.all, selected: labels.selected, onSelect: labels.select }}
         partners={partnerRows}
         ownPartners={ownRows}
         ownQuestions={ownQuestions}
         onSelectOwn={handleSelectOwn}
+        isOwner={isOwner}
         outsideFriends={outsideFriends}
         proposals={proposals}
         blocked={blockedRows}
@@ -1173,6 +1247,7 @@ export function ContactsPage({
         detailKey={effectiveHandle ? `partner:${effectiveHandle}` : outsideKey}
       />
       )}
+      {labelsOf}
       {lettersEnabled ? (
         <AddFriendDialog
           key={addDraft.nth}

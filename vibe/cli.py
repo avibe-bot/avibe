@@ -286,6 +286,12 @@ def _visible_action(action):
     return proxy
 
 
+def _visible_actions(actions):
+    """Without subcommands of which none is to be seen: ``{}`` tells nobody anything."""
+    shown = [_visible_action(action) for action in actions]
+    return [action for action in shown if not isinstance(action, argparse._SubParsersAction) or action._choices_actions]
+
+
 class VibeArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.error_help_command = kwargs.pop("error_help_command", None)
@@ -307,7 +313,7 @@ class VibeArgumentParser(argparse.ArgumentParser):
         formatter = self._get_formatter()
         formatter.add_usage(
             self.usage,
-            [_visible_action(action) for action in self._actions],
+            _visible_actions(self._actions),
             self._mutually_exclusive_groups,
         )
         return formatter.format_help()
@@ -320,14 +326,14 @@ class VibeArgumentParser(argparse.ArgumentParser):
         formatter = self._get_formatter()
         formatter.add_usage(
             self.usage,
-            [_visible_action(action) for action in self._actions],
+            _visible_actions(self._actions),
             self._mutually_exclusive_groups,
         )
         formatter.add_text(self.description)
         for action_group in self._action_groups:
             formatter.start_section(action_group.title)
             formatter.add_text(action_group.description)
-            formatter.add_arguments([_visible_action(action) for action in action_group._group_actions])
+            formatter.add_arguments(_visible_actions(action_group._group_actions))
             formatter.end_section()
         formatter.add_text(self.epilog)
         return formatter.format_help()
@@ -2644,6 +2650,15 @@ def _in_ssh_session() -> bool:
     return any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
 
 
+def _has_screen() -> bool:
+    """Whether a browser can open where this command was typed: not over SSH, nor on a Linux without a desktop."""
+    if _in_ssh_session():
+        return False
+    # BROWSER: an editor's terminal on another machine opens the page where its person sits.
+    return not sys.platform.startswith("linux") or any(
+        os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER"))
+
+
 def _open_browser(url: str) -> bool:
     """Open a URL in the default browser (best effort).
 
@@ -2754,7 +2769,7 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
             file=sys.stderr,
         )
         raise SystemExit(1)
-    human = flag in {"--message-file", "--title", "who set", "who set --when"}
+    human = flag in {"--message-file", "--title"}
     if path != "-":
         if not human:
             return Path(path).read_text(encoding="utf-8")
@@ -2765,6 +2780,8 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
     data = getattr(sys.stdin, "buffer", sys.stdin).read()
     try:
         if human:
+            if lost := cli_text.lost_on_the_way(data):
+                raise OSError(lost)
             return cli_text.file_text(data, "stdin")
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeDecodeError as exc:
@@ -4860,120 +4877,32 @@ def _who_not_found(exc: Exception, args) -> str | None:
     return None
 
 
+#: For whoever remembers it. Since 3.3.0 every program writes the slip, and the line others see is made of that (the owner, 2026-12-29).
+WHO_SET_IS_GONE = "Not set: `vibe who set` is gone. Others see what stands under `doing` in your closing slip, the JSON object that ends your Turn."
+
+
 def cmd_who(args) -> int:
-    from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import cmd_who_friend, render
+    from core.services.who import WhoNotFound
+    from vibe.who_output import cmd_who_friend, cmd_who_label
 
     if args.who_command in ('add', 'remove'):
         return cmd_who_friend(args)
-    setting = args.who_command == 'set'
-    help_command = 'vibe who set --help' if setting else 'vibe who --help'
+    if args.who_command == 'set':
+        print(WHO_SET_IS_GONE, file=sys.stderr)
+        return 1
+    if getattr(args, 'label', None) or getattr(args, 'unlabel', None):
+        return cmd_who_label(args)
     try:
-        if not setting:
-            is_json, data = _who_read_result(args)
-            if is_json:
-                print(_json_text(data, stream=sys.stdout))
-            else:
-                print(data)
-            return 0
-        caller_context = caller_context_from_env()
-        caller = _default_session_id_from_caller(caller_context)
-        target = args.session_id
-        now = datetime.now(timezone.utc)
-        setting_when = getattr(args, "when", None) is not None
-        if target or args.bot or args.all or getattr(args, "q", None):
-            raise ValueError('vibe who set writes only the caller Session\'s own line.')
-        if not caller:
-            if setting_when:
-                print("This needs a Session: run it from inside one.", file=sys.stderr)
-                return 1
-            raise TaskCliError(
-                'vibe who set requires an Avibe Agent caller Session.',
-                code='missing_caller_session',
-                hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
-                help_command='vibe who set --help',
-            )
-        target = caller
-        if setting_when:
-            when_line = args.when
-            if when_line == '-':
-                when_line = _read_utf8_input('-', flag='who set --when').removesuffix('\n').removesuffix('\r')
-            from core.services import who as who_service
-
-            set_when_fn = getattr(who_service, "set_when", None)
-            if not callable(set_when_fn):
-                raise TaskCliError(
-                    "This Avibe does not support `vibe who set --when` yet.",
-                    code="unsupported_operation",
-                    help_command=help_command,
-                )
-            engine = _open_session_engine(read_only=False)
-            try:
-                try:
-                    with engine.begin() as conn:
-                        set_when_fn(conn, target, when_line)
-                except ValueError as exc:
-                    if str(exc) == "invalid_when":
-                        raise ValueError(
-                            "Keep --when to one line of at most 200 characters, with ordinary spaces and no tabs or joined emoji, or empty to remove it."
-                        ) from exc
-                    raise
-                except LookupError as exc:
-                    raise WhoNotFound(f"No Session {target}.") from exc
-                with engine.connect() as conn:
-                    conn.exec_driver_sql("BEGIN")
-                    payload = Roster(conn, None, now).snapshot(
-                        session_id=target, handle=args.bot, all_rows=args.all)
-            finally:
-                engine.dispose()
-            if args.json:
-                _print_cli_payload('who', **payload)
-            else:
-                print(render(payload))
-            return 0
-        line = None if args.clear else args.line or ''
-        if line == '-':
-            line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
-
-        engine = _open_session_engine(read_only=False)
-        try:
-            handle = None
-            changed = False
-            with engine.begin() as conn:
-                handle = bot_handle_for_session(conn, target)
-                if handle:
-                    reserve_write_lock(conn)
-                    if visible_bot_session_agent_id(conn, target):
-                        previous = conn.exec_driver_sql(
-                            "SELECT line FROM session_who_lines WHERE session_id=?", (target,)
-                        ).scalar()
-                        changed = previous != (line.strip() if line is not None else None)
-                set_line(conn, target, line, now)
-            if changed:
-                publish_bots_changed(handle, order_only=True)
-            with engine.connect() as conn:
-                # sqlite3 does not begin a read transaction for a bare SELECT.
-                # Pin one snapshot before even the Bot lookup, through ranking and
-                # row assembly. Closing the connection releases it before rendering.
-                conn.exec_driver_sql("BEGIN")
-                payload = Roster(conn, None, now).snapshot(
-                    session_id=target, handle=args.bot, all_rows=args.all)
-        finally:
-            engine.dispose()
-        if args.json:
-            _print_cli_payload('who', **payload)
-        else:
-            print(render(payload))
+        is_json, data = _who_read_result(args)
+        print(_json_text(data, stream=sys.stdout) if is_json else data)
         return 0
     except Exception as exc:
-        if not setting and (sentence := _who_not_found(exc, args)):
+        if sentence := _who_not_found(exc, args):
             print(sentence, file=sys.stderr)
             return 1
         if isinstance(exc, WhoNotFound):
             exc = TaskCliError(str(exc), code='not_found')
-        _print_task_error(exc, help_command=help_command)
+        _print_task_error(exc, help_command='vibe who --help')
         return 1
 
 
@@ -11283,18 +11212,11 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 )
             continue
 
-        required = bool(dependency.get("required"))
-        severity = "fail" if required else "warn"
-        if dependency_id == "node":
-            _add_doctor_item(
-                items,
-                severity,
-                i18n_t("doctor.item.nodeNotReady", language, label=label),
-                i18n_t("doctor.action.nodeNotReady", language),
-                code="dependencies.node.not_ready",
-            )
+        if status == "not_required":
             continue
 
+        required = bool(dependency.get("required"))
+        severity = "fail" if required else "warn"
         dependency_reason = str(dependency.get("reason") or "")
         if status == "unsupported" or dependency_reason.endswith("_platform_unsupported"):
             _add_doctor_item(
@@ -11304,6 +11226,16 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 i18n_t("doctor.action.dependencyPlatformUnsupported", language),
                 code=f"dependencies.{dependency_id}.platform_unsupported",
                 dependency_status=None,
+            )
+            continue
+
+        if dependency_id == "node":
+            _add_doctor_item(
+                items,
+                severity,
+                i18n_t("doctor.item.nodeNotReady", language, label=label),
+                i18n_t("doctor.action.nodeNotReady", language),
+                code="dependencies.node.not_ready",
             )
             continue
 
@@ -11422,7 +11354,7 @@ def _show_runtime_install(payload: dict) -> dict:
 
 
 def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> list[dict]:
-    from core.show_runtime import ShowRuntimeManager
+    from core.show_runtime import ShowRuntimeManager, deferred_show_preparation
 
     items: list[dict] = []
     try:
@@ -11529,6 +11461,7 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
 
     node_available = bool(status.get("node_available"))
     node_supported = status.get("node_supported") is not False
+    node_ready_or_managed = (node_available and node_supported) or bool(status.get("node_managed_available"))
 
     manifest = status.get("manifest") if isinstance(status.get("manifest"), dict) else None
     archive = status.get("archive") if isinstance(status.get("archive"), dict) else None
@@ -11624,29 +11557,37 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
         )
         return items
 
-    show_runtime_repairable = provider_repairable and node_available and node_supported and archive_scheme_supported
+    show_runtime_repairable = provider_repairable and node_ready_or_managed and archive_scheme_supported
     show_runtime_retry_action = (
         i18n_t("doctor.action.showRuntimeRepair", language)
         if show_runtime_repairable
         else i18n_t("doctor.action.showRuntimeRetry", language)
     )
-    _add_doctor_item(
-        items,
-        "fail",
-        i18n_t(
-            "doctor.item.showRuntimeNotReady",
-            language,
-            platform=current_platform,
-        ),
-        (
-            i18n_t("doctor.action.showRuntimeRepair", language)
-            if show_runtime_repairable
-            else i18n_t("doctor.action.showRuntimeRetry", language)
-        ),
-        code="show_runtime.not_ready",
-        repair_target="show-runtime" if show_runtime_repairable else None,
-        repair_risk="low",
+    clean_deferred = (
+        provider_repairable
+        and archive_scheme_supported
+        and not status.get("reason")
+        and not status.get("download_error")
+        and deferred_show_preparation(status) is not None
     )
+    if not clean_deferred:
+        _add_doctor_item(
+            items,
+            "fail",
+            i18n_t(
+                "doctor.item.showRuntimeNotReady",
+                language,
+                platform=current_platform,
+            ),
+            (
+                i18n_t("doctor.action.showRuntimeRepair", language)
+                if show_runtime_repairable
+                else i18n_t("doctor.action.showRuntimeRetry", language)
+            ),
+            code="show_runtime.not_ready",
+            repair_target="show-runtime" if show_runtime_repairable else None,
+            repair_risk="low",
+        )
 
     if not archive:
         return items
@@ -13457,15 +13398,33 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     from vibe import internal_client
     from vibe.desktop_runtime import desktop_runtime_id
 
+    # Per-launch native receipt: explicitly remove it before spawning either
+    # daemon. It never becomes service configuration or survives an app launch.
+    update_receipt = os.environ.pop("AVIBE_DESKTOP_UPDATE_HANDOFF", None)
     expected_runtime_id = desktop_runtime_id()
     if expected_runtime_id is None:
         return 0
+    cut_context = None
+    if update_receipt is not None:
+        if not allowed or os.environ.get("AVIBE_DESKTOP_SHELL") != "1":
+            return 3
+        cut_context = _parse_desktop_update_cut(update_receipt)
+        if cut_context is None:
+            _log_desktop_update_unconfirmed()
     controller_identity = internal_client.health_identity_sync()
     if controller_identity is None:
-        return 0
-    actual_runtime_id = controller_identity.get("desktop_runtime_id")
-    if actual_runtime_id is None:
-        return 0
+        # When the IPC listener is silent, only the verified forward launch
+        # may name the predecessor, and process provenance still has to agree.
+        if cut_context is None:
+            return 0
+        actual_runtime_id = cut_context["runtime_id"]
+        if runtime.desktop_provenance_refusal(include_ui=False, runtime_ids=frozenset({actual_runtime_id})) is not None:
+            return 3
+        controller_identity = {}
+    else:
+        actual_runtime_id = controller_identity.get("desktop_runtime_id")
+        if actual_runtime_id is None:
+            return 0
     if actual_runtime_id == expected_runtime_id:
         # This caller's own Runtime is reused, as every start does, unless the
         # desktop host launches from a desktop session the Runtime is not in.
@@ -13483,9 +13442,43 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         return 3
     else:
         superseded = "superseded desktop-managed Avibe Runtime"
+    fresh_handoff = None
+
+    def confirm_cut(service_targets) -> None:
+        nonlocal fresh_handoff
+        pid, start = cut_context.get("owner_pid"), cut_context.get("owner_start_token")
+        owner = (pid, start) if type(pid) is int and pid > 0 and isinstance(start, str) and start else None
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            raise _DesktopUpdateOwnerChanged
+        try:
+            fresh_handoff = _confirm_desktop_update_cut(cut_context, actual_runtime_id)
+        except (OSError, TypeError, ValueError):
+            # IPC errors cannot veto a stop that proved the original process.
+            _log_desktop_update_unconfirmed()
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            # The optional IPC grace may have waited while the lock changed.
+            raise _DesktopUpdateOwnerChanged
+
     # Health names the Runtime that answered; the stop signals only processes
-    # that carry its id.
-    result = runtime.stop_desktop_runtime(actual_runtime_id)
+    # that carry its id. The optional update check runs after selecting those
+    # process handles, before any of them are signalled.
+    result = None
+    try:
+        if cut_context is None:
+            result = runtime.stop_desktop_runtime(actual_runtime_id)
+        else:
+            result = runtime.stop_desktop_runtime(actual_runtime_id, before_signal=confirm_cut)
+    except _DesktopUpdateOwnerChanged:
+        # This is an ownership refusal, not a broken update eligible for
+        # rollback. In particular, do not retry a stop without the pin.
+        print("Desktop update could not verify the original Controller; it left the service running.", file=sys.stderr)
+        return 3
+    finally:
+        if fresh_handoff is not None and (result is None or result.refusal is not None or result.remaining):
+            token, holder, instance = fresh_handoff
+            internal_client.desktop_update_handoff_sync(
+                "abort", token, runtime_id=actual_runtime_id, holder=holder, instance=instance,
+            )
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
@@ -13514,6 +13507,94 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     return 0
 
 
+class _DesktopUpdateOwnerChanged(Exception):
+    pass
+
+
+def _log_desktop_update_unconfirmed() -> None:
+    logger.warning("Desktop update handoff not confirmed; using the ordinary Runtime handover.")
+
+
+def _parse_desktop_update_cut(receipt: str) -> dict | None:
+    import re
+    from uuid import UUID
+
+    from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV, desktop_runtime_id
+
+    try:
+        data = json.loads(receipt)
+        if not isinstance(data, dict):
+            return None
+        runtime_id, home, token, holder, instance = (
+            data.get(key) for key in ("runtime_id", "home", "token", "successor_holder", "instance")
+        )
+        if (not isinstance(runtime_id, str) or desktop_runtime_id({DESKTOP_RUNTIME_ID_ENV: runtime_id}) != runtime_id
+                or not isinstance(home, str) or not Path(home).is_absolute()
+                or paths.physical_home(Path(home)) != paths.physical_home(paths.get_vibe_remote_dir())
+                or not isinstance(token, str) or str(UUID(token)) != token
+                or not isinstance(holder, str) or str(UUID(holder)) != holder
+                or not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance)):
+            return None
+        return data
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, str] | None:
+    """A live receipt adds grace after the cut has verified the process pin."""
+    from uuid import uuid4
+
+    from vibe.internal_client import DesktopUpdateHandoffStatus as Status
+    from vibe.internal_client import desktop_update_controller_instance_sync, desktop_update_handoff_sync
+
+    token, holder, instance = (data[key] for key in ("token", "successor_holder", "instance"))
+
+    def check_instance(observed: str | None) -> None:
+        if observed is not None and observed != instance:
+            raise _DesktopUpdateOwnerChanged
+
+    if data["runtime_id"] != runtime_id:
+        raise _DesktopUpdateOwnerChanged
+    observed = desktop_update_controller_instance_sync()
+    check_instance(observed)
+    issued = data.get("issued_unix")
+    if (observed != instance or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
+        _log_desktop_update_unconfirmed()
+        return None
+    options = {"runtime_id": runtime_id, "holder": holder, "instance": instance}
+    if data.get("lease_confirmed") is True:
+        renewed, matched = desktop_update_handoff_sync("renew", token, **options)
+        check_instance(matched)
+        check_instance(desktop_update_controller_instance_sync())
+        if renewed == Status.CONFIRMED:
+            return None
+        if renewed != Status.REFUSED or matched != instance:
+            _log_desktop_update_unconfirmed()
+            return None
+        # The existing lease disappeared. Only the original answering peer
+        # may accept a new attempt.
+        token = str(uuid4())
+    elif data.get("prepare_at_cut") is not True:
+        _log_desktop_update_unconfirmed()
+        return None
+    # A verified Windows install reaches here with an identity pin, not a
+    # lease. The existing prepare bounds grace for all work admitted so far.
+    confirmed = False
+    try:
+        prepared, matched = desktop_update_handoff_sync("prepare", token, **options)
+        check_instance(matched)
+        check_instance(desktop_update_controller_instance_sync())
+        if prepared == Status.CONFIRMED:
+            confirmed = True
+            return token, holder, instance
+    finally:
+        if not confirmed:
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                desktop_update_handoff_sync("abort", token, **options)
+    _log_desktop_update_unconfirmed()
+    return None
+
+
 _CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
     "The new version is installed, but Avibe couldn't restart by itself. "
     "Restart Avibe to finish the update."
@@ -13534,6 +13615,7 @@ class _ServiceStartFailed(RuntimeError):
 def cmd_start(
     *,
     open_browser: bool | None = None,
+    show_local_address: bool = True,
     hand_over: bool = False,
     desktop_receipt: bool = False,
     desktop_receipt_version: int = 1,
@@ -13680,6 +13762,7 @@ def cmd_start(
             ui_kwargs["wait_for_ready"] = False
         else:
             ui_kwargs["require_bind"] = True
+            ui_kwargs["service_pid"] = service_pid
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -13687,6 +13770,8 @@ def cmd_start(
             # complete without that pid: the status writes carry it. Fail here and
             # let the region's guard undo the start.
             raise RuntimeError("Vibe UI could not be started because a stale UI process could not be stopped")
+        if ui_start.answers is False and runtime.service_instance_migrating(service_pid):
+            print("Avibe is updating its database. This can take some minutes.", flush=True)
         # The WAIT below is asked unconditionally. The predicate that used to guard
         # it is the lock, which is taken before the database is migrated -- so it is
         # already true of a process that has not finished starting and may never, and
@@ -13724,6 +13809,9 @@ def cmd_start(
             service_pid = resolved_pid
         if service_ready:
             runtime.write_status("running", "pid={}".format(service_pid), service_pid, ui_pid)
+            from core.program_layer import ProgramLayers
+
+            ProgramLayers().started()
         elif desktop_receipt:
             alive = runtime.pid_alive(service_pid)
             detail = (
@@ -13749,12 +13837,20 @@ def cmd_start(
             runtime.write_status("error", detail, service_pid, ui_pid)
             raise _ServiceStartFailed(detail)
 
-        ui_url = _local_ui_url(config)
+        # The service may have needed longer than the UI was waited for, so both are asked once more.
+        if not service_ready or ui_start.answers is False and not runtime._wait_for_ui_and_service(
+                ui_pid, service_pid, bind_host, config.ui.setup_port, timeout=5.0):
+            from vibe import remote_access
 
-        # Always print Web UI access instructions.
-        print("Web UI:")
-        print(f"  {ui_url}")
-        print("")
+            # The page may answer while the service behind it does not. `vibe start` would only find it running.
+            starting = "Avibe: still starting. If this lasts, run: vibe restart"
+            print(_AVIBE_BEHIND.get(remote_access.avibe_state() if service_ready else "", starting), file=sys.stderr)
+
+        ui_url = _local_ui_url(config)
+        if show_local_address:
+            print("Web UI:")
+            print(f"  {ui_url}")
+            print("")
         cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
         if not getattr(cloud, "instance_id", ""):
             print("Want to open this Web UI from another device?")
@@ -13762,9 +13858,8 @@ def cmd_start(
             print("  It prints a link. Sign in there and choose a name.")
             print("")
 
-        # If running over SSH, avoid trying to open a browser on the server.
         should_open_browser = config.ui.open_browser if open_browser is None else open_browser
-        if should_open_browser and not _in_ssh_session():
+        if should_open_browser and _has_screen():
             opened = _open_browser(ui_url)
             if not opened:
                 print(f"(Tip) Could not auto-open a browser. Open this URL manually: {ui_url}")
@@ -13806,12 +13901,11 @@ def cmd_start(
         # a record naming it, and no child that missed the capture is still
         # alive.
         #
-        # The UI stop leaves the tunnel alone: `vibe start` never brings a
-        # tunnel up. `remote_access.start()` is reached only from the UI's
-        # explicit endpoint and from `vibe remote`; UI startup only starts
-        # monitors. Any tunnel alive here therefore predates this command, and
-        # tearing it down would destroy a remote URL this invocation did not
-        # create -- the one irreversible mistake available to a rollback.
+        # The UI stop leaves the tunnel alone. A UI that starts restores one
+        # that was asked for, in the background, so a tunnel alive here may be
+        # this command's or older. Nothing says which, and tearing an older one
+        # down would destroy a remote URL this invocation did not create -- the
+        # one irreversible mistake available to a rollback.
         #
         # A service that was already running is not ours to stop, and against
         # one this command has then changed nothing to undo. stop_service()
@@ -14364,6 +14458,18 @@ def _execute_home_stop(
     return 0
 
 
+def cmd_desktop_program(*, use: str | None, back: bool) -> int:
+    """Which program this desktop Runtime runs (docs/plans/program-layer.md), or a change of it as from the update panel."""
+    from vibe import api
+
+    if use is None and not back:
+        print(json.dumps(api.program_layer_status(), indent=2))
+        return 0
+    result = api.change_program("back" if back else str(use))
+    print(json.dumps(result, indent=2))
+    return 1 if result.get("ok") is False else 0
+
+
 def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
     """Desktop-only home-scoped rollback stop (never shared with plain ``vibe stop``)."""
     from vibe.desktop_runtime import (
@@ -14524,10 +14630,40 @@ def cmd_status():
     return 0
 
 
+_REMOTE_BINDING_REFUSED_STATUS = (
+    "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
+)
+
+
+def _connector_confirmed_stopped(result: dict) -> bool:
+    """True only when backend status explicitly confirms every tracked connector slot is stopped."""
+    return (
+        result.get("connector_presence") == "stopped"
+        and result.get("running") is False
+        and result.get("pid_state") != "unknown"
+    )
+
+
+def _connector_presence_not_stopped(result: dict) -> bool:
+    """True when backend reports a non-stopped connector presence (`running`, `unknown`, or newer/unreadable)."""
+    return "connector_presence" in result and result.get("connector_presence") != "stopped"
+
+
+def _is_refused_and_stopped(result: dict) -> bool:
+    """True only when avibe.bot refused the binding AND every tracked connector is confirmed stopped."""
+    return (
+        bool(result.get("ok"))
+        and result.get("binding_state") == "binding_rejected"
+        and _connector_confirmed_stopped(result)
+    )
+
+
 def _remote_access_result_status(result: dict) -> str:
     if not result.get("ok"):
         return "error"
-    if result.get("running"):
+    if _is_refused_and_stopped(result):
+        return _REMOTE_BINDING_REFUSED_STATUS
+    if result.get("running") or result.get("connector_presence") == "running":
         return "running"
     if result.get("paired"):
         return "bound"
@@ -14545,10 +14681,26 @@ def _tunnel_connected(result: dict) -> bool | None:
     return None
 
 
+def _avibe_behind(result: dict) -> str | None:
+    """How this computer's own Avibe is, where the address hangs on it: bound, and remote access on."""
+    from vibe import remote_access
+
+    return remote_access.avibe_state() if result.get("paired") and result.get("enabled") else None
+
+
+_AVIBE_BEHIND = {
+    "not_running": "Avibe: not running, so the address does not open. Start it: vibe start",
+    "not_answering": "Avibe: running, but it does not answer yet. If this lasts, run: vibe start",
+}
+_OPEN_LATER = {
+    "avibe_not_running": "Once Avibe runs, open:",
+    "avibe_not_answering": "Once Avibe answers, open:",
+}
 _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
 
 
 def _print_remote_status(result: dict) -> None:
+    refused = _is_refused_and_stopped(result)
     print("Remote access:")
     print(f"  Status: {_remote_access_result_status(result)}")
     public_url = result.get("public_url")
@@ -14558,9 +14710,13 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Bound: {'yes' if result.get('paired') else 'no'}")
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
-    if result.get("running") is not None:
-        if result.get("running"):
+    if not refused and result.get("running") is not None:
+        if result.get("running") or result.get("connector_presence") == "running":
             print(f"  Tunnel: {_RUNNING_TUNNEL[result.get('tunnel_connected')]}")
+        elif _connector_presence_not_stopped(result) or (
+            result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
+        ):
+            pass  # Do not claim stopped or waiting when secondary slots are unknown or unconfirmed.
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
@@ -14569,20 +14725,27 @@ def _print_remote_status(result: dict) -> None:
             print(f"  Tunnel: {stage}")
         else:
             print("  Tunnel: stopped")
+    if not refused and result.get("avibe") in _AVIBE_BEHIND:
+        print(f"  {_AVIBE_BEHIND[result['avibe']]}")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
-    if isinstance(direct, dict):
+    if not refused and isinstance(direct, dict):
         print(f"  Direct paths: {'enabled' if direct.get('enabled') else 'disabled'}")
         print(f"  Direct state: {direct.get('state') or 'unknown'} ({direct.get('reason') or 'unknown'})")
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    if waiting := result.get("new_devices_waiting"):
+        print(f"  New devices: {waiting} waiting for a yes. Answer: vibe remote allow")
     if link := result.get("login"):
         print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
-    binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
-    if binding_line:
-        print(f"  Binding: {binding_line}")
+    if refused:
+        print("  Next: vibe remote login")
+    else:
+        binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
+        if binding_line:
+            print(f"  Binding: {binding_line}")
     if result.get("error"):
         print(f"  Error: {result.get('error')}")
     if result.get("detail"):
@@ -14795,7 +14958,7 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
         print("")
     public_url = result.get("public_url")
     if public_url:
-        print("Open:" if connected else "Once it is connected, open:")
+        print("Open:" if connected else _OPEN_LATER.get(closed, "Once it is connected, open:"))
         print(f"  {public_url}")
         print("")
         print("This URL opens the Web UI for this local Avibe instance.")
@@ -14811,23 +14974,29 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
 
 def _print_remote_already_configured(result: dict) -> None:
     print("Remote access is already configured.")
-    connected = _tunnel_connected(result)
+    connected, behind = _tunnel_connected(result), _avibe_behind(result)
     public_url = result.get("public_url")
     if public_url:
         print("")
-        print("Once it is connected, open:" if connected is False else "Open:")
+        opens = result.get("running") and connected is not False
+        print(_OPEN_LATER.get(f"avibe_{behind}", "Open:" if opens else "Once it is connected, open:"))
         print(f"  {public_url}")
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
-    print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
+    if result.get("running") or result.get("connector_presence") == "running":
+        print(f"Tunnel: {_RUNNING_TUNNEL[connected]}")
+    elif not _connector_presence_not_stopped(result):
+        print("Tunnel: stopped")
+    if behind in _AVIBE_BEHIND:
+        print(_AVIBE_BEHIND[behind])
     print("")
     print("Useful commands:")
     print("  vibe remote status   Show the remote URL and tunnel status")
     print("  vibe remote start    Start the tunnel again after a reboot or stop")
     print("  vibe remote stop     Temporarily disable remote access")
     print("")
-    print("To bind this computer again, or to another account:")
+    print("To bind this computer to another account, or as a new one:")
     print("  vibe remote rebind")
     print("To change the domain, open Devices in Avibe.")
 
@@ -14853,24 +15022,32 @@ def _run_remote_pair(args) -> int:
         )
         return 1
 
+    from vibe import remote_login_agent
+
+    if remote_login_agent._inside_avibe():  # As for `vibe remote login`, and before anything is read or resumed.
+        if getattr(args, "json", False):
+            _print_cli_payload("remote_pair", ok=False, error="inside_avibe", hint=remote_login_agent.TEXT["inside"])
+        else:
+            print(remote_login_agent.TEXT["inside"], file=sys.stderr)
+        return 1
+
     provided_pairing_key = (getattr(args, "pairing_key", None) or "").strip()
     pairing_key = provided_pairing_key
     if not pairing_key and not pending_operation_exists:
         from vibe.remote_login import TEXT as login_text
 
-        if getattr(args, "json", False):
-            _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
-            return 1
-        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first.
+        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first. A script gives it on
+        # stdin, also with --json, so that it stays out of the command line.
         try:
             pairing_key = getpass.getpass(login_text["key_prompt"]).strip()
         except (EOFError, KeyboardInterrupt):
             print("", file=sys.stderr)
         if not pairing_key:
-            print(login_text["no_key"], file=sys.stderr)
+            if getattr(args, "json", False):
+                _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
+            else:
+                print(login_text["no_key"], file=sys.stderr)
             return 1
-
-    from vibe import remote_login_agent
 
     json_output = getattr(args, "json", False)
     if remote_login_agent.still_runs():
@@ -14948,14 +15125,14 @@ def cmd_remote_login(args):
         return remote_login_agent.wait()
     if getattr(args, "cancel", False):
         return remote_login_agent.cancel()
-    return remote_login.run()
+    return remote_login.run(again=getattr(args, "remote_command", None) == "login")
 
 
 def cmd_remote_setup(args):
     """Bare `vibe remote`: finishes a saved pairing, otherwise the sign-in."""
     from vibe import remote_access, remote_login
 
-    if remote_access.pending_pairing_record_exists() and remote_login.state() != "unanswered":
+    if remote_access.pending_pairing_record_exists() and remote_login.state() not in ("unanswered", "held_unanswered"):
         return _run_remote_pair(args)
     return cmd_remote_login(args)
 
@@ -14966,6 +15143,12 @@ def cmd_remote_rebind(args):
     if remote_rebind._interactive() and remote_login_agent.still_runs():
         return 1
     return remote_rebind.run()
+
+
+def cmd_remote_allow(args):
+    from vibe import remote_allow
+
+    return remote_allow.run()
 
 
 def cmd_remote_reset(args):
@@ -14987,23 +15170,6 @@ def cmd_remote_status(args):
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
     result["connector_requested"] = remote_access.connector_requested()
-    if (connected := _tunnel_connected(result)) is not None:
-        result["tunnel_connected"] = connected
-    if result.get("paired") and result.get("enabled") and not result.get("running"):
-        from core.cloudflared_runtime import CloudflaredRuntimeManager
-
-        if download := CloudflaredRuntimeManager().download_progress():
-            result["cloudflared_download"] = download
-    if config is not None:
-        # The direct lifecycle lives in the UI process. This one only knows
-        # the setting, so ask the owner as `remote direct status` does: one
-        # bounded local read, and this process's own answer when none comes.
-        try:
-            live_direct = remote_access.live_direct_status(config)
-        except Exception:
-            live_direct = None  # The direct block is extra; status itself must still print.
-        if live_direct is not None:
-            result["direct"] = live_direct
     try:
         binding_state = remote_rebind.read_state()[0]
     except Exception:
@@ -15019,11 +15185,39 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
-    from vibe import remote_login_agent
+    json_mode = bool(getattr(args, "json", False))
+    refused_stopped = _is_refused_and_stopped(result)
+    if json_mode or not refused_stopped:
+        if (connected := _tunnel_connected(result)) is not None:
+            result["tunnel_connected"] = connected
+        if behind := _avibe_behind(result):
+            result["avibe"] = behind
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
 
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
+    if config is not None and (json_mode or not refused_stopped):
+        # The direct lifecycle lives in the UI process. This one only knows
+        # the setting, so ask the owner as `remote direct status` does: one
+        # bounded local read, and this process's own answer when none comes.
+        try:
+            live_direct = remote_access.live_direct_status(config)
+        except Exception:
+            live_direct = None  # The direct block is extra; status itself must still print.
+        if live_direct is not None:
+            result["direct"] = live_direct
+    from vibe import remote_allow, remote_login_agent
+
+    if config is not None and result.get("paired") and (waiting := remote_allow.waiting_count(config)):
+        result["new_devices_waiting"] = waiting
     if link := remote_login_agent.waiting():
         result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
-    if getattr(args, "json", False):
+    if json_mode:
+        from vibe import tunnel_renewal
+        if tunnel_renewal.ENABLED:
+            tunnel_renewal.reporting(config, result)
+            result.update(tunnel_renewal.status(config))
         _print_cli_payload("remote_status", **result)
     else:
         _print_remote_status(result)
@@ -15046,6 +15240,8 @@ def cmd_remote_start(args):
                 print("Remote access tunnel is ready.")
             if result.get("public_url"):
                 print(f"Remote URL: {result['public_url']}")
+            if (behind := remote_access.avibe_state()) in _AVIBE_BEHIND:
+                print(_AVIBE_BEHIND[behind])
         elif result.get("error") in _REMOTE_START_BINDING_REFUSALS:
             for line in _REMOTE_START_BINDING_REFUSALS[result["error"]]:
                 print(line, file=sys.stderr)
@@ -15941,7 +16137,15 @@ def _print_runtime_status(payload: dict) -> None:
     print("Show Runtime:")
     print(f"  Provider: {payload.get('provider')}")
     print(f"  Platform: {payload.get('platform')}")
-    print(f"  Node: {'available' if payload.get('node_available') else 'missing'}")
+    node_usable = bool(payload.get("node_available")) and payload.get("node_supported") is not False
+    node_label = (
+        "available"
+        if node_usable
+        else "managed"
+        if payload.get("node_managed_available")
+        else "missing"
+    )
+    print(f"  Node: {node_label}")
     manifest = payload.get("manifest") or {}
     if manifest:
         print(f"  Manifest runtime: {manifest.get('runtime_version')}")
@@ -15984,9 +16188,17 @@ def cmd_runtime(args) -> int:
             _print_runtime_status(payload)
         return 0
     if command == "prepare":
+        from core.show_runtime import deferred_show_preparation
+        from vibe.upgrade import is_automatic_runtime_prepare
+
         offline = True if getattr(args, "offline", False) else None
-        payload = manager.prepare(force=getattr(args, "force", False), offline=offline)
         force = bool(getattr(args, "force", False))
+        deferred = (
+            deferred_show_preparation(manager.status(offline=True))
+            if not force and is_automatic_runtime_prepare()
+            else None
+        )
+        payload = deferred if deferred is not None else manager.prepare(force=force, offline=offline)
         askill = _ensure_askill_during_prepare(offline=bool(offline), force=force)
         tmux = _ensure_tmux_during_prepare(offline=bool(offline), force=force)
         git = _ensure_git_during_prepare(offline=offline, force=force)
@@ -16010,7 +16222,9 @@ def cmd_runtime(args) -> int:
         if getattr(args, "json", False):
             _print_cli_payload("runtime_prepare", **payload)
         else:
-            if runtime_prepared:
+            if payload.get("deferred"):
+                pass
+            elif runtime_prepared:
                 print(i18n_t("runtime.prepare.prepared"))
                 status = payload.get("status") or {}
                 status_install = _show_runtime_install(status)
@@ -16182,7 +16396,11 @@ def cmd_runtime(args) -> int:
 
 
 def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
-    from vibe.upgrade import get_safe_cwd, should_skip_show_runtime_prepare
+    from vibe.upgrade import (
+        RUNTIME_PREPARE_AUTOMATIC_ENV,
+        get_safe_cwd,
+        should_skip_show_runtime_prepare,
+    )
 
     if should_skip_show_runtime_prepare():
         print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
@@ -16192,12 +16410,15 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
         print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
+    env = os.environ.copy()
+    env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
     try:
         result = subprocess.run(
             [executable, "runtime", "prepare", "--strict"],
             capture_output=True,
             text=True,
             cwd=safe_cwd,
+            env=env,
             # 600s (not 300s): prepare now refreshes both the Show Runtime AND
             # askill, so budget for two installers nested in this one call.
             timeout=600,
@@ -16307,7 +16528,10 @@ def _ensure_cloudflared_during_prepare(offline: bool | None = None, force: bool 
     from config.v2_config import V2Config
 
     try:
-        config = V2Config.load()
+        try:
+            config = V2Config.load()
+        except FileNotFoundError:
+            config = V2Config.default()  # Installed and never started: remote access is not on.
         cloud = config.remote_access.vibe_cloud
         if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.has_credential('tunnel_token')):
             return {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
@@ -16723,6 +16947,10 @@ def build_parser(*, account_browser: bool = False):
     desktop_subparsers.add_parser("remove-backends")
     desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
     desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
+    desktop_program_parser = desktop_subparsers.add_parser("program")
+    desktop_program_change = desktop_program_parser.add_mutually_exclusive_group()
+    desktop_program_change.add_argument("--use", metavar="LAYER")
+    desktop_program_change.add_argument("--back", action="store_true")
     desktop_stop_home_parser = desktop_subparsers.add_parser("stop-home")
     desktop_stop_home_parser.add_argument("--expect-runtime-id", required=True, metavar="RUNTIME_ID")
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
@@ -17182,8 +17410,16 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe remote rebind --help",
     )
 
+    from vibe.remote_allow import TEXT as _allow_text
     from vibe.remote_rebind import TEXT as _rebind_text
 
+    remote_subparsers.add_parser(
+        "allow",
+        help=_allow_text["help"],
+        description=_allow_text["description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote allow --help",
+    )
     remote_subparsers.add_parser(
         "reset",
         help=_rebind_text["local_reset_help"],
@@ -17623,7 +17859,7 @@ def build_parser(*, account_browser: bool = False):
     _add_pagination_args(runs_list_parser, help_command="vibe runs list --help")
     _add_json_noop(runs_list_parser)
     runs_show_parser = runs_subparsers.add_parser("show", help="Show one Agent run")
-    runs_show_parser.add_argument("run_id", nargs="?")
+    runs_show_parser.add_argument("run_id", nargs="?", help="Its id, or what `vibe send` printed: main/57")
     _add_brief_arg(runs_show_parser, list_command="vibe runs list")
     _add_json_noop(runs_show_parser)
     runs_cancel_parser = runs_subparsers.add_parser(
@@ -17791,24 +18027,21 @@ def build_parser(*, account_browser: bool = False):
     who = subparsers.add_parser(
         'who',
         help='What waits on you, what you dispatched, what you wait on',
-        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]',
+        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n       vibe who ADDRESS [--label WORD] [--unlabel WORD] [--json]',
         description='ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER drops the number.',
         error_help_command='vibe who --help',
     )
     who.add_argument('--all', action='store_true', help='Without an address: also list Bots and Sessions live or active in the last 24 hours (at most 100); with a Bot: more matters and 24 hours of peers')
     who.add_argument('--q', metavar='WORDS', help='Search visible Bots and Sessions active in the last 24 hours matching any of the words')
+    who.add_argument('--label', metavar='WORD', action='append', help="Give a Bot (product) or a contact (qa@harbor) one of your user's labels, or a new one of at most 16 characters; may be repeated. Your user and the Bots here see it, the other side does not.")
+    who.add_argument('--unlabel', metavar='WORD', action='append', help='Take a label off again; may be repeated')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
     _add_json_flag(who)
     who_commands = who.add_subparsers(dest='who_command')
-    who_set = who_commands.add_parser('set', help="Write this Session's own line",
-                                      error_help_command='vibe who set --help')
-    own = who_set.add_mutually_exclusive_group()
-    own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
-    own.add_argument('--clear', action='store_true', help='Remove the own line')
-    own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
-    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+    who_set = who_commands.add_parser('set', add_help=False)
+    who_set.parse_known_args = lambda args=None, namespace=None: (namespace or argparse.Namespace(), [])  # Whatever stands behind it.
     who_add = who_commands.add_parser(
         'add',
         help='Propose a friend on another Avibe to your user.',
@@ -17824,6 +18057,7 @@ def build_parser(*, account_browser: bool = False):
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
     from vibe import cli_send as _cli_send
 
+    _hide_subcommands(who_commands, 'set')
     _hide_subcommands(who_commands, 'add', 'remove', when=lambda: not _cli_send.caller_has_mailbox())
 
     who_read = VibeArgumentParser(
@@ -17834,6 +18068,8 @@ def build_parser(*, account_browser: bool = False):
     who_read.add_argument('address', nargs='?', metavar='ADDRESS', help='Show one Bot (handle) or Session (id)')
     who_read.add_argument('--all', action='store_true')
     who_read.add_argument('--q', metavar='WORDS')
+    who_read.add_argument('--label', metavar='WORD', action='append')
+    who_read.add_argument('--unlabel', metavar='WORD', action='append')
     who_read_lookup = who_read.add_mutually_exclusive_group()
     who_read_lookup.add_argument('--bot', metavar='HANDLE')
     who_read_lookup.add_argument('--session-id', metavar='ID')
@@ -17844,15 +18080,13 @@ def build_parser(*, account_browser: bool = False):
 
     def _who_parse_known_args(args=None, namespace=None):
         tokens = list(args or ())
-        if '-h' in tokens or '--help' in tokens:
-            return _who_base_parse(tokens, namespace)
         skip_next = False
         first_pos = None
         for tok in tokens:
             if skip_next:
                 skip_next = False
                 continue
-            if tok in {'--bot', '--session-id', '--q'}:
+            if tok in {'--bot', '--session-id', '--q', '--label', '--unlabel'}:
                 skip_next = True
                 continue
             if tok.startswith('-'):
@@ -17861,6 +18095,8 @@ def build_parser(*, account_browser: bool = False):
             break
         if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
+        if '-h' in tokens or '--help' in tokens:  # Also behind an address, which is none of its subcommands.
+            return _who_base_parse(['--help'], namespace)
         return who_read.parse_known_args(tokens, namespace)
 
     who.parse_known_args = _who_parse_known_args
@@ -19556,6 +19792,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
+    ("desktop", "program"): "member",
     ("desktop", "stop-home"): "owner",
     ("surface", "invite"): "owner",
     ("surface", "rotate"): "owner",
@@ -19611,6 +19848,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "login"): "owner",
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
+    ("remote", "allow"): "owner",
     ("remote", "reset"): "owner",
     ("remote", "direct", "on"): "member",
     ("remote", "direct", "off"): "member",
@@ -19651,12 +19889,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "remove"): "member",
     ("agent", "import"): "member",
     ("agent", "default"): "member",
-    # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
-    ("mail", "log"): "owner",
-    ("mail", "purge"): "owner",
+    ("mail", "log"): "member",
+    ("mail", "purge"): "member",
     ("room",): None,
     # What was said is changed and taken back, a to-do struck and worded anew, an emoji put, by whoever can send (``send``).
     **{("room", verb): "member" for verb in ("rewrite", "withdraw", "react", "strike", "line")},
@@ -19671,10 +19908,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "list"): "member",
     ("runs", "show"): "member",
     ("runs", "cancel"): "member",
-    ("who",): "viewer",
+    # Goals and last words of every Session, whatever its Project, and of the partners: not a Viewer's to read.
+    ("who",): "member",
     ("who", "set"): "member",
-    ("who", "add"): "owner",
-    ("who", "remove"): "owner",
+    ("who", "label"): "member",  # A Bot's, as its name. Of a contact, `request_friends` asks who may change his name and note.
+    ("who", "add"): "member",
+    ("who", "remove"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",
@@ -19889,6 +20128,12 @@ def _mail_operation(args, invocation: _ServiceInvocation):
     )
 
 
+def _who_label_operation(args, invocation: _ServiceInvocation):
+    from core.handlers.who_labels import label
+
+    return label(invocation.stores.session_engine, args.address, args.give, args.take)
+
+
 def _room_operation(args, invocation: _ServiceInvocation):
     if args.room_command == "react":
         from core.handlers.room_reactions import room_reaction
@@ -19944,6 +20189,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
     "mail.propose": _mail_operation,
+    "who.label": _who_label_operation,
     "mail.log": _mail_operation,
     "mail.purge": _mail_operation,
     "room.rewrite": _room_operation,
@@ -19974,6 +20220,78 @@ def main():
     return cli_text.run(_main)
 
 
+def _desktop_update_drain(argv: list[str]) -> int:
+    """Private owned-launcher bridge: 0 confirmed, 3 refused, 4 unsupported, 5 unconfirmed.
+
+    Never expose this operation through the Web or the public command parser.
+    The service verifies its exact IPC identity and Runtime id at dispatch.
+    """
+    try:
+        from uuid import UUID
+
+        from vibe.authorization import current_invocation_authority
+        from vibe.desktop_runtime import DESKTOP_SHELL_ENV, desktop_caller_provenance
+
+        if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
+            return 3
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"identify", "prepare", "renew", "abort"}:
+            return 3
+        operation, token, expected_runtime_id, holder, *rest = argv
+        instance = rest[0] if rest else None
+        next_holder = rest[1] if len(rest) == 2 else None
+        try:
+            if any(str(UUID(v)) != v for v in (token, holder, *([next_holder] if next_holder else []))):
+                return 3
+        except ValueError:
+            return 3
+        if (operation in {"identify", "prepare"} and rest) or (operation in {"renew", "abort"} and not instance):
+            return 3
+        if next_holder is not None and operation != "renew":
+            return 3
+        if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
+            return 3
+        from vibe import internal_client
+
+        if operation == "identify":
+            from vibe import runtime
+
+            # A descriptor alone is not proof of an owner. The same live
+            # service-lock process must bracket the read, with no mutating IPC.
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            generation = internal_client.desktop_update_controller_instance_sync()
+            if owner is None or generation is None:
+                return 5
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            # If the owner moved, keep the original pin for refusal at the
+            # cut but do not authorize a fresh grace period.
+            return 0 if runtime.desktop_update_controller_owner(expected_runtime_id) == owner else 5
+
+        helper = getattr(internal_client, "desktop_update_handoff_sync", None)
+        if helper is None:
+            return 4
+        owner = None
+        if operation == "prepare":
+            from vibe import runtime
+
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            if owner is None:
+                return 5
+        result, generation = helper(
+            operation, token, runtime_id=expected_runtime_id, holder=holder, instance=instance,
+            next_holder=next_holder,
+        )
+        if owner is not None and generation is not None:
+            # The exact process pin is useful even on an ambiguous response.
+            # The launcher can also withdraw a fence that may have been armed.
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            if runtime.desktop_update_controller_owner(expected_runtime_id) != owner:
+                return 5
+        return int(result)
+    except Exception:
+        # A possibly dispatched operation is not proof of an unsupported peer.
+        return 5
+
+
 def _main():
     """Parse static public arguments before loading the executing command's authority.
 
@@ -19984,6 +20302,8 @@ def _main():
     """
 
     argv = sys.argv[1:]
+    if argv[:1] == ["__desktop-update-drain"]:
+        sys.exit(_desktop_update_drain(argv[1:]))
     if argv[:1] == ["__desktop-claim-pipe"]:
         # An internal child protocol, never an argparse/Harness command. Do not
         # echo extra argv or mask an inherited represented invocation as local.
@@ -20125,6 +20445,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_remove_backends())
     if args.command == "desktop" and args.desktop_command == "notifications":
         sys.exit(cmd_desktop_notifications(args.limit))
+    if args.command == "desktop" and args.desktop_command == "program":
+        sys.exit(cmd_desktop_program(use=args.use, back=args.back))
     if args.command == "desktop" and args.desktop_command == "stop-home":
         sys.exit(cmd_desktop_stop_home(args.expect_runtime_id))
     if args.command == "restart":
@@ -20202,6 +20524,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":
             sys.exit(cmd_remote_rebind(args))
+        if args.remote_command == "allow":
+            sys.exit(cmd_remote_allow(args))
         if args.remote_command == "reset":
             sys.exit(cmd_remote_reset(args))
         if args.remote_command == "status":

@@ -27,7 +27,7 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testMatch: ['main-flow.spec.ts', 'cross-instance.spec.ts'],
+      testMatch: ['main-flow.spec.ts', 'cross-instance.spec.ts', 'new-device.spec.ts'],
       use: {
         ...devices['Desktop Chrome'],
         ...(probeDir && { launchOptions: { args: [`--log-net-log=${probeDir}/net-${process.pid}.json`] } }),

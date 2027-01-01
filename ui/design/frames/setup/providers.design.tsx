@@ -5,7 +5,7 @@ import { Wizard } from '@/components/Wizard';
 
 import { frames, type FrameSpec } from '../../frame';
 import { UNANSWERED } from '../../shell/network';
-import { anthropicKey, setupFixtures, type SetupSpec } from './fixtures';
+import { anthropicKey, openaiKey, setupFixtures, type SetupSpec } from './fixtures';
 
 const route = '/setup';
 const wizard = () => <Wizard />;
@@ -228,6 +228,207 @@ const designFrames = frames([
     errorReason: 'model_hub_engine_archive_download_failed',
     api: offlineUnchecked,
   }, { width: 390, height: 844 }),
+  screen('gateway-download-disk-full', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }),
+  screen('gateway-download-disk-full-phone', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断（手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }, { width: 390, height: 844 }),
+  screen('gateway-download-other', '设置向导 · 模型供应商 · 其他原因导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }),
+  screen('add-waiting-subscription-other', '设置向导 · 模型供应商 · 其他原因中断打开窗口（订阅页提示）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('scan-silent-folder', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商，手机）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
+  screen('scan-silent-folder-empty', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-empty-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商，手机）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
+  screen('silent-imported-one', '设置向导 · 模型供应商 · 导入后 1 个项目未回应', {
+    sources: [anthropicKey, openaiKey],
+    api: {
+      '/api/models/migration/scan': answer(200, {
+        scan: {
+          items: [
+            {
+              id: 'mig_opencode_key', backend: 'opencode', kind: 'opencode_provider', masked_detail: 'deepseek · sk-4f1…a09c',
+              proposed_action: 'import', selected: true, notes_key: null, vendor: 'deepseek', display_name: 'DeepSeek',
+              masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
+            },
+            {
+              id: 'mig_claude_silent', backend: 'claude', kind: 'api_key', masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+              proposed_action: 'reauth', selected: false, config_blocker: false, notes_key: 'settings.models.migration.blocked.silent',
+              source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+            },
+          ],
+          silent_projects: ['Archive'],
+        },
+      }),
+      '/api/models/migration/apply': answer(200, {
+        applied: 1,
+        sources: [openaiKey],
+        added_to: [],
+        silent_projects: ['Archive'],
+      }),
+    },
+  }, {
+    click: [
+      ...toProviders,
+      '.onboarding-primary-action',
+      'role=button[name="{t:onboarding.import.confirm}"]',
+      'role=button[name="{t:onboarding.import.done}"]',
+    ],
+    wait: 400,
+    hover: rest,
+  }),
+  screen('silent-imported-one-phone', '设置向导 · 模型供应商 · 导入后 1 个项目未回应（手机）', {
+    sources: [anthropicKey, openaiKey],
+    api: {
+      '/api/models/migration/scan': answer(200, {
+        scan: {
+          items: [
+            {
+              id: 'mig_opencode_key', backend: 'opencode', kind: 'opencode_provider', masked_detail: 'deepseek · sk-4f1…a09c',
+              proposed_action: 'import', selected: true, notes_key: null, vendor: 'deepseek', display_name: 'DeepSeek',
+              masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
+            },
+            {
+              id: 'mig_claude_silent', backend: 'claude', kind: 'api_key', masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+              proposed_action: 'reauth', selected: false, config_blocker: false, notes_key: 'settings.models.migration.blocked.silent',
+              source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+            },
+          ],
+          silent_projects: ['Archive'],
+        },
+      }),
+      '/api/models/migration/apply': answer(200, {
+        applied: 1,
+        sources: [openaiKey],
+        added_to: [],
+        silent_projects: ['Archive'],
+      }),
+    },
+  }, {
+    width: 390,
+    height: 844,
+    click: [
+      ...toProviders,
+      '.onboarding-primary-action',
+      'role=button[name="{t:onboarding.import.confirm}"]',
+      'role=button[name="{t:onboarding.import.done}"]',
+    ],
+    wait: 400,
+    hover: rest,
+  }),
+  screen('silent-imported-three-open', '设置向导 · 模型供应商 · 导入后 3 个项目未回应（展开）', {
+    sources: [anthropicKey, openaiKey],
+    api: {
+      '/api/models/migration/scan': answer(200, {
+        scan: {
+          items: [
+            {
+              id: 'mig_opencode_key', backend: 'opencode', kind: 'opencode_provider', masked_detail: 'deepseek · sk-4f1…a09c',
+              proposed_action: 'import', selected: true, notes_key: null, vendor: 'deepseek', display_name: 'DeepSeek',
+              masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
+            },
+            {
+              id: 'mig_claude_silent', backend: 'claude', kind: 'api_key', masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+              proposed_action: 'reauth', selected: false, config_blocker: false, notes_key: 'settings.models.migration.blocked.silent',
+              source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+            },
+          ],
+          silent_projects: ['Archive', 'Client Labs', 'Studio Backup'],
+        },
+      }),
+      '/api/models/migration/apply': answer(200, {
+        applied: 1,
+        sources: [openaiKey],
+        added_to: [],
+        silent_projects: ['Archive', 'Client Labs', 'Studio Backup'],
+      }),
+    },
+  }, {
+    click: [
+      ...toProviders,
+      '.onboarding-primary-action',
+      'role=button[name="{t:onboarding.import.confirm}"]',
+      'role=button[name="{t:onboarding.import.done}"]',
+      'role=button[name="{t:settings.models.migration.silentProjects.show}"]',
+    ],
+    wait: 400,
+    hover: rest,
+  }),
+  screen('silent-imported-three-open-phone', '设置向导 · 模型供应商 · 导入后 3 个项目未回应（展开，手机）', {
+    sources: [anthropicKey, openaiKey],
+    api: {
+      '/api/models/migration/scan': answer(200, {
+        scan: {
+          items: [
+            {
+              id: 'mig_opencode_key', backend: 'opencode', kind: 'opencode_provider', masked_detail: 'deepseek · sk-4f1…a09c',
+              proposed_action: 'import', selected: true, notes_key: null, vendor: 'deepseek', display_name: 'DeepSeek',
+              masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
+            },
+            {
+              id: 'mig_claude_silent', backend: 'claude', kind: 'api_key', masked_detail: '/Volumes/Offline/Archive/.claude/settings.json',
+              proposed_action: 'reauth', selected: false, config_blocker: false, notes_key: 'settings.models.migration.blocked.silent',
+              source_paths: ['/Volumes/Offline/Archive/.claude/settings.json'],
+            },
+          ],
+          silent_projects: ['Archive', 'Client Labs', 'Studio Backup'],
+        },
+      }),
+      '/api/models/migration/apply': answer(200, {
+        applied: 1,
+        sources: [openaiKey],
+        added_to: [],
+        silent_projects: ['Archive', 'Client Labs', 'Studio Backup'],
+      }),
+    },
+  }, {
+    width: 390,
+    height: 844,
+    click: [
+      ...toProviders,
+      '.onboarding-primary-action',
+      'role=button[name="{t:onboarding.import.confirm}"]',
+      'role=button[name="{t:onboarding.import.done}"]',
+      'role=button[name="{t:settings.models.migration.silentProjects.show}"]',
+    ],
+    wait: 400,
+    hover: '.setup-scan-notice-list li:last-child',
+  }),
 ]);
 
 export default designFrames;

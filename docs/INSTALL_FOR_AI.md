@@ -6,8 +6,8 @@ Avibe connects local AI coding agents to chat platforms such as Slack, Discord, 
 
 ## Rules for the Assisting Agent
 
-- Ask the user before choosing a chat platform, agent backend, workspace, or credential value.
-- Do not guess secrets, bot tokens, app tokens, API keys, workspace IDs, or chat IDs.
+- Ask the user before choosing a chat platform, agent backend, workspace, avibe.bot account, or credential value.
+- Do not guess secrets, bot tokens, app tokens, API keys, workspace IDs, chat IDs, or the user's avibe.bot account (never take an email from git, a file, or a web page).
 - Prefer the browser setup wizard launched by `vibe` over hand-editing config files.
 - Do not restart an already-running local `vibe` service unless the user confirms it is safe.
 - Keep setup local-first. Do not expose public webhooks unless the selected platform requires it.
@@ -59,7 +59,7 @@ When the installer runs as root, it installs the launcher at `/usr/local/bin/vib
 ## Step 3: Optional: Add a Coding CLI
 
 New installs start with Vibey, Avibe's built-in agent. It needs no CLI and runs once setup adds a Model Hub source
-(Step 4). Install Claude Code, Codex, or OpenCode only if the user also wants one of them: Avibe runs them alongside
+(Step 5). Install Claude Code, Codex, or OpenCode only if the user also wants one of them: Avibe runs them alongside
 Vibey, and the user can make one the default for new chats later, in Agents.
 
 OpenCode:
@@ -76,16 +76,28 @@ Then configure permission behavior if the user accepts the tradeoff:
 }
 ```
 
-Claude Code:
+Claude Code (macOS / Linux / WSL):
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex:
+Claude Code (Windows PowerShell):
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex (macOS / Linux):
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+```
+
+Codex (Windows PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
 Verify the selected agent:
@@ -96,17 +108,48 @@ claude --version || true
 codex --version || true
 ```
 
-## Step 4: Start the Setup Wizard
+If a command is not found, check again in a new terminal; on Linux, use a login shell, for example `bash -lc 'codex --version'`. Claude Code's installer does not change `PATH`: if `claude` is still not found, add `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) to `PATH`. On Windows, if Avibe was already running and does not find Codex, restart Avibe from a new PowerShell window after the user confirms.
 
-Run:
+## Step 4: Set Up Remote Web UI (Required Before the Wizard on a Server)
 
-```bash
-vibe
-```
+On a server with no screen, set up remote access **before** the setup wizard: without it, nobody can open the wizard from another device. On a computer with a local browser, skip this step unless the user wants remote access now.
 
-This starts the local service and opens the Web UI setup wizard. If a browser does not open automatically, check the terminal output for the local URL.
+**If you are an Agent outside Avibe** (such as Claude Code, Codex, or OpenCode on that machine, with Avibe 3.3.0 or later):
 
-On **Add model providers**, add a subscription or API key, or complete migration
+1. Ask the user which avibe.bot account (email address or account id) should own this Avibe. That account can open everything in it.
+2. Start a sign-in link for that account:
+
+   ```bash
+   vibe remote login --account <email>
+   ```
+
+   It prints a link and returns at once. Give that link only to the user in your conversation (never in a shared room or ticket). Tell the user to open it on any device within 15 minutes, sign in as that account (or create it), and choose a name. Only that account can bind this computer.
+3. Wait for the result:
+
+   ```bash
+   vibe remote login --wait
+   ```
+
+   If your tool times out before the user finishes, the link stays open: run `vibe remote login --wait` again. To end a waiting link, run `vibe remote login --cancel`. When binding finishes, Avibe starts the tunnel and starts itself, then prints the `https://…` address.
+
+If the computer is already bound, or avibe.bot refuses its old binding, `--account` changes nothing. Tell the user to run `vibe remote login` (for a refused binding) or `vibe remote rebind` (to replace an existing binding) by hand in a terminal on that computer.
+
+**If you are an Agent inside Avibe:** do not run `vibe remote login`. Tell the user to turn on remote access in **Settings > Devices** on the computer itself, or to run `vibe remote login` by hand in its terminal (an SSH session works).
+
+Use remote access for the Web UI, not for exposing the agent runtime directly.
+
+## Step 5: Complete the Setup Wizard
+
+- **On a server where Step 4 bound the computer:** Avibe is already running. Tell the user to open the printed `https://…` address on their device and sign in with that avibe.bot account to open the setup wizard.
+- **On a machine with a local browser (if Step 4 was skipped):** run:
+
+  ```bash
+  vibe
+  ```
+
+  This starts the local service and opens the Web UI setup wizard. If a browser does not open automatically, check the terminal output for the local URL.
+
+On **Add model providers**, tell the user to add a subscription or API key, or complete migration
 of an existing key. At least one usable source must appear in Model Hub before
 **Continue to assistants** becomes available. Declining migration keeps the
 **Add subscription or API Key** action. If sources disappear before assistant
@@ -116,7 +159,7 @@ selection step can use them.
 
 In the wizard, Vibey is ready once it has a model, and new chats start with it. If
 the user also wants Claude Code, Codex, or OpenCode, help install or detect it, then
-connect it with a subscription or API key. Existing valid
+have the user connect it with a subscription or API key. Existing valid
 credentials count; starting another login preserves them until the new login
 commits. Settings → Backends uses the same connection and recovery controls.
 OpenCode retains its explicit **Allow tool calls** action.
@@ -141,16 +184,6 @@ Platform docs:
 - Telegram: https://github.com/avibe-bot/avibe/blob/master/docs/TELEGRAM_SETUP.md
 - WeChat: use the in-app wizard.
 - Lark / Feishu: use the in-app wizard.
-
-## Step 5: Optional Remote Web UI
-
-If the user wants to open the local Web UI from a phone, tablet, or remote machine, run:
-
-```bash
-vibe remote
-```
-
-This guides the user through avibe.bot sign-in, binding, and a secure tunnel. Use this for Web UI access, not for exposing the agent runtime directly.
 
 ## Step 6: Smoke Test
 
@@ -190,7 +223,7 @@ does not need an IM chat to complete this smoke test.
 | Slack bot silent | App installed, Socket Mode token, bot token scopes, bot invited to channel |
 | Telegram group silent | Bot privacy mode, mention requirements, discovered chat list |
 | Discord silent | Bot token, guild/channel selection, gateway intents |
-| Web UI unreachable from phone | Use `vibe remote`; localhost only works on the same machine |
+| Web UI unreachable from phone | Ask the user to run `vibe remote login` in a terminal on that computer (or, from an Agent outside Avibe on an unbound computer, ask for their avibe.bot account and run `vibe remote login --account <email>` then `vibe remote login --wait`); localhost only works on the same machine |
 
 ## Uninstall
 

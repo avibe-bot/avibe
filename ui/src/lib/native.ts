@@ -20,6 +20,7 @@ export type NativeCapability =
   | 'localNotificationSettings'
   | 'localNotifications'
   | 'lockScreenProgress'
+  | 'network'
   | 'notifications'
   | 'pageDiagnostics'
   | 'push'
@@ -1736,8 +1737,18 @@ export async function nativeAppLockSetPolicy(policy: string): Promise<unknown> {
 
 
 export type NativeLiveActivitySetting = { enabled: boolean; systemEnabled: boolean };
+export type NativeLiveActivityAvatar =
+  | { kind: 'mascot' }
+  | { kind: 'emoji'; emoji: string; hue: number }
+  | { kind: 'image'; url: string }
+  | null;
 export type NativeLiveActivityObservation = {
-  sessionId: string; agentName: string; sessionTitle: string | null; running: boolean;
+  sessionId: string;
+  agentName: string;
+  sessionTitle: string | null;
+  running: boolean;
+  partner?: boolean;
+  avatar?: NativeLiveActivityAvatar;
 } | { sessionId: null };
 
 export function nativeLiveActivitySetting() {
@@ -1752,7 +1763,16 @@ export function nativeLiveActivityObserve(observation: NativeLiveActivityObserva
   const capability: NativeCapability = hasNativeCapability('lockScreenProgress')
     ? 'lockScreenProgress'
     : 'turnObservation';
-  return callNative<{ ok: true }>(capability, 'liveActivity.observe', observation);
+  // Shells older than lockScreenProgress v2 reject any key past the four v1 fields.
+  const payload = observation.sessionId === null || hasNativeCapability('lockScreenProgress', 2)
+    ? observation
+    : {
+      sessionId: observation.sessionId,
+      agentName: observation.agentName,
+      sessionTitle: observation.sessionTitle,
+      running: observation.running,
+    };
+  return callNative<{ ok: true }>(capability, 'liveActivity.observe', payload);
 }
 
 export function nativeLiveActivityOpenSettings() {

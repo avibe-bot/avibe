@@ -380,13 +380,8 @@ def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) 
     return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, target))
 
 
-_OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
-
-
-def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    if _OWN_STATUS not in block.text:
-        raise ValueError("harness-agents missing the words about the own status")
-    return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
+#: The blocks of our own that show a command with words on its standard input.
+_WITH_COMMANDS = ("base-capabilities-body", "harness-agents-prompt")
 
 
 def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool, backend: str) -> RenderedPromptBlock:
@@ -426,7 +421,7 @@ def build_system_prompt_blocks(
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
     ``names_topics``: what a topic is called is among the mentions, for every Session alike.
-    ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
+    ``slip``: its final message is a slip for the system.
     """
 
     if isinstance(bot, dict):
@@ -496,8 +491,6 @@ def build_system_prompt_blocks(
                 enabled_agents_rows=agent_rows,
                 own_work="" if bot is not None else _OWN_WORK,
             )
-            if slip:
-                block = _without_own_status(block)
             blocks.append(
                 _with_mentions(
                     block,
@@ -507,6 +500,10 @@ def build_system_prompt_blocks(
             )
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
+    from core.speaking_texts import for_powershell, takes_here_documents
+
+    if not takes_here_documents(backend):
+        blocks = [RenderedPromptBlock(b.module_id, for_powershell(b.text)) if b.module_id in _WITH_COMMANDS else b for b in blocks]
     if include_context_guidance:
         blocks.append(render_prompt_block("project-context-prompt"))
     from core.mcp_hub.prompt import build_mcp_prompt_blocks
