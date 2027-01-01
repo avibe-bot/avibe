@@ -570,3 +570,27 @@ def test_signing_out_in_the_page_ends_this_browsers_sign_in_at_avibe_bot_too(ins
     assert not [row for row in rows(remote_known_devices) if row["standing"] == "waiting"]
     account[0] = "b"
     assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait" if switch == "on" else "/inbox")
+
+
+@pytest.mark.parametrize(("ended", "again"), [("accepted", False), ("refused", False), ("unconfirmed", True)])
+def test_a_second_browser_with_the_same_sign_in_leaves_no_work_that_never_ends(install, monkeypatch, ended, again):
+    """Once avibe.bot has ended the sign-in, the other session made with it knows nothing more to ask for."""
+    from sqlalchemy import update
+    from storage.models import remote_account_revocations as asked_to_end
+    from vibe.account_signout_worker import _finish
+
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{'a' * 43}")
+    first, second = new_browser(), new_browser()
+    for browser in (first, second):
+        sign_in(monkeypatch, install, browser)
+
+    def out(browser):
+        assert browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True}).status_code == 200
+        job, = rows(asked_to_end)
+        return job["status"], job["reference"], job["next_at"] is not None
+
+    reference = f"asr1_{'a' * 43}"
+    assert out(first) == ("pending", reference, True)
+    with get_cached_sqlite_engine().begin() as conn:
+        _finish(conn, asked_to_end.c.digest.is_not(None), ended, None, int(time.time()))
+    assert out(second) == (("pending", reference, True) if again else (ended, None, False))

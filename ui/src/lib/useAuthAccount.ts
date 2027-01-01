@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { useApi } from '../context/ApiContext';
-
-/** The page of a device that is outside (`NewDeviceWaitPage`): that it is signed out, and the button to sign in again. */
-const SIGNED_OUT_PATH = '/new-device/wait?left';
+import { isNativeShell } from './native';
+import { markSignedOut, SIGNED_OUT_PATH } from './signedOutHere';
 
 // Shared remote-auth account state: the signed-in email + a sign-out action.
 // Consumed by the desktop AccountMenu dropdown and the mobile More page so the
@@ -36,12 +35,15 @@ export function useAuthAccount() {
     // "/" would lead on to the sign-in, and through it perhaps straight back in.
     // On an error "/" shows how it stands: the cookie may already be expired
     // (the request would 401), so leaving the user stuck would be worse.
+    // The phone App holds the account itself and signs out on a screen of its own; this is only its way out of a page.
+    const account = !isNativeShell();
     let next = '/';
+    if (account) markSignedOut(true);
     try {
-      await signOut();
-      next = SIGNED_OUT_PATH;
+      await signOut(account);
+      if (account) next = SIGNED_OUT_PATH;
     } catch {
-      // swallow — we still leave below
+      if (account) markSignedOut(false);
     }
     window.location.assign(next);
   }, [signingOut, signOut]);

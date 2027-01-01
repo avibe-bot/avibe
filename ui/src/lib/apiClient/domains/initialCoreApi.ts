@@ -170,7 +170,8 @@ export function createInitialSystemApi({
     remoteAccessStatus: (): Promise<RemoteAccessStatus> =>
       getJson<RemoteAccessStatus>('/api/remote-access/status'),
     getAuthSession: (): Promise<SessionInfo> => readAuthSession(),
-    signOut: async (): Promise<{ ok: boolean }> => {
+    /** `account`: the sign-in at avibe.bot that this browser came with ends as well. */
+    signOut: async (account = false): Promise<{ ok: boolean }> => {
       // Before the request, so a failed logout leaves nothing of this reader on
       // the device: no boot session for the next cold start (and no guard check
       // still in flight may record one again), and no local snapshots (a write
@@ -185,8 +186,7 @@ export function createInitialSystemApi({
           // Logout remains authoritative when Push APIs are unavailable.
         }
         return await postJson<{ ok: boolean }>('/auth/logout', {
-          // And the sign-in at avibe.bot that this browser came with.
-          account: true,
+          ...(account ? { account } : {}),
           device_id: await getWebPushDeviceId(),
           ...(endpoint ? { endpoint } : {}),
         });

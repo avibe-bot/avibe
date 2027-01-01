@@ -737,9 +737,9 @@ def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, account=False, pro
                              visible=True,name=row['display_name'])
     known_devices.signed_out_itself(conn, sid)
     from storage.models import device_session_extensions as ext
-    if account and (made_with := conn.execute(select(account_refs.c.epoch, account_refs.c.reference).where(account_refs.c.sid == sid)).first()):
-        from storage.device_account_signout import revoke_late
-        revoke_late(conn, epoch=made_with.epoch, subject=row['subject'], reference=made_with.reference, now=now)
+    if account:
+        from storage.device_account_signout import end_with
+        end_with(conn, sid, now)
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
     conn.execute(sessions.delete().where(sessions.c.session_id == sid))
