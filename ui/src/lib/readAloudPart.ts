@@ -92,7 +92,11 @@ export function aloudInSight(room: string, id: string): void {
 
 /** `stream`: as it is being made, where the host has it so; the answer's type says which. */
 async function ask(room: string, id: string, piece: number, signal: AbortSignal, stream = false): Promise<Response> {
-  const answer = await post(room, id, stream ? { piece, stream } : { piece }, signal);
+  // Until it is answered nothing else may take the line that is open: after a press the mouse is over a message again at once.
+  lineUntil = Infinity;
+  const answer = await post(room, id, stream ? { piece, stream } : { piece }, signal).finally(() => {
+    lineUntil = 0;
+  });
   if (!answer.ok) {
     const body = (await answer.json().catch(() => null)) as { code?: string; again_on?: string } | null;
     if (body?.code === 'voice_consent_required') throw new Refused('ask');
@@ -164,7 +168,6 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
     askThenRead(room, message);
     return;
   }
-  lineUntil = 0; // The press takes the line.
   takeSound(stopAloud);
   // Another sound of the page, a film or a recording in a message, gives way too.
   document.querySelectorAll<HTMLMediaElement>('audio, video').forEach((each) => {
