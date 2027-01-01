@@ -164,7 +164,7 @@ def locked(service, chats, must, look=None):
     at = lambda: round(time.time() - began, 1)  # noqa: E731
     for name in chats:
         say(service, chats[name], f"{name}2")
-    last, told, own, due, off, healed = {}, {}, None, None, None, {}
+    last, told, own, due, off, healed, waited = {}, {}, None, None, None, {}, 0
     while at() < 2400:
         for name, chat in chats.items():
             now = (waits(service, chat), [row for row in said(service, chat) if row[0] != "user" and "1-OK" not in row[2]])
@@ -188,8 +188,10 @@ def locked(service, chats, must, look=None):
             print(f"  {off:7} s  nothing kills the engine any more ({len(KILLED)} were killed); the page says it is tried again at {due}", flush=True)
         if off is not None and len(healed) == 2:
             break
-        if off is not None and at() > off + 120 and not any(waits(service, chats[name]) for name in ("FIRST", "SECOND") if name in chats) and not healed:
-            break  # Nobody waits any more, and nobody was answered.
+        if any(waits(service, chats[name]) for name in ("FIRST", "SECOND") if name in chats):
+            waited = at()
+        if off is not None and at() > max(off, waited) + 120 and not healed:
+            break  # Nobody has waited for two minutes, and nobody was answered. Between the two lie some seconds.
         time.sleep(1)
     time.sleep(15)
     must(own is not None and own < 60, f"the chat that needs no engine was answered after {own} s, before the engine came back")
