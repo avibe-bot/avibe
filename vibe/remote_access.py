@@ -8711,9 +8711,11 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
 
 
 def revoke_browser_session_with_cleanup(
-    payload: Mapping[str, Any], *, logout: bool = False, proof: tuple[str, str] | None = None,
+    payload: Mapping[str, Any], *, logout: bool = False, account: bool = False, proof: tuple[str, str] | None = None,
 ) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
+
+    ``account``: avibe.bot is asked to end the sign-in of this browser there as well.
 
     The revocation is kept until the session's absolute cap, the latest
     ``exp`` any cookie of this browser session can carry, so a copy of an older
@@ -8738,6 +8740,7 @@ def revoke_browser_session_with_cleanup(
             expires_at=expires_at,
             now=int(time.time()),
             logout=logout,
+            account=account,
             proof=proof,
             binding=payload.get("_device_binding"),
             subject=payload.get("sub"),
@@ -8746,6 +8749,9 @@ def revoke_browser_session_with_cleanup(
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)
         return False, False
+    if account:
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
     return True, bool(deferred)
 
 

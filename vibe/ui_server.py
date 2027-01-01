@@ -12626,16 +12626,18 @@ def remote_access_logout():
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
+    body = request.json if isinstance(request.json, dict) else {}
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
         revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
-            identity, logout=not keep, proof=proof,
+            # Asked for by the person in the page: who opens this browser next is not in with one press. An app
+            # that only ends its own session here says nothing of the account.
+            identity, logout=not keep, account=not keep and body.get("account") is True, proof=proof,
         )
     elif proof:
         device_proofs.forget_cookie(proof)
     if signed_in:
-        body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
         endpoint = body.get("endpoint")
         try:

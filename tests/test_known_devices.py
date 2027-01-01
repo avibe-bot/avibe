@@ -540,3 +540,33 @@ def test_the_migration_runs_over_tables_that_an_early_start_already_made(tmp_pat
             conn.execute(sa.text("ALTER TABLE device_activity_events ADD COLUMN detail TEXT"))
             step.upgrade()
         assert {index["name"] for name in ("remote_known_devices", "remote_new_device_mails") for index in sa.inspect(conn).get_indexes(name)} == made
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+def test_signing_out_in_the_page_ends_this_browsers_sign_in_at_avibe_bot_too(install, monkeypatch, switch):
+    """Who opens this browser next is not in with one press. An app that retires its own session here ends nothing but that."""
+    from storage.models import remote_account_revocations as asked_to_end
+
+    account = ["a"]
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{account[0] * 43}")
+    browser = new_browser()
+
+    def out(headers=None, **body):
+        said = browser.post("/auth/logout", base_url=ORIGIN, headers={**csrf_headers(browser, ORIGIN), **(headers or {})}, json=body)
+        assert said.status_code == 200 and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+
+    for each in ({}, {"account": "yes"}, {"account": True, "headers": {"X-Avibe-Device-Proof": "keep"}}):
+        sign_in(monkeypatch, install, browser)
+        out(**each)
+        assert not rows(asked_to_end)
+    sign_in(monkeypatch, install, browser)
+    if switch == "on":
+        assert browser.put("/api/devices/guard", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"on": True}).status_code == 200
+    out(account=True)
+    job, = rows(asked_to_end)
+    assert job["status"] == "pending" and job["reference"] == f"asr1_{'a' * 43}"
+    # Until avibe.bot has heard: refused here, and nobody is asked about it.
+    sign_in(monkeypatch, install, browser, status=403)
+    assert not [row for row in rows(remote_known_devices) if row["standing"] == "waiting"]
+    account[0] = "b"
+    assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait" if switch == "on" else "/inbox")

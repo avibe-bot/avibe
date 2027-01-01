@@ -185,6 +185,8 @@ export function createInitialSystemApi({
           // Logout remains authoritative when Push APIs are unavailable.
         }
         return await postJson<{ ok: boolean }>('/auth/logout', {
+          // And the sign-in at avibe.bot that this browser came with.
+          account: true,
           device_id: await getWebPushDeviceId(),
           ...(endpoint ? { endpoint } : {}),
         });

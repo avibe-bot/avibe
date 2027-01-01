@@ -51,6 +51,18 @@ describe('a new device that waits', () => {
     expect(replaced).toHaveLength(1);
   });
 
+  it('says that he signed out, asks nothing, and signs in again only when he presses', async () => {
+    vi.stubGlobal('location', { ...window.location, search: '?left', replace: (to: string) => replaced.push(to) });
+    stand = { state: 'in', device };
+    render(<NewDeviceWaitPage />);
+    expect(screen.getByRole('heading').textContent).toBe('这台设备已退出登录。');
+    await later();
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(replaced).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: '重新登录' }));
+    expect(replaced).toEqual(['/auth/login?next=%2F']);
+  });
+
   it.each([['refused', '这台设备没有获准进入这个 Avibe。', false], ['expired', '这个请求已过期，没有人确认。', true]])('stops at %s', async (state, words, again) => {
     render(<NewDeviceWaitPage />);
     await screen.findByText('这是一台新设备');

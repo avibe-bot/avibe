@@ -19,7 +19,8 @@ export function NewDeviceWaitPage() {
   const { t } = useTranslation();
   const [stand, setStand] = useState<Stand | null>(null);
   const [offline, setOffline] = useState(false);
-  const [left, setLeft] = useState(false);
+  // Signed out by himself in the page (`useAuthAccount`), he comes here with this word: then it only says so.
+  const [left, setLeft] = useState(() => new URLSearchParams(window.location.search).has('left'));
   const [failed, setFailed] = useState(false);
   // He pressed 「退出登录」: from then on nothing here signs in by itself, whatever the next answer is.
   const leaving = useRef(false);
@@ -95,6 +96,7 @@ export function NewDeviceWaitPage() {
   };
 
   if (full) return <WaitingPage device={null} state="full" onAgain={signIn} />;
+  if (left && !stand) return <WaitingPage device={null} state="left" onAgain={signIn} />;
   if (!stand) {
     return (
       <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
