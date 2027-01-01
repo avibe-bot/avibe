@@ -73,7 +73,7 @@ class Provider(BaseHTTPRequestHandler):
 
 server = ThreadingHTTPServer(("127.0.0.1", PORT), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-FIRST = "first" in sys.argv
+FIRST, LEAVES = "first" in sys.argv, "leaves" in sys.argv  # "leaves": after a minute he takes Claude Code off the Hub.
 cached, packed = fake_engine.wrap(VENV, STATE, True)
 if FIRST:
     subprocess.run(["sudo", "tee", "-a", "/etc/hosts"], input=b"127.0.0.1 github.com\n127.0.0.1 dl.avibe.bot\n", stdout=subprocess.DEVNULL, check=True)
@@ -178,11 +178,23 @@ began = time.time()
 for backend in chats:
     s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}2")
 told, last, pressed, sent_late, ended = {}, {}, False, False, None
+if LEAVES:  # Its own way: the same provider, without our engine.
+    own = WORK / "home" / ".claude"
+    own.mkdir(parents=True, exist_ok=True)
+    (own / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{PORT}", "ANTHROPIC_API_KEY": "inert-6972-own"}}))
+left = None
 while time.time() - began < MINUTES * 60:
     if not sent_late and time.time() - began > 30:
         sent_late = True
         for backend in late:
             s.say(late[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}3")
+    if LEAVES and left is None and time.time() - began > 60:
+        must(not [1 for _at, _path, word in SEEN if word.startswith("CLAUDE")], "Claude Code has asked nobody yet")
+        s.api("models/agents/claude/mode", {"mode": "direct"}, "PATCH")
+        left = time.time()
+        print("    he takes Claude Code off the Model Hub", flush=True)
+    if left and "gone" not in told and answers("claude", "CLAUDE2-OK") and answers(late["claude"], "CLAUDE3-OK"):
+        told["gone"] = round(time.time() - left)
     notice = next((r for r in page(chats.get("claude", "-")) if r["author"] != "user" and "did not start" in (r.get("text") or "")), None)
     if notice and not pressed:
         ended = (time.time() - began) / 60
@@ -198,6 +210,8 @@ while time.time() - began < MINUTES * 60:
             print(f"    minute {(time.time() - began) / 60:5.1f} {backend}: {json.dumps(line, ensure_ascii=False)[:700]}", flush=True)
     time.sleep(5)
 (STATE / "mode").write_text("runs")
+if LEAVES:
+    must(told.get("gone", 999) < 60, f"Claude Code's messages were answered without an engine, {told.get('gone')} s after he took it off the Hub")
 if FIRST:
     must(not (STATE / "starts").exists(), "no engine was here all that time")
     (runtime / "downloads" / cached).write_bytes(packed)
