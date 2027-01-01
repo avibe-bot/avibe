@@ -17,6 +17,7 @@ from typing import Any, Callable, Sequence, TypeVar
 import yaml
 
 from config import paths
+from core.read_attribution import outside_read_family
 from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, render_prompt_block
 
 try:
@@ -924,6 +925,7 @@ def resolve_skills(
     return select_skills(candidates, mailbox_session=mailbox_session, avibe_home=avibe_home)
 
 
+@outside_read_family("skill_scan")
 def discover_skills(
     cwd: str | Path | None, *, project_base=None, home=None, avibe_home=None, codex_home=None,
     claude_home=None, xdg_config_home=None, builtin_catalog_root=None,

@@ -20,6 +20,7 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
+from core.read_attribution import outside_read_family
 from storage.db import try_read_index
 from storage.models import agent_events
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
@@ -162,6 +163,7 @@ def _session_event_rows(conn, session_id, event_types, limit, newest_first):
     return conn.execute(stmt)
 
 
+@outside_read_family("event_list")
 def list_session_events(
     conn: Connection,
     *,
