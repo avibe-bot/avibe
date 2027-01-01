@@ -3196,6 +3196,87 @@ async fn an_expired_instance_jar_recovers_from_the_webview_store() {
     assert_eq!(f.view.cookie_reads.load(Ordering::SeqCst), 1);
 }
 
+// Another computer's Avibe says why its installer failed. The App shows the same
+// reason as that Avibe's own page, so the name crosses unchanged; nothing else of
+// the answer does, and an Avibe that does not say it reads as before.
+#[tokio::test]
+async fn a_failed_install_keeps_the_cause_the_instance_names() {
+    let long = "x".repeat(65);
+    let install = || ClientAction::InstanceUpdateInstall {
+        target_version: "3.2.8rc4".into(),
+    };
+    for (said, kept) in [
+        (json!("process_limit"), Some("process_limit")),
+        (json!("enospc"), Some("enospc")),
+        (json!("a_cause_of_2028"), Some("a_cause_of_2028")),
+        (Value::Null, None),
+        (json!(""), None),
+        (json!("Traceback: can't start new thread"), None),
+        (json!("/home/someone"), None),
+        (json!(long), None),
+        (json!({"process_limit": true}), None),
+    ] {
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        let mut answer = json!({
+            "ok": false, "install_failure": said, "upgrade_result": {"state": "install_failed"},
+            "message": "Upgrade failed", "output": "raw installer output"
+        });
+        if said.is_null() {
+            answer.as_object_mut().unwrap().remove("install_failure");
+        }
+        f.http.replies.lock().unwrap().push_back(("/api/upgrade", ok(answer)));
+        let reply = action(&f.client, install()).await;
+        assert_eq!(reply.error.unwrap().code, "install_failed");
+        let receipt = update(&f)["request"].clone();
+        assert_eq!(
+            (&receipt["phase"], &receipt["error_code"]),
+            (&json!("failed"), &json!("install_failed"))
+        );
+        assert_eq!(receipt.get("install_failure").and_then(Value::as_str), kept, "{said}");
+        assert!(!receipt.to_string().contains("raw installer output"));
+        // For the App's own pages only, and only while it runs.
+        assert!(!f
+            .client
+            .state()
+            .runtime_projection()
+            .to_string()
+            .contains("install_failure"));
+        for file in std::fs::read_dir(f._root.path()).unwrap() {
+            let saved = std::fs::read_to_string(file.unwrap().path()).unwrap_or_default();
+            assert!(!saved.contains("install_failure") && !saved.contains("process_limit"));
+        }
+        // It is the pressed install's alone: the next one starts without it.
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/upgrade", ok(json!({"ok": true, "restarting": true}))));
+        assert!(action(&f.client, install()).await.ok);
+        assert!(update(&f)["request"].get("install_failure").is_none());
+    }
+
+    // A host the App manages takes the request another way and has no such cause.
+    let f = selected_for_update().await;
+    let mut managed = offer();
+    managed["managed_by"] = json!("desktop");
+    managed["host_actions"] = json!(["install"]);
+    managed["current"] = json!("3.2.7-rc.2");
+    managed["latest"] = json!("3.2.8-rc.4");
+    update_reads(&f, true, managed);
+    assert!(refresh(&f).await.ok);
+    let target = update(&f)["snapshot"]["latest"].as_str().unwrap().to_owned();
+    f.http.replies.lock().unwrap().push_back((
+        "/api/desktop/update/request",
+        ok(json!({"ok": false, "install_failure": "process_limit"})),
+    ));
+    let install = ClientAction::InstanceUpdateInstall { target_version: target };
+    assert!(!action(&f.client, install).await.ok);
+    let receipt = update(&f)["request"].clone();
+    assert!(receipt["phase"] == "failed" && receipt.get("install_failure").is_none());
+}
+
 // When POST /api/upgrade ends without an answer from Avibe (15-min timeout or
 // non-JSON gateway 524 cut), read the version once: follow a running install
 // or mark done when the new version is already running; explicit failures stay failed.

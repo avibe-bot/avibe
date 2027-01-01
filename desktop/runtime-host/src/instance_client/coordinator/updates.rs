@@ -450,6 +450,7 @@ impl Coordinator {
                 updated_at: instance_update::now(),
                 following: true,
                 installed_from: installed_from.clone(),
+                install_failure: None,
             });
             Ok(())
         })?;
@@ -524,6 +525,12 @@ impl Coordinator {
                 Phase::Failed
             };
             receipt.error_code = failure.clone();
+            receipt.install_failure = match &outcome {
+                Ok(Outcome::Ok(reply)) if failure.is_some() && path == "/api/upgrade" => {
+                    instance_update::install_failure(reply)
+                }
+                _ => None,
+            };
             receipt.updated_at = instance_update::now();
             if let Some((snapshot, can_manage)) = &recovered_read {
                 update.status = Status::Ready;
