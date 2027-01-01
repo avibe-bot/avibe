@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a', hold_engine: '0' }
+          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a', hold_engine: '0' }
           - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

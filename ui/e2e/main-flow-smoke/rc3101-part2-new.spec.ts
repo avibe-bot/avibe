@@ -385,11 +385,21 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         session_id: 'ses_main',
         text: 'P2_A_WAITING_BUBBLE 等着伙伴读的第二句',
       });
+      const before = (await (await page.request.get(`${ready.base_url}/api/sessions/ses_main/bootstrap`)).json()) as Record<string, Array<Record<string, unknown>>>;
+      steps.bootBefore = { messages: (before.messages ?? []).map((r) => [r.id, r.created_at, r.type]), queued: (before.queued ?? []).map((r) => [r.id, r.created_at, r.state]) };
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 });
       const waitingRow = page.locator('main [data-message-id]').filter({ hasText: 'P2_A_WAITING_BUBBLE' }).first();
       await expect(waitingRow, 'Waiting user message bubble must stand in partner chat').toBeVisible({ timeout: 15_000 });
       const order = await page.locator('main [data-message-id]').evaluateAll((rows) => rows.map((r) => r.textContent ?? '').filter((x) => /P2_A_(TURN1|WAITING)/.test(x)).map((x) => (x.includes('TURN1') ? 1 : 2)));
       steps.order = order;
+      const pick = (r: Record<string, unknown>) => ({ id: r.id, text: String(r.text ?? r.content_text ?? '').slice(0, 24), type: r.type, state: r.state, created_at: r.created_at, submitted_at: r.submitted_at, delivered_at: r.delivered_at, meta: r.metadata });
+      const boot = (await (await page.request.get(`${ready.base_url}/api/sessions/ses_main/bootstrap`)).json()) as Record<string, Array<Record<string, unknown>>>;
+      steps.bootMessages = (boot.messages ?? []).map(pick);
+      steps.bootQueue = (boot.queued ?? []).map(pick);
+      steps.dom = await page.locator('main [data-message-id]').evaluateAll((rows) => rows.map((r) => ({ id: r.getAttribute('data-message-id'), text: (r.textContent ?? '').slice(0, 60), pending: r.querySelector('[data-own-bubble]')?.outerHTML.slice(0, 160) })));
+      await page.waitForTimeout(3_000);
+      steps.orderLater = await page.locator('main [data-message-id]').evaluateAll((rows) => rows.map((r) => r.textContent ?? '').filter((x) => /P2_A_(TURN1|WAITING)/.test(x)).map((x) => (x.includes('TURN1') ? 1 : 2)));
+      await shot(page, outDir, 'a0-order');
       expect(order, 'a: what he sent first stands first').toEqual([1, 2]);
 
       // a2: Prove via GET /api/sessions/ses_main/queue BEFORE hover/tap that this exact row is waiting (reserved or next_turn)!
