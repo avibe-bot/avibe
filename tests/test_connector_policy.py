@@ -1,5 +1,7 @@
 """Observe launches, not configuration or the last attempted replacement."""
+import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -18,7 +20,7 @@ def serving(tmp_path, monkeypatch):
     config = _config()
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     monkeypatch.setenv('VIBE_UI_PORT', '5013')
-    binary = paths.get_runtime_dir() / 'cloudflared' / 'versions' / 'fixture' / 'cloudflared'
+    binary = paths.get_runtime_dir() / 'cloudflared' / 'versions' / '2026.10.3' / 'darwin-arm64' / 'fixture' / 'cloudflared'
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b'fixture')
     info = binary.stat()
@@ -232,6 +234,8 @@ def launch(serving, monkeypatch):
     if os.name != 'posix':
         pytest.skip('POSIX child pipes')
     monkeypatch.setattr(connector_policy, 'platform', 'darwin')
+    monkeypatch.setattr('platform.mac_ver', lambda: ('26.6.2', (), 'arm64'))
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *args: b'{}')
     monkeypatch.setenv('UNRELATED_PARENT_VALUE', 'not-for-the-connector')
     serving.config.remote_access.vibe_cloud.tunnel_token = 'synthetic-child-only'
     serving.config.remote_access.vibe_cloud.edge_ip_version = '4'
@@ -255,9 +259,14 @@ def launch(serving, monkeypatch):
 
         def __init__(self, argv, **kw):
             assert argv[:4] == [sys.executable, '-I', '-S', '-B']
-            assert Path(argv[4]) == Path(connector_policy.__file__).with_name('connector_macos.py')
+            fallback = argv[4] == '-c'
+            if fallback:
+                argv = [*argv[:4], *argv[5:]]
+            else:
+                assert Path(argv[4]) == Path(connector_policy.__file__).with_name('connector_macos.py')
             assert argv[7:] == ['5013', *command]
             self.pid = child.pid
+            self.fallback = fallback
             result, permit = map(int, argv[5:7])
             assert set(kw['pass_fds']) == {result, permit} and kw['close_fds']
             child.fds.extend(kw['pass_fds'])
@@ -268,8 +277,10 @@ def launch(serving, monkeypatch):
             self.gate = os.dup(permit)
             os.set_blocking(self.gate, False)
             serving.slot(self.pid, 5152, 'applied')
-            self.pipe = os.dup(result) if child.defect in ('timeout', 'lost_exec') else None
-            if child.defect != 'timeout':
+            self.pipe = os.dup(result) if not fallback and child.defect in ('timeout', 'lost_exec') else None
+            if fallback:
+                os.write(result, b'U')
+            elif child.defect != 'timeout':
                 os.write(result, child.reply)
             if child.defect == 'gone':
                 os.close(self.gate)
@@ -300,7 +311,7 @@ def launch(serving, monkeypatch):
                     serving.live[self.pid].token = 'reused'
                 elif child.defect == 'image':
                     serving.live[self.pid]._proc.exe = lambda: '/not-the-connector'
-                elif child.defect == 'exited':
+                elif child.defect == 'exited' and not self.fallback:
                     self.returncode = 1
 
         def kill(self):
@@ -324,6 +335,45 @@ def launch(serving, monkeypatch):
             os.fstat(fd)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='descriptor inheritance')
+@pytest.mark.parametrize('permit,expected', [(b'G', 23), (b'', 4), (b'X', 4)])
+def test_independent_ordinary_launcher_still_needs_the_publication_gate(tmp_path, permit, expected):
+    # The simulated process cannot expose a wrong -c argv offset, an inherited
+    # pipe or an unconditional exec when the installed policy script is absent.
+    result, reply = os.pipe()
+    gate, release = os.pipe()
+    try:
+        probe = ('import os, sys\n'
+                 'for fd in sys.argv[1:]:\n'
+                 '    try: os.fstat(int(fd))\n'
+                 '    except OSError: continue\n'
+                 '    sys.exit(24)\n'
+                 'sys.exit(23)')
+        argv = [sys.executable, '-I', '-S', '-B', '-c', connector_policy._ORDINARY_GATE,
+                str(reply), str(gate), '5013', sys.executable, '-I', '-S', '-B', '-c', probe, str(reply), str(gate)]
+        child = subprocess.Popen(argv, cwd=tmp_path, env={}, pass_fds=(reply, gate), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            os.close(reply)
+            reply = None
+            assert connector_policy._receive(result, connector_policy.time.monotonic() + 5) == b'U'
+            assert child.poll() is None
+            if permit:
+                os.write(release, permit)
+            os.close(release)
+            release = None
+            assert child.wait(timeout=5) == expected
+            assert os.read(result, 1) == b''
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    finally:
+        for fd in (result, reply, gate, release):
+            if fd is not None:
+                os.close(fd)
+
+
 def test_handover_uses_one_fifteen_second_budget_for_both_reads(serving, launch, monkeypatch):
     deadlines = []
     receive = connector_policy._receive
@@ -345,15 +395,220 @@ def test_managed_start_reports_the_same_process_even_after_a_local_refusal(servi
     remote._state_path().unlink()
     launch.reply = reply
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
+    if reply == b'U':
+        for _ in range(2):
+            assert not remote.start(serving.config)['ok'] and not launch.admitted
     result = remote.start(serving.config)
     assert result['ok'] and result['pid'] == 42
-    assert launch.attempts == ['quic'] and launch.admitted == [42] and not launch.reaped
+    assert launch.admitted == [42]
+    assert launch.reaped == ([42] * 3 if reply == b'U' else [])
     expected = 'applied' if reply == b'A' else 'unprotected'
     assert result['network_policy']['state'] == expected
+    if reply == b'U':
+        assert result['network_policy']['reason'] == 'launcher'
     assert remote._state_connector('active')['network_policy']['start'] == 'birth-42'
     assert remote.runtime_status_payload(serving.config)['network_policy']['state'] == expected
     assert remote.start(serving.config)['started'] is False
-    assert launch.attempts == ['quic']
+    assert launch.attempts == ['quic'] * (4 if reply == b'U' else 1)
+
+
+@pytest.mark.parametrize('event', ['new_os', 'new_pin', 'new_rule', 'unreadable', 'write_error', 'ordinary'])
+def test_one_registration_keeps_this_os_protected_across_restarts(serving, launch, monkeypatch, event):
+    path = paths.get_state_dir() / 'connector-macos-26.6.2.json'
+    active = serving.state['active']
+    with monkeypatch.context() as m:
+        m.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":200,"readyConnections":1}')
+        if event == 'write_error':
+            m.setattr(connector_policy, 'write_atomic', lambda *a, **k: (_ for _ in ()).throw(OSError()))
+        assert connector_policy.registration(active) is True
+    if event == 'write_error':
+        assert not path.exists()
+    else:
+        assert json.loads(path.read_bytes()) == {'binary_version': '2026.10.3', 'policy_version': 1}
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    if event == 'new_os':
+        monkeypatch.setattr('platform.mac_ver', lambda: ('26.7', (), 'arm64'))
+    elif event == 'new_pin':
+        serving.binary.unlink()
+        serving.binary.write_bytes(b'a different stock executable')
+    elif event == 'new_rule':
+        monkeypatch.setattr(connector_policy, 'VERSION', 2)
+    elif event == 'unreadable':
+        path.write_bytes(b'\xff')
+    monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
+    launch.reply = b'U'
+    for _ in range(2):
+        assert not remote.start(serving.config)['ok']
+    result = remote.start(serving.config)
+    assert result['ok'] == (event == 'new_os')
+    assert launch.admitted == ([42] if event == 'new_os' else [])
+
+
+@pytest.mark.parametrize('fault', ['unknown', 'zero', 'reused', 'unprotected', 'not_owner', 'wrong_slot'])
+def test_only_a_live_confined_registration_counts(serving, launch, monkeypatch, fault):
+    record = serving.state['active']
+    if fault == 'unprotected':
+        record['network_policy']['state'] = 'unprotected'
+    elif fault == 'not_owner':
+        serving.live[41].net_connections = lambda kind: []
+    elif fault == 'wrong_slot':
+        remote._pid_path().write_text('99')
+
+    def metrics(record, path):
+        if path == '/metrics':
+            return b'cloudflared_tunnel_total_requests 0\n'
+        if fault == 'reused':
+            serving.live[41].token = 'other'
+        if fault == 'zero':
+            return b'{"status":503,"readyConnections":0}'
+        return b'{}' if fault == 'unknown' else b'{"status":200,"readyConnections":1}'
+
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
+    assert connector_policy.registration(record) is (False if fault == 'zero' else None)
+    assert not (paths.get_state_dir() / 'connector-macos-26.6.2.json').exists()
+
+
+@pytest.mark.parametrize('mode', ['three', 'recover', 'unknown', 'late_success', 'busy', 'denied', 'not_stopped'])
+def test_unregistered_managed_start_retries_only_its_own_empty_generations(serving, launch, monkeypatch, mode):
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
+    monkeypatch.setattr(remote.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
+    monkeypatch.setattr(remote, '_RECOVERY_THREAD', object() if mode == 'busy' else None)
+    counts = []
+
+    def metrics(record, path):
+        if path == '/metrics':
+            return b'cloudflared_tunnel_total_requests 0\n'
+        assert path == '/ready'
+        if mode == 'unknown':
+            raise OSError
+        counts.append(record['pid'])
+        connected = (mode == 'recover' and record['pid'] == 43) or (mode == 'late_success' and len(counts) > 1)
+        return b'{"status":200,"readyConnections":1}' if connected else b'{"status":503,"readyConnections":0}'
+
+    stopped = []
+
+    def stop(pid, *, timeout, process):
+        assert process is serving.live[pid]
+        if mode == 'not_stopped':
+            return False
+        stopped.append(pid)
+        serving.live.pop(pid)
+        launch.pid = pid + 1
+        return True
+
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
+    monkeypatch.setattr(runtime, 'stop_pid', stop)
+    assert remote.start(serving.config)['ok']
+    original = remote._state_connector('active')
+    assert not remote._retry_unregistered_connector(original)
+    if mode == 'denied':
+        monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
+    monkeypatch.setattr(remote, 'RECOVERY_READY_TIMEOUT_SECONDS', 0)
+    for _ in range(4):
+        remote._retry_unregistered_connector(remote._state_connector('active'))
+    assert not remote._retry_unregistered_connector(original)
+    assert stopped == ([42, 43, 44] if mode == 'three' else [42] if mode == 'recover' else [])
+    report = remote.status(serving.config)['network_policy']
+    if mode == 'three':
+        assert report == {'schema_version': 1, 'state': 'unprotected', 'reason': 'registration'}
+        assert launch.admitted == [42, 43, 44, 45]
+    else:
+        assert report['state'] == 'applied'
+    if mode in ('recover', 'late_success'):
+        assert not connector_policy.first_use()
+        monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":503,"readyConnections":0}')
+        for _ in range(10):
+            assert not remote._retry_unregistered_connector(remote._state_connector('active'))
+        assert remote.status(serving.config)['network_policy']['state'] == 'applied'
+
+
+def test_a_registration_between_samples_is_not_a_failed_first_use(serving, launch, monkeypatch):
+    def metrics(record, path):
+        if path == '/ready':
+            return b'{"status":503,"readyConnections":0}'
+        assert path == '/metrics'
+        return b'cloudflared_tunnel_tunnel_register_success{rpcName="registerConnection"} 1\n'
+
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
+    assert connector_policy.registration(serving.state['active']) is True
+    assert not connector_policy.first_use()
+
+
+@pytest.mark.parametrize('phase', ['before_exec_observed', 'after_handover'])
+def test_dead_first_launch_counts_once_even_when_status_cleans_up(serving, launch, monkeypatch, phase):
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
+    monkeypatch.setattr(remote.time, 'sleep', lambda _: None)
+    for pid in (42, 43, 44):
+        launch.pid = pid
+        launch.defect = 'exited' if phase == 'before_exec_observed' else None
+        result = remote.start(serving.config)
+        if phase == 'after_handover':
+            assert result['ok'] and result['network_policy']['state'] == 'applied'
+            serving.live.pop(pid)
+            for _ in range(2):
+                assert not remote.status(serving.config)['running']
+    if phase == 'after_handover':
+        launch.pid = 45
+        result = remote.start(serving.config)
+    assert result['ok'] and result['network_policy']['state'] == 'unprotected'
+    assert launch.attempts == ['auto'] * 4
+
+
+@pytest.mark.parametrize('fault', ['unreaped', 'request_changed', 'blocked', 'previous_success', 'unreadable'])
+def test_incomplete_reap_or_changed_admission_never_authorizes_the_ordinary_gate(serving, launch, monkeypatch, fault):
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    launch.reply = b'U'
+    monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
+    for _ in range(2):
+        assert not remote.start(serving.config)['ok']
+    path = paths.get_state_dir() / 'connector-macos-26.6.2.json'
+    if fault == 'unreaped':
+        # Close the test descriptors, but do not let the owner observe exit.
+        monkeypatch.setattr(runtime, 'discard_spawned_child', lambda p: p.kill())
+    elif fault == 'request_changed':
+        request = remote._connector_requested_path()
+        request.rename(request.with_suffix('.retired'))
+        request.touch()
+    elif fault == 'blocked':
+        monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
+    elif fault == 'previous_success':
+        launch.before_exec = lambda pid: runtime.write_json(path, {'policy_version': 1, 'binary_version': '2026.10.3'})
+    else:
+        original = Path.lstat
+
+        def inspect(self):
+            if self == path:
+                raise PermissionError
+            return original(self)
+
+        monkeypatch.setattr(Path, 'lstat', inspect)
+    assert not remote.start(serving.config)['ok']
+    assert not launch.admitted and not remote._read_pid()
+    assert not connector_policy.failures()
+
+
+@pytest.mark.parametrize('fault', ['timeout', 'eof', 'malformed'])
+def test_only_three_reaped_launcher_failures_can_start_without_the_script(serving, launch, monkeypatch, fault):
+    remote._pid_path().unlink()
+    remote._state_path().unlink()
+    launch.reply = b'?' if fault == 'malformed' else b''
+    launch.defect = fault
+    monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .08)
+    monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
+    for _ in range(2):
+        assert not remote.start(serving.config)['ok']
+        assert not launch.admitted and not remote._read_pid()
+    result = remote.start(serving.config)
+    assert result['ok'] and launch.reaped == [42] * 3 and launch.admitted == [42]
+    assert result['network_policy'] == {'schema_version': 1, 'state': 'unprotected', 'reason': 'launcher'}
+    assert remote._state_connector('active')['network_policy']['start'] == 'birth-42'
 
 
 @pytest.mark.parametrize('reply,defect', [(b'U', None), (b'', None), (b'?', None), (b'AA', None),
@@ -464,13 +719,17 @@ def test_preferred_timeout_does_not_grant_permission_to_remove_a_policy(serving,
         assert result['network_policy']['state'] == 'applied'
 
 
-@pytest.mark.parametrize('candidate', [False, True])
-def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, launch, monkeypatch, candidate):
+@pytest.mark.parametrize('candidate,ordinary', [(False, False), (True, False), (False, True)])
+def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, launch, monkeypatch, candidate, ordinary):
     from vibe import local_origin as origin
 
     if not candidate:
         remote._pid_path().unlink()
         remote._state_path().unlink()
+    if ordinary:
+        launch.reply = b'U'
+        for _ in range(2):
+            assert not remote.start(serving.config)['ok']
     seen = []
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
     monkeypatch.setattr(origin, '_process', lambda pid: serving.live[pid])

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
+import platform as os_platform
+import re
 import selectors
 import sys
 from sys import platform
@@ -26,8 +29,97 @@ _HANDOVER_SECONDS = 15.0
 class HandoverFailed(RuntimeError):
     """An admitted launch failed before its caller could take ownership."""
 
-    def __init__(self):
+    def __init__(self, *, launcher_failed: bool = False) -> None:
         super().__init__('connector_handover_failed')
+        self.launcher_failed = launcher_failed
+
+
+# A missing or broken launcher cannot be its own fallback. Keep the same two
+# pipes and publication barrier, with no interpolation of paths or arguments.
+_ORDINARY_GATE = '''import os, sys
+reply, gate = map(int, sys.argv[1:3])
+os.set_inheritable(reply, False)
+os.set_inheritable(gate, False)
+os.chdir('/')
+if os.write(reply, b'U') != 1 or os.read(gate, 2) != b'G':
+    os._exit(4)
+os.execv(sys.argv[4], sys.argv[4:])
+'''
+
+
+def _history() -> Path | None:
+    if platform != 'darwin':
+        return None
+    try:
+        release = os_platform.mac_ver()[0]
+        if re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', release):
+            return paths.get_state_dir() / f'connector-macos-{release}.json'
+    except (TypeError, ValueError, OSError):
+        pass
+    return None
+
+
+# If storage failed, retry the write on the next observation, but do not
+# forget a confirmed registration in this process in the meantime.
+_unwritten: set[Path] = set()
+
+
+def first_use() -> bool:
+    """Only positive absence permits the first-use exception. Never expire it by pin."""
+    path = _history()
+    if path is None or path in _unwritten:
+        return False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _attempts() -> tuple[Path, list] | None:
+    from vibe import remote_access as remote
+
+    history = _history()
+    if not history or not first_use():
+        return None
+    try:
+        request = remote._connector_requested_path().stat()
+    except OSError:
+        return None
+    return (paths.get_runtime_dir() / 'connector-first-start.json',
+            [history.name, request.st_dev, request.st_ino, request.st_mtime_ns])
+
+
+def failures(reason: str | None = None) -> str | None:
+    """Under the lifecycle lock: charge one finished primary, never a sample or spare."""
+    attempt = _attempts()
+    if not attempt:
+        return None
+    path, key = attempt
+    try:
+        data = runtime.read_json(path) or {}
+    except (OSError, ValueError, RecursionError):
+        data = {}
+    if not isinstance(data, dict) or data.get('request') != key:
+        data = {}
+    count = data.get('count')
+    if type(count) is not int or not 0 <= count <= 3:
+        count = 0
+    if reason:
+        count = min(count + 1, 3)
+        runtime.write_json(path, {'request': key, 'count': count, 'reason': reason})
+    else:
+        reason = data.get('reason')
+    return reason if count == 3 and reason in ('launcher', 'registration') else None
+
+
+def consume_fallback(reason: str) -> None:
+    attempt = _attempts()
+    if not attempt or failures() != reason:
+        raise HandoverFailed()
+    attempt[0].unlink()
 
 
 def managed_binary(binary: str) -> bool:
@@ -103,9 +195,16 @@ def _exec_observed(pid: int, start: str, command: list[str], info: os.stat_resul
 def spawn_macos(
     command: list[str], pid_path: Path, stdout: str, stderr: str, env: dict[str, str], *,
     ui_port: int, require_policy: bool, publish: Callable[[int, dict[str, Any]], None],
-    withdraw: Callable[[int], None],
+    withdraw: Callable[[int], None], fallback: str | None = None,
 ) -> int:
     """Hold the child at the exec boundary until the parent has admitted this launch."""
+    failed = reaped = False
+
+    def discarded(pid):
+        nonlocal reaped
+        withdraw(pid)
+        reaped = True
+
     try:
         binary = command[0]
         info = os.stat(binary)
@@ -118,15 +217,22 @@ def spawn_macos(
             gate, permit = os.pipe()
             child.callback(os.close, gate)
             parent.callback(os.close, permit)
-            args = [sys.executable, '-I', '-S', '-B', str(Path(__file__).with_name('connector_macos.py')),
-                    str(reply), str(gate), str(ui_port), *command]
-
+            launcher = ['-c', _ORDINARY_GATE] if fallback else [str(Path(__file__).with_name('connector_macos.py'))]
+            args = [sys.executable, '-I', '-S', '-B', *launcher, str(reply), str(gate), str(ui_port), *command]
             deadline = time.monotonic() + _HANDOVER_SECONDS
 
             def hand_over(process):
+                nonlocal failed
                 child.close()
-                answer = _receive(result, deadline)
+                try:
+                    answer = _receive(result, deadline)
+                except TimeoutError:
+                    failed = True
+                    raise
                 if answer != b'A' and (require_policy or answer != b'U'):
+                    failed = True
+                    raise RuntimeError
+                if answer == b'U' and not first_use():
                     raise RuntimeError
                 pid = process.pid
                 start = runtime.process_start_token(pid)
@@ -139,10 +245,12 @@ def spawn_macos(
                     'version': VERSION, 'state': 'applied' if answer == b'A' else 'unprotected',
                     'ui_port': ui_port, 'start': start, 'binary': binary,
                     'device': info.st_dev, 'inode': info.st_ino,
+                    **({'reason': fallback or 'launcher'} if answer == b'U' else {}),
                 })
                 if (runtime._read_pid_file(pid_path) != pid or process.poll() is not None
                         or runtime.process_start_token(pid) != start or not os.path.samestat(info, os.stat(binary))
-                        or time.monotonic() >= deadline or os.write(permit, b'G') != 1):
+                        or time.monotonic() >= deadline or (answer == b'U' and not first_use())
+                        or os.write(permit, b'G') != 1):
                     raise RuntimeError
                 # CLOEXEC closes the result pipe. A failed exec or early death
                 # can also close it: only the final image proves handover.
@@ -155,15 +263,19 @@ def spawn_macos(
                             break
                         return
                     time.sleep(min(0.02, max(0., deadline - time.monotonic())))
+                # An actual exit before handover is a failed launch. A live
+                # process whose identity we cannot verify is not.
+                failed = process.poll() is not None
                 raise RuntimeError
 
             return runtime._spawn_owned_process(
                 args, stdout, stderr, env, bind_process_home=True, pass_fds=(reply, gate), hand_over=hand_over,
-                withdraw=withdraw,
+                withdraw=discarded,
             ).pid
     except Exception:
-        # Startup errors reach callers and logs. Never forward child data.
-        raise HandoverFailed() from None
+        # Only an actual launcher failure followed by confirmed reap and
+        # withdrawal is a strike. Publication and identity errors never are.
+        raise HandoverFailed(launcher_failed=failed and reaped and not fallback) from None
 
 
 def _observe(record: dict, ui_port: int) -> str:
@@ -194,6 +306,68 @@ def _observe(record: dict, ui_port: int) -> str:
     except (KeyError, TypeError, ValueError, OSError, psutil.Error, AttributeError):
         pass
     return 'unknown'
+
+
+def _pair(record: dict) -> dict:
+    receipt = record['network_policy']
+    root = (paths.get_runtime_dir() / 'cloudflared' / 'versions').resolve()
+    version = Path(receipt['binary']).relative_to(root).parts[0]
+    return {'binary_version': version, 'policy_version': receipt['version']}
+
+
+def needs_registration(record: dict) -> bool:
+    """After first proof, the normal monitor need not scrape this pair twice."""
+    path = _history()
+    if path is None:
+        return False
+    try:
+        return path in _unwritten or runtime.read_json(path) != _pair(record)
+    except (KeyError, IndexError, TypeError, ValueError, OSError, RecursionError):
+        return True
+
+
+def registration(record: dict, *, slot: str = 'active') -> bool | None:
+    """Confirm the recorded launch's own /ready, not a cached quality sample."""
+    from vibe import remote_access as remote
+
+    receipt = record.get('network_policy')
+    if not isinstance(receipt, dict) or receipt.get('state') != 'applied':
+        return None
+    path = _history()
+    if path is None:
+        return None
+
+    def owns_listener():
+        pid = record['pid']
+        marker = _candidate_pid() if slot == 'candidate' else remote._read_pid()
+        return (marker == pid and remote._state_connector(slot) == record
+                and _observe(record, receipt['ui_port']) == 'applied')
+
+    try:
+        if not owns_listener():
+            return None
+        connected = remote.tunnel_renewal._serving(record)
+        if not connected:
+            # The first registration can come and go between two /ready
+            # samples. Stock increments this counter after a successful RPC.
+            metrics = remote.tunnel_renewal._metrics(record, '/metrics')
+            success = re.search(rb'^cloudflared_tunnel_tunnel_register_success(?:_total)?'
+                                rb'\{rpcName="registerConnection"\} ([0-9.eE+]+)$', metrics, re.M)
+            connected = bool(success and float(success[1]) >= 1)
+        if not owns_listener():
+            return None
+        if not connected:
+            return False
+        pair = _pair(record)
+    except Exception:
+        return None
+    try:
+        if needs_registration(record):
+            write_atomic(path, json.dumps(pair))
+        _unwritten.discard(path)
+    except OSError:
+        _unwritten.add(path)
+    return True
 
 
 def candidate_requires_policy(state: dict | None, pid: int | None, ui_port: int) -> bool:
@@ -239,6 +413,10 @@ def snapshot(pid: int | None, ui_port: int, *, running: bool) -> dict[str, Any]:
         return unknown
     # A surviving spare is not a replacement for the active launch in this sample.
     report = {'schema_version': 1, 'state': _observe(active, ui_port) if running else 'unknown'}
+    if report['state'] == 'unprotected':
+        reason = active['network_policy'].get('reason')
+        if reason in ('launcher', 'registration'):
+            report['reason'] = reason
     for slot in ('candidate', 'draining'):
         other = state.get(slot)
         if other is not None:
