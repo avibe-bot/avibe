@@ -610,7 +610,6 @@ function Start-AvibeUpdateInstaller($requestData) {
     $null = $pipeline.AddScript({
         param($installer, $directory)
         $ErrorActionPreference = 'Stop'
-        try { Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1" } catch { }
         $process = Start-Process -FilePath $installer -ArgumentList @('/S', '/UPDATE', "/D=$directory") -Wait -PassThru
         $process.WaitForExit()
         [pscustomobject]@{ ExitCode = $process.ExitCode }

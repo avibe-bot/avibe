@@ -790,6 +790,16 @@ try {
         if ($ps1Cold.ExitCode -ne 0) { throw "Cold-cache update_windows.ps1 3-module check failed: exit=$($ps1Cold.ExitCode) stderr=$($ps1Cold.Stderr)" }
         if ($ps1Cold.Seconds -ge 25.0) { throw "Cold-cache update_windows.ps1 3-module check took too long ($($ps1Cold.Seconds)s)" }
         if (Test-Path -LiteralPath $coldCachePs1) { throw 'update_windows.ps1 3-module preload unexpectedly built ModuleAnalysisCache' }
+
+        # Gate deputy 70559: prove [PowerShell]::Create() inner runspace executes Start-Process
+        # quickly on a cold ModuleAnalysisCache without building one and with HadErrors = false.
+        $coldCacheRunspace = Join-Path $root 'cold-ps-cache-runspace'
+        $runspaceScript = '$ErrorActionPreference=''Stop''; $pl=[PowerShell]::Create(); $null=$pl.AddScript({ param($exe) $ErrorActionPreference=''Stop''; $p=Start-Process -FilePath $exe -ArgumentList @(''/c'',''exit'',''0'') -Wait -PassThru; $p.WaitForExit(); [pscustomobject]@{ ExitCode=$p.ExitCode } }).AddArgument((Join-Path $env:SystemRoot ''System32\cmd.exe'')); try { $res=@($pl.Invoke()); if ($pl.HadErrors -or $res.Count -ne 1 -or $res[0].ExitCode -ne 0) { exit 2 } } finally { $pl.Dispose() }; exit 0'
+        $rsCold = Invoke-Ps51Check $runspaceScript $old $null $coldCacheRunspace
+        Write-Output ("runspace-Start-Process-cold exit={0} elapsed={1:F2}s cache_created={2}" -f $rsCold.ExitCode, $rsCold.Seconds, (Test-Path -LiteralPath $coldCacheRunspace))
+        if ($rsCold.ExitCode -ne 0) { throw "Cold-cache [PowerShell]::Create() Start-Process failed: exit=$($rsCold.ExitCode) stderr=$($rsCold.Stderr)" }
+        if ($rsCold.Seconds -ge 25.0) { throw "Cold-cache [PowerShell]::Create() Start-Process took too long ($($rsCold.Seconds)s)" }
+        if (Test-Path -LiteralPath $coldCacheRunspace) { throw '[PowerShell]::Create() Start-Process unexpectedly built ModuleAnalysisCache' }
     }
 
     # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
