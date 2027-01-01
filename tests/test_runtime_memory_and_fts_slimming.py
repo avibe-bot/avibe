@@ -3,16 +3,10 @@ parsing, and searchable-only FTS5 indexing.
 
 Protects:
 1. POSIX watch identity anchor (`core/watch_worker.py`):
-   - Both the non-SIP native sleep path and the isolated Python `-S -I -B`
-     fallback keep the anchor in the same POSIX process group, expose ONLY
-     `{AVIBE_PROCESS_IDENTITY: marker}` via `psutil.Process.environ()`, survive
-     `SIGTERM` so `terminate_process_group_by_pgid` can re-verify the marker
-     before `SIGKILL` escalation, and terminate cleanly on stop.
-   - macOS SIP-protected system paths (`/bin/sleep`, `/usr/bin/sleep`, etc.)
-     and `#!` shell wrappers are rejected on Darwin so SIP cannot strip
-     `environ()` and break orphan recovery.
-   - Live RSS of the anchor is strictly lower than the legacy full
-     `watch_worker.py --identity-anchor` process.
+   - An isolated Python `-S -I -B` helper stays in the same POSIX process
+     group, exposes only the marker (and optional home), survives SIGTERM
+     for recovery and stops cleanly. No PATH or system sleep required.
+   - Live RSS stays below the old full supervisor used as an anchor.
 2. Stat-cached native MCP config parsing (`core/mcp_hub/native.py`):
    - Repeated `read_all()` polls against unchanged files hit the stat cache
      without re-reading/re-parsing, while edits, atomic inode replacements,
@@ -88,17 +82,16 @@ def _wait_for_anchor_env(pid: int, expected_marker: str, timeout: float = 5.0) -
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX identity anchor contract")
-@pytest.mark.parametrize("mode", ["native_sleep", "python_fallback"])
 def test_posix_identity_anchor_exposes_marker_only_env_survives_sigterm_and_stops_cleanly(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if mode == "native_sleep" and watch_worker._find_posix_sleep_binary() is None:
-        pytest.skip("no non-SIP native sleep binary available on this host")
-    if mode == "python_fallback":
-        monkeypatch.setattr(watch_worker, "_find_posix_sleep_binary", lambda: None)
-
-    marker = f"anchor-contract-{mode}"
+    marker = "anchor-contract"
+    canary = tmp_path / "unexpected-exec"
+    for name in ("sleep", "gsleep", "python", "python3"):
+        trap = tmp_path / name
+        trap.write_text(f'#!/bin/sh\necho unexpected > "{canary}"\n')
+        trap.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv(PROCESS_IDENTITY_ENV, marker)
     monkeypatch.setenv("AVIBE_UNRELATED_CANARY", "must-not-leak")
 
@@ -121,101 +114,7 @@ def test_posix_identity_anchor_exposes_marker_only_env_survives_sigterm_and_stop
 
     assert anchor.poll() is not None
     assert not psutil.pid_exists(anchor.pid)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX sleep binary discovery contract")
-def test_macos_sip_protected_sleep_paths_shebang_world_writable_and_untrusted_path_are_rejected(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(watch_worker.sys, "platform", "darwin")
-    for sip_path in (
-        "/bin/sleep",
-        "/usr/bin/sleep",
-        "/sbin/sleep",
-        "/usr/sbin/sleep",
-        "/usr/libexec/sleep",
-        "/System/Library/sleep",
-    ):
-        assert watch_worker._is_macos_sip_protected_path(sip_path) is True
-
-    safe_dir = tmp_path / "vetted"
-    safe_dir.mkdir(mode=0o755)
-    safe_dir.chmod(0o755)
-
-    # A #! script must be rejected on both Darwin and Linux.
-    wrapper = safe_dir / "gsleep_wrapper"
-    wrapper.write_bytes(b"#!/bin/sh\nexec /bin/sleep \"$@\"\n")
-    wrapper.chmod(0o755)
-    assert watch_worker._is_shebang_script(str(wrapper)) is True
-
-    # A world-writable executable must be rejected.
-    world_writable = safe_dir / "ww_sleep"
-    world_writable.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
-    world_writable.chmod(0o777)
-
-    fake_macho = safe_dir / "gsleep_bin"
-    fake_macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
-    fake_macho.chmod(0o755)
-    assert watch_worker._is_shebang_script(str(fake_macho)) is False
-
-    # Untrusted PATH entries (e.g. project cwd or attacker bin dir) must NEVER
-    # be consulted or executed with AVIBE_PROCESS_IDENTITY.
-    untrusted_dir = tmp_path / "untrusted_path"
-    untrusted_dir.mkdir(mode=0o755)
-    canary = tmp_path / "pwned"
-    for name in ("sleep", "gsleep"):
-        trap = untrusted_dir / name
-        trap.write_text(f"#!/bin/sh\necho pwned > {canary}\n", encoding="utf-8")
-        trap.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{untrusted_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-
-    # On Darwin with only SIP/wrapper/world-writable candidates, returns None.
-    monkeypatch.setattr(
-        watch_worker,
-        "_DARWIN_SLEEP_CANDIDATES",
-        ("/bin/sleep", str(wrapper), str(world_writable)),
-    )
-    assert watch_worker._find_posix_sleep_binary() is None
-
-    # Starting an anchor under untrusted PATH must fall back to Python and never
-    # execute the attacker's PATH binary.
-    marker = "untrusted-path-isolation-marker"
-    monkeypatch.setenv(PROCESS_IDENTITY_ENV, marker)
-    anchor = watch_worker._start_posix_identity_anchor()
-    assert anchor is not None
-    try:
-        assert _wait_for_anchor_env(anchor.pid, marker) == {PROCESS_IDENTITY_ENV: marker}
-        assert not canary.exists()
-    finally:
-        watch_worker._stop_posix_identity_anchor(anchor)
-
-    # A vetted non-SIP executable is accepted on Darwin.
-    monkeypatch.setattr(watch_worker, "_DARWIN_SLEEP_CANDIDATES", (str(fake_macho),))
-    assert watch_worker._find_posix_sleep_binary() == str(fake_macho)
-
-    # A symlink to a SIP-protected binary is still rejected on Darwin.
-    sip_symlink = safe_dir / "sip_sleep"
-    sip_symlink.symlink_to("/bin/sleep")
-    monkeypatch.setattr(watch_worker, "_DARWIN_SLEEP_CANDIDATES", (str(sip_symlink),))
-    assert watch_worker._find_posix_sleep_binary() is None
-
-    # On Linux, /bin/sleep is not SIP-protected, #! scripts are still rejected,
-    # and a BusyBox symlink preserves its applet path so argv[0] stays "sleep".
-    busybox_target = safe_dir / "busybox"
-    busybox_target.write_bytes(b"\x7fELF" + b"\x00" * 32)
-    busybox_target.chmod(0o755)
-    sleep_applet = safe_dir / "sleep"
-    sleep_applet.symlink_to(busybox_target)
-
-    monkeypatch.setattr(watch_worker.sys, "platform", "linux")
-    assert watch_worker._is_macos_sip_protected_path("/bin/sleep") is False
-    monkeypatch.setattr(
-        watch_worker,
-        "_POSIX_SLEEP_CANDIDATES",
-        (str(wrapper), str(world_writable), str(sleep_applet)),
-    )
-    assert watch_worker._find_posix_sleep_binary() == str(sleep_applet)
+    assert not canary.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group check")
@@ -234,6 +133,9 @@ def test_posix_process_group_check_handles_psutil_import_error(
     monkeypatch.delitem(sys.modules, "psutil", raising=False)
     monkeypatch.setattr(builtins, "__import__", fail_psutil)
     assert watch_worker._posix_process_group_has_other_members() is False
+    # A supervisor that has an anchor can hand off the check, not kill the
+    # marker on an inconclusive import while a descendant might be alive.
+    assert not watch_worker._wait_for_posix_process_group_exit(123)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group recovery contract")
@@ -372,10 +274,12 @@ def test_posix_identity_anchor_reduces_rss_vs_legacy_python_anchor(
     marker = "rss-measurement-marker"
     monkeypatch.setenv(PROCESS_IDENTITY_ENV, marker)
 
+    # The old anchor loaded the entire worker and then blocked. Hold the
+    # same imports just before the spec handshake without a legacy CLI mode.
     legacy = subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(watch_worker.__file__), "--identity-anchor"],
+        [sys.executable, "-B", os.path.abspath(watch_worker.__file__)],
         env={PROCESS_IDENTITY_ENV: marker},
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -388,15 +292,12 @@ def test_posix_identity_anchor_reduces_rss_vs_legacy_python_anchor(
         assert legacy.poll() is None
         assert anchor.poll() is None
         assert anchor_rss < legacy_rss
-        if watch_worker._find_posix_sleep_binary() is not None:
-            # watch_worker.py is stdlib-only (~14-16 MiB RSS on Linux Python 3.12),
-            # while Ubuntu 26.04's uutils sleep measures ~7.5-8.6 MiB (~0.53-0.61x;
-            # GNU/BSD sleep is ~1 MiB). 0.75 still decisively rejects falling back
-            # to a full Python process (~1.0x) without flaking on runner variance.
+        if sys.platform == "linux":
             assert anchor_rss < legacy_rss * 0.75
     finally:
         legacy.kill()
         legacy.wait(timeout=5)
+        legacy.stdin.close()
         watch_worker._stop_posix_identity_anchor(anchor)
 
 

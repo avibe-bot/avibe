@@ -305,7 +305,7 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     state: 'paused' as const,
     target_version: '3.2.8rc4',
     count: 3,
-    reason: 'insufficient_free_space',
+    reason: 'install_failed',
     next_attempt_at: null,
     required_bytes: 1024 * 1024 * 1024,
     available_bytes: 128 * 1024 * 1024,
@@ -345,12 +345,11 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
     cleanup();
   }
 
-  // Hidden when status is ok, retrying, blocked_by_free_space, absent, or a newer release is offered.
+  // Hidden when status is ok, retrying for the first times, absent, or a newer release is offered.
   for (const extra of [
     {},
     { auto_update_status: { state: 'ok' as const } },
     { auto_update_status: { state: 'retrying' as const, target_version: '3.2.8rc4', count: 1, reason: 'install_failed', next_attempt_at: 1800000000 } },
-    { auto_update_status: { state: 'blocked_by_free_space' as const, target_version: '3.2.8rc4', count: 2, reason: 'insufficient_free_space', next_attempt_at: 1800000000, required_bytes: 1000, available_bytes: 100, path: '/tmp' } },
     { latest: '3.2.9', auto_update_status: paused },
   ]) {
     render(<I18nextProvider i18n={i18n}>
@@ -411,6 +410,57 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   expect(offSubjects.alex.queryByText("Automatic update didn't succeed and is paused. Press Update to try again.")).toBeNull();
   expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
   expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
+});
+
+it('says that too many programs are running, in the same words after a pressed and an automatic update, with Update to press', async () => {
+  const words = {
+    en: ['Too many programs are running to update', "This computer limits how many programs can run at once, and the limit is reached, so the update can't start. Close some you don't need, such as browsers left in the background, then select “Update” again."],
+    zh: ['同时运行的程序太多，更新没有成功', '这台电脑能同时运行的程序有上限，现在已经用满，更新程序启动不了。关掉一些不用的，比如留在后台的浏览器，再点「更新」。'],
+  };
+  const pressed = instance({}, { result: { ok: false, target: '3.2.8rc4', installFailure: 'process_limit' } });
+  const automatic = instance({
+    auto_update_status: { state: 'retrying', target_version: '3.2.8rc4', count: 3, reason: 'process_limit', next_attempt_at: 1800000000 },
+  }, { autoUpdate: true });
+  try {
+    for (const [lang, catalog] of [['en', en], ['zh', zh]] as const) {
+      await i18n.changeLanguage(lang);
+      for (const model of [pressed, automatic]) {
+        const update = vi.fn();
+        render(<I18nextProvider i18n={i18n}>
+          <UpdatePanel model={model} actions={{ update: { run: update }, check: { run: () => {} } }} />
+        </I18nextProvider>);
+        expect([...screen.getByRole('alert').querySelectorAll('p')].map((p) => p.textContent)).toEqual(words[lang]);
+        expect(screen.queryByRole('button', { name: catalog.update.action.retry })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: catalog.update.action.update }));
+        expect(update).toHaveBeenCalledOnce();
+        cleanup();
+      }
+    }
+  } finally {
+    await i18n.changeLanguage('en');
+  }
+
+  // Beside another subject the button names the instance it updates.
+  const named = mount({ model: automatic, actions: { update: { run: () => {} } } }, { model: app('current'), actions: {} });
+  expect(named.alex.getByRole('alert').textContent).toBe(words.en.join(''));
+  expect(named.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
+  cleanup();
+
+  // A viewer who may not install reads the reason, and is not offered a retry that would only check again.
+  render(<I18nextProvider i18n={i18n}><UpdatePanel model={automatic} actions={{ check: { run: () => {} } }} /></I18nextProvider>);
+  expect(screen.getByText(words.en[0])).toBeTruthy();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+});
+
+it('asks for free space without the database sentence, which is true of program layers only', () => {
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={instance({}, { result: { ok: false, target: '3.2.8rc4', installFailure: 'insufficient_free_space' } })}
+      actions={{ update: { run: () => {} } }}
+    />
+  </I18nextProvider>);
+  expect(screen.getByRole('alert').textContent).toBe('Not enough free space to updateFree up some space, then press Update.');
+  expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
 });
 
 it('shows neutral starting state and the exact shared database_migrating sentence in en and zh', async () => {

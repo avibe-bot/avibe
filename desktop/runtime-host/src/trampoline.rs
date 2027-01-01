@@ -649,7 +649,7 @@ _avibe_python_vars() {{
 for _avibe_pyvar in $(_avibe_python_vars); do
   unset "$_avibe_pyvar"
 done
-unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
+unset _avibe_pyvar AVIBE_DESKTOP_SHELL AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
 export AVIBE_DESKTOP_MANAGED_RUNTIME=1
 export AVIBE_DESKTOP_RUNTIME_ROOT="$RUNTIME_ROOT"
 export AVIBE_DESKTOP_RUNTIME_ID="$RUNTIME_ID"
@@ -819,6 +819,7 @@ set \"PYTHONIOENCODING=\"\r\n\
 set \"PYTHONHASHSEED=\"\r\n\
 set \"PYTHONWARNINGS=\"\r\n\
 set \"AVIBE_DESKTOP_SHELL=\"\r\n\
+set \"AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI=\"\r\n\
 set \"VIBE_CURRENT_EXECUTABLE=\"\r\n\
 set \"AVIBE_DESKTOP_MANAGED_RUNTIME=1\"\r\n\
 set \"AVIBE_DESKTOP_RUNTIME_ROOT=%RUNTIME_ROOT%\"\r\n\
@@ -1045,7 +1046,11 @@ fn smoke_test_windows_trampoline(cmd_path: &Path) -> bool {
         .creation_flags(CREATE_NO_WINDOW);
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("PYTHON") || upper == "AVIBE_DESKTOP_SHELL" || upper == "VIBE_CURRENT_EXECUTABLE" {
+        if upper.starts_with("PYTHON")
+            || upper == "AVIBE_DESKTOP_SHELL"
+            || upper == "AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI"
+            || upper == "VIBE_CURRENT_EXECUTABLE"
+        {
             cmd.env_remove(&key);
         }
     }

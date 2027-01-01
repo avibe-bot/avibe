@@ -162,7 +162,7 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'desktop_shell_reconnecting', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;

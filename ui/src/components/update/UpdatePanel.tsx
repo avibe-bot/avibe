@@ -170,9 +170,11 @@ function useStatusCopy(
     case 'disabled':
       return { tone: 'neutral', title: t('update.status.disabled'), detail: t('update.status.disabledDetail') };
     case 'check-failed':
-      return status.reason === 'unreachable'
-        ? { tone: 'danger', title: t('update.failure.unreachable.title'), detail: t('update.failure.unreachable.detail') }
-        : { tone: 'danger', title: t('update.status.checkFailed'), detail: t('update.status.checkFailedDetail') };
+      return status.reason === 'reconnecting'
+        ? { tone: 'neutral', title: t('common.desktopShellReconnecting'), plain: true }
+        : status.reason === 'unreachable'
+          ? { tone: 'danger', title: t('update.failure.unreachable.title'), detail: t('update.failure.unreachable.detail') }
+          : { tone: 'danger', title: t('update.status.checkFailed'), detail: t('update.status.checkFailedDetail') };
     case 'requesting':
       return { tone: 'info', spin: true, title: t('update.status.requesting') };
     case 'awaiting-host':
@@ -250,6 +252,9 @@ function useStatusCopy(
     }
     case 'update-failed': {
       const reason = status.reason ?? 'failed';
+      if (reason === 'reconnecting') {
+        return { tone: 'neutral', title: t('common.desktopShellReconnecting'), plain: true };
+      }
       return {
         tone: reason === 'busy' ? 'neutral' : 'danger',
         title: t(`update.failure.${reason}.title`),
@@ -583,6 +588,13 @@ function Header({ title, check, checking, checkLabel, close }: {
   );
 }
 
+/** Something to install, or a failure whose words end in "press Update": the button carries that word. */
+function leadsWithUpdate(status: UpdatePanelStatus | null): boolean {
+  return status?.kind === 'available' || status?.kind === 'auto-update-paused'
+    || (status?.kind === 'update-failed'
+      && (status.reason === 'disk-full' || status.reason === 'disk-space' || status.reason === 'process-limit'));
+}
+
 function effectiveStatus(model: UpdatePanelModel | null): UpdatePanelStatus | null {
   const status = model?.status ?? null;
   if (status?.kind === 'auto-update-paused' && model?.autoUpdate?.enabled === false) {
@@ -613,14 +625,13 @@ export function UpdatePanel({ model, actions, extra, title }: {
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : (status?.kind === 'available' || status?.kind === 'auto-update-paused'
-      || (status?.kind === 'update-failed' && status.reason === 'disk-full')) && actions.update
+    : leadsWithUpdate(status) && actions.update
       ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
       // Without an install action (the desktop app dropped the failed offer), trying again starts with a check.
       : (status?.kind === 'check-failed' || status?.kind === 'not-checked'
-        || (status?.kind === 'update-failed' && !actions.update)) && actions.check
+        || (status?.kind === 'update-failed' && !status.automatic && !actions.update)) && actions.check
         ? {
           label: status?.kind !== 'not-checked' ? t('update.action.retry') : checkLabel,
           run: actions.check.run,
@@ -711,14 +722,14 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
+    : leadsWithUpdate(status) && actions.update
       ? { label: updateLabel, run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
       // Without an install action (the desktop app dropped the failed offer), trying again starts with a check,
       // as in the single panel.
       : (status?.kind === 'check-failed' || status?.kind === 'not-checked'
-        || (status?.kind === 'update-failed' && !actions.update)) && check
+        || (status?.kind === 'update-failed' && !status.automatic && !actions.update)) && check
         ? {
           label: t(status.kind === 'not-checked' ? 'update.action.check' : 'update.action.retry'),
           run: check.run,

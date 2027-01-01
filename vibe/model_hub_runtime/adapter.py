@@ -2521,6 +2521,21 @@ class CLIProxyEngineAdapter:
                 changed=bool(install.get("changed")),
             )
 
+    async def retry_locked_engine(self) -> None:
+        """A person presses Retry. An engine that was given up gets one more try; Avibe does that never by itself, or one
+        that takes the service down would be started for ever."""
+        if self.lifecycle is None:
+            return
+        from vibe.model_hub_runtime.lifecycle import LOCKED
+
+        await self.recover_lifecycle()
+        value = await run_owned_in_thread(self.lifecycle.journal.load)
+        if value is None or value["blocked"] not in LOCKED:
+            return
+        async with self._engine_update_lock:
+            await run_owned_in_thread(self.lifecycle.retry_required)
+            await self._ensure_installed_lifecycle()
+
     async def start(self) -> EngineStatus:
         async with self._installation_lock:
             status = await self.status()

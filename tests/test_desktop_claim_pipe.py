@@ -19,6 +19,8 @@ from vibe import desktop_claim_admission as gate, desktop_claim_pipe as pipe, de
 
 _ORIGIN = "http://127.0.0.1:5123"
 _OPEN = {"op": "open", "origin": _ORIGIN, "subject": "owner-id", "locale": "en"}
+#: For a real child: these tests may run in an Agent's shell, and from there nothing is opened.
+_A_PERSONS = "from vibe import local_caller; local_caller.an_agent_runs_this = lambda: False; "
 
 
 class Parent:
@@ -125,6 +127,17 @@ def test_pipe_can_only_accept_the_frozen_ticket_target_after_root_ack(claim_peer
     assert claim_peer.decisions == (["owner-id"] if case == "bound" else ["decline"])
 
 
+def test_an_agent_opens_nothing_here_and_may_still_look(claim_peer, monkeypatch):
+    monkeypatch.setattr("vibe.local_caller.an_agent_runs_this", lambda: True)
+    with _parent() as p:
+        p.send(**_OPEN)
+        assert p.receive() is None
+    assert not claim_peer.calls
+    with _parent() as p:
+        p.send(op="inspect", origin=_ORIGIN)
+        assert p.receive()["event"] == "challenge"
+
+
 @pytest.mark.parametrize("case", ["fake_success", "different_challenge", "early_arm", "close", "partial_eof"])
 def test_pipe_never_starts_on_an_unadmitted_or_crossed_handshake(claim_peer, case):
     with _parent() as p:
@@ -190,7 +203,7 @@ def test_real_child_exits_on_parent_eof_without_other_output(pairing_host):
     # No admission is given: this exercises the exact launch dispatch and process
     # descriptors while ruling out any hosted call or interaction with the live service.
     with subprocess.Popen(
-        [sys.executable, "-c", "from vibe.cli import main; main()", "__desktop-claim-pipe"],
+        [sys.executable, "-c", _A_PERSONS + "from vibe.cli import main; main()", "__desktop-claim-pipe"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -270,7 +283,7 @@ def _child_peer(phase, **env):
     cmd = [
         sys.executable,
         "-c",
-        "from tests.test_desktop_claim_pipe import _blocked_peer_child; _blocked_peer_child()",
+        _A_PERSONS + "from tests.test_desktop_claim_pipe import _blocked_peer_child; _blocked_peer_child()",
         "__desktop-claim-pipe",
     ]
     with subprocess.Popen(

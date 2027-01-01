@@ -136,7 +136,9 @@ export type SignedOutDevice = { deviceId?: string; device: string | null };
 export type ClaimProblem =
   | { code: 'link_required' | 'organization' | 'invalid_return' | 'expired' | 'declined' | 'unreachable'
       | 'pairing_recovery_required' | 'fresh_claim_required' | 'name_taken' | 'binding_unavailable'
-      | 'paired_installation_loopback_required' | 'active_pairing_recent' | 'local_binding_changed' }
+      | 'paired_installation_loopback_required' | 'active_pairing_recent' | 'local_binding_changed'
+      /** This window was opened by an Agent, and only the person at this computer does this. */
+      | 'agent_opened_this' }
   | { code: 'claim_in_progress'; claimId?: string }
   /** Refused at avibe.bot by another account: `email` is the account that confirmed it, never the Owner. */
   | { code: 'other_account'; email: string }
@@ -387,7 +389,7 @@ export type SignInAttempt = {
 export type RebindRefusal =
   | { code: 'active_pairing_recent' | 'binding_unavailable' | 'issuer_replay_refused' | 'expired' | 'declined'
       | 'unreachable' | 'local_binding_changed' | 'operation_in_progress' | 'claim_in_progress' | 'confirmation_expired'
-      | 'invalid_return' | 'other_avibe' }
+      | 'invalid_return' | 'other_avibe' | 'agent_opened_this' }
   | { code: 'other_account'; email?: string }
   | { code: 'rate_limited'; seconds?: number }
   | { code: 'unknown'; raw: string };
@@ -443,7 +445,7 @@ export type UnbindState =
   | { state: 'ready'; busy?: boolean }
   /** This page's own ask was refused before anything began (a preview or a confirmation that did
    *  not go through): the page's 「没有完成，请再试一次。」, and the entry stays. */
-  | { state: 'failed'; busy?: boolean }
+  | { state: 'failed'; busy?: boolean; agentOpened?: boolean }
   /** The instance says this Avibe cannot be unbound here: no entry, as for 「更改域名」. */
   | { state: 'ineligible' }
   | { state: 'unbinding' }

@@ -208,6 +208,23 @@ describe('VaultsPage remote audit history', () => {
     expect(await screen.findByText('alpha')).toBeTruthy();
   });
 
+  it('marks a signature nobody could read, and no other row', async () => {
+    const event = (id: string, delivery?: string | null) => ({ id, event: 'signed', secret_name: id, ts: '2027-01-01T00:00:00Z', delivery });
+    api.getVaultAudit.mockResolvedValue({ events: [
+      event('only-a-digest', JSON.stringify({ review_mode: 'digest_only' })),
+      event('read', JSON.stringify({ review_mode: 'understood' })),
+      event('a-standard-key', JSON.stringify({ scheme: 'ed25519' })),
+      event('broken', '{'),
+      event('none', null),
+    ] });
+    renderPage();
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'History' }));
+
+    const mark = await screen.findByText(en.vaults.audit.digestOnly);
+    expect(screen.getAllByText(en.vaults.audit.digestOnly)).toHaveLength(1);
+    expect(mark.closest('li')?.textContent).toContain('only-a-digest');
+  });
+
   it('keeps Add secret available to an Editor', async () => {
     renderPage(editor);
 

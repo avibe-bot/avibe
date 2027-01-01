@@ -263,6 +263,18 @@ describe('VaultApprovalCard protected custody note', () => {
     expect(screen.getAllByText(en.vaults.approval.signNote)).toHaveLength(1);
     expect(Boolean(screen.queryByText(en.vaults.approval.browserNote))).toBe(desktop);
   });
+
+  // "After Sign you see the content" is untrue where the button hands over to the browser.
+  it.each([false, true])('speaks of the secure window only where it opens next (desktop: %s)', async (desktop) => {
+    if (desktop) Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+    const request = { ...protectedSign, delivery: { ...protectedSign.delivery, signing_context: { kind: 'arbitrary-content-v1', contentHex: '6869', hashAlgorithm: 'sha256', digest: '00'.repeat(32) } } } as unknown as VaultRequest;
+    await act(async () => {
+      render(<I18nextProvider i18n={i18n}><VaultApprovalCard request={request} onResolved={vi.fn()} onCancel={vi.fn()} /></I18nextProvider>);
+    });
+    expect(screen.getByText('2 bytes')).toBeTruthy();
+    expect(Boolean(screen.queryByText(en.vaults.approval.contentReviewInWindow))).toBe(!desktop);
+  });
 });
 
 describe('VaultApprovalCard protected signing completion', () => {
@@ -292,6 +304,15 @@ describe('VaultApprovalCard protected signing completion', () => {
       result: { scheme: 'ecdsa-secp256k1-recoverable', signature: 'cd'.repeat(64), recovery_id: 1 },
       completion: { digest: '00'.repeat(32), scheme: 'ecdsa-secp256k1-recoverable', signature: { signature: 'cd'.repeat(64), recovery_id: 1 } },
     },
+    ...[
+      { kind: 'arbitrary-content-v1', contentHex: '6869', hashAlgorithm: 'sha256', digest: '00'.repeat(32) },
+      { kind: 'raw-digest-v1', digest: '00'.repeat(32) },
+    ].map((context) => ({
+      label: `${context.kind}, with the context it was asked with`,
+      delivery: { scheme: 'ecdsa-secp256k1-der', digest: '00'.repeat(32), signing_context: context },
+      result: { scheme: 'ecdsa-secp256k1-der', signature: 'cd'.repeat(70), recovery_id: null },
+      completion: { digest: '00'.repeat(32), scheme: 'ecdsa-secp256k1-der', signature: { signature: 'cd'.repeat(70) }, signing_context: context },
+    })),
   ])('settles $label', async ({ delivery, result, completion }) => {
     api.listVaultSecrets.mockResolvedValue({ ok: true, secrets: [] });
     api.signVaultDigest.mockResolvedValue({ ok: true });
@@ -532,6 +553,42 @@ describe('VaultApprovalCard protected access approval', () => {
     expect(await screen.findByText(catalog.errors.sandbox_integrity_failed)).toBeTruthy();
     expect(screen.queryByText('raw network diagnostic')).toBeNull();
     expect(api.fulfillVaultAccessRequest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['passkey-cancelled', en.vaults.protectedUnlock.errors.cancelled],
+    ['operation-cancelled', null],
+  ])('says %s in words or not at all, never as a code, and the request can be approved again', async (code, words) => {
+    vault.approveProtectedRelease.mockRejectedValue(new Error(code));
+    openWindow();
+    render(card());
+    await approveWhenReady();
+    if (words) expect(await screen.findByText(words)).toBeTruthy();
+    await vi.waitFor(() => expect(vault.approveProtectedRelease).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect((screen.getByRole('button', { name: en.vaults.approval.approve }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText(code)).toBeNull();
+    expect(screen.queryByText(en.vaults.approval.errors.failed)).toBeNull();
+  });
+
+  it('a request answered elsewhere offers nothing more, but an answer under way from here ends first', async () => {
+    const view = (ended: boolean, onCancel = vi.fn()) => (
+      <I18nextProvider i18n={i18n}><VaultApprovalCard request={protectedAccess} ended={ended} onResolved={vi.fn()} onCancel={onCancel} /></I18nextProvider>
+    );
+    let refuse: (err: Error) => void = () => undefined;
+    vault.approveProtectedRelease.mockImplementation(() => new Promise((_resolve, reject) => { refuse = reject; }));
+    openWindow();
+    const { rerender } = render(view(false));
+    await approveWhenReady();
+    await vi.waitFor(() => expect(vault.approveProtectedRelease).toHaveBeenCalledOnce());
+    rerender(view(true));
+    expect(screen.queryByText(en.vaults.requests.deviceOpenNotPending)).toBeNull();
+    await act(async () => refuse(new Error('sign request is not pending')));
+    expect(screen.getByRole('status').textContent).toBe(en.vaults.requests.deviceOpenNotPending);
+    expect(screen.queryByRole('button', { name: en.vaults.approval.approve })).toBeNull();
+    const closed = vi.fn();
+    rerender(view(true, closed));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.approval.close }));
+    expect(closed).toHaveBeenCalledOnce();
   });
 
   it.each(['Operation cancelled', 'Request expired', 'Permission denied'])('preserves specific non-integrity failure: %s', async (message) => {
@@ -1505,5 +1562,114 @@ describe('VaultApprovalCard human-review order, reason, and silence visibility',
     );
     expect(screen.getByText('vibe vault totp GITHUB_LOGIN.totp')).toBeTruthy();
     expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+});
+
+describe('a Protected key signs content or a bare digest (vault/sign-any/*)', () => {
+  const protectedSignRequest = {
+    ...protectedAccess, request_type: 'sign', secret_name: 'SIGNING_KEY',
+    card: { request_type: 'sign', secret_name: 'SIGNING_KEY', kind: 'keypair', protection: 'protected', secret_unlock_material: { name: 'SIGNING_KEY', kind: 'keypair', envelope } },
+  } as unknown as VaultRequest;
+
+  beforeEach(() => {
+    api.listVaultSecrets.mockResolvedValue({ ok: true, secrets: [] });
+  });
+
+  it('shows length, copy, scheme, and secure-window review line (no hash, no Details) for Protected content contexts in en and zh', async () => {
+    const contentHex = '68656c6c6f20776f726c64'; // 11 bytes
+    const req: VaultRequest = {
+      ...protectedSignRequest,
+      id: 'vrq_any_content',
+      delivery: {
+        scheme: 'ecdsa-secp256k1-der',
+        digest: '11'.repeat(32),
+        signing_context: {
+          kind: 'arbitrary-content-v1',
+          contentHex,
+          hashAlgorithm: 'sha256',
+          digest: '11'.repeat(32),
+        },
+        operation_context: { v: 2, purpose: 'sign', requestId: 'vrq_any_content' },
+      },
+      card: {
+        ...protectedSignRequest.card,
+        secret_name: 'AVIBE_PROGRAM_LAYER_ROOT',
+        reason: 'Approve program-layer keys',
+      },
+    };
+    for (const [lang, copy] of [['en', en], ['zh', zh]] as const) {
+      await i18n.changeLanguage(lang);
+      render(
+        <I18nextProvider i18n={i18n}>
+          <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(screen.getByText(copy.vaults.approval.contentReviewInWindow)).toBeTruthy();
+      expect(screen.queryByText('11'.repeat(32))).toBeNull();
+      expect(screen.queryByText(copy.vaults.approval.details)).toBeNull();
+      expect(screen.queryByText(copy.vaults.approval.rawDigestNote)).toBeNull();
+      cleanup();
+    }
+    await i18n.changeLanguage('en');
+  });
+
+  it.each([
+    ['a bare digest', { kind: 'raw-digest-v1', digest: '9c'.repeat(32) }],
+    ['a typed order without its fields', { kind: 'arbitrary-content-v1', contentHex: `1901${'ab'.repeat(64)}`, hashAlgorithm: 'keccak256', digest: '9c'.repeat(32) }],
+  ])('shows the digest and its warning on a protected request with %s', (_label, signingContext) => {
+    const digest = '9c'.repeat(32);
+    const req: VaultRequest = {
+      ...protectedSignRequest,
+      id: 'vrq_any_digest',
+      delivery: {
+        scheme: 'ecdsa-secp256k1-recoverable',
+        digest,
+        signing_context: signingContext,
+      },
+      card: {
+        ...protectedSignRequest.card,
+        secret_name: 'MAIN_WALLET',
+        reason: 'Sign gateway digest',
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(digest)).toBeTruthy();
+    expect(screen.getByText(en.vaults.approval.rawDigestNote)).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.contentReviewInWindow)).toBeNull();
+  });
+
+  it('hides solanaBlockhashHint on Solana off-chain and raw-ed25519 arbitrary messages', () => {
+    const offchainHex = 'ff736f6c616e61206f6666636861696e0000050068656c6c6f';
+    for (const signingContext of [
+      { kind: 'solana-offchain-message-v1', messageHex: offchainHex },
+      { kind: 'arbitrary-content-v1', contentHex: '68656c6c6f', hashAlgorithm: 'raw-ed25519' },
+    ]) {
+      const req: VaultRequest = {
+        ...solanaSignRequest,
+        id: 'vrq_sol_text',
+        delivery: {
+          scheme: 'ed25519',
+          message_hex: signingContext.kind === 'solana-offchain-message-v1' ? offchainHex : '68656c6c6f',
+          signing_context: signingContext,
+        },
+        card: {
+          ...solanaSignRequest.card,
+          protection: 'protected',
+          secret_unlock_material: { name: 'SOLANA_KEY', kind: 'keypair', envelope },
+        },
+      };
+      render(
+        <I18nextProvider i18n={i18n}>
+          <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(screen.queryByText(en.vaults.approval.solanaBlockhashHint)).toBeNull();
+      expect(screen.getByText(en.vaults.approval.contentReviewInWindow)).toBeTruthy();
+      cleanup();
+    }
   });
 });

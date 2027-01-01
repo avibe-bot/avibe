@@ -9689,6 +9689,75 @@ final class DirectPathAppTests: XCTestCase {
         )
     }
 
+    /// `direct` version 4: a status call may carry the page's word that it
+    /// holds its writes, and nothing else; the word is handed on before the
+    /// call is answered, and the answer says when the yes is owed.
+    @MainActor
+    func testDirectStatusIsVersionFourTakesThePagesWordAndNothingElse() async throws {
+        var words: [Bool] = []
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                // A store of its own: the word counts only from the sole
+                // document of its store with this host.
+                websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in false },
+                directStatus: { _, reply in
+                    var status = DirectPathStatus(preferred: .direct, sequence: 4, closure: 0)
+                    status.yesOwed = true
+                    reply(status)
+                },
+                directHandover: { _, _, reply in
+                    reply(.done(closed: 0, kept: 0))
+                },
+                directPreference: DirectPreferenceProvider(
+                    read: { _ in nil },
+                    write: { _, _, _ in nil },
+                    writesHeld: { _, held in
+                        words.append(held)
+                    }
+                )
+            )
+        )
+        DirectWebViewRegistry.shared.register(webView, as: .runtime)
+        let loader = PageLoader()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML(
+            "<!doctype html><title>instance</title>",
+            baseURL: instance.url,
+            in: webView
+        )
+        let result = try await webView.callAsyncJavaScript(
+            """
+            const plain = await window.avibeNative.call("direct.status");
+            const held = await window.avibeNative.call("direct.status", {writes: "held"});
+            const refused = [];
+            for (const params of [{writes: "kept"}, {writes: "held", more: 1}, {probe: true}]) {
+              try {
+                await window.avibeNative.call("direct.status", params);
+                refused.push("accepted");
+              } catch (error) {
+                refused.push(error.code);
+              }
+            }
+            return JSON.stringify({
+              capability: window.avibeNative.capabilities.direct,
+              yes: [plain.yes, held.yes],
+              refused
+            });
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(
+            result as? String,
+            #"{"capability":4,"yes":["owed","owed"],"refused":["invalid_argument","invalid_argument","invalid_argument"]}"#
+        )
+        XCTAssertEqual(words, [false, true])
+    }
+
     @MainActor
     func testDirectHandoverIsVersionTwoTakesNoParametersAndPassesTheSoleDocument() async throws {
         var asked: [(WebOrigin, DirectOtherDocument)] = []

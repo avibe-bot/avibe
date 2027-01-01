@@ -555,6 +555,11 @@ final class WebViewFactory {
         FormAccessoryBar.hide(in: webView)
         // A configuration is given for a window a page opens, and only then.
         DirectWebViewRegistry.shared.register(webView, as: configuration == nil ? .runtime : .child)
+        if configuration != nil {
+            // Another document of the instance: nothing reads ahead of the
+            // yes beside one that has given no word.
+            directPreference?.writesHeld?(instanceOrigin, false)
+        }
         return webView
     }
 
@@ -3425,6 +3430,11 @@ extension WebViewController: WKNavigationDelegate {
                 )
             )
             didStartLoading()
+        } else {
+            // A window the page opened begins a load: wherever it leads, it
+            // may come to show the instance, and it has given no word.
+            // Nothing reads ahead of the yes beside it.
+            directPreference?.writesHeld?(instanceOrigin, false)
         }
     }
 

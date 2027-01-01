@@ -8,7 +8,7 @@ import clsx from 'clsx';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { computerUseShellActions, isDesktopShell, type ComputerUsePermissionPane } from '@/lib/desktopShell';
+import { computerUseShellActions, isDesktopShell, isDesktopShellReconnectingError, type ComputerUsePermissionPane } from '@/lib/desktopShell';
 import type { TranslationKey } from '@/i18n/types';
 import {
   COMPUTER_USE_GUIDE_REFRESH_INTERVAL_MS,
@@ -124,7 +124,7 @@ export const SettingsComputerUsePage: FC = () => {
   const [checking, setChecking] = useState(false);
   const [recheckSeq, setRecheckSeq] = useState(0);
   const [runningStep, setRunningStep] = useState<ComputerUseGuideStep | null>(null);
-  const [failedStep, setFailedStep] = useState<ComputerUseGuideStep | null>(null);
+  const [failedStep, setFailedStep] = useState<{ step: ComputerUseGuideStep; reconnecting: boolean } | null>(null);
   const [screenRecordingRequested, setScreenRecordingRequested] = useState(false);
   // At most one status read is in flight. Every caller shares it rather than
   // starting a newer one: a read is never invalidated, so even reads slower
@@ -212,7 +212,7 @@ export const SettingsComputerUsePage: FC = () => {
         () => {
           if (step === 'screenRecording') setScreenRecordingRequested(true);
         },
-        () => setFailedStep(step),
+        (error: unknown) => setFailedStep({ step, reconnecting: isDesktopShellReconnectingError(error) }),
       )
       .finally(() => {
         setRunningStep(null);
@@ -392,9 +392,9 @@ export const SettingsComputerUsePage: FC = () => {
                   <p className="max-w-2xl text-[12px] leading-relaxed text-muted">
                     {t(STEP_COPY[step].detail)}
                   </p>
-                  {actionable && failedStep === step && (
-                    <GuideNote testId="computer-use-action-failed" tone="destructive">
-                      {t('settings.computerUse.actionFailed')}
+                  {actionable && failedStep?.step === step && (
+                    <GuideNote testId="computer-use-action-failed" tone={failedStep.reconnecting ? 'muted' : 'destructive'}>
+                      {t(failedStep.reconnecting ? 'common.desktopShellReconnecting' : 'settings.computerUse.actionFailed')}
                     </GuideNote>
                   )}
                   {step === 'screenRecording' && screenRecordingRequested && state !== 'complete' && (

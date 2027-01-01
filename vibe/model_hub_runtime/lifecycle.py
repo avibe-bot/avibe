@@ -248,6 +248,10 @@ class EngineLifecycleView:
         }
 
 
+# Nothing may run any more, and only a person's Retry tries again. A withdrawn engine is not among them.
+LOCKED = frozenset({"engine_no_authorized_recovery_target", "engine_rollback_failed"})
+
+
 class EngineLifecycle:
     """Synchronous owner; controller callers run all methods on a worker thread.
 
@@ -561,10 +565,15 @@ class EngineLifecycle:
             if pending and pending["reason"] in {"update", "required", "confirmation", "package"}:
                 candidate = EngineGeneration.read(pending["candidate"], self.manager.runtime_dir)
                 key = self._failure_key(candidate, value)
+                if value["health"] == "confirmed" and value["active"] == pending["candidate"]:
+                    value["interrupted"].pop(key, None)  # It has worked since; older versions kept the count.
                 value["interrupted"][key] = value["interrupted"].get(key, 0) + 1
                 if value["interrupted"][key] > 1:
                     self._quarantine(candidate, value, "activation_interrupted")
             target = self._recovery_target(selected, value=value)
+            # Also where none has been settled yet: two hard ends during the first starts leave an engine that may not run.
+            refused = target is None and (selected is not None or self.manager.bundled_manifest() is not None
+                                          and self._packaged_engine_is_refused(self._existing_bundled(), value))
             value.update(
                 active=target.document() if target else selected, pending=None, launch=None,
                 previous=selected if target is not None and selected is not None and selected != target.document() else value["previous"],
@@ -573,7 +582,7 @@ class EngineLifecycle:
                     else self.manager.package_identity() if selected is None else value["authorized_package"]
                 ),
                 health="preflight_only" if target else None,
-                blocked="engine_no_authorized_recovery_target" if selected and target is None else None,
+                blocked="engine_no_authorized_recovery_target" if refused else None,
             )
             if target is not None:
                 value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != target.asset_release_tag]
@@ -965,6 +974,10 @@ class EngineLifecycle:
                      authorized_package=self._package_of(generation, value),
                      health="confirmed" if run_intent else "preflight_only", blocked=None)
         value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != generation.asset_release_tag]
+        if run_intent:
+            # It has started and answered, so what cut it off before was not the engine. Only two in a row count against it.
+            for key in (generation.asset_release_tag, f"install:{generation.install_dir}"):
+                value["interrupted"].pop(key, None)
         try:
             self._save(value)
         except Exception:
@@ -1040,9 +1053,7 @@ class EngineLifecycle:
         """Explicit owner retry, never fresh-start or selection authority."""
         with self.mutation():
             value = self._load() or self.journal.empty()
-            if value["active"] is None:
-                return
-            if self.package_transition_required(value):
+            if value["active"] is None or self.package_transition_required(value):
                 # The new package owns its baseline: its own engine gets the retry, never its stale predecessor.
                 bundled = self._existing_bundled()
                 tag = self.manager.bundled_manifest().payload.get("asset_release_tag")

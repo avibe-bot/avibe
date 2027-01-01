@@ -630,6 +630,7 @@
     }
   },
   "common": {
+    "desktopShellReconnecting": "The desktop app is not connected to Avibe right now. It is reconnecting.",
     "back": "Back",
     "continue": "Continue",
     "save": "Save",
@@ -8536,7 +8537,6 @@
       "solanaImportHint": "Its address appears after you create it. Recovery phrases aren’t supported yet.",
       "solanaImportInfo": "The pasted key is encrypted in your browser, then avault on this computer checks it and stores it.",
       "protectedKeyInfo": "The key is made and encrypted inside an isolated sandbox. The private key never leaves it; Avibe receives only the encrypted key and its address.",
-      "protectedBitcoinInfo": "A protected Bitcoin key can spend only from the address types shown for that key, in a compatible secure window.",
       "moreInfo": "More info",
       "keySource": "Key source",
       "signingImportHint": "Its addresses appear as soon as you paste it, so you can check them before you create it.",
@@ -8661,6 +8661,7 @@
       "btcInputType": "{{type}} {{code}}",
       "btcInputNetwork": "Network: {{network}} (the requester’s label)",
       "btcInputReview": "Amount, recipients and fee are shown and checked in the secure window after Sign.",
+      "contentReviewInWindow": "After \"Sign\" you see the content in the secure window first, and decide there.",
       "rawDigestNote": "Raw hash: transfer details can’t be shown. Approve only requests you recognise.",
       "solanaBlockhashHint": "Solana transactions are usually valid for only a minute or two. If you approve later, this one may have expired and will need to be requested again. Transactions that use a durable nonce are not affected."
     },
@@ -8825,7 +8826,8 @@
     "history": "History",
     "audit": {
       "title": "Recent activity",
-      "empty": "No activity yet."
+      "empty": "No activity yet.",
+      "digestOnly": "Digest only"
     },
     "askOff": {
       "setupFailed": "The Passkey couldn’t be set up. Try again.",
@@ -10030,6 +10032,18 @@
       "disk-full": {
         "title": "Not enough free space to update",
         "detail": "Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update."
+      },
+      "disk-space": {
+        "title": "Not enough free space to update",
+        "detail": "Free up some space, then press Update."
+      },
+      "process-limit": {
+        "title": "Too many programs are running to update",
+        "detail": "This computer limits how many programs can run at once, and the limit is reached, so the update can't start. Close some you don't need, such as browsers left in the background, then select “Update” again."
+      },
+      "network": {
+        "title": "The update didn't finish",
+        "detail": "Check your connection and try again."
       }
     },
     "action": {
@@ -10178,8 +10192,8 @@
         "damagedBodyOrganization": "The saved binding is damaged or missing. Your workspace and chats stay.",
         "damagedAction": "Go to Bind again",
         "signInLead": "You need to sign in again",
-        "signInBody": "This computer's saved binding is damaged or missing. After you sign in again, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
-        "signInBodyOrganization": "This computer's saved binding is damaged or missing, and the owner of this Avibe needs to sign in again. After signing in, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInBody": "This computer's saved binding is damaged or missing. After you sign in again, the address, who can open it, and your workspace and chats stay as they are; phones and browsers may have to sign in once more.",
+        "signInBodyOrganization": "This computer's saved binding is damaged or missing, and the owner of this Avibe needs to sign in again. After signing in, the address, who can open it, and your workspace and chats stay as they are; phones and browsers may have to sign in once more.",
         "signInAction": "Sign in again",
         "signInOpenAgain": "Open sign-in page again",
         "signInFinishing": "Finishing sign-in…",
@@ -10215,6 +10229,7 @@
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
         "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If you cannot reach that computer: clear this computer's binding, turn on remote access again here and choose to use an address you already have. The people with access keep it.",
         "bindingChanged": "This computer's binding has just changed. Nothing more was done here.",
+        "agentOpened": "Nothing changed. An Agent opened this window, so Avibe cannot tell that it is you. Quit this browser or app completely, open it yourself and try again. Or open a terminal yourself and run vibe remote login.",
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
@@ -10679,7 +10694,7 @@
       "hint": "For when you suspect someone changed this computer's remote access: the old device key stops working.",
       "action": "Bind again",
       "organization": "This Avibe belongs to an organization, so it is bound again in a terminal: on the computer that runs Avibe, run vibe remote login and sign in with the account that owns this Avibe.",
-      "organizationKeeps": "The address, who can open it and the chats stay. Phones and browsers sign in once more.",
+      "organizationKeeps": "The address, who can open it and the chats stay. Phones and browsers may have to sign in once more.",
       "fromComputer": "Binding remote access again is done on the computer that runs Avibe: open Avibe there and go to Devices, Connection.",
       "rejected": "avibe.bot has refused this computer's binding at least twice in a row. This Avibe may have been deleted on avibe.bot, or bound again from another computer. This computer cannot tell why.",
       "rejectedTunnelRunning": "avibe.bot has refused this computer's binding at least twice in a row. This Avibe may have been deleted on avibe.bot, or bound again from another computer. This computer cannot tell why. The tunnel is still running. That does not mean the binding is accepted.",
@@ -10697,8 +10712,8 @@
       "currentDomain": "the current domain",
       "oldName": "the old address",
       "confirmTitle": "Bind remote access again?",
-      "confirmBody": "This computer registers with avibe.bot again, under the account you sign in with at avibe.bot next. When it is done, the old device key stops working; pages on this computer are not affected. After binding again, devices that are signed in reconnect by themselves. The address usually stays; if it changes, the new address is shown here when it is done, and the old name can be taken back under Change the domain.",
-      "copiedData": "If someone may have copied this computer's Avibe data as a whole, delete this Avibe at avibe.bot, bind it again, then take your name back.",
+      "confirmBody": "This computer registers with avibe.bot again, under the account you sign in with at avibe.bot next. When it is done, the old device key stops working; pages on this computer are not affected. After binding again, phones and browsers may have to sign in once more. The address usually stays; if it changes, the new address is shown here when it is done, and the old name can be taken back under Change the domain.",
+      "copiedData": "If someone may have copied this computer's Avibe data as a whole, binding again stops that copy's remote access.",
       "asNew": {
         "whose": "The Avibe this computer is bound to belongs to another account ({{hint}}).",
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
@@ -10721,7 +10736,7 @@
       },
       "toDevices": "Go and turn on remote access",
       "boundTitle": "Bound again",
-      "boundExisting": "Bound again. Devices that are signed in reconnect by themselves.",
+      "boundExisting": "Bound again. Phones and browsers may have to sign in once more.",
       "boundNew": "Bound as a new Avibe: {{host}}. Every remote device signs in again at the new address.",
       "boundPlain": "Bound.",
       "inBrowser": "Binding again continues in this computer's browser.",
@@ -10772,6 +10787,7 @@
       "unbinding": "Unbinding. This continues by itself.",
       "done": "This computer is unbound",
       "notChanged": "Not unbound. Nothing changed. avibe.bot does not allow unbinding this Avibe here; the remote access switch is back as it was before.",
+      "agentOpened": "Not unbound. Nothing changed. An Agent opened this window, so Avibe cannot tell that it is you. Quit this browser or app completely, open it yourself and try again.",
       "thatComputer": "the computer running Avibe"
     },
     "guard": {

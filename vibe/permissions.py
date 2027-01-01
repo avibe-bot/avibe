@@ -523,7 +523,7 @@ def _validated_resource_result(
 
 
 def _runtime_credentials(config: V2Config) -> tuple[str, str, str]:
-    credentials = request_credentials(config.remote_access.vibe_cloud)
+    credentials = config.remote_access.vibe_cloud.runtime_credentials()
     if credentials is None:
         raise PermissionsNotPairedError("permissions_not_paired")
     return credentials
@@ -1057,8 +1057,12 @@ def _backend_request(
     notice_language: str | None = None,
     credentials: tuple[str, str, str] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    # Guard the response by pairing identity, not the proof used by this request.
     credentials = credentials or _runtime_credentials(config)
-    backend_url, instance_id, instance_secret = credentials
+    transport = request_credentials(config.remote_access.vibe_cloud)
+    if not transport:
+        raise PermissionsNotPairedError('permissions_not_paired')
+    backend_url, instance_id, instance_secret = transport
     if expected_instance_id is not None and expected_instance_id != instance_id:
         raise PermissionsPairingChangedError("permissions_pairing_changed")
     endpoint = (
@@ -1592,11 +1596,197 @@ def _local_instance_display(
     }
 
 
+def _normalize_projected_bindings(bindings: Any) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    if not isinstance(bindings, list):
+        return normalized
+    for item in bindings:
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("principal_kind") or "")
+        raw_value = str(item.get("principal_value") or "").strip()
+        value = raw_value.lower() if kind in {"email", "email_domain"} else raw_value
+        normalized.append(
+            {
+                "principal_kind": kind,
+                "principal_value": value,
+                "access_role": str(item.get("access_role") or ""),
+            }
+        )
+    return normalized
+
+
+def _viewer_allowed_by_projected_project(
+    context: Any,
+    project: Mapping[str, Any],
+) -> bool:
+    from storage import project_access_service
+
+    sync = project.get("sync")
+    if isinstance(sync, Mapping) and sync.get("status") == "deleted":
+        return False
+    access = project.get("access")
+    if not isinstance(access, Mapping):
+        return False
+    mode = access.get("mode")
+    if mode == "inherit":
+        return True
+    if mode != "restricted":
+        return False
+    projected_role = project_access_service._matching_binding_role(  # noqa: SLF001
+        context,
+        {"organization_id": project.get("organization_id")},
+        _normalize_projected_bindings(access.get("bindings")),
+    )
+    return project_access_service.role_allows(projected_role, "viewer")
+
+
+def _viewer_policy_sync(visible_projects: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = {key: 0 for key in _SYNC_COUNT_KEYS}
+    counts["active"] = len(visible_projects)
+    for project in visible_projects:
+        status = str((project.get("sync") or {}).get("status") or "")
+        if status == "pending":
+            counts["applying"] += 1
+        elif status in ("error", "offline", "in_sync"):
+            counts[status] += 1
+    if counts["active"] == 0:
+        overall = "none"
+    elif counts["error"] > 0:
+        overall = "error"
+    elif counts["offline"] > 0:
+        overall = "offline"
+    elif counts["applying"] > 0:
+        overall = "applying"
+    else:
+        overall = "in_sync"
+    return {
+        "status": overall,
+        "projects": counts,
+        "resources": {key: 0 for key in _SYNC_COUNT_KEYS},
+    }
+
+
+def _allowlisted_viewer_instance(raw_instance: Any) -> dict[str, Any]:
+    if not isinstance(raw_instance, Mapping):
+        return {}
+    filtered: dict[str, Any] = {
+        key: raw_instance[key]
+        for key in (
+            "id",
+            "access_mode",
+            "permission_authority",
+            "local_mutation_allowed",
+            "authorization_revision",
+        )
+        if key in raw_instance
+    }
+    for optional_key in ("name", "public_url"):
+        if optional_key in raw_instance:
+            filtered[optional_key] = raw_instance[optional_key]
+    if "organization" in raw_instance:
+        org = raw_instance["organization"]
+        if isinstance(org, Mapping):
+            filtered["organization"] = {"id": org.get("id"), "name": org.get("name")}
+        elif org is None:
+            filtered["organization"] = None
+    return filtered
+
+
+def _filter_projection_for_viewer(
+    projection: Mapping[str, Any],
+    context: Any,
+    conn: Connection,
+) -> dict[str, Any]:
+    """Return a non-mutating, strictly allowlisted Viewer projection:
+    only locally openable projects (using the current computer's local display_name) and zero addresses."""
+    from storage import project_access_service
+    from storage.models import scope_settings, scopes
+
+    accessible_names: dict[str, str] = {}
+    if context.can_read_instance:
+        rows = conn.execute(
+            select(scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled)
+            .select_from(scopes.outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+            .where(scopes.c.platform == "avibe", scopes.c.scope_type == "project")
+        ).all()
+        for row in rows:
+            if row.enabled is not None and row.enabled == 0:
+                continue
+            pid = str(row.native_id)
+            if project_access_service.can_read_project(conn, context, pid):
+                accessible_names[pid] = str(row.display_name or "").strip() or pid
+
+    visible_projects: list[dict[str, Any]] = []
+    for raw_project in projection.get("projects") or ():
+        if not isinstance(raw_project, Mapping):
+            continue
+        project_id = str(raw_project.get("project_id") or "")
+        if project_id not in accessible_names:
+            continue
+        if not _viewer_allowed_by_projected_project(context, raw_project):
+            continue
+        raw_access = raw_project.get("access") if isinstance(raw_project.get("access"), Mapping) else {}
+        access_mode = str(raw_access.get("mode") or "inherit")
+        filtered_access: dict[str, Any] = {
+            "mode": access_mode,
+            "revision": raw_access.get("revision", 0),
+            "bindings": [],
+        }
+        if access_mode == "restricted":
+            filtered_access["bindings_redacted"] = True
+        raw_sync = raw_project.get("sync") if isinstance(raw_project.get("sync"), Mapping) else {}
+        visible_projects.append(
+            {
+                "project_id": project_id,
+                "organization_id": raw_project.get("organization_id"),
+                "display_name": accessible_names[project_id],
+                "access": filtered_access,
+                "sync": {
+                    "status": raw_sync.get("status", "in_sync"),
+                    "desired_access_revision": raw_sync.get("desired_access_revision", 0),
+                    "applied_access_revision": raw_sync.get("applied_access_revision", 0),
+                    "last_synced_at": raw_sync.get("last_synced_at"),
+                },
+            }
+        )
+
+    capabilities = [
+        cap for cap in (projection.get("capabilities") or ())
+        if isinstance(cap, str)
+    ]
+    return {
+        "schema_version": projection.get("schema_version", 1),
+        "instance": _allowlisted_viewer_instance(projection.get("instance")),
+        "capabilities": capabilities,
+        "access": {
+            "owner": {"email": None, "role": "owner"},
+            "entries": [],
+            "entries_redacted": True,
+        },
+        "directory": {
+            "members": [],
+            "groups": [],
+        },
+        "projects": visible_projects,
+        "policy_sync": _viewer_policy_sync(visible_projects),
+    }
+
+
 def response_payload(
     result: PermissionsProjectionResult,
     config: V2Config | None = None,
+    *,
+    context: Any = None,
+    conn: Connection | None = None,
 ) -> dict[str, Any]:
     projection = result.projection
+    if context is not None and not context.can_manage_instance:
+        if conn is not None:
+            projection = _filter_projection_for_viewer(projection, context, conn)
+        else:
+            with get_cached_sqlite_engine().connect() as local_conn:
+                projection = _filter_projection_for_viewer(projection, context, local_conn)
     instance = projection["instance"]
     if "name" not in instance or "public_url" not in instance:
         try:

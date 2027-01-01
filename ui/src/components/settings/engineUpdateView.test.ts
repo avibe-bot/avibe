@@ -42,7 +42,7 @@ describe('engineUpdateView', () => {
       rolling_back: 'updating / update (update) busy',
       rolled_back: 'undone / retry (update)',
       withdrawing: 'withdrawing / update (update) busy',
-      blocked: 'cannotStart / check',
+      blocked: 'cannotStart / retry (update)',
       failed: 'attemptUnfinished / check',
       offline: 'cannotCheck / retry',
       uncommissioned: null,
@@ -92,7 +92,7 @@ describe('engineUpdateView', () => {
     expect(seen({ update_state: 'blocked', update_reason: 'engine_withdrawn' })).toBe('stopped / check');
     expect(seen({ update_state: 'blocked', update_reason: 'engine_withdrawn_without_fallback' })).toBe('stopped / check');
     for (const update_reason of ['engine_journal_unreadable', 'engine_rollback_failed', 'engine_no_authorized_recovery_target', null]) {
-      expect(seen({ update_state: 'blocked', update_reason })).toBe('cannotStart / check');
+      expect(seen({ update_state: 'blocked', update_reason })).toBe('cannotStart / retry (update)');
     }
   });
 

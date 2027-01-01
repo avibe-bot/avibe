@@ -765,4 +765,308 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' })).toBeTruthy();
   });
+
+  it('hides the My devices card and its Retry error while the binding is damaged, then restores it after sign-in', async () => {
+    let damaged = true;
+    let running = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => {
+      if (damaged) throw new DevicesApiError(500, 'remote_access_credentials_corrupt', {});
+      return {
+        devices: [macbook],
+        signedOut: [],
+        bulk: 'none',
+        unlinkedHealth: [],
+      } as never;
+    });
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_hide_mine', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      damaged = false;
+      running = true;
+      return { claimId: 'c_hide_mine', state: 'bound' };
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    // While damaged, the My devices card and its unusable Retry alert are not shown.
+    expect(screen.queryByText(zh.devices.list.mine)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.common.retry })).toBeNull();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // After recovery, My devices returns with the computer listed.
+    await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
+    expect(await screen.findByText(zh.devices.list.mine)).toBeTruthy();
+    expect(screen.getByText('MacBook Pro')).toBeTruthy();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+  });
+
+  it('keeps the My devices card and its Retry button when the list fails for any non-damaged reason', async () => {
+    vi.spyOn(devicesApi, 'devices').mockRejectedValue(new DevicesApiError(500, 'internal_error', {}));
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: true, pid_state: 'cloudflared', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(false);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+
+    mountDevices('personal');
+    expect(await screen.findByText(zh.devices.list.mine)).toBeTruthy();
+    expect(await screen.findByText(zh.devices.list.unknown)).toBeTruthy();
+    expect(screen.getByRole('button', { name: zh.common.retry })).toBeTruthy();
+  });
+
+  it('keeps the finishing spinner after bound until the post-bound status read completes, never flashing paused/off', async () => {
+    let damaged = true;
+    let holdStatus = false;
+    let resolvePostBoundStatus!: (value: unknown) => void;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => {
+      if (damaged) throw new DevicesApiError(500, 'remote_access_credentials_corrupt', {});
+      return {
+        devices: [macbook],
+        signedOut: [],
+        bulk: 'none',
+        unlinkedHealth: [],
+      } as never;
+    });
+    vi.spyOn(devicesApi, 'status').mockImplementation(() => {
+      if (holdStatus) {
+        return new Promise((resolve) => { resolvePostBoundStatus = resolve; }) as never;
+      }
+      return Promise.resolve({
+        ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+      }) as never;
+    });
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_settle_ok', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      damaged = false;
+      holdStatus = true;
+      return { claimId: 'c_settle_ok', state: 'bound' };
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // Claim poll resolves with bound; /api/health already says not damaged, while post-bound /status is still in flight.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    await waitFor(() => expect(resolvePostBoundStatus).toBeTypeOf('function'));
+
+    // Must keep the finishing spinner and never flash the false "Off" copy or the My devices error.
+    expect(screen.getByText(zh.devices.reach.held.signInFinishing)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+
+    // Once the post-bound status read returns running: true, transition cleanly to ON and My devices.
+    await act(async () => {
+      resolvePostBoundStatus({
+        ok: true,
+        enabled: true,
+        paired: true,
+        running: true,
+        pid_state: 'cloudflared',
+        public_url: `https://${HOST}`,
+        tunnel_quality: {
+          state: 'good',
+          sampled_at: new Date().toISOString(),
+          ha_connections: 4,
+          rtt_ms: { median: 40 },
+          recovery: { state: 'idle' },
+        },
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull());
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    const toggle = screen.getByRole('switch') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText(zh.devices.list.mine)).toBeTruthy();
+    expect(screen.getByText('MacBook Pro')).toBeTruthy();
+  });
+
+  it('shows the unreadable status state (never false off) when the first post-bound status read fails', async () => {
+    let damaged = true;
+    let failStatus = false;
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => {
+      if (failStatus) throw new DevicesApiError(500, 'status_failed', {});
+      return {
+        ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+      } as never;
+    });
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_settle_fail', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      damaged = false;
+      failStatus = true;
+      return { claimId: 'c_settle_fail', state: 'bound' };
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // Status read failed -> leaves the spinner and shows the existing "cannot be read" state, never "paused/off".
+    expect(await screen.findByText(zh.devices.reach.unknown)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull();
+  });
+
+  it('bounds the post-bound finishing spinner so a hanging status read falls back to unreadable status rather than spinning forever', async () => {
+    let damaged = true;
+    let hangStatus = false;
+    vi.spyOn(devicesApi, 'status').mockImplementation(() => {
+      if (hangStatus) return new Promise(() => {}) as never;
+      return Promise.resolve({
+        ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+      }) as never;
+    });
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_settle_hang', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      damaged = false;
+      hangStatus = true;
+      return { claimId: 'c_settle_hang', state: 'bound' };
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // While hanging within the bound, spinner stays up and no false "off" appears.
+    expect(screen.getByText(zh.devices.reach.held.signInFinishing)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+
+    // After the bound expires, exits the spinner to "cannot be read", never "paused/off".
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_500); });
+    expect(await screen.findByText(zh.devices.reach.unknown)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull();
+  });
+
+  it('keeps the damaged sign-in card during a pre-bound tab refresh when health is ok but connector is not running yet', async () => {
+    let damaged = true;
+    let running = false;
+    vi.spyOn(devicesApi, 'devices').mockImplementation(async () => {
+      if (damaged) throw new DevicesApiError(500, 'remote_access_credentials_corrupt', {});
+      return {
+        devices: [macbook],
+        signedOut: [],
+        bulk: 'none',
+        unlinkedHealth: [],
+      } as never;
+    });
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_gap_before_bound', userUrl: USER_URL });
+
+    let resolvePoll!: (attempt: SignInAttempt) => void;
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(
+      () => new Promise<SignInAttempt>((resolve) => { resolvePoll = resolve; }),
+    );
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // User returns from avibe.bot after credentials were saved (health=ok) but before cloudflared started (running=false).
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    damaged = false;
+    running = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // Must keep the active sign-in card and never flash false "Off" before `bound`.
+    expect(screen.getByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+
+    // Now cloudflared starts and the claim poll resolves with `bound` -> transitions cleanly to ON + My devices.
+    running = true;
+    await act(async () => {
+      resolvePoll({ claimId: 'c_gap_before_bound', state: 'bound' });
+    });
+    await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect((screen.getByRole('switch') as HTMLButtonElement).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText(zh.devices.list.mine)).toBeTruthy();
+  });
+
+  it('keeps the damaged card (never false off or My devices Retry) if the post-bound health read still reports damaged', async () => {
+    vi.spyOn(devicesApi, 'devices').mockRejectedValue(new DevicesApiError(500, 'remote_access_credentials_corrupt', {}));
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    // Health continues reporting damaged even after the claim resolves with `bound`.
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_still_damaged', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({ claimId: 'c_still_damaged', state: 'bound' });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    // Settle respects the post-bound health read (`damaged=true`): exits finishing spinner back to the damaged card,
+    // never flashing "Off" or the My devices error card.
+    await waitFor(() => expect(screen.queryByText(zh.devices.reach.held.signInFinishing)).toBeNull());
+    expect(screen.getByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.mine)).toBeNull();
+    expect(screen.queryByText(zh.devices.list.unknown)).toBeNull();
+  });
 });

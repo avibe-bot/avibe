@@ -18,6 +18,8 @@ from config.v2_config import (
 from storage import project_access_service, projects_service
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
+from tests.test_remote_system_credentials import PROOF, paired, publish, seal  # noqa: F401
+from tests.test_system_secrets import custody  # noqa: F401
 from vibe import project_access_sync
 
 
@@ -100,13 +102,23 @@ def test_project_index_descriptors_exclude_local_content(tmp_path) -> None:
     assert "folder_path" not in serialized
 
 
-def test_sync_publishes_applies_and_acks_exact_revision(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize('renewed', [False, True])
+def test_sync_publishes_applies_and_acks_exact_revision(monkeypatch, tmp_path, paired, renewed) -> None:
+    from tests.test_instance_proof import filing_names
+
+    config = _config()
+    if renewed:
+        seal(paired)
+        config = publish()
     engine, project = _create_project(tmp_path)
     calls: list[tuple[str, str, dict | None]] = []
 
     def request(method, url, **kwargs):
         calls.append((method, url, kwargs.get("json")))
-        assert kwargs["headers"]["X-Vibe-Device-Secret"] == "device-secret"
+        if renewed:
+            wire = repr((url, kwargs))
+            assert not any(name in wire for name in filing_names(config)) and wire.count(PROOF) == 1
+        assert kwargs["headers"]["X-Vibe-Device-Secret"] == (PROOF if renewed else "device-secret")
         assert kwargs["allow_redirects"] is False
         if url.endswith("/project-index"):
             return _Response({"poll_after_seconds": 30, "projects": []})
@@ -133,7 +145,7 @@ def test_sync_publishes_applies_and_acks_exact_revision(monkeypatch, tmp_path) -
         return _Response({"project": {}})
 
     monkeypatch.setattr(project_access_sync._SESSION, "request", request)
-    result = project_access_sync.sync_project_access_once(_config())
+    result = project_access_sync.sync_project_access_once(config)
 
     assert result == {
         "ok": True,
@@ -146,9 +158,11 @@ def test_sync_publishes_applies_and_acks_exact_revision(monkeypatch, tmp_path) -
         "ack_errors": 0,
         "poll_after_seconds": 45,
     }
+    assert [method for method, _, _ in calls] == ['PUT', 'GET', 'POST']
+    base = 'https://avibe.bot/api/v1/instances/inst_1234' if renewed else 'https://control.example/api/v1/instances/inst_123'
     assert calls[-1] == (
         "POST",
-        f"https://control.example/api/v1/instances/inst_123/project-access-acks",
+        f"{base}/project-access-acks",
         {"project_id": project["id"], "revision": 2, "outcome": "applied"},
     )
     with engine.connect() as conn:

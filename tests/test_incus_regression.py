@@ -359,6 +359,7 @@ def test_cloud_init_configures_systemd_service_without_source_code() -> None:
     assert "EnvironmentFile=-/etc/avibe-regression.env" in data
     assert "ExecStart=/opt/avibe/venv/bin/python scripts/incus_regression_supervisor.py" in data
     assert "Delegate=yes" in data
+    assert "TasksMax=infinity" in data
     assert "MemoryAccounting=yes" in data
     assert "KillMode=process" in data
     assert "/opt/avibe/source" in data

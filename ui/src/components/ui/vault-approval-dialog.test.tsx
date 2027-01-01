@@ -24,6 +24,7 @@ vi.mock('@/lib/vaultBrowserHandoff', () => ({
 }));
 vi.mock('./vault-approval-card', () => ({
   DetailRow: ({ label, children }: { label: string; children: React.ReactNode }) => <div>{label}{children}</div>,
+  VaultRequestEnded: () => <div data-testid="ended" />,
   VaultApprovalCard: ({ request }: { request: VaultRequest }) => <div data-testid="card">{`card:${request.id}:${request.secret_name}`}</div>,
 }));
 
@@ -72,6 +73,13 @@ it('decides the browser hand-off from the full request, after the read', async (
   expect(screen.queryByTestId('card')).toBeNull();
   fireEvent.click(button);
   expect(shell.opened).toEqual([{ kind: 'request', requestId: 'vrq_btc' }]);
+});
+
+it('offers no browser hand-off for a request that has ended', () => {
+  shell.desktop = true;
+  render(<I18nextProvider i18n={i18n}><VaultApprovalDialog request={full()} ended onResolved={vi.fn()} onClose={vi.fn()} /></I18nextProvider>, { wrapper: MemoryRouter });
+  expect(screen.getByTestId('ended')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: new RegExp(en.vaults.requests.reviewInBrowser) })).toBeNull();
 });
 
 it('explains a confirmed PRF failure in the browser handoff', async () => {
