@@ -131,6 +131,7 @@ class SubscriptionRecovery:
     access_token_expires_at: datetime | None
     renewed_at: datetime | None
     inference_at: datetime | None
+    renewal_trouble: str | None = None  # The engine's own short code for the log, never provider text.
 
 
 class EngineHealth(str, Enum):

@@ -19,6 +19,7 @@ import { DeferredMentionEditor } from './components/workbench/deferredMentionEdi
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
+import { LazyRestorePointsPanel } from './components/workbench/LazyRestorePointsPanel';
 import { LazyAgentRoutePickerMenu } from './components/workbench/lazyAgentRoutePickerMenu';
 import { LazySettingsOverlayDialog } from './components/settings/SettingsOverlayRouteSurface';
 import { LazyComposerHoldActiveCard, LazyComposerHoldActiveSurface } from './components/voice/ComposerHold';
@@ -229,6 +230,7 @@ const PREFETCH_ORDER = [
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
   DeferredMarkdown,
+  LazyRestorePointsPanel,
   InboxPage,
   ProjectsPage,
   IntelligencePage,

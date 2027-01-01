@@ -43,7 +43,8 @@ import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } f
 import { isUnshownInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
-import { RestorePointsPanel } from './RestorePointsPanel';
+import { LazyDialog } from '../ui/lazy-dialog';
+import { LazyRestorePointsPanel } from './LazyRestorePointsPanel';
 import { RestorePointReturnToast } from './RestorePointReturnConfirm';
 import {
   onRestorePointsSettingChanged,
@@ -6981,16 +6982,18 @@ export const ChatPage: React.FC = () => {
       )}
       </div>
       {restorePointsOpen && (
-        <RestorePointsPanel
-          variant={isDesktop ? 'desktop' : 'phone'}
-          sessionId={session.id}
-          sessionTitle={restorePointsTitle}
-          isBot={isBotTarget}
-          running={working}
-          returnAvailable={restorePointsStatus.return_available}
-          onClose={closeRestorePoints}
-          onReturned={handleRestorePointReturned}
-        />
+        <LazyDialog onFailed={closeRestorePoints}>
+          <LazyRestorePointsPanel
+            variant={isDesktop ? 'desktop' : 'phone'}
+            sessionId={session.id}
+            sessionTitle={restorePointsTitle}
+            isBot={isBotTarget}
+            running={working}
+            returnAvailable={restorePointsStatus.return_available}
+            onClose={closeRestorePoints}
+            onReturned={handleRestorePointReturned}
+          />
+        </LazyDialog>
       )}
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from io import BytesIO
+
+import pytest
+
 from vibe import tunnel_quality
 
 
@@ -76,6 +80,58 @@ quic_client_closed_connections 2
     assert sample.packet_loss_total == 8
     assert sample.timeout_packet_loss_by_connection == (("0", 3), ("1", 5))
     assert sample.closed_connections_total == 2
+
+
+@pytest.mark.parametrize('status, count', [(200, 4), (503, 0)])
+def test_process_local_metrics_use_registered_count(monkeypatch, status, count):
+    paths = []
+
+    class LocalConnection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port, timeout) == ('127.0.0.1', 17991, 0.5)
+
+        def request(self, method, path):
+            assert method == 'GET'
+            paths.append(path)
+
+        def getresponse(self):
+            ready = paths[-1] == '/ready'
+            reply = BytesIO((f'{{"readyConnections":{count}}}' if ready else 'cloudflared_tunnel_ha_connections 4').encode())
+            reply.status = status if ready else 200
+            return reply
+
+        def close(self):
+            paths.append('closed')
+
+    monkeypatch.setattr(tunnel_quality.http.client, 'HTTPConnection', LocalConnection)
+    sample = tunnel_quality.scrape_metrics('http://127.0.0.1:17991', local=True)
+    assert sample.ready == (status == 200)
+    assert sample.registered_connections == sample.ha_connections == count
+    assert paths == ['/ready', '/metrics', 'closed']
+    with pytest.raises(ValueError, match='invalid_local_metrics_endpoint'):
+        tunnel_quality.scrape_metrics('http://localhost:17991', local=True)
+    assert paths == ['/ready', '/metrics', 'closed']
+
+
+def test_process_local_metrics_refuse_oversize_body(monkeypatch):
+    class LocalConnection:
+        def __init__(self, *_args, **_kwargs):
+            self.path = None
+
+        def request(self, _method, path):
+            self.path = path
+
+        def getresponse(self):
+            reply = BytesIO(b'{"readyConnections":4}' if self.path == '/ready' else b' ' * (1024 * 1024 + 1))
+            reply.status = 200
+            return reply
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(tunnel_quality.http.client, 'HTTPConnection', LocalConnection)
+    with pytest.raises(ValueError, match='invalid_metrics_response'):
+        tunnel_quality.scrape_metrics('http://127.0.0.1:17991', local=True)
 
 
 def test_latency_grade_uses_median_and_worst_active_path() -> None:
