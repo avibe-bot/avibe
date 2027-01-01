@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar, get_args
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar, get_args
 
 import aiohttp
 import config.v2_config as model_hub_config
@@ -296,6 +296,9 @@ _INSTALL_RECOVERY_MAX_DELAY_SECONDS = 4.0
 # The engine answers a credential's model list from memory.
 _ENGINE_MODEL_LISTING_TIMEOUT_SECONDS = 5.0
 
+
+if TYPE_CHECKING:
+    from vibe.model_hub_runtime.lifecycle import NextTry
 
 logger = logging.getLogger(__name__)
 
@@ -2534,9 +2537,18 @@ class CLIProxyEngineAdapter:
             return False  # Its record cannot be read: that is another failure, and the recovery's to mend.
         return value is not None and value["blocked"] in LOCKED
 
+    async def next_engine_try(self) -> NextTry | None:
+        """When an engine that was given up may be tried again without a person's press. None: there is none."""
+        from vibe.model_hub_runtime.journal import JournalError
+
+        try:
+            return await run_owned_in_thread(self.lifecycle.next_try) if self.lifecycle is not None else None
+        except JournalError:
+            return None  # As above: the recovery's to mend.
+
     async def retry_locked_engine(self) -> None:
-        """A person presses Retry. An engine that was given up gets one more try, from whoever needs it next; Avibe does that
-        never by itself, or one that takes the service down would be started for ever."""
+        """An engine that was given up gets one more try, from whoever needs it next. For a person's press, or when its time
+        has come (``next_engine_try``): one that takes the service down would else be started for ever."""
         if await self.engine_locked():  # Asked first: after a start the recovery can wait half a minute for quiet.
             await self.recover_lifecycle()
             async with self._engine_update_lock:

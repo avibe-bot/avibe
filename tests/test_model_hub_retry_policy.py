@@ -6,7 +6,7 @@ import asyncio
 import copy
 import errno
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -32,6 +32,7 @@ from tests.test_model_hub_l3 import (
 )
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
+from vibe.model_hub_runtime.lifecycle import NextTry
 from vibe.model_hub_runtime.state import EngineStateStore
 from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
@@ -982,6 +983,148 @@ def test_a_wait_for_the_first_engine_ends_at_once(tmp_path, at_once, ends):
                 with pytest.raises(ModelHubError, match="engine_down"):
                     await waiting
         assert service.adapter.invocations == [] and len(attempts) <= 2 and seen[-1] is None
+
+    asyncio.run(run())
+
+
+class _GivenUp:
+    """An engine that was given up, as the service meets it. It comes up at the try ``comes_up``."""
+
+    def __init__(self, tmp_path, *, cut_off, comes_up):
+        self.service, self.clock = clock_service(tmp_path, outcomes=[
+            _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01") for _ in range(4)
+        ])
+        self.cut_off, self.comes_up, self.tries, self.starting = cut_off, comes_up, [], False
+        self.due, self.quiet_only, self.withdrawn = self.clock.now().timestamp() + 300, False, False
+        self.began = self.clock.now()
+        adapter = self.service.adapter
+        adapter.next_engine_try, adapter.retry_locked_engine = self.next_engine_try, self.retry_locked_engine
+        adapter.ensure_installed, adapter.start = self.ensure_installed, AsyncMock()
+        self.service._engine_was_ready = True
+        self.service.recovery.sleep = self.sleep
+
+    async def sleep(self, seconds):
+        self.clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    @property
+    def up(self):
+        return len(self.tries) >= self.comes_up
+
+    async def next_engine_try(self):
+        return None if self.up or self.withdrawn else NextTry(self.due, self.cut_off, self.quiet_only)
+
+    async def retry_locked_engine(self):
+        self.starting = True
+
+    async def ensure_installed(self, **_kwargs):
+        if self.starting:
+            self.starting = False
+            self.tries.append(round((self.clock.now() - self.began).total_seconds()))
+            self.due = self.clock.now().timestamp() + 600
+        if not self.up:
+            raise EngineUnavailableError("models.engine.install_failed", reason="engine_quarantined")
+
+    def ask(self, seen):
+        return asyncio.create_task(self.service.resolve_with_recovery(
+            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
+        ))
+
+
+@pytest.mark.parametrize("cut_off,tries", [(False, [0, 600, 1200]), (True, [300, 900, 1500])])
+def test_messages_wait_for_an_engine_that_does_not_start_and_go_by_themselves(tmp_path, at_once, cut_off, tries):
+    """A message brings a try forward, but never one that could take Avibe down with it."""
+
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=cut_off, comes_up=3)
+        first, second = [], []
+        for resolved in await asyncio.wait_for(asyncio.gather(engine.ask(first), engine.ask(second)), 20):
+            assert resolved.source_id == "src_recovery01"
+        assert engine.tries == tries and len(engine.service.adapter.invocations) == 2
+        assert engine.service._engine_waiters == 0 and engine.service.recovery.annotations(engine.service.store.load()) == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cut_off", [False, True])
+def test_what_a_waiting_message_says_and_what_the_next_one_brings(tmp_path, at_once, cut_off):
+    async def run():
+        engine, night = _GivenUp(tmp_path, cut_off=cut_off, comes_up=2 if not cut_off else 1), asyncio.Event()
+
+        async def sleep(_seconds):
+            await night.wait()
+
+        engine.service.recovery.sleep = sleep
+        seen = []
+        first = engine.ask(seen)
+        async with timeout(5):
+            while not seen:
+                await asyncio.sleep(0.01)
+        due = datetime.fromtimestamp(engine.due, timezone.utc).isoformat()
+        assert (seen[0]["reason"], seen[0]["next_eligible_at"], seen[0]["source_id"]) == ("engine_does_not_start", due, None)
+        begun = list(engine.tries)
+        assert begun == ([] if cut_off else [0])
+        soon = engine.ask([])
+        await asyncio.sleep(0.05)
+        assert engine.tries == begun  # However many come within a minute.
+        engine.clock.advance(61)
+        late = engine.ask([])
+        await asyncio.sleep(0.05)
+        assert engine.tries == ([] if cut_off else [0, 61])
+        if cut_off:
+            engine.comes_up = 0  # He pressed Retry in Settings.
+            night.set()
+        await asyncio.wait_for(asyncio.gather(first, soon, late), 5)
+        assert seen[-1] is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ends", ["he stops it", "the Model Hub is switched off", "Avibe stops", "the engine is taken back"])
+def test_nobody_waits_and_no_engine_is_tried(tmp_path, at_once, ends):
+    async def run():
+        engine, night = _GivenUp(tmp_path, cut_off=True, comes_up=9), asyncio.Event()
+
+        async def sleep(seconds):
+            await night.wait()
+            engine.clock.advance(seconds)
+
+        engine.service.recovery.sleep = sleep
+        seen = []
+        waiting = engine.ask(seen)
+        async with timeout(5):
+            while not seen:
+                await asyncio.sleep(0.01)
+            if ends == "he stops it":
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+            else:
+                if ends == "Avibe stops":
+                    engine.service.adapter.stop = AsyncMock()
+                    await engine.service.stop()
+                elif ends == "the engine is taken back":
+                    engine.withdrawn = True
+                else:
+                    engine.service.store.load().enabled = False
+                engine.service.recovery.notify()
+                with pytest.raises(ModelHubError):
+                    await waiting
+            night.set()
+            while (task := engine.service._engine_again_task) is not None and not task.done():
+                await asyncio.sleep(0.01)
+        assert engine.tries == [] and seen[-1] is None
+
+    asyncio.run(run())
+
+
+def test_an_engine_that_always_took_avibe_down_waits_for_a_quiet_moment(tmp_path, at_once):
+    async def run():
+        engine = _GivenUp(tmp_path, cut_off=True, comes_up=1)
+        engine.quiet_only, quiet_at = True, engine.began + timedelta(hours=2)
+        engine.service.only_waits_for_the_engine = lambda: engine.clock.now() >= quiet_at
+        assert (await asyncio.wait_for(engine.ask([]), 20)).source_id == "src_recovery01"
+        assert engine.tries == [7200]
 
     asyncio.run(run())
 

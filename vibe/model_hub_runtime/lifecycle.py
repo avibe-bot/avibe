@@ -1113,9 +1113,9 @@ class EngineLifecycle:
         """Explicit owner retry, never fresh-start or selection authority."""
         def clear(*keys):
             for key in keys:
-                given_up = value["quarantine"].pop(key, None) is not None and value["blocked"] in LOCKED
+                failed = value["quarantine"].pop(key, None) is not None or key in value["interrupted"]
                 value["interrupted"].pop(key, None)
-                if given_up:
+                if failed and value["blocked"] in LOCKED:
                     value["interrupted"][key] = 1  # It gets one try: cut off again, it is given up again.
 
         with self.mutation():
