@@ -375,6 +375,11 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await typeAndSend(page, 'P2_A_TURN1_BUSY 伙伴正在忙的第一句');
       await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_A_TURN1_BUSY' }).first()).toBeVisible({ timeout: 15_000 });
+      // The server has the first one BEFORE the second is put there: seen on the page is not yet sent (rc6, rc7 WebKit).
+      await expect.poll(async () => {
+        const r = await page.request.get(`${ready.base_url}/api/sessions/ses_main/messages?limit=20`);
+        return r.ok() && JSON.stringify(await r.json()).includes('P2_A_TURN1_BUSY');
+      }, { timeout: 20_000, message: 'a: the server must have P2_A_TURN1_BUSY' }).toBe(true);
       // Seed a genuine state='reserved' user delivery while Turn 1 holds ses_main busy (120s), then reload chat so the waiting bubble renders from GET /queue!
       await ctrlPost(ready.control_url, '/__control/seed-reserved-waiting', {
         session_id: 'ses_main',
@@ -383,6 +388,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 });
       const waitingRow = page.locator('main [data-message-id]').filter({ hasText: 'P2_A_WAITING_BUBBLE' }).first();
       await expect(waitingRow, 'Waiting user message bubble must stand in partner chat').toBeVisible({ timeout: 15_000 });
+      const order = await page.locator('main [data-message-id]').evaluateAll((rows) => rows.map((r) => r.textContent ?? '').filter((x) => /P2_A_(TURN1|WAITING)/.test(x)).map((x) => (x.includes('TURN1') ? 1 : 2)));
+      steps.order = order;
+      expect(order, 'a: what he sent first stands first').toEqual([1, 2]);
 
       // a2: Prove via GET /api/sessions/ses_main/queue BEFORE hover/tap that this exact row is waiting (reserved or next_turn)!
       const checkWaitingInQueue = async () => {
