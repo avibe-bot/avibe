@@ -4,11 +4,14 @@ export function fixtureTab(tab: chrome.tabs.Tab | undefined, origin: string): Ta
   return browserTab(tab, origin);
 }
 
+// Chrome shows us the address of its own store after a click on the icon, but lets no extension read a page there.
+const unreadableHosts = new Set(['chromewebstore.google.com', 'chrome.google.com']);
+
 export function browserTab(tab: chrome.tabs.Tab | undefined, requiredOrigin?: string, accountHost?: string): Tab | undefined {
   if (tab?.id === undefined || !tab.url || tab.pendingUrl) return;
   const url = URL.parse(tab.url);
   if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password ||
-      (requiredOrigin && url.origin !== requiredOrigin) || url.hostname === accountHost) return;
+      (requiredOrigin && url.origin !== requiredOrigin) || url.hostname === accountHost || unreadableHosts.has(url.hostname)) return;
   return { id: tab.id, title: tab.title || url.hostname, url: url.href };
 }
 

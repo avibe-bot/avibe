@@ -83,5 +83,7 @@ describe('browser release trust and permissions', () => {
     expect(browserTab(tab, undefined, 'avibe.bot')).toBeUndefined();
     expect(browserTab({ ...tab, url: 'https://avibe.bot:444/account' }, undefined, 'avibe.bot')).toBeUndefined();
     expect(browserTab({ ...tab, url: 'chrome://extensions/' }, undefined, 'avibe.bot')).toBeUndefined();
+    expect(browserTab({ ...tab, url: 'https://chromewebstore.google.com/detail/avibe' }, undefined, 'avibe.bot')).toBeUndefined();
+    expect(browserTab({ ...tab, url: 'https://chrome.google.com/webstore/category/extensions' }, undefined, 'avibe.bot')).toBeUndefined();
   });
 });
