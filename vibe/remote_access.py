@@ -2199,11 +2199,13 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             )
         except BackendRequestError as exc:
             # Only the credential verifier's exact status/code pairs are decisions.
-            # A timeout, proxy refusal or policy outage neither renews nor revokes.
+            # A refusal of the previous proof must not close the current direct path.
+            from vibe.account_session_revoke import credential_scope
             definitive = {401: 'invalid_device_secret', 403: 'instance_credential_mismatch',
                           404: 'instance_not_found', 409: 'instance_inactive'}
             if (runtime_status_ticket is not None and exc.status in definitive
-                    and exc.payload.get('error') == definitive[exc.status]):
+                    and exc.payload.get('error') == definitive[exc.status]
+                    and credential_scope(cloud) == credential_scope(V2Config.read_network(recover=False))):
                 direct_lifecycle.accept_runtime_status_response(runtime_status_ticket, {'direct_access_allowed': False})
             raise
         _clear_availability_cooldown(source="runtime_status")

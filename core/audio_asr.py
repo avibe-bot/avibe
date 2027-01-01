@@ -169,8 +169,33 @@ class AudioAsrService:
         # service and the config projections that gate the ASR controls can
         # never disagree about whether the pairing is usable.
         cloud = getattr(getattr(self.config, "remote_access", None), "vibe_cloud", None)
+        if cloud is None or not cloud.is_runtime_paired():
+            return None
+        # Device calls need not dispatch a chat, so the controller can still hold
+        # the previous envelope. Read the proof here, without replacing its config
+        # or redirecting an admitted utterance to a different pairing.
+        try:
+            live = V2Config.read_network(recover=False).remote_access.vibe_cloud
+        except FileNotFoundError:
+            if cloud.has_sealed_credentials():
+                return None
+            live = cloud  # Standalone, in-memory plaintext configuration.
+        except (OSError, ValueError):
+            return None
+        if cloud.has_sealed_credentials() or live.has_sealed_credentials():
+            if not live.is_runtime_paired() or (cloud.backend_url, cloud.instance_id) != (live.backend_url, live.instance_id):
+                return None
+            # A matching immutable session survives collection of the old proof.
+            same_session = (live.session_secret_ref and live.session_secret_ref == cloud.session_secret_ref
+                            and live.session_secret_generation
+                            and live.session_secret_generation == cloud.session_secret_generation)
+            if not same_session:
+                previous = cloud.runtime_credentials()
+                if not previous or previous != live.runtime_credentials():
+                    return None
+            cloud = live
         from vibe.system_secrets import request_credentials
-        credentials = request_credentials(cloud) if cloud is not None else None
+        credentials = request_credentials(cloud)
         if credentials is None:
             return None
         base_url, instance_id, device_secret = credentials

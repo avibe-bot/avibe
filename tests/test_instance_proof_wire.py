@@ -110,6 +110,28 @@ def test_prepared_requests(renewed, monkeypatch, path, send):
     check_wire(renewed, head.encode() + b'\r\n\r\n' + (request.body or b''), field='status' if path == '/runtime-status' else None)
 
 
+def test_a_late_heartbeat_refusal_does_not_withdraw_direct_access(paired, monkeypatch):
+    from vibe import direct_lifecycle
+
+    original = seal(paired)
+    sent, decisions = [], []
+
+    def reject(url, payload, **kwargs):
+        sent.append(payload['instance_secret'])
+        if len(sent) == 1:
+            publish()
+        raise remote.BackendRequestError(401, {'error': 'invalid_device_secret'})
+
+    monkeypatch.setattr(remote, '_json_request', reject)
+    monkeypatch.setattr(remote, 'runtime_status_payload', lambda *a, **kw: {'direct_paths_enabled': True})
+    monkeypatch.setattr(direct_lifecycle, 'runtime_status_request', lambda config: 'ticket')
+    monkeypatch.setattr(direct_lifecycle, 'accept_runtime_status_response', lambda _, result: decisions.append(result))
+    assert not remote.report_runtime_status(original)['ok']
+    assert sent == [NAME] and not decisions
+    assert not remote.report_runtime_status(V2Config.load())['ok']
+    assert sent == [NAME, PROOF] and decisions == [{'direct_access_allowed': False}]
+
+
 def test_hostname_identity_survives_a_new_proof_but_credential_denial_does_not(paired, monkeypatch):
     def refuse(*args, **kwargs):
         raise remote.BackendRequestError(401, {'error': 'invalid_device_secret'})
@@ -273,29 +295,51 @@ def test_a_failed_proof_recheck_cannot_lose_a_committed_submission(paired, monke
 
 
 @pytest.mark.asyncio
-async def test_audio_requests(renewed, tmp_path):
+@pytest.mark.parametrize('published', ['before', 'during', 'collected', 'from_plaintext'])
+async def test_audio_requests(paired, tmp_path, published):
     import aiohttp
     from aiohttp import web
     from core.audio_asr import AudioAsrService
-    from core.handlers.device_voice import cloud_audio, VoiceUpstreamFailure
+    from core.handlers.device_session import DeviceSessions
+    from core.handlers.device_voice import handle_device_voice, VoiceUpstreamFailure
     from core.handlers.device_realtime import RealtimeSession
     from tests.test_device_voice import audio, site
+    from vibe import system_secrets as system
 
     captured = []
 
     async def receive(request):
         head = b'\r\n'.join([request.raw_path.encode(), *(k + b': ' + v for k, v in request.raw_headers)])
         captured.append(head + b'\r\n\r\n' + await request.read())
+        if request.path == '/v1/audio/speech':
+            return web.Response(body=audio(), content_type='audio/wav')
         return web.Response(status=503)
 
     app = web.Application()
     app.router.add_route('*', '/{path:.*}', receive)
     runner, port = await site(app)
-    renewed.remote_access.vibe_cloud.backend_url = f'http://127.0.0.1:{port}'
-    renewed.audio_asr.enabled = True
-    asr = AudioAsrService(renewed)
-    realtime = RealtimeSession(renewed, 'fixture')
+    paired.remote_access.vibe_cloud.backend_url = f'http://127.0.0.1:{port}'
+    paired.audio_asr.enabled = True
+    paired.save()
+    config = paired if published == 'from_plaintext' else seal(paired)
+    if published == 'before':
+        config = publish()
+    controller = SimpleNamespace(config=config)
+    controller.device_sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=lambda peer: object()), None)
+    asr = AudioAsrService(controller.config)
+    realtime = RealtimeSession(controller.config, 'fixture')
+    speech = SimpleNamespace(expired=False, caller_env={}, arguments={'action': 'speech', 'text': 'Fixed.'})
     try:
+        if published != 'before':
+            assert (await asr.runtime_config()).device_secret == NAME
+            if published == 'from_plaintext':
+                seal(paired)
+            publish()
+            if published == 'collected':
+                system.SystemSecretStore().gc_unreferenced_envelopes(grace_seconds=0)
+                system.invalidate_remote_access_cache()
+        result = await handle_device_voice(controller, speech, peer=object())
+        assert result['payload']['ok'] and controller.config is config
         wav = tmp_path / 'fixture.wav'
         wav.write_bytes(audio())
         attachment = SimpleNamespace(local_path=str(wav), name=wav.name, mimetype='audio/wav')
@@ -306,13 +350,34 @@ async def test_audio_requests(renewed, tmp_path):
             await asr.transcribe_voice_segment(None, dictation_id='test', sequence=0, overlap_ms=0,
                 final=True, finalize_only=True, receipts=[], before='', after='')
         with pytest.raises(VoiceUpstreamFailure):
-            await cloud_audio(renewed, 'speech', 'Fixed.')
-        with pytest.raises(VoiceUpstreamFailure):
             await realtime._connect()
     finally:
         await realtime.close()
         await runner.cleanup()
-    assert [raw.splitlines()[0] for raw in captured] == [b'/v1/audio/transcriptions', b'/v1/voice/dictations',
-                                                       b'/v1/audio/speech', b'/v1/voice/conversations']
+    assert [raw.splitlines()[0] for raw in captured] == [b'/v1/audio/speech', b'/v1/audio/transcriptions',
+                                                       b'/v1/voice/dictations', b'/v1/voice/conversations']
+    live = V2Config.load()
     for raw in captured:
-        check_wire(renewed, raw)
+        check_wire(live, raw)
+
+
+@pytest.mark.parametrize('change', ['damaged', 'disabled', 'rebound', 'redirected'])
+def test_voice_never_falls_back_or_changes_the_target(paired, change):
+    from core.audio_asr import AudioAsrService
+
+    original = seal(paired)
+    service = AudioAsrService(original)
+    assert service._runtime_config().device_secret == NAME
+    if change == 'damaged':
+        publish('{')
+    else:
+        live = publish()
+        cloud = live.remote_access.vibe_cloud
+        if change == 'disabled':
+            cloud.enabled = False
+        elif change == 'redirected':
+            cloud.backend_url = 'https://other.invalid'
+        else:
+            cloud.instance_id = 'another-instance'
+        live.save()
+    assert service._runtime_config() is None
