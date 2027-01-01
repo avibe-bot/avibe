@@ -15,10 +15,11 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import quote, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -215,6 +216,17 @@ async def wait_before_update() -> None:
     end = time.monotonic() + 600
     while time.monotonic() < end and await asyncio.to_thread(_before_token):
         await asyncio.sleep(min(5, max(0, end - time.monotonic())))
+
+
+def _awake_time():
+    if sys.platform != 'win32':
+        return time.monotonic()
+    # Unlike the Windows performance counter, this excludes sleep and hibernation.
+    import ctypes
+    ticks = ctypes.c_ulonglong()
+    if not ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+        raise _Retry
+    return ticks.value / 10_000_000
 
 
 def _confirmed():
@@ -714,6 +726,8 @@ class Monitor:
         self.wake = threading.Event()
         self.worker = None
         self.epoch = self.down = self.binding = None
+        self.outage = None
+        self.question_due = 0
         self.attempt = self.due = self.last_tick = 0
         self.awake_from = None
         self.first = True
@@ -733,6 +747,7 @@ class Monitor:
     def _observe(self, config, active, sample):
         from vibe.connection_settings import suspend_elapsed
         if not system.REMOTE_ACCESS_SEALING_ENABLED or os.getenv('AVIBE_REMOTE_RENEWAL', '').lower() == 'off':
+            self.outage = None
             return
         now = suspend_elapsed()
         binding = config.remote_access.vibe_cloud.instance_secret_generation if config else None
@@ -744,14 +759,62 @@ class Monitor:
         if binding != self.binding:
             self.binding = binding
             self.due = 0
+            self.outage = None
             self.wake.set()
         self.down = active if sample and sample.registered_connections == 0 else None
-        if not config or not _sealed(config) or (self.worker and self.worker.is_alive()) or time.monotonic() < self.due:
+        if not config or not _sealed(config):
+            self.outage = None
             return
+        target, args = self._run, ()
         if not (sample and sample.ready) and not _path().is_file():
+            # Only observed zero registrations count. Never infer an outage from missing metrics.
+            if not self.down:
+                self.outage = None
+                return
+            try:
+                request = _request()
+            except OSError:
+                self.outage = None
+                return
+            awake = _awake_time()
+            if not self.outage or self.outage[0] != request:
+                self.outage = request, awake
+            if awake - self.outage[1] < 180 or awake < self.question_due:
+                return
+            target, args = self._question, (config, self.outage)
+        else:
+            self.outage = None
+            if time.monotonic() < self.due:
+                return
+        if self.worker and self.worker.is_alive():
             return
-        self.worker = threading.Thread(target=self._run, name='tunnel-renewal', daemon=True)
+        self.worker = threading.Thread(target=target, args=args, name='tunnel-renewal', daemon=True)
         self.worker.start()
+
+    def _question(self, config, outage):
+        """A fresh done cannot start or complete an operation. Only a different operation is evidence."""
+        from vibe import remote_access as remote
+
+        def check(_end=None, *, record=False):
+            with _admit(config, epoch, None, outage[0]):
+                active = remote._state_connector('active')
+                if (self.stop.is_set() or self.outage != outage or os.path.lexists(_path()) or not _confirmed()
+                        or os.getenv('AVIBE_REMOTE_RENEWAL', '').lower() == 'off' or not active or _serving(active)):
+                    raise _Retry
+                if record:
+                    _write({'epoch': epoch, 'started_at': time.time()},
+                           {'name': 'refused', 'reason': 'renewed_elsewhere'}, terminal=True)
+
+        try:
+            epoch = pairing_epoch(config)
+            check()
+            self.question_due = _awake_time() + _HOUR
+            answer, _ = _bounded(_CALL_SECONDS, lambda end: _exchange(
+                config, secrets.token_urlsafe(32), str(uuid4()), end, check))
+            if answer == 'renewed_elsewhere':
+                check(record=True)
+        except Exception:
+            pass  # No retry worker, operation or local verdict on uncertainty.
 
     def _run(self):
         global _grace
@@ -766,6 +829,8 @@ class Monitor:
                     self.epoch, self.due, self.attempt, self.first = epoch, 0, 0, True
                     self.awake_from = None
                 doc = _read(epoch)
+                if not doc and self.down:
+                    return  # A serving line went down between attempts. Let the monitor time the outage.
                 if _step(doc, config) in ('renewed', 'refused'):
                     self.due = time.monotonic() + _DAY
                     return
