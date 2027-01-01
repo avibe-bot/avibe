@@ -21,7 +21,16 @@ export {
   finalizeVoiceDictation,
   VoiceTranscriptionQueue,
 } from './voiceTranscription';
-export { VoiceRealtimeSession } from './voiceRealtime';
+export { VoiceRealtimeSession, VOICE_STANDBY_ACK_TIMEOUT_MS } from './voiceRealtime';
+export {
+  closeVoiceRealtimeStandby,
+  noteVoiceSessionActive,
+  noteVoiceSessionEnded,
+  noteVoiceUsed,
+  retainVoiceRealtimeStandbySurface,
+  takeVoiceRealtimeStandbySocket,
+  warmVoiceRealtimeStandby,
+} from './voiceRealtimeStandby';
 export { VoiceCaptureTrace } from './voiceCaptureTrace';
 export { VoiceTakeKeeper } from './voiceTakeKeeper';
 export { createVoiceActivity, reportVoiceSilenceGate } from './voiceActivity';
