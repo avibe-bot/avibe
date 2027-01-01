@@ -128,6 +128,13 @@ def test_profile_contract_and_ui_7844_ordering():
     assert ":443" not in profile_std
     assert ":53" not in profile_std
     assert ":853" not in profile_std
+    # RA-TQ-029: a pinned outbound HTTP/2 dial binds its source to port 0.
+    # This is a byte contract; the OS must separately prove the port semantics.
+    assert [line for line in profile_std.splitlines() if '(local tcp ' in line] == [
+        '(allow network-bind (local tcp "*:0"))',
+        '(allow network-bind (local tcp "localhost:51234"))',
+        '(allow network-inbound (local tcp "localhost:51234"))',
+    ]
     assert '(allow network-outbound (literal "/private/var/run/mDNSResponder"))' in profile_std
 
     # Verify last-match-wins ordering including UI on 7844 (loopback TCP allowed, UDP remains denied).

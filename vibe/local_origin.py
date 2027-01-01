@@ -8,6 +8,7 @@ import errno
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -161,6 +162,21 @@ def _unread(sock) -> int:
     return int.from_bytes(fcntl.ioctl(sock.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
 
 
+def _mac_start(receipt):
+    # Only a canonical Darwin process_start_token can supersede the older
+    # wall-clock hint. Other platforms and damaged records keep that hint.
+    if sys.platform != 'darwin' or not isinstance(receipt, dict):
+        return None
+    token = receipt.get('start')
+    if not isinstance(token, str):
+        return None
+    try:
+        start = float(token)
+    except ValueError:
+        return None
+    return start if math.isfinite(start) and start > 0 and repr(start) == token else None
+
+
 def _generation(errors, *, settings=True):
     try:
         state = json.loads(remote_access._state_path().read_bytes())
@@ -192,11 +208,11 @@ def _generation(errors, *, settings=True):
         if type(pid) is int and pid > 0:
             times, stamp, tokens = hints.get(pid, ((), None, ()))
             started = record.get('started_at')
-            if type(started) in (int, float):
+            token = _mac_start(record.get('network_policy'))
+            if token is not None:
+                tokens += (token,)
+            elif type(started) in (int, float):
                 times += (started,)
-            receipt = record.get('network_policy')
-            if isinstance(receipt, dict) and isinstance(receipt.get('start'), str) and receipt['start']:
-                tokens += (receipt['start'],)
             hints[pid] = (times, stamp, tokens)
     try:
         configured = V2Config.read_network(recover=False).remote_access.vibe_cloud.cloudflared_path if settings else None
@@ -411,11 +427,11 @@ class _Connectors:
                 process = _process(pid)
                 if process in self._retired:
                     continue
-                # An in-place exec keeps the same lifetime. A scan may still see
-                # the interpreter, even with different clocks in the two readers.
-                recorded = any(abs(process.create_time() - started) <= 2 for started in starts)
-                if not recorded and tokens:
-                    recorded = remote_access.runtime.process_start_token(pid) in tokens
+                # On macOS _process already checked the same raw birth time
+                # as process_start_token. Don't reopen the PID across exec.
+                recorded = (bool(tokens) and process._ident[1] in tokens) or any(
+                    abs(process.create_time() - started) <= 2 for started in starts
+                )
                 if recorded or binaries.matches(os.path.normcase(process._proc.exe())):
                     self._known.add(process)
             except psutil.NoSuchProcess:

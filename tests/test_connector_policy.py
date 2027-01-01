@@ -458,6 +458,7 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
     seen = []
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
     monkeypatch.setattr(origin, '_process', lambda pid: serving.live[pid])
+    monkeypatch.setattr(origin, 'sys', SimpleNamespace(platform='darwin'))
     monkeypatch.setattr(origin.psutil, 'pids', lambda: [])
     monkeypatch.setattr(origin, '_connected', lambda sock: True)
     monkeypatch.setattr(origin, '_unread', lambda sock: 0)
@@ -469,6 +470,7 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
         def __init__(self, pid):
             self.__dict__.update(vars(serving.live[pid]))
             self.pid = pid
+            self._ident = (pid, float(pid))
 
         def create_time(self):
             return 1.0  # Outside the two-second window in another process's clock.
@@ -482,9 +484,13 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
         original = process._proc.exe
         process._proc.exe = lambda: sys.executable
         process.net_connections = lambda kind: []
-        table._refresh()
-        assert scanned.wait(2)
-        seen.append(table.local(None, client, server))
+        # This Process already captured the kernel identity. Reopening the PID
+        # during exec can fail even though its lifetime is known.
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, 'process_start_token', lambda pid: None)
+            table._refresh()
+            assert scanned.wait(2)
+            seen.append(table.local(None, client, server))
         process._proc.exe = original
         process.net_connections = lambda kind: [SimpleNamespace(laddr=client, raddr=server)]
         seen.append(table.local(None, client, server))
@@ -499,6 +505,7 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
     monkeypatch.setattr(table, '_scan', scan_once)
     serving.live[41] = Process(41)
     serving.live[41].net_connections = lambda kind: []
+    launch.before_exec = lambda pid: setattr(serving.live[pid], 'token', '42.0')
     launch.during_exec = transition
     if candidate:
         remote._start_candidate_connector(serving.config, str(serving.binary), 'http2')
@@ -508,14 +515,151 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
 
     # A different lifetime behind a fresh marker is not the recorded launch.
     replacement = serving.live[42] = Process(42)
-    replacement.token = 'a-new-process'
+    replacement.token = '42.5'
+    replacement._ident = (42, 42.5)
+    slot = 'candidate' if candidate else 'active'
+    replacement.create_time = lambda: remote._state_connector(slot)['started_at']
     replacement._proc = SimpleNamespace(exe=lambda: sys.executable)
     path = remote._candidate_pid_path() if candidate else remote._pid_path()
     path.write_text('42')
-    fresh = origin._Connectors()
-    scanned.clear()
-    scan = fresh._scan
-    monkeypatch.setattr(fresh, '_scan', scan_once)
-    fresh._refresh()
-    assert scanned.wait(2)
-    assert fresh.local(None, client, server) is origin._Origin.LOCAL
+
+    def verdict():
+        nonlocal scan
+        fresh = origin._Connectors()
+        scanned.clear()
+        scan = fresh._scan
+        monkeypatch.setattr(fresh, '_scan', scan_once)
+        fresh._refresh()
+        assert scanned.wait(2)
+        return fresh.local(None, client, server)
+
+    assert verdict() is origin._Origin.LOCAL
+    # A missing or malformed token cannot disprove the older wall-clock evidence.
+    state = remote._read_state()
+    policy = state[slot]['network_policy']
+    for bad in (None, 42, 'broken', 'nan', 'inf', '0.0', '42.50'):
+        if bad is None:
+            policy.pop('start')
+        else:
+            policy['start'] = bad
+        runtime.write_json(remote._state_path(), state)
+        assert verdict() is origin._Origin.CONNECTOR
+
+
+@pytest.mark.parametrize('fault', ['birth', 'image', 'denied', 'final_birth'])
+def test_brief_post_exec_inspection_failure_does_not_discard_the_launch(serving, launch, monkeypatch, fault):
+    def transition(pid):
+        process = serving.live[pid]
+        original = runtime.process_start_token
+        calls = []
+
+        def read_start(number):
+            if number == pid:
+                calls.append(number)
+                if (fault == 'birth' and len(calls) == 1) or (fault == 'final_birth' and len(calls) == 2):
+                    return None
+            return original(number)
+
+        def read_image():
+            process._proc.exe = lambda: str(serving.binary)
+            if fault == 'denied':
+                raise remote.psutil.AccessDenied(pid)
+            if fault == 'image':
+                raise OSError('temporary')
+            return str(serving.binary)
+
+        process._proc.exe = read_image
+        monkeypatch.setattr(runtime, 'process_start_token', read_start)
+
+    launch.during_exec = transition
+    pid, _ = remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
+    assert pid == 42 and launch.admitted == [42] and not launch.reaped
+    assert remote.status(serving.config)['network_policy']['candidate'] == 'applied'
+
+
+@pytest.mark.parametrize('replacement', [None, 'other_pid', 'same_pid', 'other_slot'])
+def test_post_publish_read_failure_withdraws_only_our_own_generation(serving, launch, monkeypatch, replacement):
+    read = remote._read_state
+    initial = read()
+    fault = []
+
+    def fail_once():
+        state = read()
+        if not fault and state.get('candidate'):
+            fault.append(True)
+            if replacement == 'other_pid':
+                state['candidate'] = serving.slot(43, 5153, 'applied')
+                remote._candidate_pid_path().write_text('43')
+            elif replacement == 'same_pid':
+                state['candidate']['network_policy']['start'] = 'new-lifetime'
+                remote._candidate_pid_path().write_text('42')
+            elif replacement == 'other_slot':
+                state['draining'] = serving.slot(44, 5154, 'applied')
+            if replacement:
+                runtime.write_json(remote._state_path(), state)
+            return None
+        return state
+
+    monkeypatch.setattr(remote, '_read_state', fail_once)
+    with pytest.raises(connector_policy.HandoverFailed):
+        remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
+    assert fault and not launch.admitted and launch.reaped == [42]
+    assert read()['active'] == initial['active']
+    if replacement == 'other_pid':
+        assert read()['candidate']['pid'] == 43 and remote._candidate_pid_path().read_text() == '43'
+    elif replacement == 'same_pid':
+        assert read()['candidate']['network_policy']['start'] == 'new-lifetime'
+        assert remote._candidate_pid_path().read_text() == '42'
+    elif replacement == 'other_slot':
+        assert read()['draining']['pid'] == 44 and read()['candidate'] is None
+        assert not remote._candidate_pid_path().exists()
+    else:
+        assert read() == initial and not remote._candidate_pid_path().exists()
+
+
+@pytest.mark.parametrize('stage', ['prior', 'candidate'])
+def test_unreadable_active_record_is_never_replaced_by_a_candidate(serving, launch, monkeypatch, stage):
+    read = remote._read_state
+    initial = read()
+    fault = []
+
+    def fail_once():
+        if not fault and remote._candidate_pid_path().exists() == (stage == 'candidate'):
+            fault.append(True)
+            return None
+        return read()
+
+    monkeypatch.setattr(remote, '_read_state', fail_once)
+    with pytest.raises(connector_policy.HandoverFailed):
+        remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
+    assert fault and not launch.admitted and read() == initial
+    assert not remote._candidate_pid_path().exists() and remote._read_pid() == 41
+
+
+@pytest.mark.parametrize('older', ['applied', 'unprotected', 'legacy', 'reused', 'unmanaged'])
+def test_rollback_cannot_trade_an_applied_launch_for_a_weaker_drain(serving, monkeypatch, older):
+    pending = {'active_pid': 41, 'previous_protocol': 'quic'}
+    state = serving.state
+    drain = serving.slot(42, 5152, 'unprotected' if older == 'unprotected' else 'applied')
+    drain['requested_protocol'] = 'quic'
+    if older in ('legacy', 'unmanaged'):
+        drain.pop('network_policy')
+    if older == 'unmanaged':
+        state['active'].pop('network_policy')
+        state['binary_path'] = '/fixture/other'
+    if older == 'reused':
+        serving.live[42].token = 'newer'
+    state.update(draining=drain, pending_tail_rollback=pending)
+    runtime.write_json(remote._state_path(), state)
+    monkeypatch.setattr(connector_policy, 'platform', 'darwin')
+    monkeypatch.setattr(remote.V2Config, 'load', lambda: serving.config)
+    monkeypatch.setattr(remote, '_RECOVERY_CANCEL_EVENT', threading.Event())
+    monkeypatch.setattr(remote, '_connector_ready_now', lambda pid, url: pid == 42 and url == drain['metrics_url'])
+    drained = []
+    monkeypatch.setattr(remote, '_drain_tracked_connector', drained.append)
+    allow = older in ('applied', 'unmanaged')
+    assert remote._restore_tracked_rollback_connector(pending, drain) is allow
+    assert remote._read_pid() == (42 if allow else 41)
+    assert drained == ([state['active']] if allow else [])
+    if not allow:
+        assert remote._read_state() == state

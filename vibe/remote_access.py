@@ -745,9 +745,23 @@ def _connector_environment(config: V2Config, protocol: str, *, inherit: bool = T
     return environment
 
 
+def _launch_state() -> dict[str, Any] | None:
+    """An unreadable record cannot be replaced or used as a rollback baseline."""
+    state = _read_state()
+    if state is None:
+        try:
+            _state_path().lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass
+        raise connector_policy.HandoverFailed()
+    return state
+
+
 def _spawn_connector(
     config: V2Config, protocol: str, command: list[str], *, candidate: bool = False,
-    publish: Callable[[int, dict[str, Any] | None], None], require_policy: bool = False,
+    publish: Callable[[int, dict[str, Any] | None], dict[str, Any]], require_policy: bool = False,
 ) -> int:
     pid_path = _candidate_pid_path() if candidate else _pid_path()
     stdout = _candidate_cloudflared_stdout_path().name if candidate else 'remote_access_cloudflared_stdout.log'
@@ -755,25 +769,33 @@ def _spawn_connector(
     if connector_policy.managed_macos(config, command[0]):
         # Under the lifecycle lock. Roll back the early slot only after the
         # failed child is known gone, and only if this is still our publication.
-        previous = _read_state()
+        previous = _launch_state()
         published = None
         slot = 'candidate' if candidate else 'active'
 
         def record(pid, policy):
             nonlocal published
-            publish(pid, policy)
-            current = _read_state() or {}
-            entry = current.get(slot) or {}
-            if entry.get('pid') != pid or entry.get('network_policy') != policy:
+            # Keep the writer's exact snapshot even if the first readback fails.
+            published = publish(pid, policy)
+            entry = published[slot]
+            if (entry.get('pid') != pid or entry.get('network_policy') != policy
+                    or (not candidate and published.get('pid') != pid) or _read_state() != published):
                 raise RuntimeError('connector_publication_failed')
-            published = current
 
         def withdraw(pid):
-            if published is not None and _read_state() == published:
-                if previous is None:
-                    _state_path().unlink(missing_ok=True)
-                else:
-                    runtime.write_json(_state_path(), previous)
+            if published is not None:
+                current = _launch_state() or {}
+                if current == published:
+                    if previous is None:
+                        _state_path().unlink(missing_ok=True)
+                    else:
+                        runtime.write_json(_state_path(), previous)
+                elif current.get(slot) == published[slot] and candidate:
+                    # Retain changes outside the failed spare's slot.
+                    current[slot] = (previous or {}).get(slot)
+                    runtime.write_json(_state_path(), current)
+                elif (current.get(slot) or {}).get('pid') == pid:
+                    return  # A later publication can even reuse the PID.
             runtime._forget_pid_record(pid_path, pid)
 
         ui_port = _effective_ui_port(config)
@@ -834,27 +856,25 @@ def _write_state(
     metrics_url: str,
     requested_protocol: str | None = None,
     network_policy: dict[str, Any] | None = None,
-) -> None:
-    signature = _runtime_signature(config, binary)
-    runtime.write_json(
-        _state_path(),
-        {
-            "schema_version": 2,
-            "pid": pid,
-            **signature,
-            "active": _connector_record(
-                pid,
-                metrics_url,
-                stdout_path=_cloudflared_stdout_path(),
-                stderr_path=_cloudflared_stderr_path(),
-                requested_protocol=requested_protocol or _initial_connector_protocol(config),
-                network_policy=network_policy,
-            ),
-            "candidate": None,
-            "draining": None,
-            "pending_tail_rollback": None,
-        },
-    )
+) -> dict[str, Any]:
+    state = {
+        'schema_version': 2,
+        'pid': pid,
+        **_runtime_signature(config, binary),
+        'active': _connector_record(
+            pid,
+            metrics_url,
+            stdout_path=_cloudflared_stdout_path(),
+            stderr_path=_cloudflared_stderr_path(),
+            requested_protocol=requested_protocol or _initial_connector_protocol(config),
+            network_policy=network_policy,
+        ),
+        'candidate': None,
+        'draining': None,
+        'pending_tail_rollback': None,
+    }
+    runtime.write_json(_state_path(), state)
+    return state
 
 
 def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
@@ -1388,13 +1408,14 @@ def _log_stranded_records(kind: str, pid: int | None) -> None:
     logger.error("Tunnel %s records stay after the lifecycle lock stayed busy pid=%s", kind, pid)
 
 
-def _replace_state_connector(name: str, record: dict[str, Any] | None) -> None:
-    state = _read_state() or {}
+def _replace_state_connector(name: str, record: dict[str, Any] | None) -> dict[str, Any]:
+    state = (_launch_state() if record and 'network_policy' in record else _read_state()) or {}
     state["schema_version"] = 2
     state[name] = record
     if name == "active" and record:
         state["pid"] = record.get("pid")
     runtime.write_json(_state_path(), state)
+    return state
 
 
 def _read_text_tail(path: Path, byte_limit: int) -> str | None:
@@ -4229,7 +4250,7 @@ def _start_candidate_connector(
             candidate['tunnel_token_sha256'] = digest
         if pin_attempt:
             candidate['pin_attempt'] = pin_attempt  # replica ownership, not an authorization token
-        _replace_state_connector('candidate', candidate)
+        return _replace_state_connector('candidate', candidate)
 
     candidate_pid = _spawn_connector(
         config, requested_protocol, _connector_command(binary, metrics_url), candidate=True, publish=publish,
@@ -5239,8 +5260,12 @@ def _restore_tracked_rollback_connector(
             or not isinstance(active, dict)
             or active.get("pid") != pending.get("active_pid")
             or not isinstance(current_draining, dict)
-            or current_draining.get("pid") != rollback_pid
+            or current_draining != draining
             or _RECOVERY_CANCEL_EVENT.is_set()
+        ):
+            return False
+        if ('network_policy' in active or 'network_policy_target' in state) and not connector_policy.rollback_allowed(
+            state, _read_pid(), current_draining, _effective_ui_port(V2Config.load()),
         ):
             return False
         state["active"] = current_draining
@@ -5987,7 +6012,7 @@ def _start(
                 nonlocal require_policy
                 # Switching transport after a readiness timeout may not remove confinement.
                 require_policy = policy is not None and policy['state'] == 'applied'
-                _write_state(pid, config, binary, metrics_url, requested_protocol=protocol, network_policy=policy)
+                return _write_state(pid, config, binary, metrics_url, requested_protocol=protocol, network_policy=policy)
 
             pid = _spawn_connector(
                 config, protocol, _connector_command(binary, metrics_url), publish=publish, require_policy=require_policy,

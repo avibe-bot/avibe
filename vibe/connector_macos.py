@@ -78,6 +78,9 @@ PROFILE_TEMPLATE: str = (
     '(allow network-outbound (remote tcp "*:7844") (remote udp "*:7844"))\n'
     '(deny network-outbound (remote tcp "localhost:7844") (remote udp "localhost:7844"))\n'
     '(allow network-outbound (remote tcp "localhost:{ui_port}"))\n'
+    # With an explicit source address, DialEdge binds port zero before connect.
+    # No corresponding TCP listener or destination permission.
+    '(allow network-bind (local tcp "*:0"))\n'
     '(allow network-bind (local tcp "localhost:{metrics_port}"))\n'
     '(allow network-inbound (local tcp "localhost:{metrics_port}"))\n'
     '(allow network-bind (local udp "*:*"))\n'

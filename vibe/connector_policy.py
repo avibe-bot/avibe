@@ -79,6 +79,27 @@ def _receive(fd: int, deadline: float) -> bytes:
         return os.read(fd, 2)
 
 
+def _exec_observed(pid: int, start: str, command: list[str], info: os.stat_result, pid_path: Path) -> bool:
+    """Retry an incomplete read across exec, never a proven change of identity."""
+    def same_lifetime():
+        token = runtime.process_start_token(pid)
+        if token is not None and token != start:
+            raise RuntimeError
+        return token is not None
+
+    try:
+        if not same_lifetime() or not _matches(psutil.Process(pid), command):
+            return False
+        if not os.path.samestat(info, os.stat(command[0])):
+            raise RuntimeError
+        marker = runtime._read_pid_file(pid_path)
+        if marker is not None and marker != pid:
+            raise RuntimeError
+        return marker == pid and same_lifetime()
+    except (psutil.Error, OSError):
+        return False
+
+
 def spawn_macos(
     command: list[str], pid_path: Path, stdout: str, stderr: str, env: dict[str, str], *,
     ui_port: int, require_policy: bool, publish: Callable[[int, dict[str, Any]], None],
@@ -128,14 +149,11 @@ def spawn_macos(
                     raise RuntimeError
                 parent.close()
                 while process.poll() is None and time.monotonic() < deadline:
-                    if runtime.process_start_token(pid) != start:
-                        break
-                    if _matches(psutil.Process(pid), command):
-                        if (not os.path.samestat(info, os.stat(binary)) or runtime.process_start_token(pid) != start
-                                or process.poll() is not None or runtime._read_pid_file(pid_path) != pid):
+                    if _exec_observed(pid, start, command, info, pid_path):
+                        if process.poll() is not None or time.monotonic() >= deadline:
                             break
                         return
-                    time.sleep(0.02)
+                    time.sleep(min(0.02, max(0., deadline - time.monotonic())))
                 raise RuntimeError
 
             return runtime._spawn_owned_process(
@@ -188,6 +206,11 @@ def candidate_requires_policy(state: dict | None, pid: int | None, ui_port: int)
         # Before policy-aware launches neither the request nor the slot had it.
         return 'network_policy_target' in state
     return _observe(active, ui_port) != 'unprotected'
+
+
+def rollback_allowed(state: dict, pid: int | None, draining: dict, ui_port: int) -> bool:
+    """Restoring an old drain cannot bypass the replacement admission rule."""
+    return not candidate_requires_policy(state, pid, ui_port) or _observe(draining, ui_port) == 'applied'
 
 
 def _candidate_pid() -> int | None:
