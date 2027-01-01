@@ -4109,7 +4109,8 @@ class CLIProxyEngineAdapter:
             else:
                 renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
                 if expires or renewed or inferred:
-                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
+                    trouble = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,48}", code) else None
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred, trouble)
         return failures
 
     @engine_operation

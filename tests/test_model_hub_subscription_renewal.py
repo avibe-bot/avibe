@@ -223,6 +223,67 @@ async def _until(predicate):
     await asyncio.wait_for(wait(), 2)
 
 
+@pytest.fixture
+def ended(hub, monkeypatch):
+    """The engine could not renew it, and does not say that the provider has refused it."""
+    import core.handlers.model_hub.service as module
+    from core.handlers.model_hub.quota import SubscriptionQuotaError
+
+    awake = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: awake[0])
+    hub.row.update(requires_sign_in=False, renewal_event=None, renewal_state='ok',
+                   access_token_expires_at=(hub.now - timedelta(minutes=1)).isoformat(),
+                   refresh_error={'code': 'network_error', 'message': 'private diagnostic'})
+    hub.adapter.subscription_quota = AsyncMock(side_effect=SubscriptionQuotaError('auth_expired'))
+
+    async def look(minutes=0):
+        awake[0] += minutes * 60
+        await hub.service.read_sources()
+        return hub.store.load().sources[0].state.status
+
+    hub.look = look
+    return hub
+
+
+async def test_a_sign_in_that_ended_without_a_renewal_shows_it_once_and_comes_back(ended, caplog):
+    """2027-01-01: for eight hours a spare stood as ready, and the one request it was tried for was refused."""
+    assert await ended.look() == 'standby'
+    assert await ended.look(9) == 'standby'
+    ended.adapter.subscription_quota.assert_not_called()
+    assert await ended.look(1) == 'needs_action'
+    source = ended.store.load().sources[0]
+    assert source.state.detail_key == 'models.source.needs_action.oauth_expired' and 'blocked_at' in source.subscription_times
+    assert 'not renewed: network_error' in caplog.text and 'private diagnostic' not in caplog.text
+    assert await ended.look(30) == 'needs_action'
+    ended.adapter.subscription_quota.assert_awaited_once()
+    assert [event['kind'] for event in ended.service.events.list()] == ['needs_action']
+    with pytest.raises(ModelHubError):
+        await ended.service.resolve(**ended.route)
+    ended.adapter.invoke.assert_not_called()
+    ended.row.update(access_token_expires_at=(ended.now + timedelta(hours=8)).isoformat(), refresh_error=None)
+    assert await ended.look() == 'standby'
+    await ended.service.resolve(**ended.route)
+
+
+@pytest.mark.parametrize('reason', ['unavailable', 'rate_limited', 'unsupported', None])
+async def test_an_ended_sign_in_counts_only_when_its_provider_refuses_it(ended, reason):
+    """Offline, or just woken up: the engine renews it as soon as it can."""
+    from core.handlers.model_hub.quota import SubscriptionQuotaError
+
+    ended.adapter.subscription_quota.side_effect = SubscriptionQuotaError(reason) if reason else None
+    for minutes in (0, 11, 12):
+        assert await ended.look(minutes) == 'standby'
+    assert ended.adapter.subscription_quota.await_count == 2
+    ended.row['access_token_expires_at'] = (ended.now + timedelta(hours=8)).isoformat()
+    assert await ended.look() == 'standby'
+    ended.row['access_token_expires_at'] = (ended.now - timedelta(minutes=1)).isoformat()
+    ended.adapter.subscription_quota.side_effect = SubscriptionQuotaError('auth_expired')
+    assert await ended.look() == 'standby'  # The ten minutes begin anew,
+    assert await ended.look(8 * 60) == 'standby'  # and after a sleep.
+    assert await ended.look(9) == 'standby'
+    assert await ended.look(1) == 'needs_action'
+
+
 @pytest.mark.parametrize('status', [401, 403, 429, 503])
 async def test_quota_fault_is_not_renewal_evidence(hub, status):
     """MH-QUOTA-007: even an auth-expired quota report requires independent evidence."""
