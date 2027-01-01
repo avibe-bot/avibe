@@ -12,7 +12,7 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
+import { Check, Clock, CloudOff, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useToast } from '../../context/ToastContext';
@@ -42,10 +42,8 @@ import {
   type VoiceTelemetryOutcome,
 } from '../../lib/voiceTelemetry';
 import type { VoiceRecordingPipeline } from '../../lib/voiceRecording';
-import type {
-  VoiceRealtimeFinal,
-  VoiceRealtimeSession,
-} from '../../lib/voiceRealtime';
+import type { VoiceRealtimeSession } from '../../lib/voiceRealtime';
+import type { VoiceLiveLiveness } from '../../lib/voiceLiveLiveness';
 import {
   appRecordsEveryTake,
   claimVoiceCapture,
@@ -246,6 +244,8 @@ type VoiceRecordingSession = {
   /** A live preview carried words: the take held speech, whatever its levels say. */
   realtimeHeardWords?: boolean;
   realtimeFinalAt?: number;
+  /** Tracks 3 s no-echo weak connection and immediate 0 ms release HTTP fallback. */
+  liveness?: VoiceLiveLiveness;
   /** The conversation this dictation is spoken into, read once when it starts: realtime
    *  recognition, its HTTP fallback, and a retry all send the same. */
   context: Promise<VoiceContext>;
@@ -481,6 +481,22 @@ const formatRecordingDuration = (seconds: number): string => {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
 };
+
+/** Status line shown above the composer during tap-to-dictate / ⌥Z once sent speech goes
+ *  without a live preview echo; never written into the draft. */
+export function VoiceWeakConnectionBanner({ className }: { className?: string }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className={cn('flex items-center gap-1.5 px-2 text-xs text-muted', className)}
+      role="status"
+      data-voice-weak-connection
+    >
+      <CloudOff className="size-3.5 shrink-0" />
+      {t('voice.weakConnection')}
+    </div>
+  );
+}
 
 export interface ComposerProps {
   /** Fired with the trimmed text (+ ready attachments) when the user sends.
@@ -768,6 +784,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [realtimeAnnouncement, setRealtimeAnnouncement] = useState('');
   const [transcribing, setTranscribing] = useState(false);
+  const [voiceWeakConnection, setVoiceWeakConnection] = useState(false);
   const [voiceRetainedSession, setVoiceRetainedSession] = useState<VoiceRecordingSession | null>(null);
   const transcribingRef = useRef(false);
   const recorderRef = useRef<VoiceRecordingPipeline | null>(null);
@@ -929,6 +946,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       } catch {
         /* already stopped */
       }
+      // Stop the weak-connection liveness timer without aborting an active recording:
+      // `recorderRef.current.finish()` above flushes and finalizes the take on navigation.
+      recordingSessionRef.current?.liveness?.stop();
       voiceCaptureClaimRef.current?.release();
       voiceCaptureClaimRef.current = null;
       clearRecordingTimers();
@@ -1358,7 +1378,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
   };
 
-  const finishRealtimeVoiceSession = async (session: VoiceRecordingSession) => {
+  const finishRealtimeVoiceSession = async (
+    session: VoiceRecordingSession,
+    voiceRuntime: Awaited<ReturnType<typeof loadVoiceRuntime>>,
+  ) => {
     const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
       transcribingRef.current = true;
@@ -1366,33 +1389,68 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       setVoiceRetainedSession(session);
     }
     session.status = 'transcribing';
-    session.finalization = (async () => {
-      try {
-        if (session.captureError !== undefined || !session.realtime) {
-          throw session.captureError ?? new Error('realtime_unavailable');
-        }
-        const result: VoiceRealtimeFinal = await session.realtime.finish();
-        if (session.abortController.signal.aborted) return;
-        if (!result.text.trim()) throw new VoiceTranscriptionError('empty');
-        session.realtimeState = 'finalized';
-        session.realtimeFinalAt = Date.now();
-        session.cleanupOutcome = result.cleanup;
-        session.cleanupElapsedMs = session.realtimeFinalAt - (session.stoppedAt ?? session.realtimeFinalAt);
-        session.finalizedSegmentCount = session.segments.filter((segment) => segment.blob).length;
-        session.finalizedFailedSegmentCount = 0;
-        session.transcript = result.text;
-        session.segments = [];
-        session.error = undefined;
-        session.status = 'ready';
-        session.keeper?.transcribed(result.text);
-      } catch (_error) {
-        if (session.abortController.signal.aborted) return;
+    session.finalization = new Promise<void>((resolveFinalization, rejectFinalization) => {
+      if (session.captureError !== undefined || !session.realtime) {
+        if (session.abortController.signal.aborted) { resolveFinalization(); return; }
         session.realtimeState = 'failed';
         activateHttpFallback(session);
         session.status = 'transcribing';
-        await runVoiceFinalization(session);
+        void runVoiceFinalization(session).then(resolveFinalization, rejectFinalization);
+        return;
       }
-    })();
+      voiceRuntime.startRealtimeFinishRace({
+        signal: session.abortController.signal,
+        realtime: session.realtime,
+        segments: session.segments,
+        immediateHedge: session.liveness?.isBehind() ?? false,
+        hedgeDelayMs: voiceRuntime.VOICE_REALTIME_FINISH_HEDGE_MS,
+        finalizeHttp: (clonedSegments, hedgeSignal) => voiceRuntime.finalizeVoiceDictation(clonedSegments, {
+          dictationId: session.dictationId,
+          before: session.insertion.before,
+          after: session.insertion.after,
+        }, {
+          signal: hedgeSignal,
+          context: session.context,
+          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+        }),
+      }, (outcome) => {
+        if (session.abortController.signal.aborted) {
+          deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
+          resolveFinalization();
+          return;
+        }
+        if (outcome.kind === 'ok') {
+          session.realtimeState = outcome.viaRealtime ? 'finalized' : 'failed';
+          session.realtimeFinalAt = Date.now();
+          session.cleanupOutcome = outcome.cleanup;
+          session.cleanupElapsedMs = session.realtimeFinalAt - (session.stoppedAt ?? session.realtimeFinalAt);
+          session.finalizedSegmentCount = session.segments.filter((segment) => segment.blob).length;
+          session.finalizedFailedSegmentCount = 0;
+          session.transcript = outcome.text;
+          session.segments = [];
+          session.error = undefined;
+          session.status = 'ready';
+          session.keeper?.transcribed(outcome.text);
+          resolveFinalization();
+          return;
+        }
+        if (outcome.kind === 'both-failed') {
+          session.realtimeState = 'failed';
+          session.finalizedSegmentCount = session.segments.filter((segment) => segment.blob).length;
+          session.finalizedFailedSegmentCount = session.segments.filter((segment) => segment.error).length;
+          session.transcript = undefined;
+          session.error = outcome.error;
+          session.status = 'failed';
+          session.keeper?.pending();
+          resolveFinalization();
+          return;
+        }
+        session.realtimeState = 'failed';
+        activateHttpFallback(session);
+        session.status = 'transcribing';
+        void runVoiceFinalization(session).then(resolveFinalization, rejectFinalization);
+      });
+    });
     try {
       await session.finalization;
       presentVoiceSessionRef.current(session);
@@ -1427,11 +1485,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   };
 
   const discardVoiceSession = useCallback((session: VoiceRecordingSession) => {
+    session.liveness?.stop();
     session.keeper?.forget();
     session.abortController.abort();
     restoreRealtimePreview(session);
     deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
     setVoiceRetainedSession((current) => (current === session ? null : current));
+    setVoiceWeakConnection(false);
   }, [restoreRealtimePreview]);
 
   const copyReadyVoiceTranscript = useCallback(async (session: VoiceRecordingSession) => {
@@ -1536,6 +1596,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     voiceCaptureClaimRef.current = captureClaim;
     const stopWatchingLock = desktopVoiceLock.onInvalidate(() => {
       const session = startingSession;
+      session?.liveness?.stop();
       session?.abortController.abort();
       session?.captureRetries.abort();
       session?.realtime?.abort();
@@ -1554,7 +1615,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       recordingStartRef.current = false;
       transcribingRef.current = false;
       if (!unmountedRef.current) {
-        setRecording(false); setRecordingStarting(false); setTranscribing(false);
+        setRecording(false); setRecordingStarting(false); setTranscribing(false); setVoiceWeakConnection(false);
         setVoiceRetainedSession((current) => current === session ? null : current);
       }
       stopWatchingLock();
@@ -1612,29 +1673,62 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         }),
       };
       session.realtimeState = 'connecting';
+      session.liveness = new voiceRuntime.VoiceLiveLiveness({
+        onWeakConnection: (weak) => {
+          if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
+          setVoiceWeakConnection(weak);
+        },
+      });
       session.realtime = new voiceRuntime.VoiceRealtimeSession({
         before: insertion.before,
         after: insertion.after,
         context,
         signal: abortController.signal,
-        onPreview: (preview) => {
+        onWireSend: (backedUp) => {
           if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
-          session.realtimeFirstPreviewAt ??= Date.now();
-          if (`${preview.text}${preview.stash}`.trim()) session.realtimeHeardWords = true;
-          showRealtimePreview(session, `${preview.text}${preview.stash}`.trim());
+          session.liveness?.noteWireSend(backedUp);
         },
-        onError: () => {
+        onWireEcho: (kind) => {
+          if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
+          session.liveness?.noteWireEcho(kind);
+        },
+        onReady: () => {
+          if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
+          session.liveness?.noteWireEcho('ready');
+        },
+        onPreview: (preview) => {
+          if (
+            recordingSessionRef.current !== session
+            || unmountedRef.current
+            || session.abortController.signal.aborted
+            || session.liveness?.shouldSuppressPreview()
+          ) return;
+          const combined = `${preview.text}${preview.stash}`.trim();
+          if (session.liveness && !session.liveness.notePreview(combined)) return;
+          session.realtimeFirstPreviewAt ??= Date.now();
+          if (combined) session.realtimeHeardWords = true;
+          showRealtimePreview(session, combined);
+        },
+        onError: (error) => {
           if (abortController.signal.aborted) return;
           session.realtimeState = 'failed';
+          if (session.status !== 'recording') return;
+          if (voiceRuntime.isRealtimeNetworkError(error)) session.liveness?.noteNetworkFailure();
+          else session.liveness?.stop();
+          startingPipeline?.enableProgressiveFallback?.();
           activateHttpFallback(session);
         },
       });
       void session.realtime.start().then(() => {
         if (abortController.signal.aborted) return;
         session.realtimeState = 'active';
-      }).catch(() => {
+      }).catch((error: unknown) => {
         if (abortController.signal.aborted) return;
         session.realtimeState = 'failed';
+        if (session.status !== 'recording') return;
+        if (voiceRuntime.isRealtimeNetworkError(error)) session.liveness?.noteNetworkFailure();
+        else session.liveness?.stop();
+        startingPipeline?.enableProgressiveFallback?.();
         activateHttpFallback(session);
       });
       startingSession = session;
@@ -1654,10 +1748,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           // What would be transcribed, its flushed tail included, is what the gate judges.
           session.activity.observePcm(samples);
           if (session.realtimeState === 'connecting' || session.realtimeState === 'active') {
-            session.realtime?.sendPcm(samples);
+            session.liveness?.observePcm(samples);
+            if (session.realtime?.sendPcm(samples) === false) {
+              session.realtimeState = 'failed';
+              session.realtime.abort();
+              session.liveness?.noteNetworkFailure();
+              pipeline.enableProgressiveFallback?.();
+              activateHttpFallback(session);
+            }
           }
         },
         onStopRequested: (reason, metadata) => {
+          session.liveness?.stop();
+          if (!unmountedRef.current) setVoiceWeakConnection(false);
           if (reason === 'abort') return;
           session.stoppedAt = metadata.requestedAt;
           session.backlogAtStop = session.segments.filter(
@@ -1668,6 +1771,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           if (session.abortController.signal.aborted) return;
           // Recorded without Web Audio: no live PCM, so its words come over HTTP when it ends.
           if (state !== 'live' && session.realtime && session.realtimeState !== 'failed') {
+            session.liveness?.stop();
+            if (!unmountedRef.current) setVoiceWeakConnection(false);
             session.realtimeState = 'failed';
             session.realtime.abort();
             activateHttpFallback(session);
@@ -1676,6 +1781,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         onError: (error) => {
           if (session.abortController.signal.aborted) return;
           session.captureError = error;
+          session.liveness?.stop();
+          if (!unmountedRef.current) setVoiceWeakConnection(false);
           if (session.realtime) {
             session.realtimeState = 'failed';
             session.realtime.abort();
@@ -1686,6 +1793,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           }
         },
         onStopped: (reason, metadata) => {
+          session.liveness?.stop();
           if (session.abortController.signal.aborted && (reason !== 'abort' || !desktopVoiceLock.current(lockToken))) {
             captureClaim.release(); stopWatchingLock(); return;
           }
@@ -1695,7 +1803,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           if (recorderRef.current === pipeline) recorderRef.current = null;
           if (recordingSessionRef.current === session) recordingSessionRef.current = null;
           clearRecordingTimers();
-          if (!unmountedRef.current) setRecording(false);
+          if (!unmountedRef.current) {
+            setRecording(false);
+            setVoiceWeakConnection(false);
+          }
 
           if (reason === 'abort' || !desktopVoiceLock.current(lockToken)) {
             stopWatchingLock();
@@ -1737,7 +1848,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           }
           session.keeper?.pending();
           if (session.realtime && session.realtimeState !== 'failed') {
-            void finishRealtimeVoiceSession(session);
+            void finishRealtimeVoiceSession(session, voiceRuntime);
           } else {
             void finishVoiceSession(session);
           }
@@ -1776,6 +1887,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
       voiceSessionsById.set(targetVoiceKey, session);
       setVoiceRetainedSession(null);
+      setVoiceWeakConnection(false);
       setRecordingSeconds(0);
       recordingTickerRef.current = setInterval(() => {
         setRecordingSeconds(Math.floor((Date.now() - startedAt) / 1000));
@@ -1788,6 +1900,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       trace.finish('failed');
       // getUserMedia may have handed us a live stream before capture setup
       // threw. Release it so the mic does not stay on.
+      startingSession?.liveness?.stop();
       startingSession?.keeper?.forget();
       startingSession?.abortController.abort();
       startingSession?.realtime?.abort();
@@ -1800,6 +1913,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       stream?.getTracks().forEach((track) => track.stop());
       if (!unmountedRef.current && desktopVoiceLock.current(lockToken)) {
         setRecording(false);
+        setVoiceWeakConnection(false);
         const permissionDenied = micErrorName(error) === 'NotAllowedError';
         showToast(t(
           !permissionDenied && isBrowserVoiceBlockedByLockdown()
@@ -3108,6 +3222,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {realtimeAnnouncement ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}` : ''}
       </div>
+      {recording && voiceWeakConnection && <VoiceWeakConnectionBanner />}
       {holdHandsFreeControl}
       {stacked ? (
         /* Two-row box: the input across the top, then the action row — Attach

@@ -2,6 +2,8 @@ import { DeferredMarkdown } from './ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './ui/image-viewer-lightbox-lazy';
 import { LazyVaultApprovalDialog } from './ui/vault-approval-dialog-lazy';
 import { LazyVaultSecretDialog } from './ui/vault-secret-dialog-lazy';
+import { LazyComposerHoldActiveCard, LazyComposerHoldActiveSurface } from './voice/ComposerHold';
+import { LazyMainBotHoldActiveOverlay } from './voice/MainBotVoice';
 import { DeferredMentionEditor } from './workbench/deferredMentionEditor';
 
 /**
@@ -19,5 +21,8 @@ export function loadDeferredParts(): Promise<void> {
     LazyImageViewerLightbox.preload(),
     LazyVaultApprovalDialog.preload(),
     LazyVaultSecretDialog.preload(),
+    LazyComposerHoldActiveCard.preload(),
+    LazyComposerHoldActiveSurface.preload(),
+    LazyMainBotHoldActiveOverlay.preload(),
   ]).then(() => undefined);
 }

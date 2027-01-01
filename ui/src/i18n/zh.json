@@ -9735,6 +9735,7 @@
     },
     "noText": "还没有文字",
     "liveUnavailable": "实时转写暂不可用，松手后整段识别",
+    "weakConnection": "网络不稳，说完再一起识别",
     "pending": {
       "title": "还没转写的语音",
       "ready": "语音已转好",

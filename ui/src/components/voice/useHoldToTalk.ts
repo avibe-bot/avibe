@@ -675,6 +675,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   // Live recognition stopped working during this take (lib/showPageVoiceDictation onLiveChange):
   // the card says so, and that the take is still being kept.
   const [liveUnavailable, setLiveUnavailable] = useState(false);
+  // Sent speech went 3 s without any live preview echo (lib/showPageVoiceDictation onWeakConnection):
+  // the card says so in the preview area while recording keeps going.
+  const [weakConnection, setWeakConnection] = useState(false);
   // On iOS `voiceHold` 4+, true after `NATIVE_LIVE_GRACE_MS` without `live`, until `live` arrives
   // (keeps locked and armed cards showing the starting words and animation too).
   const [micStarting, setMicStarting] = useState(false);
@@ -1001,6 +1004,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setInterruptReason(null);
     setCanRetry(false);
     setLiveUnavailable(false);
+    setWeakConnection(false);
     setMicStarting(false);
     setAwaitingLiveState(false);
     setCaptureState('live');
@@ -1636,6 +1640,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           setLiveUnavailable(!live);
         }
       },
+      onWeakConnection: (weak) => {
+        if (take.current === current && current.ending === 'none' && mounted.current) {
+          setWeakConnection(weak);
+        }
+      },
       onCaptureState: (state) => {
         if (take.current !== current || !mounted.current) return;
         if (current.noSoundShown && state === 'live') return;
@@ -1656,7 +1665,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         level.set(rms);
       },
       onPreviewParts: (preview) => {
-        if (take.current !== current) return;
+        if (take.current !== current || current.ending !== 'none') return;
         current.heard = preview;
         if (!mounted.current) return;
         updateText(joinVoiceText(current.prefixText, preview.text));
@@ -1694,6 +1703,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     stopClock();
     clearLiveTimers();
     if (mounted.current) {
+      setWeakConnection(false);
       setMicStarting(alreadyPastGrace);
       setAwaitingLiveState(awaitingLive);
       setCaptureState(alreadyNoSound ? 'no_sound' : 'live');
@@ -3243,6 +3253,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     holdable,
     canRetry,
     liveUnavailable,
+    weakConnection,
     micStarting,
     awaitingLive: awaitingLiveState,
     /** How the take is recorded: through Web Audio, without it (no live words, no level), or

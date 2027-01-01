@@ -23,6 +23,7 @@ import { PressRing } from './ComposerHold';
 type Fake = {
   input: {
     onPreviewParts?: (preview: { text: string; stash: string }) => void;
+    onWeakConnection?: (weak: boolean) => void;
     context?: unknown;
     onLevel?: (rms: number) => void;
     onAudio?: () => void;
@@ -6633,5 +6634,43 @@ describe('iOS voicePermissionRequest under Lockdown Mode and normal mode', () =>
       if (originalIdb) Object.defineProperty(globalThis, 'indexedDB', originalIdb);
       else Reflect.deleteProperty(globalThis, 'indexedDB');
     }
+  });
+
+  it('forwards weakConnection, suppresses post-release preview updates, preserves gesture routing (Scheme A), and keeps Cancel+Undo intact', async () => {
+    const onEdit = vi.fn();
+    const el = await mount({ onEdit });
+
+    // 1) Hold-to-send under weak connection still sends on release and ignores late preview trickles.
+    await holdFor(el);
+    expect(hold.weakConnection).toBe(false);
+    await act(async () => { pipeline.takes[0].input.onWeakConnection?.(true); });
+    expect(hold.weakConnection).toBe(true);
+    await elapse(1_000);
+    up(el);
+    expect(hold.phase).toBe('settling');
+    await act(async () => { pipeline.takes[0].input.onPreviewParts?.({ text: '滞后文字', stash: '' }); });
+    expect(hold.text).toBe('');
+    await act(async () => pipeline.takes[0].resolve('整段普通听写结果'));
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('整段普通听写结果', expect.anything());
+    expect(onEdit).not.toHaveBeenCalled();
+    expect(hold.weakConnection).toBe(false);
+
+    // 2) Slide-to-Cancel + Undo under weak connection works identically and returns words to Edit.
+    await holdFor(el);
+    pipeline.takes[1].isSilent.mockReturnValue(false);
+    await act(async () => { pipeline.takes[1].input.onWeakConnection?.(true); });
+    expect(hold.weakConnection).toBe(true);
+    await elapse(1_100);
+    move(el, 100);
+    up(el, 100);
+    await flush();
+    expect(hold.outcome).toBe('cancelled');
+    expect(hold.canUndoCancel).toBe(true);
+    expect(hold.weakConnection).toBe(false);
+    act(() => hold.undoCancel());
+    await act(async () => pipeline.takes[1].resolve('撤销恢复的整段文字'));
+    await flush();
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith('撤销恢复的整段文字');
   });
 });

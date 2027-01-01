@@ -9735,6 +9735,7 @@
     },
     "noText": "No words yet",
     "liveUnavailable": "Live transcript unavailable; the whole take is transcribed when you release",
+    "weakConnection": "Weak connection: your words will be recognized when you finish",
     "pending": {
       "title": "Voice not transcribed yet",
       "ready": "Voice transcribed",
