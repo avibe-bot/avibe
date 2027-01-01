@@ -190,7 +190,7 @@ def test_evidence_led_principle_is_shared_by_production_export_and_studio(monkey
 @pytest.mark.parametrize("slip", [True, False])
 def test_gpt_reads_that_its_memory_is_not_its_closing_slip(backend, model, slip):
     """It handed in the slip in place of the memory it was asked for, or packed the memory into it (2027-01-01)."""
-    line = "hedging everything. A <context-checkpoint-request> comes from the system: your final message is then the checkpoint it asks for, not the slip.\n\n"
+    line = "hedging everything. Asked by a <context-checkpoint-request>, make your final message the checkpoint it asks for, not the slip.\n\n"
     context = MessageContext(user_id="u", channel_id="c", platform="avibe", platform_specific={"agent_session_id": "sesabc1234567", "speaks_by_send": True, "slip": slip})
     prompt = build_system_prompt_injection(backend=backend, model=model, context=context, speaks_by_send=True, topics=True, slip=slip)
     assert ("It is your closing slip" in prompt) is slip

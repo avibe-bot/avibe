@@ -89,9 +89,9 @@ FAMILY_SECTIONS: dict[str, str] = {
 # For GPT alone, whose Session condenses its memory with us (Vibey) and ends its Turns on a closing slip. That rule stands in the
 # system prompt and wins over the request to condense: GPT-6.3 handed in its slip in place of its memory, or packed the memory into
 # it as one line, 23 of 343 times in real chats (2026-12-29 to 2027-01-01). Naming the slip in the request cured nothing, 0 of 5.
-# Probe (2027-01-01): the product's own request to condense a six-part ledger, effort low. Without the line 0 of 5 wrote a
-# checkpoint, with it 10 of 10; Opus 5.6 and Gemini 4 Neon do not need it. Delete it if the next GPT writes one in 9 of 10 without it.
-GPT_CHECKPOINT = "A <context-checkpoint-request> comes from the system: your final message is then the checkpoint it asks for, not the slip."
+# Probe (2027-01-01): the product's own request to condense a six-part ledger. A plain checkpoint, nothing else: without the line in
+# 0 of 5 at effort low and 0 of 5 at high, with it in 10 of 10 at both. Delete it if the next GPT writes one in 9 of 10 without it.
+GPT_CHECKPOINT = "Asked by a <context-checkpoint-request>, make your final message the checkpoint it asks for, not the slip."
 
 # One composition order for production, debug export, and Studio. Optional
 # branches occupy their real insertion point; omitted blocks leave no placeholder.
