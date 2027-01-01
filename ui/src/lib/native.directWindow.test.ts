@@ -73,13 +73,16 @@ const installShell = (
   };
 };
 
-const load = async (installWrapper = true): Promise<LoadedModules> => {
+// The page ships without its word (`directWriteHold.ships` is false); what
+// the word stands on is tested here with the switch on.
+const load = async (installWrapper = true, ships = true): Promise<LoadedModules> => {
   vi.resetModules();
   const rawFetch = vi.fn(async () => new Response(null, { status: 204 }));
   window.fetch = rawFetch as typeof window.fetch;
   const connections = await import('./pageConnections');
   if (installWrapper) connections.installPageFetchCounting();
   const native = await import('./native');
+  if (ships) native.directWriteHold.ships = true;
   return { native, connections, rawFetch };
 };
 
@@ -141,6 +144,29 @@ describe('direct version 4 write-hold window', () => {
     const postDesktop = window.fetch('/api/messages', { method: 'POST' });
     await postDesktop;
     expect(desktop.rawFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('as shipped gives no word: version 4 on a phone gets plain direct.status calls and no write is held', async () => {
+    const shell = installShell({ direct: 4 });
+    const { native, rawFetch } = await load(true, false);
+    expect(native.directWriteHold.ships).toBe(false);
+
+    expect(native.nativeDirectBaselineState()).toBe('pending');
+    expect(shell.calls[0].hasParams).toBe(false);
+    await shell.answer(0, status(1, 'tunnel'));
+
+    // A return, and a read for the display: neither carries the word.
+    hideAndShow();
+    expect(shell.calls[1].hasParams).toBe(false);
+    // An App that says the yes is owed all the same opens no hold here.
+    await shell.answer(1, { ...status(2, 'direct'), yes: 'owed' });
+    const displayRead = native.readNativeDirectPath();
+    expect(shell.calls[2].hasParams).toBe(false);
+    await shell.answer(2, { ...status(2, 'direct'), yes: 'owed' });
+    await displayRead;
+
+    await window.fetch('/api/anything', { method: 'POST' });
+    expect(rawFetch).toHaveBeenCalledTimes(1);
   });
 
   it('sends writes: held on every direct.status call with version 4 only when nothing bypasses the wrapper', async () => {
