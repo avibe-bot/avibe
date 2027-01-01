@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import anyio
+
 from vibe.network_position import position_snapshot
 
 CHECK_INTERVAL_SECONDS = 1.0
@@ -15,6 +17,7 @@ async def serve_setup_connection(app, scope, receive, send, still_admitted):
     websocket = scope["type"] == "websocket"
     streaming = False
     revoked = False
+    closing = False
     started = False
     finished = False
     monitor = None
@@ -32,7 +35,7 @@ async def serve_setup_connection(app, scope, receive, send, still_admitted):
         if revoked or not await asyncio.to_thread(lease_valid):
             if not revoked:
                 revoked = True
-                if asyncio.current_task() is not owner:
+                if not closing and asyncio.current_task() is not owner:
                     owner.cancel()
             # A send/receive pump may be a child of the handler. Never hand it
             # one more frame while cancellation travels through the task tree.
@@ -78,9 +81,25 @@ async def serve_setup_connection(app, scope, receive, send, still_admitted):
         if uncancel is not None:
             uncancel()
     finally:
+        closing = True
         if monitor is not None:
             monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+            outer_cancel: asyncio.CancelledError | None = None
+            # Shield monitor teardown from AnyIO cancel scopes and use asyncio.wait
+            # rather than gather(..., return_exceptions=True): when the outer task is
+            # cancelled before monitor finishes cancelling, _GatheringFuture replaces
+            # the outer CancelledError(msg) with monitor's bare CancelledError(),
+            # breaking AnyIO CancelScope matching and dropping the caller's reason.
+            with anyio.CancelScope(shield=True):
+                while not monitor.done():
+                    try:
+                        await asyncio.wait({monitor})
+                    except asyncio.CancelledError as exc:
+                        outer_cancel = exc
+            if not monitor.cancelled():
+                monitor.exception()
+            if outer_cancel is not None:
+                raise outer_cancel
     if revoked and not finished:
         if websocket:
             await send({"type": "websocket.close", "code": 1008})
