@@ -27,7 +27,7 @@ from config.json_time import (
 )
 from config.workdirs import ensure_workdir
 from core.inbox_events import publish_bots_changed
-from core.read_attribution import track_read_op
+from core.read_attribution import outside_read_family, track_read_op
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
@@ -580,6 +580,7 @@ class SQLiteSessionsService:
                 for row in rows
             ]
 
+    @outside_read_family("session_get")
     def get_agent_session_by_id(self, session_id: str) -> dict[str, Any] | None:
         with self.engine.connect() as conn:
             row = conn.execute(
@@ -587,6 +588,7 @@ class SQLiteSessionsService:
             ).mappings().first()
             return dict(row) if row else None
 
+    @outside_read_family("session_get")
     def get_agent_session_runtime_marker(
         self,
         session_id: str,

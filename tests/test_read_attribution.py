@@ -94,7 +94,69 @@ def _conserved():
     for key in ("read_bytes", "write_bytes"):
         buckets = [part["outside"], part["overlap_multi"], *part["single"].values(), *part["overlap_same"].values()]
         assert snapshot["startup_" + key] + sum(b[key] for b in buckets) == snapshot["total_process_" + key]
+        assert sum(b[key] for b in part["outside_by_family"].values()) == part["outside"][key]
     return part
+
+
+def test_outside_families_only_subdivide_uncovered_time(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(reads, "_reader", lambda: (clock[0], 2 * clock[0]))
+    _conserved()
+    clock[0] = 1
+    with reads.outside_read_family("message_get"):
+        clock[0] += 2
+        with reads.outside_read_family("message_get"), reads.outside_read_family("private query"):
+            clock[0] += 3
+        with pytest.raises(LookupError), reads.outside_read_family("skill_scan"):
+            clock[0] += 4
+            raise LookupError
+        with reads.track_read_op("ui_inbox_list"):
+            with reads.outside_read_family("unread"):
+                clock[0] += 5
+                assert _conserved()["outside"]["read_bytes"] == 10
+        clock[0] += 6
+    part = _conserved()
+    assert part["outside_by_family"] == {
+        "other": {"read_bytes": 1, "write_bytes": 2},
+        "message_get": {"read_bytes": 11, "write_bytes": 22},
+        "mixed": {"read_bytes": 4, "write_bytes": 8},
+    }
+    assert part["single"]["ui_inbox_list"]["read_bytes"] == 5
+    assert reads.read_stats_snapshot()["operations"]["ui_inbox_list"]["exclusive_read_bytes"] == 5
+    part["outside_by_family"]["mixed"]["read_bytes"] = 999
+    assert _conserved()["outside_by_family"]["mixed"]["read_bytes"] == 4
+
+
+def test_lookup_entered_under_another_threads_operation_survives_it(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from storage.messages_service import get_message
+
+    entered, release = Event(), Event()
+    clock = [0]
+    monkeypatch.setattr(reads, "_reader", lambda: clock[0])
+
+    class BlockingConnection:
+        def execute(self, *_args, **_kwargs):
+            entered.set()
+            assert release.wait(5)
+            raise LookupError
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with reads.track_read_op("watch_cycle"):
+            future = pool.submit(get_message, BlockingConnection(), "private-id")
+            assert entered.wait(5)
+            clock[0] += 3
+        clock[0] += 7
+        release.set()
+        with pytest.raises(LookupError):
+            future.result(timeout=5)
+    clock[0] += 2
+    part = _conserved()
+    assert part["outside_by_family"]["message_get"]["read_bytes"] == 7
+    assert part["outside_by_family"]["other"]["read_bytes"] == 2
+    assert "private-id" not in str(reads.read_stats_snapshot())
 
 
 @pytest.mark.parametrize("outer,load", [("watch_cycle", "watch_store_reload"),

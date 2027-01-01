@@ -65,7 +65,7 @@ from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
-from core.read_attribution import requested_read_stats, track_read_op
+from core.read_attribution import count_logical, requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
@@ -19073,6 +19073,8 @@ def inbox_list():
                 authorization_context=getattr(g, "authorization_context", None),
                 resolve_mentions=True,
             )
+        mode = "targeted" if only_session else "counts_only" if counts_only else "feed"
+        count_logical("ui_inbox_list", **{mode: 1})
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
