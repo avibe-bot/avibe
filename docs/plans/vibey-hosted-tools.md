@@ -325,7 +325,8 @@ The evidence store, its record and its owner are the capability model's §3. v2 
     older version home as the newest in three of six searches, the turn's model in none of six. The same provider and
     key, and the result stays in the conversation.
     A search that fails or brings no text goes to the next one in the order at once. A Source that refuses the request
-    itself (400, 404, 405, 422) searches as before from the next turn on, until Avibe restarts. On a ChatGPT
+    itself (400, 404, 405, 422) searches as before from the next turn on, until Avibe restarts; a chat already open
+    does so too (`searches_itself` on its hop), at the price of one uncached request. On a ChatGPT
     subscription this was walked through a relay whose accounts are subscriptions, and not yet through our own engine
     (2027-01-02).
 

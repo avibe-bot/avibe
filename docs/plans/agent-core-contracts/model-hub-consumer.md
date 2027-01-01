@@ -112,11 +112,13 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
        - `refused: true`, present exactly when the tool runs on the hop but current negative `call` evidence for the
          hop's (Source, model) makes `native` `unsupported`: that Source refused the tool, so a proxied call is a
          fallback from it. It is absent when the tool does not run on the hop;
+       - `searches_itself: true`, on an `assumed` `web_search` only: that Source refused to search apart
+         (`../vibey-hosted-tools.md`), so a chat whose kept prompt declares the function goes native at once;
      - **`image_generate` has no entry** (amended 2026-12-19): image generation is no longer a Vibey turn tool. Its
        models, `params`, `size_forms` and default are read live by each standalone `generate_image` call
        (`vibey-hosted-tools.md` §7.2), and `hop-resolution.schema.json` no longer defines the key.
      - The turn's first resolution freezes the tool set and each search tool's executor order on
-       the turn trace; later hops of the turn change only `native`, `replay` and `refused`. A settings change applies from the
+       the turn trace; later hops of the turn change only `native`, `replay`, `refused` and `searches_itself`. A settings change applies from the
        next turn.
    - **The gateway never rewrites hosted content.** Vibey pins every request that carries a native declaration, a
      native hosted payload or an in-flight continuation, with `x-avibe-pin-source`.

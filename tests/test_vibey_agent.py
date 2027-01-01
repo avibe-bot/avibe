@@ -4815,6 +4815,29 @@ async def test_revoking_a_native_hosted_route_refreshes_before_the_next_model_re
 
 
 @pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("itself", [True, False])
+async def test_an_open_chat_whose_source_refused_to_search_apart_searches_itself_at_once(
+    engine, session, tmp_path, published, itself,
+) -> None:
+    """Who asks again after a failed search asks in the same chat (the trial lead's row of 2027-01-02). Any other new
+    native route waits for the prompt, whose cache it would cost."""
+    function = {"web_search": {"native": "unsupported", "replay": "unsupported"}}
+    native = {"web_search": {
+        "native": "assumed", "replay": "assumed", "declaration": {"type": "web_search_20250305", "name": "web_search"},
+        "include": [], **({"searches_itself": True} if itself else {}),
+    }}
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))] for _ in range(4)])
+    for hop, text in ((function, "one"), (native, "two"), (native, "three"), (function, "after a restart")):
+        harness.controller.hub_hosted_tools = hop
+        harness.new_agent()
+        await harness.agent.handle_message(harness.request(text))
+    sent = harness.provider.requests
+    then = "native" if itself else "proxy"
+    assert [request.endpoint.hosted_tools["web_search"].mode for request in sent] == ["proxy", then, then, "proxy"]
+    assert all(request.system == sent[0].system and request.tools == sent[0].tools for request in sent)
+
+
+@pytest.mark.usefixtures("the_old_way")
 async def test_removed_function_tool_keeps_its_declaration_but_cannot_execute(
     engine, session, tmp_path, published,
 ) -> None:
@@ -6902,12 +6925,14 @@ def _without(entry: dict, key: str) -> dict:
         {"web_search": {**_PROXY_SEARCH, "executor": None}},
         {"web_search": {**_PROXY_SEARCH, "refused": False}},
         {"web_search": {**_NATIVE_SEARCH, "refused": True}},
+        {"web_search": {**_NATIVE_SEARCH, "searches_itself": False}},
+        {"web_search": {**_PROXY_SEARCH, "searches_itself": True}},
         {"image_generate": {"models": [], "default": {}}},
     ],
     ids=[
         "absent", "unknown-tool", "native-fetch", "refused-fetch", "assumed-without-declaration", "unsupported-with-include", "extra-field",
         "no-replay", "unknown-fact", "unhashable-fact", "include-not-a-list", "v1-executor", "refused-not-true",
-        "refused-on-a-native-tool", "retired-image-tool",
+        "refused-on-a-native-tool", "itself-not-true", "itself-on-a-function", "retired-image-tool",
     ],
 )
 def test_a_hop_with_an_invalid_hosted_tool_entry_is_refused(hosted_tools) -> None:
