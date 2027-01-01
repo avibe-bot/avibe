@@ -681,7 +681,8 @@ def hold_refused_input(context: Any, *, fixed_in_models: bool = True) -> None:
 
     if context is not None:
         mark_prewrite_recovery_required(
-            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON
+            context, SUPPLY_REFUSAL_RETRY_REASON if fixed_in_models else HUB_DISABLED_RETRY_REASON,
+            until_a_model=fixed_in_models,
         )
 
 
@@ -696,7 +697,7 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
 
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
-        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
+        mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}", until_a_model=True)
     elif error.supply_state == "interrupted" and said_in_a_topic(context):
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 

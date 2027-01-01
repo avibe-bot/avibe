@@ -48,8 +48,10 @@ class SessionDeliveryRecoveryHandler:
                 # A complete Session page has no tail to poll. A later queue
                 # hint or a failed guard's deadline owns the next pass.
                 rearm_after_process=False,
-                cursor_only=observation.awaits_input or observation.awaits_explicit_retry or (
-                    observation.outage_route is not None and observation.delivery_id in deferred
+                cursor_only=observation.awaits_input or (
+                    observation.awaits_explicit_retry and not observation.waits_for_a_model
+                ) or (
+                    (observation.outage_route is not None or observation.waits_for_a_model) and observation.delivery_id in deferred
                 ),
             )
             for observation in observations
@@ -64,8 +66,13 @@ class SessionDeliveryRecoveryHandler:
 
     async def process(self, item: RuntimeWorkItem) -> bool:
         observation = item.observation
-        if observation.outage_route is not None and observation.delivery_id is not None:
-            if await self.manager.recover_outage_head(observation):
+        if observation.waits_for_a_model and await self.manager.release_to_its_model(observation):
+            supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
+            if supervisor is not None:
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+            return True
+        if (observation.outage_route is not None or observation.waits_for_a_model) and observation.delivery_id is not None:
+            if observation.outage_route is not None and await self.manager.recover_outage_head(observation):
                 return True
             now = self._now()
             self._outage_rechecks = {

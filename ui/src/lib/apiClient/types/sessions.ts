@@ -423,6 +423,8 @@ export type WorkbenchMessage = {
   // Server-owned queued Delivery recovery projection, not Message metadata.
   requires_explicit_retry?: boolean;
   retry_reason?: string | null;
+  /** Held only because its chat has no model; goes by itself once a model is connected. */
+  waits_for_model?: boolean;
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;

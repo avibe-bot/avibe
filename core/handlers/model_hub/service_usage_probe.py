@@ -1480,6 +1480,11 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
+    async def supplies_itself(self, backend: str) -> bool:
+        """Whether the backend runs on its own sign-in, past the Model Hub."""
+        config = await asyncio.to_thread(self.store.load)
+        return backend in MODEL_HUB_BACKENDS and self._agent(config, cast(BackendName, backend)).mode == "direct"
+
     async def route_eligible_for_held_trial(
         self, backend: str, model_id: str, *, quota_cut: dict | None = None,
     ) -> bool | Callable[[dict | None], bool]:

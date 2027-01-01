@@ -773,5 +773,15 @@ scenarios:
       - tests/test_managed_restart.py::test_vacant_resume_can_retry_until_a_runner_takes_over
       - tests/test_managed_restart.py::test_second_restart_fences_a_resume_before_it_can_dispatch
       - tests/test_managed_restart.py::test_managed_restart_uses_the_existing_shell_recovery
+  - id: MESSAGE-DELIVERY-361
+    name: Words written while their chat had no model go by themselves once it has one, in order, one chat first
+    status: covered
+    kind: recovery
+    layer: contract
+    test:
+      - tests/test_words_before_a_model.py::test_they_go_once_in_order_and_what_waits_behind_them_follows
+      - tests/test_words_before_a_model.py::test_words_of_an_older_avibe_wait_for_send_now
+      - tests/test_words_before_a_model.py::test_what_he_takes_back_never_runs
+      - tests/test_words_before_a_model.py::test_later_words_do_not_overtake_while_another_chat_goes_first
 next_priority:
   - MESSAGE-DELIVERY-342

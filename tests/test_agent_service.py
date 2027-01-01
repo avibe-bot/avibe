@@ -434,6 +434,8 @@ def test_a_missing_model_the_model_hub_explains_names_the_model_hub(
             assert prewrite_failure_evidence(request.context) == {
                 "reason": "model_supply_refusal" if fixed_in_models else "model_hub_disabled",
                 "requires_explicit_retry": True,
+                # It goes by itself once there is a model. Nothing he does in Models brings one while the Hub is switched off.
+                **({"until_a_model": True} if fixed_in_models else {}),
             }
 
     asyncio.run(run())

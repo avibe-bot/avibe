@@ -359,6 +359,7 @@ def _session_queue_row(row: dict, *, position: int) -> dict:
         "run_id": _queued_agent_run_id(row),
         "requires_explicit_retry": row.get("requires_explicit_retry") is True,
         "retry_reason": row.get("retry_reason"),
+        **({"waits_for_model": True} if row.get("waits_for_model") is True else {}),
     }
 
 

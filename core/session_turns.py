@@ -326,6 +326,8 @@ class RuntimeDeliveryObservation:
     predecessor_terminal_at: str | None = None
     # An open head held for its owner's explicit retry: no recovery can start it.
     awaits_explicit_retry: bool = False
+    # Held too, but only until its chat has a model.
+    waits_for_a_model: bool = False
     outage_route: tuple[str, str] | None = None
     awaits_input: bool = False
 
@@ -12633,6 +12635,7 @@ class SessionTurnManager:
                     row["kind"] == "open_head"
                     and delivery_store.requires_explicit_start_retry(row)
                 ),
+                waits_for_a_model=row["kind"] == "open_head" and delivery_store.waits_for_a_model(row),
             )
             for row in selected
         ]
@@ -13024,6 +13027,40 @@ class SessionTurnManager:
             return await quota.native_selection(self.controller, sid, route, "direct") is True
         return (await self._outage_binding_matches(sid, route)
                 and bool(await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)))
+
+    async def release_to_its_model(self, observation: RuntimeDeliveryObservation) -> bool:
+        """Words written before their chat had a model join the work held for that model's route, once it can serve.
+
+        From there they go like everything held for a provider: one chat first, the others after its success, in order,
+        and what is refused for a limit waits as a quota does.
+        """
+        hub = getattr(self.controller, "model_hub_service", None)
+        scheduler = getattr(self.controller, "scheduled_task_service", None)
+        if hub is None or scheduler is None or self._defer_for_pending_terminal(observation.session_id):
+            return False
+        try:
+            backend, model = await self._run_off_loop(partial(scheduler._failure_notice_route, observation.session_id))
+        except Exception:  # Its Agent is gone or cannot be read. It stays where it is.
+            logger.debug("No model route for the waiting input %s", observation.delivery_id, exc_info=True)
+            return False
+        if await hub.supplies_itself(backend):
+            route = None
+        elif model and await hub.route_eligible_for_held_trial(backend, model) is True:
+            route = (backend, model)
+        else:
+            return False
+
+        def release() -> bool:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
+                reserve_write_lock(conn)
+                head = delivery_store.get_delivery(conn, str(observation.delivery_id))
+                if (head is None or head["state"] != "queued" or head["version"] != observation.delivery_version
+                        or not delivery_store.waits_for_a_model(head)):
+                    return False  # Taken back, or sent by himself.
+                delivery_store.release_to_a_model(conn, head, route)
+                return True
+
+        return await self._run_off_loop(release)
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""

@@ -524,9 +524,11 @@ async def emit_backend_failure(
     from core.message_context import resolve_context_platform
     from modules.agents.model_hub import (
         MODELS_NEXT_STEP,
+        SUPPLY_REFUSAL_RETRY_REASON,
         is_model_hub_refusal,
         models_next_step_text,
         refusal_fixed_in_models,
+        said_in_a_topic,
         turn_refusal,
     )
 
@@ -629,6 +631,11 @@ async def emit_backend_failure(
         payload = dict(context.platform_specific or {})
         payload.pop("delivery_override", None)
         notice_context = replace(context, platform_specific=payload)
+
+    held = prewrite_failure_evidence(context)
+    if held.get("until_a_model") and held.get("reason") == SUPPLY_REFUSAL_RETRY_REASON and not said_in_a_topic(context):
+        # In a topic it is given back as not sent instead: nobody would see it wait there.
+        visible = i18n_t("errors.sentOnceThereIsAModel", _controller_language(controller), refusal=visible)
 
     # A Model Hub refusal whose fix is in Models ends with where to make it. The Workbench
     # draws notices as plain text, so it gets the step as data and renders its own link;

@@ -29,6 +29,33 @@ const held = [
   queued('先别动 Tab 角标，等设计确认。', 4, { requires_explicit_retry: true, retry_reason: 'backend_failure' }),
 ];
 
+const waitsForModelApi = { '/api/sessions/sesm0b1ux7d2q/browser-handovers': { ok: true, handovers: [] } };
+
+const waitsForModelOne = [
+  queued('先别动 Tab 角标，等设计确认。', 4, {
+    requires_explicit_retry: true,
+    retry_reason: 'model_supply_refusal',
+    waits_for_model: true,
+  }),
+];
+
+const waitsForModelStack = [
+  ...waitsForModelOne,
+  queued('顺便把手机上的 Tab 角标也一起对齐。', 2),
+  message('harness', 'queued', '每日晨报：汇总昨天合并的 PR、CI 失败和未读会话。', 1, {
+    state: 'queued',
+    author_name: 'scheduled',
+    author_id: 'task_daily_digest',
+  }),
+];
+
+const waitsForModelLegacy = [
+  queued('先别动 Tab 角标，等设计确认。', 4, {
+    requires_explicit_retry: true,
+    retry_reason: 'model_supply_refusal',
+  }),
+];
+
 const api = { '/api/media/tok_region': regionUrl };
 
 /** A Codex route on an Agent with its own effort, at 极高. */
@@ -179,6 +206,36 @@ const designFrames = frames([
     render: chatDesktop,
   },
   {
+    name: 'waits-for-model',
+    title: '排队区 · 尚未接上模型，一条消息等待自动发送',
+    width: 1192,
+    height: 720,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({ session: { title: 'Inbox 未读数' }, messages, queued: waitsForModelOne, api: waitsForModelApi }),
+    render: chatDesktop,
+  },
+  {
+    name: 'waits-for-model-stack',
+    title: '排队区 · 尚未接上模型，两条消息与一个定时任务在等待',
+    width: 1192,
+    height: 720,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({ session: { title: 'Inbox 未读数' }, messages, queued: waitsForModelStack, api: waitsForModelApi }),
+    render: chatDesktop,
+  },
+  {
+    name: 'waits-for-model-legacy',
+    title: '排队区 · 旧版本遗留的无模型挂起项（保留立即发送，作对比）',
+    width: 1192,
+    height: 720,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({ session: { title: 'Inbox 未读数' }, messages, queued: waitsForModelLegacy, api: waitsForModelApi }),
+    render: chatDesktop,
+  },
+  {
     name: 'phone-draft',
     title: '输入框 · 有草稿，可语音输入 · 手机',
     width: 390,
@@ -242,6 +299,16 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(),
     fixtures: chatFixtures({ session: { title: 'Inbox 未读数' }, messages, queued: waiting, turnState: runningTurn, api }),
+    render: chatPhone,
+  },
+  {
+    name: 'phone-waits-for-model',
+    title: '排队区 · 尚未接上模型，等待自动发送 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({ session: { title: 'Inbox 未读数' }, messages, queued: waitsForModelStack, api: waitsForModelApi }),
     render: chatPhone,
   },
   {

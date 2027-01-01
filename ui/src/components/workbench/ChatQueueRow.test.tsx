@@ -205,27 +205,122 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     expect(screen.queryByText(/Automatic startup retries stopped/)).toBeNull();
   });
 
+  const renderStrip = (ui: React.ReactElement, manages = true) => render(
+    <MemoryRouter>
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: manages ? 'owner' : 'member',
+        capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_manage_instance: manages },
+      }}>
+        <I18nextProvider i18n={i18n}>{ui}</I18nextProvider>
+      </InstanceAuthorizationContext.Provider>
+    </MemoryRouter>,
+  );
+
   it.each([true, false])('says an input held for want of a model waits for one, and offers Models to a manager (%s)', (manages) => {
-    render(
-      <MemoryRouter>
-        <InstanceAuthorizationContext.Provider value={{
-          remote: false, instanceKind: 'personal', instanceRole: manages ? 'owner' : 'member',
-          capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_manage_instance: manages },
-        }}>
-          <I18nextProvider i18n={i18n}>
-            <QueueStrip
-              queue={[queued({ requires_explicit_retry: true, retry_reason: 'model_supply_refusal' })]}
-              onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={vi.fn()}
-            />
-          </I18nextProvider>
-        </InstanceAuthorizationContext.Provider>
-      </MemoryRouter>,
+    renderStrip(
+      <QueueStrip
+        queue={[queued({ requires_explicit_retry: true, retry_reason: 'model_supply_refusal' })]}
+        onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={vi.fn()}
+      />,
+      manages,
     );
     expect(screen.getByText(en.chat.queue.retryHintNoModel)).toBeTruthy();
     expect(screen.getByText('Waiting for a model · 1')).toBeTruthy();
     expect(screen.queryByText(/Automatic startup retries stopped/)).toBeNull();
     expect(Boolean(screen.queryByRole('button', { name: en.chat.queue.openModels }))).toBe(manages);
     expect(screen.getByRole('button', { name: 'Send now' })).toBeTruthy();
+  });
+
+  it.each([true, false])('omits Send now when every held row waits for a model by itself (manager=%s)', (manages) => {
+    const onRecall = vi.fn();
+    const onRemove = vi.fn();
+    const item = queued({
+      id: 'wait-1', source: 'user', content: {}, text: 'Write a summary',
+      requires_explicit_retry: true, retry_reason: 'model_supply_refusal', waits_for_model: true,
+    });
+    renderStrip(
+      <QueueStrip queue={[item]} onRemove={onRemove} onRecall={onRecall} onSendNow={vi.fn()} />,
+      manages,
+    );
+    expect(screen.getByText('Waiting for a model · 1')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.waitsForModelHint)).toBeTruthy();
+    expect(screen.queryByText(en.chat.queue.retryHintNoModel)).toBeNull();
+    expect(Boolean(screen.queryByRole('button', { name: en.chat.queue.openModels }))).toBe(manages);
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: en.chat.queue.recall }));
+    expect(onRecall).toHaveBeenCalledWith(item);
+    fireEvent.click(screen.getByRole('button', { name: en.chat.queue.remove }));
+    expect(onRemove).toHaveBeenCalledWith('wait-1');
+  });
+
+  it('keeps ordinary messages and tasks behind a waits_for_model head in the same strip without Send now', () => {
+    const items = [
+      queued({
+        id: 'head', source: 'user', content: {}, text: 'First prompt',
+        requires_explicit_retry: true, retry_reason: 'model_hub_route_unconfigured', waits_for_model: true,
+      }),
+      queued({ id: 'follow', source: 'user', content: {}, text: 'Second prompt' }),
+      queued({ id: 'task', source: 'harness', author: 'harness', author_name: 'scheduled', content: {}, text: 'Daily digest' }),
+    ];
+    renderStrip(<QueueStrip queue={items} onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={vi.fn()} />);
+    expect(screen.getByText('Waiting for a model · 3')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.waitsForModelHint)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.chat.queue.openModels })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+    const rows = [...document.querySelectorAll<HTMLElement>('[data-queue-row]')];
+    expect(rows).toHaveLength(3);
+    expect(within(rows[1]).getByRole('button', { name: en.chat.queue.recall })).toBeTruthy();
+    expect(within(rows[2]).queryByRole('button', { name: en.chat.queue.recall })).toBeNull();
+    expect(within(rows[2]).getByRole('button', { name: en.chat.queue.remove })).toBeTruthy();
+  });
+
+  it('keeps Send now and today\'s hint when an older held row sits ahead of a waits_for_model row', () => {
+    const onSendNow = vi.fn();
+    renderStrip(
+      <QueueStrip
+        queue={[
+          queued({ id: 'older', source: 'user', content: {}, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' }),
+          queued({ id: 'newer', source: 'user', content: {}, requires_explicit_retry: true, retry_reason: 'model_hub_route_unconfigured', waits_for_model: true }),
+        ]}
+        onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={onSendNow}
+      />,
+    );
+    expect(screen.getByText('Waiting for a model · 2')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.retryHintNoModel)).toBeTruthy();
+    expect(screen.queryByText(en.chat.queue.waitsForModelHint)).toBeNull();
+    expect(screen.getByRole('button', { name: en.chat.queue.openModels })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.chat.queue.sendNow }));
+    expect(onSendNow).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['with-follower', 'alone'] as const)('honors waits_for_model on a hidden Bot head (%s)', (mode) => {
+    const hiddenHead = queued({
+      id: 'hidden-head', source: 'harness', author: 'harness', author_name: 'agent_run', content: {},
+      text: '[Harness: hidden]', requires_explicit_retry: true, retry_reason: 'model_supply_refusal', waits_for_model: true,
+    });
+    const follower = queued({ id: 'mine', source: 'user', content: {}, text: 'My follow-up' });
+    const queue = mode === 'with-follower' ? [hiddenHead, follower] : [hiddenHead];
+    const rows = mode === 'with-follower' ? [follower] : [];
+    renderStrip(
+      <QueueStrip
+        queue={queue}
+        rows={rows}
+        botName="CSO"
+        onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Waiting for a model · 1')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.waitsForModelHint)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.chat.queue.openModels })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+    expect(screen.queryByText('[Harness: hidden]')).toBeNull();
+    if (mode === 'with-follower') {
+      expect(screen.getByText('My follow-up')).toBeTruthy();
+      expect(screen.getByRole('button', { name: en.chat.queue.recall })).toBeTruthy();
+      expect(screen.getByRole('button', { name: en.bots.conversation.cancelSend })).toBeTruthy();
+    } else {
+      expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    }
   });
 
   it('does not offer Models when the Model Hub is switched off, which takes Models away', () => {
