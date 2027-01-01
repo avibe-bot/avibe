@@ -22,6 +22,11 @@ LEVELS_S = (0, 30, 600)
 EARLY_MS = 600_000
 HELD_MS = 600_000
 EXPIRY_MS = 1_800_000
+# A rise is taken back when the instance turns out to have begun again (its
+# next answer names another endpoint): this often within EXPIRY_MS, and only
+# for a link that had been adopted. The plan accepts six falls an hour at the
+# worst already; three in half an hour is that bound.
+FORGIVEN_MAX = 3
 CAUSES = ("lost", "background", "choice", "superseded", "instance_ended", "network_change")
 OUTPUT = Path(__file__).with_name("direct_probation_cases.json")
 
@@ -34,6 +39,10 @@ class Guard:
         self.links: dict[str, dict[str, Any]] = {}
         self.foreground = False
         self.stretch = 0
+        # One life of the App only: what the last rise of an adopted link
+        # changed, and when rises were taken back.
+        self.rises: dict[str, dict[str, Any]] = {}
+        self.forgiven: dict[str, list[int]] = {}
 
     def _key(self, key: str) -> dict[str, Any]:
         return self.stored.setdefault(key, {"level": 0, "rose": "none", "last_early_wall": None})
@@ -66,9 +75,13 @@ class Guard:
         self.stored = json.loads(json.dumps(self.stored))
         self.links = {}
         self.foreground = False
+        self.rises = {}
+        self.forgiven = {}
 
     def link_up(self, key: str, link: int, now: int, wall: int, strict: bool = False) -> int:
         state = self._settle(key, now, wall)
+        # A link is up again: the rise before it stands.
+        self.rises.pop(key, None)
         wait = 0 if strict else LEVELS_S[state["level"]] * 1000
         self.links[key] = {
             "id": link, "up_at": now, "wait": wait, "adopted_at": None,
@@ -94,14 +107,34 @@ class Guard:
             return  # an older link's late close
         state = self._settle(key, now, wall)
         del self.links[key]
+        self.rises.pop(key, None)
         if cause != "lost" or not self.foreground or current["stretch"] != self.stretch:
             return
         adopted = current["adopted_at"]
         if adopted is not None and now - adopted >= EARLY_MS:
             return  # it held: settled to level 0 above
+        if adopted is not None:
+            self.rises[key] = dict(state)
         state["level"] = min(state["level"] + 1, len(LEVELS_S) - 1)
         state["rose"] = "probation" if adopted is None else "adopted"
         state["last_early_wall"] = wall
+
+    def peer_began_again(self, key: str, now: int, wall: int) -> None:
+        """The instance's next answer named another endpoint than the lost link's.
+
+        The link did not die of its path: the instance began again. The rise
+        that loss made is taken back, if it was the loss of an adopted link,
+        no link has come up since, and fewer than FORGIVEN_MAX rises were
+        taken back within EXPIRY_MS.
+        """
+        before = self.rises.pop(key, None)
+        recent = [at for at in self.forgiven.get(key, []) if wall - at < EXPIRY_MS]
+        self.forgiven[key] = recent
+        if before is None or len(recent) >= FORGIVEN_MAX:
+            return
+        self._settle(key, now, wall)
+        self._key(key).update(before)
+        recent.append(wall)
 
     def read(self, key: str, now: int, wall: int) -> dict[str, Any]:
         state = self._settle(key, now, wall)
@@ -143,6 +176,8 @@ def run(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 adoptions[key] = adoptions.get(key, 0) + int(expect["adopted"])
             elif kind == "link_down":
                 guard.link_down(key, event["link"], event["cause"], at, wall)
+            elif kind == "peer_began_again":
+                guard.peer_began_again(key, at, wall)
             else:
                 assert kind == "check", kind
             expect.update(guard.read(key, at, wall), adoptions=adoptions.get(key, 0))
@@ -186,6 +221,9 @@ class Script:
 
     def check(self, at_s: float, key: str = K) -> "Script":
         return self.add(at_s, "check", key=key)
+
+    def again(self, at_s: float, key: str = K) -> "Script":
+        return self.add(at_s, "peer_began_again", key=key)
 
 
 def flapping(lives_s: float, total_s: float, redial_s: float = 5) -> list[dict[str, Any]]:
@@ -441,6 +479,41 @@ def cases() -> list[dict[str, Any]]:
          s.events, [{"at_ms": 46_000, "key": K, "adoptions": 1, "level_s": 600}, {"at_ms": 671_000, "key": K, "adoptions": 2, "level_s": 600},
                     {"at_ms": 1_845_000, "key": K, "adoptions": 2, "level_s": 600}, {"at_ms": 2_469_999, "key": K, "adoptions": 2, "level_s": 600},
                     {"at_ms": 2_470_000, "key": K, "adoptions": 2, "level_s": 0}])
+
+    s = Script().fg(0)
+    s.up(0); s.adopt(0).down(120, "lost").check(120.5).again(121)
+    s.up(122); s.adopt(122).down(400, "lost").again(401)
+    s.up(402); s.adopt(402).check(1000)
+    case("the_instance_began_again",
+         "The computer at home is updated and begins again twice within seven minutes, each time while the page is "
+         "in front: the link is lost without a word, and the next answer names another endpoint. Each rise is taken "
+         "back, so the next link is used at once.", s.events,
+         [{"at_ms": 120_500, "key": K, "adoptions": 1, "level_s": 30}, {"at_ms": 121_000, "key": K, "adoptions": 1, "level_s": 0},
+          {"at_ms": 402_000, "key": K, "adoptions": 3, "level_s": 0}])
+
+    s = Script().fg(0)
+    at = 0
+    for _ in range(3):
+        s.up(at); s.adopt(at).down(at + 20, "lost").again(at + 21)
+        at += 25
+    s.up(at); s.adopt(at).down(at + 20, "lost").again(at + 21).check(at + 22)
+    s.up(at + 25); s.adopt(at + 25).adopt(at + 55)
+    case("an_instance_that_begins_again_over_and_over",
+         "A sidecar that falls and starts again every 25 s has a new endpoint each time. Three rises within the 30 "
+         "minutes are taken back; the fourth counts, and the next link waits its 30 s.", s.events,
+         [{"at_ms": 71_000, "key": K, "adoptions": 3, "level_s": 0}, {"at_ms": 97_000, "key": K, "adoptions": 4, "level_s": 30},
+          {"at_ms": 130_000, "key": K, "adoptions": 5, "level_s": 30}])
+
+    s = Script().fg(0)
+    s.up(0); s.adopt(0).down(20, "lost")
+    s.up(25); s.down(40, "lost").again(41).check(42)
+    s.up(50); s.again(51).check(52)
+    s.down(60, "background").again(61).check(62)
+    case("what_is_not_taken_back",
+         "A link that died on probation, before it was ever used, keeps its rise although the instance began again: "
+         "nothing was taken from the user, and a path that never carried proved nothing. A rise is not taken back "
+         "once a link has come up again, nor for a link that ended for another cause.", s.events,
+         [{"at_ms": 42_000, "key": K, "adoptions": 1, "level_s": 600}, {"at_ms": 62_000, "key": K, "adoptions": 1, "level_s": 600}])
 
     return result
 

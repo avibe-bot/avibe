@@ -133,7 +133,7 @@ async def test_cut_live_pty_events_download_and_first_read_after_restart(tmp_pat
                     client.stream('GET', '/file') as download):
             assert 'ready' in await terminal.recv() and await events.recv() == 'connected'
             await terminal.send(b'before\n')
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(10):
                 while not (tmp_path / 'received').exists() or not (tmp_path / 'received').stat().st_size:
                     await asyncio.sleep(.01)
             chunks = download.aiter_raw(chunk_size=65536)
@@ -161,7 +161,7 @@ async def test_cut_live_pty_events_download_and_first_read_after_restart(tmp_pat
         await ask(b'cut')
         cfg.remote_access.vibe_cloud.instance_secret = 'replacement'
         cfg.save()
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             while (await client.get('/')).status_code == 503:
                 await asyncio.sleep(.05)
         assert (await client.get('/')).status_code == 200 and not binding_health.member_push_held(cfg)

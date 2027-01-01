@@ -46,7 +46,7 @@ def master(tmp_path, monkeypatch):
     ).stdout.strip()
     git("init", "-q", "-b", "master")
     comments: dict[str, list[dict]] = {}
-    state = SimpleNamespace(full_run="success", released=True)
+    state = SimpleNamespace(full_run="success", released=True, unpublished=None)
 
     def merge(**files):
         for name, text in files.items():
@@ -79,8 +79,11 @@ def master(tmp_path, monkeypatch):
             raise AssertionError(path)
 
         def get_optional(self, path, *, query=None):
-            assert path == f"releases/tags/{BASE}"
-            name = "avibe_os-3.3.0rc11-py3-none-any.whl"
+            version = path.removeprefix("releases/tags/gh-v")
+            assert version.startswith("3.3.0rc")
+            if version == state.unpublished:
+                return None
+            name = f"avibe_os-{version}-py3-none-any.whl"
             return {"draft": not state.released, "assets": [{"name": name, "state": "uploaded"}]}
 
     def full_run(_api, sha):
@@ -94,7 +97,8 @@ def master(tmp_path, monkeypatch):
 
     def consent(sha, **changes):
         comments["7"] = [{
-            "body": f"program-layer consent {sha[::-1]} steward 2", "author_association": "OWNER",
+            "body": f"program-layer consent {sha[::-1]} steward 2", "user": {"id": 5381613},
+            "author_association": "COLLABORATOR",  # As the workflow reads it: the membership is private.
             "created_at": MERGED, "updated_at": MERGED, **changes,
         }]
 
@@ -185,7 +189,8 @@ def test_what_needs_a_persons_yes_waits_for_it(master, path, text, kind):
         {"body": f"program-layer consent {touching[::-1]}"},
         {"updated_at": late},
         {"created_at": late, "updated_at": late},
-        {"author_association": "NONE"},
+        {"user": {"id": 1}, "author_association": "MEMBER"},
+        {"user": None},
     ):
         master.consent(touching, **wrong)
         refused(master, later, "carries no consent")
@@ -204,6 +209,23 @@ def test_a_yes_is_asked_for_once_and_the_layer_after_still_says_what_is_in_it(ma
     later = master.merge(**{"core/a.py": "1"})
     plan = master.admit(later, place=2)  # The layer before this one was signed with that yes.
     assert (plan.touched, touching != later) == ({"sign-in": 2}, True)
+
+
+def test_what_an_app_brought_without_a_yes_reaches_no_older_app_by_a_layer(master):
+    master.merge(**{"storage/vault_service.py": "1"})
+    master.git("tag", "gh-v3.3.0rc12")
+    later = master.merge(**{"core/a.py": "1"})
+    plan = master.admit(later)
+    assert (plan.version, plan.over, plan.base_tag) == ("3.3.0rc12.post3", {"3.3.0rc12": 2}, "gh-v3.3.0rc12")
+    assert (plan.touched, plan.consents) == ({}, [])
+    # Until the new app is out the layer would lie over the one before, and there the yes is missing.
+    master.state.unpublished = "3.3.0rc12"
+    refused(master, later, "touches vault and carries no consent")
+    # What closes the road over the newest app is not led around it over an older one.
+    master.state.unpublished = None
+    master.merge(**{"storage/models.py": "1"})
+    master.git("tag", "gh-v3.3.0rc13")
+    refused(master, master.merge(**{"storage/models.py": "# empty\n"}), "no released app can carry")
 
 
 def test_the_kinds_by_path():

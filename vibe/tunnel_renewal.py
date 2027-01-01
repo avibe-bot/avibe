@@ -381,7 +381,7 @@ def _exchange(config, operation, survivor, end, check, *, replay=False):
     """One POST on the validated issuer connection. No redirects or reflected errors."""
     from vibe import remote_access as remote
     cloud = system.require_remote_access(config)
-    base, instance, secret = cloud.runtime_credentials()
+    base, instance, secret = system.request_credentials(cloud)
     target, _ = remote._normalize_pairing_backend_url(base)
     if not target or instance in ('.', '..'):
         raise _Retry

@@ -319,6 +319,17 @@ def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
     # Two adjacent matches followed by a gap of other backends. A strict
     # owner seek would skip the second match at the input's exact key.
     _accepted_input(recovery_engine, "other-10", 102, **ordinary)
+    # A mixed Session is not a match on its own. Its many pending inputs
+    # belong to a different backend, and its only Vibey input was consumed.
+    from storage.models import messages
+
+    consumed, _ = _accepted_input(recovery_engine, "other-2", 103, **ordinary)
+    with recovery_engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == consumed).values(context_seq=1))
+    for i in range(104, 124):
+        _accepted_input(recovery_engine, "other-2", i, backend="claude", **ordinary)
+    for i in range(124, 128):
+        _accepted_input(recovery_engine, "other-1", i, backend="claude", **ordinary)
     for analyzed in (False, True):
         if analyzed:
             with recovery_engine.begin() as conn:
@@ -328,6 +339,10 @@ def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
         assert "SEARCH session_turns USING COVERING INDEX ix_session_turns_recovery_owner (backend=?)" in plan, plan
         assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id>?)" in plan, plan
         assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id=?)" in plan, plan
+        # Match the two sets of Delivery identities without fetching wide
+        # Delivery or Turn table rows for every other-backend input.
+        assert "COVERING INDEX ix_message_deliveries_message (message_id=?)" in plan, plan
+        assert "COVERING INDEX ix_message_deliveries_recovery_owner (state=? AND session_id=? AND turn_id=?)" in plan, plan
         assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
 
 
@@ -396,6 +411,14 @@ def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine, s
     finally:
         event.remove(recovery_engine, "checkout", measure)
         event.remove(recovery_engine, "checkin", stop)
+
+    # A late pending input in a long Session must survive the index walk's
+    # bound; it is not enough to check only the first page of owners.
+    if not spread:
+        with recovery_engine.begin() as conn:
+            late = ["d996", "d997", "d998", "d999"]
+            conn.execute(messages.update().where(messages.c.id.in_(late)).values(context_seq=None))
+        assert _agent(recovery_engine)._sessions_with_unconsumed_inputs() == [_SESSION]
 
 
 def test_recovery_queries_seek_the_partial_index(recovery_engine) -> None:

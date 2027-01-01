@@ -613,6 +613,7 @@ private struct BrowserScreen: View {
                         deviceDescription: { appModel.describeDevice(instanceID: instance.id) },
                         healthBindingTicket: { await appModel.healthBindingTicket(instanceID: instance.id) },
                         directStatus: appModel.directStatusProvider,
+                        networkStatus: appModel.networkStatusProvider,
                         directHandover: appModel.directHandoverProvider,
                         directPreference: appModel.directPreferenceProvider,
                         directPageDiagnostics: appModel.directPageDiagnosticsProvider,

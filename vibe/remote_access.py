@@ -38,7 +38,7 @@ from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
 from core.process_isolation import pid_belongs_to_another_home
-from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
+from vibe.system_secrets import instance_proof, remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, connector_policy, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality, tunnel_renewal
 from vibe.authorization import is_personal_owner_grant, normalize_instance_role
@@ -2331,7 +2331,7 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             )
         )
         payload = {
-            "instance_secret": cloud.instance_secret,
+            "instance_secret": instance_proof(cloud),
             **runtime_status_payload(config, event=event, last_error=last_error),
         }
         try:
@@ -2652,7 +2652,7 @@ def _mint_instance_cloud_token(
             f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{cloud.instance_id}/{endpoint}",
             payload,
             timeout=timeout,
-            headers={"X-Vibe-Device-Secret": cloud.instance_secret},
+            headers={"X-Vibe-Device-Secret": instance_proof(cloud)},
         )
     except (BackendRequestError, RuntimeError):
         return None
@@ -2814,7 +2814,7 @@ def _device_json_request(
     headers = {
         "Accept": "application/json",
         "User-Agent": "avibe/dev",
-        "X-Vibe-Device-Secret": str(require_remote_access(config).instance_secret),
+        "X-Vibe-Device-Secret": instance_proof(require_remote_access(config)),
         **notice_headers(notice_language),
     }
     try:
