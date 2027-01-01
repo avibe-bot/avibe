@@ -635,16 +635,20 @@ def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
     )
 
 
+def _active_turn_query(session_id: str, *columns) -> Select[Any]:
+    # Match the unique partial index: there cannot be two owners to sort.
+    return select(*columns).where(session_turns.c.session_id == session_id, live_turn_predicate()).limit(1)
+
+
 @outside_read_family("turn_get")
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    return _one(
-        conn,
-        select(session_turns)
-        .where(session_turns.c.session_id == session_id)
-        # Match the unique partial index: there cannot be two owners to sort.
-        .where(live_turn_predicate())
-        .limit(1),
-    )
+    return _one(conn, _active_turn_query(session_id, session_turns))
+
+
+@outside_read_family("turn_get")
+def active_turn_created_at(conn: Connection, session_id: str) -> str | None:
+    """The live owner's creation time without dispatch text and receipts."""
+    return conn.scalar(_active_turn_query(session_id, session_turns.c.created_at))
 
 
 #: How an older version admitted the owner's words in a topic, in a Harness envelope. Such rows are only read.

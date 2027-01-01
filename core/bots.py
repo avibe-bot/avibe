@@ -38,12 +38,14 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from config import paths
+from config.json_time import json_loads
 from core.vibe_agents import (
     BOT_METADATA_KEY,
     MAIN_BOT_HANDLE,
     VibeAgent,
     VibeAgentStore,
     agent_bot_record,
+    bot_record_from_metadata,
     is_builtin_default_agent,
     is_main_bot_agent,
     normalize_agent_name,
@@ -360,7 +362,7 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
     if record is None:
         return None
     avatar = record.get("avatar")
-    kept_sid = str(record.get("session_id") or "").strip() or None
+    kept_sid = _kept_session_id(record)
     from_chat = dict(record["from_chat"]) if isinstance(record.get("from_chat"), dict) else None
     return Bot(
         handle=str(record["handle"]),
@@ -453,12 +455,29 @@ def _creation_order(bot: Bot) -> tuple[int, str, str]:
     return (0 if bot.builtin else 1, canonical_message_timestamp(bot.agent.created_at) or "", bot.handle)
 
 
+def _kept_session_id(record: dict[str, Any]) -> str | None:
+    return str(record.get("session_id") or "").strip() or None
+
+
+def _bot_agents(*columns):
+    return select(*columns).where(
+        agents.c.archived_at.is_(None),
+        func.json_extract(agents.c.metadata_json, f"$.{BOT_METADATA_KEY}.handle").is_not(None),
+    )
+
+
+def enabled_bot_session_ids(conn: Connection) -> frozenset[str]:
+    """Badge identity only: no prompts, profile construction or Project lookups."""
+    rows = conn.execute(_bot_agents(agents.c.enabled, agents.c.metadata_json))
+    return frozenset(
+        _kept_session_id(record) or bot_session_id(str(record["handle"]))
+        for enabled, raw in rows
+        if enabled and (record := bot_record_from_metadata(json_loads(raw, {})))
+    )
+
+
 def _agent_rows(conn: Connection) -> list[VibeAgent]:
-    rows = conn.execute(
-        select(agents).where(agents.c.archived_at.is_(None)).where(
-            func.json_extract(agents.c.metadata_json, f"$.{BOT_METADATA_KEY}.handle").is_not(None)
-        )
-    ).mappings().all()
+    rows = conn.execute(_bot_agents(agents)).mappings().all()
     return [VibeAgentStore._from_row(row) for row in rows]
 
 
