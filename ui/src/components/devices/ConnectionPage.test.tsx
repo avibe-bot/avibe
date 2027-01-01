@@ -613,9 +613,9 @@ describe('ConnectionPage · binding again', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: '重新绑定' }));
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText(said('如果这台电脑上的 Avibe 数据可能被人整个复制走过，请在 avibe.bot 上删除这个 Avibe，重新绑定后再把名字拿回来。'))).toBeTruthy();
+    expect(within(dialog).getByText(said('如果这台电脑上的 Avibe 数据可能被人整个复制走过，重新绑定以后，那一份的远程访问就会停止。'))).toBeTruthy();
     // The key is retired when it is done, not before; neither the account nor the address is promised.
-    expect(dialog.textContent).toContain('完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，已登录的设备会自动重新连上。');
+    expect(dialog.textContent).toContain('完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，手机和浏览器可能要重新登录一次。');
     expect(dialog.textContent).toContain('地址通常不变；如果变了，完成后这里会显示新地址');
     expect(dialog.textContent).not.toContain('立即作废');
     expect(start).not.toHaveBeenCalled();
@@ -1031,7 +1031,7 @@ describe('ConnectionPage · binding again', () => {
   it('names the way in the terminal for an organization, whose Avibe avibe.bot does not bind again from this page', async () => {
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
     const way = said('这个 Avibe 属于一个组织，要在终端里重新绑定：在运行 Avibe 的那台电脑上打开终端，运行 vibe remote login，用拥有这个 Avibe 的账号登录。');
-    const keeps = said('地址、能打开它的人和对话都不变；手机和浏览器要重新登录一次。');
+    const keeps = said('地址、能打开它的人和对话都不变；手机和浏览器可能要重新登录一次。');
     const page = mount(undefined, false, undefined, 'organization');
     expect(await screen.findByText(way)).toBeTruthy();
     expect(screen.getByText(keeps)).toBeTruthy();
