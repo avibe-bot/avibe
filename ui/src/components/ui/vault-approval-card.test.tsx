@@ -292,6 +292,15 @@ describe('VaultApprovalCard protected signing completion', () => {
       result: { scheme: 'ecdsa-secp256k1-recoverable', signature: 'cd'.repeat(64), recovery_id: 1 },
       completion: { digest: '00'.repeat(32), scheme: 'ecdsa-secp256k1-recoverable', signature: { signature: 'cd'.repeat(64), recovery_id: 1 } },
     },
+    ...[
+      { kind: 'arbitrary-content-v1', contentHex: '6869', hashAlgorithm: 'sha256', digest: '00'.repeat(32) },
+      { kind: 'raw-digest-v1', digest: '00'.repeat(32) },
+    ].map((context) => ({
+      label: `${context.kind}, with the context it was asked with`,
+      delivery: { scheme: 'ecdsa-secp256k1-der', digest: '00'.repeat(32), signing_context: context },
+      result: { scheme: 'ecdsa-secp256k1-der', signature: 'cd'.repeat(70), recovery_id: null },
+      completion: { digest: '00'.repeat(32), scheme: 'ecdsa-secp256k1-der', signature: { signature: 'cd'.repeat(70) }, signing_context: context },
+    })),
   ])('settles $label', async ({ delivery, result, completion }) => {
     api.listVaultSecrets.mockResolvedValue({ ok: true, secrets: [] });
     api.signVaultDigest.mockResolvedValue({ ok: true });
@@ -1508,7 +1517,12 @@ describe('VaultApprovalCard human-review order, reason, and silence visibility',
   });
 });
 
-describe('Protected arbitrary and chain-message approval card (vault/sign-any/*)', () => {
+describe('a Protected key signs content or a bare digest (vault/sign-any/*)', () => {
+  const protectedSignRequest = {
+    ...protectedAccess, request_type: 'sign', secret_name: 'SIGNING_KEY',
+    card: { request_type: 'sign', secret_name: 'SIGNING_KEY', kind: 'keypair', protection: 'protected', secret_unlock_material: { name: 'SIGNING_KEY', kind: 'keypair', envelope } },
+  } as unknown as VaultRequest;
+
   beforeEach(() => {
     api.listVaultSecrets.mockResolvedValue({ ok: true, secrets: [] });
   });
@@ -1551,7 +1565,10 @@ describe('Protected arbitrary and chain-message approval card (vault/sign-any/*)
     await i18n.changeLanguage('en');
   });
 
-  it('shows rawDigestNote on Protected raw-digest-v1 requests', () => {
+  it.each([
+    ['a bare digest', { kind: 'raw-digest-v1', digest: '9c'.repeat(32) }],
+    ['a typed order without its fields', { kind: 'arbitrary-content-v1', contentHex: `1901${'ab'.repeat(64)}`, hashAlgorithm: 'keccak256', digest: '9c'.repeat(32) }],
+  ])('shows the digest and its warning on a protected request with %s', (_label, signingContext) => {
     const digest = '9c'.repeat(32);
     const req: VaultRequest = {
       ...protectedSignRequest,
@@ -1559,7 +1576,7 @@ describe('Protected arbitrary and chain-message approval card (vault/sign-any/*)
       delivery: {
         scheme: 'ecdsa-secp256k1-recoverable',
         digest,
-        signing_context: { kind: 'raw-digest-v1', digest },
+        signing_context: signingContext,
       },
       card: {
         ...protectedSignRequest.card,
