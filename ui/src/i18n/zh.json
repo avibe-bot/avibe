@@ -6924,7 +6924,6 @@
       "ownerSessionUnavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。"
     },
     "onFailure": {
-      "none": "仅记录",
       "agent": "每次失败都报告",
       "auto": "同一错误连续两次，只报告一次",
       "autoOneShot": "立即报告"

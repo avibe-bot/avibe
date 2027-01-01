@@ -1643,7 +1643,6 @@ def _task_add_examples_text() -> str:
         By default, a recurring command reports the second matching failure once; a one-shot
           reports its first failure. Reports go to --session-id or the creating Session.
           Only if that Session is absent or cannot accept the report does the user get a notice.
-          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -3052,10 +3051,12 @@ def _task_kind(task) -> str:
     return "command" if (shell_command or command) else "message"
 
 
-def _task_on_failure(task) -> str:
-    _shell_command, _command, metadata = _task_command_fields(task)
-    value = str(metadata.get("on_failure") or "none").strip().lower()
-    return value or "none"
+def _task_on_failure(task) -> Optional[str]:
+    """A message task has no such policy."""
+    from storage.background import command_failure_policy
+
+    shell_command, command, metadata = _task_command_fields(task)
+    return command_failure_policy(metadata) if shell_command or command else None
 
 
 def _task_command_preview(task) -> str:
@@ -19308,9 +19309,10 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
-        help="Override the default: only record the failure (none), or report every failure (agent)",
+        help="Report every failure, not only a repeated one",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -19357,7 +19359,8 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        choices=["agent", "none"],  # ``none`` until 3.3.1: taken as the default (``_told_that_none_is_gone``).
+        metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
     )
