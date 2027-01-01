@@ -1957,4 +1957,24 @@ describe('PermissionsPage conflict handling', () => {
       { principal_kind: 'email', principal_value: 'new@example.com', access_role: 'viewer' },
     ]);
   });
+
+  it('displays a Viewer restricted project with redacted bindings as restricted, not owner_only or 0 bindings', async () => {
+    const viewerResp = response();
+    viewerResp.projection.access = { owner: { email: null, role: 'owner' }, entries: [] };
+    viewerResp.projection.directory = { members: [], groups: [] };
+    viewerResp.projection.projects = [
+      {
+        ...viewerResp.projection.projects[0]!,
+        access: { mode: 'restricted', revision: 2, bindings: [], bindings_redacted: true },
+      },
+    ];
+    api.getPermissions.mockResolvedValueOnce(viewerResp);
+    const user = userEvent.setup();
+    renderPage({ canManageAccessMembers: false, canManageProjectAccess: false });
+
+    await user.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
+    expect(screen.getByText('permissions.projects.modes.restricted')).toBeTruthy();
+    expect(screen.queryByText('permissions.projects.modes.owner_only')).toBeNull();
+    expect(screen.queryByText('permissions.projects.bindingCount')).toBeNull();
+  });
 });

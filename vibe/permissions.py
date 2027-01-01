@@ -1663,50 +1663,100 @@ def _viewer_policy_sync(visible_projects: list[dict[str, Any]]) -> dict[str, Any
     }
 
 
+def _allowlisted_viewer_instance(raw_instance: Any) -> dict[str, Any]:
+    if not isinstance(raw_instance, Mapping):
+        return {}
+    filtered: dict[str, Any] = {
+        key: raw_instance[key]
+        for key in (
+            "id",
+            "access_mode",
+            "permission_authority",
+            "local_mutation_allowed",
+            "authorization_revision",
+        )
+        if key in raw_instance
+    }
+    for optional_key in ("name", "public_url"):
+        if optional_key in raw_instance:
+            filtered[optional_key] = raw_instance[optional_key]
+    if "organization" in raw_instance:
+        org = raw_instance["organization"]
+        if isinstance(org, Mapping):
+            filtered["organization"] = {"id": org.get("id"), "name": org.get("name")}
+        elif org is None:
+            filtered["organization"] = None
+    return filtered
+
+
 def _filter_projection_for_viewer(
     projection: Mapping[str, Any],
     context: Any,
     conn: Connection,
 ) -> dict[str, Any]:
-    """Return a non-mutating Viewer projection: only locally openable projects, no addresses."""
+    """Return a non-mutating, strictly allowlisted Viewer projection:
+    only locally openable projects (using the current computer's local display_name) and zero addresses."""
     from storage import project_access_service
+    from storage.models import scope_settings, scopes
 
-    accessible_ids = (
-        project_access_service.accessible_project_ids(conn, context)
-        if context.can_read_instance
-        else set()
-    )
+    accessible_names: dict[str, str] = {}
+    if context.can_read_instance:
+        rows = conn.execute(
+            select(scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled)
+            .select_from(scopes.outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+            .where(scopes.c.platform == "avibe", scopes.c.scope_type == "project")
+        ).all()
+        for row in rows:
+            if row.enabled is not None and row.enabled == 0:
+                continue
+            pid = str(row.native_id)
+            if project_access_service.can_read_project(conn, context, pid):
+                accessible_names[pid] = str(row.display_name or "").strip() or pid
+
     visible_projects: list[dict[str, Any]] = []
     for raw_project in projection.get("projects") or ():
         if not isinstance(raw_project, Mapping):
             continue
         project_id = str(raw_project.get("project_id") or "")
-        if project_id not in accessible_ids:
+        if project_id not in accessible_names:
             continue
         if not _viewer_allowed_by_projected_project(context, raw_project):
             continue
-        access = raw_project.get("access")
-        filtered_access = (
-            {**access, "bindings": []}
-            if isinstance(access, Mapping)
-            else {"mode": "inherit", "revision": 0, "bindings": []}
-        )
-        sync = raw_project.get("sync")
+        raw_access = raw_project.get("access") if isinstance(raw_project.get("access"), Mapping) else {}
+        access_mode = str(raw_access.get("mode") or "inherit")
+        filtered_access: dict[str, Any] = {
+            "mode": access_mode,
+            "revision": raw_access.get("revision", 0),
+            "bindings": [],
+        }
+        if access_mode == "restricted":
+            filtered_access["bindings_redacted"] = True
+        raw_sync = raw_project.get("sync") if isinstance(raw_project.get("sync"), Mapping) else {}
         visible_projects.append(
             {
-                **raw_project,
+                "project_id": project_id,
+                "organization_id": raw_project.get("organization_id"),
+                "display_name": accessible_names[project_id],
                 "access": filtered_access,
-                **({"sync": dict(sync)} if isinstance(sync, Mapping) else {}),
+                "sync": {
+                    "status": raw_sync.get("status", "in_sync"),
+                    "desired_access_revision": raw_sync.get("desired_access_revision", 0),
+                    "applied_access_revision": raw_sync.get("applied_access_revision", 0),
+                    "last_synced_at": raw_sync.get("last_synced_at"),
+                },
             }
         )
 
-    raw_access = projection.get("access") if isinstance(projection.get("access"), Mapping) else {}
-    raw_owner = raw_access.get("owner") if isinstance(raw_access.get("owner"), Mapping) else {"role": "owner"}
+    capabilities = [
+        cap for cap in (projection.get("capabilities") or ())
+        if isinstance(cap, str)
+    ]
     return {
-        **projection,
+        "schema_version": projection.get("schema_version", 1),
+        "instance": _allowlisted_viewer_instance(projection.get("instance")),
+        "capabilities": capabilities,
         "access": {
-            **raw_access,
-            "owner": {**raw_owner, "email": None},
+            "owner": {"email": None, "role": "owner"},
             "entries": [],
         },
         "directory": {

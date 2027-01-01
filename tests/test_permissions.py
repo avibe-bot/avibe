@@ -2810,8 +2810,8 @@ def _seed_role_permissions_world(harness):
                 )
 
     for pid, name, enabled in (
-        ("proj_open", "Open Project", True),
-        ("proj_granted_email", "Viewer Email Project", True),
+        ("proj_open", "Current Local Open Name", True),
+        ("proj_granted_email", "Current Local Email Name", True),
         ("proj_granted_domain", "Viewer Domain Project", True),
         ("proj_granted_group", "Viewer Group Project", True),
         ("proj_secret", "Secret Restricted Project", True),
@@ -2889,8 +2889,9 @@ def _seed_role_permissions_world(harness):
             },
         }
 
+    harness.projection["extra_top_note"] = "top-level-extension-note"
     harness.projection["access"] = {
-        "owner": {"email": "owner@example.com", "role": "owner"},
+        "owner": {"email": "owner@example.com", "role": "owner", "user_id": "owner-account-id-99"},
         "entries": [
             {"kind": "email", "value": "member@example.com", "role": "member"},
             {"kind": "email", "value": "viewer@example.com", "role": "viewer"},
@@ -2909,10 +2910,13 @@ def _seed_role_permissions_world(harness):
         ],
     }
     harness.projection["projects"] = [
-        _proj("proj_open", "Open Project", "inherit", [], "in_sync"),
+        {
+            **_proj("proj_open", "Former Computer Open Name", "inherit", [], "in_sync"),
+            "extra_project_note": "project-extension-note",
+        },
         _proj(
             "proj_granted_email",
-            "Viewer Email Project",
+            "Former Computer Email Name",
             "restricted",
             [
                 {"principal_kind": "email", "principal_value": "Viewer@Example.com", "access_role": "viewer"},
@@ -2948,13 +2952,8 @@ def _seed_role_permissions_world(harness):
             "error",
         ),
         _proj("proj_archived", "Archived Project", "inherit", [], "in_sync"),
-        _proj(
-            "proj_prior_computer",
-            "Prior Computer Project",
-            "restricted",
-            [{"principal_kind": "email", "principal_value": "former@old.example", "access_role": "viewer"}],
-            "offline",
-        ),
+        # Prior-computer project has mode=inherit so absence alone (not its binding) excludes it.
+        _proj("proj_prior_computer", "Prior Computer Project", "inherit", [], "offline"),
         _proj(
             "proj_sync_gap",
             "Sync Gap Project",
@@ -2984,17 +2983,10 @@ def test_permissions_get_owner_sees_all_projects_and_addresses() -> None:
         ):
             assert response.status_code == 200
             projection = response.get_json()["projection"]
-            assert projection["access"]["owner"]["email"] == "owner@example.com"
-            assert len(projection["access"]["entries"]) == 4
-            assert len(projection["directory"]["members"]) == 2
-            assert len(projection["directory"]["groups"]) == 2
-            assert {p["project_id"] for p in projection["projects"]} == {
-                "proj_open", "proj_granted_email", "proj_granted_domain", "proj_granted_group",
-                "proj_secret", "proj_archived", "proj_prior_computer", "proj_sync_gap", "proj_stale_cache",
-            }
-            secret = next(p for p in projection["projects"] if p["project_id"] == "proj_secret")
-            assert len(secret["access"]["bindings"]) == 2
-            assert projection["policy_sync"]["projects"]["active"] == 9
+            assert projection["access"] == harness.projection["access"]
+            assert projection["directory"] == harness.projection["directory"]
+            assert projection["projects"] == harness.projection["projects"]
+            assert projection["policy_sync"] == harness.projection["policy_sync"]
     finally:
         harness.close()
 
@@ -3009,32 +3001,59 @@ def test_permissions_get_manager_sees_all_projects_and_addresses() -> None:
         response = harness.remote_client("member").get("/api/permissions", base_url=REMOTE_ORIGIN)
         assert response.status_code == 200
         projection = response.get_json()["projection"]
-        assert projection["access"]["owner"]["email"] == "owner@example.com"
-        assert len(projection["access"]["entries"]) == 4
-        assert len(projection["directory"]["members"]) == 2
-        assert len(projection["directory"]["groups"]) == 2
-        assert {p["project_id"] for p in projection["projects"]} == {
-            "proj_open", "proj_granted_email", "proj_granted_domain", "proj_granted_group",
-            "proj_secret", "proj_archived", "proj_prior_computer", "proj_sync_gap", "proj_stale_cache",
-        }
-        secret = next(p for p in projection["projects"] if p["project_id"] == "proj_secret")
-        assert len(secret["access"]["bindings"]) == 2
-        assert projection["policy_sync"]["projects"]["active"] == 9
+        assert projection["access"] == harness.projection["access"]
+        assert projection["directory"] == harness.projection["directory"]
+        assert projection["projects"] == harness.projection["projects"]
+        assert projection["policy_sync"] == harness.projection["policy_sync"]
     finally:
         harness.close()
 
 
 def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -> None:
-    """Viewer sees only projects they may open (live and cached/offline), with zero addresses,
-    no directory, no hidden counts, and without mutating the shared cache for Owners/Managers."""
+    """Viewer sees only projects they may open (live and cached/offline), using the current
+    computer's local display_name, with zero addresses, zero unknown extensions, bindings_redacted
+    distinguished from owner_only, no hidden counts, and zero in-memory or cache mutation."""
+    from copy import deepcopy
+    from storage.db import get_cached_sqlite_engine
     from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
     from vibe import remote_access
+    from vibe.authorization import AuthorizationContext
 
     harness = PermissionsScenarioHarness()
     try:
         _seed_role_permissions_world(harness)
         harness.config.remote_access.vibe_cloud.instance_kind = "organization"
         harness.config.save()
+
+        # Verify in-memory non-mutation directly on PermissionsProjectionResult.
+        raw_result = permissions.PermissionsProjectionResult(
+            projection=deepcopy(harness.projection),
+            source="live",
+        )
+        snapshot_before = deepcopy(raw_result.projection)
+        viewer_ctx = AuthorizationContext(
+            is_remote=True,
+            instance_role="viewer",
+            subject="subject-viewer",
+            email="viewer@example.com",
+            instance_id="inst-current",
+            instance_kind="organization",
+            instance_access_source="organization_group",
+            organization_id="org-1",
+            organization_member_id="mem-viewer",
+            organization_role="member",
+            group_ids=frozenset({"group-1"}),
+        )
+        with get_cached_sqlite_engine().connect() as conn:
+            direct_payload = permissions.response_payload(
+                raw_result,
+                harness.config,
+                context=viewer_ctx,
+                conn=conn,
+            )
+        assert raw_result.projection == snapshot_before
+        assert direct_payload["projection"]["access"]["owner"] == {"email": None, "role": "owner"}
+
         viewer = app.test_client()
         viewer_cookie = remote_session_cookie(
             harness.config,
@@ -3065,19 +3084,26 @@ def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -
             # Schema stays completely valid.
             permissions._validated_projection(projection, "inst-current")  # noqa: SLF001
 
-            # Only the 4 locally active projects the Viewer may open survive.
-            visible_ids = {p["project_id"] for p in projection["projects"]}
-            assert visible_ids == {
+            # Only the 4 locally active projects the Viewer may open survive, with local display names.
+            by_id = {p["project_id"]: p for p in projection["projects"]}
+            assert set(by_id) == {
                 "proj_open",
                 "proj_granted_email",
                 "proj_granted_domain",
                 "proj_granted_group",
             }
-            # No addresses or bindings on any returned project, access list, owner, or directory.
-            assert all(p["access"]["bindings"] == [] for p in projection["projects"])
-            assert projection["access"]["owner"] == {"email": None, "role": "owner"}
-            assert projection["access"]["entries"] == []
+            assert by_id["proj_open"]["display_name"] == "Current Local Open Name"
+            assert by_id["proj_granted_email"]["display_name"] == "Current Local Email Name"
+            assert "bindings_redacted" not in by_id["proj_open"]["access"]
+            for restricted_id in ("proj_granted_email", "proj_granted_domain", "proj_granted_group"):
+                assert by_id[restricted_id]["access"]["bindings"] == []
+                assert by_id[restricted_id]["access"]["bindings_redacted"] is True
+
+            # No addresses, owner user_id, directory, or unknown extensions.
+            assert projection["access"] == {"owner": {"email": None, "role": "owner"}, "entries": []}
             assert projection["directory"] == {"members": [], "groups": []}
+            assert "extra_top_note" not in projection
+            assert "extra_project_note" not in by_id["proj_open"]
 
             # Policy sync counts reflect ONLY visible projects (3 in_sync + 1 pending), zero resources.
             assert projection["policy_sync"] == {
@@ -3086,16 +3112,20 @@ def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -
                 "resources": {"active": 0, "error": 0, "offline": 0, "applying": 0, "in_sync": 0},
             }
 
-            # Raw JSON contains zero forbidden emails, domains, group IDs, or hidden project names.
+            # Raw JSON contains zero forbidden emails, domains, group IDs, account IDs, or prior/hidden names.
             raw_json = json.dumps(body)
             for forbidden in (
                 "owner@example.com",
+                "owner-account-id-99",
+                "top-level-extension-note",
+                "project-extension-note",
+                "Former Computer Open Name",
+                "Former Computer Email Name",
                 "member@example.com",
                 "viewer@example.com",
                 "coauthor@secret.example",
                 "lead@secret.example",
                 "alice@secret.example",
-                "former@old.example",
                 "partner.example",
                 "org-member@example.com",
                 "org-admin@example.com",
@@ -3118,8 +3148,8 @@ def test_permissions_get_viewer_sees_only_openable_projects_and_no_addresses() -
         owner_cached = harness.remote_client("owner").get("/api/permissions", base_url=REMOTE_ORIGIN)
         assert owner_cached.status_code == 200
         owner_proj = owner_cached.get_json()["projection"]
-        assert owner_proj["access"]["owner"]["email"] == "owner@example.com"
-        assert len(owner_proj["access"]["entries"]) == 4
-        assert len(owner_proj["projects"]) == 9
+        assert owner_proj["access"] == harness.projection["access"]
+        assert owner_proj["directory"] == harness.projection["directory"]
+        assert owner_proj["projects"] == harness.projection["projects"]
     finally:
         harness.close()

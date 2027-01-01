@@ -41,6 +41,7 @@ export type PermissionProject = {
     mode: 'inherit' | 'restricted';
     revision: number;
     bindings: ProjectBinding[];
+    bindings_redacted?: boolean;
   };
   sync: {
     status: ProjectSyncStatus;

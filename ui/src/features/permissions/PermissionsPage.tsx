@@ -1359,7 +1359,7 @@ export function PermissionsPage() {
                   <div key={project.project_id} className="grid gap-3 border-b border-border px-4 py-3 last:border-0 md:grid-cols-[minmax(220px,1fr)_150px_minmax(160px,1fr)_130px_90px] md:items-center">
                     <div className="flex min-w-0 items-center gap-3"><span className="grid size-9 shrink-0 place-items-center rounded-lg bg-cyan/10 text-cyan-ink"><FolderKey className="size-4" /></span><div className="min-w-0"><div className="truncate text-[12px] font-semibold">{project.display_name}</div><div className="truncate font-mono text-[10px] text-muted">{project.project_id}</div></div></div>
                     <Badge variant={mode === 'owner_only' ? 'warning' : mode === 'restricted' ? 'info' : 'secondary'}>{mode === 'owner_only' ? <LockKeyhole className="size-3" /> : mode === 'restricted' ? <ShieldCheck className="size-3" /> : <Users className="size-3" />}{t(`permissions.projects.modes.${mode}`)}</Badge>
-                    <span className="truncate text-[12px] text-muted">{mode === 'restricted' ? t('permissions.projects.bindingCount', { count: project.access.bindings.length }) : t(`permissions.projects.audience.${mode}`)}</span>
+                    <span className="truncate text-[12px] text-muted">{mode === 'restricted' ? (project.access.bindings_redacted ? '' : t('permissions.projects.bindingCount', { count: project.access.bindings.length })) : t(`permissions.projects.audience.${mode}`)}</span>
                     <SyncBadge status={project.sync.status} />
                     {projectAccessEditable ? <Button type="button" size="sm" variant="outline" onClick={() => setEditingProject(project)}>{t('permissions.actions.manage')}</Button> : <span />}
                   </div>
