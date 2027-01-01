@@ -2879,6 +2879,19 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ) {
         reportHold('hold_tap', null);
       }
+      // Held like a message while the recording part (voiceRuntimeLoader) was still on its way: nothing was
+      // recorded, and that is said. As a tap it would open the keyboard, or a Bot's conversation, without a word.
+      if (
+        current.reached
+        && !getLoadedVoiceRuntime()
+        && availableRef.current !== false
+        && voiceConsentForPress() === 'granted'
+        && Date.now() - current.startedAt >= HOLD_MIN_TAKE_MS
+      ) {
+        reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
+        end('mic-failed');
+        return;
+      }
       // Released before the hold: a tap, handled inside the gesture so it may focus.
       end(null);
       latest.current.onTap?.();

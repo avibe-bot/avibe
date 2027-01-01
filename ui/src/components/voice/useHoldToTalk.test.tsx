@@ -5121,6 +5121,31 @@ describe('plain release within 500 ms converts to a tap', () => {
     }
   });
 
+  it.each([[1_200, 'mic-failed', 0], [300, null, 1]] as const)(
+    'let go after %d ms while the recording part is on its way: outcome %s, taps %d', async (ms, outcome, taps) => {
+      let arrive!: (runtime: voiceRuntimeLoader.VoiceRuntime) => void;
+      const runtime = await loadVoiceRuntime();
+      const loadSpy = vi.spyOn(voiceRuntimeLoader, 'loadVoiceRuntime')
+        .mockReturnValue(new Promise((resolve) => { arrive = resolve; }));
+      const loadedSpy = vi.spyOn(voiceRuntimeLoader, 'getLoadedVoiceRuntime').mockReturnValue(null);
+      try {
+        const el = await mount();
+        onTap.mockClear();
+        down(el);
+        await elapse(ms);
+        up(el);
+        expect([hold.phase, hold.outcome]).toEqual(['idle', outcome]);
+        expect(onTap).toHaveBeenCalledTimes(taps);
+        // The part that comes now starts nothing for a finger that is gone.
+        arrive(runtime);
+        await flush();
+        expect([hold.phase, pipeline.takes.length]).toEqual(['idle', 0]);
+      } finally {
+        loadSpy.mockRestore();
+        loadedSpy.mockRestore();
+      }
+    });
+
   it('drives the pressing ring with CSS (zero per-frame React re-renders) and fires onRingStart once at ringDelayMs', async () => {
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
     const onRingStart = vi.fn();
