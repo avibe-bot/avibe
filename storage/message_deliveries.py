@@ -2430,6 +2430,15 @@ def _insert_message(
         raise RuntimeError("Delivery Message identity collided with different content")
 
 
+def initial_as_written(conn: Connection, turn_id: str) -> dict[str, Any]:
+    """A claimed Turn's input as its Message will have it. Acceptance merges some lines and says others in the system's name."""
+    return _merged_initial_snapshot([dict(row) for row in conn.execute(
+        select(message_deliveries)
+        .where(message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "initial")
+        .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)
+    ).mappings()])
+
+
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     snapshots = [_verified_snapshot(delivery) for delivery in deliveries]
     if continues_context(deliveries[0]):
