@@ -257,86 +257,105 @@ def test_protected_arbitrary_lifecycle_display_reason_audit_and_completion(monke
     assert done_sol["ok"] is True
 
 
-def test_cli_ergonomic_flags_and_size_and_downgrade_guards(monkeypatch, tmp_path):
-    """CLI builds valid A/B/C contexts, rejects >256 KiB cleanly, and forbids flag mixing/Ed25519 blind-digest."""
-    _enable_arbitrary_pin(monkeypatch, enabled=True)
-    priv, pub_hex = _make_secp_keypair()
+def _vault_sign(capsys, *words):
+    """`vibe vault sign` as an Agent types it: the exit code, and the one JSON object it prints."""
+    args = cli.build_parser().parse_args(["vault", "sign", *words, "--no-callback"])
+    with patch("vibe.cli._publish_cli_vaults_updated"):
+        code = cli.cmd_vault_sign(args)
+    printed = capsys.readouterr()
+    return code, json.loads(printed.out or printed.err)
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    from tests.test_vault_protected_hd import payload as hd_wallet
+
+    _enable_arbitrary_pin(monkeypatch)
+    _, pub_hex = _make_secp_keypair()
     _, ed_pub = _make_ed25519_keypair()
     _seed_protected_secp("ROOT_KEY", pub_hex)
     _seed_protected_ed25519("SOL_KEY", ed_pub)
+    return {"ROOT_KEY": "ROOT_KEY", "SOL_KEY": "SOL_KEY", "WALLET": api.create_vault_secret(hd_wallet())["secret"]["name"]}
 
-    # 1. a key list with the list before it
-    key_file = tmp_path / "keys-preimage.txt"
-    key_file.write_text('avibe:program-layer:keys:v1\n{"keys":[],"kind":"keys","schema_version":1,"version":1}', encoding="utf-8")
-    prev_file = tmp_path / "prev-keys.json"
-    before = b'{"keys":[],"kind":"keys","schema_version":1,"version":1}'
-    before_digest = hashlib.sha256(b"avibe:program-layer:keys:v1\n" + before).hexdigest()
-    prev_file.write_text(json.dumps({
-        "schema_version": 1, "payload": base64.b64encode(before).decode(), "signature": _sign_ecdsa_der(priv, before_digest),
-    }), encoding="utf-8")
 
-    with patch("vibe.cli._publish_cli_vaults_updated"), patch("vibe.cli._print_cli_payload") as printed:
-        args = argparse.Namespace(
-            name="ROOT_KEY", chain=None, account=None, address_type=None,
-            digest=None, message_hex=None, scheme="ecdsa-secp256k1-der",
-            signing_context_json=None, signing_context_file=None,
-            eip191_message=None, eip191_message_file=None,
-            bip322_message=None, bip322_message_file=None,
-            bip137_message=None, bip137_message_file=None,
-            bitcoin_network=None, bitcoin_address_type=None,
-            solana_message=None, solana_message_file=None,
-            content_text=None, content_file=str(key_file), content_hex=None,
-            hash_algorithm="sha256", hash_tag=None, content_name=None,
-            previous_keys_file=str(prev_file), blind_digest=False,
-            session_id=None, skill=None, operation_command=None, egress=None,
-            reason="Sign keys v1", no_callback=True, topic=None,
-        )
-        assert cli.cmd_vault_sign(args) == 0
-        _, kwargs = printed.call_args
-        req = kwargs["request"]
-        ctx = req["delivery"]["signing_context"]
-        assert ctx["kind"] == "arbitrary-content-v1"
-        assert ctx["contentName"] == "keys-preimage.txt"
-        assert ctx["previousSignedKeysEnvelope"] == prev_file.read_text(encoding="utf-8")
-        assert req["delivery"]["operation_context"]["display"]["reason"] == "Sign keys v1"
+def test_a_key_list_is_signed_from_its_file_with_the_list_before_it(keys, tmp_path, capsys):
+    priv, _ = _make_secp_keypair()
+    body = b'{"keys":[],"kind":"keys","schema_version":1,"version":1}'
+    (tmp_path / "list").write_bytes(b"avibe:program-layer:keys:v1\n" + body)
+    signature = _sign_ecdsa_der(priv, hashlib.sha256(b"avibe:program-layer:keys:v1\n" + body).hexdigest())
+    (tmp_path / "keys.json").write_text(json.dumps({"schema_version": 1, "payload": base64.b64encode(body).decode(), "signature": signature}), encoding="utf-8")
+    code, said = _vault_sign(capsys, "ROOT_KEY", "--content-file", str(tmp_path / "list"), "--previous-keys-file", str(tmp_path / "keys.json"), "--reason", "Sign keys v2")
+    assert code == 0, said
+    delivery = said["request"]["delivery"]
+    context = delivery["signing_context"]
+    assert (delivery["scheme"], context["kind"], context["contentName"]) == ("ecdsa-secp256k1-der", "arbitrary-content-v1", "list")
+    assert context["previousSignedKeysEnvelope"] == (tmp_path / "keys.json").read_text(encoding="utf-8")
+    assert delivery["operation_context"]["display"]["reason"] == "Sign keys v2"
 
-    # 2. >256 KiB file rejected with clear 256 KiB limit message
-    big_file = tmp_path / "release.bin"
-    big_file.write_bytes(b"x" * (vault_arbitrary.MAX_ARBITRARY_CONTENT_BYTES + 1))
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="262144-byte limit"):
-        vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(content_file=str(big_file), hash_algorithm="sha256", scheme="ecdsa-secp256k1-der"),
-            selection={},
-            get_compressed_public_key=lambda: pub_hex,
-        )
 
-    # 3. BIP-322 P2PKH rejected (must use --bip137-message); BIP-137 P2TR rejected (must use --bip322-message)
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="--bip137-message"):
-        vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(bip322_message="hi", bitcoin_address_type="p2pkh"),
-            selection={},
-            get_compressed_public_key=lambda: pub_hex,
-        )
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="--bip322-message"):
-        vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(bip137_message="hi", bitcoin_address_type="p2tr"),
-            selection={},
-            get_compressed_public_key=lambda: pub_hex,
-        )
+RECOVERABLE, DER, TAPROOT = "ecdsa-secp256k1-recoverable", "ecdsa-secp256k1-der", "schnorr-secp256k1-bip341-keypath"
 
-    # 4. --blind-digest refused with Ed25519 and mutually exclusive with --content-text
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="Ed25519"):
-        vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(blind_digest=True, digest="aa" * 32, scheme="ed25519"),
-            selection={},
-            get_compressed_public_key=lambda: pub_hex,
-        )
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="mutually exclusive"):
-        vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(blind_digest=True, digest="aa" * 32, content_text="hello"),
-            selection={},
-            get_compressed_public_key=lambda: pub_hex,
-        )
+
+@pytest.mark.parametrize("words, scheme, kind", [
+    (["ROOT_KEY"], DER, "arbitrary-content-v1"),  # what release checks read, and the only one a key list is shown under
+    (["ROOT_KEY", "--as", "keccak256"], RECOVERABLE, "arbitrary-content-v1"),
+    (["ROOT_KEY", "--as", "sha256", "--scheme", RECOVERABLE], RECOVERABLE, "arbitrary-content-v1"),
+    (["ROOT_KEY", "--as", "bip340-tagged", "--hash-tag", "App/1", "--scheme", "schnorr-secp256k1-bip340"], "schnorr-secp256k1-bip340", "arbitrary-content-v1"),
+    (["ROOT_KEY", "--as", "eip191"], RECOVERABLE, "eip-191-personal-sign-v1"),
+    (["ROOT_KEY", "--as", "bip137"], RECOVERABLE, "bitcoin-message-v1"),
+    (["ROOT_KEY", "--as", "bip322"], TAPROOT, "bitcoin-message-v1"),
+    (["ROOT_KEY", "--as", "bip322", "--address-type", "p2wpkh"], DER, "bitcoin-message-v1"),
+    (["SOL_KEY"], "ed25519", "arbitrary-content-v1"),  # a Solana site checks the bare text
+    (["SOL_KEY", "--as", "solana"], "ed25519", "solana-offchain-message-v1"),
+    (["WALLET", "--chain", "evm", "--as", "eip191"], RECOVERABLE, "eip-191-personal-sign-v1"),
+    (["WALLET", "--chain", "bitcoin", "--as", "bip322"], TAPROOT, "bitcoin-message-v1"),
+    (["WALLET", "--chain", "bitcoin", "--address-type", "p2pkh", "--as", "bip137"], RECOVERABLE, "bitcoin-message-v1"),
+    (["WALLET", "--chain", "solana"], "ed25519", "arbitrary-content-v1"),
+])
+def test_content_is_signed_with_what_its_receiver_checks(keys, capsys, words, scheme, kind):
+    code, said = _vault_sign(capsys, keys[words[0]], *words[1:], "--content-text", "hi")
+    assert code == 0, said
+    delivery = said["request"]["delivery"]
+    assert (delivery["scheme"], delivery["signing_context"]["kind"]) == (scheme, kind)
+    if scheme == "ed25519" and kind == "arbitrary-content-v1":
+        assert delivery["message_hex"] == b"hi".hex()
+
+
+@pytest.mark.parametrize("words, said", [
+    (["ROOT_KEY", "--content-text", "hi", "--content-hex", "6869"], "exactly one of"),
+    (["ROOT_KEY", "--content-text", "hi", "--blind-digest", "--digest", "aa" * 32], "exactly one of"),
+    (["ROOT_KEY", "--content-text", "hi", "--digest", "aa" * 32], "made from the content"),
+    (["ROOT_KEY", "--content-text", "hi", "--signing-context-json", "{}"], "cannot be combined"),
+    (["ROOT_KEY", "--as", "eip191"], "--as needs --content-text"),
+    (["ROOT_KEY", "--content-text", "hi", "--as", "bip340-tagged"], "belong together"),
+    (["ROOT_KEY", "--content-text", "hi", "--hash-tag", "App/1"], "belong together"),
+    (["ROOT_KEY", "--content-text", "hi", "--as", "bip322", "--address-type", "p2pkh"], "change --as or --address-type"),
+    (["ROOT_KEY", "--content-text", "hi", "--as", "bip137", "--address-type", "p2tr"], "change --as or --address-type"),
+    (["ROOT_KEY", "--content-text", "hi", "--as", "eip191", "--previous-keys-file", "x"], "list of program keys"),
+    (["ROOT_KEY", "--content-file", "BIG"], "262144-byte limit"),
+    (["ROOT_KEY", "--content-file", "BIG", "--as", "eip191"], "65536-byte limit"),
+    (["ROOT_KEY", "--blind-digest"], "needs --digest"),
+    (["ROOT_KEY", "--digest", "aa" * 32], "signs the content, not its digest"),  # no step down by itself
+    (["SOL_KEY", "--blind-digest", "--digest", "aa" * 32], "has no --blind-digest"),
+    (["WALLET", "--chain", "solana", "--blind-digest", "--digest", "aa" * 32], "has no --blind-digest"),
+    (["WALLET", "--chain", "bitcoin", "--content-text", "hi", "--as", "bip137"], "needs --address-type"),
+    (["NO_SUCH_KEY", "--content-text", "hi"], "not found"),
+])
+def test_a_request_that_cannot_be_made_says_what_is_wrong(keys, tmp_path, capsys, words, said):
+    big = tmp_path / "release.bin"
+    big.write_bytes(b"x" * (vault_arbitrary.MAX_ARBITRARY_CONTENT_BYTES + 1))
+    code, printed = _vault_sign(capsys, *[keys.get(word, str(big) if word == "BIG" else word) for word in words])
+    assert code == 1 and said in printed["error"], printed
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(select(vault_requests)).first() is None
+
+
+def test_the_command_offers_exactly_the_forms_there_are():
+    leaf = cli.build_parser()
+    for name in ("vault", "sign"):
+        leaf = next(action.choices[name] for action in leaf._actions if isinstance(action, argparse._SubParsersAction))
+    forms = next(action.choices for action in leaf._actions if "--as" in action.option_strings)
+    assert tuple(forms) == vault_arbitrary.CLI_MESSAGE_FORMS + vault_arbitrary.CLI_HASH_FORMS
 
 
 def test_protected_hd_allowed_schemes_and_validation():
@@ -445,35 +464,9 @@ def test_history_never_keeps_the_content_however_the_context_is_spelled(monkeypa
     assert json.loads(written[0])["content_sha256"] == context["digest"]
 
 
-@pytest.mark.parametrize("flags, scheme", [
-    ({"content_text": "a file"}, "ecdsa-secp256k1-der"),  # what release checks read, and the only one a key list is shown under
-    ({"content_text": "a file", "hash_algorithm": "keccak256"}, "ecdsa-secp256k1-recoverable"),
-    ({"content_text": "a file", "scheme": "ecdsa-secp256k1-recoverable"}, "ecdsa-secp256k1-recoverable"),
-    ({"content_text": "a file", "hash_algorithm": "raw-ed25519"}, "ed25519"),
-    ({"eip191_message": "hi"}, "ecdsa-secp256k1-recoverable"),
-    ({"bip137_message": "hi"}, "ecdsa-secp256k1-recoverable"),
-    ({"bip322_message": "hi"}, "schnorr-secp256k1-bip341-keypath"),
-    ({"bip322_message": "hi", "bitcoin_address_type": "p2wpkh"}, "ecdsa-secp256k1-der"),
-    ({"solana_message": "hi"}, "ed25519"),
-])
-def test_an_ordinary_key_signs_with_what_the_receiver_checks(flags, scheme):
-    built, digest, message_hex, context = vault_arbitrary.build_cli_signing_inputs(
-        argparse.Namespace(**flags), selection={}, get_compressed_public_key=lambda: BIP322_OFFICIAL_PUB)
-    assert built == scheme
-    if "scheme" not in flags:  # the same request as JSON, without a scheme
-        assert api._sign_input_from_payload({"digest": digest, "message_hex": message_hex, "signing_context": context})[0] == scheme
-
-
 @pytest.mark.parametrize("from_file", [False, True])
-def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(monkeypatch, tmp_path, capsys, from_file):
-    from tests.test_vault_protected_hd import payload as hd_wallet
-
-    _enable_arbitrary_pin(monkeypatch)
+def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(keys, tmp_path, capsys, from_file):
     _, pub_hex = _make_secp_keypair()
-    _seed_protected_secp("ROOT_KEY", pub_hex)
-    with api._vault_engine().begin() as conn:
-        seed_root(conn)
-    wallet = api.create_vault_secret(hd_wallet())["secret"]["name"]
 
     def bitcoin(standard, address_type, digest, algorithm):
         return {"kind": "bitcoin-message-v1", "standard": standard, "network": "bitcoin", "addressType": address_type,
@@ -482,16 +475,15 @@ def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(monkeypatch,
     bip137 = bitcoin("bip137", "p2wpkh", vault_arbitrary.compute_bip137_digest(b"hi"), "bip137-bitcoin-message")
     bip322 = bitcoin("bip322-simple", "p2tr", vault_arbitrary.compute_bip322_simple_digest(b"hi", pub_hex, "p2tr"), "bip322-simple-p2tr")
     for name, selection, context, scheme in (
-        (wallet, ["--chain", "bitcoin", "--address-type", "p2wpkh"], bip137, "ecdsa-secp256k1-recoverable"),
+        (keys["WALLET"], ["--chain", "bitcoin", "--address-type", "p2wpkh"], bip137, "ecdsa-secp256k1-recoverable"),
         ("ROOT_KEY", [], bip322, "schnorr-secp256k1-bip341-keypath"),
     ):
         path = tmp_path / "context.json"
         path.write_text(json.dumps(context), encoding="utf-8")
         given = ["--signing-context-file", str(path)] if from_file else ["--signing-context-json", json.dumps(context)]
-        args = cli.build_parser().parse_args(["vault", "sign", name, *selection, "--digest", context["digest"], *given, "--no-callback"])
-        with patch("vibe.cli._publish_cli_vaults_updated"):
-            assert cli.cmd_vault_sign(args) == 0, capsys.readouterr()
-        delivery = json.loads(capsys.readouterr().out)["request"]["delivery"]
+        code, said = _vault_sign(capsys, name, *selection, "--digest", context["digest"], *given)
+        assert code == 0, said
+        delivery = said["request"]["delivery"]
         assert (delivery["scheme"], delivery["signing_context"]) == (scheme, context)
 
 
@@ -499,19 +491,6 @@ def test_a_context_given_as_json_chooses_the_scheme_as_the_flags_do(monkeypatch,
 def test_a_name_the_secure_window_cannot_take_is_refused_here(name):
     with pytest.raises(vault_arbitrary.ArbitrarySigningError):
         vault_arbitrary.validate_context_shape(_context_of(b"x", contentName=name), digest=None, message_hex=None)
-
-
-def test_hd_message_flags_need_the_address_they_sign_for(monkeypatch):
-    def build(selection, **flags):
-        return vault_arbitrary.build_cli_signing_inputs(
-            argparse.Namespace(**flags), selection=selection, get_compressed_public_key=lambda: BIP322_OFFICIAL_PUB)
-
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="--address-type p2pkh or p2wpkh"):
-        build({"chain": "bitcoin"}, bip137_message="hi")
-    with pytest.raises(vault_arbitrary.ArbitrarySigningError, match="takes --address-type"):
-        build({"chain": "bitcoin"}, bip322_message="hi", bitcoin_address_type="p2wpkh")
-    assert build({"chain": "bitcoin"}, bip322_message="hi")[3]["addressType"] == "p2tr"
-    assert build({"chain": "bitcoin", "address_type": "p2pkh"}, bip137_message="hi")[0] == "ecdsa-secp256k1-recoverable"
 
 
 # (public key, message, Taproot digest, SegWit digest) as the signing page computes them: vault-sandbox 5e8e3fe0, build bfd48841.

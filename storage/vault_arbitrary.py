@@ -18,7 +18,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from storage import vault_addresses, vault_bitcoin, vault_solana
 
@@ -563,209 +563,106 @@ def _read_bounded_file(path_str: str, *, max_bytes: int, label: str) -> tuple[by
     with path.open("rb") as stream:
         raw = stream.read(max_bytes + 1)
     if len(raw) > max_bytes:
-        raise ArbitrarySigningError(
-            f"{label} exceeds the {max_bytes}-byte limit"
-            + (" (use --blind-digest --digest <sha256> for larger secp256k1 files)" if max_bytes == MAX_ARBITRARY_CONTENT_BYTES else "")
-        )
+        raise ArbitrarySigningError(f"{label} exceeds the {max_bytes}-byte limit")
     return raw, path.name
 
 
+# How `vibe vault sign --as` signs the content: a chain's message form, or the hash its receiver checks.
+CLI_MESSAGE_FORMS = ("eip191", "bip322", "bip137", "solana")
+CLI_HASH_FORMS = ("sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519")
+
+
+def _cli_content(args: Any, source: str, *, max_bytes: int) -> tuple[bytes, str | None]:
+    value = getattr(args, f"content_{source}")
+    label = f"--content-{source}"
+    if source == "file":
+        return _read_bounded_file(value, max_bytes=max_bytes, label=label)
+    if source == "hex":
+        text = value.strip().lower().removeprefix("0x")
+        return bytes.fromhex(_check_hex_bytes(text, field=label, max_bytes=max_bytes, allow_empty=True)), None
+    raw = value.encode("utf-8")
+    if len(raw) > max_bytes:
+        raise ArbitrarySigningError(f"{label} exceeds the {max_bytes}-byte limit")
+    return raw, None
+
+
 def build_cli_signing_inputs(
-    args: Any,
-    *,
-    selection: dict[str, Any],
-    get_compressed_public_key: Any,
-) -> tuple[str | None, str | None, str | None, dict[str, Any] | None]:
-    """Build ``(scheme, digest, message_hex, signing_context)`` from ergonomic A/B/C CLI flags.
+    args: Any, *, selection: dict[str, Any], get_compressed_public_key: Callable[[], str], is_solana_key: Callable[[], bool],
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """``(digest, message_hex, signing_context)`` of the content or bare digest in ``args``; three times None for neither.
 
-    Returns ``(None, None, None, None)`` when none of the new A/B/C flags were passed.
-    Never silently downgrades a structured request to ``raw-digest-v1``.
+    A request that is refused never turns into a bare digest by itself: that takes ``--blind-digest``.
     """
-    eip191_msg = getattr(args, "eip191_message", None)
-    eip191_file = getattr(args, "eip191_message_file", None)
-    bip322_msg = getattr(args, "bip322_message", None)
-    bip322_file = getattr(args, "bip322_message_file", None)
-    bip137_msg = getattr(args, "bip137_message", None)
-    bip137_file = getattr(args, "bip137_message_file", None)
-    sol_msg = getattr(args, "solana_message", None)
-    sol_file = getattr(args, "solana_message_file", None)
-    content_text = getattr(args, "content_text", None)
-    content_file = getattr(args, "content_file", None)
-    content_hex = getattr(args, "content_hex", None)
-    blind_digest = bool(getattr(args, "blind_digest", False))
-
-    modes = [
-        ("eip191", eip191_msg is not None or eip191_file is not None),
-        ("bip322", bip322_msg is not None or bip322_file is not None),
-        ("bip137", bip137_msg is not None or bip137_file is not None),
-        ("solana", sol_msg is not None or sol_file is not None),
-        ("content", content_text is not None or content_file is not None or content_hex is not None),
-        ("blind", blind_digest),
-    ]
-    active = [name for name, on in modes if on]
-    if not active:
-        return None, None, None, None
-    if len(active) > 1:
-        raise ArbitrarySigningError(f"signing mode flags are mutually exclusive: {', '.join(active)}")
+    sources = [name for name in ("text", "file", "hex") if getattr(args, f"content_{name}", None) is not None]
+    blind = bool(getattr(args, "blind_digest", False))
+    form, tag, previous = (getattr(args, name, None) for name in ("form", "hash_tag", "previous_keys_file"))
+    if not sources:
+        for flag, value in (("--as", form), ("--hash-tag", tag), ("--previous-keys-file", previous)):
+            if value is not None:
+                raise ArbitrarySigningError(f"{flag} needs --content-text, --content-file or --content-hex")
+        if not blind:
+            return None, None, None
+    if len(sources) + blind > 1:
+        raise ArbitrarySigningError("pass exactly one of --content-text, --content-file, --content-hex and --blind-digest")
     if getattr(args, "signing_context_json", None) is not None or getattr(args, "signing_context_file", None) is not None:
-        raise ArbitrarySigningError("cannot combine --signing-context-json/--signing-context-file with message, content, or --blind-digest flags")
+        raise ArbitrarySigningError("--signing-context-json/--signing-context-file cannot be combined with --content-* or --blind-digest")
+    digest, message_hex, chain = getattr(args, "digest", None), getattr(args, "message_hex", None), selection.get("chain")
+    scheme = getattr(args, "scheme", None)
+    ed25519 = scheme == vault_solana.SCHEME or chain == "solana"
+    if scheme is None and chain is None and (blind or form is None):
+        ed25519 = is_solana_key()
+    if blind:
+        if not digest or message_hex is not None:
+            raise ArbitrarySigningError("--blind-digest needs --digest HEX, and no --message-hex")
+        if ed25519:
+            raise ArbitrarySigningError("Ed25519 signs the exact bytes and has no --blind-digest")
+        digest = _check_digest(digest.strip().lower().removeprefix("0x"), field="--digest")
+        return digest, None, {"kind": RAW_DIGEST_CONTEXT_KIND, "digest": digest}
+    if digest is not None or message_hex is not None:
+        raise ArbitrarySigningError("the digest is made from the content; omit --digest and --message-hex")
 
-    mode = active[0]
-    explicit_scheme = getattr(args, "scheme", None)
-    if selection and getattr(args, "bitcoin_address_type", None):
-        raise ArbitrarySigningError("--bitcoin-address-type is for an ordinary key; an HD wallet takes --address-type")
-    if mode == "bip137" and selection.get("chain") == "bitcoin" and "address_type" not in selection:
-        raise ArbitrarySigningError("--bip137-message on an HD wallet needs --address-type p2pkh or p2wpkh")
+    form = form or ("raw-ed25519" if ed25519 else "sha256")
+    if (form == "bip340-tagged") != (tag is not None):
+        raise ArbitrarySigningError("--hash-tag and --as bip340-tagged belong together")
+    if form in CLI_MESSAGE_FORMS and previous is not None:
+        raise ArbitrarySigningError("--previous-keys-file belongs to a list of program keys, not to a message")
+    raw, file_name = _cli_content(args, sources[0], max_bytes=MAX_CHAIN_MESSAGE_BYTES if form in CLI_MESSAGE_FORMS else MAX_ARBITRARY_CONTENT_BYTES)
 
-    if mode == "eip191":
-        if eip191_msg is not None and eip191_file is not None:
-            raise ArbitrarySigningError("pass only one of --eip191-message or --eip191-message-file")
-        if getattr(args, "digest", None) is not None or getattr(args, "message_hex", None) is not None:
-            raise ArbitrarySigningError("--eip191-message computes its own digest; omit --digest and --message-hex")
-        raw = eip191_msg.encode("utf-8") if eip191_msg is not None else _read_bounded_file(eip191_file, max_bytes=MAX_CHAIN_MESSAGE_BYTES, label="--eip191-message-file")[0]
-        if len(raw) > MAX_CHAIN_MESSAGE_BYTES:
-            raise ArbitrarySigningError(f"EIP-191 message exceeds {MAX_CHAIN_MESSAGE_BYTES}-byte limit")
+    if form == "eip191":
         digest = compute_eip191_digest(raw)
-        scheme = explicit_scheme or "ecdsa-secp256k1-recoverable"
-        ctx = {"kind": EIP191_CONTEXT_KIND, "messageHex": raw.hex(), "digestAlgorithm": "eip191-personal-sign", "digest": digest}
-        return scheme, digest, None, ctx
-
-    if mode in ("bip322", "bip137"):
-        msg_val, file_val = (bip322_msg, bip322_file) if mode == "bip322" else (bip137_msg, bip137_file)
-        if msg_val is not None and file_val is not None:
-            raise ArbitrarySigningError(f"pass only one of --{mode}-message or --{mode}-message-file")
-        if getattr(args, "digest", None) is not None or getattr(args, "message_hex", None) is not None:
-            raise ArbitrarySigningError(f"--{mode}-message computes its own digest; omit --digest and --message-hex")
-        raw = msg_val.encode("utf-8") if msg_val is not None else _read_bounded_file(file_val, max_bytes=MAX_CHAIN_MESSAGE_BYTES, label=f"--{mode}-message-file")[0]
-        if len(raw) > MAX_CHAIN_MESSAGE_BYTES:
-            raise ArbitrarySigningError(f"Bitcoin message exceeds {MAX_CHAIN_MESSAGE_BYTES}-byte limit")
-        network = getattr(args, "bitcoin_network", None) or "bitcoin"
-        if network not in BITCOIN_NETWORKS:
-            raise ArbitrarySigningError(f"unsupported --bitcoin-network: {network!r}")
-        addr_type = getattr(args, "bitcoin_address_type", None) or selection.get("address_type") or ("p2tr" if mode == "bip322" else "p2pkh")
-        if mode == "bip322":
-            if addr_type not in {"p2tr", "p2wpkh"}:
-                raise ArbitrarySigningError("BIP-322 simple supports p2tr or p2wpkh only; use --bip137-message for p2pkh")
-            pub_hex = get_compressed_public_key()
-            digest = compute_bip322_simple_digest(raw, pub_hex, addr_type)
-            scheme = explicit_scheme or (vault_bitcoin.BITCOIN_SCHEME if addr_type == "p2tr" else vault_bitcoin.ECDSA_SCHEME)
-            ctx = {
-                "kind": BITCOIN_MESSAGE_CONTEXT_KIND,
-                "standard": "bip322-simple",
-                "network": network,
-                "addressType": addr_type,
-                "messageHex": raw.hex(),
-                "digestAlgorithm": f"bip322-simple-{addr_type}",
-                "digest": digest,
-            }
-            return scheme, digest, None, ctx
-        if addr_type not in {"p2pkh", "p2wpkh"}:
-            raise ArbitrarySigningError("BIP-137 supports p2pkh or p2wpkh only; use --bip322-message for p2tr")
-        digest = compute_bip137_digest(raw)
-        scheme = explicit_scheme or "ecdsa-secp256k1-recoverable"
-        ctx = {
-            "kind": BITCOIN_MESSAGE_CONTEXT_KIND,
-            "standard": "bip137",
-            "network": network,
-            "addressType": addr_type,
-            "messageHex": raw.hex(),
-            "digestAlgorithm": "bip137-bitcoin-message",
-            "digest": digest,
+        return digest, None, {"kind": EIP191_CONTEXT_KIND, "messageHex": raw.hex(), "digestAlgorithm": "eip191-personal-sign", "digest": digest}
+    if form == "solana":
+        try:
+            message_hex = encode_solana_offchain_message(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ArbitrarySigningError("a Solana off-chain message must be valid UTF-8") from exc
+        return None, message_hex, {"kind": SOLANA_OFFCHAIN_CONTEXT_KIND, "messageHex": message_hex}
+    if form in ("bip322", "bip137"):
+        address_type = getattr(args, "address_type", None)
+        if form == "bip137" and chain is not None and address_type is None:
+            raise ArbitrarySigningError("--as bip137 on a wallet needs --address-type p2pkh or p2wpkh")
+        address_type = address_type or ("p2tr" if form == "bip322" else "p2pkh")
+        if address_type not in (("p2tr", "p2wpkh") if form == "bip322" else ("p2pkh", "p2wpkh")):
+            raise ArbitrarySigningError("BIP-322 signs for p2tr or p2wpkh and BIP-137 for p2pkh or p2wpkh; change --as or --address-type")
+        digest = compute_bip322_simple_digest(raw, get_compressed_public_key(), address_type) if form == "bip322" else compute_bip137_digest(raw)
+        return digest, None, {
+            "kind": BITCOIN_MESSAGE_CONTEXT_KIND, "standard": "bip322-simple" if form == "bip322" else "bip137",
+            "network": "bitcoin", "addressType": address_type, "messageHex": raw.hex(),
+            "digestAlgorithm": f"bip322-simple-{address_type}" if form == "bip322" else "bip137-bitcoin-message", "digest": digest,
         }
-        return scheme, digest, None, ctx
 
-    if mode == "solana":
-        if sol_msg is not None and sol_file is not None:
-            raise ArbitrarySigningError("pass only one of --solana-message or --solana-message-file")
-        if getattr(args, "digest", None) is not None or getattr(args, "message_hex", None) is not None:
-            raise ArbitrarySigningError("--solana-message builds its own message_hex; omit --digest and --message-hex")
-        if sol_msg is not None:
-            text = sol_msg
-        else:
-            raw_bytes, _ = _read_bounded_file(sol_file, max_bytes=MAX_CHAIN_MESSAGE_BYTES, label="--solana-message-file")
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ArbitrarySigningError("--solana-message-file must be valid UTF-8") from exc
-        message_hex = encode_solana_offchain_message(text)
-        scheme = explicit_scheme or vault_solana.SCHEME
-        return scheme, None, message_hex, {"kind": SOLANA_OFFCHAIN_CONTEXT_KIND, "messageHex": message_hex}
-
-    if mode == "content":
-        chosen = sum(v is not None for v in (content_text, content_file, content_hex))
-        if chosen != 1:
-            raise ArbitrarySigningError("pass exactly one of --content-text, --content-file, or --content-hex")
-        if getattr(args, "digest", None) is not None or getattr(args, "message_hex", None) is not None:
-            raise ArbitrarySigningError("--content-* computes its own digest/message_hex; omit --digest and --message-hex")
-        default_name: str | None = None
-        if content_text is not None:
-            raw = content_text.encode("utf-8")
-            if len(raw) > MAX_ARBITRARY_CONTENT_BYTES:
-                raise ArbitrarySigningError(f"--content-text exceeds {MAX_ARBITRARY_CONTENT_BYTES}-byte limit")
-        elif content_file is not None:
-            raw, default_name = _read_bounded_file(content_file, max_bytes=MAX_ARBITRARY_CONTENT_BYTES, label="--content-file")
-        else:
-            normalized = content_hex.strip().lower()
-            if normalized.startswith("0x"):
-                normalized = normalized[2:]
-            _check_hex_bytes(normalized, field="--content-hex", max_bytes=MAX_ARBITRARY_CONTENT_BYTES, allow_empty=True)
-            raw = bytes.fromhex(normalized)
-        hash_alg = getattr(args, "hash_algorithm", None)
-        if not hash_alg:
-            if explicit_scheme == vault_solana.SCHEME or selection.get("chain") == "solana":
-                hash_alg = "raw-ed25519"
-            else:
-                hash_alg = "sha256"
-        if hash_alg not in ARBITRARY_HASH_ALGORITHMS:
-            raise ArbitrarySigningError(f"unsupported --hash-algorithm: {hash_alg!r}")
-        ctx: dict[str, Any] = {
-            "kind": ARBITRARY_CONTENT_CONTEXT_KIND,
-            "contentHex": raw.hex(),
-            "hashAlgorithm": hash_alg,
-        }
-        tag = getattr(args, "hash_tag", None)
-        if hash_alg == "bip340-tagged":
-            if not tag:
-                raise ArbitrarySigningError("--hash-algorithm bip340-tagged requires --hash-tag")
-            ctx["tag"] = tag
-        elif tag is not None:
-            raise ArbitrarySigningError("--hash-tag is only valid with --hash-algorithm bip340-tagged")
-        cname = getattr(args, "content_name", None) or default_name
-        if cname:
-            ctx["contentName"] = cname[:MAX_CONTENT_NAME_CHARS]
-        prev_keys_file = getattr(args, "previous_keys_file", None)
-        if prev_keys_file is not None:
-            prev_bytes, _ = _read_bounded_file(prev_keys_file, max_bytes=MAX_PREVIOUS_KEYS_ENVELOPE_BYTES, label="--previous-keys-file")
-            try:
-                ctx["previousSignedKeysEnvelope"] = prev_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ArbitrarySigningError("--previous-keys-file must be valid UTF-8 JSON") from exc
-        if hash_alg == "raw-ed25519":
-            scheme = explicit_scheme or vault_solana.SCHEME
-            return scheme, None, raw.hex(), ctx
-        digest = compute_arbitrary_digest(raw, hash_alg, tag)
-        ctx["digest"] = digest
-        scheme = explicit_scheme or (
-            vault_bitcoin.BITCOIN_SCHEME if selection.get("chain") == "bitcoin" and selection.get("address_type", "p2tr") == "p2tr"
-            else vault_bitcoin.ECDSA_SCHEME if selection.get("chain") == "bitcoin"
-            else "ecdsa-secp256k1-recoverable" if selection
-            else default_scheme(ctx)
-        )
-        return scheme, digest, None, ctx
-
-    # mode == "blind"
-    raw_digest = getattr(args, "digest", None)
-    if not raw_digest or getattr(args, "message_hex", None) is not None:
-        raise ArbitrarySigningError("--blind-digest requires --digest <64-hex> and cannot be used with --message-hex")
-    normalized_digest = raw_digest.strip().lower()
-    if normalized_digest.startswith("0x"):
-        normalized_digest = normalized_digest[2:]
-    _check_digest(normalized_digest, field="--digest")
-    if explicit_scheme == vault_solana.SCHEME or selection.get("chain") == "solana":
-        raise ArbitrarySigningError("Ed25519 signs exact raw message bytes and does not support --blind-digest")
-    scheme = explicit_scheme or (
-        vault_bitcoin.BITCOIN_SCHEME if selection.get("chain") == "bitcoin" and selection.get("address_type", "p2tr") == "p2tr"
-        else vault_bitcoin.ECDSA_SCHEME if selection.get("chain") == "bitcoin"
-        else "ecdsa-secp256k1-recoverable"
-    )
-    return scheme, normalized_digest, None, {"kind": RAW_DIGEST_CONTEXT_KIND, "digest": normalized_digest}
+    context: dict[str, Any] = {"kind": ARBITRARY_CONTENT_CONTEXT_KIND, "contentHex": raw.hex(), "hashAlgorithm": form}
+    if tag is not None:
+        context["tag"] = tag
+    if file_name:
+        context["contentName"] = file_name[:MAX_CONTENT_NAME_CHARS]
+    if previous is not None:
+        before, _ = _read_bounded_file(previous, max_bytes=MAX_PREVIOUS_KEYS_ENVELOPE_BYTES, label="--previous-keys-file")
+        try:
+            context["previousSignedKeysEnvelope"] = before.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ArbitrarySigningError("--previous-keys-file must be UTF-8 JSON") from exc
+    if form == "raw-ed25519":
+        return None, raw.hex(), context
+    context["digest"] = compute_arbitrary_digest(raw, form, tag)
+    return context["digest"], None, context

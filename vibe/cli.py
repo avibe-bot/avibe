@@ -9466,7 +9466,7 @@ def cmd_vault_request(args):
 
 def cmd_vault_sign(args):
     from vibe import api
-    from storage import vault_arbitrary, vault_crypto, vault_protected_hd, vault_service
+    from storage import vault_arbitrary, vault_crypto, vault_protected_hd, vault_service, vault_solana
 
     help_command = "vibe vault sign --help"
     name = getattr(args, "name", "")
@@ -9477,6 +9477,9 @@ def cmd_vault_sign(args):
             key: value for key in ("chain", "account", "address_type")
             if (value := getattr(args, key, None)) is not None
         }
+        if "chain" not in selection and getattr(args, "form", None) in ("bip322", "bip137"):
+            # An ordinary key has every address; here it says which one the message is signed for.
+            selection.pop("address_type", None)
         derivation = api._sign_derivation_from_payload(selection)
 
         def compressed_public_key() -> str:
@@ -9487,28 +9490,33 @@ def cmd_vault_sign(args):
                 return vault_service.require_compressed_signing_public_key(
                     vault_service.get_signing_public_key(conn, name, derivation=chosen))
 
+        def is_solana_key() -> bool:
+            with _open_vault_engine().connect() as conn:
+                return vault_solana.is_ed25519_key(vault_service.get_signing_public_key(conn, name))
+
         try:
-            scheme, digest, message_hex, signing_context = vault_arbitrary.build_cli_signing_inputs(
-                args, selection=selection, get_compressed_public_key=compressed_public_key,
+            digest, message_hex, given = vault_arbitrary.build_cli_signing_inputs(
+                args, selection=selection, get_compressed_public_key=compressed_public_key, is_solana_key=is_solana_key,
             )
         except vault_arbitrary.ArbitrarySigningError as exc:
             raise TaskCliError(str(exc), code="invalid_signing_context", help_command=help_command) from exc
-        built = signing_context is not None
-        # A message or content context decides the scheme, so it is read first; the other kinds keep their order.
-        given = signing_context if built else _read_vault_cli_signing_context(args, help_command=help_command)
+        built = given is not None
+        if not built:
+            digest, message_hex = getattr(args, "digest", None), getattr(args, "message_hex", None)
+            given = _read_vault_cli_signing_context(args, help_command=help_command)
         scheme, digest, message_hex = api._sign_input_from_payload(
             {
                 **selection,
-                "scheme": scheme if built else getattr(args, "scheme", None),
-                "digest": digest if built else getattr(args, "digest", None),
-                "message_hex": message_hex if built else getattr(args, "message_hex", None),
+                "scheme": getattr(args, "scheme", None),
+                "digest": digest,
+                "message_hex": message_hex,
+                # Content decides which schemes may sign it; the other kinds keep their order of checks.
                 **({"signing_context": given} if vault_arbitrary.is_arbitrary_or_message_context(given) else {}),
             }
         )
-        if not built:
-            signing_context = _vault_cli_signing_context(
-                args, given, digest=digest, message_hex=message_hex, help_command=help_command,
-            )
+        signing_context = given if built else _vault_cli_signing_context(
+            args, given, digest=digest, message_hex=message_hex, help_command=help_command,
+        )
         engine = _open_vault_engine()
         derivation = api._preflight_hd_signing(engine, name, derivation, scheme, signing_context=signing_context)
         with engine.begin() as conn:
@@ -9524,7 +9532,7 @@ def cmd_vault_sign(args):
             needs_approval = vault_service.sign_needs_approval(conn, name, derivation=derivation)
             if meta.get("protection") == "protected" and signing_context is None:
                 raise TaskCliError(
-                    "A Protected key signs the content, not its digest: pass the message or content flag for it (see help), or --signing-context-file "
+                    "A Protected key signs the content, not its digest: pass it with --content-text or --content-file (see help), or --signing-context-file "
                     "for a transaction. Only if the content cannot be had: --blind-digest; the user then sees the heaviest warning.",
                     code="missing_signing_context",
                     help_command=help_command,
@@ -18614,16 +18622,20 @@ def build_parser(*, account_browser: bool = False):
 
     vault_sign_parser = vault_subparsers.add_parser(
         "sign",
-        help="Sign a digest or a Solana message (protected and ask-first standard keys need approval)",
+        help="Sign a transaction, message, file or digest (protected and ask-first standard keys need approval)",
+        usage="vibe vault sign [options] name",
         description=(
-            "HD needs --chain. secp256k1 takes --digest; Solana takes exact --message-hex. "
-            "Protected/ask-first keys need approval (Solana: use a durable nonce; the caller creates and funds the nonce account). "
+            "Protected keys sign what the user can read: --content-* for messages, sign-ins and files, "
+            "a context for transactions and EIP-712. Standard keys take --digest, Solana the exact --message-hex. "
+            "HD needs --chain. Protected/ask-first keys need approval "
+            "(Solana: use a durable nonce; the caller creates and funds the nonce account). "
             'Contexts: {"kind":"solana-transaction-v1","messageHex":"HEX"}; '
             "bitcoin-taproot-keypath-v1 with schnorr-secp256k1-bip341-keypath; "
             "bitcoin-p2wpkh-v1/bitcoin-p2pkh-v1 with ecdsa-secp256k1-der (p2pkh: --signing-context-file)."
         ),
         epilog=(
-            "Example:\n"
+            "Examples:\n"
+            '  vibe vault sign ETH_KEY --content-text "$SIGN_IN" --as eip191 --reason "Sign in"\n'
             '  vibe vault sign SOLANA_KEY --scheme ed25519 --message-hex "$MESSAGE_HEX"'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -18632,7 +18644,7 @@ def build_parser(*, account_browser: bool = False):
     vault_sign_parser.add_argument("name", help="Keypair secret name")
     vault_sign_parser.add_argument("--chain", choices=["evm", "bitcoin", "solana"], help="HD chain")
     vault_sign_parser.add_argument("--account", type=int, metavar="N", help="HD index 0..19 (default 0)")
-    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD only, default p2tr")
+    vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD (default p2tr), or --as bip322|bip137")
     vault_sign_parser.add_argument("--digest", metavar="HEX", help="32-byte digest hex (secp256k1)")
     vault_sign_parser.add_argument(
         "--message-hex",
@@ -18665,33 +18677,17 @@ def build_parser(*, account_browser: bool = False):
         "--signing-context-file", metavar="PATH",
         help="Context UTF-8 file (<=2 MiB)",
     )
-    vault_sign_parser.add_argument("--eip191-message", metavar="TEXT", help="Ethereum EIP-191 personal_sign / SIWE text")
-    vault_sign_parser.add_argument("--eip191-message-file", metavar="PATH", help="Ethereum EIP-191 message file (<=64 KiB)")
-    vault_sign_parser.add_argument("--bip322-message", metavar="TEXT", help="Bitcoin BIP-322 simple message (P2TR or P2WPKH)")
-    vault_sign_parser.add_argument("--bip322-message-file", metavar="PATH", help="Bitcoin BIP-322 message file (<=64 KiB)")
-    vault_sign_parser.add_argument("--bip137-message", metavar="TEXT", help="Bitcoin BIP-137 message (P2PKH or P2WPKH)")
-    vault_sign_parser.add_argument("--bip137-message-file", metavar="PATH", help="Bitcoin BIP-137 message file (<=64 KiB)")
-    vault_sign_parser.add_argument("--bitcoin-network", choices=["bitcoin", "testnet", "signet", "regtest"], default=None, help="Bitcoin message network (default bitcoin)")
-    vault_sign_parser.add_argument("--bitcoin-address-type", choices=["p2pkh", "p2wpkh", "p2tr"], default=None, help="Ordinary key Bitcoin message address type")
-    vault_sign_parser.add_argument("--solana-message", metavar="TEXT", help="Solana off-chain UTF-8 message")
-    vault_sign_parser.add_argument("--solana-message-file", metavar="PATH", help="Solana off-chain UTF-8 message file (<=64 KiB)")
-    vault_sign_parser.add_argument("--content-text", metavar="TEXT", help="Arbitrary UTF-8 content to hash and review in sandbox (<=256 KiB)")
-    vault_sign_parser.add_argument("--content-file", metavar="PATH", help="Arbitrary file to hash and review in sandbox (<=256 KiB)")
-    vault_sign_parser.add_argument("--content-hex", metavar="HEX", help="Arbitrary hex bytes to hash and review in sandbox (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-text", metavar="TEXT", help="Content to sign (<=256 KiB)")
+    vault_sign_parser.add_argument("--content-file", metavar="PATH", help="... from a file")
+    vault_sign_parser.add_argument("--content-hex", metavar="HEX", help="... as hex")
     vault_sign_parser.add_argument(
-        "--hash-algorithm",
-        choices=["sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519"],
-        default=None,
-        help="Hash for --content-* (default sha256 for secp256k1, raw-ed25519 for ed25519)",
+        "--as", dest="form", metavar="FORM",
+        choices=["eip191", "bip322", "bip137", "solana", "sha256", "keccak256", "sha256d", "bip340-tagged", "raw-ed25519"],
+        help="%(choices)s (default sha256; Solana raw-ed25519)",
     )
-    vault_sign_parser.add_argument("--hash-tag", metavar="TAG", help="BIP-340 tag for --hash-algorithm bip340-tagged")
-    vault_sign_parser.add_argument("--content-name", metavar="NAME", help="Filename label shown in the Agent box")
-    vault_sign_parser.add_argument("--previous-keys-file", metavar="PATH", help="Previously root-signed program-layer keys.json for diff comparison")
-    vault_sign_parser.add_argument(
-        "--blind-digest",
-        action="store_true",
-        help="Explicit opt-in to sign a bare 32-byte --digest on a Protected secp256k1 key (heaviest warning; refused for ed25519)",
-    )
+    vault_sign_parser.add_argument("--hash-tag", metavar="TAG", help="Tag for bip340-tagged")
+    vault_sign_parser.add_argument("--previous-keys-file", metavar="PATH", help="Signed program key list before this one")
+    vault_sign_parser.add_argument("--blind-digest", action="store_true", help="Protected: sign only --digest (heaviest warning)")
     vault_sign_parser.add_argument(
         "--no-callback",
         action="store_true",
