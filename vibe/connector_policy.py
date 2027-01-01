@@ -78,54 +78,72 @@ def first_use() -> bool:
     return False
 
 
-def _attempts() -> tuple[Path, list] | None:
-    from vibe import remote_access as remote
+REASONS = ('launcher', 'early_exit', 'registration', 'delivery', 'tried_unreachable')
+_RETRY_AFTER = 30 * 24 * 60 * 60
 
+
+def _group(binary: str) -> dict:
     history = _history()
-    if not history or not first_use():
+    root = (paths.get_runtime_dir() / 'cloudflared' / 'versions').resolve()
+    version = Path(binary).relative_to(root).parts[0]
+    return {'system': history.name if history else None, 'binary_version': version, 'policy_version': VERSION}
+
+
+def tried_unreachable(binary: str) -> bool:
+    """An exception expires at the next start after 30 days, never on a running line."""
+    if not first_use():
+        return False
+    try:
+        data = runtime.read_json(paths.get_state_dir() / 'connector-unreachable.json')
+        if not isinstance(data, dict) or type(data.get('policy_version')) is not int:
+            return False
+        when = data.pop('failed_at', None)
+        return (type(when) is int and 0 < when <= time.time() < when + _RETRY_AFTER
+                and data == _group(binary))
+    except (OSError, ValueError, RecursionError, IndexError, OverflowError):
+        return False
+
+
+def remember_unreachable(binary: str, when: float) -> None:
+    if first_use():
+        runtime.write_json(paths.get_state_dir() / 'connector-unreachable.json',
+                           {**_group(binary), 'failed_at': int(when)})
+
+
+def request_key(binary: str) -> dict | None:
+    from vibe import connector_comparison, remote_access as remote
+
+    if not first_use():
         return None
     try:
         request = remote._connector_requested_path().stat()
-    except OSError:
+        return {**_group(binary), 'boot': connector_comparison._boot(),
+                'request': [request.st_dev, request.st_ino, request.st_mtime_ns]}
+    except (OSError, ValueError, IndexError):
         return None
-    return (paths.get_runtime_dir() / 'connector-first-start.json',
-            [history.name, request.st_dev, request.st_ino, request.st_mtime_ns])
 
 
-def failures(reason: str | None = None) -> str | None:
-    """Under the lifecycle lock: charge one finished primary, never a sample or spare."""
-    from vibe import remote_access as remote
-
-    attempt = _attempts()
-    if not attempt:
-        return None
-    path, key = attempt
+def take_early_exits(key: dict | None) -> int:
+    """Each primary consumes the streak. Only a reaped early exit can extend it."""
+    path = paths.get_runtime_dir() / 'connector-early-exits.json'
     try:
-        data = runtime.read_json(path) or {}
+        data = runtime.read_json(path)
+        path.unlink(missing_ok=True)
     except (OSError, ValueError, RecursionError):
-        data = {}
-    if not isinstance(data, dict) or data.get('request') != key:
-        data = {}
-    count = data.get('count')
-    if type(count) is not int or not 0 <= count <= 3:
-        count = 0
-    # An exit during boot can precede network configuration. Only use local
-    # interface facts here, never a DNS lookup or a dial under the lock.
-    if (reason or data.get('reason')) in ('registration', 'delivery') and not remote.network_interfaces(require_up=True)['interfaces']:
-        return None
-    if reason:
-        count = min(count + 1, 3)
-        runtime.write_json(path, {'request': key, 'count': count, 'reason': reason})
-    else:
-        reason = data.get('reason')
-    return reason if count == 3 and reason in ('launcher', 'registration', 'delivery') else None
+        return 0
+    if key and isinstance(data, dict) and data.get('key') == key:
+        count = data.get('count')
+        if type(count) is int and 1 <= count <= 2:
+            return count
+    return 0
 
 
-def consume_fallback(reason: str) -> None:
-    attempt = _attempts()
-    if not attempt or failures() != reason:
-        raise HandoverFailed()
-    attempt[0].unlink()
+def early_exit(key: dict, previous: int) -> bool:
+    if previous == 2:
+        return True  # One ordinary comparison, not yet a durable exception.
+    runtime.write_json(paths.get_runtime_dir() / 'connector-early-exits.json',
+                       {'key': key, 'count': previous + 1})
+    return False
 
 
 def managed_binary(binary: str) -> bool:
@@ -201,7 +219,8 @@ def _exec_observed(pid: int, start: str, command: list[str], info: os.stat_resul
 def spawn_macos(
     command: list[str], pid_path: Path, stdout: str, stderr: str, env: dict[str, str], *,
     ui_port: int, require_policy: bool, publish: Callable[[int, dict[str, Any]], None],
-    withdraw: Callable[[int], None], fallback: str | None = None,
+    withdraw: Callable[[int], None], fallback: str | None = None, watch_start: bool = False,
+    comparison_owner: list | None = None,
 ) -> int:
     """Hold the child at the exec boundary until the parent has admitted this launch."""
     failure = None
@@ -251,8 +270,9 @@ def spawn_macos(
                 publish(pid, {
                     'version': VERSION, 'state': 'applied' if answer == b'A' else 'unprotected',
                     'ui_port': ui_port, 'start': start, 'binary': binary,
-                    'device': info.st_dev, 'inode': info.st_ino,
+                    'device': info.st_dev, 'inode': info.st_ino, 'launched_at': time.monotonic(),
                     **({'reason': fallback or 'launcher'} if answer == b'U' else {}),
+                    **({'comparing': comparison_owner} if comparison_owner else {}),
                 })
                 if (runtime._read_pid_file(pid_path) != pid or process.poll() is not None
                         or runtime.process_start_token(pid) != start or not os.path.samestat(info, os.stat(binary))
@@ -268,12 +288,24 @@ def spawn_macos(
                     if _exec_observed(pid, start, command, info, pid_path):
                         if process.poll() is not None or time.monotonic() >= deadline:
                             break
+                        if watch_start:
+                            # Observe only the start of this child, never infer
+                            # an early death later from a missing status record.
+                            port = int(command[3].rsplit(':', 1)[1])
+                            while time.monotonic() < deadline:
+                                if process.poll() is not None:
+                                    failure = 'early_exit'
+                                    raise RuntimeError
+                                try:
+                                    if _listening(psutil.Process(pid).net_connections(kind='tcp'), port):
+                                        break
+                                except (psutil.Error, OSError):
+                                    break  # An inspection error is not a failure.
+                                time.sleep(.05)
                         return
                     time.sleep(min(0.02, max(0., deadline - time.monotonic())))
-                # After G, stock can already have exited during discovery.
-                # An unverifiable live process is never a failed registration.
                 if process.poll() is not None:
-                    failure = 'registration'
+                    failure = 'early_exit'
                 raise RuntimeError
 
             return runtime._spawn_owned_process(
@@ -283,6 +315,10 @@ def spawn_macos(
     except Exception:
         # Publication and identity errors never count, nor does a failed reap.
         raise HandoverFailed(failure=failure if reaped and not fallback else None) from None
+
+
+def _listening(rows, port: int) -> bool:
+    return any(row.status == psutil.CONN_LISTEN and row.laddr == ('127.0.0.1', port) for row in rows)
 
 
 def _observe(record: dict, ui_port: int, *, scope=None) -> str:
@@ -304,7 +340,7 @@ def _observe(record: dict, ui_port: int, *, scope=None) -> str:
         if not _matches(process, remote_access._connector_command(binary, url)):
             return 'unknown'
         rows = process.net_connections(kind='tcp')
-        if not any(row.status == psutil.CONN_LISTEN and row.laddr == ('127.0.0.1', port) for row in rows):
+        if not _listening(rows, port):
             return 'unknown'
         if scope is not None:
             from vibe import local_origin
@@ -337,13 +373,15 @@ def needs_delivery(record: dict) -> bool:
         return True
 
 
-def owns_active(record: dict, *, scope=None) -> bool:
-    from vibe import remote_access as remote
+def owns_active(record: dict, *, scope=None, comparing: bool = False) -> bool:
+    from vibe import connector_comparison, remote_access as remote
 
     receipt = record.get('network_policy')
-    return (isinstance(receipt, dict) and receipt.get('state') == 'applied'
+    expected = 'unprotected' if comparing else 'applied'
+    return (isinstance(receipt, dict) and receipt.get('state') == expected
+            and (not comparing or connector_comparison.pending(record))
             and remote._read_pid() == record.get('pid') and remote._state_connector('active') == record
-            and _observe(record, receipt.get('ui_port'), scope=scope) == 'applied')
+            and _observe(record, receipt.get('ui_port'), scope=scope) == expected)
 
 
 def registration(record: dict) -> bool | None:
@@ -381,6 +419,9 @@ def candidate_requires_policy(state: dict | None, pid: int | None, ui_port: int)
     if 'network_policy' not in active:
         # Before policy-aware launches neither the request nor the slot had it.
         return 'network_policy_target' in state
+    receipt = active.get('network_policy')
+    if isinstance(receipt, dict) and 'comparing' in receipt:
+        return True
     return _observe(active, ui_port) != 'unprotected'
 
 
@@ -416,7 +457,7 @@ def snapshot(pid: int | None, ui_port: int, *, running: bool) -> dict[str, Any]:
     report = {'schema_version': 1, 'state': _observe(active, ui_port) if running else 'unknown'}
     if report['state'] == 'unprotected':
         reason = active['network_policy'].get('reason')
-        if reason in ('launcher', 'registration', 'delivery'):
+        if reason in REASONS:
             report['reason'] = reason
     for slot in ('candidate', 'draining'):
         other = state.get(slot)

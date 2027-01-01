@@ -18,6 +18,7 @@ from vibe import connector_policy as policy
 if TYPE_CHECKING:
     import requests
 
+TRIAL_SECONDS = 120
 CHALLENGE = 'X-Avibe-Delivery-Challenge'
 ANSWER = 'X-Avibe-Delivery-Answer'
 
@@ -29,37 +30,60 @@ class Trial:
     since: float
     cancelled: bool = False
     returned: bool = False
-    gateway_failure: tuple[float, float] | None = None
+    gateway_failure: tuple[float, float, bool] | None = None
+    ever_registered: bool = False
+    unregistered_since: float | None = None
 
-    def cancel(self, *, unless_answered: bool = False, registered: bool = False, origin=None) -> bool:
+    def cancel(self) -> None:
+        global _pending
+        with _lock:
+            self.cancelled = True
+            if _pending and _pending.trial is self:
+                _pending = None
+
+    def retry_reason(self, origin, *, retire: str | None = None) -> str | None:
+        """Check before doing any work, then atomically retire against the same evidence."""
         from vibe import tunnel_quality
 
         global _pending
         with _lock:
+            now = time.monotonic()
             pending = _pending if _pending and _pending.trial is self else None
-            if unless_answered:
-                now = time.monotonic()
-                if (self.returned or self.cancelled or (pending and now < pending.deadline)
-                        or _inspecting or _received == self.active):
-                    return False
-                if registered:
-                    # A slow or missing local control cannot distinguish a
-                    # busy UI from an unreachable UI. Require the same window,
-                    # with fast local responses covering the gateway failure.
-                    if not self.gateway_failure or not tunnel_quality.fast_origin(origin, now):
-                        return False
-                    tick, failed_at = self.gateway_failure
-                    if (origin.window_start != tick or origin.window_end is None
-                            or origin.window_end < failed_at or origin.blind_ms >= 350):
-                        return False
-            self.cancelled = True
-            if pending:
-                _pending = None
-            return True
+            if (self.returned or self.cancelled or (pending and now < pending.deadline)
+                    or _inspecting or _received == self.active or now - self.since < TRIAL_SECONDS
+                    or not tunnel_quality.fast_origin(origin, now)):
+                return None
+            if self.ever_registered:
+                # A pre-registration 530 cannot retire a line that has since
+                # come up, even on a pinned protocol.
+                if not self.gateway_failure:
+                    return None
+                tick, failed_at, was_registered = self.gateway_failure
+                if (not was_registered or origin.window_start != tick or origin.window_end is None
+                        or origin.window_end < failed_at or origin.blind_ms >= 350):
+                    return None
+                reason = 'delivery'
+            elif self.unregistered_since is not None and now - self.unregistered_since >= TRIAL_SECONDS:
+                reason = 'registration'
+            else:
+                return None
+            if retire is not None:
+                if reason != retire:
+                    return None
+                self.cancelled = True
+                if pending:
+                    _pending = None
+            return reason
 
     def confirm(self) -> None:
         from vibe import binding_cut, binding_health, remote_access as remote
 
+        global _ordinary_return
+        if self.active['network_policy'].get('state') == 'unprotected':
+            with _lock:
+                if self.returned and not self.cancelled:
+                    _ordinary_return = self.active, self.url
+            return  # A comparison must never create a protected success.
         # Never hold lifecycle exclusion over a public request. On contention
         # retain the observation for the monitor's next tick, not another PID.
         try:
@@ -91,7 +115,13 @@ _pending: _Question | None = None
 # Visitors can precede the monitor's first tick or arrive while it is paused.
 # Keep their evidence across pauses, never across launch generations.
 _received: dict | None = None
+_ordinary_return: tuple[dict, str] | None = None
 _inspecting = 0
+
+
+def comparison_returned(active: dict, url: str) -> bool:
+    with _lock:
+        return _ordinary_return == (active, url)
 
 
 def carrying(active: dict) -> bool:
@@ -164,7 +194,9 @@ async def answer(scope, challenge: str) -> dict[str, str]:
     # The accepted TCP connection must belong to this exact launch, not
     # just to some connector or a client presenting forwarding headers.
     try:
-        if not await asyncio.wait_for(asyncio.to_thread(policy.owns_active, q.trial.active, scope=scope), .75):
+        comparing = q.trial.active['network_policy'].get('state') == 'unprotected'
+        check = asyncio.to_thread(policy.owns_active, q.trial.active, scope=scope, comparing=comparing)
+        if not await asyncio.wait_for(check, .75):
             return {}
     except Exception:
         return {}
@@ -178,25 +210,48 @@ async def answer(scope, challenge: str) -> dict[str, str]:
 class PublicProbe:
     """Monitor-owned. A pause revokes all outstanding windows immediately."""
 
-    def __init__(self):
+    def __init__(self, attempts: int):
         self.trial: Trial | None = None
+        self.attempts = attempts
+        self.registered: bool | None = None
+        self._seen_registered: dict | None = None
 
-    def arm(self, active: dict, url: str | None) -> Trial | None:
+    def arm(self, active: dict, url: str | None, *, registered: bool | None = None) -> Trial | None:
+        self.registered = registered
         current = self.trial
         receipt = active.get('network_policy')
-        eligible = (url and isinstance(receipt, dict) and receipt.get('state') == 'applied'
-                    and policy.needs_delivery(active))
-        if current:
-            if eligible and not current.cancelled and current.active == active and current.url == url:
-                if current.returned:
-                    current.confirm()
-                return current
-            current.cancel()
-        self.trial = Trial(active, url, time.monotonic()) if eligible else None
+        eligible = (url and isinstance(receipt, dict) and (
+            (receipt.get('state') == 'applied' and policy.needs_delivery(active))
+            or (receipt.get('state') == 'unprotected' and receipt.get('comparing') and receipt.get('reason') == 'delivery')))
+        if current and eligible and not current.cancelled and current.active == active and current.url == url:
+            if current.returned:
+                current.confirm()
+        else:
+            if current:
+                current.cancel()
+            now = time.monotonic()
+            since = receipt.get('launched_at') if eligible else None
+            if type(since) not in (int, float) or not 0 < since <= now:
+                since = now
+            self.trial = Trial(active, url, since) if eligible else None
+        if current and current.ever_registered:
+            self._seen_registered = current.active
+        if self.trial:
+            if registered is True or self._seen_registered == active:
+                self.trial.ever_registered = True
+            if registered is not False:
+                self.trial.unregistered_since = None
+            elif self.trial.unregistered_since is None:
+                self.trial.unregistered_since = time.monotonic()
         return self.trial
 
     def window(self, session, window_start=None):
-        return _Window(session, self.trial, window_start) if self.trial else session
+        trial = self.trial
+        if not trial:
+            return session
+        with _lock:
+            trial.gateway_failure = None
+        return _Window(session, trial, window_start, self.registered, self.attempts)
 
 
 @dataclass
@@ -204,7 +259,8 @@ class _Window:
     session: requests.Session
     trial: Trial
     tick: float | None
-    only_gateway_errors: bool = True
+    registered: bool | None
+    remaining: int
 
     def get(self, url, *, headers, timeout, **kwargs):
         global _pending
@@ -212,7 +268,6 @@ class _Window:
         with _lock:
             if not trial.cancelled and not trial.returned and trial.url == url:
                 q = _Question(trial, secrets.token_hex(16), time.monotonic() + timeout)
-                trial.gateway_failure = None  # No reuse if this attempt hangs in setup.
                 _pending = q
             else:
                 q = None
@@ -225,7 +280,10 @@ class _Window:
             # A busy UI can return 503 or miss the entire public deadline.
             # Neither is evidence that the gateway couldn't reach this UI.
             status = response.status_code
-            failed = status in (502, 504) or 520 <= status <= 530
+            # A proxy can produce these statuses locally without reaching
+            # the edge. Require its response marker too, never log the value.
+            failed = (not q.reply and (status in (502, 504) or 520 <= status <= 530)
+                      and bool(response.headers.get('CF-Ray', '').strip()))
         finally:
             # A retry cannot pass between accepting an answer and publishing
             # that fact. Discard a previous failure on inconclusive setup.
@@ -233,9 +291,10 @@ class _Window:
                 if _pending is q:
                     _pending = None
                     now = time.monotonic()
-                    self.only_gateway_errors &= failed and now < q.deadline
-                    if self.only_gateway_errors and self.tick is not None:
-                        trial.gateway_failure = self.tick, now
+                    if failed and now < q.deadline:
+                        self.remaining -= 1
+                        if self.remaining == 0 and self.tick is not None and self.registered is not None:
+                            trial.gateway_failure = self.tick, now, self.registered
                     if verified and now < q.deadline:
                         trial.returned = True
         if trial.returned:

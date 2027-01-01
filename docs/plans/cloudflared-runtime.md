@@ -78,11 +78,12 @@ Outbound TCP/UDP 53 includes loopback. TCP 853 and TCP/UDP 7844 exclude
 loopback, except for the UI's own TCP grant. These are port grants, not peer
 checks: they include LAN services and still apply if the UI uses that number.
 
-On first use for a macOS version, three failed confined launches or failures
-to serve the public address allow one ordinary startup. Record the reason
-and retry confinement at the next launch. Only count or spend a network
-failure while a non-loopback, non-link-local address is up. This is not an
-Internet test: VPNs and virtual bridges can keep addresses while offline.
+Before the first confirmed delivery on a macOS version, compare one ordinary
+startup after a reaped launcher failure, three consecutive pre-listener exits,
+two minutes of observed non-registration, or evidence of a delivery failure
+on a registered line at least two minutes old. For network failures require
+an up non-loopback, non-link-local address. This is not an Internet test:
+VPNs and virtual bridges can keep addresses while offline.
 
 Registration, including a positive `/ready` response, only describes the
 transport. To remember success, the UI's existing public health probe must
@@ -90,8 +91,10 @@ receive a fresh response from this UI through the confined connector. Verify
 the accepted connection against that process and recheck the active slot and
 launch identity before recording the stock version and policy number. An
 unrelated 200, a cached response or a reply through a different process is
-not proof. On a registered line, retry only after gateway responses (502,
-504 or 520–530) with fast local control replies covering that same window.
+not proof. On a registered line each attempt in a full window must return
+502, 504 or 520–530 with a `CF-Ray` marker, with fast local control replies
+covering the same window. Check registration at dispatch and again at the
+decision. A pre-registration error cannot retire a newly registered line.
 A slow UI, its own 503, setup errors and response timeouts are inconclusive.
 A visitor's request on this launch's actual socket preserves the line even
 if this computer cannot reach its own public address. It does not establish
@@ -100,6 +103,24 @@ registered but inaccessible line may remain so: first restore access to
 the public name from this computer. There is no manual policy bypass.
 Neither a pin nor a rule change resets the history. An unreadable success
 record is not evidence of a new installation.
+
+Check the connector's own `/config` before retiring a registered line.
+Require the public hostname to point to this UI, with other services limited
+to the same origin or an HTTP status. Version -1 is not a configured route.
+The comparison uses the configured transport. Publish its pending status
+before exec, poll for the origin every 200 ms and reject a mismatched route
+immediately. Require registration within two minutes and a matching route
+within five seconds of observing registration. Only a delivery comparison
+also needs a public round trip, through that ordinary launch. It cannot earn
+a protected success. These are startup checks, not continuous monitoring.
+
+If the comparison fails, stop the verified generation and resume confined
+starts without another comparison this boot. Reconcile an interrupted trial
+on restart; no independent supervisor remains if all of Avibe exits. After a
+successful comparison, prefer ordinary starts for the same macOS release,
+stock version and policy for 30 days. Report `tried_unreachable` and never
+extend the interval on reuse. Expiry takes effect on the next launch, not
+by cutting a serving connection.
 
 Before the next pin or policy change, ship the immediately preceding pair
 as well. After three unsuccessful attempts with the new pair, retry **only**

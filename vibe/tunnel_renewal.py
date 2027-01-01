@@ -520,7 +520,7 @@ def _serving(record):
         return False
     body = json.loads(_metrics(record, '/ready'))
     lines = body.get('readyConnections')
-    if type(lines) is not int or lines < 0 or body.get('status') not in (200, 503):
+    if type(lines) is not int or lines < 0 or body.get('status') != (200 if lines else 503):
         raise _Retry
     return lines > 0
 

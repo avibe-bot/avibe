@@ -13,7 +13,7 @@ import pytest
 from config import paths
 from core.process_isolation import PROCESS_HOME_ENV
 from tests.test_remote_access_vibe_cloud import _config
-from vibe import connector_delivery as delivery, connector_policy, local_origin, remote_access as remote, runtime
+from vibe import connector_comparison as comparison, connector_delivery as delivery, connector_policy, local_origin, remote_access as remote, runtime
 
 
 @pytest.fixture
@@ -51,7 +51,7 @@ def serving(tmp_path, monkeypatch):
     monkeypatch.setattr(remote, '_local_ui_healthy', lambda config: True)
     monkeypatch.setattr(remote, '_observed_cloudflared_origin_service', lambda: None)
     monkeypatch.setattr(remote, 'tunnel_quality_snapshot', lambda: {'schema_version': 2, 'state': 'healthy'})
-    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: live[pid].token)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: live[pid].token if pid in live else None)
     original = remote.psutil.Process
     monkeypatch.setattr(remote.psutil, 'Process', lambda pid=None: live[pid] if pid in live else original(pid))
     return SimpleNamespace(config=config, state=state, live=live, slot=slot, binary=binary)
@@ -229,6 +229,11 @@ def test_older_receiver_keeps_the_heartbeat_and_supported_fields(monkeypatch, gu
         [baseline | capability] if guest else [baseline, baseline])
 
 
+def _configured_origin(service='http://127.0.0.1:5013', *, version=1, extra=()):
+    return json.dumps({'version': version, 'config': {'warp-routing': {}, 'ingress': [
+        {'hostname': 'alex.avibe.bot', 'service': service}, *extra, {'service': 'http_status:404'}]}}).encode()
+
+
 @pytest.fixture
 def launch(serving, monkeypatch):
     """Use real pipes and owned-process rollback, with only the OS child simulated."""
@@ -257,6 +262,13 @@ def launch(serving, monkeypatch):
     monkeypatch.setattr(runtime, 'get_working_dir', lambda: serving.binary.parent)
     child = SimpleNamespace(reply=b'A', defect=None, attempts=[], reaped=[], admitted=[], fds=[], pid=42,
                             before_exec=None, during_exec=None)
+    child.comparisons = []
+    monkeypatch.setattr(comparison, '_boot', lambda: 'boot-a')
+    serving.live[71] = SimpleNamespace(token='owner')
+    monkeypatch.setattr(comparison, 'owner', lambda: [71, 'owner'])
+    child.start_worker = comparison.start
+    monkeypatch.setattr(comparison, 'start', lambda *args: child.comparisons.append(args))
+    monkeypatch.setattr(remote, 'origin_service_for_pairing', lambda cfg: 'http://127.0.0.1:5013')
     command = remote._connector_command(str(serving.binary), 'http://127.0.0.1:5152')
 
     class Process:
@@ -269,7 +281,7 @@ def launch(serving, monkeypatch):
                 argv = [*argv[:4], *argv[5:]]
             else:
                 assert Path(argv[4]) == Path(connector_policy.__file__).with_name('connector_macos.py')
-            assert argv[7:] == ['5013', *command]
+            assert argv[7:] == [os.environ['VIBE_UI_PORT'], *command]
             self.pid = child.pid
             self.fallback = fallback
             result, permit = map(int, argv[5:7])
@@ -400,13 +412,10 @@ def test_managed_start_reports_the_same_process_even_after_a_local_refusal(servi
     remote._state_path().unlink()
     launch.reply = reply
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
-    if reply == b'U':
-        for _ in range(2):
-            assert not remote.start(serving.config)['ok'] and not launch.admitted
     result = remote.start(serving.config)
     assert result['ok'] and result['pid'] == 42
     assert launch.admitted == [42]
-    assert launch.reaped == ([42] * 3 if reply == b'U' else [])
+    assert launch.reaped == ([42] if reply == b'U' else [])
     expected = 'applied' if reply == b'A' else 'unprotected'
     assert result['network_policy']['state'] == expected
     if reply == b'U':
@@ -414,7 +423,7 @@ def test_managed_start_reports_the_same_process_even_after_a_local_refusal(servi
     assert remote._state_connector('active')['network_policy']['start'] == 'birth-42'
     assert remote.runtime_status_payload(serving.config)['network_policy'] == result['network_policy']
     assert remote.start(serving.config)['started'] is False
-    assert launch.attempts == (['quic'] * 3 + ['auto'] if reply == b'U' else ['quic'])
+    assert launch.attempts == (['quic', 'auto'] if reply == b'U' else ['quic'])
 
 
 @pytest.fixture
@@ -439,15 +448,17 @@ def outside(serving, launch, monkeypatch):
     monkeypatch.setattr(local_origin, '_connected', lambda s: s is sock and wire.fault != 'closed')
 
     def get(target, *, headers, timeout, allow_redirects):
-        assert not allow_redirects and target == url
+        assert not allow_redirects and target == wire.url
         challenge = headers.get(delivery.CHALLENGE)
         if challenge:
             assert challenge not in wire.questions
             wire.questions.append(challenge)
         if wire.fault == 'setup':
             raise remote.requests.Timeout()
-        if wire.fault == 'gateway' or type(wire.fault) is int:
-            return SimpleNamespace(status_code=502 if wire.fault == 'gateway' else wire.fault, headers={}, close=lambda: None)
+        if wire.fault in ('gateway', 'proxy_reply', 'partial') or type(wire.fault) is int:
+            status = wire.fault if type(wire.fault) is int else 502
+            attributed = wire.fault != 'proxy_reply' and not (wire.fault == 'partial' and len(wire.questions) % 3 == 2)
+            return SimpleNamespace(status_code=status, headers={'CF-Ray': '1234-XYZ'} if attributed else {}, close=lambda: None)
         if wire.fault in ('lost', 'short'):
             raise remote.tunnel_quality._HealthResponseTimeout(3100 if wire.fault == 'lost' else 15)
         if wire.fault == 'echo':
@@ -499,14 +510,14 @@ def outside(serving, launch, monkeypatch):
         wire.cached = SimpleNamespace(status_code=status, headers=reply.headers, close=lambda: None)
         return wire.cached
 
-    probe = delivery.PublicProbe()
+    probe = delivery.PublicProbe(1)
     wire.session = SimpleNamespace(get=get, close=lambda: None)
     wire.probe = probe
-    wire.arm = lambda: probe.arm(remote._state_connector('active') or {}, url)
+    wire.arm = lambda registered=True: probe.arm(remote._state_connector('active') or {}, url, registered=registered)
     wire.pause = lambda: probe.arm({}, None)
     def ask():
         wire.tick = delivery.time.monotonic()
-        return remote.tunnel_quality.probe_request_path(probe.window(wire.session, wire.tick), url, attempts=1)
+        return remote.tunnel_quality.probe_request_path(probe.window(wire.session, wire.tick), wire.url, attempts=1)
 
     def retry(trial):
         now = delivery.time.monotonic()
@@ -514,7 +525,7 @@ def outside(serving, launch, monkeypatch):
         return remote._retry_undelivered_connector(trial, local)
 
     wire.ask, wire.retry = ask, retry
-    wire.arm()
+    wire.arm(registered=None)  # No transport sample before the first tick.
     yield wire
     wire.pause()
 
@@ -562,8 +573,6 @@ def test_one_delivery_keeps_this_os_protected_across_restarts(serving, launch, o
     launch.pid = 43
     launch.admitted.clear()
     launch.reply = b'U'
-    for _ in range(2):
-        assert not remote.start(serving.config)['ok']
     result = remote.start(serving.config)
     assert result['ok'] == (event == 'new_os')
     assert launch.admitted == ([43] if event == 'new_os' else [])
@@ -619,10 +628,11 @@ def test_delivery_and_retirement_share_one_decision(outside, monkeypatch, fault)
     outside.fault = 'gateway'
     outside.ask()  # Retirement must be otherwise eligible, even with a question pending.
     outside.fault = None
-    trial.since -= 31
+    trial.since -= 121
     stopped = []
     monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: stopped.append(pid) or False)
-    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":200,"readyConnections":1}')
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                        if path == '/config' else b'{"status":200,"readyConnections":1}')
     monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
     monkeypatch.setattr(remote, '_RECOVERY_THREAD', None)
     if fault == 'pause':
@@ -683,19 +693,31 @@ def test_only_a_live_confined_registration_counts(serving, launch, monkeypatch, 
     assert not (paths.get_state_dir() / 'connector-macos-26.6.2.json').exists()
 
 
-@pytest.mark.parametrize('mode', ['unregistered', 'ready', 'recover', 'unknown', 'late_success', 'busy', 'denied',
-                                  'cut', 'not_stopped', 'offline', 'unknown_link', 'spare_marker', 'spare_record'])
-def test_only_finished_first_launches_without_delivery_pay_for_an_ordinary_start(
+@pytest.mark.parametrize('mode', ['unregistered', 'ready', 'unknown', 'late_success', 'busy', 'denied',
+                                  'cut', 'not_stopped', 'offline', 'unknown_link', 'spare_marker', 'spare_record',
+                                  'wrong_origin', 'not_configured', 'unreadable', 'claim_failed', 'wrong_unregistered',
+                                  'late_registration', 'success_race', 'changed_launch'])
+def test_only_a_confirmed_undeliverable_launch_allows_one_switch(
     serving, launch, outside, monkeypatch, mode,
 ):
     monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
     monkeypatch.setattr(remote, '_RECOVERY_THREAD', object() if mode == 'busy' else None)
 
+    never = mode in ('unregistered', 'wrong_unregistered', 'late_registration')
+    reads = []
+
     def metrics(record, path):
+        reads.append(path)
+        if path == '/config':
+            if mode in ('wrong_origin', 'wrong_unregistered'):
+                return _configured_origin('http://127.0.0.1:5014')
+            if mode == 'unreadable':
+                raise OSError
+            return _configured_origin(version=-1 if never or mode == 'not_configured' else 1)
         assert path == '/ready'
         if mode == 'unknown':
             raise OSError
-        if mode == 'unregistered':
+        if never and not (mode == 'late_registration' and reads.count('/ready') > 1):
             return b'{"status":503,"readyConnections":0}'
         return b'{"status":200,"readyConnections":1}'
 
@@ -712,7 +734,10 @@ def test_only_finished_first_launches_without_delivery_pay_for_an_ordinary_start
 
     monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
     monkeypatch.setattr(runtime, 'stop_pid', stop)
-    original = outside.arm()
+    outside.pause()
+    original = outside.arm(registered=not never)
+    if never:
+        original.unregistered_since -= 121
     assert not outside.retry(original)
     if mode == 'denied':
         monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
@@ -726,40 +751,357 @@ def test_only_finished_first_launches_without_delivery_pay_for_an_ordinary_start
         remote._candidate_pid_path().write_text('invalid')
     elif mode == 'spare_record':
         runtime.write_json(remote._state_path(), {**remote._read_state(), 'draining': 'invalid'})
-    for _ in range(4):
-        trial = outside.arm()
-        if not trial:
-            break
-        successful = mode == 'late_success' or (mode == 'recover' and len(stopped) == 1)
-        outside.fault = None if successful else 'gateway'
-        outside.ask()
-        trial.since -= 31
-        outside.retry(trial)
+    elif mode in ('claim_failed', 'success_race', 'changed_launch'):
+        write = runtime.write_json
+
+        def reserve(path, data):
+            if path.name == 'connector-comparison.json':
+                if mode == 'claim_failed':
+                    raise OSError
+                if mode == 'success_race':
+                    connector_policy.remember_delivery(original.active)
+                if mode == 'changed_launch':
+                    serving.live[42].token = 'replacement'
+            write(path, data)
+        monkeypatch.setattr(runtime, 'write_json', reserve)
+    outside.fault = None if mode == 'late_success' else 'gateway'
+    outside.ask()
+    original.since -= 119
+    assert not outside.retry(original) and not stopped
+    original.since -= 1
+    outside.retry(original)
     assert not outside.retry(original)
     fallback = mode in ('unregistered', 'ready')
-    assert stopped == ([42, 43, 44] if fallback else [42] if mode == 'recover' else [])
+    assert stopped == ([42] if fallback else [])
     report = remote.status(serving.config)['network_policy']
     if fallback:
-        reason = 'registration' if mode == 'unregistered' else 'delivery'
+        reason = 'delivery' if mode == 'ready' else 'registration'
         assert report == {'schema_version': 1, 'state': 'unprotected', 'reason': reason}
-        assert launch.admitted == [42, 43, 44, 45]
-        assert connector_policy.first_use() and not connector_policy.failures()
-        # An ordinary launch isn't a persistent exemption. The next start tries again.
-        serving.live.pop(45)
-        launch.pid = 46
-        assert remote.start(serving.config)['network_policy']['state'] == 'applied'
+        assert remote.runtime_status_payload(serving.config)['network_policy'] == report
+        assert launch.admitted == [42, 43]
+        assert connector_policy.first_use() and len(launch.comparisons) == 1
+        assert not connector_policy.tried_unreachable(str(serving.binary))
+    elif mode == 'changed_launch':
+        assert report['state'] == 'unknown'
     elif mode not in ('spare_marker', 'spare_record'):
         assert report['state'] == 'applied'
-    if mode in ('recover', 'late_success'):
-        assert not connector_policy.first_use()
-        assert outside.arm() is None
-        assert remote.status(serving.config)['network_policy']['state'] == 'applied'
+    if mode == 'late_success':
+        assert not connector_policy.first_use() and outside.arm() is None
+
+
+@pytest.fixture
+def ordinary(serving, launch, outside, monkeypatch):
+    """Drive the real comparison, including the publication barrier and restart."""
+    from tests.test_tunnel_recovery_budget import Clock
+
+    clock = Clock()
+    clock.sleep = lambda seconds: setattr(clock, 'now', clock.now + seconds)
+    ctx = SimpleNamespace(stopped=[], reads=[], clock=clock, registered=True, config=_configured_origin())
+    monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
+    monkeypatch.setattr(remote, '_RECOVERY_THREAD', None)
+    monkeypatch.setattr(delivery, '_ordinary_return', None)
+
+    def stop(pid, *, timeout, process):
+        assert process is serving.live[pid] and process.token == f'birth-{pid}'
+        serving.live.pop(pid)
+        ctx.stopped.append(pid)
+        launch.pid = pid + 1
+        return True
+
+    def metrics(record, path):
+        assert record == remote._state_connector('active')
+        if path == '/config':
+            ctx.reads.append(clock.now)
+            return ctx.config() if callable(ctx.config) else ctx.config
+        assert path == '/ready'
+        return (b'{"status":200,"readyConnections":1}' if ctx.registered else b'{"status":503,"readyConnections":0}')
+
+    def begin(reason='launcher'):
+        def admitted(pid):
+            record = remote._state_connector('active')
+            if record['network_policy']['state'] == 'unprotected':
+                assert comparison.pending(record) and record['network_policy']['comparing'] == [71, 'owner']
+                ctx.published = record
+
+        launch.during_exec = admitted
+        if reason in ('registration', 'delivery'):
+            ctx.registered = reason == 'delivery'
+            outside.pause()
+            trial = outside.arm(registered=ctx.registered)
+            trial.since -= 121
+            if not ctx.registered:
+                trial.unregistered_since -= 121
+            outside.fault = 'gateway'
+            outside.ask()
+            assert outside.retry(trial) and ctx.stopped == [42]
+            outside.fault = None
+            ctx.registered = True
+        else:
+            serving.live.pop(42)
+            assert not remote.status(serving.config)['running']
+            launch.pid = 43
+            if reason == 'early_exit':
+                launch.defect = 'exited'
+                for _ in range(2):
+                    assert not remote.start(serving.config)['ok']
+            else:
+                launch.reply = b'U'
+            assert remote.start(serving.config)['ok']
+            launch.defect, launch.reply = None, b'A'
+        (ctx.args,) = launch.comparisons
+        launch.during_exec = None
+        active = ctx.args[0]
+        assert ctx.published == active == remote._state_connector('active')
+        assert active['network_policy']['reason'] == reason
+        assert not comparison.available(str(serving.binary))
+        clock.now = ctx.begin_at = active['network_policy']['launched_at']
+        # Keep monotonic deadlines separate from the persistent wall clock.
+        clock.time = lambda: 1_800_000_000 + clock.now - ctx.begin_at
+        monkeypatch.setattr(comparison, 'time', clock)
+        monkeypatch.setattr(connector_policy, 'time', clock)
+        ctx.reads.clear()
+        ctx.stopped.clear()
+        return active
+
+    ctx.begin = begin
+    monkeypatch.setattr(runtime, 'stop_pid', stop)
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', metrics)
+    return ctx
+
+
+@pytest.mark.parametrize('reason', ['launcher', 'early_exit', 'registration', 'delivery'])
+def test_only_a_successful_comparison_keeps_the_ordinary_launch(ordinary, serving, launch, outside, reason):
+    ctx = ordinary
+    active = ctx.begin(reason)
+    if reason == 'delivery':
+        outside.arm()
+        outside.ask()
+        assert len(outside.answers) == 1 and delivery.comparison_returned(active, outside.url)
+    comparison._run(*ctx.args)
+    assert ctx.reads and not ctx.stopped and remote._read_pid() == 43
+    assert not comparison.pending(remote._state_connector('active'))
+    assert remote.status(serving.config)['network_policy']['reason'] == 'tried_unreachable'
+    assert connector_policy.first_use() and connector_policy.tried_unreachable(str(serving.binary))
+    for days, expected in [(29, 'unprotected'), (30, 'applied')]:
+        serving.live.pop(launch.pid)
+        launch.pid += 1
+        ctx.clock.now = ctx.begin_at + days * 86400
+        assert remote.start(serving.config)['network_policy']['state'] == expected
+        assert len(launch.comparisons) == 1
+
+
+@pytest.mark.parametrize('failure', [
+    'not_ready', 'wrong_port', 'other_host', 'second_origin', 'only_status', 'other_name', 'malformed',
+    'no_config', 'late_config', 'not_configured', 'lost_config', 'changed_at_commit', 'lost_ready',
+    'late_registration', 'no_answer', 'wrong_socket', 'stopped', 'new_port', 'protected_success', 'owner_exit',
+    'other_url', 'contradictory_ready', 'lost_ui',
+])
+def test_failed_comparison_reclaims_only_its_launch_without_a_second_try(ordinary, serving, launch, outside, failure, monkeypatch):
+    ctx = ordinary
+    active = ctx.begin('delivery' if failure in ('no_answer', 'wrong_socket', 'lost_config', 'other_url') else 'launcher')
+    if failure in ('not_ready', 'wrong_port'):
+        ctx.registered = False
+    if failure == 'wrong_port':
+        ctx.config = _configured_origin('http://127.0.0.1:5014')
+    elif failure == 'other_host':
+        ctx.config = _configured_origin('http://192.0.2.1:5013')
+    elif failure == 'second_origin':
+        ctx.config = _configured_origin(extra=[{'service': 'ssh://127.0.0.1:22'}])
+    elif failure == 'only_status':
+        ctx.config = _configured_origin('http_status:503')
+    elif failure == 'other_name':
+        ctx.config = _configured_origin().replace(b'alex.', b'other.')
+    elif failure == 'malformed':
+        ctx.config = _configured_origin(version=True)
+    elif failure == 'not_configured':
+        ctx.config = _configured_origin(version=-1)
+    elif failure == 'no_config':
+        def unavailable():
+            raise OSError
+        ctx.config = unavailable
+    elif failure in ('late_config', 'late_registration', 'lost_config', 'changed_at_commit', 'lost_ready'):
+        def changed():
+            if failure == 'late_config':
+                if len(ctx.reads) == 1:
+                    return _configured_origin(version=-1)
+                ctx.clock.sleep(5)
+            if failure == 'late_registration':
+                ctx.clock.sleep(120)
+            if len(ctx.reads) > 1:
+                if failure == 'lost_config':
+                    raise OSError
+                if failure == 'changed_at_commit':
+                    return _configured_origin('http_status:503')
+                if failure == 'lost_ready':
+                    ctx.registered = False
+            return _configured_origin()
+        ctx.config = changed
+    elif failure == 'other_url':
+        outside.url = 'https://other.avibe.bot/health'
+        outside.probe.arm(active, outside.url, registered=True)
+        outside.ask()
+        assert len(outside.answers) == 1
+    elif failure == 'contradictory_ready':
+        monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                            if path == '/config' else b'{"status":503,"readyConnections":1}')
+    elif failure == 'lost_ui':
+        monkeypatch.setattr(remote, 'origin_service_for_pairing', lambda cfg: 'http://[::1]:5013')
+    elif failure == 'wrong_socket':
+        outside.fault = 'other_process'
+        outside.arm()
+        outside.ask()
+        assert outside.questions and not delivery.comparison_returned(active, outside.url)
+    elif failure == 'stopped':
+        remote._connector_requested_path().unlink()
+    elif failure == 'new_port':
+        monkeypatch.setenv('VIBE_UI_PORT', '5014')
+    elif failure == 'protected_success':
+        connector_policy.remember_delivery(serving.state['active'])
+    if failure == 'owner_exit':
+        serving.live.pop(71)
+        remote._reconcile_connector_lifecycle()
+    else:
+        comparison._run(*ctx.args)
+    assert ctx.stopped == [43]
+    if failure == 'stopped':
+        assert remote._read_pid() is None
+    else:
+        assert remote._read_pid() == 44 and remote._state_connector('active')['network_policy']['state'] == 'applied'
+    assert not (paths.get_state_dir() / 'connector-unreachable.json').exists()
+    assert not comparison.available(str(serving.binary)) and len(launch.comparisons) == 1
+    elapsed = ctx.clock.now - ctx.begin_at
+    if failure == 'wrong_port':
+        assert len(ctx.reads) == 1
+    elif failure in ('not_configured', 'no_config'):
+        assert 5 <= elapsed < 5.3 and 24 <= len(ctx.reads) <= 26
+    elif failure in ('not_ready', 'wrong_socket', 'no_answer'):
+        assert 120 <= elapsed < 120.3
+    elif failure == 'lost_config':
+        assert elapsed < 5.3
+
+
+@pytest.mark.parametrize('case', ['reused_child', 'reused_owner', 'expired', 'other_slot', 'changed_slot',
+                                  'lost_birth', 'launch_again', 'spare', 'thread_failed', 'state_write', 'cache_write'])
+def test_pending_comparison_is_not_an_ordinary_active(case, ordinary, serving, launch, monkeypatch):
+    ctx = ordinary
+    active = ctx.begin()
+    if case == 'reused_child':
+        serving.live[43].token = 'replacement'
+        serving.live.pop(71)
+    elif case == 'lost_birth':
+        serving.live[43].token = None
+        serving.live.pop(71)
+    elif case == 'reused_owner':
+        serving.live[71].token = 'replacement'
+    elif case == 'expired':
+        ctx.clock.sleep(121)
+    elif case == 'other_slot':
+        remote._replace_state_connector('draining', serving.slot(49, 5154, 'applied'))
+        serving.live.pop(71)
+    elif case == 'changed_slot':
+        remote._replace_state_connector('active', serving.slot(49, 5154, 'applied'))
+    elif case == 'launch_again':
+        assert not remote.start(serving.config)['started']
+    elif case == 'spare':
+        with remote._RECOVERY_LOCK:
+            assert remote._connector_lane_reserved_locked()
+        launch.pid = 49
+        with pytest.raises(connector_policy.HandoverFailed):
+            remote._start_candidate_connector(serving.config, str(serving.binary), 'quic')
+    if case == 'thread_failed':
+        def failed(**kwargs):
+            raise RuntimeError
+        monkeypatch.setattr(comparison, 'threading', SimpleNamespace(Thread=failed))
+        with remote._connector_lifecycle(required=True), remote._CONNECTOR_LOCK:
+            with pytest.raises(connector_policy.HandoverFailed):
+                launch.start_worker(*ctx.args)
+        assert ctx.stopped == [43] and not remote._read_pid()
+        return
+    if case in ('state_write', 'cache_write'):
+        write = runtime.write_json
+        def fails(path, data):
+            if case == 'state_write' and path == remote._state_path() and data.get('pid') == 43:
+                raise OSError
+            if case == 'cache_write' and path.name == 'connector-unreachable.json':
+                raise OSError
+            write(path, data)
+        monkeypatch.setattr(runtime, 'write_json', fails)
+        comparison._run(*ctx.args)
+    else:
+        comparison.reconcile(active)
+    if case in ('reused_owner', 'expired', 'state_write'):
+        assert ctx.stopped == [43] and remote._read_pid() == 44
+        assert remote._state_connector('active')['network_policy']['state'] == 'applied'
+    elif case == 'other_slot':
+        assert ctx.stopped == [43] and remote._state_connector('draining')['pid'] == 49
+    else:
+        assert not ctx.stopped and 43 in serving.live
+        if case == 'cache_write':
+            assert not comparison.pending(remote._state_connector('active'))
+    assert not connector_policy.tried_unreachable(str(serving.binary))
+
+
+@pytest.mark.parametrize('event', ['new_boot', 'late_exit', 'missing_marker', 'revoked', 'hold', 'bad_claim', 'unknown_boot'])
+def test_interrupted_trial_does_not_block_a_requested_protected_restart(ordinary, serving, launch, monkeypatch, event):
+    ctx = ordinary
+    ctx.begin()
+    serving.live.pop(71)
+    if event in ('late_exit', 'missing_marker'):
+        serving.live.pop(43)
+        launch.pid = 44
+        if event == 'missing_marker':
+            remote._pid_path().unlink()
+    if event == 'hold':
+        monkeypatch.setattr('vibe.binding_cut.held', lambda: True)
+    if event == 'revoked':
+        monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda config: 'binding_rejected')
+    remote._reconcile_connector_lifecycle()
+    if event in ('revoked', 'hold'):
+        assert ctx.stopped == [43] and remote._read_pid() is None
+    else:
+        assert remote._read_pid() == 44
+        assert remote._state_connector('active')['network_policy']['state'] == 'applied'
+    binary = str(serving.binary)
+    if event == 'bad_claim':
+        runtime.write_json(paths.get_runtime_dir() / 'connector-comparison.json', [])
+    if event in ('new_boot', 'unknown_boot'):
+        monkeypatch.setattr(comparison, '_boot', lambda: 'boot-b' if event == 'new_boot' else None)
+    assert comparison.available(binary) is (event == 'new_boot')
+
+
+@pytest.mark.parametrize('change', ['system', 'binary', 'policy', 'success', 'backwards', 'bad_date', 'unreadable', 'valid'])
+def test_exception_is_only_a_start_preference_for_the_same_shipped_pair(ordinary, serving, monkeypatch, change):
+    ctx = ordinary
+    ctx.begin()
+    comparison._run(*ctx.args)
+    binary = str(serving.binary)
+    assert connector_policy.tried_unreachable(binary)
+    path = paths.get_state_dir() / 'connector-unreachable.json'
+    if change == 'system':
+        monkeypatch.setattr('platform.mac_ver', lambda: ('26.6.3', (), 'arm64'))
+    elif change == 'binary':
+        binary = binary.replace('2026.10.3', '2026.11.1')
+    elif change == 'policy':
+        monkeypatch.setattr(connector_policy, 'VERSION', 2)
+    elif change == 'success':
+        connector_policy.remember_delivery(serving.state['active'])
+    elif change == 'backwards':
+        ctx.clock.now -= 5
+    elif change == 'bad_date':
+        runtime.write_json(path, {**runtime.read_json(path), 'failed_at': True})
+    elif change == 'unreadable':
+        path.write_bytes(b'\xff')
+    assert connector_policy.tried_unreachable(binary) is (change == 'valid')
+    if change == 'valid':
+        ctx.clock.now += 30 * 86400
+        assert comparison.available(binary)
 
 
 @pytest.mark.parametrize('outcome', ['outside', 'no_return', 'gateway', 'dns_stalled', 'setup', 'short',
-                                     500, 503, 504, 520, 530, 531, 'busy', 'missing', 'mismatch', 'blind'])
+                                     500, 503, 504, 520, 530, 531, 'busy', 'missing', 'mismatch', 'blind',
+                                     'late_registration', 'unknown_start', 'proxy_reply', 'partial', 'not_registered'])
 def test_monitor_uses_its_existing_public_windows_and_skips_offline_time(outside, serving, launch, monkeypatch, outcome):
-    """Run monitor ticks with an always-ready connector; only an outside reply ends first use."""
+    """Complete public and local windows on the same launch across a registration change."""
     from tests.test_tunnel_recovery import _metrics_sample, _StopMonitor
     from tests.test_tunnel_recovery_budget import Clock
     from vibe import connection_runtime
@@ -799,9 +1141,13 @@ def test_monitor_uses_its_existing_public_windows_and_skips_offline_time(outside
 
     clock.sleep = tick
     outside.pause()
+    state = remote._read_state()
+    state['active']['network_policy']['launched_at'] = begin
+    runtime.write_json(remote._state_path(), state)
     if outcome != 'outside':
         outside.fault = ('lost' if outcome == 'no_return' else 'gateway'
-                         if outcome in ('busy', 'missing', 'mismatch', 'blind') else outcome)
+                         if outcome in ('busy', 'missing', 'mismatch', 'blind', 'not_registered') else
+                         530 if outcome in ('late_registration', 'unknown_start') else outcome)
     monkeypatch.setattr(remote, 'time', clock)
     monkeypatch.setattr(quality, 'time', clock)
     monkeypatch.setattr(delivery, 'time', clock)
@@ -814,8 +1160,21 @@ def test_monitor_uses_its_existing_public_windows_and_skips_offline_time(outside
     monkeypatch.setattr(remote, '_reconcile_connector_lifecycle', lambda: None)
     monkeypatch.setattr(remote.tunnel_renewal, 'ENABLED', False)
     monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
-    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":200,"readyConnections":1}')
-    monkeypatch.setattr(quality, 'scrape_metrics', lambda url: _metrics_sample())
+    def connections():
+        if outcome == 'not_registered' or (outcome == 'late_registration' and clock.now - begin < 120):
+            return 0
+        return 1
+
+    def scrape(url):
+        from dataclasses import replace
+        count = None if outcome == 'unknown_start' else connections()
+        return replace(_metrics_sample(connections=connections()), registered_connections=count)
+
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                        if path == '/config' else json.dumps({
+                            'status': 200 if connections() else 503, 'readyConnections': connections()}).encode())
+    monkeypatch.setattr(quality, 'scrape_metrics', scrape)
+
     def local_window(probe, target):
         if outcome == 'missing':
             return
@@ -833,11 +1192,15 @@ def test_monitor_uses_its_existing_public_windows_and_skips_offline_time(outside
     monkeypatch.setattr(runtime, 'stop_pid', stop)
     with pytest.raises(_StopMonitor):
         remote._quality_monitor_loop(15, remote._quality_state_path())
-    if outcome in ('gateway', 504, 520, 530):
-        assert stopped == [(42, 90), (43, 135), (44, 180)]
-        assert remote._state_connector('active')['network_policy']['reason'] == 'delivery'
-        assert connector_policy.first_use()
-        assert len(outside.questions) == 18  # two three-question windows per generation
+    if outcome in ('gateway', 504, 520, 530, 'late_registration', 'not_registered'):
+        # The T+105 responses belong to a still-unregistered line in this case.
+        # T+120 must leave it alone. Only the *next* matched window can decide.
+        late = outcome == 'late_registration'
+        never = outcome == 'not_registered'
+        assert stopped == [(42, 180 if never else 135 if late else 120)]
+        assert remote._state_connector('active')['network_policy']['reason'] == ('registration' if never else 'delivery')
+        assert connector_policy.first_use() and len(launch.comparisons) == 1
+        assert not connector_policy.tried_unreachable(str(serving.binary))
     elif outcome == 'outside':
         assert not stopped and len(outside.answers) == 1
         assert not connector_policy.first_use()
@@ -900,15 +1263,35 @@ def test_origin_lookup_deadline_does_not_free_a_running_read(outside, monkeypatc
     asyncio.run(check())
 
 
+def test_an_offline_pause_cannot_clear_a_registration_on_the_same_launch(outside, serving, monkeypatch):
+    stopped = []
+    outside.arm(registered=True)
+    outside.pause()
+    trial = outside.arm(registered=False)
+    trial.since -= 121
+    if trial.unregistered_since is not None:
+        trial.unregistered_since -= 121
+    monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
+    monkeypatch.setattr(remote, '_RECOVERY_THREAD', None)
+    monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: stopped.append(pid) or False)
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                        if path == '/config' else b'{"status":503,"readyConnections":0}')
+    outside.fault = 'gateway'
+    outside.ask()
+    assert not outside.retry(trial) and not stopped
+    assert comparison.available(str(serving.binary))
+
+
 @pytest.mark.parametrize('later', ['proxy', 'tls', 'dns', 'unrelated', 'stale', 'short'])
 def test_inconclusive_probe_cannot_spend_an_old_gateway_failure(outside, monkeypatch, later):
     now = [10.0]
     monkeypatch.setattr(delivery, 'time', SimpleNamespace(monotonic=lambda: now[0]))
     trial = outside.arm()
-    trial.since = now[0] - 31
+    trial.since = now[0] - 121
     stopped = []
     monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: stopped.append(pid) or False)
-    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":200,"readyConnections":1}')
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                        if path == '/config' else b'{"status":200,"readyConnections":1}')
     monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
     monkeypatch.setattr(remote, '_RECOVERY_THREAD', None)
     outside.fault = 'gateway'
@@ -941,7 +1324,8 @@ def test_real_ingress_preserves_only_its_launch_without_acknowledging_delivery(o
 
     stopped = []
     monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: stopped.append(pid) or False)
-    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda *a: b'{"status":200,"readyConnections":1}')
+    monkeypatch.setattr(remote.tunnel_renewal, '_metrics', lambda rec, path: _configured_origin()
+                        if path == '/config' else b'{"status":200,"readyConnections":1}')
     monkeypatch.setattr(remote.tunnel_renewal, 'lane_busy', lambda **kw: False)
     monkeypatch.setattr(remote, '_RECOVERY_THREAD', None)
     monkeypatch.setattr(ui, 'position_snapshot', lambda **kw: (serving.config, ui.BindingState.BOUND))
@@ -978,13 +1362,13 @@ def test_real_ingress_preserves_only_its_launch_without_acknowledging_delivery(o
     trial = outside.arm()
     outside.fault = 'gateway'
     outside.ask()
-    trial.since -= 31
+    trial.since -= 121
     outside.retry(trial)
     assert stopped == ([] if source == 'active' else [42])
     assert connector_policy.first_use()
 
 
-@pytest.mark.parametrize('prior', ['absent', 'dead', 'still_running', 'unknown', 'bad_pid', 'mismatch', 'bad_spare'])
+@pytest.mark.parametrize('prior', ['absent', 'dead', 'other', 'still_running', 'unknown', 'bad_pid', 'mismatch', 'bad_spare'])
 def test_ordinary_start_survives_slow_preference_and_only_a_proven_dead_residue(serving, launch, monkeypatch, prior):
     remote._pid_path().unlink()
     state = serving.state
@@ -993,9 +1377,9 @@ def test_ordinary_start_survives_slow_preference_and_only_a_proven_dead_residue(
     else:
         if prior != 'still_running':
             serving.live.pop(41)
-        if prior == 'unknown':
+        if prior in ('unknown', 'other'):
             inspect = remote._cloudflared_pid_state
-            monkeypatch.setattr(remote, '_cloudflared_pid_state', lambda pid: 'unknown' if pid == 41 else inspect(pid))
+            monkeypatch.setattr(remote, '_cloudflared_pid_state', lambda pid: prior if pid == 41 else inspect(pid))
         if prior == 'bad_pid':
             state['pid'] = state['active']['pid'] = -1
         if prior == 'mismatch':
@@ -1007,13 +1391,11 @@ def test_ordinary_start_survives_slow_preference_and_only_a_proven_dead_residue(
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: False)
     stopped = []
     monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: stopped.append(pid) or False)
-    for _ in range(2):
-        assert not remote.start(serving.config)['ok']
     result = remote.start(serving.config)
-    if prior in ('absent', 'dead'):
+    if prior in ('absent', 'dead', 'other'):
         assert result['ok'] and result['network_policy']['state'] == 'unprotected'
         assert launch.admitted == [42] and not stopped
-        assert launch.attempts == ['quic'] * 3 + ['auto']
+        assert launch.attempts == ['quic', 'auto']
         assert remote._state_connector('active')['requested_protocol'] == 'auto'
     else:
         assert not result['ok'] and not launch.admitted and not stopped
@@ -1053,52 +1435,35 @@ def test_preferred_transport_uses_current_registration_without_claiming_public_d
     assert connector_policy.first_use()
 
 
-@pytest.mark.parametrize('phase', ['before_exec_observed', 'after_handover'])
-def test_dead_first_launch_counts_once_even_when_status_cleans_up(serving, launch, monkeypatch, phase):
+@pytest.mark.parametrize('event', ['early_exit', 'already_listening', 'offline', 'different_request', 'worked_before', 'reboot'])
+def test_only_consecutive_pre_listener_exits_allow_a_single_comparison(serving, launch, monkeypatch, event):
     remote._pid_path().unlink()
     remote._state_path().unlink()
     monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
-    monkeypatch.setattr(remote.time, 'sleep', lambda _: None)
-    # A cold boot can see only loopback and link-local addresses for many
-    # consecutive starts. Even an exit just after exec can be a DNS failure.
-    with monkeypatch.context() as offline:
-        offline.setattr(remote.psutil, 'net_if_addrs', lambda: {'test0': [
-            SimpleNamespace(family=remote.socket.AF_INET, address='127.0.0.1'),
-            SimpleNamespace(family=remote.socket.AF_INET, address='169.254.1.2'),
-            SimpleNamespace(family=remote.socket.AF_INET6, address='fe80::2%test0'),
-        ]})
-        for pid in range(50, 60):
-            launch.pid = pid
-            launch.defect = 'exited' if phase == 'before_exec_observed' else None
-            result = remote.start(serving.config)
-            if phase == 'after_handover':
-                assert result['ok'] and result['network_policy']['state'] == 'applied'
-                serving.live.pop(pid)
-                assert not remote.status(serving.config)['running']
-            else:
-                assert not result['ok']
-        assert not (paths.get_runtime_dir() / 'connector-first-start.json').exists()
-    assert launch.attempts == ['auto'] * 10
-    launch.attempts.clear()
+    if event == 'worked_before':
+        connector_policy.remember_delivery(serving.state['active'])
+    if event == 'offline':
+        monkeypatch.setattr(remote.psutil, 'net_if_addrs', lambda: {})
     for pid in (42, 43, 44):
         launch.pid = pid
-        launch.defect = 'exited' if phase == 'before_exec_observed' else None
+        launch.defect = None if event == 'already_listening' else 'exited'
+        if event == 'different_request' and pid == 44:
+            remote._connector_requested_path().unlink()
+        if event == 'reboot' and pid == 44:
+            monkeypatch.setattr(comparison, '_boot', lambda: 'boot-b')
         result = remote.start(serving.config)
-        if phase == 'after_handover':
+        if event == 'already_listening':
             assert result['ok'] and result['network_policy']['state'] == 'applied'
             serving.live.pop(pid)
-            for _ in range(2):
-                assert not remote.status(serving.config)['running']
-    if phase == 'after_handover':
-        # Even a previously earned registration fallback is not used offline.
-        with monkeypatch.context() as offline:
-            offline.setattr(remote.psutil, 'net_if_stats', lambda: {})
-            assert connector_policy.failures() is None
-        launch.pid = 45
-        result = remote.start(serving.config)
-    assert result['ok'] and result['network_policy']['state'] == 'unprotected'
-    assert result['network_policy']['reason'] == 'registration'
-    assert launch.attempts == ['auto'] * 4
+            assert not remote.status(serving.config)['running']
+        elif pid != 44 or event != 'early_exit':
+            assert not result['ok']
+    assert not connector_policy.tried_unreachable(str(serving.binary))
+    if event == 'early_exit':
+        assert result['network_policy']['reason'] == 'early_exit'
+        assert launch.admitted == [42, 43, 44, 44] and len(launch.comparisons) == 1
+    else:
+        assert launch.admitted == [42, 43, 44] and not launch.comparisons
 
 
 @pytest.mark.parametrize('fault', ['unreaped', 'request_changed', 'blocked', 'previous_success', 'unreadable'])
@@ -1107,16 +1472,16 @@ def test_incomplete_reap_or_changed_admission_never_authorizes_the_ordinary_gate
     remote._state_path().unlink()
     launch.reply = b'U'
     monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
-    for _ in range(2):
-        assert not remote.start(serving.config)['ok']
     path = paths.get_state_dir() / 'connector-macos-26.6.2.json'
     if fault == 'unreaped':
         # Close the test descriptors, but do not let the owner observe exit.
         monkeypatch.setattr(runtime, 'discard_spawned_child', lambda p: p.kill())
     elif fault == 'request_changed':
         request = remote._connector_requested_path()
-        request.rename(request.with_suffix('.retired'))
-        request.touch()
+        def replace(pid):
+            request.rename(request.with_suffix('.retired'))
+            request.touch()
+        launch.before_exec = replace
     elif fault == 'blocked':
         monkeypatch.setattr('vibe.binding_health.connector_start_denial', lambda cfg: 'binding_rejected')
     elif fault == 'previous_success':
@@ -1132,11 +1497,10 @@ def test_incomplete_reap_or_changed_admission_never_authorizes_the_ordinary_gate
         monkeypatch.setattr(Path, 'lstat', inspect)
     assert not remote.start(serving.config)['ok']
     assert not launch.admitted and not remote._read_pid()
-    assert not connector_policy.failures()
 
 
 @pytest.mark.parametrize('fault', ['timeout', 'eof', 'malformed'])
-def test_only_three_reaped_launcher_failures_can_start_without_the_script(serving, launch, monkeypatch, fault):
+def test_a_reaped_launcher_failure_can_start_immediately_without_the_script(serving, launch, monkeypatch, fault):
     remote._pid_path().unlink()
     remote._state_path().unlink()
     launch.reply = b'?' if fault == 'malformed' else b''
@@ -1145,11 +1509,8 @@ def test_only_three_reaped_launcher_failures_can_start_without_the_script(servin
     monkeypatch.setattr(remote.psutil, 'net_if_addrs', lambda: {})
     monkeypatch.setattr(connector_policy, '_HANDOVER_SECONDS', .08)
     monkeypatch.setattr(remote, '_initial_connector_protocol', lambda cfg: 'auto')
-    for _ in range(2):
-        assert not remote.start(serving.config)['ok']
-        assert not launch.admitted and not remote._read_pid()
     result = remote.start(serving.config)
-    assert result['ok'] and launch.reaped == [42] * 3 and launch.admitted == [42]
+    assert result['ok'] and launch.reaped == [42] and launch.admitted == [42]
     assert result['network_policy'] == {'schema_version': 1, 'state': 'unprotected', 'reason': 'launcher'}
     assert remote._state_connector('active')['network_policy']['start'] == 'birth-42'
 
@@ -1271,8 +1632,6 @@ def test_scan_during_exec_knows_the_connector_before_the_first_request(serving, 
         remote._state_path().unlink()
     if ordinary:
         launch.reply = b'U'
-        for _ in range(2):
-            assert not remote.start(serving.config)['ok']
     seen = []
     monkeypatch.setattr(remote, '_wait_connector_ready', lambda *a, **kw: True)
     monkeypatch.setattr(origin, '_process', lambda pid: serving.live[pid])
