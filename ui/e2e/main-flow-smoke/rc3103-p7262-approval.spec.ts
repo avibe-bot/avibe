@@ -83,13 +83,40 @@ async function fillProvisionCard(page: Page, reqId: string, secretValue: string)
   await card.getByRole('button', { name: /^(填写|Provide)$/i }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg).toBeVisible({ timeout: 10_000 });
-  const valInput = dlg.locator('input[type="password"], textarea, input:not([readonly]):not([disabled])').last();
-  await expect(valInput, 'VaultSecretDialog must show editable secret value input').toBeVisible({ timeout: 10_000 });
+  // Target the required secret value input (aria-label="值"/"Value" or required non-readonly field), NOT optional description/tags!
+  const valInput = dlg
+    .getByLabel(/^(值|Value)$/i)
+    .or(dlg.locator('input[required]:not([readonly]):not([disabled]), textarea[required]:not([readonly]):not([disabled])'))
+    .first();
+  await expect(valInput, 'VaultSecretDialog must show required secret value input').toBeVisible({ timeout: 10_000 });
   await valInput.fill(secretValue);
   const saveBtn = dlg.getByRole('button', { name: /保存并让 AI 继续|Save and resume|保存|Save/i }).first();
   await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
   await saveBtn.click();
   await expect(page.locator(`[data-request-id="${reqId}"]`)).toHaveCount(0, { timeout: 20_000 });
+}
+
+async function createStandardSecretInVaultsPage(page: Page, baseUrl: string, name: string, value: string): Promise<void> {
+  await page.goto(`${baseUrl}/vaults`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+  const addBtn = page.getByRole('button', { name: /^(添加密钥|Add secret|Add)$/i }).locator('visible=true').first();
+  await expect(addBtn, '/vaults must show 添加密钥 button').toBeVisible({ timeout: 20_000 });
+  await addBtn.click();
+  const dlg = page.locator('[role="dialog"]').last();
+  await expect(dlg).toBeVisible({ timeout: 10_000 });
+  const nameInput = dlg.getByLabel(/^(名称|Name)$/i).or(dlg.locator('input[required]').first()).first();
+  await expect(nameInput).toBeVisible({ timeout: 10_000 });
+  await nameInput.fill(name);
+  const valInput = dlg
+    .getByLabel(/^(值|Value)$/i)
+    .or(dlg.locator('input[type="password"], textarea[required], input[required]').nth(1))
+    .first();
+  await expect(valInput).toBeVisible({ timeout: 10_000 });
+  await valInput.fill(value);
+  const saveBtn = dlg.getByRole('button', { name: /^(保存|Save|创建|Create)$/i }).first();
+  await expect(saveBtn).toBeEnabled({ timeout: 8_000 });
+  await saveBtn.click();
+  await expect(dlg).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByText(name, { exact: false }).first(), `Secret ${name} must appear on /vaults`).toBeVisible({ timeout: 15_000 });
 }
 
 async function approveAccessCard(page: Page, reqId: string): Promise<void> {
@@ -220,7 +247,9 @@ test('#7262 & PR #7476 mirrored Vault approval walk', async ({ browser }, testIn
 
     // ========================================================================
     // SCENE 4 & 5 (BOTH 3.3.1rc3 AND PR #7476): Real `access` approval mirrored above + Viewer sees neither!
+    // Create real avault-sealed Standard secret P7262_ACCESS_KEY via real /vaults UI first!
     // ========================================================================
+    await createStandardSecretInVaultsPage(page, ready.base_url, 'P7262_ACCESS_KEY', 'p7262-madeup-access-secret-value');
     await page.goto(`${ready.base_url}/chat/${parentId}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
     await sendMessage(page, 'P7262_RUN_ACCESS 启动后台访问审批');
     const reqAcc = await waitVaultReq('P7262_ACCESS_KEY');

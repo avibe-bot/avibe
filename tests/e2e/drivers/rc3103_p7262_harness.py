@@ -307,8 +307,7 @@ os.chdir('/tmp')
 sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
 from core.bots import BotService
 from storage.db import get_cached_sqlite_engine
-from storage import projects_service, workbench_sessions_service as sessions, vault_service
-from storage.vault_crypto import Sealed
+from storage import projects_service, workbench_sessions_service as sessions
 eng = get_cached_sqlite_engine()
 with BotService() as bots:
     bots.ensure_main_bot()
@@ -318,14 +317,6 @@ with eng.begin() as conn:
     parent = sessions.create_session(conn, scope_id=scope, agent_backend='vibey', agent_name='vibey', title='P7262 Parent Chat', visibility='foreground')
     conn.exec_driver_sql("UPDATE agents SET model=? WHERE backend='vibey'", ('claude-sonnet-4-5',))
     conn.exec_driver_sql("UPDATE agent_sessions SET model=? WHERE agent_backend='vibey'", ('claude-sonnet-4-5',))
-    # Seed Standard secret P7262_ACCESS_KEY metadata (via vault_service._create_secret) for Scene 4 real `vibe vault access` approval!
-    vault_service._create_secret(
-        conn,
-        name='P7262_ACCESS_KEY',
-        sealed=Sealed(ciphertext='p7262-ct', nonce='p7262-n', wrap_meta='p7262-wm'),
-        protection='standard',
-        description='P7262 access approval test secret',
-    )
     wb = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.session-whiteboard'").fetchone()
     print(json.dumps({"parent_id": parent['id'], "whiteboard_meta": wb[0] if wb else None, "version": importlib.metadata.version("avibe-os"), "vibe_file": getattr(vibe, "__file__", "")}))
 """
