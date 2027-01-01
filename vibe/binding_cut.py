@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
+import anyio
+
 @dataclass(frozen=True)
 class Cut:
     counter: int
@@ -46,6 +48,7 @@ async def serve(app, scope, receive, send):
     started = None
     finished = False
     revoked = bool(admitted and admitted.active)
+    closing = False
 
     def check():
         nonlocal revoked
@@ -53,7 +56,7 @@ async def serve(app, scope, receive, send):
         if revoked or (cut and (cut.active or cut.counter != counter)):
             if not revoked:
                 revoked = True
-                if asyncio.current_task() is not owner:
+                if not closing and asyncio.current_task() is not owner:
                     owner.cancel()
             raise asyncio.CancelledError
 
@@ -92,9 +95,25 @@ async def serve(app, scope, receive, send):
         if hasattr(owner, 'uncancel'):
             owner.uncancel()
     finally:
+        closing = True
         if watcher is not None:
             watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+            outer_cancel: asyncio.CancelledError | None = None
+            # Shield watcher teardown from AnyIO cancel scopes and use asyncio.wait
+            # rather than gather(..., return_exceptions=True): when the outer task is
+            # cancelled before watcher finishes cancelling, _GatheringFuture replaces
+            # the outer CancelledError(msg) with watcher's bare CancelledError(),
+            # breaking AnyIO CancelScope matching and dropping the caller's reason.
+            with anyio.CancelScope(shield=True):
+                while not watcher.done():
+                    try:
+                        await asyncio.wait({watcher})
+                    except asyncio.CancelledError as exc:
+                        outer_cancel = exc
+            if not watcher.cancelled():
+                watcher.exception()
+            if outer_cancel is not None:
+                raise outer_cancel
     if revoked and not finished:
         if websocket and started != 'websocket.http.response.start':
             await send({'type': 'websocket.close', 'code': 1012})
