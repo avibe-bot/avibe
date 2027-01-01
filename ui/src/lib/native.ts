@@ -256,11 +256,18 @@ export function isNativeShell(): boolean {
   return bridge() !== null;
 }
 
+function bridgeForCapability(capability: string): AvibeNative | null {
+  if (capability === 'accountPresentation' || capability === 'instancePresentation') {
+    return bridge() ?? androidCompatibilityBridge();
+  }
+  return bridge();
+}
+
 export function hasNativeCapability(
   capability: string,
   minimumVersion = 1,
 ): boolean {
-  const native = bridge();
+  const native = bridgeForCapability(capability);
   return Boolean(native && (native.capabilities[capability] ?? 0) >= minimumVersion);
 }
 
@@ -269,7 +276,7 @@ async function callNative<T>(
   method: string,
   params: Record<string, unknown> = {},
 ): Promise<T | null> {
-  const native = bridge();
+  const native = bridgeForCapability(capability);
   if (!native || (native.capabilities[capability] ?? 0) < 1) return null;
   return native.call<T>(method, params);
 }
@@ -432,6 +439,10 @@ export async function nativeSharePresent(
     };
   }
   return { operationId, kind, status: shareStatus };
+}
+
+export async function nativeInstancePresentationInfo(): Promise<NativeAppInfo | null> {
+  return callNative<NativeAppInfo>('instancePresentation', 'app.info');
 }
 
 export async function nativeAppInfo(): Promise<NativeAppInfo | null> {

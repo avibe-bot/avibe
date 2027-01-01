@@ -5,12 +5,13 @@ import clsx from 'clsx';
 
 import { accountAvatarClassName, accountInitialFor } from './AccountAvatar';
 import { useAuthAccount } from '../lib/useAuthAccount';
-import { hasNativeCapability, nativeShowAccount } from '../lib/native';
+import { nativeShowAccount } from '../lib/native';
+import { useNativePresentationCapability } from '../lib/useNativePresentationCapability';
 
 export const AccountMenu: React.FC<{ openUpward?: boolean }> = ({ openUpward = false }) => {
   const { t } = useTranslation();
   const { email, signingOut, signOut: handleSignOut } = useAuthAccount();
-  const nativeAccount = hasNativeCapability('accountPresentation');
+  const nativeAccount = useNativePresentationCapability('accountPresentation');
   const [isOpen, setIsOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 

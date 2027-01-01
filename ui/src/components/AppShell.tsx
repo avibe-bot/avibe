@@ -66,6 +66,7 @@ import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
 import { useNativeAccountActionRegistration } from '../lib/useNativeAccountActionRegistration';
+import { useNativePresentationCapability } from '../lib/useNativePresentationCapability';
 import { useNativeKeyboardOpen } from '../lib/nativeKeyboard';
 import { hasNativeCapability } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
@@ -603,9 +604,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const shellDrawsSidebar = !chromeless && !setupShell;
   // Registration and the visible account avatar share one fact. Pushed
   // surfaces keep it registered because Back returns to this tabbed shell.
-  const nativeHeaderAccountAvailable =
-    shellDrawsSidebar
-    && hasNativeCapability('accountPresentation', 2);
+  const nativeAccountPresentation = useNativePresentationCapability('accountPresentation', 2);
+  const nativeHeaderAccountAvailable = shellDrawsSidebar && nativeAccountPresentation;
   useNativeAccountActionRegistration(nativeHeaderAccountAvailable);
   // Two different questions wear the same name if you let them. `settingsOpen`
   // asks whether Settings is the foreground route — that is what the toggle in

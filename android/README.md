@@ -4,7 +4,9 @@ The app starts with the same bundled sign-in and instance picker as the iPhone
 app. Sign in with an email code or password. Complete a required authenticator
 or recovery code, then choose an available instance from your account. The last
 selection reopens once a cold launch confirms that account and instance again.
-Use the Workbench account entry to switch instances or sign out.
+Tap the Workbench instance name to switch instances, or the account avatar to
+manage the account or sign out. This works with both Android bridge modes.
+Older Workbench versions can still use the shell's account entry.
 
 The bundled account page gets `window.avibeMobile`. The selected instance gets
 `window.avibeNative` when Android System WebView supports the bridge. A
