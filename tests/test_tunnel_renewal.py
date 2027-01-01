@@ -883,7 +883,7 @@ def test_availability_recovery_starts_while_renew_waits_for_the_issuer(live, mon
         except renew._Retry:
             deferred.append(True)
 
-    def evaluate(url):
+    def evaluate(url, **kw):
         # Only pause the comparison after ordinary recovery started a real child.
         evaluating.set()
         finish.wait(10)
