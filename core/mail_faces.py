@@ -35,6 +35,7 @@ TOLD, THERE, CAME, FACE, PICTURE = _KINDS = "face_told", "face_there", "face_cam
 MOST, LARGEST = 20, 16_384
 SIDES = (168, 128, 96)  # The sharpest that fits. A card on a phone draws 168; the smallest always fits.
 SOONEST, TURNED_AWAY, ANEW, FORGOTTEN = timedelta(minutes=10), timedelta(hours=6), timedelta(days=30), timedelta(days=40)
+NEWEST = 50  # Letters with one Avibe.
 HOURLY = 6  # To one Avibe: of the thirty letters that it takes from us in an hour, his own come first.
 _MASCOT = {"kind": "mascot"}
 
@@ -85,18 +86,24 @@ def _there(scope):
     return select(friends).filter_by(**scope, state="friend").where(friends.c.blocked_at.is_(None))
 
 
-def _met(conn, scope) -> dict[str, dict[str, str]]:
-    """Which names of ours an Avibe knows: one that a letter went there from, or that it has written to. Never one it would learn of by this. With
-    each, when it last wrote."""
-    c, r = letters.c, refs.c
-    mine, found = c.route == "outgoing", {}
-    address = func.iif(mine, c.from_addr, c.to_addr)
-    name = func.substr(address, 1, func.instr(address, "@") - 1)
-    for peer, known_as, wrote in conn.execute(select(r.peer_instance_id, name, func.max(func.iif(mine, "", c.date))).group_by(r.peer_instance_id, name).join(
-            letters, c.id == r.row_id).outerjoin(outbox, outbox.c.row_id == c.id).where(
-            *(r[key] == value for key, value in scope.items()), r.peer_instance_id == c.peer_instance_id, c.route.in_(("incoming", "outgoing")),
-            ~mine & c.stranger.is_(None) & c.quiet.is_(None) | mine & (outbox.c.accepted_at.is_not(None) | (outbox.c.state == "taken")))):
-        found.setdefault(peer, {})[known_as] = wrote
+def _newest(instance: str):
+    """The last letters with that one Avibe, by the index: what is asked every minute must not grow with the letters that lie here."""
+    c = letters.c
+    return select(c.id, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.stranger, c.quiet, c.date).where(
+        c.peer_instance_id == instance).order_by(c.date.desc(), c.id.desc()).limit(NEWEST).subquery()
+
+
+def _met(conn, scope, instance: str) -> dict[str, str]:
+    """Which names of ours that Avibe knows: one that a letter went there from, or that it has written to. Never one it would learn of by this. With
+    each, when it last wrote. A name whose letters are all older has been told long ago, and `due` knows it by that."""
+    n, r, found = _newest(instance).c, refs.c, {}
+    for route, ours, theirs, date in conn.execute(select(n.route, n.from_addr, n.to_addr, n.date).join(refs, r.row_id == n.id).outerjoin(outbox, outbox.c.row_id == n.id).where(
+            *(r[key] == value for key, value in scope.items()), r.peer_instance_id == instance,
+            (n.route == "incoming") & n.stranger.is_(None) & n.quiet.is_(None)
+            | (n.route == "outgoing") & (outbox.c.accepted_at.is_not(None) | (outbox.c.state == "taken")))):
+        mine = route == "outgoing"
+        name = (ours if mine else theirs).partition("@")[0]
+        found[name] = max(found.get(name, ""), "" if mine else date)
     return found
 
 
@@ -111,24 +118,28 @@ class Faces:
     def __init__(self, book, key_id: str):
         self.book, self.store, self.scope, self.key_id = book, book.store, book.scope, key_id
 
-    def due(self) -> list[tuple[Peer, str, str, str]]:
+    def due(self, instance: str | None = None) -> list[tuple[Peer, str, str, str]]:
+        """``instance``: of this one alone, as it is asked again right before a letter leaves."""
         n, now, found = mail_names.names.c, mail._now(), []
         with self.store._connection() as conn:
-            there, rest = conn.execute(_there(self.scope)).all(), mail_own.resting(conn, self.scope)
+            whom = _there(self.scope)
+            there = conn.execute(whom if instance is None else whom.where(friends.c.instance_id == instance)).all()
+            rest = mail_own.resting(conn, self.scope)
             if not there:
                 return found
             bots, called = {bot.handle: bot for bot in list_bots_in(conn)}, mail_names._bots(conn)
             names = {row.name: row for row in conn.execute(select(n.name, n.bot, n.writes_from).filter_by(closed_at=None).order_by(n.name)) if row.bot in called}
-            met, told = _met(conn, self.scope), {row.slot: row for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
+            met = {row.instance_id: _met(conn, self.scope, row.instance_id) for row in there}
+            told = {row.slot: row for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
             have = set(conn.scalars(select(work.c.slot).filter_by(**self.scope, kind=THERE)))
         faces = {name: _face(bots[row.bot]) for name, row in names.items()}
         for row in there:
             if row.instance_id in rest:
                 continue
-            knows, now_due, own = met.get(row.instance_id, {}), [], row.added_by == mail_own.OWN
+            knows, now_due, own = met[row.instance_id], [], row.added_by == mail_own.OWN
             wrote = max(knows.values(), default="")
             left = HOURLY - sum(len(_lately(each, now)) for slot, each in told.items() if slot.endswith("@" + row.instance_id))
-            for name in [name for name, each in names.items() if (each.writes_from if own else name in knows)][:MOST]:
+            for name in [name for name, each in names.items() if (each.writes_from if own else name in knows or f"{name}@{row.instance_id}" in told)][:MOST]:
                 slot = f"{name}@{row.instance_id}"
                 before = told.get(slot)
                 last = json.loads(before.payload_json) if before else {}
@@ -182,9 +193,10 @@ class Faces:
     def _ours(self, conn, there, slot: str) -> bool:
         """Whether anybody here has to do with that name: it stands in Contacts, or there is a letter. Else it is made up, and goes undecoded."""
         name, _, instance = slot.rpartition("@")
-        c = letters.c
-        return instance in there and (grants.stands(conn, self.scope, there[instance], name) or conn.scalar(
-            select(c.id).where(c.peer_instance_id == instance, (c.from_bot == slot) | (c.to_bot == slot)).limit(1)) is not None)
+        if instance not in there or grants.stands(conn, self.scope, there[instance], name):
+            return instance in there
+        n = _newest(instance).c
+        return conn.scalar(select(n.id).where((n.from_bot == slot) | (n.to_bot == slot)).limit(1)) is not None
 
     def keep(self, row, face: dict | None) -> None:
         now, said = mail._now(), json.loads(row.payload_json)
@@ -222,6 +234,9 @@ class FaceExchange(OwnExchange):
             turn.commit(self.store.keep, row, _taken(json.loads(row.payload_json)["face"]))
         if turn.relay.available("send"):
             self.tell(self.store.due())
+
+    def still(self, peer, kind: str, body: str, settles: str) -> bool:
+        return (peer, kind, body, settles) in self.store.due(peer.instance_id)
 
     def _tell(self, peer, kind: str, body: str, settles: str, item: str) -> None:
         name, _, face = settles.split(" ")

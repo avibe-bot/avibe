@@ -374,6 +374,38 @@ def test_once_it_writes_to_us_from_its_contacts_it_has_the_face_within_minutes(m
     assert [json.loads(row.payload_json).get("refused") for row in _rows(met, "One", "face_told")] == [None]
 
 
+def test_what_is_asked_every_minute_does_not_grow_with_the_letters(met):
+    """Of the letters only the newest with that one Avibe, by the index, and without sorting anything."""
+    store, plans = mail_faces.Faces(grants.Friends(met.store("One")), "key"), []
+    engine = met.services["One"].engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(name="bob"))
+
+    def note(conn, _cursor, sql, args, *_):
+        if sql.startswith("SELECT") and "mail_letters" in sql:
+            plans.append([row[3] for row in conn.connection.driver_connection.execute("EXPLAIN QUERY PLAN " + sql, args)])
+
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        store.due()
+        with store.store._connection() as conn:
+            there = {row.instance_id: row for row in conn.execute(mail_faces._there(store.scope))}
+            assert not store._ours(conn, there, "made-up@Two")
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert len(plans) == 2
+    for plan in plans:
+        assert any("USING INDEX ix_mail_letters_peer (peer_instance_id=?)" in step for step in plan), plan
+        assert not [step for step in plan if "TEMP B-TREE" in step or step.startswith("SCAN mail_")], plan
+
+
+def test_a_name_told_once_is_told_on_when_its_letters_are_long_past(met, monkeypatch):
+    monkeypatch.setattr(mail_faces, "_met", lambda *_: {})
+    _set(met, "One", "alice", OWL)
+    _rounds(met, 2, 700)
+    assert _seen(met) == {"alice@one": OWL}
+
+
 def test_each_sending_counts_for_the_hour_also_of_the_same_name(met):
     faces = mail_faces.Faces(grants.Friends(met.store("One")), "key")
     _rounds(met, 1, 3700)

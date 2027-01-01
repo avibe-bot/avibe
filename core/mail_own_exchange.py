@@ -72,6 +72,9 @@ class OwnExchange:
                 raise
             turn.commit(self.store.nobody, instance)
 
+    def still(self, peer, kind: str, body: str, settles: str) -> bool:
+        return (peer, kind, body, settles) in self.store.due()
+
     def refused(self, peer, _settles: str, item: str) -> None:
         """It has not taken us in yet, or it is being paired again. Said again later, with the names as they are then. Where its own names
         have just come it has, and publishes its list with its next round."""
@@ -88,7 +91,7 @@ class OwnExchange:
         sealed = identity.seal_letter(turn.snapshot, recipient=turn._recipient(peer), letter_id=letter_id, content=content, config=turn.config)
 
         def fence(_deadline):
-            if (peer, kind, body, settles) not in self.store.due():
+            if not self.still(peer, kind, body, settles):
                 raise MailError("changed")
 
         try:
