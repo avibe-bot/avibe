@@ -473,7 +473,7 @@ def test_condense_is_for_the_callers_own_running_vibey_turn(monkeypatch, tmp_pat
         assert (status, payload["code"]) == (1, code)
     else:
         assert status == 0
-        assert payload["message"] == ("Done before your next step." if answer else "Nothing to do: this conversation is still short.")
+        assert payload["message"] == ("Asked for. It happens before your next step; if it fails, you go on as before." if answer else "Nothing to do: this conversation is still short.")
 
 
 def test_get_archived_is_not_found(monkeypatch, tmp_path, capsys):

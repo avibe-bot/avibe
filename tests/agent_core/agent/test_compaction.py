@@ -3673,3 +3673,36 @@ async def test_a_wish_for_a_checkpoint_that_fails_is_spent_and_the_turn_goes_on(
     events = await run(agent)
     assert events[-1].reason == "completed" and len(model.checkpoint_requests) == 2  # One try and its one repair.
     assert len(model.conversation_requests) == 4
+
+
+@pytest.mark.parametrize("stop", ["stop", "length"])
+@pytest.mark.parametrize("wishes", [0, 1, 2, 3])
+async def test_wishes_that_failed_take_nothing_from_the_checkpoint_that_comes_when_the_window_is_full(wishes, stop):
+    async def execute(arguments, ctx):
+        assert agent.condense()
+        return ToolResult((text("asked"),))
+
+    asks = [[Done(replace(assistant(calls=[ToolCallBlock(f"ask{i}", "bash", {})]), usage=Usage(input_tokens=90_000)))] for i in range(wishes)]
+    full = [Done(replace(assistant(calls=[ToolCallBlock("big", "read", {"path": "g"})]), usage=Usage(input_tokens=960_000)))]
+    bad = [Done(replace(assistant("no block"), stop_reason=stop))]
+    model = Model([call("read", "old", path="f"), *asks, full, [Done(assistant("done"))]],
+                  [bad] * ((2 if stop == "stop" else 1) * wishes) + [[Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, tools=[sized_reader(90_000, 1_000), FakeTool("bash", execute=execute)], selection=MILLION, max_tokens=128_000)
+    events = await run(agent)
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]  # A memory, as without any wish.
+    assert events[-1].reason == "completed" and not agent._unproductive and agent._length_action is None
+
+
+async def test_a_wish_the_provider_finds_too_long_leaves_the_conversation_as_it_is():
+    async def execute(arguments, ctx):
+        assert agent.condense()
+        return ToolResult((text("asked"),))
+
+    ask = [Done(replace(assistant(calls=[ToolCallBlock("ask", "bash", {})]), usage=Usage(input_tokens=90_000)))]
+    model = Model([call("read", "old", path="f"), call("read", "mid", path="h"), ask, call("read", "new", path="g"), [Done(assistant("done"))]], [[OVERFLOW]])
+    agent = make_agent(model, tools=[sized_reader(45_000, 45_000, 1_000), FakeTool("bash", execute=execute)], selection=MILLION, max_tokens=128_000)
+    events = await run(agent)
+    assert events[-1].reason == "completed" and len(model.checkpoint_requests) == 1
+    assert not [event for event in events if isinstance(event, CompactionFinished)]
+    rows = await agent.store.load("session")
+    assert model.conversation_requests[-1].messages == project(rows[:-1]).messages  # Whole.

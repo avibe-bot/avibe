@@ -329,7 +329,7 @@ def _session_condense(args, invocation: _ServiceInvocation):
         if agent is None or (done := agent.condense(session_id)) is None:
             raise cli.TaskCliError("This works only inside a running Turn of this conversation.", code="not_running", help_command=help_command)
         return cli._cli_payload("session_condense", session_id=session_id, message=(
-            "Done before your next step." if done else "Nothing to do: this conversation is still short."))
+            "Asked for. It happens before your next step; if it fails, you go on as before." if done else "Nothing to do: this conversation is still short."))
 
     return condense
 

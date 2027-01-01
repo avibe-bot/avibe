@@ -18229,10 +18229,10 @@ def build_parser(*, account_browser: bool = False):
     _add_json_noop(session_reset_parser)
     session_condense_parser = session_subparsers.add_parser(
         "condense",
-        help="Turn your own conversation into memory before unrelated new work",
+        help="Turn your own conversation into memory once its work is finished",
         description=(
             "Turn this conversation into your own memory now, as happens by itself when it gets long. "
-            "Worth it before unrelated new work."
+            "Worth it when the work behind you is finished and something unrelated begins."
         ),
         error_help_command="vibe session condense --help",
     )

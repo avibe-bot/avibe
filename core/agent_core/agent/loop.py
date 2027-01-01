@@ -2564,14 +2564,25 @@ class Agent:
             self._check_for_work = False
             pending = await self._pending_checkpoint(system, request, selected, view, plan)
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
+        wished = self._condense and transition == "checkpoint" and plan.est < plan.threshold and not plan.over_image_guardrail
         if transition != "clear_tool_results":
-            self._condense = False  # Asked for once. Whatever becomes of it, the next request goes out.
+            self._condense = False  # Asked for once.
         if transition is None and pending is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
         # the live effect path. Dry preparation stops at the decision above.
         if transition != "clear_tool_results":
             await self._prefetch_typed(view)
+        if wished:
+            # Nothing is full, so if it fails the request goes out as it is: no smaller try, no drop. And nothing of it
+            # counts against the checkpoint that comes when something is: not this run's bound, not the length of a
+            # reply, no work saved for a later run to take up.
+            ladder.compacted = True
+            turn = self._checkpoint_turn(request, selected, view, plan, self._normal_cut(view, plan), mode="normal", reason="threshold")
+            turn, before = replace(turn, length_key=None, freeze=None), self._unproductive
+            done = self.side_turn_fits(turn, selected, system=system) and (await self._checkpoint(system, selected, turn, emit)).ok
+            self._unproductive = before
+            return done
         if not plan.can_fit:
             _, minimal = await self._minimal(system, selected, request, view, plan, carry=False)
             if not minimal.can_fit:
