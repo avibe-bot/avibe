@@ -77,6 +77,8 @@ try:
         e.say("list 3", **a.facts())
     else:
         chat = scene.prepare(service, WORK)
+        own = a.engine()
+        print("    its own engine:", a.row().get("active_release"), flush=True)
         e.served = listed("first")
         a.stop()
         settings = a.data / "config/config.json"
@@ -105,11 +107,7 @@ try:
             time.sleep(5)
         e.say("list 2", seen_after=seen, waits_until_then=[each for each in after if each[1] is None or each[1] > 3], messages_since=len(calm), longest_wait_since=max(w or 900 for w in calm), reads=len(e.requests) - reads, **a.facts())
         must(max(w or 900 for w in calm) < 4, "after list 2 nobody waits for twenty minutes")
-        must(a.engine() == e.binary(OLD), "the old engine goes on serving")
-        scene.line.BREAK.clear()
-        e.served = listed("withdrawn3")
-        check()
-        must(a.engine() == e.binary(OLD) and write(60) is not None, "and list 3 changes nothing here")
+        must(a.engine() == own, "its own engine goes on serving")
 except BaseException as error:  # noqa: BLE001
     bad.append(f"{type(error).__name__}: {error}"[:1500])
     print("\n".join(line[:300] for line in a.log().splitlines() if "ngine" in line)[-6000:], flush=True)

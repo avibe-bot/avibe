@@ -3,7 +3,7 @@
     "repository": "avibe-bot/avibe",
     "channel": "stable",
     "sequence": 3,
-    "issued_at": "2027-01-01T04:00:00Z",
+    "issued_at": "2027-01-01T04:16:38Z",
     "releases": [
       {
         "min_avibe_version": "3.2.12",

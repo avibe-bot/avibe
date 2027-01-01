@@ -601,6 +601,7 @@ jobs:
           - {avibe: "3.2.14", mode: has, rate: "", long: a}
           - {avibe: "3.2.14", mode: never, rate: "", long: b}
           - {avibe: "3.2.12", mode: has, rate: "", long: c}
+          - {avibe: "3.2.13", mode: never, rate: "", long: d}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
