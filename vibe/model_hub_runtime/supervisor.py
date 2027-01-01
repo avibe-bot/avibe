@@ -586,7 +586,11 @@ class EngineSupervisor:
             self._lock.release()
 
     def native_route(self, source_id: str, model: str) -> NativeRoute | None:
-        """Snapshot only: do not start or probe an old/stopped engine to discover capability."""
+        """Snapshot only: do not start or probe an old/stopped engine to discover capability.
+
+        Never call it from lifecycle work. That holds this re-entrant lock too, and ``native_route_current``
+        would take its half-done change for the engine that serves.
+        """
         with self._lock:
             self._route_is_read = True
             try:
