@@ -106,6 +106,14 @@ def answers_with(there, raises=None, returns=None):
 
 
 @pytest.mark.asyncio
+async def test_a_mark_of_its_models_own_search_is_not_kept_with_a_word_that_did_not_get_there(there, published):  # noqa: F811
+    begin(there)
+    given = answers_with(there)
+    await ask(there, asks(SID, message='Out now.<grok type="render_inline_citation" citation_id="6" />'))
+    assert set(given) == {'Out now.'} and [text for _, text, _ in kept(there)] == ['Out now.']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('silence', [dict(raises=TimeoutError('no answer')), dict(returns=None), dict(returns='')], ids=['no-answer', 'nothing', 'no-id'])
 async def test_silence_ends_it_and_the_word_is_said_to_be_uncertain(there, published, silence):  # noqa: F811
     """It may have arrived. Each further form of it, without buttons or as a file, would be one more copy in the room."""

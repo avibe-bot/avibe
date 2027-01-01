@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine
 
 from config.v2_config import V2Config
 from core import mail, mail_box, mail_goes_up, mail_names
+from core.citations import without_citation_markers
 from core.mail import (
     MAX_HOPS,
     Address,
@@ -248,6 +249,7 @@ def _execute(
                 logger.warning("The topic for a proposal: %s", type(exc).__name__)
         return propose(store, session_id, args, topic=topic)
     if verb == "letter":
+        args.message = without_citation_markers(args.message)
         try:
             config, bot = _admitted(store, session_id)
             name, label, answer = mail_box.parse(args.address)
