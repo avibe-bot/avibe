@@ -125,7 +125,6 @@ const designFrames = frames([
   settings('row-there-desktop', '那一行 · 电脑上 · 有一把，还没有启用', 'host', { state: 'there' }),
   settings('row-stopped-desktop', '那一行 · 电脑上 · 退出过一台设备，所以停用了', 'host', { state: 'there', stopped: { device: 'iPhone 17 Pro' } }),
   settings('row-counts-desktop', '那一行 · 电脑上 · 启用了', 'host', { state: 'counts', names: [KEY_PHONE] }),
-  settings('row-counts-more-desktop', '那一行 · 电脑上 · 一把启用了，账号里还有一把没有', 'host', { state: 'counts', names: [KEY_PHONE], more: true }),
   settings('row-missed-desktop', '那一行 · 电脑上 · 从那一页回来，没有完成', 'host', { state: 'there', failed: true }),
   settings('row-off-desktop', '「设备」页 · 电脑上 · 开关关着：没有那一行', 'host', { state: 'there' }, { on: false }),
 ]);

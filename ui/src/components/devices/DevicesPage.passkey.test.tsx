@@ -26,7 +26,7 @@ beforeEach(async () => {
   went.mockReset();
   external.mockReset();
   toast.mockReset();
-  home = { on: true, state: 'there', names: [], more: true, here: true };
+  home = { on: true, state: 'there', names: [], here: true };
   window.sessionStorage.clear();
   const real = window.location;
   vi.stubGlobal('location', { ...real, hash: '', pathname: real.pathname, search: '', href: real.href, origin: real.origin, assign: went });
@@ -43,7 +43,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstub
 const row = () => document.querySelector<HTMLElement>('[data-passkey-row]');
 const enable = () => screen.getByRole('button', { name: /^启用/ });
 const back = `/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`;
-const counts = () => { home = { ...home, state: 'counts', names: ['iPhone · Safari'], more: false }; return true; };
+const counts = () => { home = { ...home, state: 'counts', names: ['iPhone · Safari'] }; return true; };
 async function mount(at = '/settings/remote-access') {
   const router = createMemoryRouter([
     // Mounted anew at each address, as the app does it.
@@ -75,7 +75,7 @@ it('asks nobody while the switch is off', async () => {
 });
 
 it('leads to his account where it has none', async () => {
-  home = { ...home, state: 'none', more: false };
+  home = { ...home, state: 'none' };
   await mount();
   const link = await screen.findByRole('link', { name: /账号里还没有/ });
   expect(link.getAttribute('href')).toMatch(/^https:\/\/avibe\.bot\//);

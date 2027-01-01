@@ -97,8 +97,7 @@ def standing(conn, binding: str, subject: str, theirs: Mapping[str, Key] | None)
         return {"state": "unread"}
     counted = [each for each in listed(conn, binding, subject) if each["credential_id"] in theirs]
     stopped = None if counted else _stopped(conn, binding, subject)
-    return {"state": "counts" if counted else "there" if theirs else "none", "names": [each["name"] or None for each in counted],
-            "more": len(theirs) > len(counted), **({"stopped": stopped} if stopped else {})}
+    return {"state": "counts" if counted else "there" if theirs else "none", "names": [each["name"] or None for each in counted], **({"stopped": stopped} if stopped else {})}
 
 
 def offer(conn, binding: str, subject: str, theirs: Mapping[str, Key] | None) -> bool:

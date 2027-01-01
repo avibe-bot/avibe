@@ -10897,7 +10897,6 @@
         "off": "Off",
         "enable": "Turn on",
         "enableIt": "Turn on passkey",
-        "enableMore": "Turn on another",
         "and": ", ",
         "ask": "The passkey you sign in to avibe.bot with can confirm new devices too.",
         "stopped": "Turned off when you signed out “{{device}}”. If that device is lost, replace the passkey at <go>avibe.bot</go> first, then turn this on."

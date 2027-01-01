@@ -525,7 +525,7 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
       </div>
     );
   }
-  const withButton = onEnable && (passkey.state === 'there' || passkey.more);
+  const withButton = onEnable && passkey.state === 'there';
   return (
     <div data-passkey-row={passkey.state} className={cn(shell, 'flex items-center justify-between gap-3', withButton ? 'py-1.5' : 'py-2.5')}>
       {label}
@@ -534,7 +534,6 @@ export function PasskeyRow({ passkey, onEnable }: { passkey: PasskeyWay; onEnabl
           ? <span className={cn('min-w-0 truncate', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{passkey.names.join(t('devices.guard.passkey.and'))}</span>
           : <span>{t('devices.guard.passkey.off')}</span>)}
         {passkey.state === 'there' && enable(t('devices.guard.passkey.enable'))}
-        {passkey.state === 'counts' && passkey.more && enable(t('devices.guard.passkey.enableMore'))}
       </span>
     </div>
   );

@@ -123,8 +123,7 @@ export function usePasskey({ may, on, known, touch, onBack }: {
         return { state: 'there', ...now, ...(touch && able ? { ask: true } : {}),
           ...(snapshot.stopped !== undefined ? { stopped: { device: snapshot.stopped || t('devices.kindName.other') } } : {}) };
       case 'counts':
-        return { state: 'counts', names: snapshot.names.map((each) => each || t('devices.guard.wait.passkey')), ...now,
-          ...(snapshot.more && able ? { more: true } : {}), ...(fresh ? { fresh } : {}) };
+        return { state: 'counts', names: snapshot.names.map((each) => each || t('devices.guard.wait.passkey')), ...now, ...(fresh ? { fresh } : {}) };
       default:
         return undefined;
     }

@@ -502,11 +502,11 @@ def test_who_opened_it_as_localhost_comes_back_to_the_same_computer(install, mon
 
 def test_from_the_settings_to_the_waiting_page_to_the_inbox(install, monkeypatch, his, account, short_name):  # noqa: F811
     key, laptop = Passkey(), knock(install, monkeypatch)
-    assert read(his) == {"state": "none", "names": [], "more": False}
+    assert read(his) == {"state": "none", "names": []}
     account.add(key)
-    assert read(his) == {"state": "there", "names": [], "more": True} and "passkey" not in stands(laptop), "that the account has one lets nobody in"
+    assert read(his) == {"state": "there", "names": []} and "passkey" not in stands(laptop), "that the account has one lets nobody in"
     assert touch_here(his, key, base=ORIGIN)[0] == {"state": "counts"}
-    assert read(his) == {"state": "counts", "names": ["1Password"], "more": False}
+    assert read(his) == {"state": "counts", "names": ["1Password"]}
     assert stands(laptop)["passkey"] == "ask"
     given = handed(post(laptop, "/auth/new-device/passkey/ask").get_json()["go"])
     assert set(given) == {"do", "at", "n"} and (given["do"], given["at"]) == ("prove", NAME), "a stranger reads neither how many there are nor which"
@@ -579,7 +579,7 @@ def test_a_device_of_his_that_is_signed_out_takes_the_passkey_along(install, mon
     else:
         device_registry.sign_out(remote_access.device_binding(install), None, owner=True, caller=None, device_id=lost, now=int(time.time()), lifetime=90 * 86400, actor="link")
     assert not is_in(phone) and is_in(his)
-    assert read(his) == {"state": "there", "names": [], "more": True, "stopped": "Safari · iOS"}
+    assert read(his) == {"state": "there", "names": [], "stopped": "Safari · iOS"}
     assert "passkey" not in stands(knock(install, monkeypatch)), "nobody is offered this way"
     sign_out(his, lost + "/sign-out")
     assert touch_here(his, key, base=ORIGIN)[0] == {"state": "counts"} and "stopped" not in read(his)

@@ -103,13 +103,13 @@ export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boole
  *  for here by the owner.
  *  `none`: the account has no passkey. `there`: it has one that does not count; `stopped`: because one of his own
  *  devices was signed out from elsewhere, with the name of the one signed out last; `ask`: the switch was turned on
- *  a moment ago and he has not been asked before. `counts`: the names he gave them at avibe.bot; `more`: the
- *  account has another that does not count; `fresh`: he came back from the touch a moment ago.
+ *  a moment ago and he has not been asked before. `counts`: the names he gave them at avibe.bot;
+ *  `fresh`: he came back from the touch a moment ago.
  *  `failed`: the touch he came back from was not taken. `busy`: what came back is being checked. */
 export type PasskeyWay =
   | { state: 'none'; failed?: false; busy?: false }
   | { state: 'there'; stopped?: { device: string }; ask?: boolean; failed?: boolean; busy?: boolean }
-  | { state: 'counts'; names: string[]; more?: boolean; fresh?: boolean; failed?: boolean; busy?: boolean };
+  | { state: 'counts'; names: string[]; fresh?: boolean; failed?: boolean; busy?: boolean };
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 
