@@ -424,5 +424,76 @@ async def test_new_pairing_opens_without_waiting_for_the_issuer(tmp_path, monkey
         await task
 
 
+def test_anyio_cancel_during_watcher_teardown_does_not_leak_bare_cancelled_error(monkeypatch):
+    """Force the exact teardown ordering where an outer AnyIO CancelScope cancels
+    binding_cut.serve right after watcher.cancel() and before watcher wakes up
+    (same interleaving as Starlette WebSocketTestSession.__exit__)."""
+    import anyio
+
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    orig_sleep = asyncio.sleep
+
+    async def scenario():
+        with anyio.CancelScope() as cs:
+            async def controlled_sleep(delay):
+                if delay != 0.5:
+                    return await orig_sleep(delay)
+                fut = asyncio.get_running_loop().create_future()
+                # Registered before `await fut` attaches watcher.__wakeup, so cs.cancel()
+                # is scheduled ahead of watcher finishing its cancellation.
+                fut.add_done_callback(lambda _f: cs.cancel())
+                await fut
+
+            monkeypatch.setattr(binding_cut.asyncio, 'sleep', controlled_sleep)
+
+            async def app(_scope, _receive, _send):
+                await orig_sleep(0)
+
+            await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
+            await anyio.sleep_forever()
+        assert cs.cancelled_caught
+
+    anyio.run(scenario)
+
+
+async def test_native_cancel_during_watcher_teardown_preserves_reason_and_drains_watcher(monkeypatch):
+    """An external Task.cancel(reason) arriving during watcher teardown must wait for
+    watcher to finish and propagate the caller's exact cancellation message."""
+    monkeypatch.setattr(binding_cut, 'latest', None)
+    orig_sleep = asyncio.sleep
+    watcher_ref = []
+    orig_create_task = asyncio.create_task
+
+    def capture_task(coro, *args, **kwargs):
+        task = orig_create_task(coro, *args, **kwargs)
+        watcher_ref.append(task)
+        return task
+
+    monkeypatch.setattr(binding_cut.asyncio, 'create_task', capture_task)
+
+    async def worker():
+        owner = asyncio.current_task()
+
+        async def controlled_sleep(delay):
+            if delay != 0.5:
+                return await orig_sleep(delay)
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(lambda _f: owner.cancel('caller-shutdown'))
+            await fut
+
+        monkeypatch.setattr(binding_cut.asyncio, 'sleep', controlled_sleep)
+
+        async def app(_scope, _receive, _send):
+            await orig_sleep(0)
+
+        await binding_cut.serve(app, {'type': 'websocket'}, lambda: orig_sleep(0), lambda _m: orig_sleep(0))
+
+    task = orig_create_task(worker())
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+    assert exc_info.value.args == ('caller-shutdown',)
+    assert len(watcher_ref) == 1 and watcher_ref[0].done()
+
+
 if __name__ == '__main__':
     asyncio.run(_listener(Path(sys.argv[1])))
