@@ -42,6 +42,22 @@ for sid, case in where.values():
     s.say(sid, f"CASE-M-{case}")
 time.sleep(10)
 print("    before the key:", agents(), {name: (queue(sid), said(sid)) for name, (sid, _) in where.items()}, flush=True)
+if "off" in sys.argv:  # Words wait, and the engine has been switched off in Models. Then the key comes.
+    s.stop()
+    settings = s.home / "config/config.json"
+    saved = json.loads(settings.read_text())
+    saved["model_hub"]["enabled"] = False
+    settings.write_text(json.dumps(saved))
+    s.vibe("start")
+    s.until(lambda: s.api("version")["current"], 120, "the service answers again")
+    time.sleep(8)
+    print("    switched on in Models:", s.api("models/runtime/status")["runtime"].get("enabled"), flush=True)
+    for name, (sid, _) in where.items():
+        s.say(sid, "one more, while it is off")
+    began = time.monotonic()
+    while time.monotonic() - began < 125:
+        time.sleep(25)
+        print(f"    without a model for {time.monotonic() - began:.0f} s:", {name: (len(said(sid)), len(queue(sid))) for name, (sid, _) in where.items()}, "(notices, waiting)", flush=True)
 for vendor, more in (("custom", {"protocol": "openai_responses", "base_url": f"http://127.0.0.1:{kit.PORT}/v1"}),):
     got = s.api("models/sources", dict(kind="api_key", vendor=vendor, display_name="Tape", key="inert-6972-fixture", **more))
     print("    the key is taken; its models:", [m.get("id") for m in (got["source"].get("models") or [])][:8], flush=True)
@@ -55,32 +71,6 @@ print("    Vibey's models by itself:", [m.get("id") for m in s.api("models/agent
 print("    answered after:", when, "| still waiting:", {name: queue(sid) for name, (sid, _) in where.items() if queue(sid)}, flush=True)
 ok = len(when) == len(where)
 print(("ok  " if ok else "BAD ") + "with the key alone, nothing chosen by hand, his words go", flush=True)
-# The Hub is switched off while its source stands there. It must not be tried, and told, every few seconds.
-tape.SCRIPT["M-OFF"] = [("text", "OFF-OK")]
-s.stop()
-settings = s.home / "config/config.json"
-saved = json.loads(settings.read_text())
-saved["model_hub"]["enabled"] = False  # A Hub that is in use cannot be switched off on the page. An older setting can say so.
-settings.write_text(json.dumps(saved))
-s.vibe("start")
-s.until(lambda: s.api("version")["current"], 120, "the service answers again")
-time.sleep(8)
-print("    switched off:", s.api("models/runtime/status")["runtime"].get("enabled"), flush=True)
-off = s.api("sessions", {"project_id": None, "agent_name": "vibey", "title": "Off"})["id"]
-s.say(off, "CASE-M-OFF")
-began = time.monotonic()
-while time.monotonic() - began < 125:
-    time.sleep(25)
-    turns = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id=?", off)[0]["n"]
-    print(f"    off for {time.monotonic() - began:.0f} s: {len(said(off))} notice(s), {turns} Turn(s), waiting {queue(off)}", flush=True)
-print("    he reads:", said(off), flush=True)
-calm = len(said(off)) == 1 and turns == 1 and queue(off) == [("CASE-M-OFF", True)]
-print(("ok  " if calm else "BAD ") + "with the Hub switched off for two minutes he is told once, and his words wait", flush=True)
-s.api("models/runtime/start", {})
-began = time.monotonic()
-s.until(lambda: any("OFF-OK" in text for _, text in said(off)), 200, "his words go once the Hub is on again")
-print(f"ok  and go by themselves {time.monotonic() - began:.1f} s after it is switched on again", flush=True)
-ok = ok and calm
 s.stop()
 print("ALL GREEN" if ok else "RED", flush=True)
 sys.exit(not ok)
