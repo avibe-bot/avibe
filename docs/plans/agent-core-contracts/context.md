@@ -375,8 +375,9 @@ applies them:
 - Framing: the now, the mind, the memo, and each carried skill are shown later inside the summary's frame (§7),
   where the `<` of the frame's own tags in them is escaped; the block's tags never reach it (above).
 - The attempt ledger holds the turn's messages, including failed partials, tool results, repair follow-ups and
-  text outside the checkpoint block. These stay in memory, never in the context or a new SQLite audit.
-- Each checkpoint turn records usage, outcome and any `repair` problem once on every exit but an abort
+  text outside the checkpoint block. These stay in memory, never in the context or a new SQLite audit, but for the
+  first 300 characters of each reply the check refused (`refused`): else nobody can say why a checkpoint failed.
+- Each checkpoint turn records usage, outcome, any `repair` problem and what was `refused` once on every exit but an abort
   (§10, invariant 4), as a `fork_turn` audit (`visibility = 'audit'`, no `context_seq`; shape `ForkTurn` with
   `purpose: checkpoint` and `detail: {reason, mode}`; C-10 F7).
 
