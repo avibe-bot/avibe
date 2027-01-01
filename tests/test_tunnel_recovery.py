@@ -375,10 +375,8 @@ def _start_fixture_original(monkeypatch, tmp_path, keep_original):
     config.save()
     url = remote_access._allocate_metrics_url()
     (tmp_path / f'{urlsplit(url).port}.rtt').write_text('70' if keep_original else '210')
-    original = remote_access._spawn_connector(
-        config, 'quic', remote_access._connector_command(str(binary), url),
-        publish=lambda pid, policy: remote_access._write_state(pid, config, str(binary), url, 'quic', policy),
-    )
+    original = remote_access._spawn_connector(config, 'quic', remote_access._connector_command(str(binary), url))
+    remote_access._write_state(original, config, str(binary), url, 'quic')
     remote_access._connector_requested_path().touch()
     assert remote_access._wait_candidate_ready(original, url)
     assert psutil.Process(original).environ()[PROCESS_HOME_ENV] == str(tmp_path.resolve())
