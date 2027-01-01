@@ -22,6 +22,7 @@ from websockets.protocol import State
 
 from core.agent_core.ai._common import PROVIDER_SILENCE_TIMEOUT_S
 from .async_owner import run_owned_in_thread
+from .native_content import PARENT_KEPT_SECONDS
 
 if TYPE_CHECKING:
     from vibe.model_hub_runtime.native_responses_wire import Ready
@@ -96,7 +97,7 @@ def _identifier(value: object) -> bool:
 class ResponsesSocketPool:
     """One exclusive checkout per Session; no wait queue. Count reservations *before* opening sockets."""
 
-    def __init__(self, *, capacity: int = 32, idle_seconds: float = 60) -> None:
+    def __init__(self, *, capacity: int = 32, idle_seconds: float = PARENT_KEPT_SECONDS) -> None:
         if capacity < 1 or not math.isfinite(idle_seconds) or idle_seconds <= 0:
             raise ValueError("invalid socket pool limit")
         self._capacity = capacity
