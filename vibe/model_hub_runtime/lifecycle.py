@@ -612,7 +612,8 @@ class EngineLifecycle:
             if tested:  # A try of an engine that had been given up got no further than its test.
                 self._quarantine(EngineGeneration.read(tested["generation"], self.manager.runtime_dir), value, "activation_interrupted")
             selected = pending["old"] if pending else value["active"]
-            if pending and pending["reason"] in {"update", "required", "confirmation", "package"}:
+            # A recovery starts it again by itself, so one that takes Avibe down then would do so without an end.
+            if pending and pending["reason"] in {"update", "required", "confirmation", "package", "recovery"}:
                 candidate = EngineGeneration.read(pending["candidate"], self.manager.runtime_dir)
                 key = self._failure_key(candidate, value)
                 if value["health"] == "confirmed" and value["active"] == pending["candidate"]:

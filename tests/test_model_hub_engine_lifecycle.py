@@ -1344,6 +1344,37 @@ def test_an_engine_that_was_given_up_is_tried_again_ever_more_rarely(tmp_path, m
     assert waits == ([300, 1200, 3600] + [86400] * 4 if down else [300, 600, 1200, 2400] + [3600] * 3)
 
 
+@pytest.mark.parametrize("asked", ["first start", "restart"])
+def test_an_engine_that_takes_avibe_down_while_it_recovers_is_given_up_too(tmp_path, monkeypatch, asked):
+    """It had been asked to run, so each new Avibe started it again at once, was taken down with it, and nothing counted that."""
+    from vibe.model_hub_runtime import lifecycle
+
+    first, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    start, downs = supervisor.ensure_running, []
+    if asked == "restart":
+        first.ensure_running()  # It has worked until now.
+
+    def ensure_running():
+        if not supervisor.lifecycle.starting:
+            return start()
+        downs.append(1)
+        raise _Gone()
+
+    monkeypatch.setattr(supervisor, "ensure_running", ensure_running)
+    with pytest.raises(_Gone):
+        first.ensure_running() if asked == "first start" else first.restart_running()
+    for _ in range(6):  # Somebody, or something, brings Avibe back each time.
+        owner = lifecycle.EngineLifecycle(first.manager, supervisor)
+        monkeypatch.setattr(owner, "preflight", lambda _generation: None)
+        try:
+            owner.recover()
+        except _Gone:
+            continue
+        break
+    assert len(downs) == (2 if asked == "first start" else 3) and owner.journal.load()["blocked"] in lifecycle.LOCKED
+    assert owner.next_try().cut_off and supervisor.running is None
+
+
 @pytest.mark.parametrize("record", ["not locked", "unreadable"])
 def test_a_retry_waits_for_nothing_where_no_engine_was_given_up(tmp_path, monkeypatch, record):
     """It stands under every failed message, also in chats that never use the Hub, and the page waits ten seconds for it."""
