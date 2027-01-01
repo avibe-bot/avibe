@@ -491,8 +491,9 @@ export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: W
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
 
-const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
 const isWaitingForModel = (item: WorkbenchMessage) => item.waits_for_model === true;
+// Words whose model has just come wait for another chat that goes first, with no retry of their own.
+const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true || isWaitingForModel(item);
 
 export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue }: {
   queue: WorkbenchMessage[];

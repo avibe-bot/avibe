@@ -1086,8 +1086,10 @@ def _delivery_payload_from_snapshot(
         "state": row.get("state"),
         "requires_explicit_retry": retry_receipt is not None,
         "retry_reason": retry_receipt.get("reason") if retry_receipt is not None else None,
-        # Held all the same, but it goes by itself once its chat has a model.
-        **({"waits_for_model": True} if (retry_receipt or {}).get("until_a_model") is True else {}),
+        # It goes by itself once its chat has a model, and until it has gone: another chat may be first, and be refused.
+        **({"waits_for_model": True} if row.get("state") == "queued" and (
+            (retry_receipt or {}).get("until_a_model") is True or (current_parked_carry(row) or {}).get("model_arrived")
+        ) else {}),
         "created_at": row.get("submitted_at"),
         "submitted_at": row.get("submitted_at"),
         "updated_at": row.get("updated_at"),

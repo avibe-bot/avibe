@@ -9846,6 +9846,9 @@ class SessionTurnManager:
                             stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
+                            if receipt.get("until_a_model") and not delivery_store.sent_by_person(conn, initial):
+                                # Only his own words. Nobody wants every missed round of a Task on the day a model comes.
+                                del receipt["until_a_model"]
                             if (
                                 evidence_kind == "definitive_prewrite_failure"
                                 and receipt.get("reason") == SETTLED_BY_NO_TERMINAL_RESULT

@@ -46,14 +46,15 @@ class _World:
         self.lane = SessionDeliveryRecoveryHandler(self.other)
         self.manager = self.other
 
-    async def write(self, text, sid="ses_fsm", priority="p3"):
-        return await self.manager.deliver(DeliveryRequest(session_id=sid, priority=priority, content=text), context=_context(sid))
+    async def write(self, text, sid="ses_fsm", priority="p3", by="user"):
+        request = DeliveryRequest(session_id=sid, priority=priority, content=text, source=by, author=by)
+        return await self.manager.deliver(request, context=_context(sid))
 
-    async def refused(self, text, sid="ses_fsm", priority="p3", **mark):
+    async def refused(self, text, sid="ses_fsm", priority="p3", by="user", **mark):
         """Written with no model there: refused before anything was sent."""
         run, self.manager._run = self.manager._run, AsyncMock()
         try:
-            item = await self.write(text, sid, priority)
+            item = await self.write(text, sid, priority, by)
         finally:
             self.manager._run = run
         self.manager._settle_durable_prewrite_failure(
@@ -78,6 +79,11 @@ class _World:
         with self.engine.begin() as conn:
             _complete_started(conn, self.starts[-1][0])
 
+    def waits(self, sid):
+        """What the page is told about each row of this chat's queue."""
+        with self.engine.connect() as conn:
+            return [(row["text"], row.get("waits_for_model")) for row in store.list_queued(conn, sid)]
+
     def row(self, delivery_id):
         with self.engine.connect() as conn:
             return store.get_delivery(conn, delivery_id)
@@ -92,8 +98,8 @@ def world(managers):
 @pytest.mark.parametrize("restarted", [False, True])
 async def test_they_go_once_in_order_and_what_waits_behind_them_follows(world, restarted):
     await world.refused("first")
-    for text in ("second", "task"):
-        assert (await world.write(text)).state == "queued"
+    for text, by in (("second", "user"), ("task", "harness")):
+        assert (await world.write(text, by=by)).state == "queued"
     await world.look(3)
     assert world.said() == []
     if restarted:
@@ -173,11 +179,27 @@ async def test_a_key_that_is_refused_at_its_first_use_spends_one_chat_only(world
         evidence={"output_provenance": {"unprocessed_model_route_failure": True, "outage_route": list(ROUTE)}},
     )
     world.model(False)
+    # What he writes there now waits behind them, and the page can say what for.
+    assert (await world.write("and this", "chat-1")).state == "queued"
     await world.look(3)
-    assert world.said() == []
+    assert world.said() == [] and world.waits("chat-1") == [("words of chat-1", True), ("and this", None)]
     world.model(True)
     await world.look(3)
     assert world.said() == ["words of chat-1"]
+
+
+@pytest.mark.asyncio
+async def test_the_missed_rounds_of_a_task_do_not_all_run_when_the_model_comes(world):
+    """A Task that opens a new chat each time leaves one behind at every hour without a model."""
+    rounds = [f"round-{n}" for n in range(3)]
+    for sid in rounds:
+        _seed_session(world.engine, sid)
+        await world.refused("look at the mail", sid, by="harness")
+        assert world.waits(sid) == [("look at the mail", None)]
+    await world.refused("and his words")
+    world.model(True)
+    await world.look(5)
+    assert world.said() == ["and his words"]
 
 
 @pytest.mark.asyncio

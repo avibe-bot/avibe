@@ -253,6 +253,14 @@ describe('QueueStrip — compatible queued messages read as one batch', () => {
     expect(onRemove).toHaveBeenCalledWith('wait-1');
   });
 
+  it('goes on saying so while the model is there and another chat goes first', () => {
+    const item = queued({ id: 'next', source: 'user', content: {}, text: 'Write a summary', requires_explicit_retry: false, waits_for_model: true });
+    renderStrip(<QueueStrip queue={[item]} onRemove={vi.fn()} onRecall={vi.fn()} onSendNow={vi.fn()} />);
+    expect(screen.getByText('Waiting for a model · 1')).toBeTruthy();
+    expect(screen.getByText(en.chat.queue.waitsForModelHint)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.chat.queue.sendNow })).toBeNull();
+  });
+
   it('keeps ordinary messages and tasks behind a waits_for_model head in the same strip without Send now', () => {
     const items = [
       queued({
