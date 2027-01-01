@@ -16,6 +16,54 @@ import pytest
 from modules.agents import claude_process_reaper
 
 
+@pytest.mark.parametrize("case", ["stop", "refused", "exited"])
+def test_stop_leftover_takes_only_commands_of_the_verified_orphan(monkeypatch, case):
+    # The live SDK child reaper can't exercise reparenting on controller loss.
+    # An old marked server or an independent Avibe job isn't this writer's tool.
+    from core import process_isolation as isolation
+    from vibe import runtime
+
+    marker = isolation.fingerprint_process_marker("test-launch")
+    owner = dict(pid=41, birth="boot:41", create_time=41.0, worker_fingerprint=marker,
+                 parent_pid=40, parent_birth="boot:40")
+    live = {}
+    signals = []
+    # 46 is an earlier server under the same CLI, 47 its newer worker.
+    for pid, parent in [(41, 1), (42, 41), (43, 1), (44, 41), (45, 41), (46, 41), (47, 46)]:
+        live[pid] = SimpleNamespace(
+            pid=pid, info={"ppid": parent}, ppid=lambda p=parent: p,
+            parents=lambda p=parent: [live[p]] if p in live else [],
+            create_time=lambda n=pid: float(n), is_running=lambda n=pid: n in live,
+            status=lambda: "running", environ=lambda n=pid: (
+                {"independent": "1"} if n == 44 else {claude_process_reaper.AVIBE_SESSION_ID_ENV: "test"}),
+        )
+
+    def identity(pid):
+        if pid not in live:
+            raise ProcessLookupError
+        return live[pid], isolation.ProcessIdentity(pid, float(pid), marker if pid != 45 else None)
+
+    def signal_target(target, sig):
+        if target["pid"] == 41 and case == "exited":
+            del live[41]  # Lost the writer between the look and the signal.
+            return False
+        if case == "refused":
+            return False
+        signals.append(target["pid"])
+        del live[target["pid"]]
+        return True
+
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: f"boot:{pid}")
+    monkeypatch.setattr(runtime, "process_start_seconds", lambda pid: 41.1 if pid == 46 else float(pid))
+    monkeypatch.setattr(claude_process_reaper.psutil, "Process", live.__getitem__)
+    monkeypatch.setattr(claude_process_reaper.psutil, "process_iter", lambda _: list(live.values()))
+    monkeypatch.setattr(isolation, "_open_process_identity", identity)
+    monkeypatch.setattr(isolation, "signal_orphan", signal_target)
+    assert claude_process_reaper.stop_leftover_writer(owner, 41.5) is (case != "refused")
+    assert signals == {"refused": [], "exited": [42], "stop": [41, 42]}[case]
+    assert {43, 44, 45, 46, 47} <= live.keys()
+
+
 def test_claude_process_state_helpers_report_signal_and_stderr_tail():
     client = SimpleNamespace(
         _transport=SimpleNamespace(_process=SimpleNamespace(returncode=-signal.SIGABRT)),

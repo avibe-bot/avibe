@@ -120,9 +120,20 @@ already delivered. Do not submit the original prompt on restart.
 
 A controller loss can leave a Claude writer alive through the next service
 start. It can finish the command, record the result and even write the answer.
-Record its process identity with the primary input. Keep existing final recovery
-and interruption handling for live or unverifiable writers. Do not start a
-continuation, hold the queue or signal the process in those cases.
+Record its process identity with the primary input. While this writer is
+verified alive, keep the Turn open across restarts. Recheck without signaling.
+Expose the time the hold began in the running Session's turn state, not as a
+chat message. Notify the queue on each transition, including a continuation
+that does not end the Turn. If identity becomes unreadable, interrupt instead;
+keep never-written inputs and their Run links in order for explicit retry.
+
+A deliberate Stop pins the original Turn and attempt. Verify the writer's
+birth, launch marker and old controller's absence before signaling. Capture
+only marked commands under this writer since this input, excluding earlier
+servers and their children. Check inside a pidfd on Linux or an opened handle
+on Windows. On macOS the final check precedes the PID signal, not an atomic
+operation. A failed Stop cannot authorize a second writer. Test reuse on all
+three paths, the writer exiting during Stop, and two concurrent presses.
 
 Take the exact final first. Otherwise only an unambiguous unfinished
 primary chain may authorize a single fenced continuation. Never infer this

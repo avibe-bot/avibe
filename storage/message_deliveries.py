@@ -2075,6 +2075,29 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     return receipt if isinstance(receipt, dict) else {}
 
 
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    if turn.get("backend") == "claude" and turn["state"] == "active":
+        since = _start_receipt(turn).get("leftover_since")
+        if isinstance(since, str) and since:
+            return since
+    return None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt["leftover_since"] = leftover_since(turn) or utc_now_iso()
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
+
+
+def waiting_behind_writer(conn: Connection, session_id: str) -> list[dict[str, Any]]:
+    with _ordering_rows(conn, session_id) as rows:
+        return [dict(row) for row in rows.mappings() if row["state"] in ("reserved", "queued", "pending_steer")]
+
+
 def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
     """The first input of a new conversation learns its thread at SDK init."""
     turn = get_turn(conn, turn_id)
@@ -2133,7 +2156,8 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    keys = (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since")
+    return {key: receipt[key] for key in keys if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2161,6 +2185,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,
@@ -2937,7 +2962,9 @@ def record_definitive_attempt(
     if next_state == "retired":
         values["retired_at"] = utc_now_iso()
     history_kind = str(delivery.get("current_attempt_kind") or "")
-    if not history_kind:
+    if outcome == "not_written" and (receipt or {}).get("reason") == "writer_unconfirmed":
+        history_kind = "start"
+    elif not history_kind:
         if delivery.get("state") == "claimed":
             history_kind = "start"
         elif delivery.get("state") == "pending_steer":

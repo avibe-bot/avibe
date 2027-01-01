@@ -12,6 +12,7 @@ import secrets
 import signal
 import stat
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
@@ -435,6 +436,57 @@ def writer_state(payload: object) -> ProcessLivenessStatus:
     except (psutil.Error, OSError, ValueError, OverflowError):
         pass
     return "unknown"
+
+
+def capture_writer_command(writer: dict, command: psutil.Process) -> dict | None:
+    """Pin a marked descendant while its verified writer still owns it."""
+    try:
+        parents = command.parents()
+        if not parents or not any(p.pid == writer["pid"] for p in parents):
+            return None
+        target = _capture_marked(command.pid, writer["worker_fingerprint"], parents[0].pid)
+        if target and command.is_running() and writer_state(writer) == "alive":
+            return dict(target, parent_pid=writer["parent_pid"], parent_birth=writer["parent_birth"])
+    except (psutil.Error, OSError, KeyError):
+        pass
+    return None
+
+
+def signal_orphan(target: dict, sig: int) -> bool:
+    """A deliberate Stop only. Pin first, then recheck the old controller and its worker."""
+    from vibe.runtime import _terminate_process_windows, process_start_token
+
+    pid, parent, birth = target.get("pid"), target.get("parent_pid"), target.get("parent_birth")
+    if (not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or not isinstance(parent, int)
+            or parent <= 1 or pid == parent or not isinstance(birth, str) or not birth):
+        return False
+
+    def verified() -> bool:
+        # The old controller can have been replaced at the same pid. Windows
+        # retains that original ppid; Unix may reparent to a subreaper, not init.
+        token = process_start_token(parent)
+        if token == birth or (not token and probe_process_liveness(parent) != "gone"):
+            return False
+        return writer_state(target) == "alive"
+
+    try:
+        if sys.platform == "win32":
+            return _terminate_process_windows(pid, timeout=0.2, verify=verified)
+        if sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            fd = os.pidfd_open(pid)
+            try:
+                if not verified():
+                    return False
+                signal.pidfd_send_signal(fd, sig)
+            finally:
+                os.close(fd)
+            return True
+        if sys.platform == "darwin" and verified():
+            os.kill(pid, sig)
+            return True
+    except (psutil.Error, OSError, OverflowError, ValueError):
+        pass
+    return False
 
 
 def isolated_subprocess_kwargs(*, console: bool = True) -> dict[str, Any]:

@@ -9985,7 +9985,18 @@ class SessionTurnManager:
                         "defer_queue_resume": False,
                     }
                 else:
-                    if evidence_kind == "backend_restore_failed":
+                    if evidence_kind == "writer_unconfirmed":
+                        for row in delivery_store.waiting_behind_writer(conn, session_id):
+                            # These inputs never reached a writer. Keep their place
+                            # and Run links, but leave the next attempt to Send now.
+                            if self._record_definitive_delivery_attempt(
+                                conn, row["id"], expected_version=row["version"], expected_states=(row["state"],),
+                                outcome="not_written", next_state="queued", next_priority="p3",
+                                receipt={"reason": "writer_unconfirmed", "requires_explicit_retry": True},
+                            ) is None:
+                                raise RuntimeError("Lost input waiting behind a writer")
+                            requeued_input = True
+                    if evidence_kind in ("backend_restore_failed", "writer_unconfirmed"):
                         # Close unresolved batches atomically with their Turn. Preserve
                         # the input and uncertainty without making either replayable.
                         for row in delivery_store.unresolved_deliveries(conn, session_id):
@@ -13465,14 +13476,13 @@ class SessionTurnManager:
         wake = asyncio.Event()
 
         async def retry() -> None:
+            held = False
             try:
                 for attempt in itertools.count():
                     delays = self.RESTART_RECOVERY_RETRY_DELAYS
+                    delay = delays[attempt] if attempt < len(delays) else self.RESTART_RECOVERY_RETRY_PERIOD
                     try:
-                        await asyncio.wait_for(
-                            wake.wait(),
-                            delays[attempt] if attempt < len(delays) else self.RESTART_RECOVERY_RETRY_PERIOD,
-                        )
+                        await asyncio.wait_for(wake.wait(), 5.0 if held else delay)
                     except asyncio.TimeoutError:
                         pass
                     wake.clear()
@@ -13484,6 +13494,7 @@ class SessionTurnManager:
                                     if turn is not None and turn.get("terminal_outcome") == "canceled":
                                         await self._settle_vibey_session(session_id)
                                     return
+                                held = bool(delivery_store.leftover_since(turn))
                             elif not delivery_store.queued_session_ids_without_live_turns(conn, session_id):
                                 return
                         if self._managed_restart is not None:
@@ -13946,6 +13957,40 @@ class SessionTurnManager:
             agent_sessions.c.status == "active",
         ))) or "")
 
+    async def _claude_leftover(self, turn_id: str, attempt_id: str) -> tuple[str, bool]:
+        """No signal and no transcript read until the writer has exited."""
+        from core.process_isolation import writer_state
+        from core.restart_resume import stop_requested
+
+        with self._sqlite_engine().connect() as conn:
+            turn = delivery_store.get_turn(conn, turn_id)
+            if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
+                return "changed", False
+            route = delivery_store.recorded_execution(turn)
+            if "claude_writer" not in route:
+                return "legacy", False
+            session = conn.execute(select(agent_sessions.c.native_session_id).where(
+                agent_sessions.c.id == turn["session_id"], agent_sessions.c.agent_backend == "claude",
+                agent_sessions.c.status == "active",
+            )).first()
+            if not session or (route.get("thread_id") and route["thread_id"] != decode_session_value(session[0])):
+                return "unavailable", False
+            stopping = stop_requested(conn, turn) or turn_id in self._early_stops
+        try:
+            state = await asyncio.wait_for(asyncio.to_thread(writer_state, route["claude_writer"]), timeout=3)
+        except asyncio.TimeoutError:
+            state = "unknown"
+        if state == "gone" and stopping:
+            return "stopped", False
+        if bool(delivery_store.leftover_since(turn)) == (state == "alive"):
+            return state, False
+
+        def change():
+            with self._sqlite_engine().begin() as conn:
+                return delivery_store.set_leftover(conn, turn, state == "alive")
+
+        return (state, True) if await asyncio.to_thread(change) else ("changed", False)
+
     async def _recover_native_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
         """Use the live terminal dispatcher, including its delivery and Run receipts."""
         from core.agent_output import TurnEnd, emit_output
@@ -14078,12 +14123,14 @@ class SessionTurnManager:
                 from modules.agents.native_sessions.claude import interrupted_steps
 
                 route = delivery_store.recorded_execution(turn)
-                if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
-                    return "unavailable"
-                steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
-                if steps is None:
-                    return "unavailable"
-                running = await asyncio.to_thread(surviving_steps, route, steps)
+
+                async with async_timeouts.timeout(3):
+                    if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
+                        return "unavailable"
+                    steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
+                    if steps is None:
+                        return "unavailable"
+                    running = await asyncio.to_thread(surviving_steps, route, steps)
             elif turn["backend"] == "codex":
                 from modules.agents.codex.search_history import interrupted_steps
 
@@ -14322,6 +14369,57 @@ class SessionTurnManager:
             except Exception:
                 logger.debug("OpenCode owner still unverified: %s", turn["id"], exc_info=True)
             await asyncio.sleep(5)
+
+    async def _stop_claude_leftover(
+        self, owner: dict, *, person_stop: bool, run_id: str | None, suppress_callback: bool, stopped_by: str | None,
+    ) -> dict:
+        """No runtime to address. Claim the original generation before touching its writer."""
+        from modules.agents.claude_process_reaper import stop_leftover_writer
+
+        sid, tid, attempt = owner["session_id"], owner["id"], owner["start_attempt_id"]
+        failed = {"ok": False, "session_id": sid, "code": "stop_failed"}
+        route = delivery_store.recorded_execution(owner)
+        writer = route["claude_writer"]
+
+        def claim():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                current = delivery_store.get_turn(conn, tid)
+                if (not current or current["state"] != "active" or current["start_attempt_id"] != attempt
+                        or delivery_store.recorded_execution(current) != route):
+                    return "stop_failed"
+                if run_id:
+                    reached, reason = delivery_store.agent_run_input_reached_turn(conn, run_id=run_id, turn_id=tid)
+                    if not reached:
+                        return reason
+                    cancellation = apply_live_agent_run_cancellation_in_connection(
+                        conn, run_id, session_id=sid, detach=False, suppress_callback=suppress_callback, stopped_by=stopped_by,
+                    )
+                    if cancellation != "cancel_requested":
+                        return cancellation
+                if not self._control_in_progress(current):
+                    self._claim_p0_control(conn, current, should_interrupt=True, person_stop=person_stop)
+                return None
+
+        async with self._stop_locks.setdefault(tid, asyncio.Lock()):
+            if self._start_is_live(sid, tid, attempt):
+                return failed
+            if reason := await asyncio.to_thread(claim):
+                return {**failed, "code": reason}
+            if not await asyncio.to_thread(stop_leftover_writer, writer, route.get("claude_written_at")):
+                self._retry_restart_recovery(sid, tid)
+                return failed
+            terminal = await self._terminalize_durable_turn_async(
+                tid, "canceled", settled_by=SETTLED_BY_STOPPED, evidence_kind="writer_stopped",
+                expected_start_attempt_id=attempt,
+            )
+        if not terminal.get("changed"):
+            return failed
+        if successor := terminal.get("successor_turn_id"):
+            await self._start_persisted_turn(successor)
+        elif not terminal.get("defer_queue_resume"):
+            await self._resume_post_terminal(sid)
+        return {"ok": True, "session_id": sid, "status": "canceled"}
 
     async def _stop_opencode_owner(
         self, turn: dict, *, person_stop: bool = False, disabled: bool = False, adapter: Any = None,
@@ -14680,11 +14778,26 @@ class SessionTurnManager:
                 try:
                     if self._start_is_live(target_session, turn_id, attempt_id):
                         continue  # a late restart pass can overlap a new live owner
-                    if (backend in ("codex", "claude") and not is_outage_trial
+                    writer = "legacy"
+                    if backend == "claude" and not is_outage_trial:
+                        async with self._stop_locks.setdefault(turn_id, asyncio.Lock()):
+                            writer, changed = await self._claude_leftover(turn_id, attempt_id)
+                        if changed:
+                            self._publish_queue_update(target_session)
+                        if self._start_is_live(target_session, turn_id, attempt_id):
+                            continue
+                        if writer in ("alive", "changed"):
+                            self._retry_restart_recovery(target_session, turn_id)
+                            continue
+                    can_recover = not is_outage_trial and writer in ("legacy", "gone")
+                    if (backend in ("codex", "claude") and can_recover
                             and await self._recover_native_final(target_session, turn_id, attempt_id)):
                         recovered.append(target_session)
                         continue
-                    if backend in delivery_store.RESTART_BACKENDS and not is_outage_trial:
+                    if backend == "claude" and writer != "gone":
+                        # Legacy receipts can prove a final, never writer death.
+                        can_recover = False
+                    if backend in delivery_store.RESTART_BACKENDS and can_recover:
                         # An accepted steer the dead run left joins the
                         # Turn first; only a Turn that no longer qualifies takes the notice below.
                         if turn_id in unresolved_steer_turns:
@@ -14719,9 +14832,10 @@ class SessionTurnManager:
                     origin_message_id = self._turn_origin_native_message_id(turn_id)
                     terminal = await self._terminalize_durable_turn_async(
                         turn_id,
-                        "failed",
-                        settled_by=SETTLED_BY_NO_TERMINAL_RESULT,
-                        evidence_kind="restart_runtime_missing",
+                        "canceled" if writer == "stopped" else "failed",
+                        settled_by=SETTLED_BY_STOPPED if writer == "stopped" else SETTLED_BY_NO_TERMINAL_RESULT,
+                        evidence_kind={"unknown": "writer_unconfirmed", "stopped": "writer_stopped"}.get(
+                            writer, "restart_runtime_missing"),
                         evidence={
                             "backend": backend,
                             "reason": "accepted_turn_runtime_not_restorable",
@@ -14731,7 +14845,7 @@ class SessionTurnManager:
                     if not terminal.get("changed"):
                         continue
                     recovered.append(target_session)
-                    if not owning_run_ids and not terminal.get("browser_wait_prompt"):
+                    if writer != "stopped" and not owning_run_ids and not terminal.get("browser_wait_prompt"):
                         await self._report_interrupted_turn(target_session, origin_message_id, turn_id, backend)
                     successor_turn_id = str(terminal.get("successor_turn_id") or "")
                     if successor_turn_id:
@@ -16203,6 +16317,8 @@ class SessionTurnManager:
         }
         if backend:
             result["backend"] = backend
+        if entry is None and durable_turn and (since := delivery_store.leftover_since(durable_turn)):
+            result["leftover_since"] = since
         if native_turn_id:
             result["native_turn_id"] = native_turn_id
         if owner is not None:
@@ -17450,6 +17566,15 @@ class SessionTurnManager:
                         owner, run_id=normalized_agent_run_id, suppress_callback=suppress_callback, stopped_by=stopped_by,
                     )
         memory_dead = turn is None or turn.task.done()
+        if (owner and memory_dead and owner["backend"] == "claude" and owner["state"] == "active"
+                and "claude_writer" in delivery_store.recorded_execution(owner)
+                and not self._active_identity("claude", session_id, owner["id"])):
+            if person_stop or normalized_agent_run_id or reset_turn_id:
+                return await self._stop_claude_leftover(
+                    owner, person_stop=person_stop, run_id=normalized_agent_run_id,
+                    suppress_callback=suppress_callback, stopped_by=stopped_by,
+                )
+            return {"ok": False, "session_id": session_id, "code": "stop_failed"}
         if owner is not None and memory_dead and not normalized_agent_run_id:
             owner_id = str(owner["id"])
             restored_identity = self._active_identity(
