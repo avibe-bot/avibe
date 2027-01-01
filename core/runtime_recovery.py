@@ -18,6 +18,7 @@ class SessionDeliveryRecoveryHandler:
     def __init__(self, manager: "SessionTurnManager") -> None:
         self.manager = manager
         self._outage_rechecks: dict[str, float] = {}
+        self._released: dict[str, tuple[int, float]] = {}  # Words whose model had come: how often, and not again before.
 
     def _now(self) -> float:
         supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
@@ -66,7 +67,13 @@ class SessionDeliveryRecoveryHandler:
 
     async def process(self, item: RuntimeWorkItem) -> bool:
         observation = item.observation
-        if observation.waits_for_a_model and await self.manager.release_to_its_model(observation):
+        tries, not_before = self._released.get(observation.delivery_id, (0, 0))
+        if (observation.waits_for_a_model and not_before <= self._now()
+                and await self.manager.release_to_its_model(observation)):
+            # Refused once more for want of a model, it would fail, and say so, every few seconds. Each time it waits longer.
+            now = self._now()
+            self._released = {each: seen for each, seen in self._released.items() if seen[1] > now - 3600} | {
+                observation.delivery_id: (tries + 1, now + min(60 * 2 ** tries, 3600))}
             supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
             if supervisor is not None:
                 supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)

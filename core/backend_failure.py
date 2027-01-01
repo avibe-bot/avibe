@@ -491,9 +491,13 @@ def _his_own_words(controller: Any, context: Any) -> bool:
     turns = getattr(controller, "session_turns", None)
     if not delivery_id or turns is None:
         return False
-    with turns._sqlite_engine().connect() as conn:
-        row = get_delivery(conn, str(delivery_id))
-        return row is not None and sent_by_person(conn, row)
+    try:
+        with turns._sqlite_engine().connect() as conn:
+            row = get_delivery(conn, str(delivery_id))
+            return row is not None and sent_by_person(conn, row)
+    except Exception:  # The notice itself must not be lost for a sentence in it.
+        logger.warning("Could not read whose input a notice is about", exc_info=True)
+        return False
 
 
 async def emit_backend_failure(

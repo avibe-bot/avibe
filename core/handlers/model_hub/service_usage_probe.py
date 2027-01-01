@@ -1480,6 +1480,18 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
+    async def route_that_serves(self, backend: str, model_id: str) -> tuple[str, str] | None:
+        """The route a chat with this model would take now, by the name the Hub knows it under, if it can serve."""
+        from config.v2_config import hub_supply_block
+
+        try:
+            if hub_supply_block(backend, await asyncio.to_thread(self.store.load)) is not None:
+                return None  # Switched off, for one. Its sources still stand on the route.
+            route = await self._managed_recovery_route(backend, model_id)
+        except Exception:
+            return None
+        return (route.backend, route.requested_model) if route and any(hop.runnable for hop in route.inspected_hops) else None
+
     async def supplies_itself(self, backend: str) -> bool:
         """Whether the backend runs on its own sign-in, past the Model Hub."""
         config = await asyncio.to_thread(self.store.load)

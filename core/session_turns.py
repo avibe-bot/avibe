@@ -12900,7 +12900,7 @@ class SessionTurnManager:
             current = delivery_store.get_delivery(conn, str(row["delivery_id"]))
             if current is not None and delivery_store.outage_route(conn, current) in switched:
                 kind = (delivery_store.TURN_CARRY_RELEASE_KIND if release or delivery_store.is_outage_action_delivery(current)
-                        else "outage_binding_changed")
+                        or delivery_store.current_parked_carry(current).get("model_arrived") else "outage_binding_changed")
                 delivery_store.cas_delivery(
                     conn, current["id"], expected_version=int(current["version"]), expected_states=("queued",),
                     values={}, history_event={"kind": kind},
@@ -13046,11 +13046,10 @@ class SessionTurnManager:
         except Exception:  # Its Agent is gone or cannot be read. It stays where it is.
             logger.debug("No model route for the waiting input %s", observation.delivery_id, exc_info=True)
             return False
-        if await hub.supplies_itself(backend):
-            route = None
-        elif model and await hub.route_eligible_for_held_trial(backend, model) is True:
-            route = (backend, model)
-        else:
+        if not model:
+            return False  # A chat without a model would only be refused again, past the Hub as well.
+        route = None
+        if not await hub.supplies_itself(backend) and (route := await hub.route_that_serves(backend, model)) is None:
             return False
 
         def release() -> bool:

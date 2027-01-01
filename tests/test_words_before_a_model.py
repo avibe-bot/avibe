@@ -21,14 +21,21 @@ class _World:
 
     def __init__(self, managers):
         self.manager, self.other, self.engine, _, self.starts = managers
+        self.chosen = {}  # Which model a chat asks for, where it is not that of the route.
+
+        async def matches(_backend, model, *, route):
+            return self.names.get(model, model) == route[1]
+
+        self.names = {"openai/gpt-trial": "gpt-trial"}
         self.hub = SimpleNamespace(
-            route_eligible_for_held_trial=AsyncMock(return_value=False), held_trial_matches_route=AsyncMock(return_value=True),
-            supplies_itself=AsyncMock(return_value=False),
+            route_eligible_for_held_trial=AsyncMock(return_value=False), held_trial_matches_route=matches,
+            supplies_itself=AsyncMock(return_value=False), route_that_serves=self._serves,
         )
-        self.seen = 0
+        self.there, self.seen = False, 0
         for manager in (self.manager, self.other):
             manager.controller.model_hub_service = self.hub
-            manager.controller.scheduled_task_service = Mock(_failure_notice_route=Mock(return_value=ROUTE))
+            manager.controller.scheduled_task_service = Mock(
+                _failure_notice_route=lambda sid: (ROUTE[0], self.chosen.get(sid, ROUTE[1])))
             capture = manager._run
 
             async def run(*args, _capture=capture, **kwargs):
@@ -37,13 +44,22 @@ class _World:
                     _accept(conn, kwargs["logical_turn_id"])
 
             manager._run = run
-        self.lane = SessionDeliveryRecoveryHandler(self.manager)
+        self.now = 1000.0
+        self.lane = self.lane_of(self.manager)
+
+    def lane_of(self, manager):
+        lane = SessionDeliveryRecoveryHandler(manager)
+        lane._now = lambda: self.now
+        return lane
+
+    async def _serves(self, backend, model):
+        return (backend, self.names.get(model, model)) if self.there else None
 
     def model(self, there: bool):
-        self.hub.route_eligible_for_held_trial.return_value = there
+        self.there = self.hub.route_eligible_for_held_trial.return_value = there
 
     def restart(self):
-        self.lane = SessionDeliveryRecoveryHandler(self.other)
+        self.lane = self.lane_of(self.other)
         self.manager = self.other
 
     async def write(self, text, sid="ses_fsm", priority="p3", by="user"):
@@ -63,8 +79,9 @@ class _World:
         )
         return item.delivery_id
 
-    async def look(self, times=1):
+    async def look(self, times=1, later=5):
         for _ in range(times):
+            self.now += later
             self.lane._outage_rechecks = {}  # Five seconds later.
             for _ in range(2):  # Once more in the pause, as the lane does after each step.
                 for item in self.lane.scan(limit=50, occupied=frozenset())[0]:
@@ -135,9 +152,9 @@ async def test_what_he_takes_back_never_runs(world, when):
         async def there(*_args, **_kwargs):
             if world.row(gone)["state"] == "queued":
                 takes_back()
-            return True
+            return ROUTE
 
-        world.hub.route_eligible_for_held_trial = there
+        world.hub.route_that_serves = there
     else:
         takes_back()
         world.model(True)
@@ -220,11 +237,29 @@ async def test_refused_again_for_want_of_a_model_they_wait_again(world):
     await world.look(3)
     world.manager._run = run
     assert world.said() == [] and store.waits_for_a_model(world.row(words))
-    await world.look(3)
-    assert world.said() == []
     world.model(True)
     await world.look(3)
+    assert world.said() == []
+    await world.look(3, later=60)
     assert world.said() == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_what_looks_served_and_is_refused_all_the_same_is_not_tried_every_few_seconds(world):
+    await world.refused("first")
+    world.model(True)
+    failed = []
+
+    async def refuses(*_args, **kwargs):
+        failed.append(world.now)
+        world.manager._settle_durable_prewrite_failure(
+            kwargs["logical_turn_id"], outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={"reason": "model_supply_refusal", "requires_explicit_retry": True, "until_a_model": True},
+        )
+
+    world.manager._run = refuses
+    await world.look(100, later=36)  # An hour.
+    assert len(failed) in (5, 6), failed
 
 
 @pytest.mark.asyncio
@@ -312,3 +347,73 @@ async def test_the_notice_promises_it_only_where_it_holds(world, platform, case)
     said = controller.emit_agent_message.await_args_list[0].args[2].split("\n")[0]
     assert said == "❌ Vibey 还没有模型供应商。" + ("接上以后，这条消息会自动发送。" if case == "his words" else "")
     assert world.waits("ses_fsm") == [("first", True if case not in ("a task",) else None)]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_names_the_model_with_its_provider_goes_too(world):
+    """OpenCode says openai/gpt-trial where the Hub says gpt-trial."""
+    world.chosen["ses_fsm"] = "openai/gpt-trial"
+    await world.refused("first")
+    world.model(True)
+    await world.look(3)
+    assert world.said() == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_who_picks_another_model_while_another_chat_goes_first_is_not_left_behind(world):
+    for sid in ("chat-0", "chat-1"):
+        _seed_session(world.engine, sid)
+        await world.refused(f"first of {sid}", sid)
+    assert (await world.write("second", "chat-1")).state == "queued"
+    world.model(True)
+    await world.look(3)
+    assert world.said() == ["first of chat-0"]
+    world.chosen["chat-1"] = "another-model"
+    await world.look(4)
+    said = world.said()
+    assert said and said[0].startswith("first of chat-1"), said
+
+
+@pytest.mark.asyncio
+async def test_a_chat_without_any_model_is_not_tried_again_and_again(world):
+    """Its backend has a sign-in of its own, but no model is selected: it would only be refused once more."""
+    world.chosen["ses_fsm"] = None
+    words = await world.refused("first")
+    world.hub.supplies_itself.return_value = True
+    before = world.row(words)["version"]
+    await world.look(5)
+    assert world.said() == [] and world.row(words)["version"] == before and world.waits("ses_fsm") == [("first", True)]
+
+
+@pytest.mark.asyncio
+async def test_what_is_held_for_another_reason_afterwards_says_so(world):
+    """The model came, but its program cannot be started: that is mended by him, and Send now is his again."""
+    words = await world.refused("first")
+    world.model(True)
+    run = world.manager._run
+
+    async def cannot_start(*_args, **kwargs):
+        world.manager._settle_durable_prewrite_failure(
+            kwargs["logical_turn_id"], outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={"reason": "codex_cli_broken", "requires_explicit_retry": True},
+        )
+
+    world.manager._run = cannot_start
+    await world.look(3)
+    world.manager._run = run
+    [row] = [store.public_delivery_payload(world.row(words))]
+    assert row["requires_explicit_retry"] and row["retry_reason"] == "codex_cli_broken" and "waits_for_model" not in row
+
+
+@pytest.mark.asyncio
+async def test_a_hub_that_is_switched_off_serves_nobody_although_its_sources_stand_there(tmp_path):
+    from tests.test_model_hub_l3 import _source
+    from tests.test_model_hub_vibey_consumer import _vibey_service
+
+    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
+    source.base_url = "https://example.invalid/v1"
+    service = _vibey_service(tmp_path, [source])
+    assert await service.route_that_serves("vibey", "menu-alias") == ("vibey", "menu-alias")
+    service.store.config.enabled = False
+    assert await service.route_that_serves("vibey", "menu-alias") is None
+    assert not await service.supplies_itself("vibey")
