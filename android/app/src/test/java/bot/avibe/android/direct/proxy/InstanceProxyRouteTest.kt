@@ -184,6 +184,28 @@ class InstanceProxyRouteTest {
         }
     }
 
+    @Test fun setTimeoutLetsOlderWebLoadButRouteReadyWaitsForAcknowledgedClear() {
+        val provider = FakeOverride()
+        val route = InstanceProxyRoute(provider)
+        val loads = mutableListOf<String>()
+        val acknowledgements = mutableListOf<AppliedProxyRoute>()
+        route.open(
+            "instance.example", DirectCandidateDialer { _, _ -> null }, { SystemProxyStatus.ABSENT },
+            Any(), applied = { acknowledgements.add(it) },
+        ) { loads.add("document") }.use {
+            assertTrue(loads.isEmpty())
+            assertTrue(acknowledgements.isEmpty())
+            provider.complete(success = false)
+            assertEquals(listOf("document"), loads)
+            assertTrue(acknowledgements.isEmpty())
+            provider.complete(success = false)
+            assertTrue(acknowledgements.isEmpty())
+            provider.complete()
+            assertEquals(listOf(AppliedProxyRoute.DEFAULT), acknowledgements)
+            assertEquals(listOf("document"), loads)
+        }
+    }
+
     @Test fun instanceSwitchSerializesClearAndSetAndDiscardsOldLoad() {
         val provider = FakeOverride()
         val route = InstanceProxyRoute(provider)
@@ -287,7 +309,7 @@ class InstanceProxyRouteTest {
         host: String?,
         systemProxy: () -> SystemProxyStatus = { SystemProxyStatus.ABSENT },
         load: () -> Unit,
-    ) = open(host, DirectCandidateDialer { _, _ -> null }, systemProxy, Any(), load)
+    ) = open(host, DirectCandidateDialer { _, _ -> null }, systemProxy, Any(), load = load)
 
     private class FakeOverride(
         private val overrideSupported: Boolean = true,

@@ -9,6 +9,7 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import bot.avibe.android.direct.WorkbenchRouteReady
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
@@ -55,6 +56,7 @@ internal class NativeBridge(
     private var compatibilitySource: String? = null
     private var compatibilityDocument: String? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
+    private var workbenchRoute: WorkbenchRouteReady? = null
     private var document = 0L
     private var lastHaptic = -100L
 
@@ -98,10 +100,26 @@ internal class NativeBridge(
         document++
         compatibilityDocument = null
         replyToDocument = null
+        clearWorkbenchRouteReady()
     }
 
     fun emit(event: String, payload: Any = JSONObject.NULL) {
         replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", payload).toString())
+    }
+
+    fun workbenchRouteReady(ready: WorkbenchRouteReady) {
+        workbenchRoute = ready
+        emitWorkbenchRouteReady()
+    }
+
+    fun clearWorkbenchRouteReady() {
+        workbenchRoute = null
+    }
+
+    private fun emitWorkbenchRouteReady() {
+        val ready = workbenchRoute ?: return
+        if (!isForegroundInstance() || !ready.isCurrent()) return
+        emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
     }
 
     fun close() {
@@ -137,6 +155,7 @@ internal class NativeBridge(
         }
         if (request.length() == 1 && request.opt("subscribe") == true) {
             replyToDocument = reply
+            emitWorkbenchRouteReady()
             return
         }
         val method = request.opt("method") as? String

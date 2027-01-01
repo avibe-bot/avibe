@@ -238,6 +238,31 @@ export function watchNativeCompatibilityReady(probe: () => void): (() => void) |
   return () => window.removeEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
 }
 
+/** Acknowledged route for new requests after a foreground Android network handover. */
+export function onAndroidWorkbenchRouteReady(handler: (direct: boolean) => void): () => void {
+  let subscribed: AvibeNative | null = null;
+  let unsubscribe: (() => void) | undefined;
+  let lastGeneration = 0;
+  const stopWatching = watchNativeCompatibilityReady(() => {
+    const native = bridgeOn(['android']) ?? androidCompatibilityBridge();
+    if (!native || native === subscribed) return;
+    unsubscribe?.();
+    subscribed = native;
+    unsubscribe = native.on('android.workbenchRouteReady', (payload) => {
+      if (typeof payload !== 'object' || payload === null) return;
+      const { generation, direct } = payload as { generation?: unknown; direct?: unknown };
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= lastGeneration ||
+          typeof direct !== 'boolean') return;
+      lastGeneration = generation;
+      handler(direct);
+    });
+  });
+  return () => {
+    stopWatching?.();
+    unsubscribe?.();
+  };
+}
+
 function voiceBridge(): AvibeNative | null {
   return bridge() ?? androidCompatibilityBridge() ?? desktopVoiceBridge();
 }

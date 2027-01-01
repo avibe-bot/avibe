@@ -15,6 +15,9 @@ internal interface InstanceProxyOverride {
 /** HTTP proxy and PAC both count as configured. Unknown includes denied or unavailable detection. */
 internal enum class SystemProxyStatus { ABSENT, CONFIGURED, UNKNOWN }
 
+/** Routes known to be ready for new requests, independent of the navigation deadline. */
+internal enum class AppliedProxyRoute { OVERRIDE, DEFAULT }
+
 /** Owns the process-wide override. Calls and callbacks must run on the main thread. */
 internal class InstanceProxyRoute(
     private val override: InstanceProxyOverride,
@@ -25,6 +28,7 @@ internal class InstanceProxyRoute(
         val dialer: DirectCandidateDialer,
         val systemProxy: () -> SystemProxyStatus,
         var load: (() -> Unit)?,
+        var applied: ((AppliedProxyRoute) -> Unit)?,
     ) {
         var useProxy = host != null
     }
@@ -45,9 +49,10 @@ internal class InstanceProxyRoute(
         directDialer: DirectCandidateDialer,
         systemProxy: () -> SystemProxyStatus,
         owner: Any,
+        applied: ((AppliedProxyRoute) -> Unit)? = null,
         load: () -> Unit,
     ): Closeable {
-        val request = Request(hostname?.let(::proxyHostname), directDialer, systemProxy, load)
+        val request = Request(hostname?.let(::proxyHostname), directDialer, systemProxy, load, applied)
         if (currentOwner !== owner) {
             retireConnections()
             currentOwner = owner
@@ -111,8 +116,8 @@ internal class InstanceProxyRoute(
             return
         }
 
-        if (request?.load == null) return
-        if (active == null && request.useProxy && canInstall(request.systemProxy)) {
+        if (request == null || (request.load == null && request.applied == null)) return
+        if (request.load != null && active == null && request.useProxy && canInstall(request.systemProxy)) {
             val host = checkNotNull(request.host)
             val admitting = AtomicBoolean(true)
             val listener = try {
@@ -142,6 +147,11 @@ internal class InstanceProxyRoute(
             }
         }
         completeLoad(request)
+        if (desired === request) {
+            val applied = request.applied
+            request.applied = null
+            applied?.invoke(if (active == null) AppliedProxyRoute.DEFAULT else AppliedProxyRoute.OVERRIDE)
+        }
     }
 
     private fun retireConnections() {
