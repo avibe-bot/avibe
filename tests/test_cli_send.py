@@ -50,6 +50,22 @@ def test_stdin_materialized_with_only_send_fields(invoke):
     assert request["arguments"] == dict(address="product/50414", queue=True, no_reply=True, message="brief\n")
 
 
+@pytest.mark.parametrize("argv", [("ses_chat",), ("ses_chat/12",), ("--react", "👍", "ses_chat/12"), ("--done", "ses_chat/12")])
+def test_what_opencode_runs_without_saying_for_whom_is_never_taken_for_the_user(invoke, monkeypatch, argv):
+    """Before 1.1.50 it cannot say it, and a helper of its own has no chat we know. As from a terminal it stood there as his words."""
+    run, submit = invoke
+    monkeypatch.setenv("AVIBE_OPENCODE_CALLER_CONTEXT_PATH", "/x/bindings.json")
+    submit.return_value = result({"ok": True, "run": {"id": "other", "number": 50415}})
+    assert run("ses_chat", "--when", "next")[0] == 0  # It did say so.
+    submit.reset_mock()
+    monkeypatch.delenv("AVIBE_SESSION_ID")
+    code, said = run(*argv)
+    assert code == 1 and said.startswith("Not sent: OpenCode did not tell this command which chat it runs for.") and "final message" in said
+    submit.assert_not_called()
+    monkeypatch.delenv("AVIBE_OPENCODE_CALLER_CONTEXT_PATH")
+    assert run("ses_chat")[0] == 0  # His own terminal.
+
+
 def test_json_success_prints_the_followable_run_identity(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"id": "run_abc123", "number": 50415}})

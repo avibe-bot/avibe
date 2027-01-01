@@ -24,6 +24,8 @@ _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
 #: keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
+#: Set by Avibe itself where the program that runs here cannot tell a command which chat calls it.
+_NAMELESS = 'speaks_by_send.tells_who_calls.'
 #: A Session whose chat is in a chat app says its words there. On for everybody since 3.3.0; the key is the way back for one version.
 _CHAT_APPS = 'experimental.speaks_by_send.chat_apps'
 
@@ -55,7 +57,22 @@ def set_slip(conn: Connection, enabled: bool) -> None:
 
 
 def backend_speaks(conn: Connection, backend: str) -> bool:
-    return backend == 'vibey' or backend in OTHER_BACKENDS and not switched_off(conn, {_BACKEND + backend})
+    return backend == 'vibey' or backend in OTHER_BACKENDS and not switched_off(conn, {_BACKEND + backend, _NAMELESS + backend})
+
+
+def note_program(engine, backend: str, tells_who_calls: bool) -> None:
+    """What the program of this backend can do, as it starts. Nothing is written where that is known."""
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.message_deliveries import turn_now_iso
+
+    key = _NAMELESS + backend
+    with engine.connect() as conn:
+        if _on(conn, key) == tells_who_calls:
+            return
+    with engine.begin() as conn:
+        reserve_write_lock(conn)
+        values = dict(value_json=json.dumps({'enabled': tells_who_calls}), updated_at=turn_now_iso())
+        conn.execute(insert(state_meta).values(key=key, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
 def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
