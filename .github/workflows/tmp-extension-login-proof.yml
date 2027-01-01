@@ -41,9 +41,11 @@ jobs:
           printf '%s' '{"manifest_version":3,"name":"first","version":"1","permissions":["activeTab","scripting","tabs"],"action":{"default_popup":"popup.html"},"background":{"service_worker":"worker.js"}}' > extension/manifest.json
           printf '<!doctype html><p>Synthetic window</p>' > extension/popup.html; printf 'chrome.runtime.onInstalled.addListener(()=>{});' > extension/worker.js
           chown root:root chromium/chrome-linux64/chrome_sandbox; chmod 4755 chromium/chrome-linux64/chrome_sandbox; chmod -R a+rX /w
+          echo "[first] userns restricted by AppArmor: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)"
+          install -o root -g root -m 4755 chromium/chrome-linux64/chrome_sandbox chromium/chrome-linux64/chrome-sandbox; ls -la chromium/chrome-linux64/chrome-sandbox | sed 's/^/[first] /'
           groupadd -g 1101 b; useradd -u 1101 -g 1101 -m b
           for more in '' '--enable-unsafe-extension-debugging'; do
-            setpriv --reuid 1101 --regid 1101 --clear-groups env HOME=/home/b CHROME_DEVEL_SANDBOX=/w/chromium/chrome-linux64/chrome_sandbox LANG=C.UTF-8 timeout 60 xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' node /w/first-run.mjs $more 2>&1 | grep -v '^$' | head -30 || true
+            setpriv --reuid 1101 --regid 1101 --clear-groups env HOME=/home/b LANG=C.UTF-8 timeout 60 xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' node /w/first-run.mjs $more 2>&1 | grep -v '^$' | head -30 || true
           done
           IN
           docker run --rm --privileged --shm-size=1g -v "$RUNNER_TEMP/w:/w" ubuntu:24.04 bash /w/in.sh
