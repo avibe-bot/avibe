@@ -768,12 +768,12 @@ vibe task add (--cron <表达式> | --at <时间戳>) (--shell <命令> | -- <ar
 - `--message`
 - `--message-file <文件|->`（`-` 读取 stdin）
 - `--shell`
-- `--on-failure {none,agent}`
+- `--on-failure agent`
 - `--timeout <秒>`
 - `--cwd <目录>`
 - `--timezone`
 
-命令执行时不启动 Agent。新建周期命令默认在同一错误连续出现第二次时报告一次，交给创建任务的会话，或 `--session-id` 指定的维护会话。没有维护者或交接失败时，改发失败通知。成功后清除记录，不同错误重新计数。一次性任务失败立即通知。显式指定 `none` 或 `agent` 仍按每次失败处理；已有任务的策略不自动变更。
+命令执行时不启动 Agent。新建周期命令默认在同一错误连续出现第二次时报告一次，交给创建任务的会话，或 `--session-id` 指定的维护会话。没有维护者或交接失败时，改发失败通知。成功后清除记录，不同错误重新计数。一次性任务失败立即通知。`--on-failure agent` 每次失败都报告。`none` 已去掉，存成 `none` 的旧任务按默认处理。
 `--timeout` 限制每次命令执行的时长（默认 21600 秒，`0` 表示不限制）。
 `--cwd` 指定命令的执行目录；当 `--on-failure agent` 绑定到已存在的 Session 时，
 它只作用于命令，升级 Session 保留自己的工作目录；配合 `--create-session` /

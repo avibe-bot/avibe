@@ -595,7 +595,7 @@ describe('taskOnFailure', () => {
   it('reads the policy out of decoded metadata', () => {
     // Key is ``metadata`` on the API row, already decoded — not ``metadata_json``.
     expect(taskOnFailure({ metadata: { on_failure: 'agent' } })).toBe('agent');
-    expect(taskOnFailure({ metadata: { on_failure: 'none' } })).toBe('none');
+    expect(taskOnFailure({ metadata: { on_failure: 'none' } })).toBe('auto'); // Gone since 3.3.2, and such rows have the default.
     expect(taskOnFailure({ metadata: { on_failure: ' AGENT ' } })).toBe('agent');
     expect(taskOnFailure({ schedule_type: 'cron', metadata: { on_failure: 'auto' } })).toBe('auto');
     expect(taskOnFailure({ schedule_type: 'at', metadata: { on_failure: 'auto' } })).toBe('auto');
@@ -604,22 +604,21 @@ describe('taskOnFailure', () => {
   it('distinguishes one-shot and recurring auto labels', () => {
     expect(taskOnFailureLabelKey({ schedule_type: 'cron', metadata: { on_failure: 'auto' } })).toBe('auto');
     expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'auto' } })).toBe('autoOneShot');
-    expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'none' } })).toBe('none');
+    expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'none' } })).toBe('autoOneShot');
     expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'agent' } })).toBe('agent');
   });
 
-  it('treats absence as the quiet default', () => {
-    expect(taskOnFailure({})).toBe('none');
-    expect(taskOnFailure({ metadata: null })).toBe('none');
-    expect(taskOnFailure({ metadata: {} })).toBe('none');
+  it('treats absence as the default', () => {
+    expect(taskOnFailure({})).toBe('auto');
+    expect(taskOnFailure({ metadata: null })).toBe('auto');
+    expect(taskOnFailure({ metadata: {} })).toBe('auto');
   });
 
-  it('never invents an Agent escalation from metadata it cannot read', () => {
-    // Falling the other way would promise an Agent turn nobody configured.
-    expect(taskOnFailure({ metadata: { on_failure: 42 } as unknown as Record<string, unknown> })).toBe('none');
-    expect(taskOnFailure({ metadata: { on_failure: '' } })).toBe('none');
-    expect(taskOnFailure({ metadata: { on_failure: 'escalate' } })).toBe('none');
-    expect(taskOnFailure({ metadata: 'not-an-object' as unknown as Record<string, unknown> })).toBe('none');
+  it('never invents a report of every failure from metadata it cannot read', () => {
+    expect(taskOnFailure({ metadata: { on_failure: 42 } as unknown as Record<string, unknown> })).toBe('auto');
+    expect(taskOnFailure({ metadata: { on_failure: '' } })).toBe('auto');
+    expect(taskOnFailure({ metadata: { on_failure: 'escalate' } })).toBe('auto');
+    expect(taskOnFailure({ metadata: 'not-an-object' as unknown as Record<string, unknown> })).toBe('auto');
   });
 
   it('has real copy behind every policy it can name, in both languages', () => {

@@ -1137,14 +1137,13 @@ class ScheduledTask:
 
     @property
     def on_failure(self) -> str:
-        """What a failed command run should do; ``"none"`` when unset.
+        """What a failed command run does: ``"agent"`` reports each one, ``"auto"``, the default, a repeated one once.
 
-        Kept in ``metadata`` rather than a column: it is a command-task-only policy,
-        and the CLI owns validating which values are accepted.
+        Kept in ``metadata`` rather than a column: it is a command-task-only policy. A row that says nothing, or
+        ``none`` as until 3.3.1, has the default: a Task had failed 620 times there and nobody was told (2027-01-01).
         """
 
-        value = str((self.metadata or {}).get("on_failure") or "none").strip().lower()
-        return value or "none"
+        return "agent" if str((self.metadata or {}).get("on_failure") or "").strip().lower() == "agent" else "auto"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

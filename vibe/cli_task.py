@@ -54,19 +54,19 @@ def _explicit_flag_names(args, candidates: tuple[tuple[str, str], ...]) -> list[
 
 
 def _reject_session_flags_for_command_task(args, *, help_command: str) -> None:
-    """A pure command task has no Session, so Session-shaped flags are inert config."""
+    """A command no Session looks after has no use for Session-shaped flags."""
     from vibe import cli
 
     offenders = _explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS)
     if not offenders:
         return
     raise cli.TaskCliError(
-        "a pure command task has no Agent session; use --on-failure agent to attach one",
+        "no Session looks after this command, so these flags have nothing to act on",
         code="session_flags_with_command_task",
         hint=(
             "Drop "
             + ", ".join(offenders)
-            + ", or add --on-failure agent so a failed run has an Agent Session to report into."
+            + ", or name the Session its failures go to with --session-id."
         ),
         example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh'",
         help_command=help_command,
@@ -107,7 +107,7 @@ def _validate_task_action_matrix(
     *,
     has_command: bool,
     requested_on_failure: Optional[str],
-    effective_on_failure: str,
+    has_reader: bool,
     help_command: str,
 ) -> None:
     """Which combinations of message, command and failure policy are creatable.
@@ -137,12 +137,12 @@ def _validate_task_action_matrix(
             )
     _validate_task_timeout(timeout, help_command=help_command)
     message_flags = _explicit_flag_names(args, _TASK_MESSAGE_FLAG_ARGS)
-    if has_command and message_flags and effective_on_failure == "none":
+    if has_command and message_flags and not has_reader:
         raise cli.TaskCliError(
             "a stored message needs an Agent to read it",
             code="message_without_consumer",
-            hint="Add --on-failure agent so the message is sent when a run fails, or drop the message.",
-            example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'The nightly sync failed. Diagnose it.'",
+            hint="Name the Session its failures go to with --session-id, or drop the message.",
+            example="vibe task add --session-id ses123 --cron '0 3 * * *' --shell './scripts/sync.sh' --message 'The nightly sync failed. Diagnose it.'",
             help_command=help_command,
             details={"flags": message_flags},
         )
@@ -177,15 +177,13 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
         )
         requested_on_failure = getattr(args, "on_failure", None)
         schedule_type = "cron" if args.cron else "at"
-        automatic = has_command and requested_on_failure is None
-        effective_on_failure = "auto" if automatic else requested_on_failure or "none"
+        automatic = has_command and requested_on_failure != "agent"
         # Without an owner the report takes the notice path; creating a Session
         # just to receive the report would hide it from the actual owner.
-        reports_failure = has_command and effective_on_failure != "none"
-        if reports_failure:
+        if has_command:
             _reject_command_session_creation(args, help_command="vibe task add --help")
         has_owner = bool(_explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS))
-        if reports_failure and not has_owner:
+        if has_command and not has_owner:
             implicit_id = cli._default_session_id_from_caller(caller_context)
             if implicit_id:
                 from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
@@ -200,19 +198,16 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
                         raise
                 else:
                     has_owner = True
-        is_pure_command = has_command and (not reports_failure or not has_owner)
+        is_pure_command = has_command and not has_owner
         _validate_task_action_matrix(
             args,
             has_command=has_command,
             requested_on_failure=requested_on_failure,
-            effective_on_failure="none" if is_pure_command else effective_on_failure,
+            has_reader=not is_pure_command,
             help_command="vibe task add --help",
         )
         if is_pure_command:
-            _reject_session_flags_for_command_task(args, help_command="vibe task add --help")
-            # Deliberately BEFORE any caller default is applied: inside an Avibe Agent
-            # shell ``AVIBE_SESSION_ID`` would otherwise bind this task to the calling
-            # conversation, and a pure cron command could not be created from chat at all.
+            # Made outside a conversation: its failures go to the user as a notice.
             session_policy = None
             session_id = None
             session_key = ""
@@ -355,7 +350,7 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
             session_workdir=session_workdir,
         )
         if has_command:
-            metadata["on_failure"] = effective_on_failure
+            metadata["on_failure"] = "auto" if automatic else "agent"
         # The invoking client's own local zone, as when it resolved this itself.
         timezone_name = args.timezone or getattr(args, "invocation_timezone", None) or cli._default_timezone_name()
         try:
@@ -825,17 +820,17 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
         command_flags = _explicit_task_command_update_flags(args)
         message_flags = _explicit_flag_names(args, _TASK_MESSAGE_FLAG_ARGS)
         #
-        # Scoped to ``on_failure=none``, because only THERE is a message a mode switch.
-        # An escalating command task already stores one -- it is the guidance the
+        # Scoped to a command bound to no Session, because only THERE is a message a mode switch.
+        # A reporting command task already stores one -- it is the guidance the
         # failure turn carries, and ``cmd_task_add`` REQUIRES that mode for a message
         # to be legal beside a command (``message_without_consumer``). Rejecting it for
         # every command task forbade the exact shape the add path blesses, so the
         # guidance could only be reworded by deleting and recreating the task.
-        if task.has_command and task.on_failure != "none":
+        if task.has_command:
             _reject_command_session_creation(args, help_command="vibe task update --help")
-        unbound_command = task.has_command and (task.on_failure == "none" or not (
+        unbound_command = task.has_command and not (
             task.session_policy or task.session_id or task.session_key or getattr(args, "session_id", None)
-        ))
+        )
         if unbound_command and message_flags:
             raise cli.TaskCliError(
                 "this task runs a command, so its message inputs cannot be changed",

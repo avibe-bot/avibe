@@ -417,7 +417,7 @@ scenarios:
     # Three label helpers resolve a stored null to a CONCRETE answer -- "Inherits default
     # agent", "Reuse the same session", "Default · session location" -- which is true of a
     # message task, whose null Agent really is the inherited one. A command created with
-    # the CLI's default ``--on-failure none`` is bound to nothing, so the same rendering
+    # a command made outside a conversation is bound to nothing, so the same rendering
     # described routing it deliberately has none of, one field above an "On failure:
     # Notice only (no Agent)" that says the opposite. Gated on the BINDINGS, not on the
     # kind: an escalation turn is routed by exactly these fields, and a command created
@@ -569,7 +569,7 @@ scenarios:
     backend: shared
     test: ui/src/components/workbench/HarnessPage.test.tsx::TaskDetail command task calls nothing an escalation on a command task that escalates to no one
     # SCT-052's heading was keyed on the KIND, which is the same mistake SCT-043 rejected
-    # one level down: a command task with ``--on-failure none`` delivered to a real
+    # one level down: a command task no Session looks after, delivered to a real
     # conversation keeps the routing fields legitimately, and heading them "On failure ->
     # escalation" made the pane say "Notice only (no Agent)" and "escalation" about one
     # task, one field apart. Keyed on ``on_failure`` instead -- the same value the field

@@ -3915,47 +3915,29 @@ def test_task_add_requires_a_message_or_a_command(monkeypatch) -> None:
     assert payload["code"] == "missing_task_action"
 
 
-@pytest.mark.parametrize(
-    "flag_argv,flag_name",
-    [
-        (["--session-id", "sesTarget"], "--session-id"),
-        (["--create-session"], "--create-session"),
-        (["--create-session-per-run"], "--create-session-per-run"),
-        (["--scope-id", "avibe::project::proj-x"], "--scope-id"),
-        (["--agent", "codex"], "--agent"),
-    ],
-)
-def test_task_add_rejects_session_flags_for_pure_command_task(
-    monkeypatch, flag_argv: list[str], flag_name: str
-) -> None:
-    _bare_terminal_caller(monkeypatch)
-    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", "--on-failure", "none", *flag_argv])
-
-    result, payload = _capture_stderr_json(cli.cmd_task_add, args)
-
-    assert result == 1
-    assert payload["code"] == "session_flags_with_command_task"
-    assert payload["details"]["flags"] == [flag_name]
-    assert "--on-failure agent" in payload["hint"]
+@pytest.mark.parametrize("command", ["add", "update"])
+def test_none_is_gone_and_says_what_to_do(command, capsys) -> None:
+    """A Task had failed 620 times and nobody was told (2027-01-01)."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["task", command, *(["task_x"] if command == "update" else ["--cron", "0 3 * * *", "--shell", "x"]), "--on-failure", "none"])
+    said = json.loads(capsys.readouterr().err)
+    assert said["code"] == "invalid_arguments" and "none is gone" in said["error"] and "Leave --on-failure out" in said["error"]
+    assert "none" not in said["usage"] or "--on-failure agent" in said["usage"]
 
 
 # --- caller-context defaulting --------------------------------------------
 
 
-def test_task_add_pure_command_task_ignores_caller_session_default(
+def test_the_none_of_an_older_command_is_the_default(
     tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
 ) -> None:
-    """Created from chat, a pure command task must NOT inherit the calling Session.
-
-    Otherwise ``--shell`` would be uncreatable from an Agent turn: the caller default
-    would bind a Session, and a bound Session is exactly what a pure command task
-    refuses to carry.
-    """
+    """``vibe`` can be older than the service for a moment. Its failures go to the Session that made the Task."""
 
     _agent_shell_caller(monkeypatch)
     db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
     store = _command_task_store(tmp_path)
-    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", "--on-failure", "none"])
+    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh"])
+    args.on_failure = "none"
 
     with (
         patch("vibe.cli.paths.get_state_dir", return_value=db_path.parent),
@@ -3968,12 +3950,9 @@ def test_task_add_pure_command_task_ignores_caller_session_default(
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
     definition = payload["definition"]
-    assert definition.get("session_id") is None
-    assert definition.get("session_policy") is None
-    assert definition.get("agent_name") is None
-    assert "session_default_notice" not in payload
-    # The caller is still RECORDED, just not bound: creation origin survives.
+    assert (definition["session_id"], definition["on_failure"]) == ("sesCaller", "auto")
     assert definition["metadata"]["created_by"]["caller"]["session_id"] == "sesCaller"
+    assert store.list_tasks()[0].metadata["on_failure"] == "auto"
 
 
 @pytest.mark.parametrize("policy,target", [("agent", None), (None, None), (None, "sesMaintainer")])
@@ -4245,7 +4224,7 @@ def test_task_add_message_task_stores_no_command_fields(
     assert definition.get("command") is None
     assert definition.get("timeout_seconds") is None
     assert definition["kind"] == "message"
-    assert definition["on_failure"] == "none"
+    assert definition.get("on_failure") is None  # It has no such policy.
     assert "on_failure" not in definition.get("metadata", {})
 
 
@@ -4395,7 +4374,7 @@ def test_task_update_rejects_failure_handling_change(tmp_path: Path, monkeypatch
 
     assert result == 1
     assert payload["code"] == "task_mode_immutable"
-    assert payload["details"]["on_failure"] == "none"
+    assert payload["details"]["on_failure"] == "auto"
     assert payload["details"]["requested_on_failure"] == "agent"
 
 
@@ -4405,13 +4384,14 @@ def test_task_update_rejects_session_flags_on_pure_command_task(
     _bare_terminal_caller(monkeypatch)
     store = _command_task_store(tmp_path)
     task = _stored_command_task(store, cwd=str(tmp_path))
-    args = _parse_task_update(task.id, ["--session-id", "sesTarget"])
+    args = _parse_task_update(task.id, ["--agent", "codex"])
 
     with patch.object(lent, "task_store", store):
         result, payload = _capture_stderr_json(cli.cmd_task_update, args)
 
     assert result == 1
     assert payload["code"] == "session_flags_with_command_task"
+    assert payload["details"]["flags"] == ["--agent"] and "--session-id" in payload["hint"]
 
 
 # --- rendering ------------------------------------------------------------
@@ -4427,7 +4407,7 @@ def test_task_payload_renders_command_kind_and_preview(tmp_path: Path) -> None:
     brief = cli._task_projection_payload(projected, brief=True)
 
     assert payload["kind"] == "command"
-    assert payload["on_failure"] == "none"
+    assert payload["on_failure"] == "auto"  # Stored as none by an older Avibe.
     assert payload["shell_command"] == "./scripts/sync.sh --verbose"
     assert brief["kind"] == "command"
     # An unnamed command task is labelled by its command.

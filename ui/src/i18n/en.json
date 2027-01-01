@@ -6924,7 +6924,6 @@
       "ownerSessionUnavailable": "The conversation that managed this Task is no longer available. Create a replacement Task from an available conversation."
     },
     "onFailure": {
-      "none": "Record only",
       "agent": "Report every failure",
       "auto": "Report the second matching failure once",
       "autoOneShot": "Report immediately"

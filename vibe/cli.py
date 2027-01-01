@@ -1643,7 +1643,6 @@ def _task_add_examples_text() -> str:
         By default, a recurring command reports the second matching failure once; a one-shot
           reports its first failure. Reports go to --session-id or the creating Session.
           Only if that Session is absent or cannot accept the report does the user get a notice.
-          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
@@ -3052,10 +3051,22 @@ def _task_kind(task) -> str:
     return "command" if (shell_command or command) else "message"
 
 
-def _task_on_failure(task) -> str:
-    _shell_command, _command, metadata = _task_command_fields(task)
-    value = str(metadata.get("on_failure") or "none").strip().lower()
-    return value or "none"
+def _task_on_failure(task) -> Optional[str]:
+    """Mirrors ``ScheduledTask.on_failure``. A message task has no such policy."""
+    shell_command, command, metadata = _task_command_fields(task)
+    if not (shell_command or command):
+        return None
+    return "agent" if str(metadata.get("on_failure") or "").strip().lower() == "agent" else "auto"
+
+
+class _OnFailure(argparse._StoreAction):
+    """``agent`` alone. ``none`` is still known, to say that it is gone; a service takes it from an older command as the default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values == "none":
+            raise argparse.ArgumentError(self, "none is gone: a task that fails tells somebody. Leave --on-failure out, then a "
+                                               "recurring command reports its second matching failure once, and a one-shot its first.")
+        super().__call__(parser, namespace, values, option_string)
 
 
 def _task_command_preview(task) -> str:
@@ -19293,9 +19304,11 @@ def build_parser(*, account_browser: bool = False):
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        action=_OnFailure,
+        choices=["agent", "none"],
+        metavar="agent",
         default=None,
-        help="Override the default: only record the failure (none), or report every failure (agent)",
+        help="Report every failure, not only a repeated one",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -19342,7 +19355,9 @@ def build_parser(*, account_browser: bool = False):
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
         "--on-failure",
-        choices=["none", "agent"],
+        action=_OnFailure,
+        choices=["agent", "none"],
+        metavar="agent",
         default=None,
         help=argparse.SUPPRESS,
     )
