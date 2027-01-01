@@ -978,9 +978,10 @@ restart semantics. These are source/CI checks, not installed-app or owner-deskto
       its first call after the server replaced its upstream proxy child. Closing
       that transport ends its sessions in Cua. That call creates or revives the
       session. Agents never manage the Cua session lifecycle.
-    - Cua lets only the proxy that began a name begin it again. After a new
-      proxy, also after a service restart under the open App, the old name is
-      over for the life of the daemon. The server then begins the session once
+    - Cua lets only the proxy that began a name begin it again. Where a new
+      proxy meets the same daemon, the old name is over for the life of that
+      daemon. (A service restart is no such case while the App is there: it
+      replaces its daemon then.) The server then begins the session once
       more as `<session id>-<random>`, at most once per call, and only after Cua
       itself has called the old name ended; a name that a living proxy holds
       stays refused. Locks, Stop and results keep the Avibe id, and what was

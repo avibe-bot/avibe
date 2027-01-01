@@ -133,7 +133,7 @@ async def test_every_session_goes_on_after_the_proxy_has_died(serve, driver: Dri
 
 
 @pytest.mark.asyncio
-async def test_a_session_goes_on_after_the_service_was_restarted_under_the_open_app(serve, driver: Driver) -> None:
+async def test_a_session_goes_on_when_a_new_service_meets_the_same_daemon(serve, driver: Driver) -> None:
     first = serve()
     assert _code(await _look(first, "ses-a")) is None
     await first.close()
