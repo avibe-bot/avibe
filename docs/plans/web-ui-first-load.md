@@ -76,6 +76,12 @@ behave as before. A CI budget keeps it that way.
   chat modals not drawn on first paint load on demand (`LazyVaultSecretDialog`,
   `LazyVaultApprovalDialog` with protected-vault cryptography, and
   `LazyImageViewerLightbox` with `react-zoom-pan-pinch`).
+- **Parts of the chat that wait for a press or a step**: what records, segments and
+  sends a voice take (`voiceRuntimeLoader.ts`), the card of a hosted tool call with its
+  copy (`LazyHostedToolRow.ts`; the call's line of text stands until it is here, and
+  where it cannot be fetched), and Search's list of kept messages (`LazyKeptList.tsx`).
+  One static import brings any of them back whole: `src/lib/firstLoadParts.test.ts`
+  names the module that does.
 - **Libraries of lazy chunks** go into `lib-*` chunks grouped by which pages use
   them, so a release that changes only app code leaves Lexical, Markdown,
   Monaco, xterm and pdf.js cached.

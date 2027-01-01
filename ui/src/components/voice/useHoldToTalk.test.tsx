@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useLayoutEffect, useRef } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { NATIVE_HOLD_GONE, nativeCaptureEndedError } from '../../lib/nativeVoiceCapture';
+import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
+import { nativeCaptureEndedError } from '../../lib/nativeCaptureEnd';
 import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
 import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';

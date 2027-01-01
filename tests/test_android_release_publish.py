@@ -531,7 +531,11 @@ def source_repo(tmp_path):
     def git(*args: str) -> str:
         return subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
-    def commit(name: str) -> str:
+    def commit(name: str, workflow: str = "") -> str:
+        if workflow:
+            (repo / ".github/workflows").mkdir(parents=True, exist_ok=True)
+            (repo / ".github/workflows/any.yml").write_text(workflow, encoding="utf-8")
+            git("add", ".github")
         git("commit", "-q", "--allow-empty", "-m", name)
         return git("rev-parse", "HEAD")
 
@@ -541,20 +545,22 @@ def source_repo(tmp_path):
     shas["released"] = commit("released")
     git("tag", "android-v0.1.0-10")
     git("tag", "android-vnext")
-    shas["proven"] = commit("proven")
+    shas["proven"] = commit("proven", workflow="old")
+    shas["current"] = commit("current", workflow="new")
     git("checkout", "-q", "-b", "side")
     shas["side"] = commit("side")
     git("checkout", "-q", "master")
     shas["head"] = commit("head")
     step = next(step for step in _android_release_jobs()["build"]["steps"] if step.get("id") == "source")
 
-    def resolve(source: str):
+    def resolve(source: str, publish: str = "false"):
         output = tmp_path / "output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
             cwd=repo, capture_output=True, text=True,
-            env={**env, "INPUT_SOURCE_SHA": source, "WORKFLOW_SHA": shas["head"], "GITHUB_OUTPUT": str(output)},
+            env={**env, "INPUT_SOURCE_SHA": source, "WORKFLOW_SHA": shas["head"], "PUBLISH": publish,
+                 "GITHUB_OUTPUT": str(output)},
         )
         built = git("-C", "source", "rev-parse", "HEAD") if (repo / "source").exists() else None
         return result, output.read_text(encoding="utf-8"), built
@@ -591,6 +597,20 @@ def test_android_release_refuses_an_inadmissible_source(source_repo, source, rea
     assert result.returncode == 1
     assert reason in result.stdout
     assert output == "" and built is None
+
+
+@pytest.mark.parametrize(
+    ("source", "publish", "accepted"),
+    [("proven", "true", False), ("proven", "false", True), ("current", "true", True), ("", "true", True)],
+)
+def test_android_release_signs_nothing_it_cannot_publish(source_repo, source, publish, accepted):
+    """GITHUB_TOKEN may not release a commit whose workflow files differ from the default branch's."""
+    shas, resolve = source_repo
+    result, output, built = resolve(shas.get(source, source), publish)
+    assert (result.returncode == 0) is accepted, result.stdout
+    if not accepted:
+        assert "Use publish=false" in result.stdout
+        assert output == "" and built is None
 
 
 @pytest.mark.parametrize(

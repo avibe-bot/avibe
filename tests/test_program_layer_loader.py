@@ -454,3 +454,27 @@ def test_malformed_signatures_and_keys_are_refused(loader):
     for public in (b"", key.public[:-1], b"\x04" + key.public[1:], b"\x02" + b"\xff" * 32, b"\x02" + bytes(31) + b"\x05"):
         with pytest.raises(ValueError):
             loader.signature_valid(public, digest, signature)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there are no program layers on Windows")
+@pytest.mark.parametrize("program", ["7302-bbbbbbbbbbbb", "sealed", None])
+def test_the_program_of_the_service_is_read_from_the_entry_it_was_started_with(loader, monkeypatch, tmp_path, program):
+    from core import program_layer
+    from vibe import runtime
+
+    site = tmp_path / "site-packages"
+    root = {"sealed": site, None: tmp_path / "elsewhere"}.get(program, tmp_path / "program" / "layers" / str(program))
+    for directory in (site, root):
+        (directory / "vibe").mkdir(parents=True, exist_ok=True)
+        (directory / "vibe" / "service_main.py").write_text("input()")
+    monkeypatch.setattr(loader, "_SITE", str(site))
+    monkeypatch.setattr(loader, "program_home", str(tmp_path / "program"))
+    monkeypatch.setattr(program_layer, "sealed_loader", lambda: loader)
+    service = subprocess.Popen([sys.executable, "-I", "-B", str(root / "vibe" / "service_main.py")], stdin=subprocess.PIPE)
+    try:
+        monkeypatch.setattr(runtime, "service_occupant_pid", lambda: service.pid)
+        assert runtime._program_of_the_service() == program
+        monkeypatch.setattr(runtime, "service_occupant_pid", lambda: None)
+        assert runtime._program_of_the_service() is None
+    finally:
+        service.communicate(b"\n")

@@ -2,6 +2,7 @@
 
 import json
 import secrets
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -155,7 +156,9 @@ def test_migration_crash_never_loses_the_old_binding_or_reuses_a_reservation(pai
     assert old._read().account_binding == REPLACEMENT and old._read().phase == "blocked"
 
 
-def test_missing_first_journal_does_not_reopen_as_a_fresh_install(paired_config, monkeypatch):
+@pytest.mark.parametrize("evidence", [None, "key", "marker", "binding"])
+def test_first_start_cut_off_before_its_journal_costs_no_new_binding(paired_config, monkeypatch, evidence):
+    """Nothing was sent and no key made, so the next start goes on. With any sign that something was, it still does not."""
     monkeypatch.setattr(setting, "release_ready", lambda: True)
     monkeypatch.setattr(release, "_browser_account_generation", None)
     owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
@@ -175,9 +178,26 @@ def test_missing_first_journal_does_not_reopen_as_a_fresh_install(paired_config,
         with pytest.raises(OSError):
             release.start_browser_controller()
     assert old._read().phase == "blocked" and not publication._journal_path().exists()
+    assert not account.calls and not identity._key_path().exists()
+    if evidence is None:
+        assert setting.read_settings().blocked is None
+        successor = release.start_browser_controller()
+        assert successor.number == 2, "the number reserved before the crash is not used again"
+        assert _publish(successor).binding_id == BINDING
+        assert "POST" not in [method for method, _ in account.calls]
+        # From here on the same loss is a real one: the account knows of a publication, and its proof is gone.
+        publication._journal_path().unlink()
+        account.calls.clear()
+    elif evidence == "key":
+        identity._key_path().write_text("{}")
+    elif evidence == "marker":
+        with settings_writer() as db:
+            lifecycle._write_meta(db, publication._V2_MARKER, True)
+    else:
+        publication._write_witness(replace(publication._read(), account_binding=BINDING))
     assert release.start_browser_controller() is None
     assert setting.read_settings().blocked == "publication_pairing_required"
-    assert not account.calls and not identity._key_path().exists()
+    assert not account.calls
 
 
 @pytest.mark.parametrize("cut", ["prepared", "witness", "final"])

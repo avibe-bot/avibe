@@ -411,7 +411,8 @@ async def _read_speech_pcm(content, on_pcm):
 
 async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
                       mp3: bool = False, prompt_key: str | None = None, runtime=None,
-                      on_sound: Callable[[bytes], None] | None = None, on_pcm=None) -> dict:
+                      on_sound: Callable[[bytes], None] | None = None, on_pcm=None,
+                      lines: aiohttp.TCPConnector | None = None) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
@@ -419,7 +420,8 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     the cloud holds that to a share of the month's limit; one that does not know it ignores it. ``mp3`` asks for speech as
     MP3, which the answer's ``type`` then names; a cloud or a model that cannot give it answers with WAV as ever.
     ``on_sound``, with ``mp3``, gets the sound while it is being made, where the cloud sends it so; the answer is the same,
-    and what fails after the first sound was paid for and is not asked again.
+    and what fails after the first sound was paid for and is not asked again. ``lines`` holds a line that is open already
+    (``core.cloud_line``); without it the call opens its own.
 
     ``on_pcm`` opts managed speech into v1. It receives validated PCM with
     backpressure. A legacy server can return its complete WAV on the same POST.
@@ -480,7 +482,7 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
         return await client.post(url, headers=headers, allow_redirects=False, timeout=left, **body)
 
     try:
-        async with aiohttp.ClientSession() as client:
+        async with aiohttp.ClientSession(connector=lines, connector_owner=lines is None) as client:
             response = await ask(client, kwargs)
             if response.status == 422 and voice and on_pcm is None:
                 # A cloud from before the voices refuses the field. Better the cloud's own voice than none.

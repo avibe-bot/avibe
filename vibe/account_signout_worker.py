@@ -11,12 +11,12 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage.db import get_cached_sqlite_engine
-from storage.device_account_signout import RECEIPT_TTL
+from storage.device_account_signout import RECEIPT_TTL, refusal_key
 from storage.models import (remote_account_refs as refs, remote_account_revocations as jobs,
                             remote_account_pairings as pairings, remote_signout_items as items,
                             remote_signout_receipt_roles as receipt_roles,
                             remote_signout_receipts as receipts)
-from vibe.account_session_revoke import dispatch, pairing_epoch
+from vibe.account_session_revoke import credential_scope, dispatch
 
 MAX_AGE = 7 * 86400
 MAX_TRIES = 32
@@ -46,11 +46,28 @@ def _expire_page(conn, table, pk, date, now):
     conn.execute(table.delete().where(pk.in_(page)))
 
 
-def _retire_old_pairings(conn, epoch, now):
+def _outside(key, current, generation):
+    above = key > current
+    if key is pairings.c.epoch and generation:
+        above &= key != refusal_key(current, generation)
+    return key < current, above
+
+
+def _blocked_until(conn, epoch, generation):
+    """None means refused. An issuer rate limit still applies to the whole pairing."""
+    gate = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
+    refused = (conn.scalar(select(pairings.c.refused).where(pairings.c.epoch == refusal_key(epoch, generation)))
+               if generation else gate and gate.refused)
+    if refused:
+        return None
+    return gate.blocked_until if gate else 0
+
+
+def _retire_old_pairings(conn, epoch, generation, now):
     # Range searches avoid scanning the live pairing's entire enrollment/fence history on idle ticks.
     for table in (refs, jobs, pairings):
         key = next(iter(table.primary_key.columns))
-        for outside in (table.c.epoch < epoch, table.c.epoch > epoch):
+        for outside in _outside(table.c.epoch, epoch, generation):
             page = select(key).where(outside).limit(32)
             if table is jobs:
                 keys = conn.execute(page).scalars().all()
@@ -65,7 +82,7 @@ def _claim(config, now):
     from vibe.system_secrets import resolve_remote_access
     if config is not None and resolve_remote_access(config)[1].error:
         config = None
-    epoch = pairing_epoch(config)
+    epoch, generation = credential_scope(config)
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         _expire_page(conn, refs, refs.c.sid, refs.c.expires_at, now)
@@ -75,15 +92,15 @@ def _claim(config, now):
         conn.execute(receipts.delete().where(receipts.c.id.in_(expired_receipts)))
         _expire_page(conn, jobs, jobs.c.digest, jobs.c.forget_at, now)
         if config is not None:
-            _retire_old_pairings(conn, epoch or '', now)
+            _retire_old_pairings(conn, epoch or '', generation, now)
             from vibe.remote_access import device_binding
             cookie = device_binding(config)
             for retired in (refs.c.cookie_binding < cookie, refs.c.cookie_binding > cookie):
                 conn.execute(refs.delete().where(refs.c.sid.in_(select(refs.c.sid).where(retired).limit(32))))
         if not epoch or not config.remote_access.vibe_cloud.runtime_credentials():
             return None  # A paused/missing config is not an attempt or rejection.
-        limit = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
-        if limit and (limit.refused or limit.blocked_until > now):
+        until = _blocked_until(conn, epoch, generation)
+        if until is None or until > now:
             return None
         row = conn.execute(select(jobs).where(jobs.c.epoch == epoch, jobs.c.next_at <= now)
                            .order_by(jobs.c.next_at).limit(1)).mappings().first()
@@ -91,7 +108,7 @@ def _claim(config, now):
             return None
         attempt = row['attempts'] + 1
         conn.execute(jobs.update().where(jobs.c.digest == row['digest']).values(attempts=attempt, next_at=now + LEASE))
-        return row['digest'], row['reference'], row['epoch'], attempt
+        return row['digest'], row['reference'], (row['epoch'], generation), attempt
 
 
 def _pairing_gate(conn, epoch, *, until=0, refused=0):
@@ -100,7 +117,7 @@ def _pairing_gate(conn, epoch, *, until=0, refused=0):
         'blocked_until': func.max(pairings.c.blocked_until, until), 'refused': func.max(pairings.c.refused, refused)}))
 
 
-def _settle(digest, attempt, code, now):
+def _settle(digest, attempt, code, now, *, generation=None):
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         row = conn.execute(select(jobs.c.created_at, jobs.c.epoch, jobs.c.answers).where(
@@ -113,7 +130,7 @@ def _settle(digest, attempt, code, now):
         elif code == 403:
             _finish(conn, target, 'not_applicable', 'not_eligible', now)
         elif code == 401:
-            _pairing_gate(conn, row.epoch, refused=1)
+            _pairing_gate(conn, refusal_key(row.epoch, generation), refused=1)
             conn.execute(refs.update().where(refs.c.epoch == row.epoch, refs.c.reference.is_not(None))
                          .values(reference=None, status='refused', reason='credential'))
             _finish(conn, (jobs.c.epoch == row.epoch) & jobs.c.next_at.is_not(None), 'refused', 'credential', now)
@@ -207,14 +224,21 @@ def run_once(load_config, hint=None):
             hint.align(config)
     if job is None:
         return False
-    digest, reference, epoch, attempt = job
+    digest, reference, claimed, attempt = job
     # Snapshot credentials, never re-read them inside the send. The issuer revalidates current pairing.
     config = _load_proven_config(load_config)
-    credentials = request_credentials(config.remote_access.vibe_cloud) if pairing_epoch(config) == epoch else None
+    credentials = request_credentials(config.remote_access.vibe_cloud) if credential_scope(config) == claimed else None
     if not credentials or reset_in_progress():
         return False  # Nothing was sent. Let the next claimant recheck this binding.
     code = dispatch(credentials, reference)
-    _settle(digest, attempt, code, int(time.time()))
+    if code == 401:
+        # Only this answer erases *all* pending work and enrollments. Let the lease
+        # expire instead if a different proof now owns them, or custody is uncertain.
+        with config_file_lock():
+            if not reset_in_progress() and credential_scope(_load_proven_config(load_config)) == claimed:
+                _settle(digest, attempt, code, int(time.time()), generation=claimed[1])
+    else:
+        _settle(digest, attempt, code, int(time.time()))
     return True
 
 
@@ -238,7 +262,8 @@ def _binding(config):
     from vibe.remote_access import device_binding
     from vibe.system_secrets import resolve_remote_access
     if config is not None and not resolve_remote_access(config)[1].error:
-        return pairing_epoch(config) or '', device_binding(config), bool(config.remote_access.vibe_cloud.runtime_credentials())
+        epoch, generation = credential_scope(config)
+        return epoch or '', device_binding(config), bool(config.remote_access.vibe_cloud.runtime_credentials()), generation
     return None
 
 
@@ -282,18 +307,18 @@ def _account_due(conn, hint):
     if any(conn.scalar(select(table.c.epoch).limit(1)) is not None for table in (refs, jobs, pairings)):
         binding = hint.current()
         if binding is not None:
-            epoch, cookie, enabled = binding
+            epoch, cookie, enabled, generation = binding
             for key, current in ((refs.c.epoch, epoch), (jobs.c.epoch, epoch), (pairings.c.epoch, epoch),
                                  (refs.c.cookie_binding, cookie)):
                 if any(conn.scalar(select(key).where(outside).limit(1)) is not None
-                       for outside in (key < current, key > current)):
+                       for outside in _outside(key, current, generation)):
                     return 0
             if epoch and enabled:
-                gate = conn.execute(select(pairings.c.blocked_until, pairings.c.refused).where(pairings.c.epoch == epoch)).first()
-                if not (gate and gate.refused):
+                until = _blocked_until(conn, epoch, generation)
+                if until is not None:
                     due = conn.scalar(select(func.min(jobs.c.next_at)).where(jobs.c.epoch == epoch))
                     if due is not None:
-                        return max(due, gate.blocked_until if gate else 0)
+                        return max(due, until)
     else:
         hint.verify_at = 0  # No ledger, no content verification timer.
     return float('inf')
