@@ -8696,7 +8696,8 @@ final class DirectPathAppTests: XCTestCase {
         transport.report(.usable(generation: "g2"), for: resumed.target)
         XCTAssertNotEqual(directStatus(app, instance)?.preferred, .direct)
         try await settle()
-        let changes = try await resumed.page.changes()
+        let recorded = try await resumed.page.changes()
+        let changes = try XCTUnwrap(recorded)
         XCTAssertFalse(changes.contains(#""preferred":"direct""#), changes)
 
         hold.release.signal()
