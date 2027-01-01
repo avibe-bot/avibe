@@ -2068,19 +2068,14 @@ RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_proces
 
 
 def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
-    try:
-        receipt = json.loads(str(turn.get("start_receipt_json") or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+    return _json_object(turn.get("start_receipt_json"))
 
 
 def leftover_since(turn: dict[str, Any]) -> str | None:
-    if turn.get("backend") == "claude" and turn["state"] == "active":
-        since = _start_receipt(turn).get("leftover_since")
-        if isinstance(since, str) and since:
-            return since
-    return None
+    if turn.get("backend") != "claude" or turn["state"] != "active":
+        return None
+    since = _start_receipt(turn).get("leftover_since")
+    return since if isinstance(since, str) and since else None
 
 
 def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:

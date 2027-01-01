@@ -13945,11 +13945,12 @@ class SessionTurnManager:
         return (thread, turn["native_turn_id"], answer) if answer else None
 
     @staticmethod
-    def _native_thread(conn: Connection, session_id: str, backend: str = "codex") -> str:
-        return str(decode_session_value(conn.scalar(select(agent_sessions.c.native_session_id).where(
+    def _native_thread(conn: Connection, session_id: str, backend: str = "codex") -> str | None:
+        row = conn.execute(select(agent_sessions.c.native_session_id).where(
             agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend,
             agent_sessions.c.status == "active",
-        ))) or "")
+        )).first()
+        return str(decode_session_value(row[0]) or "") if row else None  # Empty until SDK init.
 
     def _retry_slow_read(self, tid: str) -> bool:
         self._slow_reads[tid] = self._slow_reads.get(tid, 0) + 1
@@ -13967,11 +13968,8 @@ class SessionTurnManager:
             route = delivery_store.recorded_execution(turn)
             if not route.get("claude_writer"):
                 return "legacy", False
-            session = conn.execute(select(agent_sessions.c.native_session_id).where(
-                agent_sessions.c.id == turn["session_id"], agent_sessions.c.agent_backend == "claude",
-                agent_sessions.c.status == "active",
-            )).first()
-            if not session or (route.get("thread_id") and route["thread_id"] != decode_session_value(session[0])):
+            thread = self._native_thread(conn, turn["session_id"], "claude")
+            if thread is None or (route.get("thread_id") and route["thread_id"] != thread):
                 return "unavailable", False
             stopping = stop_requested(conn, turn) or turn_id in self._early_stops
 
@@ -14143,13 +14141,16 @@ class SessionTurnManager:
 
                 route = delivery_store.recorded_execution(turn)
 
-                async with async_timeouts.timeout(3):
-                    if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
-                        return "unavailable"
-                    steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
-                    if steps is None:
-                        return "unavailable"
-                    running = await asyncio.to_thread(surviving_steps, route, steps)
+                try:
+                    async with async_timeouts.timeout(3):
+                        if await asyncio.to_thread(writer_state, route.get("claude_writer")) != "gone":
+                            return "unavailable"
+                        steps = await asyncio.to_thread(interrupted_steps, route["thread_id"], route)
+                        if steps is None:
+                            return "unavailable"
+                        running = await asyncio.to_thread(surviving_steps, route, steps)
+                except asyncio.TimeoutError:
+                    return "wait" if self._retry_slow_read(turn_id) else "unavailable"
             elif turn["backend"] == "codex":
                 from modules.agents.codex.search_history import interrupted_steps
 
@@ -14162,9 +14163,7 @@ class SessionTurnManager:
             started = await self._rerun_turn(
                 turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps, running=running,
             )
-        except Exception as exc:
-            if turn["backend"] == "claude" and isinstance(exc, asyncio.TimeoutError) and self._retry_slow_read(turn_id):
-                return "wait"
+        except Exception:
             if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 logger.exception("Could not reopen interrupted Turn=%s", turn_id)
                 return "unavailable"
@@ -14444,15 +14443,19 @@ class SessionTurnManager:
             )
         if not terminal.get("changed"):
             return failed
+        await self._finish_runtime_stop(sid, tid, terminal, refresh_queue=True)
+        return {"ok": True, "session_id": sid, "status": "canceled"}
+
+    async def _finish_runtime_stop(self, sid: str, tid: str, terminal: dict, *, refresh_queue: bool = False) -> None:
         from core.inbox_events import bus
 
         bus.publish("turn.end", _turn_event_payload(sid, tid))
-        self._publish_queue_update(sid)
+        if refresh_queue:
+            self._publish_queue_update(sid)
         if successor := terminal.get("successor_turn_id"):
-            await self._start_persisted_turn(successor)
+            await self._start_persisted_turn(str(successor))
         elif not terminal.get("defer_queue_resume"):
             await self._resume_post_terminal(sid)
-        return {"ok": True, "session_id": sid, "status": "canceled"}
 
     async def _stop_opencode_owner(
         self, turn: dict, *, person_stop: bool = False, disabled: bool = False, adapter: Any = None,
@@ -14829,10 +14832,8 @@ class SessionTurnManager:
                             self._publish_queue_update(target_session)
                         recovered.append(target_session)
                         continue
-                    if backend == "claude" and writer != "gone":
-                        # Legacy receipts can prove a final, never writer death.
-                        can_recover = False
-                    if backend in delivery_store.RESTART_BACKENDS and can_recover:
+                    # Legacy receipts can prove a final, never writer death.
+                    if backend in delivery_store.RESTART_BACKENDS and can_recover and (backend != "claude" or writer == "gone"):
                         # An accepted steer the dead run left joins the
                         # Turn first; only a Turn that no longer qualifies takes the notice below.
                         if turn_id in unresolved_steer_turns:
@@ -17664,23 +17665,8 @@ class SessionTurnManager:
                         owner_id,
                         session_id,
                     )
-                    from core.inbox_events import bus
-
-                    bus.publish(
-                        "turn.end",
-                        _turn_event_payload(session_id, owner_id),
-                    )
-                    successor_turn_id = str(terminal.get("successor_turn_id") or "")
-                    if successor_turn_id:
-                        await self._start_persisted_turn(successor_turn_id)
-                    elif not terminal.get("defer_queue_resume"):
-                        await self._resume_post_terminal(session_id)
-                    return {
-                        "ok": True,
-                        "session_id": session_id,
-                        "status": "stale_released",
-                        "reason": "runtime_gone",
-                    }
+                    await self._finish_runtime_stop(session_id, owner_id, terminal)
+                    return {"ok": True, "session_id": session_id, "status": "stale_released", "reason": "runtime_gone"}
         request = DeliveryRequest(
             session_id=session_id,
             priority="p0",

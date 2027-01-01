@@ -99,7 +99,12 @@ def _survivor(tmp_path, monkeypatch):
     manager._active_identity = lambda *_: None
     manager._transport_can_deliver = lambda _: True
     updates = []
-    monkeypatch.setattr(manager, "_publish_queue_update", updates.append)
+
+    def snapshot(session_id):
+        with cut.engine.connect() as conn:
+            updates.append((session_id, store.get_turn(conn, tid)["terminal_outcome"]))
+
+    monkeypatch.setattr(manager, "_publish_queue_update", snapshot)
     with cut.engine.begin() as conn:
         turn = store.get_turn(conn, tid)
         receipt = json.loads(turn["start_receipt_json"])
@@ -364,18 +369,56 @@ def test_hold_survives_second_loss_before_taking_final(isolated_state, tmp_path,
     assert first["in_flight"] and first["foreground"] == "running" and first["leftover_since"]
     assert _session_runtime_projection(first)["leftover_since"] == first["leftover_since"]
     assert "leftover_since" not in _session_runtime_projection(first, shared_bot=True)
-    assert updates == [sid]
+    assert updates == [(sid, None)]
     assert asyncio.run(restart())["leftover_since"] == first["leftover_since"]
-    assert updates == [sid] and not cut.starts and not _notices(cut.engine, sid)
+    assert updates == [(sid, None)] and not cut.starts and not _notices(cut.engine, sid)
     state = "unknown" if unreadable else "gone"
     last = asyncio.run(restart())
     assert not last["in_flight"] and "leftover_since" not in _session_runtime_projection(last)
-    assert updates.count(sid) >= 2
+    assert updates[-1] == (sid, "completed")
     with cut.engine.connect() as conn:
         assert store.get_turn(conn, tid)["terminal_outcome"] == "completed"
         rows = messages_service.list_session_messages(conn, session_id=sid)["messages"]
         assert [r["text"] for r in rows if r["type"] == "result"] == ["the answer"]
     assert not cut.starts and not _notices(cut.engine, sid)
+
+
+@pytest.mark.parametrize("exit_kind", ["stop", "unknown", "absent"])
+def test_empty_queue_refreshes_after_settlement(isolated_state, tmp_path, monkeypatch, exit_kind):
+    from modules.agents import claude_process_reaper as reaper
+
+    cut, updates = _survivor(tmp_path, monkeypatch)
+    sid, tid, manager = cut.session_id, cut.turn_id, cut.manager
+    state = "alive"
+    monkeypatch.setattr(process_isolation, "writer_state", lambda _: state)
+    monkeypatch.setattr(reaper, "leftover_commands", lambda *_: [])
+    monkeypatch.setattr(reaper, "stop_leftover_writer", lambda *_: True)
+    if exit_kind == "absent":
+        with cut.engine.begin() as conn:
+            turn = store.get_turn(conn, tid)
+            receipt = json.loads(turn["start_receipt_json"])
+            receipt["run_route"]["claude_writer"] = None
+            assert store.cas_turn(conn, tid, expected_version=turn["version"], expected_states=("active",),
+                                  values={"start_receipt_json": json.dumps(receipt)})
+        monkeypatch.setattr(process_isolation, "writer_state", lambda _: pytest.fail("no witness to inspect"))
+    elif exit_kind == "unknown":
+        monkeypatch.setattr(manager, "_native_final", lambda _: None)
+
+    async def exercise():
+        nonlocal state
+        await manager.recover_durable_delivery_state(service_restart=True)
+        if exit_kind == "absent":
+            return
+        assert updates == [(sid, None)]
+        if exit_kind == "stop":
+            assert (await manager.cancel(sid, person_stop=True))["ok"]
+        else:
+            state = "unknown"
+            await manager.recover_durable_delivery_state(service_restart=True)
+
+    asyncio.run(exercise())
+    assert updates[-1] == (sid, {"stop": "canceled", "unknown": "failed", "absent": "completed"}[exit_kind])
+    assert not cut.starts and bool(_notices(cut.engine, sid)) == (exit_kind == "unknown")
 
 
 @pytest.mark.parametrize("change", ["archive", "backend", "thread"])
