@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import calendar
 import errno
@@ -27,15 +29,13 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Mapping, Callable, NamedTuple
+from typing import TYPE_CHECKING, Mapping, Callable, NamedTuple
 
 import psutil
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
-from config.v2_config import V2Config
 from core import device_channel_release
-from core.daemon_pool import DaemonPool
 from core.process_isolation import (
     PROCESS_HOME_ENV,
     PROCESS_IDENTITY_ENV,
@@ -44,10 +44,36 @@ from core.process_isolation import (
     processes_carrying_marker,
     stamp_process_home,
 )
-from vibe import switch_proof
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
-from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
+
+if TYPE_CHECKING:
+    from config.v2_config import V2Config
+    from core.daemon_pool import DaemonPool
+    from vibe import switch_proof
+    from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
+
+_LAZY_EXPORTS = {
+    "V2Config": ("config.v2_config", "V2Config"),
+    "DaemonPool": ("core.daemon_pool", "DaemonPool"),
+    "switch_proof": ("vibe.switch_proof", None),
+    "ACK_FD_ENV": ("vibe.service_prewarm", "ACK_FD_ENV"),
+    "GO_FD_ENV": ("vibe.service_prewarm", "GO_FD_ENV"),
+    "ServicePrewarm": ("vibe.service_prewarm", "ServicePrewarm"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    import importlib
+
+    module = importlib.import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
 
 
 logger = logging.getLogger(__name__)
@@ -211,7 +237,15 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
-_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
+_lease_probes = None
+
+
+def _get_lease_probes():
+    global _lease_probes
+    if _lease_probes is None:
+        pool_cls = sys.modules[__name__].DaemonPool
+        _lease_probes = pool_cls[bool](4, thread_name_prefix='lease-probe')
+    return _lease_probes
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -260,14 +294,14 @@ class ServiceAlreadyRunningError(RuntimeError):
 
 
 def ensure_dirs():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     paths.ensure_data_dirs()
 
 
 def ensure_config():
-    from storage.migrations import guard_source_checkout_default_state_bootstrap
+    from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
     config_path = paths.get_config_path()
@@ -283,7 +317,7 @@ def ensure_config():
         if not config_path.exists():
             # The same first-run shape the CLI seeds, whichever process starts first.
             settings_service.default_config().save(config_path)
-    return V2Config.load(config_path)
+    return sys.modules[__name__].V2Config.load(config_path)
 
 
 def _service_start_failure_path() -> Path:
@@ -1148,7 +1182,7 @@ async def check_service_lease(live: Callable[[], bool]) -> bool:
     handle = _SERVICE_INSTANCE_LOCK_HANDLE
     if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
         return False  # An inherited pool has no live workers.
-    probe = asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
+    probe = asyncio.wrap_future(_get_lease_probes().submit(current_process_owns_service_instance))
     try:
         while live() and handle is _SERVICE_INSTANCE_LOCK_HANDLE:
             if probe.done():
@@ -3546,9 +3580,10 @@ def _start_scoped_service_result(
 def service_environment(base: Mapping[str, str]) -> dict[str, str]:
     """Use the same daemon markers on both sides of a restart handoff."""
     env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
-    env.pop(GO_FD_ENV, None)
-    env.pop(ACK_FD_ENV, None)
-    env.pop(switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
+    mod = sys.modules[__name__]
+    env.pop(mod.GO_FD_ENV, None)
+    env.pop(mod.ACK_FD_ENV, None)
+    env.pop(mod.switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
     return env
 
 

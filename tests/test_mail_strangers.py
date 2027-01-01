@@ -458,8 +458,9 @@ def shell(homes, monkeypatch, capsys):  # noqa: F811
     from vibe.cli_box import cmd_box
     from vibe.cli_send import cmd_send
 
-    for service in homes.services.values():
-        models.metadata.create_all(service.engine)
+    if not getattr(homes, "_full_schema", False):
+        for service in homes.services.values():
+            models.metadata.create_all(service.engine)
     for module in (agent_mailbox, messages):
         monkeypatch.setattr(module, "utc_now", lambda: mail._now())
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)

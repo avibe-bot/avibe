@@ -26,9 +26,13 @@ def test_imports_from_changed_modules_still_exist():
     import importlib
 
     errors = []
+    removed_leaves = tuple(module.rsplit('.', 1)[-1].encode('ascii') for module in REMOVED_FROM)
     for path in sources():
+        raw = path.read_bytes()
+        if not any(leaf in raw for leaf in removed_leaves):
+            continue
         rel = path.relative_to(ROOT)
-        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(rel))):
+        for node in ast.walk(ast.parse(raw, filename=str(rel))):
             if isinstance(node, ast.ImportFrom):
                 module = node.module or ''
                 if node.level:

@@ -79,6 +79,8 @@ def test_runtime_has_no_backend_default_model_reads() -> None:
     for runtime_root in runtime_roots:
         for path in runtime_root.rglob("*.py"):
             source = path.read_text(encoding="utf-8")
+            if "default_model" not in source:
+                continue
             tree = ast.parse(source, filename=str(path))
             for node in ast.walk(tree):
                 attribute_read = isinstance(node, ast.Attribute) and node.attr == "default_model"

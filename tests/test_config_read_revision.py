@@ -176,3 +176,19 @@ def test_warm_read_still_checks_symlinked_default_state(installed, tmp_path, mon
     (tmp_path / paths.AVIBE_HOME_DIRNAME).symlink_to(installed.parent.parent, target_is_directory=True)
     with pytest.raises(migrations.UnsafeDefaultStateMigrationError):
         V2Config.read_network()
+
+
+def test_pickle_backed_load_returns_detached_copies_and_falls_back(installed, monkeypatch):
+    first = V2Config.load()
+    first.ui.chat_message_font_size = 99
+    first.remote_access.vibe_cloud.backend_url = "https://mutated.invalid"
+
+    second = V2Config.load()
+    assert second.ui.chat_message_font_size != 99
+    assert second.remote_access.vibe_cloud.backend_url != "https://mutated.invalid"
+
+    v2_config._READ_REVISIONS.clear()
+    monkeypatch.setattr(v2_config.pickle, "dumps", lambda *args, **kwargs: (_ for _ in ()).throw(TypeError("no pickle")))
+    fallback = V2Config.load()
+    fallback.ui.chat_message_font_size = 77
+    assert V2Config.load().ui.chat_message_font_size != 77

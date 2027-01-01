@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import re
 import shutil
 import tempfile
@@ -4714,6 +4715,7 @@ class _ConfigRevision(NamedTuple):
     network: NetworkConfigSnapshot
     windows_bytes: bytes | None
     token: object  # Identity only; readers can compare revisions without retaining the template.
+    template_pickle: bytes | None = None
 
 
 def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
@@ -4868,7 +4870,10 @@ class V2Config:
         current file under its writer lock. A cache hit is not a write fence.
         """
         if not persist_migrations:
-            return copy.deepcopy(cls._read_revision(config_path, recover=recover).template)
+            revision = cls._read_revision(config_path, recover=recover)
+            if revision.template_pickle is not None:
+                return pickle.loads(revision.template_pickle)
+            return copy.deepcopy(revision.template)
         paths.ensure_data_dirs()
         path = config_path or paths.get_config_path()
         return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth, recover=recover)
@@ -4893,7 +4898,7 @@ class V2Config:
     def _read_revision(
         cls, config_path: Optional[Path], *, network_only: bool = False, recover: bool = True,
     ) -> _ConfigRevision:
-        from storage.migrations import guard_source_checkout_default_state_bootstrap
+        from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
         guard_source_checkout_default_state_bootstrap()
         path = (config_path or paths.get_config_path()).absolute()
@@ -4928,8 +4933,13 @@ class V2Config:
             config = cls._parse_bytes(path, raw, False, 0, recover=recover)
         finally:
             _MENU_INPUTS.reset(token)
+        try:
+            template_pickle = pickle.dumps(config, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            template_pickle = None
         revision = _ConfigRevision(
             config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None, object(),
+            template_pickle,
         )
         guard = _active_recovery_guard(config)
         # If only an unrelated section was recovered and evidence is secured,
@@ -4949,7 +4959,7 @@ class V2Config:
     def load_if_changed(cls, path: Path, previous: bytes | None) -> tuple[bytes, Optional["V2Config"]]:
         """Read-only config projection, skipped when the observed file bytes are unchanged."""
         from hashlib import sha256
-        from storage.migrations import guard_source_checkout_default_state_bootstrap
+        from storage.dev_state_guard import guard_source_checkout_default_state_bootstrap
 
         guard_source_checkout_default_state_bootstrap()
         raw = read_snapshot(path)

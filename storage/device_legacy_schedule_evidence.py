@@ -3,7 +3,26 @@ from contextlib import contextmanager
 import json
 import re
 
-from storage import system_schedule_service as released
+
+def _released():
+    from storage import system_schedule_service as mod
+
+    globals()["released"] = mod
+    return mod
+
+
+def _bad_value():
+    value = (ValueError, TypeError, OverflowError, RecursionError, _released().SystemScheduleServiceError)
+    globals()["BAD_VALUE"] = value
+    return value
+
+
+def __getattr__(name: str):
+    if name == "released":
+        return _released()
+    if name == "BAD_VALUE":
+        return _bad_value()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class Unproved(ValueError):
@@ -15,19 +34,19 @@ def expect(ok):
         raise Unproved()
 
 
-BAD_VALUE = (ValueError, TypeError, OverflowError, RecursionError, released.SystemScheduleServiceError)
 REQUEST_ID = re.compile(r'ssr_(?:[A-Za-z0-9_-]{24}|[0-9a-f]{32})')
 
 
 def schedule_args(args):
+    rel = _released()
     expect(set(args) == {'title', 'fire_at', 'time_zone'})
-    expect(released._title(args['title']) == args['title'])
-    expect(released._time_zone(args['time_zone']) == args['time_zone'])
-    expect(released._iso(released._parse_instant(args['fire_at'], field='fire_at')) == args['fire_at'])
+    expect(rel._title(args['title']) == args['title'])
+    expect(rel._time_zone(args['time_zone']) == args['time_zone'])
+    expect(rel._iso(rel._parse_instant(args['fire_at'], field='fire_at')) == args['fire_at'])
 
 
 def identifier(value, name):
-    expect(released._bounded_identifier(value, field=name) == value)
+    expect(_released()._bounded_identifier(value, field=name) == value)
 
 
 class _StoredText(bytes):
@@ -73,7 +92,7 @@ def item_key(raw):
         key = decode(raw['operation_id'])
         identifier(key, 'operation_id')
         return key
-    except BAD_VALUE:
+    except _bad_value():
         # Stable, addressable quarantine identity in the private disposition table.
         # A BLOB never aliases a valid public (TEXT) operation ID.
         return b'invalid-operation:' + str(raw['source_rowid']).encode('ascii')
@@ -83,7 +102,7 @@ def receipt(row, op):
     if row['receipt_json'] is None:
         return None
     expect(isinstance(row['receipt_json'],str))
-    value = released._canonical_receipt(json.loads(row['receipt_json'])).payload
+    value = _released()._canonical_receipt(json.loads(row['receipt_json'])).payload
     expect(row['lease_token'] and row['claim_state'] == 'settled' and
            (value['requestId'], value['operationId'], value['kind']) ==
            (row['request_id'], op['operation_id'], op['kind']) and

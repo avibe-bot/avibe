@@ -16,9 +16,12 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import tempfile
+from typing import TYPE_CHECKING
 
-from sqlalchemy import Connection
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -38,6 +41,20 @@ from storage.mobile_store import MobileStore, install_mobile_schema
 PHASE_KEY = 'device.storage.cut.v1'
 MAIN_TABLES = ('system_schedule_operations', 'system_schedule_attempts')
 PREFIX = 'device_sealed_'
+# Frozen column sets of the two legacy tables sealed at epoch 4 (pinned to
+# storage.models.metadata in tests/test_device_worker_lifetime.py so raw
+# sqlite3 cutover checks do not pull SQLAlchemy/ORM into the short-lived child).
+_SEALED_MAIN_COLUMNS = {
+    'system_schedule_operations': frozenset({
+        'bound_device_id', 'created_at', 'fire_at', 'instance_id', 'kind',
+        'operation_id', 'schema_version', 'session_id', 'time_zone', 'title', 'updated_at',
+    }),
+    'system_schedule_attempts': frozenset({
+        'action', 'attempt_key', 'claim_state', 'created_at', 'deadline', 'device_id',
+        'generation', 'instance_id', 'lease_token', 'operation_id', 'purpose',
+        'receipt_json', 'request_id', 'terminal_state', 'updated_at',
+    }),
+}
 PRIVATE_SEAL = 'device_private_seal'
 
 
@@ -138,10 +155,9 @@ def _main_names(db):
     _stored(all(t not in objects and objects.get(PREFIX + t) == 'table' for t in MAIN_TABLES))
     # Identify a broken schedule schema before an evidence query fails with
     # a generic SQLite error. Extra columns from a known successor are fine.
-    from storage.models import metadata
     for table in MAIN_TABLES:
         columns = {row[1] for row in db.execute(f'PRAGMA table_info({PREFIX}{table})')}
-        _stored(set(metadata.tables[table].columns.keys()) <= columns)
+        _stored(_SEALED_MAIN_COLUMNS[table] <= columns)
 
 
 @contextmanager
@@ -223,6 +239,11 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
 
 
 def _sealing_epochs(main):
+    from storage.installed_head import unpatched_sealing_epochs
+
+    fast = unpatched_sealing_epochs()
+    if fast is not None:
+        return fast
     from storage.device_migration_target import cut_epoch, device_boundary
     from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
 
@@ -635,10 +656,13 @@ def _verify_pair(path, cut, present, *, expected_manifest=None):
 
 
 def _registry_transaction(registry):
-    if isinstance(registry, Connection):
-        # Asking for .connection on an invalidated idle handle can reconnect.
-        _require(not registry.closed and not registry.invalidated and registry.in_transaction())
-        registry = registry.connection.driver_connection
+    if not isinstance(registry, sqlite3.Connection):
+        from sqlalchemy import Connection as _SAConnection
+
+        if isinstance(registry, _SAConnection):
+            # Asking for .connection on an invalidated idle handle can reconnect.
+            _require(not registry.closed and not registry.invalidated and registry.in_transaction())
+            registry = registry.connection.driver_connection
     _require(isinstance(registry, sqlite3.Connection) and registry.in_transaction)
     return registry
 
@@ -646,14 +670,23 @@ def _registry_transaction(registry):
 def _completed_main(db, main=None):
     """Only the final receipt on the supported, sealed, physical registry counts."""
     from storage.compatibility import require_recognized_storage_epoch
-    from storage.migrations import HEAD_EPOCH, _matches_startup_head
+    from storage.installed_head import HEAD_EPOCH, matches_unpatched_startup_head
 
     main = paths.get_sqlite_state_path() if main is None else main
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
     _require(record['phase'] == 'paired')
     _check_file(main.resolve(strict=True))
-    if _matches_startup_head(db, main):
+    matched = None
+    if 'storage.migrations' in sys.modules:
+        import storage.migrations as migrations_mod
+
+        match_fn = getattr(migrations_mod, '_matches_startup_head', None)
+        if match_fn is not None:
+            matched = match_fn(db, main)
+    if matched is None:
+        matched = matches_unpatched_startup_head(db, main)
+    if matched:
         require_recognized_storage_epoch(HEAD_EPOCH)
     else:
         _check_main_revision(db, main)
@@ -898,7 +931,12 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
         guard.require_live()
         db.execute('BEGIN IMMEDIATE')
         _main_names(db)
-        _, sealed_epoch = _sealing_epochs(main)
+        from storage.installed_head import HEAD_EPOCH, matches_unpatched_startup_head
+
+        if 'storage.migrations' not in sys.modules and matches_unpatched_startup_head(db, main):
+            sealed_epoch = HEAD_EPOCH
+        else:
+            _, sealed_epoch = _sealing_epochs(main)
         _require(read_compatibility_epoch(db) == sealed_epoch)
         record = _phase(db)
         cut = record['cut']

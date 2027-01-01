@@ -96,7 +96,10 @@ def test_backend_translation_call_sites_resolve_in_both_catalogs() -> None:
     missing = []
     for package in ("config", "core", "modules", "storage", "vibe"):
         for path in sorted((root / package).rglob("*.py")):
-            tree = ast.parse(path.read_bytes(), filename=str(path))
+            raw = path.read_bytes()
+            if b"i18n" not in raw and b"_t" not in raw:
+                continue
+            tree = ast.parse(raw, filename=str(path))
             nodes = list(ast.walk(tree))
             aliases = {
                 item.asname or item.name

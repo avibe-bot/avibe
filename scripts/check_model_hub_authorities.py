@@ -564,9 +564,13 @@ def _binding_lane_rows(source: AuthorityInput, check: dict[str, Any]) -> list[st
 
 def _python_importers(source: AuthorityInput, check: dict[str, Any]) -> set[str]:
     importers: set[str] = set()
+    module_parts = tuple(part.encode("utf-8") for part in check["module"].split("."))
     for path in source.glob("**/*.py"):
         relative = path.relative_to(source.root).as_posix()
         if any(fnmatch.fnmatch(relative, pattern) for pattern in check.get("exclude_globs", ())):
+            continue
+        raw = source.bytes(relative)
+        if not all(part in raw for part in module_parts):
             continue
         try:
             tree = source.python_tree(relative, retain=False)

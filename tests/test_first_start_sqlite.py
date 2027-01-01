@@ -14,6 +14,8 @@ from sqlalchemy.engine import Engine
 
 from storage import migrations, mobile_store_file
 
+pytestmark = pytest.mark.no_sqlite_template
+
 
 def test_first_start_never_publishes_a_partial_migration(tmp_path):
     path = tmp_path / 'vibe.sqlite'

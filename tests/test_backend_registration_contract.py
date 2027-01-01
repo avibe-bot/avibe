@@ -101,7 +101,10 @@ TYPESCRIPT_DECLARATIONS = {
 
 
 def _python_declarations(path: Path):
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    text = path.read_text(encoding="utf-8")
+    if sum(1 for member in AGENTS if member in text) < 2:
+        return
+    for node in ast.walk(ast.parse(text)):
         if isinstance(node, ast.Dict):
             elements = node.keys
         elif isinstance(node, (ast.List, ast.Set, ast.Tuple)):
