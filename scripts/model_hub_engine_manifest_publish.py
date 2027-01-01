@@ -198,8 +198,9 @@ def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_cu
         envelope = stored[0]
     # Right after the write the public address can still give out what stood there before.
     for wait in (5, 10, 20, 30, 30, None):
-        if (bucket.read() or (None,))[0] == envelope and public() == envelope:
-            return
+        with contextlib.suppress(Error):  # It is written. A net that fails now only hides it.
+            if (bucket.read() or (None,))[0] == envelope and public() == envelope:
+                return
         if wait:
             time.sleep(wait)
     raise Error('origin/public readback pending; retry the current manifest')

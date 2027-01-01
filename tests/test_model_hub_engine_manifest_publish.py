@@ -283,8 +283,16 @@ def test_promotion_then_withdrawal_reaches_client_via_authenticated_origin(tmp_p
         upload(withdrawal, public=lambda: stale)
     assert checked == [A] and bucket.puts == 2  # withdrawn B was never fetched
     assert waited == [5, 10, 20, 30, 30]
-    answers = [stale, stale]
-    upload(withdrawal, public=lambda: answers.pop() if answers else bucket.stored)
+    answers = [stale, None]
+
+    def slow():
+        if not answers:
+            return bucket.stored
+        if (answer := answers.pop()) is None:
+            raise publish.Error('the published index cannot be read: URLError')
+        return answer
+
+    upload(withdrawal, public=slow)
     assert waited[5:] == [5, 10]  # Seen at the first list: written, and the address still said 404 for some seconds.
     upload(withdrawal)
     assert client(B) == ('withdraw', A) and bucket.puts == 2
