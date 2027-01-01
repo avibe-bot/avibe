@@ -489,6 +489,43 @@ try {
         Start-Sleep -Milliseconds 100
     }
 
+    # --- 4d. UNINSTALL takes the terminal's vibe.cmd that the app has written, and never another one of that name ---
+    if ($IsDisposableCiRunner) {
+        $commands = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\WindowsApps'
+        [IO.Directory]::CreateDirectory($commands) | Out-Null
+        $command = Join-Path $commands 'vibe.cmd'
+        Assert-Hook (-not (Test-Path -LiteralPath $command)) 'Case 4d expects a runner without vibe.cmd'
+        $ours = "@echo off`r`nrem AVIBE_DESKTOP_TRAMPOLINE_V1`r`nrem Avibe Desktop standalone launcher`r`nexit /b 0`r`n"
+        $foreign = @{
+            'another command' = "@echo off`r`nrem mine`r`nrem mine too`r`nexit /b 0`r`n"
+            'a launcher of a take-over' = "@echo off`r`nrem AVIBE_DESKTOP_TRAMPOLINE_V1`r`nrem Managed by Avibe Desktop. Do not edit by hand.`r`n"
+            'one line' = 'vibe'
+        }
+        try {
+            foreach ($name in @('ours') + @($foreign.Keys)) {
+                $content = if ($name -eq 'ours') { $ours } else { $foreign[$name] }
+                [IO.File]::WriteAllText($command, $content)
+                $case4dDir = Join-Path $hookRoot 'case4d-uninstall'
+                $exit4d = Invoke-Nsis $fixedInstaller $case4dDir
+                Assert-Hook ($exit4d -eq 0) "Case 4d install exited $exit4d"
+                Assert-Hook ([IO.File]::ReadAllText($command) -ceq $content) "Case 4d installing changed vibe.cmd ($name)"
+                $un4d = Microsoft.PowerShell.Management\Start-Process -FilePath (Join-Path $case4dDir 'uninstall.exe') -ArgumentList @('/S') -Wait -PassThru
+                $hookProcs.Add($un4d)
+                $deadline4d = [DateTime]::UtcNow.AddSeconds(15)
+                while ((Test-Path -LiteralPath $case4dDir) -or ($name -eq 'ours' -and (Test-Path -LiteralPath $command))) {
+                    if ([DateTime]::UtcNow -gt $deadline4d) { throw "Case 4d uninstall left something behind ($name)" }
+                    Start-Sleep -Milliseconds 100
+                }
+                if ($name -ne 'ours') {
+                    Start-Sleep -Milliseconds 500
+                    Assert-Hook ((Test-Path -LiteralPath $command) -and [IO.File]::ReadAllText($command) -ceq $content) "Case 4d uninstall touched somebody else's vibe.cmd ($name)"
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $command -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # --- 5. ROLLBACK with cua-driver.exe running for 3s + leftover renamed/stale files ---
     if ($IsDisposableCiRunner) {
         $rbParent = Join-Path $hookRoot 'case5-rollback'

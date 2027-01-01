@@ -593,6 +593,14 @@ Desktop launcher exists and its directory is missing from PATH. If an older
 Desktop uninstall leaves a stale launcher, run `rm ~/.local/bin/vibe` or
 reinstall Desktop.
 
+On Windows, once the bundled Runtime is ready, Desktop creates
+`%LOCALAPPDATA%\Microsoft\WindowsApps\vibe.cmd` by the same rules. Windows keeps that
+folder for every user and has it on his PATH, so a new PowerShell or cmd window finds
+`vibe`, and Desktop never writes a PATH. Nothing is created if the folder is missing, or if
+a terminal already finds another `vibe`. Uninstalling removes the file only if Desktop
+wrote it. If Desktop was deleted without its uninstaller, the command says so and names
+both ways on: reinstall, or delete the file.
+
 **Agent login-shell limitation:** a user profile that prepends a new global CLI
 directory or replaces PATH can override the bundled `vibe`. Profiles that
 preserve its precedence continue to use the private Runtime. If a profile overrides it,

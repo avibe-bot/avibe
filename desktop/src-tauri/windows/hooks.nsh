@@ -126,6 +126,26 @@ Var AvibeDriverTimeLo
   Delete "$INSTDIR\computer-use\cua-driver.old.*.exe"
   RMDir /REBOOTOK "$INSTDIR\computer-use"
   RMDir "$INSTDIR"
+  ; The command the App has put within reach of a terminal (runtime-host/src/terminal.rs).
+  ; Only its own, told by the third line; any other vibe.cmd there stays.
+  ${If} $UpdateMode != 1
+    Push $0
+    Push $1
+    StrCpy $1 ""
+    ClearErrors
+    FileOpen $0 "$LOCALAPPDATA\Microsoft\WindowsApps\vibe.cmd" r
+    ${IfNot} ${Errors}
+      FileRead $0 $1
+      FileRead $0 $1
+      FileRead $0 $1
+      FileClose $0
+    ${EndIf}
+    ${If} $1 == "rem Avibe Desktop standalone launcher$\r$\n"
+      Delete "$LOCALAPPDATA\Microsoft\WindowsApps\vibe.cmd"
+    ${EndIf}
+    Pop $1
+    Pop $0
+  ${EndIf}
   ClearErrors
 !macroend
 
