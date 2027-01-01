@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { useApi } from '../context/ApiContext';
+import { ApiError } from './apiClient/transport';
 import { isDesktopShell } from './desktopShell';
 import { isNativeShell } from './native';
 import { shouldDeferRemoteAuthRedirect } from './remoteAuth';
 import { leadThisTab, markSignedOut, SIGNED_OUT_PATH } from './signedOutHere';
+
+/** The Avibe itself asks avibe.bot for three seconds at most. */
+const ANSWER_MS = 8_000;
 
 // Shared remote-auth account state: the signed-in email + a sign-out action.
 // Consumed by the desktop AccountMenu dropdown and the mobile More page so the
@@ -45,12 +49,20 @@ export function useAuthAccount() {
     let next = '/';
     if (account) markSignedOut(true);
     leadThisTab(goesOn);
+    // The sign-out can have gone through and its answer be lost. Then this tab does not stay at what he read: "/" shows how it stands.
+    const lost = goesOn ? window.setTimeout(() => {
+      leadThisTab(false);
+      window.location.assign('/');
+    }, ANSWER_MS) : undefined;
     try {
       const { go } = await signOut(account, goesOn);
       if (account) next = go ?? SIGNED_OUT_PATH;
-    } catch {
-      if (account) markSignedOut(false);
+    } catch (error) {
+      // Where no answer came nobody knows, and the mark stays: one that is still in takes it off again (`noteSignedIn`).
+      if (account && error instanceof ApiError) markSignedOut(false);
       leadThisTab(false);
+    } finally {
+      window.clearTimeout(lost);
     }
     window.location.assign(next);
   }, [signingOut, signOut]);

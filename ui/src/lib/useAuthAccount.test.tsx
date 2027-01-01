@@ -2,6 +2,7 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { ApiError } from './apiClient/transport';
 import { pathAfterSession, reportRemoteAuthorizationState } from './remoteAuth';
 import { leadsItself, leadThisTab, markSignedOut, signedOutHere } from './signedOutHere';
 import { useAuthAccount } from './useAuthAccount';
@@ -28,7 +29,8 @@ const press = async () => {
 
 it.each([
   ['signed out, he stands on the page that says so, and nothing leads back in', async () => ({ ok: true }), '/new-device/wait?left', true, true],
-  ['not recorded, nothing says that he is signed out', async () => { throw new Error('503'); }, '/', true, false],
+  ['not recorded, nothing says that he is signed out', async () => { throw new ApiError('not recorded', 503, 'remote_logout_unavailable'); }, '/', true, false],
+  ['no answer at all, he may well be signed out', async () => { throw new TypeError('Failed to fetch'); }, '/', true, true],
   ['the phone App keeps its own account', async () => ({ ok: true }), '/', false, false],
 ])('%s', async (_name, answer, to, account, marked) => {
   shell.native = !account;
@@ -67,6 +69,23 @@ it('shows nothing of the page he left when the browser brings it back from memor
   markSignedOut(false);
   back(true);
   expect(replaced).toHaveBeenCalledOnce();
+});
+
+it('does not stay at his chats when the answer to the sign-out is lost', async () => {
+  // Leaving, the browser gives the request up, and that is no answer either.
+  api.signOut.mockImplementation(() => { setTimeout(() => reportRemoteAuthorizationState('login_required'), 20); return new Promise((_, fail) => { went.mockImplementationOnce(() => fail(new TypeError('Failed to fetch'))); }); });
+  const { result } = renderHook(() => useAuthAccount());
+  await waitFor(() => expect(result.current.email).toBe('max@example.test'));
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    act(() => { void result.current.signOut(); });
+    await act(() => vi.advanceTimersByTimeAsync(3_500));
+    expect(went).not.toHaveBeenCalled();  // So long the Avibe may ask.
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+  } finally { vi.useRealTimers(); }
+  expect([...new Set(went.mock.calls.flat())]).toEqual(['/']);
+  expect(leadsItself()).toBe(false);
+  expect(pathAfterSession('/')).toBe('/new-device/wait?left');
 });
 
 it('is not overtaken by what a page does by itself when its session ends', async () => {
