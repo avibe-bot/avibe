@@ -6165,28 +6165,36 @@ extension DirectPathControllerTests {
         XCTAssertTrue(refused)
     }
 
-    /// Where no window opens, the connection that waited is planned by the
-    /// rules as they are: for a host set to direct and relay only, never by
-    /// the public name.
+    /// The connection that waited is planned by the rules as they are at
+    /// that moment: for an instance set to direct and relay only, and
+    /// linked, over the path and never by the public name.
     @MainActor
     func testAConnectionThatWaitedIsPlannedByTheRulesOfThatMomentAlsoUnderTheStrictChoice() async throws {
-        let (harness, _, target) = try await returnWithAHeldRead(holding: false)
-        let transport = harness.transport
+        let baseline = try listeningSockets()
+        let harness = try Harness(test: self)
         let controller = harness.controller
+        let transport = harness.transport
+        let url = try XCTUnwrap(URL(string: "https://team.service.example"))
+        try await harness.signIn()
+        controller.setDirectOnly(true, forInstanceURL: url)
+        try await harness.select("instance-under-service")
+        let target = try XCTUnwrap(transport.selections.last)
+        _ = try harness.listenerPort(since: baseline)
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g1"), for: target)
+        try await eventually { controller.isDirectOnlyLinked(forInstanceURL: url) }
         let authority = target.authority
-        controller.setDirectOnly(true, forInstanceURL: harness.origin("instance-1").url)
+
         transport.waitsForRememberedPathNow = true
-        let waiting = Task { @MainActor () -> Bool in
+        let waiting = Task { @MainActor () -> [Bool] in
             let plan = await controller.planAfterRememberedPath(for: authority)
-            return plan?.openPublic == nil
+            return [plan != nil, plan?.openPublic == nil, plan?.openDirect != nil]
         }
         try await eventually { transport.rememberedPathAsked == 1 }
-        // The path stands, the page gave no word: no window.
-        transport.report(.standing, for: target)
-        XCTAssertEqual(transport.readAheadBegun, 0)
         transport.endRememberedPathWait()
-        let neverByThePublicName = await waiting.value
-        XCTAssertTrue(neverByThePublicName)
+        let waited = await waiting.value
+        // As `plan` decides then: planned, with no tunnel candidate, over the path.
+        XCTAssertEqual(waited, [true, true, true])
     }
 
     /// Without the page's word, or with too little of the return's hold

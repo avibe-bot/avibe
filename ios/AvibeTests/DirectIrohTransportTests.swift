@@ -3707,9 +3707,10 @@ final class DirectIrohTransportTests: XCTestCase {
     ) async throws -> (endpoint: DirectIrohFakeEndpoint, waiting: [Task<[Bool], Never>]) {
         try await endAStayThatCarried(memory, harness)
         XCTAssertFalse(harness.transport.waitsForRememberedPath)
-        // Nothing to wait for: decided at once.
-        let atOnce = await harness.transport.rememberedPathDecided()
-        XCTAssertTrue(atOnce)
+        // The stay is over and the App in the background: there is nothing
+        // to wait for, it is decided at once, and nothing is planned there.
+        let inTheBackground = await harness.transport.rememberedPathDecided()
+        XCTAssertFalse(inTheBackground)
         harness.clock.now += 60
         if pageHoldsItsWrites {
             harness.onReport = { [unowned harness] report in
