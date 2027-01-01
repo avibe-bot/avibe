@@ -7,6 +7,7 @@
 // Subresources the browser loads by itself (images, scripts, styles) are not
 // seen.
 import { beginRequestVia, noteRequestVia } from './liveStreamVia';
+import { notePageFirst } from './pageReport';
 
 let inFlight = 0;
 const sockets = new Set<WebSocket>();
@@ -16,6 +17,21 @@ let installed = false;
  * while a return waits for the App's port. New requests wait for all of them.
  */
 const holds = new Set<Promise<void>>();
+
+/**
+ * A return whose first answer has not come: when the return began and how
+ * long its hold lasted. One at a time; a later return replaces it.
+ */
+let awaitedReturn: { started: number; held: number } | null = null;
+
+/**
+ * A return that began at `started` (Date.now()) has let its requests go
+ * after `held` ms: the first answer the instance makes to a request sent
+ * from now on is that return's first answer (lib/pageReport).
+ */
+export function expectReturnAnswer(started: number, held: number): void {
+  awaitedReturn = installed ? { started, held } : null;
+}
 
 /** A body that has not moved for this long no longer keeps the page busy. */
 const BODY_IDLE_RELEASE_MS = 10_000;
@@ -118,6 +134,8 @@ export function installPageFetchCounting(): void {
     if (holds.size > 0) await pageRequestsReleased();
     const done = beginPageRequest();
     const order = beginRequestVia();
+    // Only a request sent after the return's hold can be its first answer.
+    const awaited = awaitedReturn;
     let response: Response;
     try {
       response = await original(input, init);
@@ -126,7 +144,12 @@ export function installPageFetchCounting(): void {
       throw error;
     }
     // How this request arrived, where the instance said so on its answer.
-    noteRequestVia(order, response.headers.get('X-Avibe-Via'));
+    const via = response.headers.get('X-Avibe-Via');
+    noteRequestVia(order, via);
+    if (awaited !== null && awaited === awaitedReturn && (via === 'direct' || via === 'other')) {
+      awaitedReturn = null;
+      notePageFirst(Date.now() - awaited.started, via, awaited.held);
+    }
     return countedUntilBodyEnds(response, done);
   };
 }

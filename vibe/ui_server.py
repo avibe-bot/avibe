@@ -1878,14 +1878,17 @@ def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
                 pass
         if client is None:
             client = "web"
+    page_fields = request.headers.getlist("x-avibe-page") if request.path.startswith("/api/") else None
     direct_path_use.counts.note(
         session_key,
         direct=direct,
         owner=owner,
         client=client,
-        page=(direct_path_use.page_sample(request.headers.getlist("x-avibe-page"))
-              if request.path.startswith("/api/") else None),
+        page=direct_path_use.page_sample(page_fields) if page_fields is not None else None,
     )
+    first = direct_path_use.page_first(page_fields) if page_fields is not None else None
+    if first is not None:
+        direct_path_use.log_page_first(first)
 
 
 def _resolved_remote_session_payload(config: V2Config) -> dict[str, Any] | None:

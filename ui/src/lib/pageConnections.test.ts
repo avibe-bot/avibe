@@ -117,6 +117,56 @@ describe('page connections', () => {
     stop();
   });
 
+  it('notes the first answer the instance makes to a request sent after a return\'s hold', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const pending: Array<(word: string | null) => void> = [];
+      window.fetch = vi.fn(() => new Promise<Response>((resolve) => {
+        pending.push((word) => resolve(
+          new Response(null, { status: 204, headers: word ? { 'X-Avibe-Via': word } : {} }),
+        ));
+      })) as typeof window.fetch;
+      const connections = await import('./pageConnections');
+      const report = await import('./pageReport');
+      connections.installPageFetchCounting();
+      const stop = report.setPageWhyReader(() => 'no_path');
+      expect(report.takePageReport()).toBe('no_path');
+
+      // Sent before the return: its answer is not the return's first.
+      const before = window.fetch('/api/inbox');
+      await vi.advanceTimersByTimeAsync(0);
+      // The return began at 10 000 and held its requests for 300 ms.
+      vi.setSystemTime(10_300);
+      connections.expectReturnAnswer(10_000, 300);
+      const unsaid = window.fetch('/assets/app.js');
+      const first = window.fetch('/api/session');
+      const second = window.fetch('/api/topic-list');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(4);
+
+      vi.setSystemTime(10_500);
+      pending[0]('other');
+      await before;
+      // An answer the instance did not make for this session says nothing.
+      pending[1](null);
+      await unsaid;
+      expect(report.takePageReport()).toBeNull();
+
+      vi.setSystemTime(10_742);
+      pending[2]('direct');
+      await first;
+      vi.setSystemTime(10_900);
+      pending[3]('other');
+      await second;
+      expect(report.takePageReport()).toBe('no_path;first=742;via=direct;held=300');
+      expect(report.takePageReport()).toBeNull();
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('forgets a socket when it closes', async () => {
     window.fetch = vi.fn(async () => new Response(null, { status: 204 })) as typeof window.fetch;
     const connections = await import('./pageConnections');
