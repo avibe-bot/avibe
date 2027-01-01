@@ -7,7 +7,7 @@ tests/fixtures/tunnel-token-renewal (only the captured placeholder is filled).
 """
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import http.client
 import http.server
@@ -16,6 +16,7 @@ import multiprocessing
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ import requests
 
 from config import paths
 from config.v2_config import V2Config
+from tests.process_reaper import Warden
 from tests.test_remote_system_credentials import paired  # noqa: F401
 from tests.test_system_secrets import custody  # noqa: F401
 from tests.test_system_secrets_migration import owner  # noqa: F401
@@ -51,10 +53,47 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+_check_alive = {}  # The fixture and its proof thread share the actual child handles.
+
+
 def get(slot, path):
+    def target():
+        record = remote._state_connector(slot) or {}
+        return record.get('pid'), record.get('metrics_url')
+
+    def listening(pid, url):
+        # The child's own socket, not four registered lines: zero lines is also evidence.
+        try:
+            sockets = psutil.Process(pid).net_connections(kind='tcp')
+        except psutil.NoSuchProcess:
+            return False
+        return any(c.status == psutil.CONN_LISTEN and url == f'http://{c.laddr.ip}:{c.laddr.port}' for c in sockets)
+
+    deadline = time.monotonic() + 5
     with requests.Session() as client:
         client.trust_env = False
-        return client.get(remote._state_connector(slot)['metrics_url'] + path, timeout=3)
+        while (remaining := deadline - time.monotonic()) > 0:
+            pid, url = target()
+            bound = pid is not None and listening(pid, url)
+            if target() != (pid, url):
+                continue
+            if pid is not None:
+                _check_alive[pid](deadline)
+            if not bound:
+                time.sleep(min(.02, remaining))
+                continue
+            try:
+                response = client.get(url + path, timeout=min(3, remaining), allow_redirects=False)
+            except requests.ConnectionError:
+                if target() == (pid, url):
+                    _check_alive[pid](deadline)
+                    raise
+            else:
+                if target() == (pid, url):
+                    return response
+            if path not in ('/digest', '/ready'):
+                pytest.fail(f'{slot} changed during {path}')  # Never replay a visit.
+    pytest.fail(f'{slot} connector pid={pid} at {url} did not listen within 5s')
 
 
 def wait_for(check):
@@ -66,10 +105,19 @@ def wait_for(check):
     pytest.fail('child did not reach the expected state')
 
 
-@pytest.fixture
-def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
+@pytest.fixture(scope='module')
+def connector_warden():
+    # A module-wide reap_processes would also reap multiprocessing's shared
+    # resource tracker in the two-UI test. Record just this fixture's children.
     if sys.platform == 'win32':
         pytest.skip('real POSIX connector children')
+    warden = Warden()
+    yield warden
+    warden.close()
+
+
+@pytest.fixture
+def home(tmp_path, owner, paired, monkeypatch, caplog, capfd, connector_warden):
     runtime.mark_service_instance_started()
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     monkeypatch.setattr(remote, '_report_runtime_status_async', lambda *a, **kw: None)
@@ -93,6 +141,43 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
     system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
         {item.key: getattr(cloud, item.field) for item in system.REMOTE_FIELDS})
     peer = _Peer(old=old, new=new, requests=[], responses=[], probes=0, visit='candidate', callback=None)
+
+    connectors, sinks = [], []
+    spawn, sink = runtime._spawn_owned_process, runtime._spawn_runtime_log_sink
+
+    def record(child):
+        if (created := runtime.process_create_time(child.pid)) is not None:
+            connector_warden.record(child.pid, created, founded_group=False)
+        return child
+
+    def start_sink(path):
+        child = record(sink(path))
+        sinks.append((path, child))
+        return child
+
+    def start_child(args, stdout_name, stderr_name, *a, **kw):
+        child = record(spawn(args, stdout_name, stderr_name, *a, **kw))
+        connectors.append(child)
+
+        def check_alive(deadline):
+            if child.poll() is None:
+                return
+            logs = [runtime._log_path(name) for name in (stdout_name, stderr_name)]
+            for path, writer in sinks:
+                if path in logs:
+                    with suppress(subprocess.TimeoutExpired):
+                        writer.wait(timeout=max(0, deadline - time.monotonic()))
+            output = [remote._read_text_tail(path, 1024) or '' for path in logs]
+            detail = f'stdout={output[0]!r} stderr={output[1]!r}'
+            for secret in [old, new, *(r['operation_id'] for r in peer.requests)]:
+                detail = detail.replace(secret, '<redacted>')
+            pytest.fail(f'connector pid={child.pid} exited with code {child.returncode}: {detail}', pytrace=False)
+
+        monkeypatch.setitem(_check_alive, child.pid, check_alive)
+        return child
+
+    monkeypatch.setattr(runtime, '_spawn_runtime_log_sink', start_sink)
+    monkeypatch.setattr(runtime, '_spawn_owned_process', start_child)
 
     class Peer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -149,10 +234,23 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
         peer.lines = tmp_path / (peer.active['metrics_url'].split(':')[-1] + '.lines')
         yield peer
     finally:
-        remote.stop_connector()
-        server.shutdown()
-        server.server_close()
-        thread.join(2)
+        try:
+            remote.stop_connector()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+            for child in connectors:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)
+            for _, writer in sinks:
+                try:
+                    writer.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.wait(timeout=2)
+            connector_warden.settle()
         captured = capfd.readouterr()
         artifacts = [p.read_bytes() for p in tmp_path.rglob('*') if p.is_file() and not p.is_symlink()]
         artifacts.extend(s.encode() for s in (caplog.text, captured.out, captured.err, json.dumps(remote.status())))
