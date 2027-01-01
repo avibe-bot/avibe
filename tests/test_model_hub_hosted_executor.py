@@ -1618,17 +1618,19 @@ def test_an_excerpt_is_the_answer_text_its_citation_belongs_to(text, markers, sn
 _PAGE = "\ue200cite\ue202turn1search0\ue201 [wordlim: 200] Published: last week; Crawled: today; Rust 1.101.0 is out.\n\nIt stabilizes   async closures. " + "More. " * 200
 
 
+@pytest.mark.parametrize("kept,tail", [("", "?utm_source=openai"), ("?day=20260122", "&utm_source=openai"), ("", "")])
 @pytest.mark.parametrize("marked,given,answered", [(True, True, True), (True, False, True), (False, True, True), (False, False, True), (False, True, False)])
-def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given, answered):
+def test_what_a_gpt_search_found_stays_whatever_the_provider_gives(marked, given, answered, kept, tail):
     """Seen: an answer without citation marks left one address and the status "completed", and GPT said it had found nothing."""
     from core.handlers.model_hub.hosted_executor import ResponsesReadout, responses_result
 
-    urls = [f"https://rust.example/{n}" for n in range(8)]
+    plain = [f"https://rust.example/{n}" for n in range(8)]
+    urls = [*plain[:6], f"{plain[6]}{kept}", plain[7]]
     text = "1. The newest stable version is 1.101.0."
     call = {"type": "web_search_call", "status": "completed", "action": {"type": "search", "sources": [{"type": "url", "url": url} for url in urls]}}
     if given:
         call["results"] = [{"type": "text_result", "url": url, "title": f"Page {n}", "snippet": _PAGE} for n, url in enumerate(urls)]
-    notes = [{"type": "url_citation", "url": urls[6], "title": "Page 6", "start_index": len(text) - 1, "end_index": len(text)}] if marked else []
+    notes = [{"type": "url_citation", "url": f"{urls[6]}{tail}", "title": "Page 6", "start_index": len(text) - 1, "end_index": len(text)}] if marked else []
     message = {"type": "message", "content": [{"type": "output_text", "text": text if answered else "", "annotations": notes}]}
     record = responses_result("web_search", ResponsesReadout(response={"status": "completed"}, items=[call, message]), lambda key, **_: key).record
     sources = record["sources"]

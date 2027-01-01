@@ -493,7 +493,7 @@ def _cited_sources(parts: list[Mapping[str, Any]], *, x_posts_only: bool) -> lis
             url = note["url"]
             if x_posts_only and not _is_x_post(url):
                 continue
-            source: dict[str, Any] = {"url": url}
+            source: dict[str, Any] = {"url": _without_openais_tail(url)}
             title = note.get("title")
             # xAI numbers its citations ("1", "2"); a number is not a title.
             if isinstance(title, str) and title.strip() and not title.strip().isdigit():
@@ -505,6 +505,12 @@ def _cited_sources(parts: list[Mapping[str, Any]], *, x_posts_only: bool) -> lis
                     source["snippet"] = snippet
             sources.append(source)
     return sources
+
+
+def _without_openais_tail(url: str) -> str:
+    """OpenAI marks the addresses it cites, and not the same ones in its sources: one page would stand there twice."""
+
+    return re.sub(r"([?&])utm_source=openai(&|(?=#)|$)", lambda found: found[1] if found[2] else "", url)
 
 
 def _valid_span(start: Any, end: Any, length: int) -> bool:
