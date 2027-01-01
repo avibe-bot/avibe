@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -103,9 +104,32 @@ class RestartableBrowserController:
             return (await client.get("/fixture/browser-health")).raise_for_status().json()
 
     def _client(self):
+        if sys.platform == "win32":
+            return httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(), base_url=f"http://127.0.0.1:{self.path.read_text()}", timeout=25,
+            )
         return httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=str(self.path)), base_url="http://controller", timeout=25,
         )
+
+
+def serve(app, path):
+    """On a Unix socket; on Windows, which has none in asyncio, on a loopback port whose number stands in the same file."""
+    options = {"access_log": False, "log_level": "error"}
+    if sys.platform != "win32":
+        uvicorn.run(app, uds=path, **options)
+        return
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            written = Path(f"{path}.new")
+            written.write_text(str(listener.getsockname()[1]))
+            written.replace(path)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        Server(uvicorn.Config(app, **options)).run(sockets=[listener])
 
 
 def child(path, session_id, test_root, claims):
@@ -245,7 +269,7 @@ def child(path, session_id, test_root, claims):
                              if connection.verified_hold_id is not None],
                 "notices": [row["text"] for row in messages if row["type"] == "notify"]}
 
-    uvicorn.run(app, uds=path, access_log=False, log_level="error")
+    serve(app, path)
 
 
 if __name__ == "__main__":

@@ -440,7 +440,7 @@ def create_app(
                     pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-                and arguments.get("action") in {"chat_stream", "voice_turn"}):
+                and arguments.get("action") in {"chat_stream", "voice_turn", "speech_stream"}):
             async def device_stream():
                 # One request owns all work. Backpressure is bounded and closing
                 # the response cancels the same host operation as ordinary IPC.

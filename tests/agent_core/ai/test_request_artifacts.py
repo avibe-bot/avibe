@@ -7,6 +7,7 @@ Successful requests never touch disk for capture. Outside a scope nothing is sta
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures.thread as pool
 import hashlib
 import json
 import os
@@ -172,8 +173,17 @@ async def test_wire_tree_released_before_stream_failure_keeps_exact_artifact(sto
         async def __aiter__(self):
             yield b": keep-alive\n\n"
             alive.extend(ref() is not None for ref in trees)
+            looked.set()
             raise httpx.ReadError("fixture disconnect")
 
+    # The worker thread that made the bytes has told its result and not yet had its next turn, as on a busy machine.
+    looked, run = threading.Event(), pool._WorkItem.run
+
+    def told_first(item, *args):
+        run(item, *args)
+        looked.wait(5)
+
+    monkeypatch.setattr(pool._WorkItem, "run", told_first)
     monkeypatch.setattr(module, "wire_request", tracked)
     sent, events = await _run(_direct_request(protocol), lambda _: httpx.Response(200, stream=BrokenStream()), store)
     assert alive == [False]

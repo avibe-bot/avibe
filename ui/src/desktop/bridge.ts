@@ -41,6 +41,9 @@ export type InstanceUpdateState = {
     /** An install only: the version the instance ran when the install was accepted. A version,
      *  validated like every other; null for other actions, and when the shell does not know it. */
     installed_from: string | null;
+    /** A failed install only: why, as the instance names it (`install_failure` of its `/api/upgrade`).
+     *  Absent when it did not say; a name this app has no words for reads as an unknown cause. */
+    install_failure?: string | null;
   };
   fetched_at: string | null;
 };

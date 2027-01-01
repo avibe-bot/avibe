@@ -1,12 +1,15 @@
 """The plugin sees only the narrow host proxy, never instance credentials."""
 from __future__ import annotations
 
+import base64
 import json
 
 from .sentence import is_complete_sentence
 
 
 OPEN_SECONDS = 5  # Shared managed open/acquisition admission limit.
+SPEECH_BLOCK_BYTES = 9600
+SPEECH_MAX_SAMPLES = 24000 * 30
 
 
 TARGET_HINT = "Run vibe device voicebox target --bot <enabled-bot-handle>, then vibe device voicebox doctor. The Bot must use Vibey and have a model."
@@ -25,7 +28,7 @@ HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_re
 VOICE_SERVICE_REASONS = {"voice_not_configured", "voice_quota_exhausted"}
 REASONS = VOICE_SERVICE_REASONS | {
     "voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-    "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted",
+    "invalid_speech", "speech_withheld", "audio_too_long", "invalid_device_id", "chat_failed", "chat_interrupted",
 }
 
 
@@ -58,7 +61,11 @@ class Host:
 
         options = {} if _admission_deadline is None else {"admission_deadline": _admission_deadline}
         async with device_voice_stream(action, arguments, **options) as (content_type, content):
-            if _emit is None:
+            if action == "speech_stream" and _emit is not None:
+                if content_type != "application/x-ndjson":
+                    raise ValueError("host_voice_unavailable")
+                response = await self._speech_result(content, _emit)
+            elif _emit is None:
                 data = bytearray()
                 async for chunk in content.iter_chunked(16384):
                     data.extend(chunk)
@@ -116,6 +123,49 @@ class Host:
                               payload.get("failure_detail"),
                               speech_notice=payload.get("error") if action in {"chat_stream", "voice_turn"} else None)
         return payload
+
+    async def _speech_result(self, content, on_pcm):
+        from core.control_requests import validate_result
+
+        terminal = None
+        seq = samples = total = 0
+        async for line in content:
+            if terminal is not None or not line.endswith(b"\n"):
+                raise ValueError("host_voice_unavailable")
+            total += len(line)
+            if total > 3_000_000:
+                raise ValueError("host_response_too_large")
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("host_voice_unavailable")
+            if event.get("event") == "result":
+                terminal = validate_result(event.get("result"))
+                continue
+            encoded = event.get("pcm_b64")
+            if (event.get("event") != "speech_pcm" or len(line) > SPEECH_BLOCK_BYTES * 4 // 3 + 512
+                    or type(event.get("seq")) is not int or event["seq"] != seq
+                    or type(event.get("at_ns")) is not int or not isinstance(encoded, str)
+                    or not 0 < len(encoded) <= SPEECH_BLOCK_BYTES * 4 // 3):
+                raise ValueError("host_voice_unavailable")
+            pcm = base64.b64decode(encoded, validate=True)
+            if not 0 < len(pcm) <= SPEECH_BLOCK_BYTES or len(pcm) % 2:
+                raise ValueError("host_voice_unavailable")
+            samples += len(pcm) // 2
+            if samples > SPEECH_MAX_SAMPLES:
+                raise ValueError("host_response_too_large")
+            await on_pcm(pcm)
+            seq += 1
+        if terminal is None:
+            raise ValueError("host_voice_unavailable")
+        payload = terminal.get("payload") or {}
+        if payload.get("ok"):
+            count = payload.get("total_samples")
+            if samples:
+                if type(count) is not int or count != samples or "audio" in payload:
+                    raise ValueError("host_voice_unavailable")
+            elif "total_samples" in payload or not isinstance(payload.get("audio"), str):
+                raise ValueError("host_voice_unavailable")
+        return terminal
 
     async def answer(self, conversation_id: str, request_id: str, text: str, *, emit=None) -> str:
         response = await self.call("chat_stream" if emit is not None else "chat", _emit=emit,

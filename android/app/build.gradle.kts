@@ -12,8 +12,8 @@ android {
         // Development build floor. Support is determined separately by the device matrix.
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         buildConfigField("boolean", "LOCAL_FIXTURE", "false")
         // Iroh supports the four Android ABIs below; JNA's legacy ABIs are not usable by it.
         ndk.abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))

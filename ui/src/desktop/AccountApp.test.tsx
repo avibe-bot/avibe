@@ -236,6 +236,14 @@ it('once the shell has stopped following an install that changed nothing, the re
   await waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'instance_update_install', target_version: '3.2.7' }));
 });
 
+it('tells why an update pressed for another computer failed, in the words that computer itself uses', async () => {
+  shown.instance = instanceReady({ request: { action: 'install', phase: 'failed', target: '3.2.7', error_code: 'install_failed', updated_at: '2026-11-20T07:03:17Z', following: false, installed_from: '3.2.5', install_failure: 'process_limit' } });
+  const { instance } = await openPopup();
+  expect(instance!.textContent).toContain('Too many programs are running to update');
+  expect(instance!.textContent).toContain("This computer limits how many programs can run at once, and the limit is reached, so the update can't start. Close some you don't need, such as browsers left in the background, then select “Update” again.");
+  expect(instance!.textContent).not.toContain(en.update.failure.install.title);
+});
+
 it("a refusal that leaves no receipt keeps this page's notice: the section has nothing to tell", async () => {
   // An older failed install is still the shell's last receipt; this click is refused before any new one.
   shown.instance = instanceReady({ request: { action: 'install', phase: 'failed', target: '3.2.7', error_code: 'install_failed', updated_at: '2026-11-20T07:03:17Z', following: false, installed_from: '3.2.5' } });

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastContext } from '../../context/ToastContext';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { takeSound } from '../../lib/oneSound';
-import { loadReadAloud, readAloud, stopAloud } from '../../lib/readAloud';
+import { aloudInSight, loadReadAloud, readAloud, stopAloud } from '../../lib/readAloud';
 import { claimVoiceCapture } from '../../lib/voiceRuntimeCore';
 import { closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
 import { VoiceConsentHost } from '../voice/VoiceConsent';
@@ -194,6 +194,33 @@ describe('the button comes into sight', () => {
     act(() => stopAloud());
     before = soon.length;
     expect(await look(1e9 + 30_002)).toBe(1);
+  });
+
+  it('but not while a press waits for its answer: that would take the open line from it', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(3e9);
+    let come!: () => void;
+    answer = async () => {
+      await new Promise<void>((resolve) => { come = resolve; });
+      return { status: 200, count: 1 };
+    };
+    render(<Chat />);
+    await press();
+    expect([soon, asked]).toEqual([['m'], [0]]);
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m']);
+    come();
+    await settle();
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m', 'other']);
+    // Nor does a stop before the answer leave it shut.
+    act(() => stopAloud());
+    await press();
+    expect(asked).toEqual([0, 0]);
+    act(() => stopAloud());
+    come();
+    await settle();
+    aloudInSight('s', 'other');
+    expect(soon).toEqual(['m', 'other', 'other']);
   });
 
   it('but not before he has allowed voice', async () => {
