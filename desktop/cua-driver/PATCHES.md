@@ -459,21 +459,28 @@ rows, and unsupported picker views keep the manual continuation. A script
 should activate the original window before opening the picker; the driver
 checks live system AX focus and WindowServer foreground ownership and never
 activates an unknown input target. It resolves the Go To chord in the current
-keyboard layout before posting the paired events. The opening directory need
+keyboard layout on the AppKit main queue, using a bounded read before posting
+the paired events. The picker must be in the supported list view. The opening directory need
 not contain a regular file; the exact single selection and enabled Open are
 proved at commit. Readable original observations keep their ordinary elements,
 screenshot and action admission, with separate passive picker evidence. The driver's
 successful result verifies the handoff and clearance. App-specific readback
 confirms receipt separately. An ambiguous `AXPress` is never repeated. After
 revoking a lost-reply lease, the Controller may check the same daemon's actual
-desktop mutex via its private, output-free settlement query; a cancelled
-waiter cannot release a still-running worker or its cleanup.
+desktop mutex via its private, output-free settlement query, even if the
+original driver session has retired. This does not revive the session; a
+cancelled waiter cannot release a still-running worker or its cleanup.
 
 The patch also fixes the shared #5844 clearance check to read the dictionary
 value of `kCGSessionOnConsoleKey` from `CGSession.h`. The macro expands to
 `kCGSSessionOnConsoleKey`, and the dictionary must explicitly identify the
 active console and a completed login. The native gate includes tests for
 missing, malformed, and locked session flags.
+
+For a non-GUI contract check against a local helper, run
+`node desktop/cua-driver/fixtures/select-file.mjs --settlement-only DRIVER SCRATCH_PARENT`.
+It exercises real daemon and proxy settlement for a retired session and verifies
+that ordinary calls, near matches and the older profile remain refused.
 
 For an already authorized isolated macOS GUI session, run
 `node desktop/cua-driver/fixtures/select-file.mjs --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT`.

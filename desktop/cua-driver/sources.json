@@ -43,7 +43,7 @@
         },
         {
           "file": "patches/0011-macos-select-file.patch",
-          "sha256": "6b61238469bc43015971fdc151cfdc046caa9b5755efad164f15ea12a39ef23f"
+          "sha256": "78ec12ad649a21cd40f6cfe0924c795c9ad4579fb4c66bfa94e3585f1ad994e7"
         }
       ],
       "patch_order": [

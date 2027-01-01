@@ -1,5 +1,6 @@
-// Real macOS file picker acceptance. Run only in an isolated, already
-// authorized GUI session. No permissions are requested and no apps are installed.
+// Real macOS file picker acceptance. The settlement-only check uses no GUI.
+// Run the GUI mode only in an isolated, already authorized session. Neither
+// mode requests permissions or installs apps.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -9,13 +10,17 @@ import { createInterface } from 'node:readline';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const [, , mode, nativePath, browserPath, scratchParent, fileParent] = process.argv;
-assert(mode === '--isolated-gui' && nativePath && browserPath && scratchParent && fileParent,
-  'Usage: node select-file.mjs --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT');
+const [, , mode, nativePath, third, fourth, fifth] = process.argv;
+const settlementOnly = mode === '--settlement-only';
+assert(nativePath && ((settlementOnly && third && !fourth) ||
+    (mode === '--isolated-gui' && third && fourth && fifth)),
+  'Usage: node select-file.mjs --settlement-only DRIVER SCRATCH_PARENT or --isolated-gui DRIVER CHROME_FOR_TESTING SCRATCH_PARENT FILE_PARENT');
 const driver = await realpath(nativePath);
-const browser = await realpath(browserPath);
-assert(browser.endsWith('/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
+const browser = settlementOnly ? null : await realpath(third);
+if (browser) assert(browser.endsWith('/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
   'Use the Chrome for Testing executable');
+const scratchParent = settlementOnly ? third : fourth;
+const fileParent = fifth;
 const profilePolicy = fileURLToPath(new URL('../file-picker/policy.yaml', import.meta.url));
 const scratch = await mkdtemp(join(await realpath(scratchParent), 'picker-fixture-'));
 const roots = [scratch];
@@ -104,8 +109,60 @@ async function fixturePage(chrome, profile, expectedUrl) {
   return { rpc, close: () => ws.close() };
 }
 
+function isolatedEnv(home, tmp, policy) {
+  return { PATH: process.env.PATH, LANG: 'en_US.UTF-8', HOME: home, AVIBE_HOME: home,
+    TMPDIR: tmp, CUA_DRIVER_RS_HOME: home, CUA_DRIVER_EMBEDDED: '1',
+    CUA_DRIVER_EMBEDDED_HOST_PID: String(process.pid), CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
+    CUA_DRIVER_RS_UPDATE_CHECK: '0', CUA_DRIVER_MANAGED_POLICY_FILE: policy,
+    AVIBE_MAC_DESKTOP_CONTROL_POLICY: join(home, 'desktop-control-policy.json') };
+}
+
+// Exercise the actual daemon tombstone, SDK adapter and MCP proxy without
+// activating any app or addressing any existing window. The check must not
+// revive the retired session, and the older profile must not gain the bypass.
+async function retiredSessionChecks() {
+  for (const [policy, managed] of [[profilePolicy, true],
+    [fileURLToPath(new URL('../desktop-control/policy.yaml', import.meta.url)), false]]) {
+    const home = await mkdtemp(join(scratch, 'profile-'));
+    const short = await mkdtemp('/private/tmp/avfp-');
+    roots.push(short);
+    const rpc = await driverProxy(join(short, 'driver.sock'), isolatedEnv(home, short, policy));
+    const tools = (await rpc.call('tools/list')).tools;
+    assert.equal(tools.some((tool) => tool.name === 'select_file'), managed);
+    const session = 'retired-picker-fixture';
+    const call = (name, fields) => rpc.call('tools/call', {name, arguments: {session, ...fields}});
+    const target = {pid: 2147483647, window_id: 4294967295};
+    const query = { ...target, include_accessibility_tree: false, include_screenshot: false,
+      query: 'avibe:file-picker-settlement:v1' };
+    const ended = await call('end_session', {});
+    assert.notEqual(ended.isError, true);
+    const expectsEnded = async (name, args) => {
+      const result = await call(name, args);
+      assert.equal(result.isError, true);
+      assert(result.content.some((item) => item.type === 'text' && item.text.includes('session has ended')),
+        'The retired session should keep refusing ordinary calls');
+    };
+    await expectsEnded('get_window_state', target);
+    if (managed) {
+      const checked = await call('get_window_state', query);
+      assert.notEqual(checked.isError, true);
+      assert.deepEqual(checked.structuredContent, {file_selection_check: 'idle'});
+    } else {
+      await expectsEnded('get_window_state', query);
+    }
+    for (const nearMatch of [{...query, query: `${query.query}:extra`},
+      {...query, include_accessibility_tree: true}, {...query, include_screenshot: true},
+      {...query, timeout_ms: 100}]) {
+      await expectsEnded('get_window_state', nearMatch);
+    }
+    await expectsEnded('get_session', {});
+    await expectsEnded('get_window_state', target);
+    console.log(`Retired-session check: ${managed ? 'managed exact query settles' : 'old profile refuses'}; ordinary calls remain retired.`);
+  }
+}
+
 let page;
-try {
+async function guiFixture() {
   const root = await mkdtemp(join(await realpath(fileParent), 'avibe-picker-fixture-'));
   roots.push(root);
   const short = await mkdtemp('/private/tmp/avfp-');
@@ -126,12 +183,7 @@ try {
   const profile = join(scratch, 'chrome-profile');
   await mkdir(join(profile, 'Default'), { recursive: true, mode: 0o700 });
   await writeFile(join(profile, 'Default/Preferences'), JSON.stringify({ selectfile: { last_directory: initial } }));
-  const env = { PATH: process.env.PATH, LANG: 'en_US.UTF-8', HOME: scratch, AVIBE_HOME: scratch,
-    TMPDIR: short, CUA_DRIVER_RS_HOME: scratch, CUA_DRIVER_EMBEDDED: '1',
-    CUA_DRIVER_EMBEDDED_HOST_PID: String(process.pid), CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
-    CUA_DRIVER_RS_UPDATE_CHECK: '0', CUA_DRIVER_MANAGED_POLICY_FILE: profilePolicy,
-    AVIBE_MAC_DESKTOP_CONTROL_POLICY: join(scratch, 'desktop-control-policy.json') };
-  const rpc = await driverProxy(join(short, 'driver.sock'), env);
+  const rpc = await driverProxy(join(short, 'driver.sock'), isolatedEnv(scratch, short, profilePolicy));
   const inventory = await rpc.call('tools/list');
   assert(inventory.tools.some((tool) => tool.name === 'select_file'), 'Managed file picker tool is missing');
   const session = 'avibe-isolated-picker-fixture';
@@ -227,6 +279,11 @@ try {
   assert(retired, 'An original Open picker window still appears in the inventory');
   assert(original && !original.observation_only && !original.blocked_by_dialog, 'Original observation remained blocked');
   console.log('Managed wire accepted one non-ASCII file after fresh proof; the HTML input confirmed it. Missing lease, mismatched lease, and stale picker refused before input.');
+}
+
+try {
+  if (settlementOnly) await retiredSessionChecks();
+  else await guiFixture();
 } finally {
   await page?.rpc.call('Browser.close').catch(() => {});
   page?.close();

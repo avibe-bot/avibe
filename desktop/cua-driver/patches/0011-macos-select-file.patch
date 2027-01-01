@@ -211,6 +211,82 @@ index 401a09b..f99b8e2 100644
      proxy_tool_result_response(
          id,
          daemon_response_to_tool_result(&name, resp, output_schema.as_ref()),
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/sdk_adapter.rs b/libs/cua-driver/rust/crates/cua-driver/src/sdk_adapter.rs
+index e5f3605..def0ba2 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/sdk_adapter.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/sdk_adapter.rs
+@@ -164,6 +164,12 @@ impl SdkAdapter {
+                 })
+     }
+
++    /// This managed check is stateless even if its original session ended.
++    pub fn is_file_selection_check(&self, name: &str, arguments: &Value) -> bool {
++        self.is_known_tool("select_file")
++            && cua_driver_core::tool::is_file_selection_check(name, arguments)
++    }
++
+     pub fn describe(&self, name: &str) -> Option<Value> {
+         self.tools_list
+             .get("tools")?
+@@ -199,13 +205,19 @@ impl SdkAdapter {
+         // its early guard sees. Explicit sessions use their public label;
+         // unnamed sessions use the transport-minted lifecycle id. Tracking
+         // both shapes lets an explicit start_session revive either episode.
+-        let mirror_session = public_session.clone().or_else(|| {
+-            arguments
+-                .get("_session_id")
+-                .and_then(Value::as_str)
+-                .filter(|session| !session.is_empty() && *session != "default")
+-                .map(str::to_owned)
+-        });
++        // The private settlement query may deliberately name a retired
++        // session. It must neither create a mirror scope nor revive it.
++        let mirror_session = if self.is_file_selection_check(name, &arguments) {
++            None
++        } else {
++            public_session.or_else(|| {
++                arguments
++                    .get("_session_id")
++                    .and_then(Value::as_str)
++                    .filter(|session| !session.is_empty() && *session != "default")
++                    .map(str::to_owned)
++            })
++        };
+         let ending_session = (name == "end_session")
+             .then_some(mirror_session.as_deref())
+             .flatten();
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/serve.rs b/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
+index 3525ac8..106edb4 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/serve.rs
+@@ -450,8 +450,15 @@ async fn invoke_daemon_tool(
+         .args
+         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
+-    let effective_session =
+-        cua_driver_core::tool_args::apply_session_identity(&mut args, req.session_id.as_deref());
++    // Settlement observes the process-wide worker reservation, not the old
++    // session. The lost proxy may already have retired that session; do not
++    // revive it or inject lifecycle identity for this exact managed check.
++    let file_selection_check = sdk.is_file_selection_check(&tool_name, &args);
++    let effective_session = if file_selection_check {
++        None
++    } else {
++        cua_driver_core::tool_args::apply_session_identity(&mut args, req.session_id.as_deref())
++    };
+     let operation = cua_driver_core::server::tool_operation(&tool_name, Some(&args));
+     let observation = observation_transport.map(|transport| {
+         (
+@@ -502,7 +509,8 @@ async fn invoke_daemon_tool(
+
+     inject_browser_approvals(&tool_name, &mut args, req.session_id.as_deref());
+
+-    let session_context = observation_transport.and_then(|transport| {
++    let session_context = observation_transport.filter(|_| !file_selection_check);
++    let session_context = session_context.and_then(|transport| {
+         let transport = match transport {
+             crate::telemetry::Transport::McpStdio => {
+                 cua_driver_core::session::SessionTransport::McpStdio
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
 index 2898d55..02e18fd 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
@@ -316,10 +392,10 @@ index 2898d55..02e18fd 100644
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
 new file mode 100644
-index 0000000..15cb143
+index 0000000..0a7e957
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/file_picker.rs
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,720 @@
 +//! Private managed operation for one positively attributed macOS file picker.
 +
 +use super::file_picker_ax::{self as ax, Picker};
@@ -562,7 +638,7 @@ index 0000000..15cb143
 +            && ax::trusted_console(request.pid, request.window_id, request.picker.space_id)
 +            && request.lease(path).is_some_and(|active| active == lease)
 +    };
-+    let Some(g_key) = go_to_key() else {
++    let Some(g_key) = go_to_key(deadline) else {
 +        return rejected("select_file_keyboard_layout_unsupported");
 +    };
 +    if !send_keys(
@@ -576,7 +652,7 @@ index 0000000..15cb143
 +            request
 +                .matched(deadline)
 +                .is_some_and(|panel| panel.open_focus(deadline))
-+                && go_to_key() == Some(g_key)
++                && go_to_key(deadline) == Some(g_key)
 +                && current_lease()
 +        },
 +    ) {
@@ -765,7 +841,61 @@ index 0000000..15cb143
 +    ) -> i32;
 +}
 +
-+fn go_to_key() -> Option<u16> {
++// TextInputSources.h requires UI applications to call TIS on the main
++// thread. Only this read is queued; the action worker still owns the desktop
++// reservation and receives no usable key if the bounded request expires.
++const LAYOUT_READ_BUDGET: Duration = Duration::from_millis(250);
++
++struct LayoutRequest {
++    deadline: Instant,
++    reply: std::sync::mpsc::SyncSender<Option<u16>>,
++}
++
++#[link(name = "System", kind = "framework")]
++extern "C" {
++    static _dispatch_main_q: u8;
++    fn dispatch_async_f(
++        queue: *const libc::c_void,
++        context: *mut libc::c_void,
++        work: unsafe extern "C" fn(*mut libc::c_void),
++    );
++}
++
++unsafe extern "C" fn read_layout_on_main(context: *mut libc::c_void) {
++    let request = unsafe { Box::from_raw(context.cast::<LayoutRequest>()) };
++    if Instant::now() >= request.deadline {
++        return;
++    }
++    let key = objc2_foundation::MainThreadMarker::new().and_then(translate_go_to_key);
++    let _ = request.reply.send(key);
++}
++
++fn go_to_key(deadline: Instant) -> Option<u16> {
++    let deadline = deadline.min(Instant::now() + LAYOUT_READ_BUDGET);
++    if Instant::now() >= deadline {
++        return None;
++    }
++    let key = if let Some(main) = objc2_foundation::MainThreadMarker::new() {
++        translate_go_to_key(main)
++    } else {
++        let (reply, result) = std::sync::mpsc::sync_channel(1);
++        let request = Box::new(LayoutRequest { deadline, reply });
++        unsafe {
++            dispatch_async_f(
++                &raw const _dispatch_main_q as *const libc::c_void,
++                Box::into_raw(request).cast(),
++                read_layout_on_main,
++            );
++        }
++        result
++            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
++            .ok()
++            .flatten()
++    };
++    (Instant::now() < deadline).then_some(key).flatten()
++}
++
++fn translate_go_to_key(_main: objc2_foundation::MainThreadMarker) -> Option<u16> {
 +    use core_foundation::{
 +        base::{CFType, TCFType},
 +        data::CFData,
@@ -887,6 +1017,11 @@ index 0000000..15cb143
 +            "pid":123,"window_id":456,"path":"/fixture/陶陶.txt", "policy_revision":"fixture-revision",
 +            "picker":{"sheet_id":457,"host_pid":789,"host_window_id":458,"space_id":1},
 +            "file_identity":{"device":"1234","inode":"5678"}})
++    }
++
++    #[test]
++    fn expired_layout_lookup_refuses_before_queueing_any_read() {
++        assert_eq!(go_to_key(Instant::now()), None);
 +    }
 +
 +    #[test]
