@@ -1869,7 +1869,7 @@ def _window_handle_server(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", sorted(_WINDOW_HANDLE_TOOLS))
+@pytest.mark.parametrize("tool", sorted(_WINDOW_HANDLE_TOOLS - {"select_file"}))
 async def test_window_handle_calls_never_scan_applications(
     tmp_path: Path,
     tool: str,

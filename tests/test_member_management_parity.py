@@ -1849,3 +1849,33 @@ def test_recovery_keeps_valid_legacy_guild_admission_policy(management_http):
     })
     assert response.status_code == 200, response.get_json()
     assert json.loads(config_path.read_text()) == payload
+
+
+@pytest.mark.parametrize("role,source,csrf,expected", [
+    ("owner", "owner", True, 200),
+    ("owner", "owner", False, 403),
+    ("owner", "organization_group", True, 403),
+    ("member", "organization_group", True, 403),
+])
+def test_file_selection_folders_require_owner_and_csrf(management_http, monkeypatch, role, source, csrf, expected):
+    monkeypatch.setattr("core.computer_file_selection.file_selection_supported", lambda: True)
+    writes = []
+
+    def save(payload, *, user_context, computer_file_folders_choice):
+        assert user_context.can_change_desktop_control and computer_file_folders_choice is True
+        folders = payload["runtime"]["computer_use_file_folders"]
+        writes.append(folders)
+        config = V2Config.load()
+        config.runtime.computer_use_file_folders = folders
+        return config
+
+    monkeypatch.setattr(api, "save_config", save)
+    request = management_http(role, access_source=source)
+    route = "/api/settings/computer-use/file-folders"
+    status = request("GET", route)
+    assert status.status_code == (200 if source == "owner" else 403)
+    if expected == 200:
+        assert request("PUT", route, payload={"folders": ["relative"]}, csrf=csrf).status_code == 400
+    response = request("PUT", route, payload={"folders": []}, csrf=csrf)
+    assert response.status_code == expected
+    assert writes == ([[]] if expected == 200 else [])

@@ -102,6 +102,21 @@ Window tools must not switch targets or delivery modes to interact with a
 reported blocker. Leave permission prompts, credential and password fields,
 and Vault approvals to the person at the Mac in every mode.
 
+If `blocked_by_dialog.selectable_file_picker` is true, the compatible macOS
+selection tool can open one regular file from an allowed folder. Use the
+original window handle with `win.selectFile(absolutePath, {readBack})`. The
+optional `readBack` callback receives a fresh original-window observation and
+can return `"ready"`, `"denied"`, or `"unknown"`. Without verified readback the
+result is `handoff_unverified`. Check the app before trying again. Selecting a
+file can start a draft upload immediately. Leave sign-in and final publication
+to the user.
+
+The CLI reports the picker handoff with no application readback:
+
+```sh
+vibe computer select-file --arg pid=123 --arg window_id=456 --arg path=/absolute/path/to/Downloads/clip.mp4
+```
+
 An observation with `observation_only: true` has no action tokens or screenshot
 capture binding. The legacy `app_dialog_unresolved` code alone means the window
 is visible but its accessibility surface cannot be resolved. Ask the person at

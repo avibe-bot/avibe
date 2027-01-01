@@ -11,6 +11,7 @@ const noFullDesktop = { supported: false, available: false, enabled: false, reas
 const status = (value: Record<string, unknown>) => settingsFixtures({
   '/api/desktop/computer-use/status': value,
   '/api/settings/computer-use/full-desktop': noFullDesktop,
+  '/api/settings/computer-use/file-folders': { supported: true, folders: ['Downloads', 'Movies'] },
 });
 /** A Windows host seen from its own desktop app, whose shell turns Computer Use on (and off). */
 const windowsShell = (value: Record<string, unknown>, actions: 'on' | 'on-off' = 'on-off') => settingsFixtures(
@@ -37,6 +38,16 @@ const windowsDesktop = (
 const ready = { enabled: true, status: 'ready', reason: null };
 
 const designFrames = frames([
+  {
+    name: 'file-folders',
+    title: '设置 · 电脑操作 · 允许选择文件的文件夹',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: status({ supported: true, host_platform: 'macos', status: 'ready', reason: null }),
+    render: page,
+  },
   {
     name: 'ready',
     title: '设置 · 电脑操作 · 已就绪',

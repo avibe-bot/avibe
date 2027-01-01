@@ -23,6 +23,7 @@ import {
 import { computerUseStatusCopy, type ComputerUseCopyKey } from '../workbench/computerUseStatusCopy';
 import { SettingsPageShell } from './SettingsPageShell';
 import { DesktopControlSettingRow } from './DesktopControlSettingRow';
+import { ComputerUseFileFolders } from './ComputerUseFileFolders';
 import { SettingsPanel } from './SettingsPrimitives';
 import { useWindowsComputerUseSwitch } from './WindowsComputerUseSwitch';
 
@@ -439,6 +440,10 @@ export const SettingsComputerUsePage: FC = () => {
           settings/computer-use/windows-desktop-control-phone */}
       {(read?.host === 'macos' || read?.host === 'windows') && capabilities.is_instance_owner && !provisional && (
         <DesktopControlSettingRow refreshKey={desktopControlRefreshKey} />
+      )}
+      {/* ui/design: settings/computer-use/file-folders */}
+      {read?.host === 'macos' && capabilities.is_instance_owner && !provisional && (
+        <ComputerUseFileFolders />
       )}
     </SettingsPageShell>
   );

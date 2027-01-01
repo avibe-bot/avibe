@@ -21,7 +21,9 @@ const apiFetch = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, values?: { name?: string }) => (
+    key === 'settings.computerUse.fileFolders.removeName' ? `${key} ${values?.name}` : key
+  ) }),
 }));
 
 const statusResponse = (body: Record<string, unknown>) => ({ ok: true, json: async () => body });
@@ -1164,5 +1166,43 @@ describe('SettingsComputerUsePage on a Windows host', () => {
     expect(en.settings.computerUse.windows.stop).toContain('apps you opened stay open');
     expect(zh.workbench.home.computerUse.readyDetail).toBe('Agent 现在可以查看并操作这台电脑上的应用。');
     expect(en.workbench.home.computerUse.readyDetail).toBe('Agents can now see and operate apps on this computer.');
+  });
+});
+
+describe('Computer Use file selection folders', () => {
+  it('lets a Mac owner add and remove custom folders with full desktop control off', async () => {
+    const route = '/api/settings/computer-use/file-folders';
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === route) return statusResponse({
+        supported: true, folders: init?.body ? JSON.parse(String(init.body)).folders : ['Downloads', 'Movies'],
+      });
+      if (path === '/api/settings/computer-use/full-desktop') {
+        return statusResponse({ supported: true, available: true, enabled: false });
+      }
+      return statusResponse({ supported: true, host_platform: 'macos', status: 'ready' });
+    });
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const path = await screen.findByRole('textbox', { name: 'settings.computerUse.fileFolders.path' });
+    const custom = '/Users/owner/Video Projects';
+    fireEvent.change(path, { target: { value: custom } });
+    fireEvent.click(screen.getByRole('button', { name: 'settings.computerUse.fileFolders.add' }));
+    fireEvent.click(await screen.findByRole('button', { name: `settings.computerUse.fileFolders.removeName ${custom}` }));
+    await waitFor(() => expect(screen.queryByText(custom)).toBeNull());
+    for (const preset of ['downloads', 'movies']) {
+      const label = `settings.computerUse.fileFolders.${preset}`;
+      fireEvent.click(screen.getByRole('button', { name: `settings.computerUse.fileFolders.removeName ${label}` }));
+      await waitFor(() => expect(screen.queryByText(label)).toBeNull());
+    }
+    expect(apiFetch).toHaveBeenCalledWith(route, expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ folders: ['Downloads', 'Movies', custom] }),
+    }));
+    expect(apiFetch).toHaveBeenCalledWith(route, expect.objectContaining({ method: 'PUT', body: '{"folders":[]}' }));
+    expect(screen.getByRole('switch', { name: 'settings.computerUse.desktopControl.title' }).getAttribute('aria-checked')).toBe('false');
   });
 });

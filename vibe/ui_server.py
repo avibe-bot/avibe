@@ -6495,6 +6495,44 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+_COMPUTER_FILE_FOLDERS_SETTING = "/api/settings/computer-use/file-folders"
+
+
+@app.get(_COMPUTER_FILE_FOLDERS_SETTING, include_in_schema=False)
+@app.put(_COMPUTER_FILE_FOLDERS_SETTING, include_in_schema=False)
+async def computer_file_folders_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+        from config.v2_config import valid_computer_use_file_folders
+        from core.computer_file_selection import FileSelectionFolderError, file_selection_supported
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.can_change_desktop_control:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        if not file_selection_supported():
+            return jsonify({"supported": False})
+        try:
+            if request.method == "GET":
+                config = await asyncio.to_thread(V2Config.load, recover=False)
+            else:
+                body = request.json
+                if not isinstance(body, dict) or set(body) != {"folders"} or not valid_computer_use_file_folders(body["folders"]):
+                    return jsonify({"ok": False, "code": "invalid_payload"}), 400
+                config = await asyncio.to_thread(
+                    api.save_config,
+                    {"runtime": {"computer_use_file_folders": body["folders"]}},
+                    user_context=authority,
+                    computer_file_folders_choice=True,
+                )
+        except FileSelectionFolderError:
+            return jsonify({"ok": False, "code": "file_folder_denied"}), 400
+        except (ValueError, OSError):
+            return jsonify({"ok": False, "code": "file_folders_unavailable"}), 409
+        return jsonify({"supported": True, "folders": config.runtime.computer_use_file_folders})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 def _browser_extension_repair_response():
     response = jsonify({"ok": False, "code": "browser_channel_config_recovery_required"})
     response.headers["Cache-Control"] = "no-store"

@@ -26,6 +26,7 @@ COMPUTER_SHARED_TOOLS: dict[tuple[str, ...], str] = {
     ("scroll",): "scroll",
     ("drag",): "drag",
     ("set-value",): "set_value",
+    ("select-file",): "select_file",
     ("clipboard", "read"): "clipboard_read",
     ("clipboard", "write"): "clipboard_write",
     ("launch",): "launch_app",
@@ -54,6 +55,13 @@ def session_cli_arguments_allowed(tool: str, arguments: Mapping[str, Any]) -> bo
     setting, so it is never counted against the public field list.
     """
 
+    if tool == "select_file":
+        return (
+            set(arguments) - {"session"} == {"pid", "window_id", "path"}
+            and type(arguments["pid"]) is int and 0 < arguments["pid"] < 2**31
+            and type(arguments["window_id"]) is int and 0 < arguments["window_id"] < 2**32
+            and isinstance(arguments["path"], str)
+        )
     fields = _SESSION_CLI_FIELDS.get(tool)
     if fields is None:
         return True
@@ -79,6 +87,7 @@ SCREENSHOT_TOOLS = frozenset({"get_window_state", "zoom", "get_avibe_desktop_sta
 COMPUTER_JS_CONNECTION_LEASE_SECONDS = 3600.0
 COMPUTER_JS_CLIENT_MARGIN_SECONDS = 60.0
 DIALOG_WAIT_TOOL = "wait_for_dialog"
+FILE_SELECTION_READBACK_TOOL = "select_file_readback"
 
 
 def dialog_identity(evidence: Mapping[str, Any]) -> tuple[int, int, int | None] | None:
@@ -247,6 +256,13 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "computer_use_error": "computer.cli.error.genericDriverError",
     "controller_timeout": "computer.cli.error.scriptOperationTimedOut",
     "controller_unavailable": "computer.cli.error.scriptControllerUnavailable",
+    "file_selection_unavailable": "computer.cli.error.fileSelectionUnavailable",
+    "file_picker_unavailable": "computer.cli.error.filePickerUnavailable",
+    "file_policy_unavailable": "computer.cli.error.filePolicyUnavailable",
+    "file_path_denied": "computer.cli.error.filePathDenied",
+    "file_selection_interrupted": "computer.cli.error.fileSelectionInterrupted",
+    "file_selection_audit_unavailable": "computer.cli.error.fileSelectionAuditUnavailable",
+    "file_selection_outcome_unknown": "computer.cli.error.fileSelectionOutcomeUnknown",
     "desktop_audit_unavailable": "computer.cli.error.desktopAuditUnavailable",
     # Keep the released wire alias aligned with the JavaScript SDK.
     "desktop_busy": "computer.cli.error.targetBusy",
