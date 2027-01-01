@@ -1,6 +1,6 @@
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import { desktopVoiceBridge, desktopVoiceStop } from './desktopVoiceCapture';
-import { holdPageRequests, holdPageWrites, pageCanHoldWrites } from './pageConnections';
+import { expectReturnAnswer, holdPageRequests, holdPageWrites, pageCanHoldWrites } from './pageConnections';
 import { notePageHold } from './pageReport';
 
 export type NativePlatform = 'ios' | 'android';
@@ -1563,8 +1563,11 @@ function holdRequestsForReturn(answered: Promise<unknown>, gateSockets = false):
     ended = true;
     window.clearTimeout(timer);
     // Noted before the requests are let go: the session read among them
-    // carries it (lib/apiFetch).
-    notePageHold(Date.now() - started);
+    // carries it (lib/apiFetch), and the first answer to one of them is the
+    // return's first answer.
+    const held = Date.now() - started;
+    notePageHold(held);
+    expectReturnAnswer(started, held);
     release();
   };
   const timer = window.setTimeout(end, DIRECT_RETURN_HOLD_MS);

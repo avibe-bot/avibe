@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from core.dependency_network import DependencyNetworkError, fetch_bytes
+from core.dependency_network import PROBE_RETRY_POLICY, DependencyNetworkError, fetch_bytes
 from core.model_hub_engine_channel import (
     CHANNEL_INDEX_URL,
     HOLD_BELOW_FLOOR,
@@ -67,7 +67,7 @@ from vibe.model_hub_runtime.installer import EngineRuntimeManager
 logger = logging.getLogger(__name__)
 
 SHIPPED_TRUST_ROOTS_PATH = Path(__file__).with_name("engine_channel_roots.json")
-_FETCH_TIMEOUT_SECONDS = 15.0
+_FETCH_TIMEOUT_SECONDS = 8.0  # Twice. The next look comes in a few minutes.
 
 
 def shipped_trust_roots() -> TrustRoots:
@@ -130,7 +130,9 @@ def fetch_channel_index(*, retry_log_level: int = logging.WARNING) -> bytes:
         CHANNEL_INDEX_URL,
         headers={"User-Agent": "avibe-model-hub-engine-channel", "Accept": "application/json"},
     )
-    return fetch_bytes(request, timeout=_FETCH_TIMEOUT_SECONDS, opener=_open_index, retry_log_level=retry_log_level)
+    return fetch_bytes(
+        request, timeout=_FETCH_TIMEOUT_SECONDS, policy=PROBE_RETRY_POLICY, opener=_open_index, retry_log_level=retry_log_level,
+    )
 
 
 @dataclass(frozen=True)

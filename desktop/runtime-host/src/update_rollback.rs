@@ -171,6 +171,13 @@ pub enum SwapOutcome {
     HandedOff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupCheckOutcome {
+    Valid(DatabaseRevisionCheck),
+    Invalid,
+    CouldNotCheck,
+}
+
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn has_uncollected_launch(&self) -> bool;
@@ -179,7 +186,7 @@ pub trait RollbackOps {
         backup_path: &Path,
         expected_version: &str,
         expected_bundle_runtime_id: Option<&str>,
-    ) -> Option<DatabaseRevisionCheck>;
+    ) -> BackupCheckOutcome;
     fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
     fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()>;
     fn swap_and_launch_old(
@@ -204,6 +211,7 @@ pub enum RollbackDecision {
     RefusedOccupied,
     RefusedStopFailed,
     RefusedBackupInvalid,
+    RefusedBackupCouldNotCheck,
     RefusedDatabaseIncompatible,
     RefusedDatabaseUnverifiable,
     FailedStateWrite,
@@ -259,13 +267,14 @@ pub fn run_rollback_if_eligible(
     };
     let verify_old_bundle_and_db =
         || match ops.check_old_bundle_and_db(backup, &rec.from_version, rec.from_bundle_runtime_id.as_deref()) {
-            None => Some(D::RefusedBackupInvalid),
-            Some(Db::Compatible) => None,
-            Some(Db::Ahead) => {
+            BackupCheckOutcome::Invalid => Some(D::RefusedBackupInvalid),
+            BackupCheckOutcome::CouldNotCheck => Some(D::RefusedBackupCouldNotCheck),
+            BackupCheckOutcome::Valid(Db::Compatible) => None,
+            BackupCheckOutcome::Valid(Db::Ahead) => {
                 let _ = store.write(&rec.transition(S::RefusedDatabaseIncompatible));
                 Some(D::RefusedDatabaseIncompatible)
             }
-            Some(Db::Unavailable) => Some(D::RefusedDatabaseUnverifiable),
+            BackupCheckOutcome::Valid(Db::Unavailable) => Some(D::RefusedDatabaseUnverifiable),
         };
     if let Some(refused) = verify_old_bundle_and_db() {
         return refused;
@@ -421,8 +430,8 @@ mod tests {
         exiting_after_recheck: bool,
         uncollected_launch: bool,
         stop_outcome: RollbackStopOutcome,
-        bundle_check: Option<DatabaseRevisionCheck>,
-        bundle_check_after_stop: Option<Option<DatabaseRevisionCheck>>,
+        bundle_check: BackupCheckOutcome,
+        bundle_check_after_stop: Option<BackupCheckOutcome>,
         skip_result: Result<(), io::ErrorKind>,
         swap_result: Result<SwapOutcome, String>,
         concurrent_overwrite: Option<(UpdateRollbackStore, UpdateRollbackRecord)>,
@@ -436,7 +445,7 @@ mod tests {
                 exiting_after_recheck: false,
                 uncollected_launch: false,
                 stop_outcome: RollbackStopOutcome::Clear,
-                bundle_check: Some(DatabaseRevisionCheck::Compatible),
+                bundle_check: BackupCheckOutcome::Valid(DatabaseRevisionCheck::Compatible),
                 bundle_check_after_stop: None,
                 skip_result: Ok(()),
                 swap_result: Ok(SwapOutcome::Swapped),
@@ -462,7 +471,7 @@ mod tests {
             _backup_path: &Path,
             expected_version: &str,
             _expected_bundle_runtime_id: Option<&str>,
-        ) -> Option<DatabaseRevisionCheck> {
+        ) -> BackupCheckOutcome {
             let checks_so_far = self.events.borrow().iter().filter(|e| e.starts_with("check:")).count();
             self.events.borrow_mut().push(format!("check:{expected_version}"));
             if checks_so_far > 0 {
@@ -644,7 +653,7 @@ mod tests {
 
         // Refused backup check NEVER calls stop_new_runtime!
         let bad_backup = FakeRollbackOps {
-            bundle_check: None,
+            bundle_check: BackupCheckOutcome::Invalid,
             ..Default::default()
         };
         assert_eq!(
@@ -659,6 +668,24 @@ mod tests {
             RollbackDecision::RefusedBackupInvalid
         );
         assert_eq!(*bad_backup.events.borrow(), vec!["check:3.2.15"]);
+
+        // An uncheckable backup signature reports CouldNotCheck, not Invalid, and never stops the new runtime.
+        let uncheckable_backup = FakeRollbackOps {
+            bundle_check: BackupCheckOutcome::CouldNotCheck,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::ReadyTimeout),
+                Some(&app_parent),
+                &uncheckable_backup,
+            ),
+            RollbackDecision::RefusedBackupCouldNotCheck
+        );
+        assert_eq!(*uncheckable_backup.events.borrow(), vec!["check:3.2.15"]);
     }
 
     #[test]
@@ -859,7 +886,7 @@ mod tests {
         seed_pending(&store, 1);
 
         let ops = FakeRollbackOps {
-            bundle_check: Some(DatabaseRevisionCheck::Ahead),
+            bundle_check: BackupCheckOutcome::Valid(DatabaseRevisionCheck::Ahead),
             ..Default::default()
         };
         assert_eq!(
@@ -902,8 +929,8 @@ mod tests {
             seed_pending(&store, 1);
 
             let ops = FakeRollbackOps {
-                bundle_check: Some(DatabaseRevisionCheck::Compatible),
-                bundle_check_after_stop: Some(Some(after_stop)),
+                bundle_check: BackupCheckOutcome::Valid(DatabaseRevisionCheck::Compatible),
+                bundle_check_after_stop: Some(BackupCheckOutcome::Valid(after_stop)),
                 ..Default::default()
             };
             assert_eq!(

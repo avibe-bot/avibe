@@ -7886,6 +7886,7 @@
       "waitingForModel": "Waiting for a model · {{count}}",
       "waitsForModelHint": "Sent by itself once a model is connected. Until then you can recall or remove it.",
       "retryHintNoModel": "Connect a model, then send.",
+      "leftoverHint": "Work from before the restart is still running. Your message is handled when it ends. To not wait, open ⋯ above and choose Stop now.",
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",

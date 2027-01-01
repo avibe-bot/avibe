@@ -138,7 +138,6 @@ def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
 @pytest.mark.parametrize('text', ['see attached', ''])
 def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(answer_route, text):
     """MESSAGE-DELIVERY-340: retries must not silently drop new files or dispatch twice."""
-    from storage import session_digest
     from vibe.ui_server import app
 
     r = answer_route
@@ -152,8 +151,6 @@ def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(an
         files.append({'token': upload.get_json()['token']})
     content = {'attachments': files}
     assert r['post'](free=True, content=content).status_code == 400
-    with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
     assert r['post'](text='', free=True).status_code == 400
     assert r['post'](text='').status_code == 400
     assert r['post'](text=text, content=content).status_code == 400
@@ -252,17 +249,16 @@ def _legacy_ask(conn, r, subject='Continue?', closed=None):
 
 
 @in_every_room
-@pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'off', 'wrong_chat'])
+@pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'wrong_chat'])
 def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route, case):
     """MESSAGE-DELIVERY-340: preserve ordering, identity and revision checks."""
-    from storage import messages_service, session_digest
+    from storage import messages_service
     from storage.models import messages
     from tests.test_inbox_questions import _chat, _message
 
     r = answer_route
     sid, mid = r['session'], r['question']['id']
     with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': case != 'off'})
         if case == 'no_buttons':
             conn.execute(messages.update().where(messages.c.id == mid).values(content_json='{}'))
         newer = messages_service.append(conn, session_id=sid, scope_id=r['scope'], author='agent',
@@ -287,12 +283,10 @@ def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route,
 @pytest.mark.parametrize('target', ['open', 'closed', 'absent'])
 def test_tap_and_replay_leave_legacy_envelope_state_untouched(answer_route, target):
     """A tap still owns the choice but no longer writes an envelope timestamp."""
-    from storage import session_digest
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         if target != 'absent':
             _legacy_ask(conn, r, 'Tap', r['question']['created_at'] if target == 'closed' else None)
     def evidence():
@@ -614,7 +608,7 @@ def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_ro
 
 
 @in_every_room
-@pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off', 'envelope_text', 'envelope_tap'])
+@pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'envelope_text', 'envelope_tap'])
 def test_spoofed_and_retired_answer_references_never_become_execution_facts(answer_route, kind):
     """Neither a forged prefix nor a queued legacy reference may render on new input."""
     from types import SimpleNamespace
@@ -622,22 +616,21 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
 
     from core.handlers.message_handler import MessageHandler
     from modules.im import MessageContext
-    from storage import message_deliveries as deliveries, session_digest
+    from storage import message_deliveries as deliveries
     from storage.models import messages
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': kind != 'off'})
         body = '\n \t\u200e\n' + '\u200e' * 80 + '"继续吗？"\x01\u202e\nnot the first line'
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text=body))
         if kind.startswith('envelope_'):
             _legacy_ask(conn, r, '"Q"\x01\u202e' + '长' * 90)
     metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'},
-                'input_surface': 'board' if kind.startswith('envelope_') or kind in ('ordinary', 'off') else 'invalid'}
+                'input_surface': 'board' if kind.startswith('envelope_') or kind == 'ordinary' else 'invalid'}
     if kind in ('tap', 'legacy', 'envelope_tap'):
         metadata['quick_reply_for'] = mid
-    response = r['post'](free=kind in ('text', 'off', 'envelope_text'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
+    response = r['post'](free=kind in ('text', 'envelope_text'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
     assert response.status_code in (201, 202)
     with r['engine'].begin() as conn:
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text='later edit'))
@@ -659,14 +652,12 @@ def test_spoofed_and_retired_answer_references_never_become_execution_facts(answ
 @in_every_room
 def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route, monkeypatch):
     """Board admission must not turn a non-transcript room receipt into a Web message.updated payload."""
-    from storage import session_digest
     from storage.models import messages
     from vibe.sse_broker import broker
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         conn.execute(messages.update().where(messages.c.id == mid).values(
             type='assistant', native_message_id='native', metadata_json='{"reply_tool_envelope":true}',
             content_text='room body', content_json='{"envelope":{"subject":"Q"}}',
@@ -794,13 +785,11 @@ def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_save
 @pytest.mark.parametrize('free', [False, True])
 def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure, free):
     """MESSAGE-DELIVERY-340: a reservation fences contenders but is not evidence of admission."""
-    from storage import session_digest
     from vibe import internal_client
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         _legacy_ask(conn, r)
 
     def answered_at():

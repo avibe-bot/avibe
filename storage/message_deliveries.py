@@ -2085,11 +2085,24 @@ RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_proces
 
 
 def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
-    try:
-        receipt = json.loads(str(turn.get("start_receipt_json") or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+    return _json_object(turn.get("start_receipt_json"))
+
+
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    if turn.get("backend") != "claude" or turn["state"] != "active":
+        return None
+    since = _start_receipt(turn).get("leftover_since")
+    return since if isinstance(since, str) and since else None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt["leftover_since"] = leftover_since(turn) or utc_now_iso()
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
 
 
 def record_claude_thread(conn: Connection, turn_id: str, primary: str, thread: str) -> None:
@@ -2150,7 +2163,8 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    keys = (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since")
+    return {key: receipt[key] for key in keys if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2178,6 +2192,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,
