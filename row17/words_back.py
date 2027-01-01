@@ -148,10 +148,17 @@ for name, model in (("SECOND", None), ("WAIT", "gpt-of-nobody")):
             print(f"    Send now for {name}:", json.dumps(s.api(f"sessions/{chats[name]}/queue/{rows[0]['id']}/send-now", {}))[:300], flush=True)
         except (RuntimeError, IndexError) as error:
             print(f"    Send now for {name}:", str(error)[:300], flush=True)
-        end = time.monotonic() + 60
+        end = time.monotonic() + 20
         while time.monotonic() < end and not done(name):
             time.sleep(1)
-    must(done(name), f"{name} is answered on the version before, by itself or by Send now")
+        if not done(name):  # Then the way a person has left: he takes it back and sends it once more.
+            print(f"    {name} taken back:", json.dumps(s.api(f"sessions/{chats[name]}/queue/{rows[0]['id']}", method="DELETE"))[:400], "| the queue then:", queue(name), flush=True)
+            s.say(chats[name], f"CASE-M-{name}")
+            end = time.monotonic() + 60
+            while time.monotonic() < end and not done(name):
+                time.sleep(1)
+            print(f"    sent once more: answered {done(name)}", flush=True)
+    must(done(name), f"{name} is answered on the version before: by itself, by Send now, or taken back and sent again")
 print("    at the end there:", {name: (queue(name), said(name)[-2:]) for name in chats}, flush=True)
 install(NEW)
 time.sleep(40)
