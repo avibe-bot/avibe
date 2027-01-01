@@ -1546,7 +1546,7 @@ def _fetch_subscription_quota(
         if last or not isinstance(status, int) or not (status in _QUOTA_FALLBACK_STATUSES or status >= 500):
             break
     if status in {401, 403}:
-        raise SubscriptionQuotaError("auth_expired")
+        raise SubscriptionQuotaError("auth_expired", unauthorized=status == 401)
     if status == 429:
         raise SubscriptionQuotaError(
             "rate_limited",

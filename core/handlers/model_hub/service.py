@@ -1198,8 +1198,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
         self._subscription_check: asyncio.Task[None] | None = None
-        # A sign-in that has ended without a renewal: whose, since when it was seen, and the last look.
-        self._ended_sign_ins: dict[str, tuple[Any, float, float]] = {}
+        # Sign-ins the engine last reported as ended, and those the provider refused since: whose, since when, and when last.
+        self._ended_reports: dict[str, tuple[ModelHubSourceConfig, SubscriptionRecovery]] = {}
+        self._refused_sign_ins: dict[str, tuple[Any, float, float]] = {}
         self._viewed_discovery_task: asyncio.Task[None] | None = None
         # Per Source, the discovered rows it refused as models it does not serve,
         # filed under the identity (key, base URL, protocol) that refused them.
@@ -3949,6 +3950,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         return self._subscription_check
 
     async def _reconcile_subscription_sign_in(self) -> None:
+        self._ended_reports = {}
         try:
             sources = {
                 s.id: s for s in (await asyncio.to_thread(self.store.load)).sources
@@ -3961,11 +3963,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             reports = await self.adapter.subscription_sign_in_required({
                 sid: (s.vendor, s.credential_ref) for sid, s in sources.items()
             })
+            self._ended_reports = {
+                sid: (sources[sid], report) for sid, report in reports.items()
+                if sid in sources and isinstance(report, SubscriptionRecovery) and report.access_token_expires_at
+                and report.access_token_expires_at <= self.now() and "blocked_at" not in sources[sid].subscription_times
+            }
             for sid, report in reports.items():
                 source = sources.get(sid)
-                if source is not None and await self._renewal_stalled(source, report):
-                    await self._block_stalled_renewal(source, cast(SubscriptionRecovery, report))
-                    continue
                 if source is None or not self._subscription_change(source, report):
                     continue
                 async with self._mutation_lock:
@@ -3992,27 +3996,39 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # This task also runs without a waiter. Never log a body, binding or exception text.
             logger.warning("Model Hub subscription inventory check failed")
 
-    async def _renewal_stalled(self, source: ModelHubSourceConfig, report: SignInRequired | SubscriptionRecovery) -> bool:
-        """The engine renews a sign-in hours before it ends, used or not, and may fail without calling it refused.
+    async def _show_ended_sign_ins(self) -> None:
+        """A sign-in that has ended, is not renewed and is refused by its provider says so, in the background round only.
 
-        One that has ended is given ten more minutes in which this machine is awake. Then its provider is asked once
-        more; only its refusal counts, so a machine that is offline or has just woken up proves nothing.
+        The engine renews one hours before it ends, used or not, and may fail without calling it refused. A provider that
+        refuses an ended sign-in shows no more than that it can be reached. So the engine gets ten minutes from the first
+        refusal, and every round in between must find it ended and refused again. No answer, a limit or a 403, which can
+        mean the region, begins anew; so does a sleep, for some clocks go on meanwhile.
         """
-        ends = report.access_token_expires_at if isinstance(report, SubscriptionRecovery) else None
-        if ends is None or ends > self.now() or "blocked_at" in source.subscription_times:
-            self._ended_sign_ins.pop(source.id, None)
-            return False
-        awake, identity = time.monotonic(), source_identity(source)
-        seen, since, looked = self._ended_sign_ins.get(source.id, (None, awake, awake))
-        if seen != identity or awake - looked > 3 * _BACKGROUND_DISCOVERY_TICK.total_seconds():
-            since = awake  # Some clocks go on while the machine sleeps; the looks do not.
-        self._ended_sign_ins[source.id] = (identity, since, awake)
-        if awake - since < _ENDED_SIGN_IN_GRACE_S:
-            return False
+        ended, awake = list(self._ended_reports.values()), time.monotonic()
+        try:
+            answers = await asyncio.gather(*(self._refuses_ended_sign_in(source) for source, _ in ended))
+            refused = {}
+            for (source, report), no in zip(ended, answers):
+                if not no:
+                    continue
+                identity = source_identity(source)
+                seen, since, last = self._refused_sign_ins.get(source.id, (None, awake, awake))
+                if seen != identity or awake - last > 3 * _BACKGROUND_DISCOVERY_TICK.total_seconds():
+                    since = awake
+                refused[source.id] = (identity, since, awake)
+                if awake - since >= _ENDED_SIGN_IN_GRACE_S:
+                    await self._block_stalled_renewal(source, report)
+            self._refused_sign_ins = refused
+        except Exception as exc:
+            logger.warning("Model Hub ended sign-in check failed: %s", type(exc).__name__)
+
+    async def _refuses_ended_sign_in(self, source: ModelHubSourceConfig) -> bool:
         try:
             await self.adapter.subscription_quota(source.id, source.vendor, cast(str, source.credential_ref))
         except SubscriptionQuotaError as error:
-            return error.reason == "auth_expired"
+            return error.unauthorized
+        except Exception as exc:
+            logger.debug("Model Hub could not ask about an ended sign-in: %s", type(exc).__name__)
         return False
 
     async def _block_stalled_renewal(self, source: ModelHubSourceConfig, report: SubscriptionRecovery) -> None:
@@ -4028,7 +4044,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 detail_key="models.source.needs_action.oauth_expired",
                 renewal=SignInRequired(None, None, report.access_token_expires_at),
             ):
-                self._ended_sign_ins.pop(source.id, None)
                 self._fence_source_attempts(current, self._mint_settlement_generation())
 
     def _subscription_change(

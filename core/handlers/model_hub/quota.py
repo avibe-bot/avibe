@@ -75,10 +75,11 @@ _CODEX_FEATURE_LABELS: Final[Mapping[str, str]] = {"codex_bengalfox": "Spark"}
 class SubscriptionQuotaError(RuntimeError):
     """A sanitized, per-Source quota failure. Carries no upstream text."""
 
-    def __init__(self, reason: QuotaFailure, *, retry_after_seconds: Optional[float] = None):
+    def __init__(self, reason: QuotaFailure, *, retry_after_seconds: Optional[float] = None, unauthorized: bool = False):
         super().__init__(f"subscription quota {reason}")
         self.reason: QuotaFailure = reason
         self.retry_after_seconds = retry_after_seconds
+        self.unauthorized = unauthorized  # A 401. A 403 is reported as expired too, but can mean the region.
 
 
 def _public_label(value: object) -> Optional[str]:
