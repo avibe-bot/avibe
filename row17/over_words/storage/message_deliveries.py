@@ -832,6 +832,8 @@ def _fifo_candidates(
                 return
             continue
         if waiting_for_external_input(row):
+            if automatic and current_parked_carry(row).get("model_arrived"):
+                break  # Words that waited for a model are about to go. Nothing written after them goes first.
             # Ordinary parked carries still need fresh work to release them.
             # A route hold instead has its own recovery owner and keeps its place.
             if automatic and not behind_outage and outage_route(conn, row) is not None:

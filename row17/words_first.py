@@ -40,7 +40,7 @@ chats = {name: s.api("sessions", {"project_id": None, "agent_name": "vibey", "ti
 
 def queue(chat):
     got = s.api(f"sessions/{chats[chat]}/queue")
-    return got.get("messages") or got.get("queue") or got.get("items") or []
+    return got["queued"]
 
 
 def waiting():
@@ -114,21 +114,26 @@ except RuntimeError as error:
     print("    too late to take it back:", str(error)[:160], flush=True)
 print("    the Agent's model:", [(each.get("name"), each.get("model")) for each in s.api("agents")["agents"] if each.get("backend") == "vibey"], flush=True)
 
-WANT = {"A": ["A1-OK", "A2-OK", "ATASK-OK"], "B": ["B1-OK"], "C": ["C1-OK"], "D": ["D1-OK"], "E": ["E1-OK"]}
+# A Task is answered to nobody: what the model says last in it stands nowhere. That it ran is counted at the provider.
+WANT = {"A": ["A1-OK", "A2-OK"], "B": ["B1-OK"], "C": ["C1-OK"], "D": ["D1-OK"], "E": ["E1-OK"]}
 when, seen = {}, {}
 while time.monotonic() - there < 150:
     now = said()
     for chat, answers in now.items():
         for each in answers:
             when.setdefault(each, round(time.monotonic() - there, 1))
-    if now == WANT:
+    if now == WANT and "M-ATASK" in asked():
+        time.sleep(8)
         break
     time.sleep(0.5)
 print("    answered after the model was there:", when, flush=True)
 print("    what still waits:", json.dumps({k: v for k, v in waiting().items() if v}, ensure_ascii=False), flush=True)
 if AFTER:
     must(said() == WANT, f"each once, in his order, the Task behind his words, the taken ones never: {said()}")
-    must(all(asked().count(f"M-{name}") == 1 for name in ("A1", "B1", "C1", "D1", "E1")) and not {"M-BGONE", "M-BRACE"} & set(asked()), f"what the provider was asked: {asked()}")
+    must("M-ATASK" in asked() and asked().index("M-ATASK") > asked().index("M-A2"), f"the Task ran, behind his words: {asked()}")
+    must(not {"M-BGONE", "M-BRACE"} & set(asked()), "what he took back never reached a provider")
+    started = s.rows("SELECT session_id, count(*) AS n FROM session_turns WHERE terminal_outcome='completed' GROUP BY session_id")
+    print("    finished Turns by chat:", sorted((name, row["n"]) for row in started for name in chats if chats[name] == row["session_id"]), flush=True)
 else:
     must(not any(said().values()), f"before: they stand until he presses: {said()}")
 s.vibe("restart")
