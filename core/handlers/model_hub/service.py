@@ -10914,6 +10914,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 logger.warning("Model Hub engine did not start when it was tried again: %s", exc.code)
             self._engine_asked = False  # Who came meanwhile shares this try.
 
+    @property
+    def had_an_engine(self) -> bool:
+        return self._engine_was_ready
+
     async def has_no_engine(self) -> bool:
         """Whether a request would wait for one: it was given up, or a new machine has none yet."""
         return await self._next_engine_try() is not None or (

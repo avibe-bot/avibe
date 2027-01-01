@@ -1110,6 +1110,21 @@ def test_a_message_waits_for_the_engine_before_it_is_handed_to_claude_code(tmp_p
     asyncio.run(run())
 
 
+def test_a_message_by_its_own_sign_in_does_not_wait_for_who_starts_the_engine(tmp_path, at_once):
+    """Just after a start the engine's state is known only to whoever holds its lock."""
+
+    async def run():
+        service = _new_machine(tmp_path, arrives_after=10**6)[0]
+        model = _by_its_own_sign_in(service)
+        router, wait, bubble = _before_claude_code(service, native_ready=lambda _backend: True)
+        service.adapter.status = AsyncMock(side_effect=asyncio.Event().wait)
+        await asyncio.wait_for(wait(model), 5)
+        assert bubble.await_count == 0 and router.own_sign_in_waits == {}
+        await router.turn_gateway.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("engine", ["given up", "not here yet"])
 @pytest.mark.parametrize("meanwhile", ["he signs it in", "the settings cannot be read for a moment", "he stops it"])
 def test_a_message_that_waits_for_the_engine_asks_its_way_anew(tmp_path, at_once, monkeypatch, engine, meanwhile):
