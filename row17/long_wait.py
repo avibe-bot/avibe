@@ -96,7 +96,7 @@ print("    Agents:", [(each["name"], each["backend"]) for each in s.api("agents"
 sources = {}
 for protocol, url in (("anthropic", f"http://127.0.0.1:{PORT}"), ("openai_responses", f"http://127.0.0.1:{PORT}/v1")):
     sources[protocol] = s.until(lambda: s.api("models/sources", dict(kind="api_key", vendor="custom", protocol=protocol, display_name=protocol, base_url=url, key=f"inert-6972-{protocol}"))["source"]["id"], 120, f"the {protocol} provider is taken")
-chats = {}
+chats, late = {}, {}
 for backend, model in MODELS.items():
     agent = next((each["name"] for each in s.api("agents")["agents"] if each["backend"] == backend), None)
     if agent is None:
@@ -111,12 +111,19 @@ for backend, model in MODELS.items():
     if model not in {each.get("id") for each in have}:
         s.api(f"models/agents/{backend}/models", {"baseline": have, "models": [*have, {"id": model, "origin": "manual", **({"native_protocol": "openai_responses"} if backend == "opencode" else {})}]}, "PUT")
     s.api(f"models/agents/{backend}/chain?model={model}", {"hops": [{"source_id": sources["anthropic" if backend == "claude" else "openai_responses"], "model_id": model}]}, "PUT")
-    chats[backend] = s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": backend})["id"]
+    chats[backend], late[backend] = (s.api("sessions", {"project_id": None, "agent_name": agent, "model": model, "title": title})["id"] for title in (backend, backend + " late"))
+
+
+def page(chat):
+    try:
+        return s.page(chat)
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return []
 
 
 def rows(backend):
     try:
-        return [(r["author"], r.get("type"), (r.get("text") or "")[:260]) for r in s.page(chats[backend])]
+        return [(r["author"], r.get("type"), (r.get("text") or "")[:260]) for r in s.page(chats.get(backend) or backend)]
     except (OSError, RuntimeError, ValueError, KeyError):
         return []
 
@@ -134,15 +141,24 @@ for backend in list(chats):
         print(f"ok  {backend} answers through the Model Hub", flush=True)
     except SystemExit:
         print(f"    {backend} does not answer here, left out:", rows(backend), flush=True)
-        chats.pop(backend)
+        chats.pop(backend), late.pop(backend)
 (STATE / "mode").write_text("fails")
 subprocess.run(["pkill", "-9", "-f", f"{STATE}/real"])
 time.sleep(2)
 began = time.time()
 for backend in chats:
     s.say(chats[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}2")
-told, last = {}, {}
+told, last, pressed, sent_late, ended = {}, {}, False, False, None
 while time.time() - began < MINUTES * 60:
+    if not sent_late and time.time() - began > 30:
+        sent_late = True
+        for backend in late:
+            s.say(late[backend], f"Answer with the word I send, nothing else: WORD-{backend.upper()}3")
+    notice = next((r for r in page(chats.get("claude", "-")) if r["author"] != "user" and "did not start" in (r.get("text") or "")), None)
+    if notice and not pressed:
+        ended = (time.time() - began) / 60
+        pressed = s.api(f"sessions/{chats['claude']}/messages", {"retry_for": notice["id"]}).get("id")
+        print(f"    minute {ended:5.1f} he presses Retry under Claude Code's message: {pressed}", flush=True)
     for backend in chats:
         now = [row for row in rows(backend) if row[0] != "user"][1:]
         state = s.api(f"sessions/{chats[backend]}/turn-state")
@@ -154,7 +170,7 @@ while time.time() - began < MINUTES * 60:
     time.sleep(5)
 (STATE / "mode").write_text("runs")
 there = time.time()
-while time.time() - there < 180 and not all(answers(backend, f"{backend.upper()}2-OK") for backend in chats):
+while time.time() - there < 180 and not all(answers(backend, f"{backend.upper()}2-OK") and answers(late[backend], f"{backend.upper()}3-OK") for backend in chats):
     time.sleep(1)
 time.sleep(10)
 for backend in chats:
@@ -162,6 +178,13 @@ for backend in chats:
     must(answers(backend, f"{backend.upper()}2-OK") == 1, f"{backend}: answered once by itself after {MINUTES} minutes (at the provider {sent} times)")
     if answers(backend, f"{backend.upper()}2-OK") != 1:
         print("       its chat:", json.dumps(rows(backend), ensure_ascii=False)[:1500], flush=True)
+for backend in late:
+    sent = sum(word == f"{backend.upper()}3-OK" for _at, _path, word in SEEN)
+    must(answers(late[backend], f"{backend.upper()}3-OK") == 1, f"{backend}, sent once the engine was given up: answered once by itself (at the provider {sent} times)")
+    others = [row for row in rows(late[backend]) if row[0] != "user" and "-OK" not in row[2]]
+    must(not others, f"{backend}, sent once the engine was given up: nothing else was said in its chat: {others}")
+if MINUTES > 25 and "claude" in chats:
+    must(ended is not None and 19 < ended < 25, f"work inside Claude Code ended in our words before its half hour: minute {ended}")
 if bad:
     print(s.tail(120), flush=True)
 if "trace" in sys.argv:
