@@ -534,4 +534,82 @@ describe('TerminalView when the native shell closes connections on a lost path',
     });
     expect(FakeWebSocket.instances).toHaveLength(0);
   });
+
+  it('keeps a terminal socket gated across a pending v4 return read and subsequent yes: owed window', async () => {
+    vi.resetModules();
+    const originalFetch = window.fetch;
+    const answers: Array<(value: unknown) => void> = [];
+    let emit: (payload: unknown) => void = () => {};
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      value: {
+        contract: 1,
+        platform: 'ios',
+        shellVersion: '1.0 (1)',
+        capabilities: { direct: 4 },
+        call: vi.fn(
+          (method: string) =>
+            new Promise((resolve) => {
+              if (method === 'direct.status') answers.push(resolve);
+              else resolve(null);
+            }),
+        ),
+        on: (event: string, handler: (payload: unknown) => void) => {
+          if (event === 'direct.transportChanged') emit = handler;
+          return () => undefined;
+        },
+      },
+    });
+    const connections = await import('@/lib/pageConnections');
+    connections.installPageFetchCounting();
+    const native = await import('@/lib/native');
+    const { TerminalView } = await import('./TerminalView');
+
+    // Start the baseline read and settle it.
+    expect(native.nativeDirectBaselineState()).toBe('pending');
+    expect(answers).toHaveLength(1);
+    await act(async () => {
+      answers[0]({ preferred: 'tunnel', sequence: 1, closure: 0 });
+    });
+
+    // Simulate a return: direct.status({ writes: 'held' }) is pending and
+    // holdRequestsForReturn has opened an all-request hold.
+    let visibility: DocumentVisibilityState = 'hidden';
+    const originalVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      visibility = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(answers).toHaveLength(2);
+
+      // A terminal mounts while the return status read is still pending:
+      // must NOT open a socket yet.
+      render(<TerminalView sessionId="term-return" />);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Return answers with yes: 'owed': write hold opens before the return
+      // hold releases, so the terminal STILL stays gated.
+      await act(async () => {
+        answers[1]({ preferred: 'direct', sequence: 2, closure: 0, yes: 'owed' });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Confirmation arrives (higher sequence without yes: 'owed'): socket opens once.
+      await act(async () => {
+        emit({ preferred: 'direct', sequence: 3, closure: 0 });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.latest().url).toContain('/api/terminal/term-return');
+    } finally {
+      window.fetch = originalFetch;
+      if (originalVis) Object.defineProperty(document, 'visibilityState', originalVis);
+      else Reflect.deleteProperty(document, 'visibilityState');
+    }
+  });
 });

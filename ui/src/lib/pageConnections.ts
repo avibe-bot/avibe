@@ -142,9 +142,10 @@ export function installPageFetchCounting(): void {
     // write holds hold only non-read requests. Re-checked in a loop so a hold
     // opened while another ends is waited for too. With none open it is
     // counted in the same turn it was made in.
-    while (holds.size > 0 || (!readOnly && writeHolds.size > 0)) {
+    if (readOnly) {
       if (holds.size > 0) await pageRequestsReleased();
-      if (!readOnly && writeHolds.size > 0) await pageWritesReleased();
+    } else if (pageWritesBlocked()) {
+      await pageWritesUnblocked();
     }
     const done = beginPageRequest();
     const order = beginRequestVia();
@@ -198,6 +199,27 @@ export async function pageWritesReleased(): Promise<void> {
 /** Whether a write hold is currently open. */
 export function pageWritesHeld(): boolean {
   return writeHolds.size > 0;
+}
+
+/**
+ * Whether any hold that blocks same-origin writes is open: an all-request hold
+ * (hand-over, return negotiation) or a write-only hold (`yes: 'owed'`).
+ */
+export function pageWritesBlocked(): boolean {
+  return holds.size > 0 || writeHolds.size > 0;
+}
+
+/**
+ * Resolves once neither an all-request hold nor a write-only hold is open.
+ * Re-checked in a loop so a hold opened while another ends (for example,
+ * `yes: 'owed'` opening a write hold before a return's hold releases) is
+ * waited for too.
+ */
+export async function pageWritesUnblocked(): Promise<void> {
+  while (holds.size > 0 || writeHolds.size > 0) {
+    if (holds.size > 0) await pageRequestsReleased();
+    if (writeHolds.size > 0) await pageWritesReleased();
+  }
 }
 
 /**

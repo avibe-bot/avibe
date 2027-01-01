@@ -31,7 +31,7 @@ type InventoryKey = `${string}::${InventoryKind}`;
 
 const ALLOWED_SITES: Record<InventoryKey, string> = {
   'components/workbench/TerminalView.tsx::new WebSocket':
-    'Tracked by trackPageSocket (omits writes: held while open) and awaits pageWritesReleased() before opening.',
+    'Tracked by trackPageSocket (omits writes: held while open) and awaits pageWritesUnblocked() before opening.',
   'lib/workbenchEventSource.ts::new WebSocket':
     'Same-origin event stream; only sends "ping" liveness frames, never writes.',
   'lib/workbenchEventSource.ts::new EventSource':
@@ -337,9 +337,9 @@ describe('page write-hold send-channel inventory', () => {
     ).toEqual([]);
   }, 15_000);
 
-  it('keeps TerminalView WebSocket gated on pageWritesReleased and tracked by trackPageSocket', () => {
+  it('keeps TerminalView WebSocket gated on pageWritesUnblocked and tracked by trackPageSocket', () => {
     const terminalSource = readFileSync(resolve(SRC_ROOT, 'components/workbench/TerminalView.tsx'), 'utf8');
-    expect(terminalSource).toContain('pageWritesReleased');
+    expect(terminalSource).toContain('pageWritesUnblocked');
     expect(terminalSource).toContain('trackPageSocket');
   });
 });

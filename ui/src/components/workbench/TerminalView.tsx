@@ -27,7 +27,7 @@ import {
   subscribeNativeDirectBaseline,
 } from '@/lib/native';
 import { useLatestRef } from '@/lib/useLatestRef';
-import { pageWritesHeld, pageWritesReleased, trackPageSocket } from '@/lib/pageConnections';
+import { pageWritesBlocked, pageWritesUnblocked, trackPageSocket } from '@/lib/pageConnections';
 import {
   REMOTE_AUTH_STATE_EVENT,
   reportRemoteAuthorizationState,
@@ -632,9 +632,9 @@ export const TerminalView: React.FC<{
       };
     };
 
-    if (pageWritesHeld()) {
+    if (pageWritesBlocked()) {
       void (async () => {
-        await pageWritesReleased();
+        await pageWritesUnblocked();
         openSocket();
       })();
     } else {
