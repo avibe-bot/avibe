@@ -57,8 +57,15 @@ ok = len(when) == len(where)
 print(("ok  " if ok else "BAD ") + "with the key alone, nothing chosen by hand, his words go", flush=True)
 # The Hub is switched off while its source stands there. It must not be tried, and told, every few seconds.
 tape.SCRIPT["M-OFF"] = [("text", "OFF-OK")]
-print("    switched off:", str(s.api("models/runtime/stop", {"force": True}))[:120], flush=True)
-time.sleep(4)
+s.stop()
+settings = s.home / "config/config.json"
+saved = json.loads(settings.read_text())
+saved["model_hub"]["enabled"] = False  # A Hub that is in use cannot be switched off on the page. An older setting can say so.
+settings.write_text(json.dumps(saved))
+s.vibe("start")
+s.until(lambda: s.api("version")["current"], 120, "the service answers again")
+time.sleep(8)
+print("    switched off:", s.api("models/runtime/status")["runtime"].get("enabled"), flush=True)
 off = s.api("sessions", {"project_id": None, "agent_name": "vibey", "title": "Off"})["id"]
 s.say(off, "CASE-M-OFF")
 began = time.monotonic()
