@@ -1493,8 +1493,12 @@ final class DirectPathController {
         activeReturnVisit = visit
     }
 
-    /// The first thing `directAuthorized` finds missing for `target`.
+    /// The first thing `directAuthorized` finds missing for `target`, in
+    /// its order.
     private func directLack(for target: DirectTarget) -> DirectReturnRecord.Lack {
+        guard target == self.target else {
+            return .other
+        }
         guard
             target.storeIdentifier == websiteDataStore.identifier,
             routeOwner.routes(target.authority.host, store: target.storeIdentifier)
@@ -1504,8 +1508,14 @@ final class DirectPathController {
         guard isUsable else {
             return .probation
         }
+        guard acceptedGeneration != nil else {
+            return .other
+        }
         guard listenerState == .ready else {
             return .listener
+        }
+        guard !isInBackground else {
+            return .other
         }
         guard isCurrentRuntime(target.runtime) else {
             return .account

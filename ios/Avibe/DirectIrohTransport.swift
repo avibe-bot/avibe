@@ -965,10 +965,13 @@ final class DirectIrohTransport {
                     return
                 }
                 // Another endpoint, no lasting admission, or a held
-                // connection that has ended meanwhile: closed unused.
+                // connection that has ended meanwhile: closed unused. The
+                // return from memory ends here; what carries next is the
+                // answer's own dial, and is not reported as its parts.
                 dropHeld()
                 dropLease()
                 dialSource = .answer
+                returnTimes = nil
             }
             let now = uptime()
             let remaining = accepted.deadline - now

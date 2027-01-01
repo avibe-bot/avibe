@@ -371,6 +371,8 @@ final class DirectIrohTransportTests: XCTestCase {
                     : DirectIrohFixtures.ready(generation: "boot:2", client: harness.engine.key.endpointID)
             )
             connection.drop()
+            try await eventually("the rendezvous is asked again") { harness.scheduler.pending.contains(0.25) }
+            XCTAssertTrue(harness.scheduler.fire(0.25))
             try await eventually("the answer after the loss is dialled") { next.dials.count == 1 }
             XCTAssertEqual(
                 harness.reports,
