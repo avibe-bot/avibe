@@ -36,20 +36,24 @@ def git(repo, *args):
 def manifest(repo, rev):
     entry = git(repo, 'ls-tree', rev, '--', MANIFEST).split()
     if not entry:
-        return None, {}, ()
+        return None, {}, {}
     if entry[:2] != [b'100644', b'blob']:
         raise Error('channel manifest must be a regular file')
     doc = channel.strict_json(git(repo, 'show', f'{rev}:{MANIFEST}'))
-    unlisted = doc.pop('unlisted', [])
-    if set(doc) != {'payload', 'rehearsals'} or not isinstance(doc['rehearsals'], dict) or not isinstance(unlisted, list):
+    unlisted = doc.pop('unlisted', {})
+    if set(doc) != {'payload', 'rehearsals'} or not isinstance(doc['rehearsals'], dict) or not isinstance(unlisted, dict):
         raise Error('expected payload and rehearsal selectors')
+    try:
+        unlisted = {tag: channel.ReleaseIdentity(**identity) for tag, identity in unlisted.items()}
+    except TypeError:
+        raise Error('an unlisted engine keeps its min_avibe_version and manifest_sha256 on record') from None
     # This serialization is the signing contract. Never read a clock in the signer.
     payload = channel.parse_payload(json.dumps(doc['payload'], sort_keys=True, separators=(',', ':')).encode('ascii'))
     fallback_tags = {w.rollback_to for w in payload.revoked}
     for w in payload.revoked:
         if payload.release(w.asset_release_tag) and w.asset_release_tag not in fallback_tags:
             raise Error('withdrawn release metadata may remain only for a historical fallback')
-    return payload, doc['rehearsals'], tuple(unlisted)
+    return payload, doc['rehearsals'], unlisted
 
 
 def assert_current(repo, head):
@@ -63,19 +67,20 @@ def assert_current(repo, head):
             raise Error(f'master has another {path}; retry current master')
 
 
-def successor(previous, desired, *, unlisted=(), origin=False):
-    """``unlisted`` names engines that are offered no longer without being withdrawn: who has one keeps it, nobody else
-    fetches it. Its minimum can never be raised instead: every client that knows the release refuses such a list whole."""
+def successor(previous, desired, *, unlisted={}, recorded={}, origin=False):
+    """``unlisted`` records engines that are offered no longer without being withdrawn: who has one keeps it, nobody else
+    fetches it. Clients remember what they have read and refuse a list whole in which a known engine has another minimum
+    or other bytes, then or when it returns. So its identity stays on record; ``recorded`` is what the list before had."""
     if previous and previous.raw == desired.raw:
         return
     if previous and desired.sequence <= previous.sequence:
         raise Error('changed bytes require a higher sequence')
     if previous:
-        channel.check_successor(producer._identities(previous), previous.revoked, desired)
-        for release in previous.releases:
-            tag = release.asset_release_tag
-            if not desired.release(tag) and not desired.tombstone(tag) and tag not in unlisted:
-                raise Error('removing a release requires an explicit withdrawal, or its name in "unlisted"')
+        known = {**recorded, **producer._identities(previous)}
+        channel.check_successor(known, previous.revoked, desired)
+        for tag, identity in known.items():
+            if not desired.release(tag) and not desired.tombstone(tag) and unlisted.get(tag) != identity:
+                raise Error('removing a release requires an explicit withdrawal, or its identity in "unlisted"')
     for w in desired.revoked:
         if previous and previous.tombstone(w.asset_release_tag) == w:
             continue
@@ -161,7 +166,7 @@ def verify_way_back(repo, base, desired, release, version):
 
 
 def preflight(repo, base, head, *, harness):
-    previous, _, _ = manifest(repo, base)
+    previous, _, recorded = manifest(repo, base)
     desired, receipts, unlisted = manifest(repo, head)
     if desired is None:
         if previous:
@@ -169,7 +174,7 @@ def preflight(repo, base, head, *, harness):
         return
     if previous and previous.raw == desired.raw:
         return
-    successor(previous, desired, unlisted=unlisted)
+    successor(previous, desired, unlisted=unlisted, recorded=recorded)
     for release in desired.releases:
         tag = release.asset_release_tag
         if previous and previous.release(tag) == release:
@@ -188,7 +193,7 @@ def preflight(repo, base, head, *, harness):
     verify_assets(desired)
 
 
-def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_current, unlisted=()):
+def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_current, unlisted={}):
     if producer.authenticate(envelope, roots=roots, verifier=verifier).raw != desired.raw:
         raise Error('signed artifact does not match the master manifest')
     stored = bucket.read()

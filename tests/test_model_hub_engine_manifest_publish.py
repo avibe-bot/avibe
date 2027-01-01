@@ -82,7 +82,8 @@ def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_pat
     """Who has it keeps it, nobody else fetches it. Raising its minimum instead is refused by every client that knows it."""
     a, b = [release_entry(manifest_bytes(build=i)) for i in (1, 2)]
     monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
-    both, fewer = revision(1, [a, b], []), revision(2, [a], [], unlisted=[B])
+    record = {B: {'min_avibe_version': '3.2.6', 'manifest_sha256': hashlib.sha256(manifest_bytes(build=2)).hexdigest()}}
+    both, fewer = revision(1, [a, b], []), revision(2, [a], [], unlisted=record)
     publish.preflight(tmp_path, both, fewer, harness=tmp_path)
     signer, client = Signer(), channel.ChannelStateStore(tmp_path / 'client')
 
@@ -102,9 +103,18 @@ def test_an_engine_can_be_offered_no_longer_and_still_be_withdrawn_later(tmp_pat
     publish.preflight(tmp_path, fewer, withdrawn, harness=tmp_path)
     assert reads(withdrawn) == ['keep', 'withdraw']
 
-    higher = publish.manifest(tmp_path, revision(4, [a, release_entry(manifest_bytes(build=2), minimum='3.3.1')], []))[0]
-    with pytest.raises(channel.ChannelError, match='minimum'):
-        publish.successor(publish.manifest(tmp_path, both)[0], higher)
+    higher = revision(4, [a, release_entry(manifest_bytes(build=2), minimum='3.3.1')], [])
+    for before in (both, fewer):  # Nor when it returns: its clients still remember it.
+        with pytest.raises(channel.ChannelError, match='minimum'):
+            publish.preflight(tmp_path, before, higher, harness=tmp_path)
+    for forgotten in ({}, {B: {**record[B], 'min_avibe_version': '3.3.1'}}):
+        without = revision(5, [a], [], unlisted=forgotten)
+        for before in (both, fewer):
+            with pytest.raises(publish.Error, match='unlisted'):
+                publish.preflight(tmp_path, before, without, harness=tmp_path)
+    monkeypatch.setattr(publish.rehearsal, 'verify', lambda *_, **__: pytest.fail('no rehearsal is named'))
+    with pytest.raises(publish.Error, match='rehearsal'):  # The very same engine may return, with its evidence.
+        publish.preflight(tmp_path, fewer, revision(6, [a, b], []), harness=tmp_path)
 
 
 @pytest.mark.parametrize(('case', 'refused'), [
