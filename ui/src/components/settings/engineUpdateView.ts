@@ -133,8 +133,11 @@ export function engineUpdateView(dep: DependencyItem, context: EngineUpdateConte
       // Only the one build named with the withdrawal can replace it, never a newer release; a check
       // selects it as soon as it can run here (an engine that was stopped stays stopped until it is
       // needed). Any other cause is not cleared by a release, so that sentence promises nothing and
-      // points at Diagnostics.
-      return { sentence: WITHDRAWN_REASONS.has(dep.update_reason ?? '') ? 'stopped' : 'cannotStart', button: CHECK };
+      // points at Diagnostics. An engine that was given up gets one more try only from `update`: a
+      // check clears no lock.
+      return WITHDRAWN_REASONS.has(dep.update_reason ?? '')
+        ? { sentence: 'stopped', button: CHECK }
+        : { sentence: 'cannotStart', button: RETRY_UPDATE };
     case 'idle':
     case 'up_to_date':
     case 'applied':
