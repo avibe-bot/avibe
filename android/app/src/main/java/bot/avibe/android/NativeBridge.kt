@@ -38,10 +38,8 @@ internal class NativeBridge(
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
-        if (!compatibility) {
-            put("app", 1).put("badge", 1)
-            if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
-        }
+        if (!compatibility) put("app", 1).put("badge", 1)
+        if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -175,8 +173,11 @@ internal class NativeBridge(
     }
 
     private fun answer(method: String, params: JSONObject): JSONObject = when (method) {
-        "app.info" -> if (params.length() == 0) success(metadata)
-        else error("invalid_argument", "app.info takes no parameters.")
+        "app.info" -> when {
+            params.length() != 0 -> error("invalid_argument", "app.info takes no parameters.")
+            compatibility && showAccount == null -> unsupported()
+            else -> success(metadata)
+        }
         "app.openExternal" -> {
             val url = params.opt("url") as? String
             when {
@@ -302,6 +303,7 @@ internal class NativeBridge(
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
         val documentSaveMethods = setOf("documentSave.begin", "documentSave.append", "documentSave.finish", "documentSave.cancel")
         val compatibilityMethods = documentSaveMethods + setOf(
+            "app.info", "app.setAccountActionAvailable", "app.showAccount", "app.showInstances",
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
             "localNotifications.status", "localNotifications.enable",
