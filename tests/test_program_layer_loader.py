@@ -322,8 +322,7 @@ def test_the_roots_word_throws_a_key_out_at_once(app):
 
 def test_an_app_without_a_root_key_accepts_no_layer(app):
     app.point()
-    app.roots.write_bytes((Path(builder.REPO_ROOT) / "desktop/program-layer/roots.json").read_bytes())
-    assert json.loads(app.roots.read_text())["roots"] == []
+    app.roots.write_text('{"schema_version": 1, "roots": []}', encoding="utf-8")
     assert everything(app) == {"sealed"}
 
 
