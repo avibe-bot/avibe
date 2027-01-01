@@ -7,6 +7,7 @@ import time
 SLOW_HOSTS = ("dl.avibe.bot", "github.com", "githubusercontent.com")
 RATE, passed = [0], []  # bytes a second; 0 is as it comes
 OFF_UNTIL = [0.0]  # no net before this moment
+SILENT, held = set(), []  # hosts that are reached and then never say a word: the handshake hangs
 
 
 class Line(socketserver.BaseRequestHandler):
@@ -20,6 +21,12 @@ class Line(socketserver.BaseRequestHandler):
                 return
             head += piece
         host, port = head.split()[1].decode().rsplit(":", 1)
+        if host in SILENT:
+            held.append((host, time.strftime("%H:%M:%S")))
+            self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            while self.request.recv(65536):
+                pass
+            return
         with socket.create_connection((host, int(port)), 30) as far:
             self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
 
