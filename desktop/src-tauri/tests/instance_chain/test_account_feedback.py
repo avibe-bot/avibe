@@ -629,7 +629,7 @@ def test_receipt_cleanup_failure_is_visible_and_only_explicit_current_action_ret
     # Before the test issues any get_state, the product hook's first request
     # must have rendered the failure. A later manual refresh cannot mask a race.
     deadline = time.monotonic() + 5
-    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):
+    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());", reads=True):
         assert time.monotonic() < deadline, "initial error receiver missed cleanup failure"
     failure = f["request"]({"type": "get_state"})
     assert failure["error"]["code"] == error
@@ -1329,7 +1329,7 @@ def test_terminal_selection_failure_converges_without_success_or_recency(account
         assert json.loads(record_path.read_text())["last_committed"]["kind"] == remembered
     assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
     deadline = time.monotonic() + 5
-    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):
+    while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());", reads=True):
         assert time.monotonic() < deadline
     assert "result" not in f["request"]({"type": "get_state"})
     dispatch(f, {"type": "sign_out"})
@@ -2200,11 +2200,12 @@ def test_an_ended_remote_sign_in_leaves_none_of_its_documents_on_screen(account_
     if outcome == "account":
         eventually(f, lambda state: state["state"]["account"]["status"] == "signed_out")
         eventually(f, lambda _: active(f)["allowed"] and "view=account" in (active(f)["url"] or ""))
-        assert w1_dom(f, "document.querySelector('input[type=email]')")
+        # The App's own sign-in, which names the ways to sign in.
+        assert w1_dom(f, "[...document.querySelectorAll('button')].some(each=>each.textContent.trim()==='Continue with email')")
         assert f["state"]()["credential_count"] == 0
     else:
         if outcome == "waits":
-            waiting = eventually(f, lambda state: (state["state"]["instance_switch"] or {}).get("error_code"))
+            waiting = eventually(f, lambda state: (state["state"].get("instance_switch") or {}).get("error_code"))
             assert waiting["state"]["instance_switch"]["error_code"] == "new_device_waits"
             assert committed(waiting) == "local" and waiting["state"]["account"]["status"] == "signed_in"
             assert "view=instances" in active(f)["url"]
