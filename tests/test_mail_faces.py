@@ -19,6 +19,9 @@ from core.mail_exchange import Outcome, State
 from storage import models
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
+from tests.test_member_management_parity import management_http as management_http
+from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
+from vibe.mail_friends import request_friends
 
 W = models.mail_friend_work
 FOX, OWL = dict(kind="emoji", emoji="🦊", hue=30), dict(kind="emoji", emoji="🦉", hue=200)
@@ -425,3 +428,26 @@ def test_no_letter_but_that_of_a_contact_shows_the_face_that_is_kept_for_its_nam
         row, = mail_list._rows(conn, scope, {}, [uid])
         assert mail_faces.shown(conn, scope) == {"alice@One": FOX}  # It is there, and stays out of sight.
     assert row["box"] == box and "avatar" not in row["who"]
+
+
+def test_a_manager_sees_a_picture_and_a_reader_does_not_by_its_address_either(met):
+    _rounds(met, 1, 700)
+    assert _say(met, _image(_png()))
+    _rounds(met, 1)
+    uid = _seen(met)["alice@one"]["url"].partition("=")[2]
+    engine = met.use("Two").engine
+    who = dict(is_remote=True, subject="somebody", instance_access_source="email", instance_id="Two")
+    value, code = request_friends(lambda: engine, AuthorizationContext(instance_role="member", **who), "face", dict(id=uid))
+    assert code == 200 and base64.b64decode(value["png"]).startswith(b"\x89PNG")
+    with pytest.raises(InstanceAuthorizationError):
+        request_friends(lambda: engine, AuthorizationContext(instance_role="viewer", **who), "face", dict(id=uid))
+
+
+def test_the_page_gets_a_picture_that_no_cache_shares_and_a_reader_gets_nothing(management_http, monkeypatch):  # noqa: F811
+    asked = []
+    with monkeypatch.context() as patch:
+        patch.setattr("vibe.mail_friends.request_friends", lambda _engine, context, action, data: asked.append((action, data)) or (dict(png=base64.b64encode(_png()).decode()), 200))
+        answer = management_http("member")("GET", "/api/mail/face?id=one")
+    assert answer.status_code == 200 and asked == [("face", dict(id="one"))]
+    assert answer.headers["content-type"] == "image/png" and answer.headers["x-content-type-options"] == "nosniff" and answer.headers["cache-control"].startswith("private")
+    assert management_http("viewer")("GET", "/api/mail/face?id=one").status_code in (403, 404)
