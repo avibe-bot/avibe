@@ -1,5 +1,10 @@
 import { desktopVoiceLock } from './desktopVoiceLock';
-import { canSendWorkForOrigin } from './homeIdentity';
+import {
+  canSendWorkForOrigin,
+  HOME_REVALIDATION_WAIT_TIMEOUT_MS,
+  needsHomeRevalidationWait,
+  prepareWorkSendOrigin,
+} from './homeIdentity';
 import {
   finalizeVoiceDictation,
   VOICE_SETTLE_RETRY_WINDOW_MS,
@@ -84,14 +89,30 @@ export const keptVoiceTakeHasAudio = (take: Pick<VoiceTake, 'segments'>): boolea
 export function retryKeptVoiceTake(take: VoiceTake): Promise<string> {
   if (!desktopVoiceLock.allowed()) return Promise.reject(new VoiceTranscriptionError('cancelled'));
   const takeOrigin = take.origin ?? null;
-  if (!canSendWorkForOrigin(takeOrigin)) {
+  if (!needsHomeRevalidationWait() && !canSendWorkForOrigin(takeOrigin)) {
     return Promise.reject(new VoiceTranscriptionError('unavailable'));
   }
   const token = desktopVoiceLock.token();
   const existing = running.get(take.id);
   if (existing) return existing;
   const read = take.revision ?? 0;
+  // Anchor the retry deadline when the reader initiates Retry (including any
+  // bounded wait for live `/api/session` confirmation on a boot-replayed shell).
+  const retryUntil = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
   const run = (async () => {
+    if (needsHomeRevalidationWait()) {
+      const waitTimeoutMs = Math.max(
+        0,
+        Math.min(HOME_REVALIDATION_WAIT_TIMEOUT_MS, retryUntil - Date.now()),
+      );
+      const prepared = await prepareWorkSendOrigin({
+        capturedOrigin: takeOrigin,
+        timeoutMs: waitTimeoutMs,
+      });
+      if (!desktopVoiceLock.current(token) || !prepared.allowed) {
+        throw new VoiceTranscriptionError('unavailable');
+      }
+    }
     const claimed = await claimVoiceTake(take.id, async () => {
       if (!desktopVoiceLock.current(token) || !canSendWorkForOrigin(takeOrigin)) {
         throw new VoiceTranscriptionError('unavailable');
@@ -103,7 +124,7 @@ export function retryKeptVoiceTake(take: VoiceTake): Promise<string> {
       if (!segments.some((segment) => segment.blob)) throw new VoiceTranscriptionError('failed');
       try {
         const result = await finalizeVoiceDictation(segments, { dictationId: take.id, before: '', after: '' }, {
-          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+          retryUntil,
           origin: takeOrigin,
         });
         await updateVoiceTake({ ...take, status: 'transcribed', text: result.text, truncated, updatedAt: Date.now() }, undefined, read);

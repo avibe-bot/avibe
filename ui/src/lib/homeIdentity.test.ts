@@ -2682,4 +2682,55 @@ describe('home + person identity contract', () => {
     ).rejects.toThrow();
     expect(asrCalls).toEqual([]);
   });
+
+  it('waits for bounded live confirmation on explicit retryKeptVoiceTake for a boot-replayed setAside recording', async () => {
+    const docA = await freshDocument(HOME_A);
+    const consent = await import('./voiceConsent');
+    const { retryKeptVoiceTake } = await import('./voiceTakeRetry');
+    const ownerA = docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' });
+    docA.localSnapshots.setLocalSnapshotPrincipal(ownerA);
+    consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+    await docA.voiceStore.saveVoiceTake({
+      id: 'take-setaside-wait',
+      target: 'ses_sa',
+      intent: 'insert',
+      createdAt: 1,
+      updatedAt: 1,
+      status: 'pending',
+      setAside: true,
+      segments: [{ sequence: 0, final: true, durationMs: 1200 }],
+    });
+    await docA.voiceStore.saveVoiceTakeAudio('take-setaside-wait', 0, new Blob(['x'.repeat(4000)], { type: 'audio/webm' }));
+
+    const asrHeaders: Array<{ inst: string | null; prin: string | null }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('csrf')) return new Response(JSON.stringify({ csrf_token: 'tok' }), { status: 200 });
+      if (url.includes('cloud/token')) return new Response('{}', { status: 503 });
+      if (url.includes('asr/transcribe')) {
+        const h = new Headers(init?.headers);
+        asrHeaders.push({ inst: h.get('X-Avibe-Origin-Instance'), prin: h.get('X-Avibe-Origin-Principal') });
+        return new Response(JSON.stringify({ text: 'transcribed after confirm', cleanup: 'success' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const [take] = await docA.voiceStore.readVoiceTakes('ses_sa');
+    expect(take).toBeTruthy();
+    // Remote boot-replayed shell has NOT confirmed /api/session yet; explicit Retry waits for confirmation.
+    let resolveConfirm!: () => void;
+    docA.homeIdentity.registerLiveSessionRevalidator(async () => {
+      await new Promise<void>((r) => { resolveConfirm = r; });
+      return docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    });
+
+    const retryPromise = retryKeptVoiceTake(take);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(asrHeaders).toEqual([]);
+
+    resolveConfirm();
+    const text = await retryPromise;
+    expect(text).toBe('transcribed after confirm');
+    expect(asrHeaders).toEqual([{ inst: HOME_A, prin: 'remote:alice' }]);
+  });
 });

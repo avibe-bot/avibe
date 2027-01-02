@@ -4162,6 +4162,47 @@ export const ChatPage: React.FC = () => {
             : undefined,
           fallbackOwnerKey: readerPrincipal ?? getLocalSnapshotPrincipal(),
         };
+        const preserveRefusedSendForReaderSwitch = (): 'kept' => {
+          if (keepUntilAnswered) {
+            const liveNow = getConfirmedHomeIdentity();
+            const originHomeMark =
+              (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK ? readerHomeMark : null)
+              ?? readDocumentHomeMark()
+              ?? (liveNow && liveNow.homeMark !== LOCAL_HOME_MARK ? liveNow.homeMark : null);
+            // Always persist an explicitly marked `preservedRefusal` record under
+            // the originating reader when remote so Bob's `keepOnly()` cannot
+            // delete Alice's ordinary recovery record after a pre-send or
+            // fetch-boundary 409 origin refusal.
+            if (originHomeMark && readerPrincipal) {
+              kept = rememberSendForScope(
+                {
+                  sessionId,
+                  clientId,
+                  text,
+                  ...(quote ? { quote } : {}),
+                  ...(inside.length ? { passages: [...inside] } : {}),
+                  attachments: ready.map((a) => ({
+                    token: a.token,
+                    name: a.name,
+                    mime: a.mime,
+                    size: a.size,
+                    kind: a.kind,
+                    url: a.url,
+                    ...(a.width !== undefined ? { width: a.width } : {}),
+                    ...(a.height !== undefined ? { height: a.height } : {}),
+                  })),
+                },
+                { homeMark: originHomeMark, principal: readerPrincipal },
+              ) || releaseSend(sessionId, clientId);
+            } else {
+              kept = releaseSend(sessionId, clientId);
+            }
+          }
+          if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
+            setWorking(false);
+          }
+          return 'kept';
+        };
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
           : resolveWorkSendOriginSync(sendOpts);
@@ -4175,46 +4216,7 @@ export const ChatPage: React.FC = () => {
             ),
           );
           if (readerOrHomeChanged) {
-            // Preserve Alice's refused message under her own stored v2 recovery
-            // record without letting Composer.submit() call onDraftChange() into
-            // the newly confirmed reader's draft cache. If rememberSend() skipped
-            // persisting under a bare v2 boot replay, write her marked v2 record
-            // now under her originating reader + home mark before returning 'kept'.
-            if (keepUntilAnswered) {
-              kept = releaseSend(sessionId, clientId);
-              if (!kept && readerPrincipal) {
-                const originHomeMark =
-                  (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK ? readerHomeMark : null)
-                  ?? readDocumentHomeMark()
-                  ?? (liveNow && liveNow.homeMark !== LOCAL_HOME_MARK ? liveNow.homeMark : null);
-                if (originHomeMark) {
-                  kept = rememberSendForScope(
-                    {
-                      sessionId,
-                      clientId,
-                      text,
-                      ...(quote ? { quote } : {}),
-                      ...(inside.length ? { passages: [...inside] } : {}),
-                      attachments: ready.map((a) => ({
-                        token: a.token,
-                        name: a.name,
-                        mime: a.mime,
-                        size: a.size,
-                        kind: a.kind,
-                        url: a.url,
-                        ...(a.width !== undefined ? { width: a.width } : {}),
-                        ...(a.height !== undefined ? { height: a.height } : {}),
-                      })),
-                    },
-                    { homeMark: originHomeMark, principal: readerPrincipal },
-                  );
-                }
-              }
-            }
-            if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
-              setWorking(false);
-            }
-            return 'kept';
+            return preserveRefusedSendForReaderSwitch();
           }
         }
         const response = send.allowed
@@ -4231,6 +4233,9 @@ export const ChatPage: React.FC = () => {
               headers: { 'Content-Type': 'application/json' },
             });
         const body = await response.json().catch(() => null);
+        if (response.status === 409 && body?.code === 'origin_mismatch') {
+          return preserveRefusedSendForReaderSwitch();
+        }
         if (isSessionArchivedConflict(response.status, body)) {
           noteCertainSendRefusal(clientId);
           cancelPendingDraftSave(sessionId);
