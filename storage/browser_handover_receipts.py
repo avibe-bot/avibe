@@ -6,7 +6,7 @@ from heapq import merge
 from itertools import chain, groupby
 import time
 
-from sqlalchemy import inspect, select
+from sqlalchemy import select
 
 from config.json_time import parse_iso_datetime
 from core import device_channel_release
@@ -65,8 +65,17 @@ def _owner_subject(db, grant):
     ))
 
 
-def has_grant_storage(db):
-    return device_channel_release.SHIPS_V1 and inspect(db).has_table(grants.grants.name)
+def has_grant_storage(db) -> bool:
+    if not device_channel_release.SHIPS_V1:
+        return False
+    # Match SQLite reflection's main-then-temp lookup, never an attached DB.
+    # Under the writer we need only the first column, not one Python row for
+    # every column. Check this transaction's schema, without a process cache.
+    for schema in ("main", "temp"):
+        with db.exec_driver_sql(f'PRAGMA {schema}.table_info("{grants.grants.name}")') as columns:
+            if columns.returns_rows and columns.first() is not None:
+                return True
+    return False
 
 
 def parked_wait_exists(db, session_id):

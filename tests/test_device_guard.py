@@ -712,7 +712,7 @@ def test_the_session_check_stays_bounded(install, monkeypatch, his):  # noqa: F8
     with get_cached_sqlite_engine().connect() as conn:
         event.listen(Engine, "before_cursor_execute", hear)
         try:
-            assert device_guard.holds(conn, sid) and not device_guard.holds(conn, "another")
+            assert device_guard.holds(conn, sid, None) and not device_guard.holds(conn, "another", None)
         finally:
             event.remove(Engine, "before_cursor_execute", hear)
         plans = {" ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)) for sql, parameters in asked}

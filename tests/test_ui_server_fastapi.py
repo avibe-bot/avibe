@@ -3,6 +3,7 @@ import gzip
 import json
 import os
 import shutil
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -88,6 +89,20 @@ def test_compat_exception_log_preserves_error_and_request_metadata(caplog, dispa
     assert "NoneType: None" not in caplog.text
     for secret in ("query-secret", "header-secret", "cookie-secret", "body-secret"):
         assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("language, sentence", [
+    ("en", "Avibe was too busy just now, so this stopped."), ("zh-CN", "Avibe 刚才太忙，这一步停下了。"),
+])
+def test_a_busy_database_is_said_in_words_and_only_logged_as_sqlite_has_it(caplog, language, sentence):
+    from sqlalchemy.exc import OperationalError
+
+    error = OperationalError("UPDATE sessions", {}, sqlite3.OperationalError("database is locked"))
+    with app.test_request_context("/api/sessions/ses_a", method="PATCH", headers={"Accept-Language": language}):
+        response, status = ui_server.handle_exception(error)
+    body = json.loads(response.body)
+    assert status == 503 and body["error"] == {"code": "database_busy", "message": sentence}
+    assert "sqlite" not in response.body.decode().lower() and "database is locked" in caplog.text
 
 
 @pytest.mark.parametrize("native", [False, True])

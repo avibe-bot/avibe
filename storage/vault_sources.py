@@ -35,6 +35,7 @@ FIELD = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CODES = frozenset({
     "unreachable", "limit", "member_limit", "busy", "memory_limit", "token_refused", "revoked", "vault_gone", "too_many_vaults",
     "not_found", "too_large", "failed", "agent_required", "helper_unavailable", "cannot_open", "wrong_kind", "not_to_file",
+    "pipe_untrusted", "session_unavailable",
 })
 
 

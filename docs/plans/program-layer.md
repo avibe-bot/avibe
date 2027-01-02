@@ -301,13 +301,20 @@ the Vault's state. No session is used or kept.
 
 No layer is installed without a copy of the database of the same day. One is
 made every day and one more right before each change; the last two of each are
-kept. They are file-system clones beside the database. Measured with a copy of
-27 GB: 8 ms to 0.8 s for one copy, under a second of waiting for a writer, no
-space at first, and about 3.5 GB a day for what changes afterwards. Below 20 GB
-of free space the oldest go; below 10 GB all go, none is made, and a
-change is refused at the press, with that reason. Time Machine does not back them up, since it would
-take each for a new file of 27 GB. They lead back from a bad program; a broken
-disk needs a backup on another one.
+kept. They are file-system clones beside the database: each copy is a pair of
+`<name>.sqlite` and (when present) its sibling `<name>.sqlite-wal` cloned under
+one write lock without replaying WAL into the main file. To take a copy by hand,
+copy both `<name>.sqlite` and `<name>.sqlite-wal` together and run
+`PRAGMA integrity_check` after opening (taking only the main file without its
+WAL can be corrupt, not merely older, because a half-checkpointed page needs its
+WAL). Measured with a copy of 27 GB: 8 ms to 0.8 s for one copy, under a second
+of waiting for a writer, no space at first, and about 3.5 GB a day for what
+changes afterwards. Below 20 GB of free space the oldest go; below 10 GB all go,
+none is made, and a change is refused at the press, with that reason. Retired
+copies are renamed to `.deleting.*` under the lock and truncated gently in chunks
+outside the lock by `keep_room()`. Time Machine does not back them up, since it
+would take each for a new file of 27 GB. They lead back from a bad program; a
+broken disk needs a backup on another one.
 
 ## Pieces
 

@@ -55,13 +55,15 @@ def _patch_single_binary_table(
 def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
     table = av._load_digest_table()
     assert api.AVAULT_VERSION in table.versions
+    assert api.AVAULT_SOURCE_MIN_VERSION == "0.1.23"
+    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_SOURCE_MIN_VERSION)
     assert api.AVAULT_MAIL_MIN_VERSION == "0.1.21"
     assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_MIN_VERSION)
     assert api.AVAULT_MAIL_PIECES_MIN_VERSION == mail_pieces.AVAULT_MAIL_PIECES_MIN_VERSION == "0.1.22"
     assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_PIECES_MIN_VERSION)
     targets = {f"{system}-{arch}" for system in ("linux", "macos", "windows") for arch in ("arm64", "x64")}
     assert set(api._AVAULT_ARCHIVES) == targets
-    for minor in (8, *range(10, 23)):
+    for minor in (8, *range(10, 24)):
         assert set(table.releases[f"0.1.{minor}"]) == targets
     for target in api._AVAULT_ARCHIVES:
         pin = av.expected_avault_binary_digest(api.AVAULT_VERSION, target)
@@ -72,28 +74,35 @@ def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
         assert table.by_target_digest[target][sha] == (api.AVAULT_VERSION, size)
 
 
-def test_offline_rollback_skips_unknown_configured_binary_and_stages_legacy(monkeypatch, tmp_path):
-    # The previous Avibe knows only the old digest and manages the unversioned path.
+@pytest.mark.parametrize("previous,unknown", [("0.1.21", "0.1.22"), ("0.1.22", "0.1.23")])
+def test_offline_rollback_skips_unknown_configured_binary_and_stages_legacy(monkeypatch, tmp_path, previous, unknown):
+    # The previous Avibe knows only the old digest and its own install directory.
     old = b"#!/bin/sh\necho old\n"
-    target, _ = _patch_single_binary_table(monkeypatch, content=old, version="0.1.21")
+    target, _ = _patch_single_binary_table(monkeypatch, content=old, version=previous)
     legacy = Path.home() / ".local" / "bin" / av.avault_binary_name_for_target(target)
-    newer = legacy.parent / "avault-versions" / "0.1.22" / legacy.name
+    newer = legacy.parent / "avault-versions" / unknown / legacy.name
     newer.parent.mkdir(parents=True)
+    if previous == "0.1.22":
+        legacy = av.versioned_avault_path(previous, target)
+        legacy.parent.mkdir()
+        if not target.startswith("windows-"):
+            newer.with_name("avault-op-0123456789ab").write_bytes(b"inert")
     legacy.write_bytes(old)
     newer.write_bytes(old.replace(b"old", b"new"))  # Same length, unknown sum.
     for binary in (legacy, newer):
         binary.chmod(0o755)
-    configured = f"~/.local/bin/avault-versions/0.1.22/{legacy.name}"
-    monkeypatch.setattr(api, "AVAULT_VERSION", "0.1.21")
+    configured = f"~/.local/bin/avault-versions/{unknown}/{legacy.name}"
+    monkeypatch.setattr(api, "AVAULT_VERSION", previous)
     monkeypatch.setattr(api, "_avault_managed_bin_path", lambda target=None: legacy)
     monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: configured)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(api, "_download_pinned_release_file", lambda *_: pytest.fail("offline rollback downloaded"))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("discovery ran a candidate"))
 
-    assert api._resolve_avault_uncached() == (str(legacy.resolve()), "0.1.21")
+    assert api._resolve_avault_uncached() == (str(legacy.resolve()), previous)
     launch = av.prepare_verified_avault_launch(configured_path=configured)
-    assert launch.version == "0.1.21" and Path(launch.exec_path).read_bytes() == old
+    assert launch.version == previous and Path(launch.exec_path).read_bytes() == old
+    assert not api.avault_supports_onepassword()
     assert launch.resolved_source_path == str(legacy.resolve())
     result = api.refresh_avault_if_stale()
     assert result["ok"] and not result["changed"] and result["path"] == str(legacy.resolve())
@@ -102,6 +111,7 @@ def test_offline_rollback_skips_unknown_configured_binary_and_stages_legacy(monk
 @pytest.mark.parametrize("configured", [None, "avault", "legacy"])
 def test_reupgrade_reuses_verified_pin_without_download(monkeypatch, configured):
     old, new = b"old", b"new"
+    monkeypatch.setattr(api, "AVAULT_VERSION", "0.1.22")  # Exercise the original unversioned → versioned cutover.
     target, _ = _patch_single_binary_table(
         monkeypatch, content=new, version="0.1.22", extra_entries={"legacy": (old, "0.1.21")}
     )
@@ -382,10 +392,11 @@ def test_loader_env_isolation_posix_and_windows(monkeypatch):
 
     monkeypatch.setattr(av.os, "name", "nt")
     monkeypatch.setattr(av, "_windows_trusted_system_dirs", lambda: (r"C:\Windows\System32", r"C:\Windows"))
-    win_env = av.build_avault_subprocess_env(
-        base_env={"Path": r"C:\attacker", "SYSTEMROOT": r"C:\fake", "KEEP": "1"},
-        deliver_run=False,
-    )
+    base = {"Path": r"C:\attacker", "SYSTEMROOT": r"C:\fake", "KEEP": "1",
+            "AvaUlt_OP_Lifetime": "111", "AVAULT_SOURCE_RESULT": "222", "AVAULT_SOURCE_Request": "333"}
+    for deliver_run in (True, False):
+        win_env = av.build_avault_subprocess_env(base_env=base, deliver_run=deliver_run)
+        assert not {k.upper() for k in win_env} & {"AVAULT_OP_LIFETIME", "AVAULT_SOURCE_RESULT", "AVAULT_SOURCE_REQUEST"}
     assert win_env["PATH"] == r"C:\Windows\System32"
     assert win_env["SystemRoot"] == r"C:\Windows"
     assert win_env["WINDIR"] == r"C:\Windows"
@@ -434,7 +445,7 @@ def test_repair_decisions_bypass_poisoned_status_cache_and_install_rejects_missi
         lambda _url, dest, _size: (Path(dest).write_bytes(archive_bytes), archive_sha)[1],
     )
     monkeypatch.setattr(av, "expected_avault_binary_digest", lambda _ver, _target: None)
-    install_target = tmp_path / ".local" / "bin" / "avault-versions" / "0.1.22" / "avault"
+    install_target = tmp_path / ".local" / "bin" / "avault-versions" / api.AVAULT_VERSION / "avault"
     monkeypatch.setattr(api, "_avault_managed_bin_path", lambda _t=None: install_target)
 
     out = api.install_avault(force=True)

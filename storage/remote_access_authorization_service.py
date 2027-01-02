@@ -448,17 +448,20 @@ def browser_session_is_revoked(
     binding: str,
     subject: str,
     auth_time: int,
+    road: str | None,
 ) -> bool:
     with get_cached_sqlite_engine().connect() as conn:
-        return _session_revoked(conn, session_id, now, binding, subject, auth_time, strict=False)
+        return _session_revoked(conn, session_id, now, binding, subject, auth_time, strict=False, road=road)
 
 
-def _session_revoked(conn, session_id, now, binding, subject, auth_time, *, strict):
-    """Whether this session is over. Only one in this instance's own register ever began."""
+def _session_revoked(conn, session_id, now, binding, subject, auth_time, *, strict, road):
+    """Whether this session is over. Only one in this instance's own register ever began.
+
+    ``road``: the transport key by which whoever shows the session came, None by any other way (``device_guard.holds``)."""
     from storage.device_guard import holds
     from storage.device_registry import fenced, registered
 
-    if not registered(conn, binding, subject, session_id, now) or not holds(conn, session_id):
+    if not registered(conn, binding, subject, session_id, now) or not holds(conn, session_id, road):
         return True
     raw = conn.scalar(select(state_meta.c.value_json).where(
         state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + session_id
@@ -482,7 +485,7 @@ def live_authority_rows(conn, identity: Mapping[str, Any], now: int):
     """The canonical session, binding and claims inputs in the caller's read snapshot."""
     instance, subject = identity['instance_id'], identity['sub']
     revoked = _session_revoked(conn, identity['browser_session_id'], now, identity['_device_binding'],
-                               subject, identity['auth_time'], strict=True)
+                               subject, identity['auth_time'], strict=True, road=identity.get('_road'))
     binding = _load_binding_state_from_connection(conn)
     if binding and binding['state'] == INSTANCE_BINDING_STATE_INVALID:
         raise ValueError('invalid instance binding')

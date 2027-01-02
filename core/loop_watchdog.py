@@ -40,7 +40,7 @@ from collections.abc import Callable
 from importlib.machinery import ModuleSpec
 from types import CodeType, FunctionType, ModuleType
 
-from core.warm_gc_baseline import can_freeze
+from core.warm_gc_baseline import can_freeze, pace_warm_collections, restore_service_threshold
 from core.loop_watchdog_events import (
     EVENT_MARKER,
     MAX_EVENT_BYTES,
@@ -131,6 +131,7 @@ class EventLoopWatchdog:
         self._warm_since = None
         self._trigger_candidates = -1
         self._freeze_state = "off"
+        self._paced_gc = False
         self._freeze_lock = threading.Lock()
         self._freeze_due = False
         self._freeze_since = float("inf")
@@ -163,6 +164,9 @@ class EventLoopWatchdog:
             was = self._freeze_state
             if was == "frozen":
                 gc.unfreeze()  # restore normal collection; do not force a full sweep
+                if self._paced_gc:
+                    restore_service_threshold()
+                    self._paced_gc = False
             if was in ("armed", "frozen"):
                 self._freeze_state = "retired"
         if was in ("armed", "frozen"):
@@ -178,6 +182,7 @@ class EventLoopWatchdog:
                 return
             gc.freeze()
             self._freeze_state = "frozen"
+            self._paced_gc = pace_warm_collections()
             streams = _active_requests
         logger.warning("Warm GC trial frozen: open_streams=%d", streams)
 

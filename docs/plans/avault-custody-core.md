@@ -9,14 +9,42 @@ Avibe side** — how the Python daemon integrates avault — and stays in sync w
 
 ## Connected 1Password accounts (external sources)
 
-A browser seals a service-account token to the resident agent, bound to a home-issued
+A browser seals a service-account token to avault, bound to a home-issued
 one-use challenge and a new source id. Only a bound Owner may connect, replace or
 forget it. See avault DESIGN §10.1a and Appendix C. The only reusable credential
 Avibe stores for a source is its machine-sealed **source envelope**, behind the
 existing data-query fence. It never becomes a local value envelope. The verified
-binary's keyless `source helper` reports capability and the sibling basename;
-Python transports the sibling, only avault verifies or starts it. No Windows or
+binary's keyless `source helper` reports capability, the sibling basename and
+full digest; a version alone is insufficient. Python transports the sibling;
+only avault verifies it for launch and starts it. The Unix resident path has no
 one-shot fallback. The release pin and browser changes ship independently.
+
+**Windows service contract.** A command job cannot own the shared session. The
+controller service owns startup, retirement and the lifetime pipe; the UI server
+and CLI are separate processes. Keep the one-use protected challenge receiver
+only in service memory. Never persist it or return it to the browser. Windows
+sources require the user-DPAPI envelope scheme in both layers. A failed open
+leaves the existing source intact. Ordinary local secret custody is unchanged.
+
+- Serialize starts with retirement per source. Revalidate the current sealed
+  source before ensuring a session. Launch through the verified one-shot binary
+  with only the lifetime read handle. Track process exit, not just a PID, and
+  end sessions on disconnect, replacement, shutdown, reset or generation change.
+  Never replace a busy executable in place.
+- Commands perform their own authorized run, fetch or TOTP exchange. Never relay
+  a command, its output or a field through the service. For a Windows source run
+  use `source exchange --run-stdio` with the private request reader and result
+  writer from avault Appendix C. Preserve the caller's stdin, stdout and stderr
+  for the command. Never retry the old form on refusal: piped input can itself
+  be valid control JSON. Reject any source-to-file plan before dispatch.
+- Count every start and use frame once, including errors and single-use sessions.
+  Only pre-admission busy is retriable. A successful short TOTP read returns a
+  boundary, not a code; wait cancellably outside the service and reconnect once
+  after revalidation. Never replay an uncertain delivery.
+- Check the staged pair, challenge consumption, cancellation, accounting and
+  lifecycle with synthetic fixtures and hosted Windows processes. The installed
+  service, credential binding, fault and real provider checks are separate from
+  the build and must precede enabling a signed managed pair.
 
 - Keep one Standard policy/ACL and global name per reference in `vault_secrets`.
   Preserve names across title edits; tombstone missing ids, including fields.
@@ -62,7 +90,9 @@ A letter is not a Vault secret. The local Avibe mail service is the sole consumi
 
 File attachments require `avault 0.1.22` for `avault mail seal-piece|open-piece`. The same mail service alone sends and receives up to 16 MiB of plaintext per piece through one-shot binary pipes. Neither operation is exposed to Agents or User Vault callers. Letters without files still work with `0.1.21`.
 
-For the one-week offline rollback window, Avibe installs `0.1.22` under `~/.local/bin/avault-versions/0.1.22/` and sets `agents.avault.cli_path` to its `avault` executable (`avault.exe` on Windows). It leaves the verified `0.1.21` at `~/.local/bin/avault` untouched. An older Avibe skips the unknown digest without running the new binary and finds the old one even offline. Both versions must pass the launching Avibe's own digest check before each start. Moving the pin back to the unversioned location after the window is a separate change.
+Avibe installs the managed pin under `~/.local/bin/avault-versions/<version>/` and selects that executable in `agents.avault.cli_path`. The first source-capable pin, `0.1.23`, requires the sibling-aware staging verifier above. On macOS and Linux avault identifies the helper; on Windows the archive contains only `avault.exe`. The source floor does not raise the minimum for local secrets. Activation uses the existing resident generation check: retire a stale resident and its Protected grants, not Standard approvals or a resident already on the new binary.
+
+For offline rollback leave `0.1.22` in its versioned folder and the legacy `0.1.21` at `~/.local/bin/avault` untouched. Older Avibe skips a configured executable of unknown digest without running it, and finds the previous verified installation. Each launch requires the running Avibe's own digest check.
 
 Neither `sys.*` operations nor User Vault delivery, grants or signing accept mail slots, letters or attachment pieces. Avibe stores the sealed slot and public metadata in `state/mail-key.json`; private keys stay in `avault`. There is no Python crypto fallback. The machine-rooted OS-account boundary and its same-UID limits apply. See `avault/docs/DESIGN.md` §10.3 and Appendix C for the `avault:mail:*:v1` slot domains and wire contract.
 
