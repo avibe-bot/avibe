@@ -212,7 +212,7 @@ def _desktop_asks_for_the_binding():
 
 
 def _said(caplog):
-    return [r.getMessage() for r in caplog.records if "plaintext_deferred" in r.getMessage()]
+    return [r.getMessage() for r in caplog.records if "reason=remote_" in r.getMessage()]
 
 
 def test_a_move_that_finds_the_binding_in_use_is_tried_again_soon(ready, caplog):
@@ -233,10 +233,13 @@ def test_what_stays_in_the_way_is_looked_at_with_the_ordinary_pace_again(ready, 
     monkeypatch.setattr(api, "avault_supports_system_secrets", lambda: False)
     monkeypatch.setattr(api, "ensure_avault_installed", lambda force: fetched.append(force))
     system._write_move_note(0)
+    monkeypatch.setattr(system, "_automatic_sealing_allowed", lambda: True)
+    ready.slack.bot_token = "xoxb-fixture"  # Another credential of this home needs avault just as much.
+    ready.save()
     with caplog.at_level("INFO", logger=system.logger.name):
         soon = [not system.maintain_config_credentials() for _ in range(system._QUICK_MOVE_TRIES + 2)]
     assert soon == [True] * system._QUICK_MOVE_TRIES + [False, False]
-    assert len(fetched) == 3  # The first look and the two ordinary ones. The quick ones only look.
+    assert len(fetched) == 6  # Both credentials, at the first look and the two ordinary ones. A quick one only looks.
     assert _said(caplog) == [f"plaintext_deferred reason=remote_avault_missing try={n}" for n in range(1, 15)]
 
 

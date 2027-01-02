@@ -1185,6 +1185,8 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         if (store.allow_remote_access_sealing and any(getattr(cloud, item.field) for item in REMOTE_FIELDS)
                 and all(cloud.has_credential(item.field) for item in REMOTE_FIELDS)):
             again = _move_remote(store, cloud, cancel_event)
+            if again and _move_tries > 1:
+                return False  # A quick look is for the move alone; the rest of the pass keeps its own pace.
         if _automatic_sealing_allowed():
             plaintext = {
                 item.key: value for item in ACTIVE_FIELDS

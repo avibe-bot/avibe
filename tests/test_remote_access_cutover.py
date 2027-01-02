@@ -476,7 +476,7 @@ def test_rollback_mixed_binding_needs_direct_proof_before_reseal(ready, owner, m
         monkeypatch.setattr(api, 'avault_system_unseal', locked)
     before = paths.get_config_path().read_bytes()
     envelopes = {p: p.read_bytes() for p in owner.root.rglob('*.envelope.json')}
-    assert system.maintain_config_credentials()
+    assert not system.maintain_config_credentials()
     assert paths.get_config_path().read_bytes() == before
     assert {p: p.read_bytes() for p in owner.root.rglob('*.envelope.json')} == envelopes
 
@@ -487,10 +487,10 @@ def test_live_admission_then_crash_journal_both_exclude_migration(ready, kind):
     journal = binding_admission.reset_intent_path() if kind == 'reset' else remote._pending_pairing_path()
     before = paths.get_config_path().read_bytes()
     with binding_admission.admitted(kind):
-        assert system.maintain_config_credentials()
+        assert not system.maintain_config_credentials()
         assert paths.get_config_path().read_bytes() == before
         journal.touch()
-    assert system.maintain_config_credentials()
+    assert not system.maintain_config_credentials()
     assert paths.get_config_path().read_bytes() == before
     journal.unlink()
     assert system.maintain_config_credentials()
