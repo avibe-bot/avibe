@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from base64 import urlsafe_b64encode
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from config.credential_fields import HOME_SIGNING_KEY
 from config.v2_config import V2Config, VibeCloudRemoteAccessConfig, config_file_lock
 from vibe import binding_admission
-from vibe.home_statement import Statement
+from vibe.home_statement import Statement, verify
 from vibe.system_secrets import SystemSecretStore
 
 
@@ -30,6 +32,14 @@ def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) -> 
     return True
 
 
+def _sign(store: SystemSecretStore, config: V2Config, statement: Statement) -> tuple[str, dict[str, str]]:
+    """Keep the unsealed seed inside this call. Return only the local public key and signed wire."""
+    seed = store.resolve(config, fields=(HOME_SIGNING_KEY,)).values[HOME_SIGNING_KEY.key]
+    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+    public_key = urlsafe_b64encode(key.public_key().public_bytes_raw()).decode('ascii').rstrip('=')
+    return public_key, statement.sign(key)
+
+
 def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> dict[str, str] | None:
     """First eligible observation creates the key. Only an unnamed key may be created automatically."""
     try:
@@ -44,11 +54,12 @@ def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> 
         config = V2Config.load(store.config_path, recover=False)
         if config.has_saved_binding or config.remote_access.vibe_cloud != cloud:
             return None
-        result = store.resolve(config, fields=(HOME_SIGNING_KEY,))
-        seed = result.values.get(HOME_SIGNING_KEY.key)
-        if not seed:
+        public_key, signed = _sign(store, config, statement)
+        # Validate the wire against the local key and the exact snapshot requested by
+        # the lifecycle. The lifecycle checks the clock again when publishing it.
+        checked = verify(signed, public_key=public_key, instance_id=cloud.instance_id, now=statement.issued_at)
+        if checked is None or checked.fields != statement:
             return None
-        signed = statement.sign(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed)))
         # Custody ran without the config lock. Do not export an obsolete result.
         if (V2Config.load(store.config_path, recover=False).remote_access.vibe_cloud == cloud
                 and SystemSecretStore().allow_remote_access_sealing and not binding_admission.reset_in_progress()):

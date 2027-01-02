@@ -134,6 +134,16 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
     assert 'private error' not in caplog.text
 
 
+def test_publication_checks_the_signed_bytes_against_the_requested_fields(home, monkeypatch):
+    from dataclasses import replace
+
+    home_signing.refresh(_cloud(), None)
+    sign = Statement.sign
+    # Even a valid signature over a different endpoint must not accompany this offer.
+    monkeypatch.setattr(Statement, 'sign', lambda fields, key: sign(replace(fields, endpoint_id='cd' * 32), key))
+    assert home_signing.refresh(_cloud(), _statement()) is None
+
+
 def test_binding_replacement_drops_signer_and_stale_writer_cannot_bring_it_back(home):
     store, _ = home
     home_signing.refresh(_cloud(), None)
