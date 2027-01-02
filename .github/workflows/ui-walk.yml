@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: matrix.pages == 'new'
         with:
-          ref: b2ca5df597ae5c0bf8b511262000b0552900be24
+          ref: d32d47e3d0678a5e47d702a8374e94b4c4308977
           path: new-pages
       - name: The pages of the change over the wheel's
         if: matrix.pages == 'new'

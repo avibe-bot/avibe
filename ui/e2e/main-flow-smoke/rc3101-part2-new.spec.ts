@@ -1618,13 +1618,19 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const t0 = Date.now();
     const log: { t: number; method: string; path: string; what: 'ok' | 'cut' | 'refused' | 'away' }[] = [];
     let down = false;
-    let cutNext: string | null = null; // one request of this path loses its line in the middle
+    // A request of this path loses its line, and so does the browser's own second try on a fresh connection.
+    let cutNext: string | null = null;
+    let cutUntil = 0;
     let refuse: string | null = null;
     const near = new Set<net.Socket>();
     const proxy = http.createServer((req, res) => {
       const path = new URL(req.url ?? '/', ready.base_url).pathname;
       const note = (what: 'ok' | 'cut' | 'refused') => log.push({ t: Date.now() - t0, method: req.method ?? '', path, what });
-      if (cutNext && path.endsWith(cutNext)) { cutNext = null; note('cut'); req.socket.destroy(); return; }
+      if (cutNext && path.endsWith(cutNext)) {
+        cutUntil ||= Date.now() + 120;
+        if (Date.now() < cutUntil) { note('cut'); req.socket.destroy(); return; }
+        cutNext = null; cutUntil = 0;
+      }
       if (refuse === path) { note('refused'); res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"walk_refusal"}'); return; }
       note('ok');
       const far = http.request({ host: home.hostname, port: home.port, method: req.method, path: req.url, headers: req.headers }, (answer) => {
@@ -1663,6 +1669,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const page = await ctx.newPage();
     const direct = await makeContext(browser, 'desktop', { theme: 'light', engine });
     const other = await direct.newPage();
+    /** What the page itself sends; the browser may send one of them twice by its own. */
+    const sent: string[] = [];
+    page.on('request', (one) => { if (one.method() !== 'GET') sent.push(`${one.method()} ${new URL(one.url()).pathname}`); });
     const red = () => page.evaluate(() => (window as unknown as { redSeen: { at: string; line: string }[] }).redSeen);
     const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
     const rows = page.locator('[data-todo-tab] [data-todo]:not([data-flip-ghost] *)');
@@ -1746,16 +1755,19 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await expect(rows, '[Q_7871_RETRY]').toHaveCount(1, { timeout: 10_000 });
       await expect(page.getByText('读不到待办。')).toHaveCount(0);
 
-      // 5. A write cut on its way goes out once.
-      const writes = log.length;
-      cutNext = '/todo';
-      await rows.first().hover();
-      await rows.first().locator('[data-todo-cross]').first().click();
-      await page.waitForTimeout(8_000);
-      facts.writes = log.slice(writes).filter((each) => each.method !== 'GET' && each.path.endsWith('/todo'));
-      await shot(page, outDir, 'q5-a-write-cut');
-      expect((facts.writes as typeof log).filter((each) => each.what === 'cut').length, '[Q_RIG] the write was cut').toBe(1);
-      expect((facts.writes as typeof log).length, '[Q_7871_WRITE_ONCE]').toBe(1);
+      // 5. A write cut on its way goes out once. (The cross of a row is the computer's.)
+      if (device === 'desktop') {
+        sent.length = 0;
+        cutNext = '/todo';
+        await rows.first().hover();
+        await rows.first().locator('[data-todo-cross]').first().click();
+        await page.waitForTimeout(8_000);
+        cutNext = null; cutUntil = 0;
+        facts.writes = sent.filter((each) => each.endsWith('/todo'));
+        await shot(page, outDir, 'q5-a-write-cut');
+        expect(log.some((each) => each.method === 'PUT' && each.what === 'cut'), '[Q_RIG] the write was cut').toBe(true);
+        expect((facts.writes as string[]).length, '[Q_7871_WRITE_ONCE]').toBe(1);
+      }
       ok = true;
     } finally {
       await writeCaseReport(outDir, 'q', { case: 'q', ok, facts, red: await red().catch(() => null) });
