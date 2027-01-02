@@ -1,7 +1,7 @@
 // Proposed: every member of an Avibe connects his own iPhone's Apple Health to it. What differs from the
-// frames of mobile-app/disclosures: the sheet before he connects says where it goes, which kinds, and one
-// sentence on who can read it (the rest behind the details button); the account row then says which Avibe
-// it is synced to. The sheet is native: kit/ios-consent-sheets.tsx draws the stand-in; the account page is
+// frames of mobile-app/disclosures: the sheet before he connects, one for the owner and every member, says
+// where it goes, which kinds, and one sentence on who can read it (the rest behind the details button);
+// the account row then says which Avibe it is synced to. The sheet is native: kit/ios-consent-sheets.tsx draws the stand-in; the account page is
 // the shipped one. Both languages: `npm run design:shot -- mobile-app/members-health --lang en`.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -75,14 +75,13 @@ const accountSheet = (health: Health) => () => (
   </NativeSheet>
 );
 
-/** The sheet with its one sentence, in the frame's language. `everybody`: the sentence without "other",
- *  which is true for the owner as well, so one sheet serves both. */
-function Sheet({ everybody = false }: { everybody?: boolean }) {
+/** The one short sheet, for the owner and for every member who may connect: its sentence is true for both. */
+function Sheet() {
   const en = useTranslation().i18n.language.startsWith('en');
   const told = en
-    ? `The owner and ${everybody ? '' : 'the other '}members of this Avibe can read this through its partners, and it may go to the AI services it uses.`
+    ? 'The owner and members of this Avibe can read this through its partners, and it may go to the AI services it uses.'
     // Each phrase stays whole when the sentence breaks.
-    : [`这台 Avibe 的所有者和${everybody ? '' : '其他'}成员，`, '都能通过伙伴', '读到这些数据，', '也可能交给', '它用的 AI 服务。'].map((phrase) => (
+    : ['这些数据，', '这台 Avibe 的所有者和成员', '都能通过伙伴读到，', '也可能交给它用的 AI 服务。'].map((phrase) => (
       <span key={phrase} className="inline-block">{phrase}</span>
     ));
   return <AppleHealthSheet instance={family.name} origin={family.url} told={told} underneath={accountPage({ syncedTo: null, onOpen: noop })} />;
@@ -98,8 +97,7 @@ const frame = (name: string, title: string, render: () => ReactNode, home = fals
 });
 
 const designFrames = frames([
-  frame('sheet', 'App · 成员连接之前：同步到哪一台、哪几类数据、一句话说谁能读到；其余在 ⓘ 后面', () => <Sheet />),
-  frame('sheet-everybody', 'App · 同一页，那句话去掉「其他」：对主人也成立，主人和成员用同一页', () => <Sheet everybody />),
+  frame('sheet', 'App · 连接之前，所有者和成员同一页：同步到哪一台、哪几类数据、一句话说谁能读到；其余在 ⓘ 后面', () => <Sheet />),
   frame('row-on', 'App · 账号页 ·「Apple 健康」一行：已同步到哪一台', accountSheet({ syncedTo: family.name, onOpen: noop }), true),
   frame('row-off', 'App · 账号页 ·「Apple 健康」一行：未连接', accountSheet({ syncedTo: null, onOpen: noop }), true),
 ]);
