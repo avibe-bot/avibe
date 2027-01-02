@@ -1,15 +1,11 @@
 // Proposed: the App when the computer does not answer. Native iOS chrome the web cannot render, drawn
 // from the SwiftUI views in ios/Avibe/RootView.swift. The card over a kept page and the screen with
 // nothing kept are shipped (their words are the App's own). New: where the way on is the code on the
-// computer, the scan stands in Retry's place, and the scanner; and the question before the App forgets
-// a computer. Static: no effects, tokens from ui/src/index.css only.
+// computer, the scan stands in Retry's place, and the scanner. Static: no handlers, no effects, tokens
+// from ui/src/index.css only.
 import { CameraOff, WifiOff, X } from 'lucide-react';
-import { useTranslation } from 'react-i18next';
-import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
-
-const noop = () => {};
 
 /** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`): one line each, as the App cuts
  *  them, clear of the field. `scan`: the way on is the code on the computer. */
@@ -88,28 +84,5 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
         </div>
       )}
     </div>
-  );
-}
-
-/** The question before the App forgets a computer, asked by a long press on its row in the App's
- *  list: the shipped ConfirmDialog with draft words. */
-export function ForgetComputerQuestion({ instance }: { instance: string }) {
-  const t = useDraft();
-  const { language } = useTranslation().i18n;
-  return (
-    <ConfirmDialog
-      open
-      onOpenChange={noop}
-      destructive
-      title={t('忘记这台电脑？', 'Forget this computer?')}
-      description={language.startsWith('en')
-        ? `To open ${instance} again, this phone will need to scan the code on that computer, or wait to be confirmed as a new device.`
-        // Each phrase stays whole when the sentence breaks.
-        : [`之后要再打开「${instance}」，`, '这台手机需要', '重新扫描电脑上的二维码，', '或作为新设备等待确认。'].map((phrase) => (
-          <span key={phrase} className="inline-block">{phrase}</span>
-        ))}
-      confirmLabel={t('忘记', 'Forget')}
-      onConfirm={noop}
-    />
   );
 }
