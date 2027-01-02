@@ -15,7 +15,7 @@ WORK, VENV, HOW = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 sys.argv[3] = "1"
 exec(Path("row17/long_wait.py").read_text().split("\nserver = ")[0].replace('"input_tokens": 9', '"input_tokens": 9000'))  # the provider that says a word back, must(), kit
 CHATS, BACK = 5, 150
-gate = threading.Condition()
+gate, active = threading.Condition(), []
 refusing, began, held, refused, packed = False, None, {"claude": set(), "gpt": set()}, [], collections.Counter()
 
 
@@ -28,6 +28,10 @@ class Refuses(Provider):  # noqa: F821
             raw = gzip.decompress(raw)
             self.headers.replace_header("Content-Length", str(len(raw)))
         text = raw.decode(errors="replace")
+        if "WORD-CODEX" in text:  # What stands in the active user role: behind the last thing anybody else said.
+            items = json.loads(text).get("input") or []
+            behind = max([n for n, each in enumerate(items) if each.get("role") == "assistant" or str(each.get("type")).endswith(("_call", "_output", "reasoning"))] or [-1])
+            active.append((time.time(), sorted(set(re.findall(r"WORD-(CODEX[A-Z][0-9])", json.dumps([each for each in items[behind + 1:] if each.get("role") == "user"]))))))
         side = "claude" if self.path.split("?")[0].endswith("/messages") else "gpt"
         if not refusing or "count_tokens" in self.path:
             line, self.rfile = self.rfile, io.BytesIO(raw)
@@ -148,6 +152,11 @@ if HOW == "codex":
     sys.exit(bool(lost))
 for name in chats:
     s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}1")
+if HOW.startswith("first"):
+    for number in (2, 3):  # Written at once behind the first, while that is not answered.
+        for name in chats:
+            if name.startswith("CODEX"):
+                s.say(chats[name], f"Answer with the word I send, nothing else: WORD-{name}{number}")
 must(not (left := everybody(1, 240)), f"all twenty are answered before anything is refused: {left}")  # noqa: F821
 for name in left:
     print("   ", name, json.dumps(rows(name))[:500], flush=True)
@@ -161,6 +170,23 @@ if HOW.startswith("first"):  # Only the first answers, and the whole log of a ch
             if "Traceback" in "".join(text[n + 1:n + 2]):
                 print("\n".join("   L    " + line[:200] for line in text[n + 1:n + 40]), flush=True)
     print(f"RESULT {len(left)} of 20 first messages unanswered: {left}", flush=True)
+    codex = [name for name in chats if name.startswith("CODEX")]
+    until = time.time() + 90
+    while time.time() < until and not all(answers(name, f"{name}3-OK") for name in codex if name not in left):
+        time.sleep(2)
+    time.sleep(8)
+    wrong = []
+    for name in codex:
+        seen = {n: sum(f"{name}{n}" in marks for _at, marks in active) for n in (1, 2, 3)}
+        order = [n for _at, marks in active for n in (1, 2, 3) if f"{name}{n}" in marks]
+        mine = [text[-9:] for author, _kind, text in rows(name) if author == "user"]
+        errors = [text[:160] for author, kind, text in rows(name) if author != "user" and kind != "result"]
+        ok = all(n == 1 for n in seen.values()) and order == sorted(order) and answers(name, f"{name}1-OK") == 1 and answers(name, f"{name}3-OK") == 1 and len(mine) == 3 and not errors
+        print(("ok  " if ok else "BAD ") + f"{name}: in the active user role {seen}, in the order {order}; his words in the chat: {len(mine)}; answers {[text for author, _k, text in rows(name) if author != 'user']}", flush=True)
+        if not ok:
+            wrong.append(name)
+    print(f"RESULT Codex chats not right: {len(wrong)} of 5 {wrong}", flush=True)
+    left = left or wrong
     s.stop()
     sys.exit(bool(left))
 time.sleep(10)

@@ -106,6 +106,81 @@ jobs:
           path: shots-new
           if-no-files-found: ignore
           retention-days: 3
+  codex-wheel:
+    if: contains(github.event.head_commit.message, '[codexfirst]')
+    # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 3b1fb91277113c8ed71fb8481a9fe6d2044cceeb
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+      - run: cd ui && npm ci && npm run build
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AVIBE_PACKAGE_CONTRACT_VERSION: 3.0.99rc1
+          SETUPTOOLS_SCM_PRETEND_VERSION: 3.0.99rc1
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: 3.0.99rc1
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python scripts/prepare_local_show_runtime_manifest.py
+          python -m build --wheel
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: codex-wheel-linux
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+  codex-first:
+    needs: codex-wheel
+    if: contains(github.event.head_commit.message, '[codexfirst]')
+    name: First words to Codex, ${{ matrix.which }}, ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [head, rc9]
+        part: [1, 2, 3]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 3b1fb91277113c8ed71fb8481a9fe6d2044cceeb
+          path: exact
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.which }}" = head ]; then gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
+          else gh release download gh-v3.3.1rc9 -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
+          W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          A=$(find "$RUNNER_TEMP/v" -path '*modules/agents/codex/agent.py'); git -C exact rev-parse HEAD; sha256sum "$A" exact/modules/agents/codex/agent.py
+          if [ "${{ matrix.which }}" = head ]; then diff -rq -x __pycache__ "$(dirname "$A")" exact/modules/agents/codex && echo "RESULT the installed Codex adapter is that of $(git -C exact rev-parse HEAD)"; fi
+          sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
+          export PYTHONDONTWRITEBYTECODE=1; bad=0
+          for n in 1 2 3 4; do
+            python3 row17/together.py "$RUNNER_TEMP/work$n" "$RUNNER_TEMP/v" first$n > out.txt 2>&1 || bad=$((bad + 1)); echo "=== try $n"; cat out.txt
+            pkill -9 -f "$RUNNER_TEMP/v/" || true; pkill -9 codex || true; sleep 3
+          done
+          echo "RESULT ${{ matrix.which }}: $bad of 4 tries not right"; exit $((bad > 0))
   wheel:
     if: contains(github.event.head_commit.message, '[new]')
     # The steps of lint.yml's build-linux-artifacts, on the exact head of the PR: its own CI builds no wheel.
