@@ -1474,6 +1474,14 @@ class _ModelHubUsageAndProbeMixin:
             return route.backend, route.requested_model
         return None
 
+    async def models_well_at(self, source_id: str, backend: str, model_id: str) -> set[str]:
+        """The models this route asks at this Source that nobody has been refused since they last answered."""
+        route = await self._managed_recovery_route(backend, model_id)
+        return {
+            hop.model_id for hop in (route.inspected_hops if route else ())
+            if hop.source_id == source_id and hop.model_id and hop.runnable and hop.recovery is None
+        }
+
     async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
         """Half-open eligibility is not permission to send an ordinary failure notice."""
         return await self.held_notice_route(backend, model_id) is not None

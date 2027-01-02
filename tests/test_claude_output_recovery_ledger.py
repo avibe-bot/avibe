@@ -729,12 +729,17 @@ async def test_detached_claim_retry_keeps_batch_boundary_with_real_dispatcher(
             assert registry.has_claimed_output("claude", key)
             assert delivery.sent == []
             delivery.fail_delivery = False
-            await asyncio.wait_for(_wait_until(lambda: len(delivery.sent) == 2), 1)
+            # The transport records each send before the dispatcher settles its claim.
+            await asyncio.wait_for(
+                _wait_until(lambda: len(delivery.sent) == 2 and not registry.has_claimed_output("claude", key)),
+                1,
+            )
             assert delivery.sent == ["EXACT TERMINAL TEXT", "later task output"]
             if not bound_receipt:
                 assert len(set(binding_attempts)) == 1
             assert record.output.idempotency_key == output_identity
-            assert not registry.has_claimed_output("claude", key)
+            # Delivered first, settled a moment later.
+            await asyncio.wait_for(_wait_until(lambda: not registry.has_claimed_output("claude", key)), 1)
             assert not registry.has_completed_output("claude", key)
             assert activity_store.list_activities() == []
             assert SessionActivityRegistry(activity_store).drain_recovered_terminals() == []
