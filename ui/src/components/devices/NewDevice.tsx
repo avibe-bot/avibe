@@ -447,7 +447,7 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
         <div className="mb-5 font-mono text-[12px] text-muted">{host}</div>
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
         <h1 ref={said} tabIndex={-1} className="text-xl font-semibold text-foreground outline-none">
-          {t(over ? (state === 'done' ? 'devices.guard.passkey.page.done' : 'devices.guard.passkey.page.late') : again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
+          {t(over ? (state === 'done' ? (again ? 'devices.guard.passkey.page.doneAgain' : 'devices.guard.passkey.page.done') : 'devices.guard.passkey.page.late') : again ? 'devices.guard.passkey.enableIt' : 'devices.guard.passkey.createIt')}
         </h1>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">
           {t(over ? (state === 'done' ? 'devices.guard.passkey.page.doneLead' : 'devices.guard.passkey.page.lateLead') : 'devices.guard.passkey.ask')}
@@ -466,7 +466,7 @@ export function PasskeyPage({ host, state, again = false, onMake }: { host: stri
 
 /** 「通行密钥」 under the switch for new devices, in the form of 「连接方式」: none yet, the one that counts, one that a
  *  sign-out stopped, or one made for an address this Avibe no longer has. Not drawn while the lines after the switch ask.
- *  Without `onMake` this place cannot ask for it: then the row only says how it stands. */
+ *  Without `onMake` this place cannot ask for it: the button's place says where it can be done. */
 export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay; onMake?: () => void; onRemove?: () => void }) {
   const { t, i18n } = useTranslation();
   const [removing, setRemoving] = useState(false);
@@ -475,8 +475,9 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
   const asks = removing && held;
   const keeper = held ? vaultPasskeyPlaceName(passkey.keeper, t) : null;
   const made = held && passkey.madeAt ? t('devices.guard.passkey.madeOn', { date: longDay(passkey.madeAt, i18n.language) }) : null;
-  const button = (label: string, press: () => void, variant: 'secondary' | 'ghost' | 'destructive' = 'secondary', mark?: object) => (
-    <Button variant={variant} size="xs" aria-disabled={busy} className={cn('shrink-0', RESTING)} onClick={() => { if (!busy) press(); }} {...mark}>
+  // `quiet`: a rare act that stands on the row all the time takes the row's own grey until it is pressed.
+  const button = (label: string, press: () => void, variant: 'secondary' | 'ghost' | 'destructive' = 'secondary', mark?: object, quiet = false) => (
+    <Button variant={variant} size="xs" aria-disabled={busy} className={cn('shrink-0', quiet && 'text-muted', RESTING)} onClick={() => { if (!busy) press(); }} {...mark}>
       {busy && variant !== 'ghost' && <LoaderCircle className="motion-safe:animate-spin" />}
       {label}
     </Button>
@@ -485,6 +486,8 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
     : passkey.failed ? <span role="alert" className="text-gold-ink">{t('devices.guard.failed')}</span>
       : state === 'stopped' ? t('devices.guard.passkey.stopped', { device: passkey.stopped || t('devices.kindName.other') })
         : state === 'moved' ? t('devices.guard.passkey.moved') : null;
+  // Where the button would stand, in a place that cannot ask for the touch.
+  const elsewhere = onMake || state === 'counts' ? null : t(state === 'stopped' ? 'devices.guard.passkey.enableElsewhere' : 'devices.guard.passkey.createElsewhere');
   return (
     // A sentence keeps its width: on a phone the buttons go under it.
     <div data-passkey-row={state} className="flex flex-wrap items-center justify-end gap-x-3 border-t border-border px-5 py-1.5 text-[12px] text-muted">
@@ -495,13 +498,14 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
       <span className="flex min-w-0 items-center justify-end gap-2.5">
         {!asks && (held
           ? <span role={passkey.fresh ? 'status' : undefined} className={cn('text-right leading-relaxed', passkey.fresh ? 'text-mint-ink' : 'text-foreground')}>{joinParts(t, [keeper, made])}</span>
-          : state === 'none' && <span>{t('devices.guard.passkey.none')}</span>)}
+          : state === 'none' && <span>{joinParts(t, [t('devices.guard.passkey.none'), elsewhere])}</span>)}
         {asks ? <>
           {button(t('common.cancel'), () => setRemoving(false), 'ghost')}
           {button(t('common.delete'), () => { setRemoving(false); onRemove?.(); }, 'destructive', { 'data-passkey-remove': '' })}
         </> : <>
-          {held && onRemove && button(t('common.delete'), () => setRemoving(true), 'ghost', { 'data-passkey-delete': '' })}
+          {held && onRemove && button(t('common.delete'), () => setRemoving(true), 'ghost', { 'data-passkey-delete': '' }, true)}
           {state !== 'counts' && onMake && button(t(state === 'stopped' ? 'devices.guard.passkey.enable' : 'devices.guard.passkey.create'), onMake, 'secondary', { 'data-passkey-make': '' })}
+          {state !== 'none' && elsewhere && <span data-passkey-elsewhere="">{elsewhere}</span>}
         </>}
       </span>
     </div>

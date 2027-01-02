@@ -10921,20 +10921,23 @@
         "title": "通行密钥",
         "none": "未创建",
         "create": "创建",
+        "createElsewhere": "在浏览器里创建",
         "createIt": "创建通行密钥",
         "enable": "启用",
+        "enableElsewhere": "在浏览器里启用",
         "enableIt": "启用通行密钥",
-        "ask": "手边没有其他设备时，可以用通行密钥确认新设备。",
+        "ask": "其他设备都用不了时，可以用通行密钥确认新设备。",
         "madeOn": "{{date}}创建",
-        "stopped": "退出「{{device}}」以后停用了。在这里验证一次，就能再用。",
+        "stopped": "退出「{{device}}」以后停用了。那台要是丢了，删除这一把，再创建新的。",
         "moved": "Avibe 的地址变了，需要重新创建。",
         "removeAsk": "删除后，不能再用它确认新设备。",
         "keptAs": "确认新设备 · {{host}}",
         "page": {
-          "done": "好了",
+          "done": "通行密钥已创建",
+          "doneAgain": "通行密钥已启用",
           "doneLead": "可以关掉这一页，回到 Avibe。",
-          "late": "这一页已经过期",
-          "lateLead": "回到 Avibe 的「设置 › 设备」，再点一次。"
+          "late": "这个请求已过期",
+          "lateLead": "回到 Avibe 的「设置 › 设备」，重新开始。"
         }
       }
     }

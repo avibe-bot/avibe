@@ -10921,20 +10921,23 @@
         "title": "Passkey",
         "none": "Not created",
         "create": "Create",
+        "createElsewhere": "Create in a browser",
         "createIt": "Create passkey",
         "enable": "Turn on",
+        "enableElsewhere": "Turn on in a browser",
         "enableIt": "Turn on passkey",
-        "ask": "With none of your other devices at hand, a passkey can confirm a new one.",
-        "madeOn": "Created {{date}}",
-        "stopped": "Turned off when you signed out “{{device}}”. Verify once here to use it again.",
+        "ask": "If none of your other devices works any more, a passkey can confirm a new one.",
+        "madeOn": "{{date}}",
+        "stopped": "Turned off when you signed out “{{device}}”. If that device is lost, delete this passkey and create a new one.",
         "moved": "The address of this Avibe has changed. Create a new one.",
         "removeAsk": "Once deleted, it can no longer confirm new devices.",
         "keptAs": "Confirm new devices · {{host}}",
         "page": {
-          "done": "Done",
+          "done": "Passkey created",
+          "doneAgain": "Passkey turned on",
           "doneLead": "You can close this page and go back to Avibe.",
-          "late": "This page has expired",
-          "lateLead": "Go back to Settings › Devices in Avibe and press the button again."
+          "late": "This request has expired",
+          "lateLead": "Go back to Settings › Devices in Avibe and start again."
         }
       }
     }

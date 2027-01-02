@@ -120,10 +120,13 @@ const designFrames = frames([
   settings('row-stopped-desktop', '那一行 · 电脑上 · 退出过一台设备，所以停用了', 'host', STOPPED),
   settings('row-moved-desktop', '那一行 · 电脑上 · 地址变了', 'host', { state: 'moved' }),
   settings('row-missed-desktop', '那一行 · 电脑上 · 没有完成', 'host', { state: 'none', failed: true }),
-  settings('row-none-elsewhere-phone', '那一行 · 手机 · 这里不能创建（App、主屏幕上的网页）：只写现在怎样', 'phone', { state: 'none' }, { on: true }, false),
-  settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 停用了，这里不能验证', 'phone', STOPPED, { on: true }, false),
+  settings('row-none-elsewhere-phone', '那一行 · 手机 · 这里不能创建（App、主屏幕上的网页）：按钮的位置写着在哪里创建', 'phone', { state: 'none' }, { on: true }, false),
+  settings('row-stopped-elsewhere-phone', '那一行 · 手机 · 停用了，这里不能验证：能删除，启用要到浏览器里', 'phone', STOPPED, { on: true }, false),
+  settings('row-moved-elsewhere-phone', '那一行 · 手机 · 地址变了，这里不能创建', 'phone', { state: 'moved' }, { on: true }, false),
   settings('row-missed-phone', '那一行 · 手机 · 没有完成', 'phone', { state: 'none', failed: true }),
   { ...settings('row-remove-phone', '那一行 · 手机 · 点了「删除」：在这一行里问一句', 'phone', KEPT), click: ['[data-passkey-delete]'] },
+  { ...settings('row-remove-stopped-phone', '那一行 · 手机 · 停用的那把，点了「删除」', 'phone', STOPPED), click: ['[data-passkey-delete]'] },
+  { ...settings('row-remove-desktop', '那一行 · 电脑上 · 点了「删除」', 'host', KEPT), click: ['[data-passkey-delete]'] },
   settings('row-off-desktop', '「设备」页 · 电脑上 · 开关关着：没有那一行', 'host', KEPT, { on: false }),
 
   // The browser beside the computer itself.
