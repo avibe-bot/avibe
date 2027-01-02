@@ -171,7 +171,7 @@ def test_publication_reoffers_unapproved_same_phone_connect(phones, displayed):
     expanded = p.consume(fresh,['sleep'],new_proof)
     third = p.claim(waiting['id'])
     assert third['lease_token'] != waiting['lease_token']
-    assert third['args'] == wire.health_args('health.connect',{},['steps','sleep'])
+    assert third['args'] == {**wire.health_args('health.connect',{},['steps','sleep']), 'notice': wire.HEALTH_NOTICE}
     p.upload(expanded,10,['sleep'])
     assert p.acked(fresh) and not p.acked(third) and not p.acked(winner)
 
@@ -311,7 +311,7 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
         b.consume(cb,['steps'],pb)
     again = b.claim(cb['id'])
     assert again['lease_token'] != cb['lease_token']
-    assert again['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device')
+    assert again['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device',notice=2)
     fresh = b.approve(again,['steps'])
     with pytest.raises(MobileError,match='claim_mismatch'):
         b.consume(cb,['steps'],fresh)
@@ -354,7 +354,7 @@ def test_displaced_expansion_reclaims_as_new_offer_without_inheriting_approval(p
     recovered = a.claim(expansion['id'] if by_id else None)
     assert recovered['id'] == expansion['id'] and recovered['deadline_at'] == expansion['deadline_at']
     assert recovered['lease_token'] != expansion['lease_token']
-    assert recovered['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device')
+    assert recovered['args'] == dict(metrics=list(METRICS),confirmed_metrics=[],replaces_device_name='Work device',notice=2)
     assert a.enqueue(session='origin') == recovered['id']  # same continuation, including after redelivery
     with pytest.raises(MobileError):
         a.consume(recovered,['sleep'],stale)

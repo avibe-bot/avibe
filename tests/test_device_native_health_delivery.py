@@ -24,7 +24,7 @@ from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_health_cleanup import install  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_device_health_publication import index, legacy_phone
-from tests.test_instance_device_registry import ORIGIN, client, csrf_headers, login
+from tests.test_instance_device_registry import ORIGIN, client, csrf_headers, login, mock_device_access
 from tests.test_mobile_health import upload_payload
 from vibe import permissions, ui_device_channel_routes as routes, ui_server
 
@@ -98,11 +98,14 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
                           'lease_token','deadline_at','lease_expires_at','args','display_id'}
     assert claim['args'] == {'metrics': list(METRICS), 'confirmed_metrics': [], 'notice': 2}
     assert claim['id'] == preserved and claim['item_id'] is None
+    rights = {'member': ('viewer', 'email')}
+    mock_device_access(monkeypatch, rights)
     signed = client(login(install, 'member', 'viewer', installation='target'))
     approval = {**{k: claim[k] for k in ('id','display_id')}, 'metrics': ['steps']}
     path = routes.SIGNED_APPROVAL_PATH
     viewer = signed.post(path, base_url=ORIGIN, headers=csrf_headers(signed, ORIGIN), json=approval)
     assert viewer.status_code == 403 and viewer.json()['code'] == 'health_connect_members_only'
+    rights['member'] = ('member', 'email')
     signed = client(login(install, 'member', 'member', installation='target'))
     assert signed.post(path, base_url=ORIGIN, json=approval).status_code == 403
     headers = csrf_headers(signed, ORIGIN)
@@ -543,13 +546,16 @@ def test_restart_expires_health_only_epoch_without_a_phone(delivery, leased):
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
-def test_self_health_connect_creates_and_reuses_one_open_request_for_this_iphone(delivery, install):
+def test_self_health_connect_creates_and_reuses_one_open_request_for_this_iphone(delivery, install, monkeypatch):
     store, p, native = delivery
+    rights = {'member': ('viewer', 'email')}
+    mock_device_access(monkeypatch, rights)
     path = routes.SIGNED_HEALTH_CONNECT_PATH
     # A viewer cannot, and the App learns why from the code.
     viewer = client(login(install, 'member', 'viewer', installation='target'))
     refused = viewer.post(path, base_url=ORIGIN, headers=csrf_headers(viewer, ORIGIN), json={})
     assert refused.status_code == 403 and refused.json()['code'] == 'health_connect_members_only'
+    rights['member'] = ('owner', 'email')
     # An owner session that is not an iphone_app installation (web browser) is refused.
     browser = client(login(install, 'member', 'owner'))
     assert browser.post(path, base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={}).status_code == 403
@@ -557,6 +563,7 @@ def test_self_health_connect_creates_and_reuses_one_open_request_for_this_iphone
     unlinked = client(login(install, 'member', 'owner', installation='other-phone'))
     assert unlinked.post(path, base_url=ORIGIN, headers=csrf_headers(unlinked, ORIGIN), json={}).status_code == 409
     # A member on this very iPhone creates one health.connect request for its own link.
+    rights['member'] = ('member', 'email')
     signed = client(login(install, 'member', 'member', installation='target'))
     headers = csrf_headers(signed, ORIGIN)
     # Missing CSRF is refused.
@@ -581,8 +588,39 @@ def test_self_health_connect_creates_and_reuses_one_open_request_for_this_iphone
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
-def test_self_health_connect_does_not_reuse_subset_pending_refresh(delivery, install):
+@pytest.mark.parametrize('now, status, code', [('viewer', 403, 'health_connect_members_only'), ('removed', 403, 'instance_not_eligible'),
+                                               ('unreachable', 503, 'instance_eligibility_unavailable')])
+def test_a_session_that_still_says_member_does_not_connect_him(delivery, install, monkeypatch, now, status, code):
+    """His role is avibe.bot's at this moment, at the press and at the approval; the session remembers an older one."""
+    from vibe import remote_access
+    store, p, native = delivery
+    rights = {'member': ('member', 'email')}
+    mock_device_access(monkeypatch, rights)
+    signed = client(login(install, 'member', 'member', installation='target'))
+    claim, = native.post(routes.CLAIM_PATH, headers=bearer(p), json={**POLL, 'request_id': p.enqueue()}).json()['requests']
+    if now == 'viewer':
+        rights['member'] = ('viewer', 'email')
+    elif now == 'removed':
+        del rights['member']
+    else:
+        def unreachable(*args, **kwargs):
+            raise remote_access.BackendRequestError(503, {'error': 'unavailable'})
+        monkeypatch.setattr(remote_access, '_device_json_request', unreachable)
+    approval = {'id': claim['id'], 'display_id': claim['display_id'], 'metrics': ['steps']}
+    for path, data in ((routes.SIGNED_APPROVAL_PATH, approval), (routes.SIGNED_HEALTH_CONNECT_PATH, {})):
+        refused = signed.post(path, base_url=ORIGIN, headers=csrf_headers(signed, ORIGIN), json=data)
+        if now == 'removed' and refused.status_code == 403 and refused.json().get('code') is None:
+            continue  # from the second request on the session itself is refused
+        assert (refused.status_code, refused.json()['code']) == (status, code)
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM channel_health_proposals').fetchone()
+        assert len(db.execute("SELECT 1 FROM channel_requests WHERE operation='health.connect'").fetchall()) == 1
+
+
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
+def test_self_health_connect_does_not_reuse_subset_pending_refresh(delivery, install, monkeypatch):
     store, p, _ = delivery
+    mock_device_access(monkeypatch, {'member': ('owner', 'email')})
     # Grant all metrics without completing initial sync so health.connect converts into a full health.refresh.
     claim = p.claim(p.enqueue())
     p.consume(claim, list(METRICS), p.approve(claim, list(METRICS)))
