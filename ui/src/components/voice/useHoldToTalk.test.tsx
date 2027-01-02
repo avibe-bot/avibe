@@ -52,6 +52,7 @@ type Fake = {
   detach: ReturnType<typeof vi.fn>;
   setAside: ReturnType<typeof vi.fn>;
   streamCleanupMinChars: ReturnType<typeof vi.fn>;
+  cleanupOutcome: ReturnType<typeof vi.fn>;
 };
 
 const pipeline = vi.hoisted(() => ({
@@ -66,6 +67,8 @@ const pipeline = vi.hoisted(() => ({
   keepOnSetAside: true,
   /** Server-advertised threshold for in-place streaming cleanup (`null` = older server). */
   streamCleanupMinChars: null as number | null,
+  /** Cleanup outcome reported by the take's final frame (`null` = unspecified / success). */
+  cleanupOutcome: null as 'success' | 'fallback' | null,
 }));
 const native = vi.hoisted(() => ({
   impact: vi.fn(),
@@ -130,6 +133,7 @@ vi.mock('../../lib/showPageVoiceDictation', () => ({
           return pipeline.keepOnSetAside;
         }),
         streamCleanupMinChars: vi.fn(() => pipeline.streamCleanupMinChars),
+        cleanupOutcome: vi.fn(() => pipeline.cleanupOutcome),
       };
       pipeline.takes.push(take);
       return take;
@@ -6934,8 +6938,39 @@ describe('iOS voicePermissionRequest under Lockdown Mode and normal mode', () =>
       await flush();
       expect(send).toHaveBeenCalledExactlyOnceWith('hello there and then please verify.', expect.anything());
       expect(hold.streamingTidy).toBe(false);
+
+      // 6) Mid-stream cleanup fallback (`cleanup: 'fallback'`): keeps untidied rest muted and card still
+      //    during the POST instead of turning untidied words to dark ink, while posting complete finalWords.
+      send.mockClear();
+      let resolveFallbackPost!: (ok: boolean) => void;
+      send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveFallbackPost = resolve; }));
+      pipeline.cleanupOutcome = 'fallback';
+      await holdFor(el);
+      await act(async () => {
+        pipeline.takes[6].input.onPreviewParts?.({ text: longSpoken, stash: '' });
+      });
+      await elapse(1_000);
+      up(el);
+      await act(async () => {
+        pipeline.takes[6].input.onCleanupProgress?.({
+          text: '令牌刷新先修。',
+          rest: longSpoken.slice(24),
+          spokenEnd: 24,
+        });
+      });
+      await act(async () => pipeline.takes[6].resolve(`令牌刷新先修。${longSpoken.slice(24)}`));
+      await flush();
+      // While POST is in flight on fallback, the untidied rest stays muted in stash and text stays at the tidied prefix.
+      expect(hold.phase).toBe('settling');
+      expect(hold.text).toBe('令牌刷新先修。');
+      expect(hold.stash).toBe(longSpoken.slice(24));
+      expect(send).toHaveBeenCalledExactlyOnceWith(`令牌刷新先修。${longSpoken.slice(24)}`, expect.anything());
+      await act(async () => { resolveFallbackPost(true); });
+      await flush();
+      expect(hold.phase).toBe('idle');
     } finally {
       pipeline.streamCleanupMinChars = null;
+      pipeline.cleanupOutcome = null;
     }
   });
 });

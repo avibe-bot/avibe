@@ -720,6 +720,7 @@ describe('voice realtime client protocol', () => {
       data: JSON.stringify({ type: 'final', text: '整理第一句。整理第二句。', cleanup: 'success' }),
     });
     await expect(finished).resolves.toEqual({ text: '整理第一句。整理第二句。', cleanup: 'success' });
+    expect(newSession.cleanupOutcome()).toBe('success');
     // Any stray cleanup frame after final is ignored
     newSocket.emit('message', {
       data: JSON.stringify({ type: 'cleanup', text: 'late', rest: '', spokenEnd: 12 }),
@@ -728,6 +729,31 @@ describe('voice realtime client protocol', () => {
       { text: '', rest: '原话第一句。原话第二句。', spokenEnd: 0 },
       { text: '整理第一句。', rest: '原话第二句。', spokenEnd: 6 },
     ]);
+
+    // Fallback final reports cleanupOutcome() === 'fallback'
+    const fallbackSocket = new FakeSocket();
+    fallbackSocket.autoReady = false;
+    fallbackSocket.autoFinal = false;
+    const fallbackSession = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(fallbackSocket),
+    });
+    const fbStart = fallbackSession.start();
+    fallbackSocket.open();
+    await vi.waitFor(() => expect(fallbackSocket.sent.some((s) => JSON.parse(s).type === 'start')).toBe(true));
+    fallbackSocket.emit('message', {
+      data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL, streamCleanup: true }),
+    });
+    await fbStart;
+    expect(fallbackSession.cleanupOutcome()).toBeNull();
+    const fbFinished = fallbackSession.finish();
+    await vi.waitFor(() => expect(fallbackSocket.sent.some((s) => JSON.parse(s).type === 'finish')).toBe(true));
+    fallbackSocket.emit('message', {
+      data: JSON.stringify({ type: 'final', text: '原话兜底。', cleanup: 'fallback' }),
+    });
+    await expect(fbFinished).resolves.toEqual({ text: '原话兜底。', cleanup: 'fallback' });
+    expect(fallbackSession.cleanupOutcome()).toBe('fallback');
   });
 });
 

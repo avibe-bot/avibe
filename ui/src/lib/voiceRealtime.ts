@@ -222,6 +222,7 @@ export class VoiceRealtimeSession {
   private asrFinishMs?: number;
   private cleanupMs?: number;
   private cleanupStreamMinChars: number | null = null;
+  private finalCleanupOutcome: 'success' | 'fallback' | null = null;
 
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
@@ -255,6 +256,11 @@ export class VoiceRealtimeSession {
    *  or `null` when the connected server does not advertise `streamCleanup` (older server). */
   streamCleanupMinChars(): number | null {
     return this.cleanupStreamMinChars;
+  }
+
+  /** Cleanup outcome reported by the terminal `final` frame, or `null` before completion. */
+  cleanupOutcome(): 'success' | 'fallback' | null {
+    return this.finalCleanupOutcome;
   }
 
   async start(): Promise<void> {
@@ -562,6 +568,7 @@ export class VoiceRealtimeSession {
     } else if (message.type === 'final') {
       if (this.aborted || this.finished) return;
       this.finished = true;
+      this.finalCleanupOutcome = message.cleanup;
       if (message.asrFinishMs !== undefined) this.asrFinishMs = message.asrFinishMs;
       if (message.cleanupMs !== undefined) this.cleanupMs = message.cleanupMs;
       this.releaseStandbySession();
