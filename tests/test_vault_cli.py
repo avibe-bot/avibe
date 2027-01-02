@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock
@@ -1276,6 +1277,81 @@ def test_vault_await_wait_keeps_waiting_from_signing_status(capfd, monkeypatch):
     wait_mock.assert_called_once_with(req["id"], timeout=5.0)
     assert payload["status"] == "approved"
     assert payload["result"] == {"type": "signature", "signature": {"signature": "01" * 64, "recovery_id": 0}}
+
+
+# As much of `avault deliver run` as decides who gets which input: with --request-pipe the request
+# comes by that pipe and the command has stdin; without it the request is on stdin, the command has none.
+_AVAULT_RUN = r"""
+import json, os, subprocess, sys
+options = sys.argv[sys.argv.index("run") + 1:sys.argv.index("--")]
+command = sys.argv[sys.argv.index("--") + 1:]
+if options:
+    number = int(options[1])
+    if os.name == "nt":
+        import msvcrt
+        number = msvcrt.open_osfhandle(number, os.O_RDONLY)
+    request = os.fdopen(number, "rb").read()
+else:
+    request = sys.stdin.buffer.read()
+env = dict(os.environ, **{secret["env"]: "made-up" for secret in json.loads(request)})
+sys.exit(subprocess.run(command, env=env, stdin=None if options else subprocess.DEVNULL).returncode)
+"""
+
+
+def _run_for_real(tmp_path, monkeypatch, *, version, given, sealed):
+    """`vibe vault run` with real processes; returns what its command read from stdin."""
+    from core.avault_verification import VerifiedAvaultLaunch
+    from vibe import api
+
+    script, source, seen = tmp_path / "avault.py", tmp_path / "input", tmp_path / "seen"
+    script.write_text(_AVAULT_RUN)
+    source.write_bytes(given)
+    monkeypatch.setattr(api, "_prepare_verified_avault_launch", lambda **_: VerifiedAvaultLaunch(
+        exec_path=sys.executable, exec_dir="", source_path=sys.executable, resolved_source_path=sys.executable,
+        version=version, sha256="a" * 64, size=1, target="linux-x64"))
+    monkeypatch.setattr(api, "_avault_args", lambda args: [str(script), *args])
+    _create_standard_secret("SRC_KEY", sealed=sealed)
+    command = [sys.executable, "-c", "import os, sys; assert os.environ['TOKEN'] == 'made-up'; "
+               "open(sys.argv[1], 'wb').write(sys.stdin.buffer.read()); sys.exit(17)", str(seen)]
+    kept = os.dup(0)
+    with source.open("rb") as stdin:
+        os.dup2(stdin.fileno(), 0)
+        try:
+            assert cli.cmd_vault_run(_ns(env=["TOKEN=SRC_KEY"], command_argv=command)) == 17
+        finally:
+            os.dup2(kept, 0)
+            os.close(kept)
+    return seen.read_bytes()
+
+
+@pytest.mark.parametrize("version,input_arrives", [("0.1.24", True), ("0.1.23", False)])
+@pytest.mark.parametrize("given", [b"", b'[{"env": "OTHER"}]\n\x00\x1a\xff', b"x" * 300_000])
+def test_run_leaves_the_commands_input_to_it(tmp_path, monkeypatch, version, input_arrives, given):
+    """What is piped into `vibe vault run` reaches the command, whatever it holds."""
+    seen = _run_for_real(tmp_path, monkeypatch, version=version, given=given, sealed=_sealed("run"))
+    assert seen == (given if input_arrives else b"")
+
+
+@pytest.mark.parametrize("version", ["0.1.24", "0.1.23"])
+def test_run_hands_over_a_request_longer_than_a_pipe_holds(tmp_path, monkeypatch, version):
+    sealed = replace(_sealed("run"), ciphertext="c" * 400_000)
+    given = b"x" * 300_000
+    seen = _run_for_real(tmp_path, monkeypatch, version=version, given=given, sealed=sealed)
+    assert seen == (given if version == "0.1.24" else b"")
+
+
+def test_run_without_standard_streams_sends_the_request_as_before(monkeypatch):
+    """Started with its stdin closed there is no input to keep, and a new pipe could get its number."""
+    from vibe import api
+
+    kept = os.dup(0)
+    os.close(0)
+    try:
+        assert not api._standard_streams_open()
+    finally:
+        os.dup2(kept, 0)
+        os.close(kept)
+    assert api._standard_streams_open()
 
 
 def test_run_calls_avault_with_env_mapping_and_records_delivery(tmp_path, capfd, monkeypatch):

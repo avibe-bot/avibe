@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, BinaryIO, Callable, List, Optional, Sequence
 
 import yaml
 from sqlalchemy import select
@@ -12627,6 +12627,8 @@ AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
 AVAULT_MAIL_MIN_VERSION = "0.1.21"
 # Only binary attachment pipes require the newer release (vibe.mail_pieces).
 AVAULT_MAIL_PIECES_MIN_VERSION = "0.1.22"
+# ``deliver run --request-pipe``: before it the request took the command's stdin.
+AVAULT_RUN_INPUT_MIN_VERSION = "0.1.24"
 AVAULT_VERSION = "0.1.22"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
@@ -14416,6 +14418,34 @@ def _avault_sign(sign_input: dict[str, Any], key_envelope, name: str | None) -> 
     return {"signature": signature, "recovery_id": payload.get("recovery_id")}
 
 
+def _standard_streams_open() -> bool:
+    try:
+        return all(os.fstat(fd) for fd in range(3))
+    except OSError:
+        return False
+
+
+def _run_request_pipe() -> tuple[int, BinaryIO, list[str], dict]:
+    """A pipe for the request of ``deliver run`` alone, so that stdin passes to the command.
+
+    Returns the end avault reads (close it once avault runs), the end to write, and what the
+    call needs in its arguments and for Popen.
+    """
+    read, write = os.pipe()
+    if os.name != "nt":
+        return read, os.fdopen(write, "wb"), ["--request-pipe", str(read)], {"pass_fds": (read,)}
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(read)
+    os.set_handle_inheritable(handle, True)
+    # With a handle list only what Popen is told about is inherited, the three streams too.
+    startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+    return (
+        read, os.fdopen(write, "wb"), ["--request-pipe", str(handle)],
+        {"startupinfo": startup, "stdin": 0, "stdout": 1, "stderr": 2},
+    )
+
+
 def avault_deliver_run(
     secrets: list[dict], command: list[str], *, spawn: Callable[..., subprocess.Popen] | None = None,
 ) -> dict:
@@ -14423,9 +14453,11 @@ def avault_deliver_run(
 
     ``secrets`` is ``[{"name": <secret name>, "env": <env var>, "envelope": <Sealed>}]``.
     avault decrypts, spawns the child with that env, waits, and zeroizes — the
-    plaintext never returns here. The child inherits this process's stdio so its
-    output passes through; the run-secrets JSON (envelopes only, no plaintext)
-    goes on avault's stdin to stay out of ``ps``. Returns the child's exit code
+    plaintext never returns here. The child inherits this process's stdio, input
+    and output; the run-secrets JSON (envelopes only, no plaintext) goes through a
+    pipe of its own to stay out of ``ps``. An avault before
+    ``AVAULT_RUN_INPUT_MIN_VERSION`` takes it on stdin, and its child has no input.
+    Returns the child's exit code
     (``128 + signal`` if signalled). Delivery is fail-closed: once avault returns
     an exit code, callers must treat the secret as handed to the child unless a
     future avault protocol provides a distinct pre-handoff failure signal.
@@ -14455,12 +14487,15 @@ def avault_deliver_run(
             for s in secrets
         ]
     ).encode("utf-8")
+    request, writer, options, stdio = None, None, [], {"stdin": subprocess.PIPE}
+    if _version_at_least(launch.version, AVAULT_RUN_INPUT_MIN_VERSION) and _standard_streams_open():
+        request, writer, options, stdio = _run_request_pipe()
     try:
         # A foreground command belongs to its caller's POSIX job. A supervisor's
         # group kill must reach it even when the CLI cannot run another instruction.
         proc = (spawn or subprocess.Popen)(
-            [launch.exec_path, *_avault_args(["deliver", "run"]), "--", *command],
-            stdin=subprocess.PIPE,
+            [launch.exec_path, *_avault_args(["deliver", "run"]), *options, "--", *command],
+            **stdio,
             env=_avault_subprocess_env(
                 launch.exec_path,
                 deliver_run=True,
@@ -14470,6 +14505,12 @@ def avault_deliver_run(
         )
     except FileNotFoundError as exc:
         raise AvaultError("avault binary not found") from exc
+    finally:
+        if request is not None:
+            os.close(request)
+    if writer is not None:
+        # Whoever stops this process closes its stdin to end a pending write.
+        proc.stdin = writer
     try:
         assert proc.stdin is not None
         proc.stdin.write(payload)
