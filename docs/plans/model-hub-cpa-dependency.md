@@ -72,8 +72,8 @@ promotion (`model-hub-engine-qualification.yml` remains mandatory for
 release and preserves a manifest-keyed backup that can restore missing assets
 without overwriting a mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.37-6`: `avibe-bot/CLIProxyAPI`
-`v8.1.37` (`avibe/v8.1.37`) at `3662a0f6456232dd2ce36ce5be529d2f1a05d6fb`
+The packaged target is `model-hub-engine-v8.1.37-5`: `avibe-bot/CLIProxyAPI`
+`v8.1.37` (`avibe/v8.1.37`) at `2924b2adc68534498f2f1a040afeb2c3a45bcdd8`
 (the v8.1.37 sync of upstream `v8.1.28..v8.1.37`—112 commits—into the fork's
 `avibe/v8.1.28-fixes` line at `d2eeed23994146dd01da6c0e1f0f2b1705a34a64`,
 keeping the AGY content/CLI identity work, native web-search request and
@@ -81,7 +81,7 @@ response handling, replay and stream-logging fixes, plus the official
 `web_search` response grounding fixture and the Claude thread preserved-thinking
 binding by model and thinking type), built with Go 1.26.10 for macOS, Linux and
 Windows on x64 and arm64. The packaged manifest is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.37-6/model-hub-engine-manifest.json).
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.37-5/model-hub-engine-manifest.json).
 The eight-patch build series reuses six unchanged overlays from earlier pins
 (four from `patches/model-hub-cpa-v8.1.2/`, the loopback OAuth forwarder from
 `patches/model-hub-cpa-v8.1.28/`, and the Claude retry-header patch from
@@ -93,9 +93,7 @@ tool boundary, negotiated native Responses, kvstore hardening, Antigravity
 stream logging, Antigravity native web search fixes, Claude thread thinking
 binding, clear reasoning returned to a relay, and the native Responses reports of
 a forgotten parent or an answer that never began, with one prompt cache key per
-conversation, live in the fork source. So do compressed requests to addresses
-that are no vendor's own and the time of a used-up quota in a Claude error.
-Reverting the pin and its frozen contract
+conversation, live in the fork source. Reverting the pin and its frozen contract
 restores the previous engine target in subsequent Avibe builds; it does not
 alter already published releases.
 

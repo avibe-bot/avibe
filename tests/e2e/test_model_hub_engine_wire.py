@@ -28,8 +28,6 @@ from core.agent_core.ai.provider import Done, ModelRequest
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import TextBlock, ToolCallBlock, ToolResultMessage, UserMessage
 from core.agent_core.tools.base import ToolSpec
-from core.handlers.model_hub.classification import classify_outcome
-from core.handlers.model_hub.retry import quota_reset_evidence
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -196,8 +194,7 @@ async def _through_engine(
                 body = await request.json()
             except Exception:  # noqa: BLE001 - the fixture records whatever arrived
                 body = None
-            requests[index].append({"path": request.path, "body": body, "at": time.monotonic(),
-                                    "encoding": request.headers.get("Content-Encoding")})
+            requests[index].append({"path": request.path, "body": body, "at": time.monotonic()})
             return await handler(request, body)
 
         return respond
@@ -692,75 +689,3 @@ async def test_budget_thinking_reaches_a_claude_model_as_the_kind_it_takes(tmp_p
     (sent,) = harness.requests[0]
     assert sent["body"]["thinking"] == thinking
     assert ("output_config" in sent["body"]) is (thinking["type"] == "adaptive")
-
-
-_LONG = "what was said before, and some of it again. " * 3000
-
-
-def _long(protocol: str) -> dict:
-    """The one message of ``_frontend_request``, as long as a conversation that goes whole."""
-    if protocol == "google":
-        return {"contents": [{"role": "user", "parts": [{"text": _LONG}]}]}
-    return {"input": _LONG} if protocol == "openai_responses" else {"messages": [{"role": "user", "content": _LONG}]}
-
-
-@pytest.mark.parametrize("protocol", PROTOCOLS)
-async def test_a_large_request_to_a_relay_goes_compressed_and_arrives_whole(tmp_path, monkeypatch, protocol) -> None:
-    """MH-GZIP-001: and a small one stays as it is."""
-    async with _through_engine(tmp_path, monkeypatch, protocol, await _healthy(protocol)) as harness:
-        seen = []
-        for extra in (_long(protocol), {}, _long(protocol)):
-            url, body = _frontend_request(protocol, harness.hop, stream=True, extra=extra)
-            seen.append(await _post(url, harness.hop, body))
-    calls = harness.requests[0]
-    _record(tmp_path, {"protocol": protocol, "encodings": [call["encoding"] for call in calls]})
-    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
-    assert [call["encoding"] for call in calls] == ["gzip", None, "gzip"]
-    assert _LONG in json.dumps(calls[0]["body"]) and _LONG in json.dumps(calls[2]["body"])
-
-
-@pytest.mark.parametrize("refusal", [400, 415])
-@pytest.mark.parametrize("protocol", PROTOCOLS)
-async def test_a_relay_that_takes_no_compressed_request_serves_as_before(tmp_path, monkeypatch, protocol, refusal) -> None:
-    """MH-GZIP-002: nobody notices, and it is not asked again."""
-    healthy = await _healthy(protocol)
-
-    async def handler(request, body):
-        if request.headers.get("Content-Encoding"):
-            return web.json_response({"error": {"message": "invalid character", "type": "invalid_request_error"}}, status=refusal)
-        return await healthy(request, body)
-
-    async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
-        seen = []
-        for _ in range(3):
-            url, body = _frontend_request(protocol, harness.hop, stream=True, extra=_long(protocol))
-            seen.append(await _post(url, harness.hop, body))
-        outcome = await harness.outcome()
-    calls = harness.requests[0]
-    _record(tmp_path, {"protocol": protocol, "encodings": [call["encoding"] for call in calls], "outcome": outcome})
-    assert [observed["status"] for observed in seen] == [200, 200, 200], seen
-    assert [call["encoding"] for call in calls] == ["gzip", None, None, None]
-    assert outcome["failed_attempts"] == []
-
-
-@pytest.mark.parametrize("frontend", ["anthropic", "openai_responses"])
-async def test_every_program_hears_when_a_used_up_subscription_returns(tmp_path, monkeypatch, frontend) -> None:
-    """MH-RETRY-ADVICE-008: Claude Code on an OpenAI-type Source too, whose error the engine rewrites."""
-
-    async def handler(request, body):
-        return web.json_response({"error": {
-            "type": "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "plus",
-            "resets_at": int(time.time()) + 5400, "resets_in_seconds": 5400}}, status=429)
-
-    async with _through_engine(tmp_path, monkeypatch, "openai_responses", handler) as harness:
-        client = harness.adapter.supervisor.client()
-        source = harness.adapter.state_store.get_source("src_wire0000")
-        words = {"anthropic": {"max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]},
-                 "openai_responses": {"input": "hello"}}[frontend]
-        handle = await client.invoke(source, MODEL, words, stream=True, request_protocol=frontend)
-        outcome = await handle.outcome()
-        await handle.close_stream()
-    decision = classify_outcome(outcome)
-    reset = quota_reset_evidence(decision, outcome)
-    assert decision.reason == "quota_exhausted" and reset is not None, outcome
-    assert (reset - outcome.response_received_at).total_seconds() == pytest.approx(5400, abs=5)
