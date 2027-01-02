@@ -49,6 +49,7 @@ internal class InstanceWebView(
     onStatusBarColor: (Int) -> Unit = {},
     onTheme: (ChosenTheme) -> Unit = {},
     push: PushBridge? = null,
+    dismissPushSetup: (() -> LocalNotificationStatus)? = null,
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -68,7 +69,7 @@ internal class InstanceWebView(
         openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
         ::receiveUnreadCount, ::receiveUnreadSessions,
         localNotificationStatus, enableLocalNotifications, testLocalNotifications, disableLocalNotifications,
-        showAccount, setAccountActionAvailable, instanceName, compatibility, push)
+        showAccount, setAccountActionAvailable, instanceName, compatibility, push, dismissPushSetup)
     val bridgeInstalled: Boolean
 
     init {

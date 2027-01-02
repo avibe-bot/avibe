@@ -13,9 +13,9 @@ internal class ProbeApplication : PushApplication() {
         check(BuildConfig.LOCAL_FIXTURE && packageName == "bot.avibe.android.pushprobe")
         val playInstalled = runCatching { packageManager.getPackageInfo("com.google.android.gms", 0) }.isSuccess
         val check = if (playInstalled) {
-            { com.google.android.gms.common.GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(this) == 0 }
+            { com.google.android.gms.common.GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(this) }
         } else {
-            { true }
+            { 0 }
         }
         return PushRuntime(this, object : PushToken {
             override fun start() { Log.i("PushProbe", "provider started") }

@@ -9,7 +9,7 @@ const registrations = new Set();
 const requests = [];
 
 // RFC 8291 sender for the fresh public key returned by the actual WebView bridge.
-function envelope(quiet, device = false) {
+function envelope(quiet, device = false, test = false) {
   const { keys } = subscription;
   const receiver = Buffer.from(keys.p256dh, 'base64url');
   const sender = createECDH('prime256v1');
@@ -20,7 +20,9 @@ function envelope(quiet, device = false) {
     Buffer.concat([Buffer.from('WebPush: info\0'), receiver, pub]), 32);
   const cipher = createCipheriv('aes-128-gcm', derive(ikm, salt, 'Content-Encoding: aes128gcm\0', 16),
     derive(ikm, salt, 'Content-Encoding: nonce\0', 12));
-  const body = JSON.stringify(device ? {
+  const body = JSON.stringify(test ? {
+    title: 'Test notification', body: 'Foreground test', tag: 'web-push-test', url: '/inbox',
+  } : device ? {
     title: 'New device', body: 'A new device signed in', tag: 'new-device:fixture',
     url: '/settings/remote-access', session_id: 'ses-workspace-notices',
   } : {
@@ -33,7 +35,7 @@ function envelope(quiet, device = false) {
 
 export function relay(req, path, body, verified) {
   if (path === '/__fixture/push') return { requests, active: registrations.size, provider: !!provider,
-    ...(subscription ? { message: envelope(false), quiet: envelope(true), device: envelope(false, true) } : {}) };
+    ...(subscription ? { message: envelope(false), quiet: envelope(true), device: envelope(false, true), test: envelope(false, false, true) } : {}) };
   const id = path.split('/')[5];
   const auth = req.headers.authorization;
   const op = path.split('/').at(-1);

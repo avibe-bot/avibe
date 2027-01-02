@@ -13,6 +13,9 @@ internal data class LocalNotificationStatus(
     val permission: LocalNotificationPermission,
     val googleServices: Boolean? = null,
     val pushOptInRequired: Boolean = false,
+    val googleServicesMissing: Boolean = false,
+    val pushSetupRequired: Boolean = false,
+    val pushFailure: String? = null,
 ) {
     val state: String get() = if (enabled && permission == LocalNotificationPermission.GRANTED) "on" else "off"
 
@@ -21,6 +24,9 @@ internal data class LocalNotificationStatus(
         .put("permission", permission.wireValue)
         .put("googleServices", googleServices)
         .put("pushOptInRequired", pushOptInRequired)
+        .put("googleServicesMissing", googleServicesMissing)
+        .put("pushSetupRequired", pushSetupRequired)
+        .put("pushFailure", pushFailure ?: JSONObject.NULL)
 }
 
 internal data class LocalNotificationTestResult(
@@ -34,3 +40,18 @@ internal fun localNotificationStatus(
     preferenceEnabled: Boolean,
     permission: LocalNotificationPermission,
 ): LocalNotificationStatus = LocalNotificationStatus(preferenceEnabled, permission)
+
+internal enum class PushSetup { NONE, AUTO, CARD }
+
+/** An inherited OS grant is not an answer to this app's permission request. */
+internal fun pushSetup(
+    status: LocalNotificationStatus,
+    runtimePermission: Boolean,
+    asked: Boolean,
+    choiceMade: Boolean,
+): PushSetup = when {
+    choiceMade || status.state != "on" -> PushSetup.NONE
+    !runtimePermission -> PushSetup.CARD
+    asked -> PushSetup.AUTO
+    else -> PushSetup.NONE
+}

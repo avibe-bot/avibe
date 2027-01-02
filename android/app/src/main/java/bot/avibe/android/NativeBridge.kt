@@ -34,13 +34,14 @@ internal class NativeBridge(
     private val instanceName: String? = null,
     private val compatibility: Boolean = false,
     private val push: PushBridge? = null,
+    private val dismissPushSetup: (() -> LocalNotificationStatus)? = null,
 ) {
     private val capabilities = JSONObject().apply {
         put("haptics", 1)
             .put("localNotifications", 1)
             .put("localNotificationSettings", 1)
             .put("documentSave", 1)
-        if (push != null) put("push", 1)
+        if (push != null) put("push", 1).put("notifications", 1)
         if (!compatibility) put("app", 1).put("badge", 1)
         if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
@@ -258,6 +259,18 @@ internal class NativeBridge(
                 success()
             }
         }
+        "notifications.reconcile" -> when {
+            push == null -> unsupported()
+            !canOpenExternal() -> inactive()
+            push.reconcile(params) -> success()
+            else -> error("invalid_argument", "Expected an unread snapshot.")
+        }
+        "localNotifications.dismissSetup" -> when {
+            dismissPushSetup == null -> unsupported()
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            !isForegroundInstance() -> inactive()
+            else -> success(dismissPushSetup().toJson())
+        }
         "localNotifications.status" -> when {
             params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
             else -> success(localNotificationStatus().toJson())
@@ -341,6 +354,7 @@ internal class NativeBridge(
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
             "localNotifications.status", "localNotifications.enable",
             "localNotifications.test", "localNotifications.disable",
+            "localNotifications.dismissSetup", "notifications.reconcile",
         )
     }
 }

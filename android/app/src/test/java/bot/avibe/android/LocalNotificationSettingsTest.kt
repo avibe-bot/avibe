@@ -46,4 +46,16 @@ class LocalNotificationSettingsTest {
         assertEquals(LocalNotificationPermission.GRANTED, result.status.permission)
         assertEquals(true, result.posted)
     }
+
+    @Test fun onlyAnExplicitCurrentGrantCanEnrollAutomatically() {
+        val on = localNotificationStatus(true, LocalNotificationPermission.GRANTED)
+        assertEquals(PushSetup.AUTO, pushSetup(on, runtimePermission = true, asked = true, choiceMade = false))
+        assertEquals(PushSetup.NONE, pushSetup(on, runtimePermission = true, asked = false, choiceMade = false))
+        assertEquals(PushSetup.CARD, pushSetup(on, runtimePermission = false, asked = false, choiceMade = false))
+        for (runtime in listOf(false, true)) {
+            assertEquals(PushSetup.NONE, pushSetup(on, runtime, asked = true, choiceMade = true))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(enabled = false), runtime, asked = true, choiceMade = false))
+            assertEquals(PushSetup.NONE, pushSetup(on.copy(permission = LocalNotificationPermission.DENIED), runtime, true, false))
+        }
+    }
 }

@@ -38,14 +38,30 @@ internal class PushRuntime(
     private val provider: PushToken = FirebaseToken(context),
     relay: PushRelay = HttpPushRelay(),
     private val configured: Boolean = context.packageName == TOPIC,
-    private val checkServices: () -> Boolean = { GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS },
+    private val checkServices: () -> Int = { GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(context) },
 ) {
     val store = DevicePushStore(context)
     private val worker = Executors.newSingleThreadExecutor()
     val coordinator = PushCoordinator(store, relay, provider)
-    val googleServices get() = checkServices()
+    private val services get() = checkServices()
+    val googleServices get() = services == ConnectionResult.SUCCESS
+    val googleServicesMissing get() = missingGoogleServices(services)
     val supported get() = configured && googleServices
-    val delivery = PushDelivery(store, AndroidTray(context))
+    val canRegister get() = configured && !googleServicesMissing
+    val foreground = PushForeground(context.noBackupFilesDir.resolve("push-foreground"))
+    val delivery = PushDelivery(store, AndroidTray(context), isForeground = { foreground.active() })
+    @Volatile private var googleFailure: String? = null
+
+    fun recordFailure(account: String, failure: Throwable?) {
+        googleFailure = if (failure is GoogleUnavailable) account else null
+    }
+
+    fun failure(scope: PushScope): String? = when {
+        !coordinator.enabled(scope.account) -> null
+        !supported || googleFailure == scope.account -> "google_unreachable"
+        !coordinator.ownsDisplay(scope) -> "unavailable"
+        else -> null
+    }
 
     fun start() {
         worker.execute {
@@ -64,6 +80,7 @@ internal class PushRuntime(
     }
 
     fun retire(account: String? = null, schedule: Boolean = true) {
+        googleFailure = null
         coordinator.retire(account)
         delivery.clearRetired()
         if (schedule) worker.execute { runCatching { coordinator.cleanup() } }
@@ -83,6 +100,11 @@ internal class PushRuntime(
         worker.execute { runCatching { coordinator.refreshToken() } }
     }
 }
+
+internal fun missingGoogleServices(status: Int) =
+    status == ConnectionResult.SERVICE_MISSING || status == ConnectionResult.SERVICE_INVALID
+
+private class GoogleUnavailable(cause: Exception) : Exception(cause)
 
 private class FirebaseToken(private val context: Context) : PushToken {
     private val receiver = ComponentName(context, EncryptedPushReceiver::class.java)
@@ -109,7 +131,11 @@ private class FirebaseToken(private val context: Context) : PushToken {
             .setApiKey(client.getJSONArray("api_key").getJSONObject(0).getString("current_key")).build()
     }
 
-    override fun current(): String = Tasks.await(initialize().token, 15, TimeUnit.SECONDS)
+    override fun current(): String = try {
+        Tasks.await(initialize().token, 15, TimeUnit.SECONDS)
+    } catch (failure: Exception) {
+        throw GoogleUnavailable(failure)
+    }
 
     override fun delete() {
         val messaging = initialize(enableReceiver = false)

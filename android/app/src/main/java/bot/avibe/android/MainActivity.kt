@@ -94,7 +94,8 @@ open class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         readChosenTheme()
         root = FrameLayout(this)
-        pendingTapId = tapId(intent) ?: savedInstanceState?.getString("pushTap")
+        pendingTapId = savedInstanceState?.getString("pushTap") ?: tapId(intent)
+        pendingTapId?.let { push.delivery.take(it) }
         if (isolatedProcess && savedInstanceState == null && intent.action == UnreadNotifications.OPEN_REPLY) {
             // The notification refers to a live Workbench in this process. If
             // Android recreated it, let the launcher restore the account normally.
@@ -211,7 +212,7 @@ open class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("pushTap", pendingTapId)
+        outState.putString("pushTap", pendingTapId ?: pendingTap?.id)
         outState.putBoolean(STATE_WAITING_FOR_COMPATIBILITY, waitingForCompatibility)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
         selected?.accountId?.let { outState.putString(STATE_ACCOUNT, it) }
@@ -221,11 +222,8 @@ open class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isForeground = true
-        val requested = enableForAccount
-        if (requested != null && requested == selected?.accountId && localNotificationStatus().state == "on") {
-            enableForAccount = null
-            if (push.supported) push.coordinator.consent(requested)
-        }
+        push.foreground.set(true)
+        updatePushConsent()
         unreadNotifications.clear()
         recheckPush()
         if (onboarding == null) {
@@ -237,6 +235,7 @@ open class MainActivity : Activity() {
 
     override fun onPause() {
         isForeground = false
+        push.foreground.set(false)
         directRuntime?.background()
         runtime?.background()
         super.onPause()
@@ -251,6 +250,7 @@ open class MainActivity : Activity() {
         super.onNewIntent(intent)
         val tap = tapId(intent)
         if (tap != null) {
+            push.delivery.take(tap) ?: return
             pendingTapId = tap
             if (!isolatedProcess && webFeatures.storage == AccountStorage.PROCESS) launchCompatibility()
             else openPushTap()
@@ -268,27 +268,34 @@ open class MainActivity : Activity() {
         intent.action == AndroidTray.OPEN_PUSH && intent.data?.scheme == "avibe-push" && it.length == 36
     }
 
+    private fun notificationStatusChanged() {
+        runtime?.emit("localNotifications.changed", JSONObject())
+    }
+
     private fun recheckPush() {
         val id = selected?.accountId ?: return
-        if (push.supported && push.coordinator.enabled(id)) account?.recheckPush(id)
+        if (push.supported && push.coordinator.enabled(id)) account?.recheckPush(id, ::notificationStatusChanged)
     }
 
     private fun openPushTap() {
         val session = account ?: return
         val id = pendingTapId ?: return
-        pendingTapId = null
-        val tap = push.delivery.take(id) ?: return
-        session.openPush(tap) { target ->
-            if (target == null || isDestroyed || isFinishing || !session.confirmsAccount(target.accountId) ||
-                !push.coordinator.ownsDisplay(tap.scope)) return@openPush
+        val tap = push.delivery.take(id) ?: run { pendingTapId = null; return }
+        if (!session.confirmsAccount(tap.scope.account)) return
+        val browser = runtime
+        if (browser != null && selected?.scope() == tap.scope && onboarding == null) {
+            pendingTapId = null
             pendingTap = tap
-            val browser = runtime
-            if (browser != null && selected?.scope() == tap.scope && onboarding == null) {
-                browser.emit("push.opened", JSONObject().put("id", id).put("url", tap.route))
-            } else {
-                selected = target
-                openInstance(target.origin)
-            }
+            browser.emit("push.opened", JSONObject().put("id", id).put("url", tap.route))
+            return
+        }
+        session.openPush(tap) { target ->
+            if (pendingTapId != id || target == null || isDestroyed || isFinishing || !session.confirmsAccount(target.accountId) ||
+                !push.coordinator.ownsDisplay(tap.scope)) return@openPush
+            pendingTapId = null
+            pendingTap = tap
+            selected = target
+            openInstance(target.origin)
         }
     }
 
@@ -332,28 +339,59 @@ open class MainActivity : Activity() {
     private fun localNotificationsEnabled() =
         preferences.getBoolean(LOCAL_NOTIFICATIONS_ENABLED, true)
 
-    private fun localNotificationStatus(): LocalNotificationStatus =
-        localNotificationStatus(
-            localNotificationsEnabled(),
-            unreadNotifications.permission(
-                preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false),
-            ),
-        ).copy(
+    private fun localStatus() = localNotificationStatus(
+        localNotificationsEnabled(),
+        unreadNotifications.permission(preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)),
+    )
+
+    private fun setup(status: LocalNotificationStatus) = pushSetup(
+        status, Build.VERSION.SDK_INT >= 33,
+        preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false),
+        preferences.getBoolean(PUSH_CHOICE_MADE, false),
+    )
+
+    private fun updatePushConsent() {
+        val id = selected?.accountId ?: return
+        if (!isForeground || !push.canRegister) return
+        val status = localStatus()
+        if (status.state != "on") {
+            if (push.coordinator.enabled(id)) push.retire(id)
+            return
+        }
+        if (enableForAccount == id || setup(status) == PushSetup.AUTO) {
+            enableForAccount = null
+            if (preferences.edit().putBoolean(PUSH_CHOICE_MADE, true).commit()) push.coordinator.consent(id)
+        }
+    }
+
+    private fun localNotificationStatus(): LocalNotificationStatus {
+        val status = localStatus()
+        val target = selected
+        val optIn = push.canRegister && target != null && !push.coordinator.enabled(target.accountId)
+        return status.copy(
             googleServices = push.googleServices,
-            pushOptInRequired = push.supported && selected?.let { !push.coordinator.enabled(it.accountId) } == true,
+            googleServicesMissing = push.googleServicesMissing,
+            pushOptInRequired = optIn,
+            pushSetupRequired = optIn && setup(status) == PushSetup.CARD,
+            pushFailure = if (status.state == "on" && !optIn) target?.let { push.failure(it.scope()) } else null,
         )
+    }
+
+    private fun dismissPushSetup(): LocalNotificationStatus {
+        preferences.edit().putBoolean(PUSH_CHOICE_MADE, true).apply()
+        return localNotificationStatus()
+    }
 
     private fun enableLocalNotifications(result: (LocalNotificationStatus) -> Unit) {
         if (!isForeground || permissionResult != null || notificationPermissionResult != null) {
             result(localNotificationStatus())
             return
         }
-        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, true).apply()
+        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, true).putBoolean(PUSH_CHOICE_MADE, true).apply()
         enableForAccount = selected?.accountId
         val complete: (Boolean) -> Unit = { granted ->
-            val requested = enableForAccount
+            if (granted) updatePushConsent()
             enableForAccount = null
-            if (granted && requested != null && requested == selected?.accountId && push.supported) push.coordinator.consent(requested)
             result(localNotificationStatus())
         }
         if (notificationPermissionRequestInFlight) {
@@ -389,10 +427,11 @@ open class MainActivity : Activity() {
     }
 
     private fun disableLocalNotifications(): LocalNotificationStatus {
-        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, false).apply()
+        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, false).putBoolean(PUSH_CHOICE_MADE, true).apply()
         notificationPermissionNeeded = false
         enableForAccount = null
         pendingTap = null
+        pendingTapId = null
         push.retire()
         unreadNotifications.clearAll()
         return localNotificationStatus()
@@ -414,7 +453,11 @@ open class MainActivity : Activity() {
             val result = notificationPermissionResult
             notificationPermissionResult = null
             root.post {
-                result?.invoke(grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED)
+                val granted = grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED
+                if (!granted) preferences.edit().putBoolean(PUSH_CHOICE_MADE, true).apply()
+                result?.invoke(granted)
+                updatePushConsent()
+                notificationStatusChanged()
             }
         } else if (requestCode == RECORDING_PERMISSION) {
             val result = permissionResult
@@ -697,6 +740,7 @@ open class MainActivity : Activity() {
             enableLocalNotifications = ::enableLocalNotifications,
             testLocalNotifications = ::testLocalNotifications,
             disableLocalNotifications = ::disableLocalNotifications,
+            dismissPushSetup = ::dismissPushSetup,
             profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
             setAccountActionAvailable = { available ->
@@ -705,11 +749,17 @@ open class MainActivity : Activity() {
                 updateCompatibilityAvatar()
             },
             instanceName = selected?.name,
-            push = selected?.takeIf { push.supported }?.let { target ->
+            push = selected?.takeIf { push.canRegister }?.let { target ->
                 PushBridge(push, checkNotNull(account), target.scope(),
-                    allowed = { localNotificationStatus().state == "on" && selected?.scope() == target.scope() },
+                    allowed = { push.supported && localStatus().state == "on" && selected?.scope() == target.scope() },
+                    changed = ::notificationStatusChanged,
                     opened = { pendingTap },
-                    acknowledge = { if (pendingTap?.id == it) pendingTap = null })
+                    acknowledge = { id ->
+                        if (pendingTap?.id == id) {
+                            push.delivery.acknowledge(id)
+                            pendingTap = null
+                        }
+                    })
             },
             loading = loading,
             onBrandHeader = { visible ->
@@ -732,6 +782,7 @@ open class MainActivity : Activity() {
             browser.view.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         }
         runtime = browser
+        updatePushConsent()
         recheckPush()
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         addWebViewSupportNotice(column)
@@ -968,6 +1019,7 @@ open class MainActivity : Activity() {
         const val NOTIFICATION_PERMISSION = 42
         const val ACCOUNT_PAGE = 45
         const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
+        const val PUSH_CHOICE_MADE = "push_choice_made"
         const val LOCAL_NOTIFICATIONS_ENABLED = "local_notifications_enabled"
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))

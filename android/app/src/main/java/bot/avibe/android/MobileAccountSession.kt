@@ -63,12 +63,18 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
 
     private fun profile(): Profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
 
-    fun recheckPush(account: String) {
+    fun recheckPush(account: String, refreshed: () -> Unit) {
         val submittedProfile = profileName
         executor.execute {
-            runCatching {
+            val result = runCatching {
                 check(profileName == submittedProfile && confirmsAccount(account))
                 push.coordinator.recheck(account, PushBinding(transport()::bindPush))
+            }
+            main.post {
+                if (profileName == submittedProfile && confirmsAccount(account)) {
+                    push.recordFailure(account, result.exceptionOrNull())
+                    refreshed()
+                }
             }
         }
     }
@@ -81,7 +87,12 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
                 val transport = transport()
                 push.coordinator.subscribe(scope, vapid, force, PushBinding(transport::bindPush))
             }
-            main.post { complete(if (profileName == submittedProfile) result else Result.failure(AccountError("stale_session"))) }
+            main.post {
+                if (profileName == submittedProfile && confirmsAccount(scope.account)) {
+                    push.recordFailure(scope.account, result.exceptionOrNull())
+                    complete(result)
+                } else complete(Result.failure(AccountError("stale_session")))
+            }
         }
     }
 

@@ -9,9 +9,16 @@ internal class PushBridge(
     private val session: MobileAccountSession,
     private val scope: PushScope,
     private val allowed: () -> Boolean,
+    private val changed: () -> Unit,
     private val opened: () -> PushTap?,
     private val acknowledge: (String) -> Unit,
 ) {
+    fun reconcile(params: JSONObject): Boolean {
+        val snapshot = unreadSnapshot(params) ?: return false
+        runtime.delivery.reconcileUnread(scope, snapshot.sessions, snapshot.asOf)
+        return true
+    }
+
     fun call(method: String, params: JSONObject, reply: (Result<JSONObject>) -> Unit) {
         val coordinator = runtime.coordinator
         val key = params.opt("vapidPublicKey") as? String
@@ -31,15 +38,22 @@ internal class PushBridge(
                     reply(Result.failure(IllegalStateException("push_unavailable")))
                     return
                 }
-                session.subscribePush(scope, key, params.optBoolean("forceResubscribe"), reply)
+                session.subscribePush(scope, key, params.optBoolean("forceResubscribe")) { result ->
+                    reply(result)
+                    changed()
+                }
             }
             "push.unsubscribe" -> {
                 require(params.length() == 0)
-                runtime.unsubscribe(scope, reply)
+                runtime.unsubscribe(scope) { result ->
+                    reply(result)
+                    changed()
+                }
             }
             "push.confirm" -> reply(runCatching {
                 require(allowed() && params.length() == 1)
                 coordinator.confirm(scope, params.getString("endpoint"))
+                changed()
                 JSONObject()
             })
             "push.openedReady" -> reply(runCatching {
@@ -55,4 +69,21 @@ internal class PushBridge(
             else -> reply(Result.failure(IllegalArgumentException("unsupported")))
         }
     }
+}
+
+internal data class UnreadSnapshot(val sessions: Set<String>, val asOf: Long)
+
+/** A partial or invalid snapshot must never dismiss a notification. */
+internal fun unreadSnapshot(params: JSONObject): UnreadSnapshot? {
+    if (params.length() != 2) return null
+    val sessions = params.optJSONArray("unreadSessions") ?: return null
+    if (sessions.length() > 1000) return null
+    val asOf = (params.opt("asOf") as? Number)?.toDouble() ?: return null
+    if (!asOf.isFinite() || asOf < 0 || asOf > System.currentTimeMillis() || asOf.toLong().toDouble() != asOf) return null
+    val ids = mutableSetOf<String>()
+    for (i in 0 until sessions.length()) {
+        val id = sessions.opt(i) as? String ?: return null
+        if (id.length !in 1..200 || !ids.add(id)) return null
+    }
+    return UnreadSnapshot(ids, asOf.toLong())
 }
