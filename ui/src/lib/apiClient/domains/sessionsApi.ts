@@ -477,8 +477,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         // Two say it themselves: the pet, where an answer leaves open whether it arrived, and the card of a spoken
         // message. What is dictated in the pet has no card.
         unnamed: (status) => {
-          const { input, input_surface: surface } = payload.metadata ?? {};
-          const told = surface === 'mini' ? status >= 500 : input === 'voice';
+          const told = payload.metadata?.input_surface === 'mini' ? status >= 500 : payload.metadata?.input === 'voice';
           return told ? null : 'chat.queue.sendFailed';
         },
       }),
