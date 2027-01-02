@@ -636,6 +636,8 @@ def asr_telemetry():
         "legacyFirstPreviewMs",
         "firstSpeechMs",
         "stopToFinalMs",
+        "asrFinishMs",
+        "cleanupMs",
         "wsOpenMs",
         "readyMs",
         "voicedReadings",

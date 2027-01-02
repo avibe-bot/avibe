@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import errno
 import hashlib
 import json
 import os
@@ -25,11 +27,45 @@ def plugin(monkeypatch):
     monkeypatch.syspath_prepend(str(PACKAGE))
 
 
+def _report_pairing_leftovers(root: Path) -> None:
+    import psutil
+
+    print(f"Pairing teardown failed for {root}")
+    try:
+        for entry in root.iterdir():
+            try:
+                stat = entry.lstat()
+                print(f"leftover {entry.name!r}: size={stat.st_size} mtime_ns={stat.st_mtime_ns}")
+            except OSError as error:
+                print(f"leftover {entry.name!r}: stat errno={error.errno}")
+    except OSError as error:
+        print(f"directory listing errno={error.errno}")
+
+    # Command lines can contain credentials. Use them only to select processes.
+    matches = []
+    for process in psutil.process_iter():
+        try:
+            if any(str(root) in arg for arg in process.cmdline()):
+                matches.append((process.pid, process.name()))
+        except (psutil.Error, OSError):
+            continue  # A process may already have exited or deny inspection.
+    print(f"matching processes (pid, name): {matches!r}")
+
+
 @pytest.fixture
 def short_root():
     # AF_UNIX paths on macOS have a 104-byte limit.
-    with tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp") as root:
-        yield Path(root)
+    directory = tempfile.TemporaryDirectory(prefix="avv2-", dir="/tmp")
+    root = Path(directory.name)
+    try:
+        with directory:
+            yield root
+    except OSError as error:
+        if error.errno == errno.ENOTEMPTY:
+            # Best-effort evidence must never replace the original cleanup failure.
+            with suppress(Exception):
+                _report_pairing_leftovers(root)
+        raise
 
 
 class Device:

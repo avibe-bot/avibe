@@ -331,6 +331,7 @@ session_waits = Table(
     Column("stranger", Integer, nullable=False, server_default="0"),
     Column("came_with", String),
     Column("heard", String),
+    Column("waiting_since", String),
     Index("ix_waits_matter", "on_session", "on_key"),
     Index("ix_waits_number", "on_number"),
 )

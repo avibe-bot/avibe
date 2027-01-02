@@ -53,11 +53,6 @@ enum VoiceConsentMarker: Equatable {
 enum NavigationDestination: Equatable {
     case instance
     case authentication
-    /// The page whose passkey lets in a new device
-    /// (docs/plans/new-device-sign-in.md). It goes back to the instance by
-    /// itself. No sign-in of avibe.bot and no part of the instance: nothing
-    /// that is trusted on those grounds includes it.
-    case deviceConfirmation
     case thirdPartySignIn(ThirdPartySignIn)
     case external
     case browserInternal
@@ -110,8 +105,6 @@ struct NavigationPolicy {
         result.insert(origin)
     }
 
-    private static let deviceConfirmationOrigin = WebOrigin.parseConfigured("https://confirm.avibe.bot")
-
     private static let googleAuthenticationOrigins: Set<WebOrigin> = [
         WebOrigin.parseConfigured("https://accounts.google.com"),
         WebOrigin.parseConfigured("https://accounts.googleusercontent.com"),
@@ -153,9 +146,6 @@ struct NavigationPolicy {
         if authenticationOrigins.contains(origin) {
             return .authentication
         }
-        if origin == Self.deviceConfirmationOrigin {
-            return .deviceConfirmation
-        }
         if googleOrigins.contains(origin) {
             return .thirdPartySignIn(.google)
         }
@@ -184,7 +174,7 @@ struct NavigationPolicy {
             return .thirdPartySignIn(provider)
         case .external:
             return context == .primaryMainFrame ? .external : .allow
-        case .instance, .authentication, .deviceConfirmation, .browserInternal:
+        case .instance, .authentication, .browserInternal:
             return .allow
         }
     }
@@ -207,7 +197,7 @@ struct NavigationPolicy {
         switch destination(for: url) {
         case .thirdPartySignIn(let provider):
             return .thirdPartySignIn(provider)
-        case .instance, .authentication, .deviceConfirmation, .external, .browserInternal:
+        case .instance, .authentication, .external, .browserInternal:
             return .childWebView
         }
     }
