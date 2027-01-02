@@ -4,6 +4,7 @@
 // with the Apps and Settings row above it.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { serviceStateKey } from '@/lib/useServiceReadiness';
 import { cn } from '@/lib/utils';
 
 export function SidebarStatusRow({
@@ -75,17 +76,19 @@ export function StatusDot({ tone, label }: { tone: 'running' | 'stopped' | 'conn
   );
 }
 
-/** The Web's status: whether this Avibe is running, starting, or stopped. */
+/** The Web's status: whether this Avibe is running, starting, stopped, or cannot be reached from here. */
 export function RunningStatus({
   running,
   starting = false,
+  offline = false,
 }: {
   running: boolean;
   starting?: boolean;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
   const tone = running ? 'running' : starting ? 'connecting' : 'stopped';
-  const label = t(running ? 'common.running' : starting ? 'common.starting' : 'common.stopped');
+  const label = t(serviceStateKey({ isRunning: running, isStarting: starting, isOffline: offline }));
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
       <StatusGlyph label={label}><StatusDot tone={tone} /></StatusGlyph>

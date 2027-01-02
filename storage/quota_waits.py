@@ -68,7 +68,7 @@ def pending_heads(conn: Connection, session_ids: Iterable[str], *, now: datetime
                 initial = deliveries.get_turn(conn, first["episode_turn_id"])
                 if initial and initial["session_id"] == sid and initial["terminal_at"]:
                     since = initial["terminal_at"]
-            wait = {"source": cut["source_label"], "since": since}
+            wait = {"source": cut["source_label"], "since": since, **({"away": True} if cut.get("away") else {})}
             if future_reset(cut, now):
                 wait["reset_at"] = cut["reset_at"]
             result[sid] = wait

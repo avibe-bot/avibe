@@ -181,3 +181,64 @@ it('shared sign-in error mapping never returns a desktopAccount key for mobile o
   expect(providerErrorKey(err, 'github', 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
   expect(passkeySignInErrorKey(err, 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
 });
+
+it.each([
+  ['en', en, 'By continuing you agree to the Terms of Use and the Privacy Policy.', 'Terms of Use', 'Privacy Policy'],
+  ['zh', zh, '继续即表示你同意使用条款和隐私政策。', '使用条款', '隐私政策'],
+] as const)(
+  'shows the Terms of Use and Privacy Policy links pinned to the app language on start and claim dialog only (%s)',
+  async (lng, copy, sentence, termsLabel, privacyLabel) => {
+    const i18n = createInstance();
+    await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <DesktopSignIn
+          state={signedOut}
+          send={vi.fn(async () => null)}
+          methods={{ providers: ['google', 'github', 'apple'], passkey: true }}
+          onLocal={() => undefined}
+          onDifferentAccount={() => undefined}
+          onOpenSecurity={() => undefined}
+          renderEnroll={() => null}
+        />
+      </I18nextProvider>,
+    );
+    expect(view.container.textContent).toContain(sentence);
+    const terms = screen.getByRole('link', { name: termsLabel });
+    const privacy = screen.getByRole('link', { name: privacyLabel });
+    expect(terms.getAttribute('href')).toBe(`https://avibe.bot/terms?lang=${lng}`);
+    expect(privacy.getAttribute('href')).toBe(`https://avibe.bot/privacy?lang=${lng}`);
+    expect(terms.getAttribute('target')).toBe('_blank');
+    expect(privacy.getAttribute('target')).toBe('_blank');
+    expect(terms.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(privacy.getAttribute('rel')).toBe('noopener noreferrer');
+
+    // Later sign-in steps (email, password, passkey) do not repeat the line.
+    fireEvent.click(screen.getByRole('button', { name: copy.mobileApp.welcome.continueWithEmail }));
+    expect(screen.queryByRole('link', { name: termsLabel })).toBeNull();
+    expect(screen.queryByRole('link', { name: privacyLabel })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: copy.desktopAccount.previousStep }));
+    fireEvent.click(screen.getByRole('button', { name: copy.signIn.passkey.use }));
+    expect(screen.queryByRole('link', { name: termsLabel })).toBeNull();
+
+    // Claim dialog (`heading`) shares the same start step and links.
+    cleanup();
+    const claim = render(
+      <I18nextProvider i18n={i18n}>
+        <DesktopSignIn
+          state={signedOut}
+          send={vi.fn(async () => null)}
+          methods={{ providers: ['google', 'github', 'apple'], passkey: true }}
+          heading={<h2>{copy.desktopAccount.bind.signInTitle}</h2>}
+          onLocal={() => undefined}
+          onDifferentAccount={() => undefined}
+          onOpenSecurity={() => undefined}
+          renderEnroll={() => null}
+        />
+      </I18nextProvider>,
+    );
+    expect(claim.container.textContent).toContain(sentence);
+    expect(screen.getByRole('link', { name: termsLabel }).getAttribute('href')).toBe(`https://avibe.bot/terms?lang=${lng}`);
+    expect(screen.getByRole('link', { name: privacyLabel }).getAttribute('href')).toBe(`https://avibe.bot/privacy?lang=${lng}`);
+  },
+);

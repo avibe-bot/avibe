@@ -3,8 +3,11 @@ import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef }
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
+import { appLanguageFor } from '@/i18n/options';
 import { SignInChrome, type SignInChromeValue, type SignInFrameProps } from '@/sign-in/chromeContext';
+import { legalDocumentUrl } from '@/sign-in/links';
 import { useOperationOwner } from '@/sign-in/operationOwner';
+import type { SignInLegalLinks } from '@/sign-in/screens';
 import { SIGN_IN_PROVIDERS, type SignInMethods, type SignInStep } from '@/sign-in/types';
 import { type SignInBusyAction, useSignInFlow } from '@/sign-in/useSignInFlow';
 import { SignInWelcome } from '@/sign-in/welcome';
@@ -94,11 +97,16 @@ export function DesktopSignIn({
   // One adapter per set of ways in (the switches arrive after the first paint), not per render.
   const providers = offered.providers.join(',');
   const passkey = offered.passkey;
-  const locale = i18n.resolvedLanguage?.startsWith('zh') ? 'zh' : 'en';
+  const locale = appLanguageFor(i18n.resolvedLanguage ?? i18n.language ?? '');
   const adapter = useMemo(() => createDesktopSignInAdapter(send, {
     providers: SIGN_IN_PROVIDERS.filter((provider) => providers.split(',').includes(provider)),
     passkey,
   }, locale), [send, providers, passkey, locale]);
+  const legal = useMemo<SignInLegalLinks>(() => ({
+    kind: 'external',
+    termsUrl: legalDocumentUrl('terms', locale),
+    privacyUrl: legalDocumentUrl('privacy', locale),
+  }), [locale]);
   const flow = useSignInFlow<DesktopClientState, never>({
     adapter,
     owner,
@@ -106,6 +114,7 @@ export function DesktopSignIn({
     onSession: () => undefined,
     onDifferentAccount,
     onOpenSecurity,
+    legal,
     renderEnroll: () => renderEnroll(),
   });
   const step = desktopSignInStep(state);
@@ -157,7 +166,7 @@ export function DesktopSignIn({
           <SignInWelcome compact subtitle={t('desktopAccount.welcomeSubtitle')}>
             {actions}
           </SignInWelcome>
-          <div className="mt-8 text-center welcome-short:mt-4 welcome-tall:mt-10">
+          <div className="mt-8 text-center welcome-short:mt-3 welcome-tall:mt-10">
             <Button variant="ghost" size="sm" className="text-muted" onClick={onLocal}>
               {exitLabel ?? t('desktopAccount.continueLocal')}
             </Button>

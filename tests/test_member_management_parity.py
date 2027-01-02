@@ -371,7 +371,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 question anybody may ask the public name: is this endpoint key still published (GET /api/direct/confirm).
     # + 1 the face of a partner on another Avibe, for whoever may read his Contacts (GET /api/mail/face), under the check of the friends.
     # + 4 of his passkey for letting one in (Owner; the handler asks for him himself, tests/test_device_passkeys.py).
-    assert len(endpoints) == 556
+    # + 1 Owner-only self-initiated Health connect for this iPhone installation (POST /api/devices/self/health-connect).
+    assert len(endpoints) == 557
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
                                ("DELETE", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys/ask", "owner")):

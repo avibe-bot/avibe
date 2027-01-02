@@ -12869,7 +12869,7 @@ class SessionTurnManager:
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
-                if self._stop_fences_wait(row) or quota.deferred(row, defer_quota):
+                if self._stop_fences_wait(row) or quota.deferred(row, defer_quota) or quota.rests_alone(row):
                     continue
                 if not delivery_store.is_session_outage_head(conn, row):
                     continue  # Never make an unobservable row the global gate.
@@ -12997,9 +12997,9 @@ class SessionTurnManager:
                 or delivery_store.outage_route(conn, head) != route):
                 return None
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
-            if delivery_store.is_quota_row(head) and quota.deferred(
+            if delivery_store.is_quota_row(head) and (quota.deferred(
                 head, not verified and delivery_store.quota_trial_deferred(conn, route),
-            ):
+            ) or quota.rests_alone(head)):
                 return None
             if delivery_store.outage_trial_slots(conn, route, verified=verified or bool(quota.native_wait(head))):
                 return None
@@ -13169,7 +13169,7 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
-        if not direct and owner and quota.deferred(owner, spaced):
+        if not direct and owner and (quota.deferred(owner, spaced) or quota.rests_alone(owner)):
             return False
         eligible = direct or await self._route_eligible(observation.session_id, route, cut)
         if not eligible:
