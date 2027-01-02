@@ -142,12 +142,15 @@ def test_cut_note_reports_only_recorded_work(reply, calls, results, possible, ac
 
 @pytest.mark.parametrize("backend", ["claude", "codex", "opencode"])
 @pytest.mark.parametrize("reply,calls,activity", [
-    (False, 1, "had made 1 tool call (see your history)"),
-    (True, 3, "had written output and made 3 tool calls (see your history)"),
+    (False, 1, "had made 1 tool call; a result missing from your history is unknown"),
+    (True, 3, "had written output and made 3 tool calls; a result missing from your history is unknown"),
     (False, 0, "had written nothing"),
 ])
 def test_cut_note_calls_no_finished_command_of_another_program_unknown(managers, backend, reply, calls, activity):
-    """Only its calls are recorded here. Said to be unknown, a finished command may be run again."""
+    """Only its calls are recorded here. Said to be unknown, a finished command may be run again.
+
+    Nor is a history promised: after a change of the program the wait goes on in one that has none of these calls.
+    """
     from datetime import datetime
 
     from storage import agent_events_service
@@ -162,6 +165,9 @@ def test_cut_note_calls_no_finished_command_of_another_program_unknown(managers,
     with engine.connect() as conn:
         cut = quota.current_cut(conn, quota.pending(conn, SID))
     assert (cut["backend"], cut["tool_calls"], cut["tool_results"]) == ("codex", calls, 0)
+    gate._unpark_switched_outage_holds(SID, ROUTE, ("claude", "another-model"))
+    with engine.connect() as conn:
+        assert quota.current_cut(conn, quota.pending(conn, SID)) == cut  # The note still speaks of the program that was cut.
     text = quota.fact({**cut, "backend": backend, "reply": reply}, datetime.fromisoformat(cut["at"].replace("Z", "+00:00"))).model_text
     assert f"Before the cut it {activity}. " in text and "not known" not in text
 

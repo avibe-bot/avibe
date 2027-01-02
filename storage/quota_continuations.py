@@ -404,8 +404,9 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = (), *, marked
     pending = max(0, cut["tool_calls"] - done)
     if pending and cut.get("backend", "vibey") != "vibey":
         # Of any other program only the calls are recorded here. What came of them stands in its own history, and a
-        # finished command that is called unknown invites it to run that again.
-        parts.append(f"made {pending} tool call{'s' if pending != 1 else ''} (see your history)")
+        # finished command that is called unknown invites it to run that again. But that history can be missing: he
+        # changed the program while it waited, or its record was lost.
+        parts.append(f"made {pending} tool call{'s' if pending != 1 else ''}; a result missing from your history is unknown")
     elif pending:
         noun = "more" if done else "tool call" if pending == 1 else "tool calls"
         unknown = "result is" if pending == 1 else "results are"
