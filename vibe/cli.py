@@ -20026,6 +20026,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "allow"): "owner",
+    ("remote", "new-key"): "owner",
     ("remote", "reset"): "owner",
     ("remote", "direct", "on"): "member",
     ("remote", "direct", "off"): "member",

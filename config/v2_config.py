@@ -4506,10 +4506,6 @@ class VibeCloudRemoteAccessConfig:
         """
         if self.instance_kind not in ("personal", "organization"):
             self.instance_kind = ""
-        # A damaged optional reference is not an absent key, or a damaged binding.
-        for name in ('home_signing_key_ref', 'home_signing_key_generation'):
-            if not isinstance(getattr(self, name), (str, type(None))):
-                setattr(self, name, '')
         _refuse_values_naming_nothing("remote_access.vibe_cloud", self)
         for key in ("direct_choice", "public_relay_choice"):
             if getattr(self, key) not in {"default", "on", "off"}:
@@ -5430,6 +5426,12 @@ class V2Config:
         vibe_cloud_payload = remote_access_payload.get("vibe_cloud") or {}
         if not isinstance(vibe_cloud_payload, dict):
             raise ValueError("Config 'remote_access.vibe_cloud' must be an object")
+        if _disk:
+            # A damaged optional reference on disk is not an absent key or a damaged binding.
+            # Keep ordinary config inputs subject to strict type checks.
+            for name in ('home_signing_key_ref', 'home_signing_key_generation'):
+                if not isinstance(vibe_cloud_payload.get(name), (str, type(None))):
+                    vibe_cloud_payload = {**vibe_cloud_payload, name: ''}
         remote_access = RemoteAccessConfig(
             provider=remote_access_provider,
             vibe_cloud=VibeCloudRemoteAccessConfig(

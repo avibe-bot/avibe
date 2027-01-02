@@ -153,7 +153,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
         r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/devices/passkeys(/.+)?|\w+ /api/settings/experimental/voicebox(/.+)?",
         (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
-         ("device",), ("remote", "allow"), ("remote", "direct", "relay", "public-trial"),
+         ("device",), ("remote", "allow"), ("remote", "new-key"), ("remote", "direct", "relay", "public-trial"),
          ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
@@ -871,6 +871,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("GET", r"^/api/cloud/token$"),
         # Asked without a session, through the public name only (the route says where).
         ("GET", r"^/api/direct/confirm$"),
+        # The inverse path: only on a currently admitted direct stream.
+        ("GET", r"^/api/direct/home-statement$"),
         ("GET", r"^/api/asr/status$"),
         ("PUT", r"^/api/asr/consent$"),
         ("GET", r"^/api/sessions/[^/]+/(?:archive-preview|queue|draft)$"),
