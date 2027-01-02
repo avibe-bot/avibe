@@ -3,7 +3,7 @@
 import { createInstance } from 'i18next';
 import { cleanup, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
@@ -276,4 +276,86 @@ describe('VoiceCard header with a 60-character title at 390 px', () => {
       }
     },
   );
+});
+
+describe('VoiceCard in-place streaming cleanup while settling', () => {
+  it('renders tidied ink, seam marker, muted raw tail, lower fade while streaming, and scrolls back to line 1 then follows seam', () => {
+    const scrollTo = vi.fn();
+    const { container, rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase="settling"
+          text=""
+          stash={'这是一段很长的语音原话，用来测试松手后先淡色留在原地并回到第一行。'.repeat(4)}
+          seconds={55}
+        />
+      </I18nextProvider>,
+    );
+
+    const scroller = container.querySelector('[aria-live="polite"]') as HTMLDivElement;
+    const tidied = container.querySelector('[data-voice-tidied]') as HTMLSpanElement;
+    const seam = container.querySelector('[data-voice-seam]') as HTMLSpanElement;
+    const raw = container.querySelector('[data-voice-raw]') as HTMLSpanElement;
+    const fadeBelow = container.querySelector('[data-voice-fade-below]') as HTMLDivElement;
+
+    expect(tidied.className).toContain('text-foreground');
+    expect(tidied.textContent).toBe('');
+    expect(raw.className).toContain('text-muted');
+    expect(raw.textContent).toContain('这是一段很长的语音原话');
+    expect(seam).toBeTruthy();
+    expect(scroller.querySelector('p')?.className).toContain('whitespace-pre-wrap');
+
+    // Simulate a tall scrollable card (scrollHeight 400, clientHeight 160) and seam moving from line 1 to line 6.
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 400 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 160 });
+    scroller.scrollTo = scrollTo;
+    Object.defineProperty(seam, 'offsetTop', { configurable: true, value: 0 });
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase="settling"
+          text="第一句整理好了，"
+          stash={'剩余的原话继续留在后面。'.repeat(8)}
+          seconds={55}
+        />
+      </I18nextProvider>,
+    );
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
+    expect(fadeBelow.hidden).toBe(false);
+
+    // Seam advances to offsetTop=174 (~line 6 at 29px line-height) -> scrolls to ~116 (keeping seam on line 3).
+    Object.defineProperty(seam, 'offsetTop', { configurable: true, value: 174 });
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase="settling"
+          text={'第一句整理好了。\n\n1. 列表第一条。\n2. 列表第二条。'}
+          stash="最后剩下的原话。"
+          seconds={55}
+        />
+      </I18nextProvider>,
+    );
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 116, behavior: 'smooth' });
+    expect(fadeBelow.hidden).toBe(false);
+
+    // Short take (stash empty) hides lower fade and never triggers seam scroll-follow.
+    scrollTo.mockClear();
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard
+          to={{ name: 'Vibey' }}
+          phase="settling"
+          text="短句原话留在正常墨色"
+          stash=""
+          seconds={2}
+        />
+      </I18nextProvider>,
+    );
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(fadeBelow.hidden).toBe(true);
+  });
 });

@@ -89,6 +89,10 @@ export function VoiceCard({
   const { t } = useTranslation();
   const scroller = useRef<HTMLDivElement | null>(null);
   const fade = useRef<HTMLDivElement | null>(null);
+  const fadeBelow = useRef<HTMLDivElement | null>(null);
+  // Where the tidied words end and the words as spoken go on.
+  const seam = useRef<HTMLSpanElement | null>(null);
+  const settling = phase === 'settling';
   const armed = phase === 'armed';
   const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
@@ -103,11 +107,35 @@ export function VoiceCard({
     if (!node) return;
     if (!text && !stash && !long) {
       if (fade.current) fade.current.hidden = true;
+      if (fadeBelow.current) fadeBelow.current.hidden = true;
       return;
     }
     if (running) node.scrollTop = node.scrollHeight;
+    if (settling && Boolean(stash) && seam.current) {
+      // The tidied words arrive from the first line, which a long take has scrolled out of sight: the card
+      // goes to where they end (on release, the first line) and keeps that place on its third line, with
+      // whole lines at its top edge.
+      const line = parseFloat(getComputedStyle(seam.current.parentElement ?? node).lineHeight) || 29;
+      const end = Math.max(0, node.scrollHeight - node.clientHeight);
+      const top = Math.max(0, Math.min(Math.round((seam.current.offsetTop - 2 * line) / line) * line, end));
+      const still = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        : false;
+      if (typeof node.scrollTo === 'function') {
+        node.scrollTo({ top, behavior: still ? 'auto' : 'smooth' });
+      } else {
+        node.scrollTop = top;
+      }
+      // Light means "as spoken" here, so nothing dims the tidied words above: the edge that fades is the
+      // lower one, where the words as spoken go on. At the very end it is the card as it always was.
+      const atEnd = top >= end - 1;
+      if (fade.current) fade.current.hidden = !atEnd || end <= 1;
+      if (fadeBelow.current) fadeBelow.current.hidden = atEnd;
+      return;
+    }
+    if (fadeBelow.current) fadeBelow.current.hidden = true;
     if (fade.current) fade.current.hidden = !long && node.scrollHeight <= node.clientHeight + 1;
-  }, [long, running, text, stash]);
+  }, [long, running, settling, text, stash]);
   // What the card says about a cut-off take never points at words that are not there.
   const heard = Boolean(`${text}${stash}`.trim());
   const reasonCopy: Record<HoldInterruptReason, string> = heard
@@ -175,12 +203,13 @@ export function VoiceCard({
           )}
         </div>
         <div className="relative">
-          <div ref={scroller} className={clsx('max-h-40', running ? 'overflow-hidden' : 'overflow-y-auto')} aria-live="polite">
-            <p className={clsx('min-h-14 text-lg leading-relaxed break-words', armed && 'opacity-60 line-through decoration-destructive/60')}>
+          <div ref={scroller} className={clsx('relative max-h-40', running ? 'overflow-hidden' : 'overflow-y-auto')} aria-live="polite">
+            <p className={clsx('min-h-14 text-lg leading-relaxed break-words', settling && 'whitespace-pre-wrap', armed && 'opacity-60 line-through decoration-destructive/60')}>
               {text || stash ? (
                 <>
-                  <span className="text-foreground">{text}</span>
-                  <span className="text-muted">{stash}</span>
+                  <span data-voice-tidied="" className="text-foreground">{text}</span>
+                  <span ref={seam} data-voice-seam="" />
+                  <span data-voice-raw="" className="text-muted">{stash}</span>
                 </>
               ) : showWeakConnection ? (
                 <span className="text-muted" role="status">{t('voice.weakConnection')}</span>
@@ -192,6 +221,7 @@ export function VoiceCard({
             </p>
           </div>
           <div ref={fade} hidden className="pointer-events-none absolute inset-x-0 top-0 h-10 bg-linear-to-b from-surface to-transparent" aria-hidden="true" />
+          <div ref={fadeBelow} hidden data-voice-fade-below="" className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-linear-to-t from-surface to-transparent" aria-hidden="true" />
         </div>
         {phase === 'settling' && (
           <div className="flex items-center gap-3 text-xs text-mint-ink">

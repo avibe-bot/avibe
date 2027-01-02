@@ -24,6 +24,7 @@ import { PressRing } from './ComposerHold';
 type Fake = {
   input: {
     onPreviewParts?: (preview: { text: string; stash: string }) => void;
+    onCleanupProgress?: (progress: { text: string; rest: string; spokenEnd: number }) => void;
     onWeakConnection?: (weak: boolean) => void;
     context?: unknown;
     onLevel?: (rms: number) => void;
@@ -50,6 +51,7 @@ type Fake = {
   landed: ReturnType<typeof vi.fn>;
   detach: ReturnType<typeof vi.fn>;
   setAside: ReturnType<typeof vi.fn>;
+  streamCleanupMinChars: ReturnType<typeof vi.fn>;
 };
 
 const pipeline = vi.hoisted(() => ({
@@ -62,6 +64,8 @@ const pipeline = vi.hoisted(() => ({
   startError: null as unknown,
   /** What the dictation decides when the reader stops waiting: keep the take, or discard it. */
   keepOnSetAside: true,
+  /** Server-advertised threshold for in-place streaming cleanup (`null` = older server). */
+  streamCleanupMinChars: null as number | null,
 }));
 const native = vi.hoisted(() => ({
   impact: vi.fn(),
@@ -125,6 +129,7 @@ vi.mock('../../lib/showPageVoiceDictation', () => ({
           reject(new VoiceTranscriptionError('cancelled'));
           return pipeline.keepOnSetAside;
         }),
+        streamCleanupMinChars: vi.fn(() => pipeline.streamCleanupMinChars),
       };
       pipeline.takes.push(take);
       return take;
@@ -6774,5 +6779,95 @@ describe('iOS voicePermissionRequest under Lockdown Mode and normal mode', () =>
     await act(async () => pipeline.takes[1].resolve('撤销恢复的整段文字'));
     await flush();
     expect(onEdit).toHaveBeenCalledExactlyOnceWith('撤销恢复的整段文字');
+  });
+
+  it('streams tidied stretches in place on long takes (>= minChars) with muted raw tail, keeps short takes and older servers unchanged, and preserves × set-aside cancel', async () => {
+    const el = await mount({});
+    const longSpoken =
+      '嗯，那个令牌刷新那条啊，我想了一下还是先修吧，修完以后跑一遍回归，不要只跑冒烟，有问题直接找产品经理，不用等我。另外还有几件事，第一个是登录页那个第三方脚本，换之前先把影响范围列给我。';
+
+    try {
+      // 1) Long take on streaming-capable server: release turns spoken light (text='', stash=spoken),
+      //    then closed tidied stretches replace raw in place until final sends.
+      pipeline.streamCleanupMinChars = 90;
+      await holdFor(el);
+      await act(async () => {
+        pipeline.takes[0].input.onPreviewParts?.({ text: longSpoken.slice(0, -6), stash: longSpoken.slice(-6) });
+      });
+      await elapse(1_000);
+      up(el);
+      expect(hold.phase).toBe('settling');
+      expect(hold.text).toBe('');
+      expect(hold.stash).toBe(longSpoken);
+
+      await act(async () => {
+        pipeline.takes[0].input.onCleanupProgress?.({
+          text: '令牌刷新那条先修，',
+          rest: longSpoken.slice(23),
+          spokenEnd: 23,
+        });
+      });
+      expect(hold.text).toBe('令牌刷新那条先修，');
+      expect(hold.stash).toBe(longSpoken.slice(23));
+
+      await act(async () => pipeline.takes[0].resolve('令牌刷新那条先修，完整整理稿。'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('令牌刷新那条先修，完整整理稿。', expect.anything());
+
+      // 2) Short take (< 90 chars) on streaming-capable server: stays in normal ink (stash=''), ignores stray progress.
+      send.mockClear();
+      await holdFor(el);
+      await act(async () => {
+        pipeline.takes[1].input.onPreviewParts?.({ text: '嗯回归跑完了', stash: '告诉我一声' });
+      });
+      await elapse(1_000);
+      up(el);
+      expect(hold.phase).toBe('settling');
+      expect(hold.text).toBe('嗯回归跑完了告诉我一声');
+      expect(hold.stash).toBe('');
+      await act(async () => {
+        pipeline.takes[1].input.onCleanupProgress?.({ text: 'stray', rest: 'raw', spokenEnd: 2 });
+      });
+      expect(hold.text).toBe('嗯回归跑完了告诉我一声');
+      expect(hold.stash).toBe('');
+      await act(async () => pipeline.takes[1].resolve('回归跑完了告诉我一声。'));
+      await flush();
+      expect(send).toHaveBeenCalledExactlyOnceWith('回归跑完了告诉我一声。', expect.anything());
+
+      // 3) Long take on OLD server (streamCleanupMinChars === null): stays in normal ink, unchanged from today.
+      send.mockClear();
+      pipeline.streamCleanupMinChars = null;
+      await holdFor(el);
+      await act(async () => {
+        pipeline.takes[2].input.onPreviewParts?.({ text: longSpoken, stash: '' });
+      });
+      await elapse(1_000);
+      up(el);
+      expect(hold.phase).toBe('settling');
+      expect(hold.text).toBe(longSpoken);
+      expect(hold.stash).toBe('');
+      await act(async () => pipeline.takes[2].resolve('旧服务整理稿。'));
+      await flush();
+      expect(send).toHaveBeenCalledExactlyOnceWith('旧服务整理稿。', expect.anything());
+
+      // 4) Cancel (×) during streaming-settling: sends nothing and keeps take via setAside.
+      send.mockClear();
+      pipeline.streamCleanupMinChars = 90;
+      await holdFor(el);
+      await act(async () => {
+        pipeline.takes[3].input.onPreviewParts?.({ text: longSpoken, stash: '' });
+      });
+      await elapse(1_000);
+      up(el);
+      expect(hold.phase).toBe('settling');
+      expect(hold.text).toBe('');
+      expect(hold.stash).toBe(longSpoken);
+      await act(async () => { hold.cancelSettling?.(); });
+      await flush();
+      expect(pipeline.takes[3].setAside).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      pipeline.streamCleanupMinChars = null;
+    }
   });
 });

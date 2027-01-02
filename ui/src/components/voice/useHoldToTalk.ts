@@ -362,6 +362,8 @@ type Take = {
   /** The permission answer before opening: a release before the pipeline starts is a prompt then. */
   granted: boolean;
   heard: { text: string; stash: string };
+  /** True once a long hold-to-send take entered in-place streaming cleanup on release. */
+  streamingCleanup?: boolean;
   /** How many endings this take has logged (a take retried after an interruption ends again). */
   reports: number;
   /** The App's take this one takes: a hold the App recognised itself, recording since touch-down. */
@@ -1710,6 +1712,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           if (phaseRef.current === 'listening' || phaseRef.current === 'starting') toPhase('recording');
         }
       },
+      onCleanupProgress: (progress) => {
+        if (take.current !== current || current.ending !== 'send' || !mounted.current) return;
+        if (!current.streamingCleanup) return;
+        updateText(joinVoiceText(current.prefixText, progress.text));
+        updateStash(progress.rest);
+      },
     });
     const current: Take = {
       dictation,
@@ -2264,12 +2272,26 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       });
       latest.current.onEditStart?.();
     } else {
+      const spokenCurrent = `${current.heard.text}${current.heard.stash}`.trim();
+      const minStreamChars = current.dictation.streamCleanupMinChars?.() ?? null;
+      if (how === 'send' && minStreamChars !== null && spokenCurrent.length >= minStreamChars) {
+        // Long take on a streaming-cleanup-capable server: keep spoken words in place,
+        // turned lighter (in `stash`), so VoiceCard scrolls to line 1 and replaces them
+        // sentence by sentence as tidied stretches arrive.
+        current.streamingCleanup = true;
+        updateText(current.prefixText);
+        updateStash(spokenCurrent);
+      } else if (how === 'send') {
+        // Short take or older server: stay in normal ink, identical to today.
+        updateText(joinVoiceText(current.prefixText, spokenCurrent));
+        updateStash('');
+      }
       setFinalizing(true);
       setSettleFor('send');
       toPhase('settling');
     }
     current.dictation.finish();
-  }, [clearLiveTimers, clearUndo, deliver, end, interrupt, landEdit, offerUndo, releasePointer, reset, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
+  }, [clearLiveTimers, clearUndo, deliver, end, interrupt, landEdit, offerUndo, releasePointer, reset, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase, updateStash, updateText]);
   useEffect(() => {
     finishTakeRef.current = finishTake;
   }, [finishTake]);
