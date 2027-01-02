@@ -5164,6 +5164,16 @@ async def test_model_hubs_recovery_exhausted_ending_names_its_cause(
     assert (error.kind, error.retryable, error.continuable) == (kind, False, continuable)
 
 
+@pytest.mark.parametrize("cause", ["server_error", "network"])
+def test_an_ending_the_chat_itself_waits_out_is_not_continued(cause) -> None:
+    from core.agent_core.ai.errors import classify_error
+
+    error = {"code": "model_hub_recovery_exhausted", "cause": cause, "message": "ended"}
+    for waits, continuable in ((False, True), (True, False)):
+        body = json.dumps({"type": "error", "error": {**error, **({"waits": True} if waits else {})}})
+        assert classify_error(status=424, body=body).continuable is continuable
+
+
 # CLIProxyAPI nests the class under `error`; OpenAI's reference carries it at the root.
 _SERVER_ERROR_FRAMES = {
     "cpa-nested": 'data: {"type":"error","error":{"code":"request_timeout","message":"stream error: stream '

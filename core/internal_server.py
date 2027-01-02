@@ -2085,7 +2085,7 @@ def create_app(
 
             try:  # He pressed Retry. Should this fail, the chat waits on as before.
                 if hub is not None and (route := await asyncio.to_thread(away_route, manager._sqlite_engine(), delivery_id)):
-                    await hub.try_away_route_now(*route)
+                    await hub.try_away_route_now(*route, effort=await manager._chat_effort(session_id))
             except Exception:
                 logger.warning("A Retry could not lift the rest of a provider that was away", exc_info=True)
             try_wake(controller)

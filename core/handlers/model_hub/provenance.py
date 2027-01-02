@@ -769,7 +769,7 @@ _QUOTA_CUT_ENDINGS: Final = frozenset(
 )
 
 
-def _is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
+def is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
     """An ending a cut may explain; an interrupted route owes the user an action instead.
 
     The rest after an outage is short, so it may just be over when the request gives up.
@@ -3218,7 +3218,7 @@ class TurnCorrelationRegistry:
                 trace.ending_quota_cut = quota_cut_or_none(
                     lambda: (
                         turn_outcome.quota_cut
-                        if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
+                        if turn_outcome is not None and is_quota_cut_ending(turn_outcome)
                         else None
                     ),
                     context=f"turn={turn_id}",

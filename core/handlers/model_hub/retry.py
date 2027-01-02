@@ -132,17 +132,20 @@ def attempt_quota_cut(
 ) -> QuotaCutEvidence | None:
     """The cut one attempt's own classification proves, or ``None``.
 
-    A used-up quota, or a provider that is away: out of reach, failing, or asking for less. A bare 429 or a generic
-    rate limit stays ``rate_limited`` whatever its message says, and so is no quota. ``reset_at`` is
-    ``RecoveryPolicy.quota_until``: the chat names the time at which it goes on.
+    A used-up quota, or a provider that is away: out of reach, failing, or asking for less. A rate limit is a quota only
+    where its message is the one ``quota_notice`` knows. ``reset_at`` is ``RecoveryPolicy.quota_until``: the chat names
+    the time at which it goes on.
     """
 
-    if decision.reason in AWAY_REASONS:
+    declared = quota_notice(source_label, decision, outcome) if decision.reason == "rate_limited" else None
+    if declared is not None:
+        reset_at = declared.reset_at
+    elif decision.reason in AWAY_REASONS:
         return QuotaCutEvidence(
             requested_model=requested_model, source_id=source_id, source_label=source_label,
             stream_started=outcome.stream_started, away=True,
         )
-    if decision.reason != "quota_exhausted":
+    elif decision.reason != "quota_exhausted":
         return None
     return QuotaCutEvidence(
         requested_model=requested_model, source_id=source_id, source_label=source_label,
@@ -175,11 +178,17 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
     leaves the cause ambiguous.
     """
 
+    def reason(hop) -> str | None:
+        why = supply_blocker_reason(hop)
+        # A rate limit that declared itself a quota (``quota_notice``) is one for everybody who waits for it.
+        declared = why == "rate_limited" and hop.source and hop.model_id and recovery.waiting_quota(hop.source, hop.model_id)
+        return "quota_exhausted" if declared else why
+
     hops = resolution.inspected_hops
     if resolution.supply_status == "waiting" and hops and all(
         hop.source is not None and hop.source.supply_channel == "hub" and hop.temporary_blocker
-        and supply_blocker_reason(hop) in RETRY_DELAYS for hop in hops
-    ) and (away := next((hop for hop in hops if supply_blocker_reason(hop) in AWAY_REASONS), None)) is not None:
+        and reason(hop) in RETRY_DELAYS for hop in hops
+    ) and (away := next((hop for hop in hops if reason(hop) in AWAY_REASONS), None)) is not None:
         assert away.source is not None
         return QuotaCutEvidence(
             requested_model=resolution.requested_model or resolution.target_model,
@@ -189,7 +198,7 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
         hop.runnable or hop.source is None or hop.model_id is None
         # A person's question may be out at it. Until that is answered the quota is what everybody waits for.
         or not (hop.cooldown or recovery.questioned(hop.source.id, hop.model_id))
-        or hop.source.supply_channel != "hub" or supply_blocker_reason(hop) != "quota_exhausted"
+        or hop.source.supply_channel != "hub" or reason(hop) != "quota_exhausted"
         for hop in hops
     ):
         return None
@@ -198,7 +207,8 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
     return QuotaCutEvidence(
         requested_model=resolution.requested_model or resolution.target_model,
         source_id=first.source.id, source_label=first.source.display_name,
-        reset_at=recovery.quota_reset(first.source, first.model_id),
+        reset_at=recovery.quota_reset(first.source, first.model_id)
+        or getattr(recovery.waiting_quota(first.source, first.model_id), "reset_at", None),
     )
 
 

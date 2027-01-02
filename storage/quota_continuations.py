@@ -129,7 +129,8 @@ def try_now(conn: Connection, owner: Row) -> None:
 def away_route(engine: Engine, owner_id: str) -> tuple[str, str] | None:
     with engine.connect() as conn:
         owner = store.get_delivery(conn, owner_id)
-        cut = current_cut(conn, owner) if owner and owner["state"] == "queued" else None
+        # Another model chosen, or any change of the Session, wakes the wait on the same road as his press.
+        cut = current_cut(conn, owner) if owner and owner["state"] == "queued" and pressed(owner) else None
         return store.outage_route(conn, owner) if cut and cut.get("away") else None
 
 
@@ -196,8 +197,27 @@ def rests_alone(row: Row) -> bool:
     beside = history[-1].get("failed_beside_others") if history else 0
     if not beside or pressed(row):
         return False
-    minutes = store.AWAY_MINUTES[min(beside, len(store.AWAY_MINUTES)) - 1]
-    return store._utc_instant(history[-1]["at"]) + timedelta(minutes=minutes) > store._utc_instant(store.turn_now_iso())
+    if (store.current_parked_carry(row) or {}).get("outage_route") != history[-1]["original_route"]:
+        return False  # He chose another model since. What failed on the old one says nothing about it.
+    rest = timedelta(minutes=store.AWAY_MINUTES[min(beside, len(store.AWAY_MINUTES)) - 1])
+    # A clock set back must not make it longer.
+    return timedelta(0) <= store._utc_instant(store.turn_now_iso()) - store._utc_instant(history[-1]["at"]) < rest
+
+
+def waits_behind(conn: Connection, session_id: str, turn_id: str) -> str | None:
+    """The wait that stands now for the work cut in this Turn, however many tries lie between."""
+    seen = set()
+    while turn_id and turn_id not in seen:
+        seen.add(turn_id)
+        turn = store.get_turn(conn, turn_id)
+        ending = store._json_object(turn["terminal_evidence_json"]).get("ending") if turn else None
+        row = store.get_delivery(conn, ending["quota_delivery_id"]) if ending and ending.get("quota_delivery_id") else None
+        if row is None or row["session_id"] != session_id:
+            return None
+        if row["state"] in ("queued", "claimed"):
+            return row["id"]
+        turn_id = row["turn_id"]
+    return None
 
 
 def latest_cut_turn_id(row: Row) -> str | None:
@@ -295,7 +315,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         elif not marked and last.get("unanswered"):
             event["unanswered"] = last["unanswered"]
     if cut.get("away"):
-        beside = previous[-1].get("failed_beside_others", 0) if previous else 0
+        beside = previous[-1].get("failed_beside_others", 0) if previous and previous[-1]["original_route"] == list(route) else 0
         # room: the mark that every silent ending in a chat app leaves is no progress.
         beside = 0 if quota_episode._progress(conn, turn, cut, room=True) else beside + bool(
             store.outage_route_state(conn, route).get("verified"))

@@ -1502,9 +1502,9 @@ class _ModelHubUsageAndProbeMixin:
         config = await asyncio.to_thread(self.store.load)
         return backend in MODEL_HUB_BACKENDS and self._agent(config, cast(BackendName, backend)).mode == "direct"
 
-    async def try_away_route_now(self, backend: str, model_id: str) -> None:
+    async def try_away_route_now(self, backend: str, model_id: str, *, effort: str | None = None) -> None:
         """A person's press: the Sources of this route that rest because they were away may be asked at once, by one request."""
-        route = await self._managed_recovery_route(backend, model_id)
+        route = await self._managed_recovery_route(backend, model_id, effort=effort)
         for hop in route.inspected_hops if route else ():
             if hop.source is not None and hop.model_id is not None and hop.temporary_blocker:
                 self.recovery.end_away_rest(hop.source, hop.model_id)

@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 import pytest
 
-from config.v2_config import ModelHubSourceStateConfig
+from config.v2_config import (
+    ModelHubBackendModelConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig,
+)
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision, classify_outcome
 from core.handlers.model_hub.provenance import (
@@ -28,6 +30,7 @@ from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_STOPPED, SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
+from tests import test_model_hub_retry_lifecycle as lifecycle
 from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client
 from tests.test_model_hub_vibey_consumer import _vibey_service
@@ -113,7 +116,7 @@ ATTEMPT_CASES = {
             response_received_at=RESET_RECEIVED,
             upstream_detail="Individual quota reached. Please upgrade your subscription. Resets in 59h46m40s.",
         )] * 2,
-        False, (TEAM, AWAY, False, False), True,
+        False, (TEAM, 215200, False, False), True,  # It says itself that it is a quota, and until when.
     ),
     # A rate limit is retried once inside the recovery window before the Turn ends.
     "bare_429": (
@@ -212,6 +215,13 @@ BLOCKED_CASES = {
     "live_quota_with_claude_cap_reset": (
         _quota(TEAM, response_received_at=RESET_RECEIVED, claude_rate_limit_headers=_cap_headers(RESET_RECEIVED, 18000)),
         (), 18000,
+    ),
+    "live_rate_limit_that_declares_a_quota": (
+        replace(
+            _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error", source_id=TEAM),
+            response_received_at=RESET_RECEIVED, retry_after="600",
+            upstream_detail="Individual quota reached. Please upgrade your subscription. Resets in 1h0m0s.",
+        ), (), 3600,
     ),
     "live_quota_without_reset": (_quota(TEAM, response_received_at=RESET_RECEIVED), (), None),
     "restored_quota_cooldown": (None, ("quota_exhausted",), None),
@@ -608,6 +618,62 @@ async def test_his_press_asks_a_provider_that_rests_at_once_and_only_where_it_wa
         assert len(service.adapter.invocations) == asked + 1
 
 
+@pytest.mark.parametrize("quota_first", [True, False])
+async def test_where_one_is_out_of_quota_and_one_only_away_it_waits_for_that_one(tmp_path, quota_first):
+    away = replace(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error", source_id=TEAM),
+                   response_received_at=RESET_RECEIVED, retry_after="180")
+    used_up = _quota(BACKUP, error_code="usage_limit_reached", response_received_at=RESET_RECEIVED, quota_reset_advice="18000")
+    order = [(BACKUP, "Backup", used_up), (TEAM, "Team", away)]
+    order = order if quota_first else order[::-1]
+    service, _clock, models = configured_service(
+        tmp_path, sources=[_source(source, label) for source, label, _ in order], outcomes=[outcome for *_, outcome in order])
+    facts, _, _ = await _post_turn(service, models["codex"])
+    assert len(service.adapter.invocations) == 2
+    assert facts is not None and (facts.source_label, facts.away, facts.reset_at) == ("Team", True, None)
+
+
+async def test_his_press_lifts_the_rest_of_the_model_his_own_effort_goes_to(tmp_path):
+    service, _clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team")], outcomes=[])
+    asked = []
+
+    async def route(backend, model, *, effort=None):
+        asked.append((backend, model, effort))
+
+    service._managed_recovery_route = route
+    await service.try_away_route_now("codex", models["codex"], effort="xhigh")
+    assert asked == [("codex", models["codex"], "xhigh")]
+
+
+@pytest.mark.parametrize("backend", ["codex", "claude", "opencode", "vibey"])
+@pytest.mark.parametrize("blocked", [False, True])  # Beside it one that needs the person: no wait follows then.
+async def test_only_vibey_reads_why_it_ended_and_that_the_chat_waits(tmp_path, monkeypatch, backend, blocked):
+    """OpenCode 1.19.6 looks through the whole body for "server_error" or "rate_limit" and then asks again five times."""
+    sources = [_source(TEAM, "Team"), *([_source(BACKUP, "Backup")] if blocked else [])]
+    service, _clock, models = configured_service(tmp_path, sources=sources, outcomes=[
+        *([_outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=TEAM)]),
+        *([_outcome(RawOutcomeKind.HTTP_ERROR, status=401, source_id=BACKUP)] if blocked else []),
+        *[_outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=TEAM)] * 20,
+    ])
+    config = service.store.load()
+    vibey = config.agents["vibey"]
+    vibey.models = [ModelHubBackendModelConfig(id="menu-alias")]
+    vibey.sources.order = [source.id for source in sources]
+    vibey.routes["menu-alias"] = ModelHubRouteConfig(tuple(ModelHubRouteHopConfig(s.id, s.models[0].id) for s in sources))
+    service.store.requested_models["vibey"] = "menu-alias"
+    monkeypatch.setitem(lifecycle.BACKENDS, "vibey", ("messages", "anthropic"))
+    async with gateway_client(service, backend, models.get(backend, "menu-alias")) as (gateway, client, url, headers):
+        async with client.post(url, headers=headers, json={"model": "shared-model", "messages": []}) as response:
+            body = await response.json()
+        facts = gateway.correlation.quota_cut_facts(TURN, backend=backend)
+    error = body["error"]
+    assert error["code"] == ("mapping_target_unavailable" if blocked else "model_hub_recovery_exhausted"), body
+    if backend in ("codex", "claude"):  # The other two tie a request to its Turn elsewhere.
+        assert (facts is not None and facts.away) is not blocked
+    extra = {key: value for key, value in error.items() if key not in ("type", "code", "message")}
+    assert not blocked and backend == "vibey" and extra == {"cause": "server_error", "waits": True} or (
+        "cause" not in extra and "waits" not in extra)
+
+
 @pytest.mark.parametrize("supply,away,cut", [
     ("waiting", True, True), ("degraded", True, True), ("ok", True, True), ("interrupted", True, False),
     ("ok", False, False),
@@ -694,7 +760,7 @@ async def _ending(tmp_path, monkeypatch, scenario: str, evidence: str):
     else:  # The early callback, the final-write fence and the recorded-ending gate raise.
         monkeypatch.setattr(TurnCorrelationRegistry, "record_attempt_quota_cut", _raise)
         monkeypatch.setattr(TurnCorrelationRegistry, "_surfaced_by", staticmethod(_raise))
-        monkeypatch.setattr("core.handlers.model_hub.provenance._is_quota_cut_ending", _raise)
+        monkeypatch.setattr("core.handlers.model_hub.provenance.is_quota_cut_ending", _raise)
     source = _source(TEAM, "Team")
     if scenario == "blocked":
         source.state = COOLDOWN

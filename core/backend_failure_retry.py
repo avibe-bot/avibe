@@ -334,15 +334,9 @@ def existing_retry(
     from storage import quota_continuations
 
     owner = quota_continuations.pending(conn, session_id)
-    if owner:
-        from storage import quota_notices
-
-        # After a try that failed the wait is a new one, and hangs on the notice of the first cut as before.
-        shown = quota_notices.display_wait(conn, session_id, timed=False) or {}
-        if notice_id in shown or any(
-            event["cut_turn_id"] == notice["metadata"]["turn_id"] for event in quota_continuations.cuts(owner)
-        ):
-            return owner
+    # After a try that failed the wait is a new one, and he may press on the line of any cut before it.
+    if owner and quota_continuations.waits_behind(conn, session_id, notice["metadata"]["turn_id"]) == owner["id"]:
+        return owner
     link = notice["content"].get("failure_retry") or {}
     existing = deliveries.get_delivery(conn, str(link.get("delivery_id") or ""))
     if existing is None or existing["session_id"] != session_id:

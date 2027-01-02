@@ -5,11 +5,14 @@ What counts as away is in tests/test_model_hub_quota_cut.py. Here: what becomes 
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
+from unittest.mock import Mock
 
 import pytest
 
+from core import message_mirror
 from core.backend_failure_retry import RetryUnavailable, reserve_retry
 from core.input_admission import InputEnvelope, InputProvenance, InputSender
 from storage import (
@@ -18,7 +21,7 @@ from storage import (
 from tests import test_quota_episode as episodes
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_quota_continuation import ROUTE, _cut, _evidence
-from tests.test_quota_episode import episode  # noqa: F401
+from tests.test_quota_episode import _fail, episode  # noqa: F401
 from tests.test_quota_route_distance import _try, policy_clock  # noqa: F401
 from tests.test_quota_wait_queue import queue  # noqa: F401
 from tests.test_session_delivery_fsm import _fsm_schema_template, _seed_session, managers  # noqa: F401
@@ -118,6 +121,23 @@ def test_a_chat_that_alone_fails_keeps_its_own_distance_and_holds_up_nobody(mana
     assert tries == [0, 1, 3, 8, 18, 38, 68]
 
 
+def test_another_model_has_nothing_to_do_with_what_failed_on_the_old_one(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    other = (ROUTE[0], "another-model")
+    for _ in range(6):
+        policy_clock[0] += 31
+        with engine.begin() as conn:
+            store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+        _cut(gate, _try(gate, engine), away=True)
+    assert not gate._outage_candidates(ROUTE)[1]
+    gate._unpark_switched_outage_holds(SID, ROUTE, other)
+    assert [row["session_id"] for row in gate._outage_candidates(other)[1]] == [SID]
+    with engine.connect() as conn:
+        row = quota.pending(conn, SID)
+    assert quota.cuts(row)[-1]["failed_beside_others"] == 6 and not quota.rests_alone(row)
+
+
 def test_the_chat_where_he_pressed_is_the_next_to_try(managers, policy_clock):
     gate, _, engine, _, _ = managers
     _seed(engine, "first", "second", "his")
@@ -134,6 +154,31 @@ def test_the_chat_where_he_pressed_is_the_next_to_try(managers, policy_clock):
             order.append(store.get_turn(conn, turn)["session_id"])
         _cut(gate, turn, away=True)
     assert order == ["his", "second", "first", "his"]  # Once. Then it is one of them again.
+
+
+def test_only_his_press_lifts_the_rest_and_no_other_change_of_the_session(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    with engine.connect() as conn:
+        waits = quota.pending(conn, SID)
+    assert quota.away_route(engine, waits["id"]) is None
+    with engine.begin() as conn:
+        quota.try_now(conn, waits)
+    assert quota.away_route(engine, waits["id"]) == ROUTE
+
+
+def test_a_clock_set_back_does_not_make_its_own_distance_longer(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    policy_clock[0] = 300
+    with engine.begin() as conn:
+        store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+    _cut(gate, _try(gate, engine), away=True)
+    with engine.connect() as conn:
+        waits = quota.pending(conn, SID)
+    assert quota.rests_alone(waits)
+    policy_clock[0] = 180
+    assert not quota.rests_alone(waits)
 
 
 @pytest.mark.parametrize("away", [True, False])
@@ -174,13 +219,13 @@ def away(queue, monkeypatch, the_old_way):
     return queue
 
 
-def _press(queue):
+def _press(queue, line=None):
     with queue.engine.begin() as conn:
         rows = messages_service.list_session_messages(conn, session_id=queue.sid, types=messages_service.TRANSCRIPT_TYPES,
                                                       authorization_context=instance_owner_context())["messages"]
         notice = [row for row in rows if row["type"] == "notify"][-1]
         return reserve_retry(
-            conn, session_id=queue.sid, notice_id=notice["id"], authorization=instance_owner_context(),
+            conn, session_id=queue.sid, notice_id=line or notice["id"], authorization=instance_owner_context(),
             envelope=InputEnvelope(session_id=queue.sid, scope_id=None, sender=InputSender("user"), kind="user", text="Retry",
                                    dispatch_text="Retry", provenance=InputProvenance(source="failure_retry")))["id"]
 
@@ -200,6 +245,25 @@ async def test_every_press_finds_the_one_wait_and_adds_no_work(away):
     await queue.reply("quota_continuation", "Plan ready")
     assert [text for kind, text in queue.chat() if kind == "result"] == ["Plan ready"]
     assert not _waits(queue.engine, queue.sid) and [kind for _, kind, _ in queue.turns] == ["person"] + ["quota_continuation"] * 4
+
+
+async def test_a_press_on_an_older_line_finds_the_wait_too_and_an_error_adds_no_work(away, monkeypatch):
+    queue = away
+    await queue.person()
+    await queue.recover()
+    context = await asyncio.wait_for(queue.started.get(), 3)
+    message_mirror.persist_agent_message(context, "output", "half of it", metadata={"turn_id": context.platform_specific["turn_token"]})
+    await _fail(queue.gate, context, 1, wrote=True)  # It got ahead and broke off again, so there is a new line.
+    with queue.engine.connect() as conn:
+        waits = quota.pending(conn, queue.sid)["id"]
+        rows = messages_service.list_session_messages(conn, session_id=queue.sid, types=messages_service.TRANSCRIPT_TYPES,
+                                                      authorization_context=instance_owner_context())["messages"]
+    lines = [row["id"] for row in rows if row["type"] == "notify"]
+    assert len(lines) == 2 and [_press(queue, line) for line in lines] == [waits, waits]
+    monkeypatch.setattr(quota, "waits_behind", Mock(side_effect=RuntimeError("busy")))
+    with pytest.raises(RuntimeError):
+        _press(queue, lines[0])
+    assert _waits(queue.engine, queue.sid)
 
 
 async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(away):
