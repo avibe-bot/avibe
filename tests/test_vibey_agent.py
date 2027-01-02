@@ -469,7 +469,7 @@ class _Harness:
 
     def add_input(
         self, conn, delivery_id, body, *, author, message_kind, priority="p3", state="reserved",
-        metadata=None, author_name=None,
+        metadata=None, author_name=None, message_type=None,
     ):
         return message_deliveries.insert_delivery(
             conn,
@@ -479,7 +479,7 @@ class _Harness:
             state=state,
             snapshot=message_deliveries.message_snapshot(
                 scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
-                author=author, source=author, message_type="agent_initiated" if author == "agent" else author,
+                author=author, source=author, message_type=message_type or ("agent_initiated" if author == "agent" else author),
                 message_kind=message_kind, text=body,
                 metadata=metadata, author_name=author_name,
             ),
@@ -489,13 +489,14 @@ class _Harness:
 
     def open_steer(
         self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user", message_kind: str = "unknown",
-        metadata: dict | None = None,
+        metadata: dict | None = None, author_name=None, message_type=None,
     ) -> tuple[str, str]:
         delivery_id = f"dlv_steer_{body[:8].replace(' ', '_')}"
         attempt_id = f"att_{delivery_id}"
         with self.engine.begin() as conn:
             delivery = self.add_input(
                 conn, delivery_id, body, author=author, message_kind=message_kind, priority="p1", metadata=metadata,
+                author_name=author_name, message_type=message_type,
             )
             assert message_deliveries.open_steer_attempt(
                 conn,
@@ -1749,8 +1750,8 @@ async def test_an_initial_receipt_may_outlive_the_row_wait_but_not_stop(engine, 
 
 
 @pytest.mark.usefixtures("the_old_way")
-@pytest.mark.parametrize('late', [False, True])
-async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, late):
+@pytest.mark.parametrize('case', ['during', 'late', 'annotation', 'archived'])
+async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, case):
     started, release, working, finish = (asyncio.Event() for _ in range(4))
 
     async def tool(arguments, ctx):
@@ -1771,7 +1772,8 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
     running = asyncio.create_task(h.agent.handle_message(request))
     await started.wait()
     native = h.controller.started[0]
-    mid, attempt = h.open_steer("include tests", tid, native)
+    annotation = dict(author='harness', author_name='show_annotation', message_type='annotation')
+    mid, attempt = h.open_steer('include tests', tid, native, **(annotation if case == 'annotation' else {}))
     owner = SessionTurnManager(h.controller)
     owner._engine = engine
     try:
@@ -1783,7 +1785,10 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
         release.set()
         await asyncio.wait_for(working.wait(), 2)
         assert "include tests" not in str(h.provider.requests[-1].messages)
-        if late:
+        if case == 'archived':
+            with engine.begin() as conn:
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == SESSION).values(status='archived'))
+        if case != 'during':
             finish.set()
             await asyncio.wait_for(running, 3)
             with engine.begin() as conn:
@@ -1798,11 +1803,17 @@ async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp
         finish.set()
         await asyncio.wait_for(running, 3)
     assert not any(h.controller.terminal_errors)
-    if late:
+    if case != 'during':
         h.controller.shutdown_requested = False
         h.new_agent()
         assert h.agent._sessions_with_unconsumed_inputs() == []
-        mid += '~carry'
+        with engine.connect() as conn:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.id == mid))
+            delivery = message_deliveries.get_delivery(conn, mid)
+            if case == 'archived':
+                assert delivery['state'] == 'retired' and not message_deliveries.list_queued(conn, SESSION)
+                return
+            assert delivery['state'] == 'queued' and delivery['priority'] == 'p1'
         await h.agent.handle_message(h.request('include tests', queued_id=mid))
     assert len(h.provider.requests) == 3
     assert str(h.provider.requests[-1].messages).count("include tests") == 1

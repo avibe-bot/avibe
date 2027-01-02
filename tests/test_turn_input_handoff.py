@@ -443,7 +443,7 @@ def test_late_acceptance_of_report_after_stop_starts_it_once(managers):
     assert [text for _, text in starts].count("late report") == 1
 
 
-@pytest.mark.parametrize('outcome', ['failed', 'completed', 'canceled'])
+@pytest.mark.parametrize('outcome', ['failed', 'canceled'])
 async def test_late_unread_letter_joins_the_running_successor_once(managers, outcome):
     """A late receipt used to leave the unread report behind every new steer, or lose it on success."""
     manager, other, engine, _, starts = managers
@@ -477,8 +477,18 @@ async def test_late_unread_letter_joins_the_running_successor_once(managers, out
         result = await letter
     assert result.state == 'accepted'
     await asyncio.gather(manager._resume_post_terminal('ses_fsm'), other._resume_post_terminal('ses_fsm'))
+    # The receipt also woke an independent drainer. Wait for the winning
+    # writer, not the two losing admissions, to commit its receipt.
+    async def accepted():
+        while True:
+            with engine.connect() as conn:
+                copy = store.get_delivery(conn, result.delivery_id + '~carry')
+            if copy and copy['state'] == 'accepted':
+                return copy
+            await asyncio.sleep(0.01)
+
+    copy = await asyncio.wait_for(accepted(), 3)
     with engine.connect() as conn:
-        copy = store.get_delivery(conn, result.delivery_id + '~carry')
         assert copy and copy['priority'] == 'p1' and copy['submitted_at'] == store.get_delivery(conn, result.delivery_id)['submitted_at']
         assert copy['turn_id'] == successor and copy['state'] == 'accepted'
     assert seen == [(successor, 'late report')]

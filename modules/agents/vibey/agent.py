@@ -209,16 +209,6 @@ def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
     return kind if kind in NAMED_ERROR_KINDS else None
 
 
-# A final may precede a steer receipt. Its deferred copy owns the next
-# request, not T3. A merged Message has its leader's id; seek the exact child
-# before reading any history. Keep this outside the partial-index predicate.
-_NOT_DEFERRED = """not exists (
-    select 1 from message_deliveries c cross join json_each(c.delivery_history_json, '$.events') e
-    where c.id = messages.id || '~carry' and +c.session_id = messages.session_id
-    and json_extract(e.value, '$.kind') = 'turn_carry' and json_extract(e.value, '$.reason') = 'deferred'
-)"""
-
-
 def _is_quiet_refusal(message: Optional[AssistantMessage]) -> bool:
     """Whether a silent refusal ends (or yields to a steer) quietly with a partner notice."""
     return bool(message is not None and getattr(message, "refusal_quiet", False))
@@ -679,8 +669,7 @@ class VibeyAgent(BaseAgent):
                     pending_inputs=await self._resume_steers(turn),
                 )
                 if transcript_resume
-                else turn.agent.run(agent_input, turn_id=turn.turn_id, turn_inputs=resume_turn_inputs or (),
-                                    pending_inputs=turn.deferred_steers)
+                else turn.agent.run(agent_input, turn_id=turn.turn_id, turn_inputs=resume_turn_inputs or ())
             )
             turn.deferred_steers = ()
             transcript_resume = False
@@ -2300,13 +2289,13 @@ class VibeyAgent(BaseAgent):
         if run.reason not in _COMPLETED:
             return None
         pending = await run.agent.take_pending_inputs()
-        for i, item in enumerate(pending):
-            if not await self.store.input_ready(run.session_id, item.message_id):
-                # Carry the suffix across a hook/tool boundary too. At the
-                # Turn's end the receipt/terminal writer owns what remains.
-                run.deferred_steers = pending[i:]
-                pending = pending[:i]
-                break
+        ready = []
+        for item in pending:
+            if await self.store.input_ready(run.session_id, item.message_id) or await self._transcript.release_unstored_steer(
+                run.session_id, run.turn_id, item.message_id, run.accepted_steers,
+            ):
+                ready.append(item)
+        pending = ready
         if not pending:
             return None
         for item in pending[:-1]:
@@ -2813,7 +2802,6 @@ class VibeyAgent(BaseAgent):
                     f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
                     "and messages.session_id = :session_id "
                     "and message_deliveries.state = 'accepted' and session_turns.backend = :backend "
-                    f"and {_NOT_DEFERRED} "
                     "order by message_deliveries.materialized_at, message_deliveries.turn_position, messages.id"
                 ),
                 {"session_id": session_id, "backend": BACKEND},
@@ -4073,7 +4061,7 @@ class VibeyAgent(BaseAgent):
                               on session_turns.backend = :backend and session_turns.state = s.state
                               and session_turns.session_id = message_deliveries.session_id
                               and session_turns.id = message_deliveries.turn_id
-                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id and {_NOT_DEFERRED}
+                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
                               and message_deliveries.state = 'accepted'
                         ) else exists (
                             select delivery_row from owned
@@ -4081,7 +4069,7 @@ class VibeyAgent(BaseAgent):
                             select d.rowid from messages indexed by ix_messages_vibey_recovery_input
                             cross join message_deliveries d indexed by ix_message_deliveries_message
                               on d.message_id = messages.id
-                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id and {_NOT_DEFERRED}
+                            where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
                         ) end
                     )"""
                 ),

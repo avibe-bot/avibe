@@ -745,13 +745,10 @@ class Agent:
             return RequestPreview(snapshot, "preparation_error", error=wire, **facts)
         return RequestPreview(snapshot, "ready", wire=wire, **facts)
 
-    def run(
-        self, input: AgentInput, *, turn_id: str, turn_inputs: Iterable[int] = (), pending_inputs: tuple[AgentInput, ...] = (),
-    ) -> AsyncIterator[AgentEvent]:
+    def run(self, input: AgentInput, *, turn_id: str, turn_inputs: Iterable[int] = ()) -> AsyncIterator[AgentEvent]:
         input = deepcopy(input)
         pins = set(turn_inputs)
-        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True, pins=pins),
-                          pending_inputs=deepcopy(pending_inputs))
+        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True, pins=pins))
 
     def resume(
         self,

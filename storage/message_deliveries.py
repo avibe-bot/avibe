@@ -4066,7 +4066,6 @@ def carry_accepted_inputs(
     ordinary = (reason in ('failed', 'failed_user') and not owns_outage_failure and not quota_owned
                 and not str(turn.get('initial_delivery_id')).startswith('~quota_')
                 and _json_object(ending).get('cause') != 'quota_cut')
-    completed = turn['backend'] == 'vibey' and turn.get('terminal_outcome') == 'completed' and reason is None
     last_response = None
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
@@ -4092,11 +4091,7 @@ def carry_accepted_inputs(
         )
         snapshot = _json_object(envelope[0]) if envelope is not None else {}
         own_words = _own_words(snapshot)
-        # A steer reserved before a successful final may only materialize afterwards.
-        # Until consumed it cannot have contributed to that answer.
-        deferred = (completed and envelope is not None and row['turn_role'] == 'steer'
-                    and conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id'])) is None)
-        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not (stopped or deferred)):
+        if envelope is not None and (quota_owned or joined or closed_quota_input or own_words and not stopped):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
@@ -4129,8 +4124,6 @@ def carry_accepted_inputs(
             unread = seq is None or ((READ_THROUGH_KEY in provenance or last_response)
                                      and seq > max(last_response, provenance.get(READ_THROUGH_KEY) or 0))
             eligible = eligible or unread
-        if deferred:
-            eligible = unread = True
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
@@ -4157,7 +4150,7 @@ def carry_accepted_inputs(
                 run_id: {"input": original_id, "authority": admitted_authority(envelope[0])}
                 for run_id in run_ids
             })
-        if envelope is not None and (reason is not None or deferred) and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
+        if envelope is not None and reason is not None and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
             # Consecutive provider failures only: a Stop or other carry starts no count.
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             metadata = _json_object(snapshot.get("metadata_json"))
@@ -4186,7 +4179,7 @@ def carry_accepted_inputs(
             if own_words:
                 # They stand in the chat already. The copy is read, not shown.
                 snapshot["type"] = "agent_initiated"
-            elif not deferred:
+            else:
                 metadata[TURN_CARRY_METADATA_KEY] = reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
@@ -4216,7 +4209,7 @@ def carry_accepted_inputs(
                 conn, carried_id, expected_version=int(carried["version"]), expected_states=("queued",), values={},
                 history_event={
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
-                    "original_id": prior.get("original_id", row["id"]), "reason": 'deferred' if deferred else reason,
+                    "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
                     **({'context_input': retained} if retained else {}),
                     **({'answered_steer': True} if answered_steer else {}),
