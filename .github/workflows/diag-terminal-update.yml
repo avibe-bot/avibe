@@ -1,0 +1,16 @@
+name: diag terminal update
+on: {push: {branches: [diag/terminal-update]}}
+permissions: {contents: read}
+jobs:
+  walk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - run: . ./walk.env; export CODE CODE_URL CODE_SUM; mkdir "$HOME/t"; cp *.sh *.py "$HOME/t/"; cd "$HOME/t"; bash trial.sh "$TO" 2>&1 | tee trial.log
+      - if: always()
+        run: mkdir -p "$RUNNER_TEMP/out"; cd "$HOME/t"; cp -R *.log shots "$RUNNER_TEMP/out/" 2>/dev/null || true; cp "$HOME/.avibe/logs/"*.log "$RUNNER_TEMP/out/" 2>/dev/null || true; rm -f "$RUNNER_TEMP/out/"*.pem
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: walk, path: '${{ runner.temp }}/out', retention-days: 7}
