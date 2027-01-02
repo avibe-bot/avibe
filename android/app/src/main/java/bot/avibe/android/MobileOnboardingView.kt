@@ -29,8 +29,11 @@ internal class MobileOnboardingView(
     private val leaveOnboarding: () -> Unit,
     private val showInstances: () -> Unit,
     onStatusBarColor: (Int) -> Unit,
+    private val theme: ChosenTheme = ChosenTheme.SYSTEM,
 ) {
-    val view = WebView(activity)
+    val view = theme.wrap(activity).let { themed ->
+        WebView(themed).apply { setBackgroundColor(themed.getColor(R.color.page_background)) }
+    }
     private var closed = false
     private var busy = false
     private var restored = false
@@ -50,9 +53,8 @@ internal class MobileOnboardingView(
         val assets = view.context.assets
         val script = assets.open("mobile-bridge.js").bufferedReader().use { it.readText() }
             .replace("__AVIBE_MOBILE_ORIGIN__", JSONObject.quote(ORIGIN))
-        val bundledPage = if (documentStart) null else assets.open("mobile/mobile.html").bufferedReader().use {
-            installBundledMobileBridge(it.readText(), script).toByteArray(Charsets.UTF_8)
-        }
+        val page = theme.applyTo(assets.open("mobile/mobile.html").bufferedReader().use { it.readText() })
+        val bundledPage = (if (documentStart) page else installBundledMobileBridge(page, script)).toByteArray(Charsets.UTF_8)
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun onPageCommitVisible(view: WebView, url: String) {
@@ -60,7 +62,7 @@ internal class MobileOnboardingView(
             }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
                 if (request.method == "GET" && trustedAsset(request.url) && (!request.isForMainFrame || trustedPage(request.url))) {
-                    if (bundledPage != null && trustedPage(request.url)) {
+                    if (trustedPage(request.url)) {
                         WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(bundledPage))
                     } else loader.shouldInterceptRequest(request.url) ?: denied()
                 } else denied()
@@ -172,15 +174,17 @@ internal class MobileOnboardingView(
         }
     }
 
+    /** Answers nothing any more from here on; [destroy] follows once the view is off the screen. */
+    fun close() {
+        closed = true
+        view.stopLoading()
+    }
+
     /**
      * The message listeners go with the view. Do not remove them first: up to Chromium 125 that frees what the
      * page's first message on a listener still calls, and the App crashes.
      */
-    fun close() {
-        closed = true
-        view.stopLoading()
-        view.destroy()
-    }
+    fun destroy() = view.destroy()
 
     private fun trustedPage(uri: Uri?) = uri?.path == "/mobile/mobile.html" && trustedAsset(uri)
     private fun trustedAsset(uri: Uri) = uri.scheme == "https" && uri.encodedAuthority == "appassets.androidplatform.net" &&
