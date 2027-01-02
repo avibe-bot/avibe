@@ -315,11 +315,11 @@ const SidebarStatusFooter: React.FC<{
   const { t } = useTranslation();
   const { status, readiness: contextReadiness } = useStatus();
   const readiness = contextReadiness ?? deriveReadinessFromStatus(status);
-  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
+  const { isRunning, isMigrating, isStarting, isOffline } = resolveServiceDisplayState(status, readiness);
   const startupRefusalNotice = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   return (
     <SidebarStatusRow
-      status={<RunningStatus running={isRunning} starting={isStarting} />}
+      status={<RunningStatus running={isRunning} starting={isStarting} offline={isOffline} />}
       version={canReadInstance ? (
         <OptionalChromeSlot onReset={LazyVersionBadge.reset}>
           <LazyVersionBadge openUpward />

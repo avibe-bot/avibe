@@ -4,12 +4,12 @@
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
-  activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, signInAttemptFromWire, passkeyFromWire, waitingFromWire, type DevicesSnapshot,
+  activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, passkeyFromWire, rebindFromWire, rebindUnavailable,
+  signedOutFromWire, signInAttemptFromWire, waitingFromWire, type DevicesSnapshot,
 } from './wire';
 import type { Question } from './passkeyWay';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, PasskeyWay, RebindState, RenameDevice,
+  AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, PasskeyWay, RebindState,
   SignedOutDevice, SignInAttempt,
 } from './types';
 
@@ -185,7 +185,6 @@ export type RenamePreview = {
   holdDays?: number;
   releaseAt?: string;
   healthConnected: boolean;
-  devices: RenameDevice[];
 };
 
 export const devicesApi = {
@@ -285,7 +284,7 @@ export const devicesApi = {
   diagnose: () => post<TunnelConnectivityDiagnostics>('/api/remote-access/diagnostics'),
 
   address: async (): Promise<AddressState | null> => addressFromWire(await get('/api/instance-address')),
-  previewRename: async (prefix: string, selfId?: string): Promise<RenamePreview> => {
+  previewRename: async (prefix: string): Promise<RenamePreview> => {
     const body = await post('/api/instance-address/preview', { prefix });
     if (typeof body.confirmation_id !== 'string' || typeof body.hostname !== 'string') throw new LostAnswer();
     return {
@@ -295,8 +294,6 @@ export const devicesApi = {
       holdDays: typeof body.hold_days === 'number' ? body.hold_days : undefined,
       releaseAt: typeof body.release_at_if_changed_now === 'string' ? body.release_at_if_changed_now : undefined,
       healthConnected: body.health_connected === true,
-      devices: (Array.isArray(body.devices) ? body.devices : []).map((each) => renameDeviceFromWire(each, selfId))
-        .filter((each): each is RenameDevice => each !== null),
     };
   },
   /** `applied` with the new address, or `pending`: the page then polls the address state. */

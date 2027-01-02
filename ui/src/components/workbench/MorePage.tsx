@@ -7,7 +7,7 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useStatus } from '../../context/StatusContext';
 import { formatStartupRefusalMessage } from '../../lib/startupRefusal';
-import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../../lib/useServiceReadiness';
+import { deriveReadinessFromStatus, resolveServiceDisplayState, serviceStateKey } from '../../lib/useServiceReadiness';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { nativeShowAccount } from '../../lib/native';
 import { useNativePresentationCapability } from '../../lib/useNativePresentationCapability';
@@ -101,7 +101,7 @@ export const MoreConnectionSection: React.FC = () => {
     api.getConfig().then(setConfig).catch(() => {});
   }, [api]);
 
-  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
+  const { isRunning, isMigrating, isStarting, isOffline } = resolveServiceDisplayState(status, readiness);
   const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   const hostname = config?.runtime?.hostname;
 
@@ -118,7 +118,7 @@ export const MoreConnectionSection: React.FC = () => {
         )}
       />
       <span className="flex-1 text-sm font-semibold">
-        {isRunning ? t('common.running') : isStarting ? t('common.starting') : t('common.stopped')}
+        {t(serviceStateKey({ isRunning, isStarting, isOffline }))}
       </span>
       <VersionBadge />
     </>
