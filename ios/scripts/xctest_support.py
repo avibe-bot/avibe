@@ -20,6 +20,7 @@ import threading
 import time
 
 from ios.scripts.show_home_fixture import show_home_env
+from ios.scripts.trust_question_fixture import trust_trial_env
 
 SCHEMES = {"AvibeTests": "Avibe", "AvibeSheetFixtureTests": "AvibeSheetFixture"}
 MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
@@ -29,7 +30,8 @@ MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
 def fixture_env(required, env, temp):
     with show_home_env(required, env, temp) as home_env:
         with sharing_fixture_env(required, home_env, temp) as child_env:
-            yield child_env
+            with trust_trial_env(required, child_env, temp) as trial_env:
+                yield trial_env
 
 
 @contextmanager
