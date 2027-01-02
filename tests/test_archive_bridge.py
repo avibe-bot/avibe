@@ -216,6 +216,41 @@ def test_neither_partial_coverage_nor_damaged_payload_can_replace_live(history):
     engine.dispose()
 
 
+def test_killed_after_preservation_does_not_block_the_next_repair(history):
+    from pathlib import Path
+    import subprocess
+    import sys
+    from storage import archive_startup
+
+    cold = freeze(history)
+    _daily(history, '2027-01-01')
+    cold.write_bytes(b'damaged original')
+    # A caught exception runs the cleanup; kill a real repair at the swap instead.
+    program = '''import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from storage import archive_startup
+from storage.db import create_sqlite_engine
+hot = Path(sys.argv[2])
+cold = hot.with_name('archive.sqlite')
+replace = os.replace
+def interrupt(source, destination):
+    if Path(destination) == cold:
+        os._exit(17)
+    replace(source, destination)
+os.replace = interrupt
+archive_startup.maintain(create_sqlite_engine(hot))
+'''
+    child = subprocess.run([sys.executable, '-c', program, str(Path(__file__).resolve().parents[1]), str(history)], timeout=30)
+    assert child.returncode == 17
+    saved, = history.parent.glob('archive.sqlite.corrupt.*')
+    assert saved.read_bytes() == b'damaged original'
+    engine = create_sqlite_engine(history)
+    assert archive_startup.maintain(engine) and archive.verify_pair(history, cold, deep=True)
+    assert saved.read_bytes() == b'damaged original'
+    engine.dispose()
+
+
 def test_failed_promotion_keeps_live_bytes_and_can_retry(history, monkeypatch):
     import os
     from storage import archive_startup
@@ -298,6 +333,19 @@ def test_missing_ids_do_not_hide_later_owners_or_repeat_manifest_work(history, m
     with archive.reader(cold) as store:
         assert archive_reads._owners(store, ['unknown', 'missing', 'z'], live) == {SID}
         assert checks == [SID]
+
+
+def test_missing_archive_does_not_put_struck_todos_back_on_the_waiting_list(history):
+    engine = create_sqlite_engine(history)
+    with engine.begin() as conn:
+        for mid in ('a', 'z'):
+            message_todos.put(conn, SID, mid, 0, by='owner')
+        assert message_todos.strike(conn, 'a', 0, by='owner')
+    freeze(history).unlink()
+    with engine.connect() as conn:
+        todos = message_todos.listed(conn, None)['todos']
+        assert [(r['message_id'], r['archive_unavailable']) for r in todos] == [('z', True)]
+    engine.dispose()
 
 
 def test_unavailable_room_does_not_leak_to_other_platforms(history):

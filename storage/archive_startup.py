@@ -44,14 +44,19 @@ def _promote(db, path, original, staged, live):
         archive._require(archive.pointers(db) == live and _image(path) == original)
         saved = None
         if original:
+            # Never hard-link a live SQLite file. A crash between preservation
+            # and publication must leave an ordinary missing-sibling repair,
+            # not a multiply-linked inode that the next startup must reject.
             saved = path.with_name(f'{path.name}.corrupt.{time.time_ns()}')
-            os.link(path, saved)
+            archive._require(not os.path.lexists(saved))
+            os.rename(path, saved)
         try:
             backups._fsync_directory(path.parent)
             os.replace(staged, path)
         except BaseException:
-            if saved:
-                saved.unlink()
+            if saved and not os.path.lexists(path):
+                os.rename(saved, path)
+                backups._fsync_directory(path.parent)
             raise
         backups._fsync_directory(path.parent)
     finally:

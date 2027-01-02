@@ -312,17 +312,24 @@ def _create_sqlite_engine(
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
-        if not read_only and journal_mode == "wal":
-            dbapi_connection.definition_path = path
+        if not read_only:
+            from storage.archive_writes import install_purge_hooks
+            # Epoch 5 installs before even the first generation can race us.
+            # Never read the registry on pool checkout: the borrower has not
+            # yet established its busy deadline or error handling.
+            install_purge_hooks(dbapi_connection)
+            if journal_mode == "wal":
+                dbapi_connection.definition_path = path
 
     if not read_only:
-        from storage.archive_writes import install_purge_hooks
-
-        @event.listens_for(engine, 'checkout')
-        def _prepare_archive_writer(dbapi_connection, _record, _proxy):
-            # A pooled handle may predate the first publication. At epoch 5
-            # install even with zero live generations, before a mover can race.
-            install_purge_hooks(dbapi_connection)
+        @event.listens_for(engine, 'before_cursor_execute')
+        def _prepare_archive_delete(_conn, cursor, statement, _params, context, _many):
+            # In pre-cut rehearsals, a handle may predate the first pointer.
+            # Recheck only the physical owner deletes, not unrelated work.
+            if context.isdelete or (context.compiled is None and statement.lstrip()[:6].upper() == 'DELETE'):
+                if 'agent_sessions' in statement.lower() or 'scopes' in statement.lower():
+                    from storage.archive_writes import install_purge_hooks
+                    install_purge_hooks(cursor.connection)
 
     loop_writers.watch_engine(engine)
     return engine

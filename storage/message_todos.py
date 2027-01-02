@@ -263,7 +263,7 @@ def _render_rows(conn, marks, context, chats, sources, failed, answers):
     for r in marks:
         chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
         if chat and failed and r.session_id in failed:
-            if r.struck_by != 'moved':
+            if r.struck_at is None:
                 yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, session_id=r.session_id,
                            title=chat['title'], at=r.put_at, line=None, archive_unavailable=True)
             continue

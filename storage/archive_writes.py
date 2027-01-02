@@ -72,10 +72,12 @@ def install_purge_hooks(db):
         owner().archive_pending = True
         return 1
 
-    db.create_function('archive_pending', 0, pending)
+    if not getattr(db, 'archive_callback', False):
+        db.create_function('archive_pending', 0, pending)
+        db.archive_callback = True
     for table, keys in [('agent_sessions', "'archive.live:'||OLD.id"),
                         ('scopes', "SELECT 'archive.live:'||id FROM main.agent_sessions WHERE scope_id=OLD.id")]:
-        db.execute(f"""CREATE TEMP TRIGGER retire_{table}_archive BEFORE DELETE ON main.{table}
+        db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS retire_{table}_archive BEFORE DELETE ON main.{table}
             BEGIN
               INSERT INTO state_meta(key,value_json,updated_at)
                 SELECT 'archive.gc:'||json_extract(value_json,'$.generation'),
@@ -84,7 +86,8 @@ def install_purge_hooks(db):
               SELECT archive_pending() WHERE changes()>0;
               DELETE FROM state_meta WHERE key IN ({keys});
             END""")
-    db.archive_hooks = True
+    # A rollback can undo transactional TEMP DDL. Cache only durable installs.
+    db.archive_hooks = not db.in_transaction
 
 
 def after_commit(db):
