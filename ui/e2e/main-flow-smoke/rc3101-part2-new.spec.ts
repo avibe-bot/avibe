@@ -1462,4 +1462,70 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctx.close().catch(() => {});
     }
   });
+
+  // ==========================================================================
+  // CASE i (#7784): a typed message refused after he left the chat and came back
+  // ==========================================================================
+  test('i (#7784): a message refused when he had left the chat and is in it again stands in the open box', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('i'), 'P2_ONLY excludes i');
+    test.setTimeout(120_000);
+    const rec: Record<string, unknown> = { case: 'i', ok: false };
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light', engine });
+    const page = await ctx.newPage();
+    trackPageErrors(page, pageErrors, engine);
+    const words = `P2_I_LEFT_${engine.toUpperCase()}_${device.toUpperCase()}`;
+    const chat = `/chat/${ready.seed.ordinary_chat_id}`;
+    const rows = async () => (await ctrlGet<{ count: number }>(
+      ready.control_url,
+      `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(words)}`,
+    )).count;
+    let refused = 0;
+    let refuse: () => void = () => {};
+    const now = new Promise<void>((resolve) => { refuse = resolve; });
+    try {
+      await page.goto(`${ready.base_url}${chat}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await clearComposer(page);
+      await page.route(`**/api/sessions/${ready.seed.ordinary_chat_id}/messages`, async (route) => {
+        if (route.request().method() !== 'POST' || refused > 0) return route.fallback();
+        refused += 1;
+        await now;
+        return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'service_unavailable' }) });
+      });
+      await page.locator('textarea, [contenteditable="true"]').first().click();
+      await page.keyboard.type(words);
+      const sendButton = page.getByRole('button', { name: /^(发送|排队发送|Send|Queue message|Queue)$/ }).locator('visible=true').last();
+      await expect(sendButton).toBeEnabled({ timeout: 8_000 });
+      await sendButton.click();
+      await expect.poll(() => refused, { message: 'the message is on its way' }).toBe(1);
+      // Away and back inside the page, as a tap does it: a load would lose the request.
+      const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
+      await go('/inbox');
+      await expect(page.locator('[data-composer-root]')).toHaveCount(0, { timeout: 10_000 });
+      await go(chat);
+      await expect(page.locator('[data-composer-root]').locator('visible=true').first()).toBeVisible({ timeout: 15_000 });
+      await page.waitForTimeout(1_500);
+      expect(await readComposerText(page), 'the box he comes back to is empty').not.toContain(words);
+      await shot(page, outDir, 'i1-back-again');
+
+      refuse();
+      await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '[I_7784_LOST] the refused message stands in the open box' }).toContain(words);
+      expect(await rows(), 'the instance never had it').toBe(0);
+      await shot(page, outDir, 'i2-refused');
+      await sendButton.click();
+      await expect.poll(rows, { timeout: 15_000, message: 'sent again, it arrives once' }).toBe(1);
+      await page.waitForTimeout(2_000);
+      expect(await rows()).toBe(1);
+      expect(pageErrors, `pageErrors in i: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      refuse();
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
+      await writeCaseReport(outDir, 'i', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
 });
