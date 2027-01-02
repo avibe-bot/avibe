@@ -819,9 +819,38 @@ async def test_only_where_everybody_who_waits_can_be_reached(chat, asked, reache
         assert turn_speech.marked(conn, second) is reached
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('metadata,posted,visible', [
+    ('{"no_reply":true}', '', False), ('{"no_reply":false}', '', True), ('{}', '', True),
+    ('{"no_reply":true}', 'channel', True), ('{"no_reply":"true"}', '', True),
+])
+async def test_an_empty_cli_final_is_only_a_slip_when_no_answer_is_wanted(chat, tmp_path, metadata, posted, visible):
+    # Feed the dispatcher the facts actually claimed for this delivery, not the policy of the previous Turn.
+    from core.message_output import terminal_turn_output
+    from tests.test_vibey_agent import _context as turn_context, _Harness
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'From the command line', key='script')
+    delivery = wakes[-1]['id']
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json, post_to) "
+                             "VALUES ('run_cli', 'agent_run', 'running', ?, ?, 'cli', 'n', 'n', ?, ?)", (sid, delivery, metadata, posted))
+    tid = await begin(engine, wakes[-1])
+    context = turn_context('avibe', sid, turn_id=tid, delivery_id=delivery)
+    with engine.connect() as conn:
+        facts = turn_speech.facts(conn, tid)
+    context.platform_specific.update(facts)
+    harness = _Harness(engine, tmp_path, 'avibe', [], session_id=sid)
+    await harness.controller.emit_agent_message(context, 'result', '{}', output=terminal_turn_output())
+    assert [row['text'] for row in rows(engine, sid) if row['type'] == 'result'] == ['{}'] * visible
+    assert bool(facts.get('slip')) is not visible
+    if visible:
+        assert harness.controller.terminal_texts == ['{}']
+
+
 @pytest.mark.parametrize('asked,told', [
     (dict(source_kind='cli'), 'in this Turn the user sees your final message, and it is also the answer to this'),
-    (dict(source_kind='cli', no_reply=True), 'in this Turn the user sees your final message'),
+    (dict(source_kind='cli', no_reply=True), None),
     (dict(source_kind='cli', post_to='channel'), None), (dict(source_kind='cli', deliver_key='slack::channel::C1'), None),  # Read somewhere else.
     (dict(source_kind=None), 'in this Turn the user sees your final message'), (dict(source_kind=None, post_to='channel'), None),  # Nobody knows who asked.
     (dict(source_kind='agent', source_actor='sesk8m4q2p7x'), None), (dict(source_kind='scheduler'), None),
@@ -831,7 +860,8 @@ def test_an_input_without_an_address_says_who_reads_the_final_message(chat, aske
     engine, _, _, sid = chat
     asked = dict(asked)
     spec = dict(task_execution_id='run_1', source_kind=asked['source_kind'], no_reply=asked.pop('no_reply', False))
-    row = dict(id='run_1', run_type='agent_run', status='queued', session_id=sid, created_at='n', updated_at='n', metadata_json='{}', **asked)
+    row = dict(id='run_1', run_type='agent_run', status='queued', session_id=sid, created_at='n', updated_at='n',
+               metadata_json=json.dumps({'no_reply': spec['no_reply']}), **asked)
     with engine.begin() as conn:
         conn.exec_driver_sql(f"INSERT INTO agent_runs ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
         turn_speech.set_every_session(conn, every)  # Who never speaks with the command reads what it always has.
