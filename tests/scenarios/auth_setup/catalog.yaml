@@ -1767,8 +1767,9 @@ scenarios:
     reason: >-
       Instance-side checks cover the represented caller and retained data erasure
       for both instance kinds, including email-only and subject-based predecessor
-      records. Personal Health metrics survive adoption; an organization link
-      publishes no Health grant and cannot read or sync. Native link and consent
+      records. Personal Health metrics survive adoption; clear removes their read
+      audits, retaining the revoke receipt. An organization link publishes no
+      Health grant and cannot read or sync. Native link and consent
       presentation are covered by the App tests; instance consent and retry by
       test_device_health_consent.py.
   - id: AUTH-SETUP-943
