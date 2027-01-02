@@ -241,7 +241,9 @@ export class SessionDraftPersistence {
         serverEpoch: current.serverEpoch,
         origin: current.origin,
         ...(current.pendingLegacyRetire ? { pendingLegacyRetire: true } : {}),
-        ...(current.provisionalPrincipal !== undefined ? { provisionalPrincipal: current.provisionalPrincipal } : {}),
+        ...(current.provisionalPrincipal !== undefined && isRemoteHostContext()
+          ? { provisionalPrincipal: current.provisionalPrincipal }
+          : {}),
       };
       this.entries.set(sessionId, nextEntry);
       if (!text || resolvesConflict) {
@@ -991,6 +993,11 @@ export class SessionDraftPersistence {
     const entry = this.entries.get(sessionId);
     if (!entry || !entry.localWritePending || !entry.dirty || !entry.localId) return;
     let upgradingHeldEdit = false;
+    if (entry.provisionalPrincipal !== undefined && !isRemoteHostContext()) {
+      // A non-remote (LAN/local) session confirmed: release the provisional hold
+      // so the draft persists locally and resumes autosaving normally.
+      entry.provisionalPrincipal = undefined;
+    }
     if (entry.origin === null && isRemoteHostContext()) {
       const confirmed = getConfirmedHomeIdentity();
       const display = parseOwnerKey(getLocalSnapshotPrincipal());

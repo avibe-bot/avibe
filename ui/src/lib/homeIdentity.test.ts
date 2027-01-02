@@ -2514,4 +2514,44 @@ describe('home + person identity contract', () => {
     expect(puts).toEqual([]);
     expect(persistence.peek('ses_mismatch_v2')).toBeNull();
   });
+
+  it('releases a held draft provisional hold and resumes autosaving once a LAN/local session confirms', async () => {
+    vi.resetModules();
+    setDocumentHomeMark(null);
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, hostname: '192.168.1.20', href: 'http://192.168.1.20:5123/' },
+    });
+    try {
+      const homeIdentity = await import('./homeIdentity');
+      const { SessionDraftPersistence } = await import('./sessionDraftPersistence');
+      const { SessionDraftLocalCache } = await import('./sessionDraftLocalCache');
+      const persistence = new SessionDraftPersistence(new SessionDraftLocalCache(window.localStorage));
+
+      // Replayed shell on LAN accepts an edit before /api/session answers (isRemoteHostContext() is true).
+      persistence.cache('ses_lan_hold', 'typed before lan session');
+      persistence.cache('ses_lan_hold', 'typed before lan session!');
+
+      // Live /api/session answers with a non-remote LAN owner session -> isRemoteHostContext() flips to false.
+      homeIdentity.recordLiveAuthSession({
+        remote: false,
+        authenticated: false,
+        instance_kind: null,
+        instance_role: 'owner',
+        author_id: null,
+        home_mark: 'local',
+        capabilities: OWNER_INSTANCE_CAPABILITIES,
+      } as SessionInfo);
+
+      const puts: string[] = [];
+      await persistence.retryAll(async (_sid, draft) => {
+        puts.push(draft.text);
+        return { ok: true, server: { text: draft.text, updatedAt: 'r1' } };
+      });
+      expect(puts).toEqual(['typed before lan session!']);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
+  });
 });

@@ -168,12 +168,27 @@ function useAutoRetry(takes: VoiceTake[], onFailed: (id: string) => void) {
     });
   });
   useEffect(() => {
-    const onOnline = () => retryAll.current();
+    let resumePending = false;
+    const onOnline = () => {
+      resumePending = true;
+      retryAll.current();
+    };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') retryAll.current();
+      if (document.visibilityState === 'visible') {
+        resumePending = true;
+        retryAll.current();
+      }
     };
     const stopConfirmed = subscribeConfirmedHomeIdentity((next) => {
-      if (next && document.visibilityState === 'visible') retryAll.current();
+      if (!next || document.visibilityState !== 'visible') return;
+      if (resumePending) {
+        resumePending = false;
+        retryAll.current();
+        return;
+      }
+      // Initial boot-replay confirmation (not a reconnect/foreground return):
+      // preserve the initial-load filter so set-aside takes stay untouched.
+      retryAll.current((take) => !take.setAside && !triedOnLoad.has(take.id));
     });
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
