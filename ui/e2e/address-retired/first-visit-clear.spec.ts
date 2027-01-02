@@ -78,8 +78,18 @@ const HOME_A_PAGE = `<!doctype html><title>Home A</title><script>
   await (await fetch('/cached-former')).text();
   const cache = await caches.open('home-a-show-cache');
   await cache.put('/p/old-share/data', new Response('former-cache-entry'));
-  await navigator.serviceWorker.register('/p/old-share/sw.js', { scope: '/p/old-share/' });
-  await navigator.serviceWorker.ready;
+  const reg = await navigator.serviceWorker.register('/p/old-share/sw.js', { scope: '/p/old-share/' });
+  if (!reg.active) {
+    const sw = reg.installing || reg.waiting;
+    if (sw) {
+      await new Promise((resolve) => {
+        if (sw.state === 'activated') return resolve();
+        sw.addEventListener('statechange', () => {
+          if (sw.state === 'activated') resolve();
+        });
+      });
+    }
+  }
   window.__seededHomeA = true;
 })();
 </script>`;
@@ -524,8 +534,18 @@ test('narrowed second belt evicts missing former Show Page worker while preservi
   // Now register a REAL Show Page worker served by Home B -> must stay active and serve normally.
   await page.goto(`${harness.origin}/`);
   await page.evaluate(async () => {
-    await navigator.serviceWorker.register('/p/live-b/sw.js', { scope: '/p/live-b/' });
-    await navigator.serviceWorker.ready;
+    const reg = await navigator.serviceWorker.register('/p/live-b/sw.js', { scope: '/p/live-b/' });
+    if (!reg.active) {
+      const sw = reg.installing || reg.waiting;
+      if (sw) {
+        await new Promise<void>((resolve) => {
+          if (sw.state === 'activated') return resolve();
+          sw.addEventListener('statechange', () => {
+            if (sw.state === 'activated') resolve();
+          });
+        });
+      }
+    }
   });
   await page.goto(`${harness.origin}/p/live-b/`);
   const ping = await page.evaluate(async () => (await fetch('/p/live-b/ping')).text());
