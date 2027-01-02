@@ -37,6 +37,10 @@ fn main() {
 mod rendezvous;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
+#[path = "../src/store_routes.rs"]
+mod store_routes;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/direct/webview_macos.rs"]
 mod webview_macos;
 #[cfg(windows)]

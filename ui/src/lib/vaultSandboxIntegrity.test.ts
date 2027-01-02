@@ -8,6 +8,7 @@ import {
   resetVaultSandboxClient, verifyVaultSandboxIntegrity,
 } from './vaultSandboxClient';
 import { notifyVaultSandboxAppearance } from './vaultSandboxAppearance';
+import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import {
   VAULT_SANDBOX_EXPECTED_BUILD_HASH, VAULT_SANDBOX_IFRAME_RESOURCE_PATH, VAULT_SANDBOX_IFRAME_URL, VAULT_SANDBOX_MANIFEST_PATH,
   VAULT_SANDBOX_ORIGIN, VAULT_SANDBOX_PINNED_MANIFEST, VAULT_SANDBOX_VERSION,
@@ -63,6 +64,49 @@ describe('fail-closed local release authority', () => {
     expect(new URL(String(vi.mocked(fetch).mock.calls[0][0])).pathname).toBe(VAULT_SANDBOX_MANIFEST_PATH);
     await verifyVaultSandboxIntegrity();
     expect(fetch).toHaveBeenCalledTimes(count * 2);
+  });
+
+  describe('in an app that serves the sandbox itself', () => {
+    const shell = (pages: string[]) => {
+      vi.stubGlobal('__AVIBE_DESKTOP_SHELL__', true);
+      vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PASSKEY__', true);
+      vi.stubGlobal('__AVIBE_DESKTOP_VAULT_PAGES__', pages);
+    };
+
+    it('still verifies every byte of a release the app carries', async () => {
+      shell(['0'.repeat(64), VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+      await verifyVaultSandboxIntegrity();
+      expect(fetch).toHaveBeenCalledTimes(Object.keys(VAULT_SANDBOX_PINNED_MANIFEST.resources).length + 1);
+    });
+
+    it.each([
+      ['the app is older than this Avibe', ['0'.repeat(64)], 'sandbox_app_outdated'],
+      ['the app cannot serve any', [], 'sandbox_app_unavailable'],
+    ])('asks nobody and opens nothing when %s', async (_, pages, code) => {
+      shell(pages);
+      await expect(getVaultSandboxClient()).rejects.toMatchObject({ code });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(document.querySelector('iframe')).toBeNull();
+      const open = vi.spyOn(window, 'open');
+      expect(() => openVaultAuthorizationWindow()).toThrow(expect.objectContaining({ code }));
+      expect(open).not.toHaveBeenCalled();
+      expect(recordVaultPasskeyOutcome({ code })).toBe(false);
+      expect(vaultPasskeyHandoff()).toBeNull();
+      expect((en.errors as Record<string, string>)[code]).toBeTruthy();
+    });
+
+    it('never calls the network slow or the device offline when the app does not answer', async () => {
+      shell([VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+      vi.stubGlobal('navigator', { onLine: false });
+      vi.mocked(fetch).mockRejectedValue(new TypeError('Load failed'));
+      await expect(verifyVaultSandboxIntegrity()).rejects.toMatchObject({ code: 'sandbox_app_unavailable' });
+    });
+
+    it('does not send a frame that never came up to the browser', () => {
+      shell([VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
+      expect(recordVaultPasskeyOutcome({ code: 'sandbox_ready_timeout' })).toBe(false);
+      expect(vaultPasskeyHandoff()).toBeNull();
+    });
   });
 
   it('revalidates from the cache only what the pinned document loads under its own SRI', () => {

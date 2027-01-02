@@ -168,7 +168,8 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{
     ns_string, NSArray, NSError, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint,
-    NSProcessInfo, NSRect, NSSize, NSString, NSURL,
+    NSProcessInfo, NSRect, NSSize, NSString, NSURLAuthenticationChallenge, NSURLCredential,
+    NSURLSessionAuthChallengeDisposition, NSURL,
 };
 use objc2_security::SecTask;
 use objc2_web_kit::{
@@ -320,7 +321,7 @@ pub(crate) fn allows_sandbox_frame(
             .openers
             .iter()
             .any(|opener| opener.key == key && opener.webview.load().is_some_and(|live| std::ptr::eq(&*live, webview)));
-        opener && frame_may_load(&policy.origin, url, main_frame, download)
+        opener && crate::vault_page::ready() && frame_may_load(&policy.origin, url, main_frame, download)
     })
 }
 
@@ -517,6 +518,7 @@ pub fn install(window: &Webview) {
     if !advertises_passkeys(macos_major, signed_associated_domains().as_deref()) {
         return;
     }
+    crate::vault_page::install(window);
     install_with(
         window,
         Policy {
@@ -1302,6 +1304,18 @@ define_class!(
             },));
         }
 
+        /// The sandbox's page comes from this app, with a certificate only
+        /// this app knows.
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn did_receive_challenge(
+            &self,
+            _webview: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            done: &DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+        ) {
+            crate::vault_page::answer_challenge(challenge, done);
+        }
+
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, webview: &WKWebView, _navigation: Option<&WKNavigation>) {
             // SAFETY: Main thread; the webview is live for this call.
@@ -1707,8 +1721,9 @@ unsafe extern "C-unwind" fn create_web_view(
         match classify(url.as_ref(), &policy.origin) {
             Request::Other => None,
             Request::Sandbox | Request::Reserve => Some(
-                admits(opener.webview.load().is_some() && in_place, state.children.len())
-                    .then(|| (policy, opener.app.clone())),
+                (crate::vault_page::ready()
+                    && admits(opener.webview.load().is_some() && in_place, state.children.len()))
+                .then(|| (policy, opener.app.clone())),
             ),
         }
     });

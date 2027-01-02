@@ -44,7 +44,7 @@ import {
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
 import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
-import { canRunDesktopVaultPasskey } from './desktopShell';
+import { canRunDesktopVaultPasskey, desktopVaultPages } from './desktopShell';
 import {
   parseVaultPasskeySandboxDiagnostics,
   reportVaultPasskeyHandoff,
@@ -813,9 +813,11 @@ function failIntegrity(message: string): never {
 
 /** The release could not be downloaded in time, or at all. Nothing was verified or opened; trying
  *  again verifies afresh. A device the browser reports offline is `sandbox_offline`, so it is not told
- *  its network is slow; any other failure (slow, lost or blocked) is `sandbox_unreachable`. Never used
+ *  its network is slow; any other failure (slow, lost or blocked) is `sandbox_unreachable`. In an app
+ *  that serves the release itself no network is involved: `sandbox_app_unavailable`. Never used
  *  for a byte or identity mismatch. */
 function failUnreachable(message: string): never {
+  if (desktopVaultPages()) throw new VaultSandboxError('sandbox_app_unavailable', message);
   const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
   throw new VaultSandboxError(offline ? 'sandbox_offline' : 'sandbox_unreachable', message, true);
 }

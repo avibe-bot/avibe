@@ -372,6 +372,9 @@ jobs:
             probe active --set AVIBE_VAULT_WINDOW_PROBE_FOCUS=1
             probe inactive
             probe shipping --set AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1
+            # The sandbox's real name, with its page out of the app and no network.
+            probe page --set AVIBE_VAULT_WINDOW_PROBE_PAGE=carried
+            probe no-page --set AVIBE_VAULT_WINDOW_PROBE_PAGE=none
           ) &
           probes=$!
           gate_examples=(
