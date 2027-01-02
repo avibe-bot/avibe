@@ -40,14 +40,17 @@ class _TooSlow(OSError):
 
 
 class _Clock:
-    """Fifty minutes. Asleep only the clock of the day goes on: that is no slow line, but the address is over."""
+    """Fifty minutes, or as many seconds as its asker has patience. Asleep only the clock of the day goes on: that is no slow line, but the address is over."""
 
-    def __init__(self):
-        self.awake, self.day = time.monotonic(), time.time()
+    def __init__(self, patience: float | None = None):
+        self.awake, self.day, self.patience = time.monotonic(), time.time(), patience
 
     def look(self) -> None:
-        if time.monotonic() - self.awake > _PIECE:
-            raise _TooSlow
+        awake = time.monotonic() - self.awake
+        if self.patience is not None and awake > self.patience:
+            raise _TooSlow("a line that crawls")
+        if awake > _PIECE:
+            raise _TooSlow("fifty minutes for one piece")
         if time.time() - self.day > _PIECE:
             raise TimeoutError
 
@@ -100,8 +103,8 @@ def _talk(address: str, stop: RelayStop, method: str, more: dict[str, str], act,
         # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
         said = Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(response.status, Answer.UNKNOWN), f"the store says {response.status}")
         return said, act(response) if act and response.status == 200 else None
-    except _TooSlow:
-        return Said(Answer.TOO_SLOW, "fifty minutes for one piece"), None
+    except _TooSlow as exc:
+        return Said(Answer.TOO_SLOW, str(exc)), None
     except (OSError, ValueError, http.client.HTTPException) as exc:
         return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}"), None
     finally:
@@ -129,9 +132,9 @@ def put(address: str, sealed: bytes, stop: RelayStop, moving=lambda: None) -> Sa
     return _talk(address, stop, "PUT", {"Content-Length": str(len(sealed)), "If-None-Match": "*"}, None, _Body(sealed, _Clock(), moving))[0]
 
 
-def get(address: str, length: int, stop: RelayStop, moving=lambda: None) -> bytes | Said:
+def get(address: str, length: int, stop: RelayStop, moving=lambda: None, patience: float | None = None) -> bytes | Said:
     """One sealed piece of exactly that length. Whether it is the right one only its seal says."""
-    clock = _Clock()
+    clock = _Clock(patience)
 
     def read(response) -> bytes | None:
         data = bytearray()

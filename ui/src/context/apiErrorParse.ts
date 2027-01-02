@@ -96,6 +96,12 @@ export const selectApiErrorFields = (
   return { code: typeof code === 'string' ? code : null, fallback };
 };
 
+/** Answers to a send that prove it was refused. After any other it may have arrived. */
+export const REFUSED_SEND_STATUSES: ReadonlySet<number> = new Set([400, 403, 404, 409, 422]);
+
+/** A name of the program (`service_unavailable`), not a sentence for a person. */
+export const isBareCode = (reason: string): boolean => /^[a-z0-9]+([_-][a-z0-9]+)*$/i.test(reason);
+
 /** Which session an error response says is archived, or ``null`` if it says no such
  *  thing. The WHOLE decision — the code guard and the id lookup — so it is testable
  *  without a DOM (this repo has no DOM test environment; same reason

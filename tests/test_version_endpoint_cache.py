@@ -149,6 +149,7 @@ def test_version_poll_waits_for_real_feeds_and_reuses_startup_reads(monkeypatch,
 
 @pytest.mark.parametrize("failure", ["network", "thread"])
 def test_failed_startup_warmup_is_quiet_and_immediately_retryable(monkeypatch, caplog, failure):
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", "https://example.test/releases.json")
     monkeypatch.delenv("VIBE_BUILD_METADATA_PATH", raising=False)
     monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
     attempts = []

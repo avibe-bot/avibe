@@ -26,7 +26,7 @@ export type ShellNavItem = {
   icon: React.ComponentType<{ className?: string }>;
   match?: (pathname: string) => boolean;
   badge?: number;
-  /** Things that wait to be done, shown quietly where `badge` shows nothing. */
+  /** What waits to be done and is urgent, shown quietly where `badge` shows nothing. */
   todo?: number;
   /** What a screen reader calls the tab then: the label, and what the number counts. */
   spokenName?: string;

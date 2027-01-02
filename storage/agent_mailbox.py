@@ -341,7 +341,7 @@ def read_box(conn, sid, *, address, number, now, budget: int) -> tuple[dict, int
     """Writer reserved before authorization. Only a fresh budget guarantees one oversized body."""
     where = 'm.number=:number' if number else "m.held_state='waiting' ORDER BY m.created_at,m.number"
     items, changed, total = [], [], 0
-    matches, erased = {}, False
+    matches, senders, erased = {}, {}, False
     for row, name in _rows(conn, sid, True, where, now, number=number):
         if not _matches(row, name, address):
             continue
@@ -352,6 +352,7 @@ def read_box(conn, sid, *, address, number, now, budget: int) -> tuple[dict, int
             total += 1
             if len(matches) < 100:
                 matches[row.number] = item
+                senders[row.number] = row.peer
         elif state == 'read' and not row.content:
             erased = True
         elif state in ('read', 'delivered') and row.content:
@@ -380,6 +381,13 @@ def read_box(conn, sid, *, address, number, now, budget: int) -> tuple[dict, int
         """, (now.isoformat(), (now+_MONTH).isoformat(), sid, now.isoformat(), json.dumps(changed))).rowcount
         if count != len(changed):
             raise RuntimeError('mailbox_changed')
+        from storage import matters
+
+        for item in items:
+            if item['number'] in senders:
+                with matters.aside(conn, sid):  # The letter is what counts.
+                    if notes := matters.read_in_the_inbox(conn, sid, senders[item['number']], item['number'], item['answers']):
+                        item['next'] = notes
     return dict(ok=True, items=items, remaining=total-len(items)), budget
 
 

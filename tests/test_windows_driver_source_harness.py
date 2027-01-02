@@ -37,15 +37,18 @@ def test_native_runner_applies_full_patch_before_supplement(monkeypatch, tmp_pat
     patch2 = tmp_path / "0002.patch"
     patch7 = tmp_path / "0007.patch"
     patch10 = tmp_path / "0010.patch"
+    patch13 = tmp_path / "0013.patch"
     patch1.write_bytes(b"full first patch")
     patch2.write_bytes(b"Windows supplement")
     patch7.write_bytes(b"Windows desktop control")
     patch10.write_bytes(b"Windows window capture")
+    patch13.write_bytes(b"Windows desktop observe stability")
     manifest["driver"]["patch"]["sha256"] = hashlib.sha256(patch1.read_bytes()).hexdigest()
     manifest["driver"]["windows"]["patches"][0]["sha256"] = hashlib.sha256(patch1.read_bytes()).hexdigest()
     manifest["driver"]["windows"]["patches"][1]["sha256"] = hashlib.sha256(patch2.read_bytes()).hexdigest()
     manifest["driver"]["windows"]["patches"][2]["sha256"] = hashlib.sha256(patch7.read_bytes()).hexdigest()
     manifest["driver"]["windows"]["patches"][3]["sha256"] = hashlib.sha256(patch10.read_bytes()).hexdigest()
+    manifest["driver"]["windows"]["patches"][4]["sha256"] = hashlib.sha256(patch13.read_bytes()).hexdigest()
     manifest_path = tmp_path / "sources.json"
     manifest_path.write_text(json.dumps(manifest))
     destination = tmp_path / "source"
@@ -85,6 +88,7 @@ def test_native_runner_applies_full_patch_before_supplement(monkeypatch, tmp_pat
             str(patch2),
             str(patch7),
             str(patch10),
+            str(patch13),
             str(archive),
             str(destination),
         ],
@@ -96,6 +100,7 @@ def test_native_runner_applies_full_patch_before_supplement(monkeypatch, tmp_pat
         "patches/0002-windows-security-boundary.patch",
         "patches/0007-windows-desktop-control.patch",
         "patches/0010-windows-window-capture.patch",
+        "patches/0013-windows-desktop-observe-stability.patch",
     ]
     events.clear()
     patch1.write_bytes(b"modified first patch")
@@ -113,21 +118,24 @@ def test_native_runner_shares_single_three_attempt_download_budget(monkeypatch, 
     archive = tmp_path / "source.tar.gz"
     archive_bytes = b"verified source archive"
     manifest["driver"]["source"]["sha256"] = hashlib.sha256(archive_bytes).hexdigest()
-    patch1, patch2, patch7, patch10 = (
+    patch1, patch2, patch7, patch10, patch13 = (
         tmp_path / "0001.patch",
         tmp_path / "0002.patch",
         tmp_path / "0007.patch",
         tmp_path / "0010.patch",
+        tmp_path / "0013.patch",
     )
     patch1.write_bytes(b"p1")
     patch2.write_bytes(b"p2")
     patch7.write_bytes(b"p7")
     patch10.write_bytes(b"p10")
+    patch13.write_bytes(b"p13")
     manifest["driver"]["patch"]["sha256"] = hashlib.sha256(b"p1").hexdigest()
     manifest["driver"]["windows"]["patches"][0]["sha256"] = hashlib.sha256(b"p1").hexdigest()
     manifest["driver"]["windows"]["patches"][1]["sha256"] = hashlib.sha256(b"p2").hexdigest()
     manifest["driver"]["windows"]["patches"][2]["sha256"] = hashlib.sha256(b"p7").hexdigest()
     manifest["driver"]["windows"]["patches"][3]["sha256"] = hashlib.sha256(b"p10").hexdigest()
+    manifest["driver"]["windows"]["patches"][4]["sha256"] = hashlib.sha256(b"p13").hexdigest()
     manifest_path = tmp_path / "sources.json"
     manifest_path.write_text(json.dumps(manifest))
     destination = tmp_path / "source"
@@ -156,7 +164,7 @@ def test_native_runner_shares_single_three_attempt_download_budget(monkeypatch, 
     monkeypatch.setattr(
         sys,
         "argv",
-        ["helper", str(prepare_path), str(manifest_path), str(patch1), str(patch2), str(patch7), str(patch10), str(archive), str(destination)],
+        ["helper", str(prepare_path), str(manifest_path), str(patch1), str(patch2), str(patch7), str(patch10), str(patch13), str(archive), str(destination)],
     )
 
     sleeps: list[float] = []
@@ -349,9 +357,10 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
                   source_archive_sha256='archive hash', patch_0001={}, patch_0002={},
                   patch_0007={} if fault == 'dc-missing' else {'sha256': '7' * 64},
                   patch_0010={'sha256': 'a' * 64},
+                  patch_0013={'sha256': 'd' * 64},
                   desktop_control_profile=dc_profile, ordinary_profile={})
     verdict = {'binary_sha256': digest, 'verdict': 'FAIL' if fault == 'failed-refusal' else 'PASS'}
-    dp = dict(common, expected_test_count=33, test_binaries=['core', 'platform'])
+    dp = dict(common, expected_test_count=35, test_binaries=['core', 'platform'])
     rp = dict(common, expected_test_count=0, test_binaries=[], production_binary_sha256=digest,
               production_capture={}, native_refusal_transport=verdict)
     write = binder['write']
@@ -363,6 +372,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
         'binary_sha256': 'wrong' if fault == 'capture' else digest,
         **({} if fault == 'dc-missing' else {'patch_0007_sha256': 'wrong' if fault == 'dc-patch' else '7' * 64}),
         'patch_0010_sha256': 'a' * 64,
+        'patch_0013_sha256': 'd' * 64,
         'desktop_control_wire_verified': False if fault == 'dc-unverified' else True,
         'desktop_control_policy_sha256': 'wrong' if fault == 'dc-policy' else '1' * 64,
         'desktop_control_snapshot_sha256': 'wrong' if fault == 'dc-snapshot' else '2' * 64,
@@ -376,7 +386,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
 
     if fault != 'missing-refusal':
         junit(transport / 'junit.xml', 'protected-window-daemon-core-sdk-and-positive-readback')
-    for i in range(32 if fault == 'missing-case' else 33):
+    for i in range(34 if fault == 'missing-case' else 35):
         junit(debug / f'junit-case{i}.xml', f'case{0 if fault == "duplicate" else i}')
     junit(debug / binder['GUARD'], 'expected-test-count-and-no-skip-guard')
     receipts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in debug.glob('junit-*.xml')}
@@ -437,7 +447,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
             'candidate_sha': sha, 'production_binary_sha256': digest, 'junit_sha256': receipts,
         }
         assert json.loads((out / 'provenance.json').read_text()) == {
-            **rp, 'expected_test_count': 33, 'test_binaries': dp['test_binaries'],
+            **rp, 'expected_test_count': 35, 'test_binaries': dp['test_binaries'],
         }
         assert (out / 'production/cua-driver.exe').read_bytes() == binary and not (out / 'leg.json').exists()
 
@@ -450,6 +460,7 @@ def test_windows_manifest_records_ordered_final_patch():
         windows["patch"]["file"],
         "patches/0007-windows-desktop-control.patch",
         "patches/0010-windows-window-capture.patch",
+        "patches/0013-windows-desktop-observe-stability.patch",
     ]
     assert [entry["file"] for entry in windows["patches"]] == windows["patch_order"]
     assert windows["patches"][:2] == [
@@ -479,3 +490,29 @@ def test_native_evidence_upload_is_bounded():
         "junit-*.xml",
         "logs/**",
     ]
+
+
+def test_capture_windows_driver_accepts_args_json_for_short_logon_cmdline(tmp_path: Path):
+    capture = runpy.run_path(str(ROOT / "desktop/scripts/capture-windows-cua-driver.py"))
+    args_file = tmp_path / "capture-args.json"
+    args_file.write_text(
+        json.dumps({
+            "binary": str(tmp_path / "cua-driver.exe"),
+            "output_dir": str(tmp_path / "out"),
+            "source_commit": "a" * 40,
+            "patch_0001_sha256": "1" * 64,
+            "patch_0002_sha256": "2" * 64,
+            "patch_0007_sha256": "7" * 64,
+            "patch_0010_sha256": "a" * 64,
+            "patch_0013_sha256": "d" * 64,
+            "desktop_control_policy": str(tmp_path / "policy.yaml"),
+            "desktop_control_snapshot": str(tmp_path / "tools.json"),
+        }),
+        encoding="utf-8",
+    )
+    parsed = capture["parse_args"](["--args-json", str(args_file)])
+    assert parsed.binary == tmp_path / "cua-driver.exe"
+    assert parsed.output_dir == tmp_path / "out"
+    assert parsed.patch_0013_sha256 == "d" * 64
+    assert parsed.desktop_control_policy == tmp_path / "policy.yaml"
+    assert parsed.desktop_control_snapshot == tmp_path / "tools.json"

@@ -624,6 +624,7 @@ describe('the message he quotes', () => {
     serve({ send: () => Response.json({ error: 'busy' }, { status: 503 }) });
     await mountChat();
     choose();
+    act(() => mocks.composer!.onDraftChange?.(''));
     await act(async () => void await mocks.composer!.onSend('Which ones?'));
     await settle(1_000);
     expect(above()).toBe('All seven are in.');
@@ -838,6 +839,7 @@ describe('the message he quotes', () => {
       send: () => (refuse ? Response.json({ error: 'busy' }, { status: 503 }) : Response.json({ ...REPORT, id: 'mine', author: 'user', type: 'user' }, { status: 202 })),
     });
     await mountChat();
+    act(() => mocks.composer!.onDraftChange?.(''));
     await act(async () => void await mocks.composer!.onSend('“seven are in”?'));
     refuse = false;
     await act(async () => void await mocks.composer!.onSend('“seven are in”? Really?'));

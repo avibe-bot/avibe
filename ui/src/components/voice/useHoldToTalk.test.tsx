@@ -6219,12 +6219,13 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
   });
 
   it('detaches a failed earlier send to pending voice messages with no card or haptic over a running hold', async () => {
+    const onUnsentAway = vi.fn();
     let settleFirst!: (ok: boolean) => void;
     send
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockResolvedValueOnce(true);
 
-    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
+    const el = await mount({ keep: () => ({ target: 'ses_a' }), onUnsentAway });
     await holdFor(el);
     await speak('第一句会失败');
     await elapse(1_000);
@@ -6247,6 +6248,8 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await act(async () => settleFirst(false));
     await flush();
     expect(pipeline.takes[0].detach).toHaveBeenCalledOnce();
+    // Nothing on the screen says it of the first one: whoever holds this surface has to.
+    expect(onUnsentAway).toHaveBeenCalledExactlyOnceWith(true);
     expect(pipeline.takes[0].landed).not.toHaveBeenCalled();
     expect(native.impact).not.toHaveBeenCalled();
     expect(native.notify).not.toHaveBeenCalled();
@@ -6270,12 +6273,13 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
   });
 
   it('does not send a queued follow-up take after unmount and leaves it detached in pending voice messages', async () => {
+    const onUnsentAway = vi.fn();
     let settleFirst!: (ok: boolean) => void;
     send
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockResolvedValueOnce(true);
 
-    const view = render(<Harness send={send} onTap={onTap} keep={() => ({ target: 'ses_a' })} />);
+    const view = render(<Harness send={send} onTap={onTap} onUnsentAway={onUnsentAway} keep={() => ({ target: 'ses_a' })} />);
     const el = view.getByTestId('held');
     await flush();
     await holdFor(el);
@@ -6300,6 +6304,8 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await flush();
     expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledTimes(1);
+    // The first went, the second did not, and its card is gone with the page.
+    expect(onUnsentAway).toHaveBeenCalledExactlyOnceWith(true);
   });
 
   it('re-attaches a slow send when a press over it ends as a tap or scroll, preserving sent and send-failed outcomes', async () => {

@@ -61,7 +61,7 @@ const ALLOWED_SITES: Record<InventoryKey, AllowedSite> = {
   },
   'lib/pageConnections.ts::saved/indirect fetch': {
     count: 2,
-    reason: 'The fetch wrapper itself: binds and replaces window.fetch inside installPageFetchCounting().',
+    reason: 'The fetch wrapper itself: binds and replaces window.fetch inside installPageFetch().',
   },
   'lib/webPush.ts::serviceWorker.register': {
     count: 1,

@@ -112,6 +112,10 @@ windows-sys = { version = "0.101", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+# The Vault sandbox's page out of the app itself (`vault_page.rs`): its server
+# and the certificate made for it at every start.
+hyper = { version = "1", features = ["server", "http1"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 xattr = "1.6"
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext", "LAError", "LABiometryType"] }
 objc2-authentication-services = { version = "0.3.2", default-features = false, features = ["std", "ASFoundation", "ASPublicKeyCredential", "ASAuthorization", "ASAuthorizationController", "ASAuthorizationCredential", "ASAuthorizationProvider", "ASAuthorizationRequest", "ASAuthorizationPublicKeyCredentialAssertion", "ASAuthorizationPublicKeyCredentialAssertionRequest", "ASAuthorizationPublicKeyCredentialConstants", "ASAuthorizationPublicKeyCredentialDescriptor", "ASAuthorizationPlatformPublicKeyCredentialAssertion", "ASAuthorizationPlatformPublicKeyCredentialAssertionRequest", "ASAuthorizationPlatformPublicKeyCredentialDescriptor", "ASAuthorizationPlatformPublicKeyCredentialProvider"] }
@@ -139,8 +143,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSProcessInfo",
   "NSString",
   "NSURL",
+  "NSURLAuthenticationChallenge",
+  "NSURLCredential",
+  "NSURLProtectionSpace",
   "NSURLRequest",
   "NSURLResponse",
+  "NSURLSession",
   "NSUserDefaults",
   "NSValue",
 ] }
@@ -213,6 +221,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
   "WKUserScript",
   "WKWebView",
   "WKWebViewConfiguration",
+  "WKWebsiteDataRecord",
   "WKWebsiteDataStore",
   "WKWindowFeatures",
 ] }
@@ -231,8 +240,8 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
   "UNUserNotificationCenter",
 ] }
 # Reads the running app's own signed entitlements for the Vault passkey marker.
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"] }
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecTask"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFArray", "CFData"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecTask", "SecBase", "SecTrust", "SecCertificate"] }
 
 [[example]]
 name = "app-lock-peer"

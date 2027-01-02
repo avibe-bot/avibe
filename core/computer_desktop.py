@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import sys
 import threading
@@ -49,6 +51,106 @@ def desktop_control_enabled() -> bool:
         return _admits_desktop(config)
     except (OSError, ValueError):
         return False
+
+
+def desktop_control_disabled_reason() -> str:
+    """Return why whole-desktop control is not enabled, matching desktop_control_enabled()."""
+    if sys.platform not in {"darwin", "win32"}:
+        return "platform_unsupported"
+    try:
+        config = V2Config.load(recover=False)
+    except FileNotFoundError:
+        return "full_desktop_switch"
+    except (OSError, ValueError):
+        return "config_unreadable"
+    if config_recovery_refusal(config, "ui", "runtime"):
+        return "config_recovery"
+    return "full_desktop_switch"
+
+
+def macos_console_state() -> str | None:
+    """Inspect macOS console lock state via CoreGraphics CGSessionCopyCurrentDictionary.
+
+    Matches platform-macos `dialog_evidence::on_unlocked_console()`:
+    - `kCGSSessionOnConsoleKey` (CGSession.h macro value) must be true
+    - `kCGSessionLoginDoneKey` must be true
+    - `CGSSessionScreenIsLocked` must be absent or false
+
+    Returns `"unlocked"`, `"locked"`, or `"unavailable"` on macOS, and `None` on
+    non-macOS hosts.
+    """
+    if platform.system() != "Darwin":
+        return None
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg.CGSessionCopyCurrentDictionary.argtypes = []
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFBooleanGetTypeID.argtypes = []
+        cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+    except (OSError, AttributeError):
+        return "unavailable"
+
+    session_dict = cg.CGSessionCopyCurrentDictionary()
+    if not session_dict:
+        return "unavailable"
+    bool_type_id = cf.CFBooleanGetTypeID()
+    _MISSING = object()
+    _INVALID = object()
+
+    def _read_bool(key_bytes: bytes) -> bool | object:
+        cf_key = cf.CFStringCreateWithCString(None, key_bytes, 0x08000100)  # kCFStringEncodingUTF8
+        if not cf_key:
+            return _INVALID
+        try:
+            value = cf.CFDictionaryGetValue(session_dict, cf_key)
+            if not value:
+                return _MISSING
+            if cf.CFGetTypeID(value) != bool_type_id:
+                return _INVALID
+            return bool(cf.CFBooleanGetValue(value))
+        finally:
+            cf.CFRelease(cf_key)
+
+    try:
+        on_console = _read_bool(b"kCGSSessionOnConsoleKey")
+        login_done = _read_bool(b"kCGSessionLoginDoneKey")
+        screen_locked = _read_bool(b"CGSSessionScreenIsLocked")
+    finally:
+        cf.CFRelease(session_dict)
+
+    if screen_locked is True:
+        return "locked"
+    if on_console is True and login_done is True and screen_locked in (_MISSING, False):
+        return "unlocked"
+    return "unavailable"
+
+
+def windows_console_state() -> str | None:
+    """Inspect Windows interactive desktop / lock state via WindowsAdmission."""
+    if os.name != "nt":
+        return None
+    try:
+        from core.computer_windows import AdmissionRefused, WindowsAdmission
+
+        WindowsAdmission().interactive_session()
+        return "unlocked"
+    except AdmissionRefused as exc:
+        if exc.reason == "session_locked":
+            return "locked"
+        return "unavailable"
+    except Exception:
+        return "unavailable"
 
 
 def _admits_desktop(config: V2Config) -> bool:

@@ -6,6 +6,7 @@ import { Plus } from 'lucide-react';
 import { useApi } from '../context/ApiContext';
 import { useBots } from '../context/BotsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
+import { useToast } from '../context/ToastContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { usePendingVaultRequestsList } from '../context/PendingVaultRequestsContext';
 import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsContext';
@@ -29,7 +30,7 @@ function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
   const liveBadge = needsLiveInboxBadge
     ? (inbox.badgeTotal ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
     : 0;
-  const todo = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
+  const { urgent: todo } = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
   const spokenName = todo > 0 ? t('workbench.inbox.navTodos', { count: todo }) : undefined;
 
   return useMemo(() => {
@@ -119,6 +120,7 @@ function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefi
 const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = ({ items, barHidden }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { showToast } = useToast();
   const navigate = useNavigate();
   const { mainBot, displayName, statusBySession } = useBots();
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
@@ -134,6 +136,7 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const hold = useHoldToTalk({
     send: (text, metadata) => sendVoiceTakeMessage(() => api.sendSessionMessage(mainSessionId, { text, metadata }), metadata),
     onTap: open,
+    onUnsentAway: (kept) => showToast(t(kept ? 'voice.interrupted.sendFailed' : 'chat.queue.sendFailed'), 'error'),
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
       if (prefetchedContextRef.current?.sessionId === mainSessionId) return;

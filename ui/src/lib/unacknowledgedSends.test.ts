@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
   claimUnacknowledgedSends,
+  onSendReleased,
   rememberSend,
+  releaseSend,
   settleSend,
   UNACKNOWLEDGED_SEND_PREFIX,
   unacknowledgedSends,
@@ -113,6 +115,26 @@ describe('unacknowledgedSends legacy boundReply compatibility', () => {
     } finally {
       settleSend(SESSION, 'cli_new_1');
     }
+  });
+});
+
+describe('a send that did not go and that the composer cannot take back', () => {
+  it('is no longer taken for one still out, and keeps its words and passages', async () => {
+    const passage = { message_id: 'm1', text: '> this' } as never;
+    rememberSend({ sessionId: SESSION, clientId: 'cli_kept', text: 'the first one', attachments: [], passages: [passage] });
+    expect(await unacknowledgedSends(SESSION)).toEqual([]);
+    const told = vi.fn();
+    const stop = onSendReleased(told);
+    expect(releaseSend(SESSION, 'cli_kept')).toBe(true);
+    await vi.waitFor(() => expect(told).toHaveBeenCalledWith(SESSION));
+    stop();
+    expect(await unacknowledgedSends(SESSION)).toMatchObject([{ clientId: 'cli_kept', text: 'the first one', passages: [passage] }]);
+  });
+
+  it('says so when nothing of it was kept', () => {
+    setLocalSnapshotPrincipal(null);
+    rememberSend({ sessionId: SESSION, clientId: 'cli_none', text: 'the first one', attachments: [] });
+    expect(releaseSend(SESSION, 'cli_none')).toBe(false);
   });
 });
 

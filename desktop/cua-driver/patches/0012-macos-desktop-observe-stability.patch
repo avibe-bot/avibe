@@ -1,0 +1,534 @@
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+index b659d77..72d2836 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+@@ -45,6 +45,7 @@ impl Display {
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(super) enum Refusal {
+     DesktopSceneUnavailable,
++    DesktopUnavailable,
+     DesktopDisabled,
+     AuditUnavailable,
+     TargetChanged,
+@@ -55,6 +56,7 @@ impl Refusal {
+     pub(super) fn code(self) -> &'static str {
+         match self {
+             Self::DesktopSceneUnavailable => "desktop_scene_unavailable",
++            Self::DesktopUnavailable => "desktop_unavailable",
+             Self::DesktopDisabled => "desktop_mode_disabled",
+             Self::AuditUnavailable => "desktop_audit_unavailable",
+             Self::TargetChanged => "desktop_target_changed",
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+index 88ff04e..cbe288f 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
+ const MAX_TYPE_CHARS: usize = 500;
+ const MAX_TYPE_CHUNK_UTF16: usize = 16;
+ const FRAME_LIFETIME: Duration = Duration::from_secs(60);
++const OBSERVE_TARGET_CHANGED_RETRIES: usize = 3;
++const OBSERVE_RETRY_BACKOFF_MS: [u64; OBSERVE_TARGET_CHANGED_RETRIES] = [50, 100, 150];
+ const OBSERVE_TOOL: &str = "get_avibe_desktop_state";
+ const INPUT_TOOL: &str = "avibe_desktop_input";
+ const CONFIG_LIMIT: u64 = 64 * 1024;
+@@ -228,6 +230,33 @@ fn parse_action(value: &Value) -> Result<Action, Refusal> {
+     Ok(action)
+ }
+ 
++fn capture_with_retry<T>(
++    policy_path: &Path,
++    mut read_policy: impl FnMut(&Path) -> Result<DesktopPolicy, Refusal>,
++    mut capture_once: impl FnMut(&DesktopPolicy) -> Result<T, Refusal>,
++    mut sleep: impl FnMut(Duration),
++) -> Result<(DesktopPolicy, T), Refusal> {
++    for attempt in 0..=OBSERVE_TARGET_CHANGED_RETRIES {
++        let policy = read_policy(policy_path)?;
++        match capture_once(&policy) {
++            Ok(captured) => {
++                // Check again before returning metadata or images, including on the
++                // stale-frame refresh path. A revoked policy cannot publish a frame.
++                if read_policy(policy_path).ok().as_ref() != Some(&policy) {
++                    return Err(Refusal::DesktopDisabled);
++                }
++                return Ok((policy, captured));
++            }
++            Err(Refusal::TargetChanged) if attempt < OBSERVE_TARGET_CHANGED_RETRIES => {
++                sleep(Duration::from_millis(OBSERVE_RETRY_BACKOFF_MS[attempt]));
++            }
++            Err(Refusal::TargetChanged) => return Err(Refusal::DesktopSceneUnavailable),
++            Err(reason) => return Err(reason),
++        }
++    }
++    Err(Refusal::DesktopSceneUnavailable)
++}
++
+ impl DesktopControl {
+     pub(super) fn retire_session(&self, session: &str) {
+         if let Ok(mut frames) = self.frames.lock() {
+@@ -240,22 +269,20 @@ impl DesktopControl {
+         session: &str,
+         policy_path: &Path,
+     ) -> ToolResult {
+-        let policy = match DesktopPolicy::read(policy_path) {
+-            Ok(policy) => policy,
+-            Err(reason) => return refusal(reason),
+-        };
+-        let captured = match desktop_frame::capture(
+-            &policy.protected_local_ports,
+-            &policy.protected_origins,
++        let (policy, captured) = match capture_with_retry(
++            policy_path,
++            DesktopPolicy::read,
++            |policy| {
++                desktop_frame::capture(
++                    &policy.protected_local_ports,
++                    &policy.protected_origins,
++                )
++            },
++            std::thread::sleep,
+         ) {
+             Ok(captured) => captured,
+             Err(reason) => return refusal(reason),
+         };
+-        // Check again before returning metadata or images, including on the
+-        // stale-frame refresh path. A revoked policy cannot publish a frame.
+-        if DesktopPolicy::read(policy_path).ok().as_ref() != Some(&policy) {
+-            return refusal(Refusal::DesktopDisabled);
+-        }
+         let id = uuid::Uuid::new_v4().to_string();
+         let expires = Instant::now() + FRAME_LIFETIME;
+         let focus = captured.scene.focus;
+@@ -399,7 +426,8 @@ fn refusal_with_dispatch(
+     characters_sent: Option<usize>,
+ ) -> ToolResult {
+     let message = match reason {
+-        Refusal::DesktopSceneUnavailable => "The desktop or its existing permissions are unavailable.",
++        Refusal::DesktopSceneUnavailable => "Avibe could not observe or operate the desktop.",
++        Refusal::DesktopUnavailable => "The desktop is locked or unavailable.",
+         Refusal::DesktopDisabled => "Desktop control is not enabled for this Avibe instance.",
+         Refusal::AuditUnavailable => "Avibe cannot write the local desktop input audit.",
+         Refusal::TargetChanged => {
+@@ -522,6 +550,9 @@ fn verify_live_targets(
+     policy_path: &Path,
+     expected: Option<&[Option<u32>]>,
+ ) -> Result<Vec<Option<Window>>, Refusal> {
++    if !super::dialog_evidence::on_unlocked_console() {
++        return Err(Refusal::DesktopUnavailable);
++    }
+     let scene = &frame.scene;
+     let policy = &frame.policy;
+     if DesktopPolicy::read(policy_path)? != *policy {
+@@ -670,6 +701,9 @@ fn dispatch(
+     action: Action,
+     policy_path: &Path,
+ ) -> Result<(), DispatchError> {
++    if !super::dialog_evidence::on_unlocked_console() {
++        return Err(Refusal::DesktopUnavailable.into());
++    }
+     if !crate::permissions::status::current_status().all_granted() {
+         return Err(Refusal::DesktopSceneUnavailable.into());
+     }
+@@ -745,15 +779,21 @@ fn dispatch(
+                         anyhow::anyhow!("{}", reason.code())
+                     })
+             };
+-            let admit_step = || match DesktopPolicy::read(policy_path) {
+-                Ok(policy) if policy == frame.policy => Ok(()),
+-                Ok(_) => {
+-                    interruption.set(Some(Refusal::TargetChanged));
+-                    Err(anyhow::anyhow!("{}", Refusal::TargetChanged.code()))
++            let admit_step = || {
++                if !super::dialog_evidence::on_unlocked_console() {
++                    interruption.set(Some(Refusal::DesktopUnavailable));
++                    return Err(anyhow::anyhow!("{}", Refusal::DesktopUnavailable.code()));
+                 }
+-                Err(reason) => {
+-                    interruption.set(Some(reason));
+-                    Err(anyhow::anyhow!("{}", reason.code()))
++                match DesktopPolicy::read(policy_path) {
++                    Ok(policy) if policy == frame.policy => Ok(()),
++                    Ok(_) => {
++                        interruption.set(Some(Refusal::TargetChanged));
++                        Err(anyhow::anyhow!("{}", Refusal::TargetChanged.code()))
++                    }
++                    Err(reason) => {
++                        interruption.set(Some(reason));
++                        Err(anyhow::anyhow!("{}", reason.code()))
++                    }
+                 }
+             };
+             mouse::drag_at_xy_desktop_guarded(
+@@ -792,6 +832,9 @@ fn dispatch(
+                     recheck(&points).map(|_| ())
+                 },
+                 || {
++                    if !super::dialog_evidence::on_unlocked_console() {
++                        return Err(Refusal::DesktopUnavailable);
++                    }
+                     if frame.expires <= Instant::now()
+                         || DesktopPolicy::read(policy_path)? != frame.policy
+                     {
+@@ -1737,4 +1780,85 @@ mod tests {
+         .unwrap();
+         assert_eq!(map_action_points(&seen, &bad_to), Err(Refusal::TargetUnverified));
+     }
++
++    #[test]
++    fn observe_retries_transient_target_changed_and_never_surfaces_target_changed() {
++        let make_policy = || DesktopPolicy {
++            enabled: true,
++            revision: "rev-1".into(),
++            configuration_path: PathBuf::from("/unused/config.json"),
++            configuration_stamp: (1, 2, 3, 4, 5, 6, 7),
++            protected_local_ports: vec![5123],
++            protected_origins: vec![],
++        };
++        let dummy = Path::new("/unused/policy.json");
++
++        // Transient TargetChanged twice, then clean capture on attempt 3.
++        let mut attempts = 0usize;
++        let mut sleeps = Vec::new();
++        let (returned_policy, value) = capture_with_retry(
++            dummy,
++            |_| Ok(make_policy()),
++            |_| {
++                attempts += 1;
++                if attempts <= 2 {
++                    Err(Refusal::TargetChanged)
++                } else {
++                    Ok("frame-ok")
++                }
++            },
++            |d| sleeps.push(d.as_millis() as u64),
++        )
++        .unwrap();
++        assert_eq!(returned_policy, make_policy());
++        assert_eq!(value, "frame-ok");
++        assert_eq!(attempts, 3);
++        assert_eq!(sleeps, vec![50, 100]);
++
++        // Revoked policy during retry fails closed immediately as DesktopDisabled.
++        let mut reads = 0usize;
++        let mut revoked_sleeps = Vec::new();
++        let revoked = capture_with_retry(
++            dummy,
++            |_| {
++                reads += 1;
++                if reads == 1 {
++                    Ok(make_policy())
++                } else {
++                    Err(Refusal::DesktopDisabled)
++                }
++            },
++            |_| Err::<(), _>(Refusal::TargetChanged),
++            |d| revoked_sleeps.push(d.as_millis() as u64),
++        );
++        assert_eq!(revoked, Err(Refusal::DesktopDisabled));
++        assert_eq!(revoked_sleeps, vec![50]);
++
++        // Terminal lock-screen refusal never retries.
++        let mut locked_sleeps = Vec::new();
++        let locked = capture_with_retry(
++            dummy,
++            |_| Ok(make_policy()),
++            |_| Err::<(), _>(Refusal::DesktopUnavailable),
++            |d| locked_sleeps.push(d.as_millis() as u64),
++        );
++        assert_eq!(locked, Err(Refusal::DesktopUnavailable));
++        assert!(locked_sleeps.is_empty());
++
++        // Exhausting all retries reports DesktopSceneUnavailable, never TargetChanged.
++        let mut exhausted_attempts = 0usize;
++        let mut exhausted_sleeps = Vec::new();
++        let exhausted = capture_with_retry(
++            dummy,
++            |_| Ok(make_policy()),
++            |_| {
++                exhausted_attempts += 1;
++                Err::<(), _>(Refusal::TargetChanged)
++            },
++            |d| exhausted_sleeps.push(d.as_millis() as u64),
++        );
++        assert_eq!(exhausted, Err(Refusal::DesktopSceneUnavailable));
++        assert_eq!(exhausted_attempts, OBSERVE_TARGET_CHANGED_RETRIES + 1);
++        assert_eq!(exhausted_sleeps, vec![50, 100, 150]);
++    }
+ }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+index 0e8c3e4..2c86d37 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+@@ -193,6 +193,70 @@ impl Capture {
+     }
+ }
+ 
++const MENU_BAR_STATUS_LAYER: i32 = 25;
++
++/// macOS 26 WindowServer spawns and resizes `StatusIndicator` windows (the
++/// Screen Recording privacy pill, `bundle_id: None`, high system layer)
++/// during `SCScreenshotManager::capture_image`. They are never passed to
++/// `SCContentFilter` (`bundle_id` is `None`) and are not actionable targets.
++fn is_ephemeral_capture_indicator(window: &Window) -> bool {
++    window.bundle_id.is_none()
++        && window.app_name == "Window Server"
++        && window.title == "StatusIndicator"
++        && window.layer >= MENU_BAR_STATUS_LAYER
++}
++
++/// Menu-bar status-item windows (`kCGStatusWindowLevel == 25`) are excluded
++/// from screenshots by `SCContentFilter::set_include_menu_bar(false)` and
++/// shift bounds whenever status items (clock, meters, Control Center) update.
++fn is_menu_bar_status_window(window: &Window) -> bool {
++    window.layer == MENU_BAR_STATUS_LAYER
++}
++
++fn ignored_for_capture_stability(window: &Window) -> bool {
++    is_ephemeral_capture_indicator(window) || is_menu_bar_status_window(window)
++}
++
++#[derive(Debug, PartialEq)]
++struct WindowStabilityKey<'a> {
++    pid: i32,
++    window_id: u32,
++    layer: i32,
++    bounds: &'a WindowBounds,
++    app_name: &'a str,
++    bundle_id: Option<&'a str>,
++}
++
++fn stability_keys(scene: &Scene) -> Vec<WindowStabilityKey<'_>> {
++    scene
++        .windows
++        .iter()
++        .filter(|window| !ignored_for_capture_stability(window))
++        .map(|window| WindowStabilityKey {
++            pid: window.pid,
++            window_id: window.window_id,
++            layer: window.layer,
++            bounds: &window.bounds,
++            app_name: window.app_name.as_str(),
++            bundle_id: window.bundle_id.as_deref(),
++        })
++        .collect()
++}
++
++fn capture_scene_stable(
++    scene: &Scene,
++    eligible: &BTreeSet<u32>,
++    captured_window_ids: &BTreeSet<u32>,
++    current: &Scene,
++    still_eligible: &BTreeSet<u32>,
++) -> bool {
++    current.displays == scene.displays
++        && current.focus == scene.focus
++        && eligible == still_eligible
++        && captured_window_ids.is_subset(still_eligible)
++        && stability_keys(scene) == stability_keys(current)
++}
++
+ fn capture_selection(
+     scene: &Scene,
+     mut browser_document: impl FnMut(&Window) -> Result<(), ()>,
+@@ -201,6 +265,9 @@ fn capture_selection(
+         .windows
+         .iter()
+         .filter_map(|window| {
++            if ignored_for_capture_stability(window) {
++                return None;
++            }
+             let bundle = window.bundle_id.as_deref();
+             if admission::avibe_native_bundle(bundle) {
+                 return None;
+@@ -228,6 +295,9 @@ pub(super) fn capture(
+     local_ports: &[u16],
+     protected_origins: &[String],
+ ) -> Result<Capture, Refusal> {
++    if !super::dialog_evidence::on_unlocked_console() {
++        return Err(Refusal::DesktopUnavailable);
++    }
+     if !crate::permissions::status::screen_recording_granted() {
+         return Err(Refusal::DesktopSceneUnavailable);
+     }
+@@ -252,7 +322,7 @@ pub(super) fn capture(
+                 })
+         })
+         .collect();
+-    let window_ids = windows.iter().map(|window| window.window_id()).collect();
++    let window_ids: BTreeSet<u32> = windows.iter().map(|window| window.window_id()).collect();
+     if windows.is_empty() {
+         // Every visible window is one of Avibe's own and is blanked; the
+         // screenshot is simply empty rather than a refusal.
+@@ -290,9 +360,12 @@ pub(super) fn capture(
+                 .map_err(|_| Refusal::DesktopSceneUnavailable)?,
+         );
+     }
++    if !super::dialog_evidence::on_unlocked_console() {
++        return Err(Refusal::DesktopUnavailable);
++    }
+     let current = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
+     let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins);
+-    if current != scene || eligible != still_eligible {
++    if !capture_scene_stable(&scene, &eligible, &window_ids, &current, &still_eligible) {
+         return Err(Refusal::TargetChanged);
+     }
+     Ok(Capture {
+@@ -417,4 +490,159 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn capture_stability_ignores_status_indicator_menu_bar_and_title_updates() {
++        let display = Display {
++            id: 1,
++            bounds: WindowBounds {
++                x: 0.0,
++                y: 0.0,
++                width: 1440.0,
++                height: 900.0,
++            },
++            width_px: 2880,
++            height_px: 1800,
++        };
++        let app = window(1, Some("com.apple.TextEdit"));
++        let avibe = window(2, Some("bot.avibe.desktop"));
++        let browser = window(3, Some("com.google.Chrome"));
++        let mut control_center = window(4, Some("com.apple.controlcenter"));
++        control_center.layer = MENU_BAR_STATUS_LAYER;
++        control_center.bounds = WindowBounds {
++            x: 724.0,
++            y: 0.0,
++            width: 87.0,
++            height: 30.0,
++        };
++        let scene = Scene {
++            displays: vec![display.clone()],
++            windows: vec![control_center.clone(), app.clone(), avibe.clone(), browser.clone()],
++            focus: Some((1, 1)),
++        };
++        let eligible = capture_selection(&scene, |_| Ok(()));
++        assert_eq!(eligible.iter().copied().collect::<Vec<_>>(), [1, 3]);
++        let captured = eligible.clone();
++
++        // StatusIndicator spawns (shifting raw z_index), Control Center shifts
++        // width in the menu bar, and both ordinary and blanked Avibe titles tick.
++        let mut indicator = Window {
++            pid: 159,
++            window_id: 35,
++            layer: 2_147_483_630,
++            z_index: 0,
++            bounds: WindowBounds {
++                x: 861.0,
++                y: 1.0,
++                width: 29.0,
++                height: 28.0,
++            },
++            app_name: "Window Server".into(),
++            title: "StatusIndicator".into(),
++            bundle_id: None,
++        };
++        let mut control_center_after = control_center.clone();
++        control_center_after.bounds.x = 728.0;
++        control_center_after.bounds.width = 83.0;
++        control_center_after.z_index = 1;
++        let mut app_after = app.clone();
++        app_after.z_index = 2;
++        app_after.title = "Updated document title".into();
++        let mut avibe_after = avibe.clone();
++        avibe_after.z_index = 3;
++        avibe_after.title = "Avibe streaming reply".into();
++        let mut browser_after = browser.clone();
++        browser_after.z_index = 4;
++        browser_after.title = "Example — Tab 2".into();
++
++        let current = Scene {
++            displays: vec![display.clone()],
++            windows: vec![
++                indicator.clone(),
++                control_center_after,
++                app_after.clone(),
++                avibe_after.clone(),
++                browser_after.clone(),
++            ],
++            focus: Some((1, 1)),
++        };
++        let still_eligible = capture_selection(&current, |_| Ok(()));
++        assert!(capture_scene_stable(
++            &scene,
++            &eligible,
++            &captured,
++            &current,
++            &still_eligible
++        ));
++
++        // Indicator pulsing width while already present also stays stable.
++        indicator.bounds.width = 28.0;
++        let pulsed = Scene {
++            displays: vec![display.clone()],
++            windows: vec![indicator, app_after.clone(), avibe_after.clone(), browser_after.clone()],
++            focus: Some((1, 1)),
++        };
++        let pulsed_eligible = capture_selection(&pulsed, |_| Ok(()));
++        assert!(capture_scene_stable(
++            &current,
++            &still_eligible,
++            &captured,
++            &pulsed,
++            &pulsed_eligible
++        ));
++
++        // Security invariants: browser navigating to a protected Avibe page
++        // drops eligibility and MUST be rejected.
++        let browser_became_protected = capture_selection(&current, |_| Err(()));
++        assert!(!capture_scene_stable(
++            &scene,
++            &eligible,
++            &captured,
++            &current,
++            &browser_became_protected
++        ));
++
++        // Moving, resizing, re-ordering, changing focus, or adding an Avibe
++        // window MUST still be rejected.
++        let mut moved_app = app_after.clone();
++        moved_app.bounds.x += 10.0;
++        let moved_scene = Scene {
++            displays: vec![display.clone()],
++            windows: vec![moved_app, avibe_after.clone(), browser_after.clone()],
++            focus: Some((1, 1)),
++        };
++        assert!(!capture_scene_stable(
++            &scene,
++            &eligible,
++            &captured,
++            &moved_scene,
++            &still_eligible
++        ));
++
++        let reordered_scene = Scene {
++            displays: vec![display.clone()],
++            windows: vec![avibe_after.clone(), app_after.clone(), browser_after.clone()],
++            focus: Some((1, 1)),
++        };
++        assert!(!capture_scene_stable(
++            &scene,
++            &eligible,
++            &captured,
++            &reordered_scene,
++            &still_eligible
++        ));
++
++        let focus_changed = Scene {
++            displays: vec![display],
++            windows: vec![app_after, avibe_after, browser_after],
++            focus: Some((3, 3)),
++        };
++        assert!(!capture_scene_stable(
++            &scene,
++            &eligible,
++            &captured,
++            &focus_changed,
++            &still_eligible
++        ));
++    }
+ }

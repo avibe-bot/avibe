@@ -701,6 +701,7 @@ class EngineClient:
         prepare_startup_retry: Callable[[], Callable[[], None] | None] | None = None,
         probe_secrets: tuple[str, ...] | None = None,
         silence_bound_s: float | None = None,
+        on_encoded: Callable[[int], None] | None = None,
     ) -> EngineInvokeHandle:
         """Send one request to the engine.
 
@@ -810,6 +811,8 @@ class EngineClient:
                 return json.dumps(body).encode("utf-8")
 
         encoded = await run_owned_in_thread(encode_body)
+        if on_encoded is not None:
+            on_encoded(len(encoded))
         active_request_sent = on_request_sent
 
         def consume_request_sent() -> None:

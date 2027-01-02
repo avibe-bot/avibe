@@ -111,6 +111,7 @@ capabilities:
       - tests/test_model_hub_google_quota.py
       - tests/test_model_hub_person_asks.py
       - tests/test_model_hub_short_quota.py
+      - tests/test_model_hub_read_nothing.py
       - tests/test_model_hub_crossing_refusals.py
       - tests/test_model_hub_retry_policy.py
       - tests/test_model_hub_unlisted_backoff.py

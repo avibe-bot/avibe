@@ -310,6 +310,8 @@ internal class LanDirectController(
             val fallbackPending = mayHaveDirectStreams || handover?.fallbackPending == true
             handover = captureHandover()?.let { Handover(it, fallbackPending) }
             closeAllPaths()
+        } else if (change == NetworkChange.INITIAL && pendingLoad == null && admittedRoute() != true) {
+            handover = captureHandover()?.let { Handover(it, fallbackPending = false) }
         }
         requestProbe(ProbeMode.REPLACE)
     }
@@ -481,6 +483,12 @@ internal class LanDirectController(
                 )
                 allPaths.add(replacement)
                 activePath.getAndSet(replacement)?.retireWhenIdle()
+            }
+            // A public document may have loaded or replaced the captured one during a retry.
+            // Bind the upgrade to the current document before the proxy acknowledgement.
+            if (pendingLoad == null && route?.mode == RouteMode.DEFAULT) {
+                val fallbackPending = handover?.fallbackPending == true
+                handover = captureHandover()?.let { Handover(it, fallbackPending) }
             }
             installDirectRoute()
             scheduleRenewal(checkNotNull(result.offer).deadlineElapsedMillis)

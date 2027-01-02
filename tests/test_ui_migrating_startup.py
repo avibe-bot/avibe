@@ -606,6 +606,54 @@ def _assert_cold_show_during_backup(monkeypatch, client, db, operation, *, event
         return result
 
 
+def _assert_migrating_health(monkeypatch, client, db, start):
+    # Trace only the first public read. A later request could already see a different phase.
+    live = ui_server.ui_liveness
+    payload_fn, submit = live.payload, live._observers.submit
+    events = []
+
+    def note(**data):
+        events.append((round(1000 * (time.monotonic() - start), 2), data))
+
+    def traced_submit(fn):
+        if fn is not runtime.database_migration_observation:
+            return submit(fn)
+        note(submitted=True)
+        job = submit(fn)
+        job.add_done_callback(lambda f: note(observed=type(f.exception()).__name__ if f.exception() else f.result()))
+        return job
+
+    async def traced_payload():
+        state = live._current()
+        note(cached=state.migrating, due=asyncio.get_running_loop().time() >= state.next_check)
+        result = await payload_fn()
+        note(at_reply=state.migrating, pending=state.phase is not None)
+        return result
+
+    def diagnosis():
+        record = runtime.read_service_instance_lock_record() or {}
+        note(service_pid=runtime.service_lock_holder_pid(), phase=record.get('phase'),
+             migration_lock=lock.migration_lock_state(db), fixture_owner=(os.getpid(), threading.get_ident()),
+             recheck_blocks_sqlite=runtime.database_migration_in_progress())
+        return f'first health (ms since launch): {events}'
+
+    # ui_liveness.payload waits just 40 ms. Only plain liveness may precede the
+    # phase, and this fixture keeps both locks held for a full refresh interval.
+    with monkeypatch.context() as first:
+        first.setattr(live._observers, 'submit', traced_submit)
+        first.setattr(live, 'payload', traced_payload)
+        deadline = time.monotonic() + 1
+        health = client.get('/health')
+    assert health.status_code == 200, diagnosis()
+    while health.json() == {'status': 'ok'}:
+        time.sleep(.05)
+        assert time.monotonic() < deadline, diagnosis()
+        health = client.get('/health')
+        assert health.status_code == 200, diagnosis()
+    assert health.json() == {'status': 'ok', 'phase': 'database_migrating'}, diagnosis()
+    assert time.monotonic() < deadline, diagnosis()
+
+
 def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monkeypatch, tmp_path, caplog):
     config = _bound(monkeypatch, tmp_path)
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
@@ -683,14 +731,13 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                     assert time.monotonic() - start < 2
                     time.sleep(.01)
                 client.base_url = f'http://127.0.0.1:{sockets[0].getsockname()[1]}'
-                health = client.get('/health')
-                assert health.status_code == 200 and health.json() == {'status': 'ok', 'phase': 'database_migrating'}
                 ready = client.get('/ready')
                 assert ready.status_code == 503 and ready.json() == {
                     'schema_version': 1, 'product': 'avibe', 'ready': False, 'code': 'database_migrating',
                 }
                 assert ready.headers['X-Avibe-Migration-Step'] == '20261220_0129'
                 assert int(ready.headers['X-Avibe-Migration-Elapsed-Seconds']) >= 0
+                _assert_migrating_health(monkeypatch, client, db, start)
                 route = '/api/web-push/subscriptions'
                 refused = client.post(route, json=payload)
                 assert refused.status_code == 503 and refused.json()['code'] == 'database_migrating'

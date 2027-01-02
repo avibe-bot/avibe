@@ -292,9 +292,9 @@ describe('Workbench sidebar inbox counter', () => {
 });
 
 // ui/design: inbox/todo-count/*
-describe('Workbench sidebar count of open to-dos', () => {
+describe('Workbench sidebar count of urgent to-dos', () => {
   const todo = (id: string, over: Partial<TodoItem> = {}) => ({ id, message_id: id, session_id: 'ses_main', kind: 'message', at: '2027-01-02T01:00:00Z', hurry: null, answered_at: null, words: null, line: id, ...over }) as unknown as TodoItem;
-  const some = (n: number) => Array.from({ length: n }, (_, i) => todo(`m${i}`));
+  const some = (n: number) => Array.from({ length: n }, (_, i) => todo(`m${i}`, { hurry: 'urgent' }));
   const loaded = (todos: TodoItem[]) => {
     const store = new TodoStore();
     store.seed({ todos, todosStatus: 'loaded', todosLoadedOnce: true });
@@ -306,26 +306,28 @@ describe('Workbench sidebar count of open to-dos', () => {
   const quiet = () => document.querySelector('[data-inbox-todo-count]')?.textContent ?? null;
 
   it('shows their number without colour once nothing is unread, and follows each change', () => {
-    const store = loaded([...some(5), todo('urgent', { hurry: 'urgent' })]);
+    const store = loaded(some(6));
     withTodos(store);
-    expect(screen.getByRole('link', { name: 'Inbox, 6 to-dos' }).textContent).toBe('6');
+    expect(screen.getByRole('link', { name: 'Inbox, 6 urgent to-dos' }).textContent).toBe('6');
     expect(quiet()).toBe('6');
     expect(inboxIcon().getAttribute('class')).toMatch(/(^| )text-muted( |$)/);
 
     // Struck elsewhere: the next answer of the server holds one.
     act(() => store.seed({ todos: some(1) }));
-    expect(screen.getByRole('link', { name: 'Inbox, 1 to-do' }).textContent).toBe('1');
+    expect(screen.getByRole('link', { name: 'Inbox, 1 urgent to-do' }).textContent).toBe('1');
     act(() => store.seed({ todos: [] }));
     expect(screen.getByRole('link', { name: 'Inbox' }).textContent).toBe('');
   });
 
-  it('counts the rows the Inbox lists: nothing answered, and topics ready to end only when it is one', () => {
-    const ending = (id: string) => todo(id, { kind: 'ending' });
-    const store = loaded([...some(2), todo('said', { answered_at: '2027-01-02T02:00:00Z' }), ending('e1')]);
+  it('leaves out what is not urgent or is answered, and says all of them in the hover panel', async () => {
+    const store = loaded([todo('a'), todo('b', { hurry: 'later' }), todo('e', { kind: 'ending' })]);
     withTodos(store);
-    expect(quiet()).toBe('3');
-    act(() => store.seed({ todos: [...some(2), ending('e1'), ending('e2')] }));
-    expect(quiet()).toBe('2');
+    expect(quiet()).toBeNull();
+    expect(screen.getByRole('link', { name: 'Inbox' }).textContent).toBe('');
+    act(() => store.seed({ todos: [todo('u', { hurry: 'urgent' }), todo('said', { hurry: 'urgent', answered_at: '2027-01-02T02:00:00Z' }), todo('a'), todo('b', { hurry: 'later' })] }));
+    expect(quiet()).toBe('1');
+    await userEvent.hover(screen.getByRole('link', { name: 'Inbox, 1 urgent to-do' }));
+    expect(await screen.findByText('0 unread · 0 total · 3 to-dos')).toBeTruthy();
   });
 
   it('stops at 99+', () => {

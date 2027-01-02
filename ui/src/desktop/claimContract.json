@@ -1,0 +1,7 @@
+{
+  "pages": {
+    "devices": "/settings/remote-access",
+    "setup": "/setup/remote-access"
+  },
+  "refusedEvent": "avibe:desktop-claim-refused"
+}

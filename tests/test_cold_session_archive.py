@@ -288,6 +288,8 @@ def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch, fault):
     with monkeypatch.context() as patch:
         if fault == 'remount':
             patch.setattr(Path, 'stat', remounted)
+            # Python 3.15's Path.lstat no longer goes through Path.stat.
+            patch.setattr(Path, 'lstat', lambda path: remounted(path, follow_symlinks=False))
         displaced = backups.restore_sqlite_backup(point, hot)
     RegistryBinding(hot).check()
     for db_path, expected in ((hot, 'first'), (displaced, 'second')):

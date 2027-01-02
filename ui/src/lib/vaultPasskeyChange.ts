@@ -35,7 +35,7 @@ import type {
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
 import { canRunDesktopVaultPasskey } from './desktopShell';
-import { isVaultPasskeyFallback, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { isVaultPasskeyFallback, refusedWindowReason, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
 import { vaultErrorMessage } from './vaultErrors';
 import {
@@ -1596,7 +1596,8 @@ export function passkeyChangeFailureMessage(
 ): string {
   switch (outcome.reason) {
     case 'popup_blocked':
-      return t('vaults.settings.passkey.changeDialog.errors.popupBlocked');
+      return t(refusedWindowReason() === 'popup_blocked'
+        ? 'vaults.settings.passkey.changeDialog.errors.popupBlocked' : 'errors.sandbox_app_unavailable');
     case 'prf_unavailable':
       return t('vaults.settings.passkey.changeDialog.errors.prfUnavailable');
     case 'sandbox_unavailable':
