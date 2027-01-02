@@ -858,7 +858,7 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, owner = true, computerOnly = false, storageWaiting = false, proposed, actions }: {
+function AddDevice({ kind, host, account, inline = false, restart = false, owner = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
   kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; owner?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
   proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
