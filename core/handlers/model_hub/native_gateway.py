@@ -277,8 +277,11 @@ class NativeGateway:
     def _rests(self, identity):
         return self.resting.get(identity, (0, 0.0))[1] > self.gateway.service.recovery.monotonic()
 
-    def _learn(self, identity, binding, kind, *, parent, sent, failed, frame_bytes=0):
-        """Rest a Source whose connection failed, and forget it with the next answer. An ended parent is no failure."""
+    def _learn(self, identity, binding, kind, *, parent, sent, failed, frame_bytes=0, why=None):
+        """Rest a Source whose connection failed, and forget it with the next answer. An ended parent is no failure.
+
+        ``why`` is one of our own labels, never a provider's text: what it said, or who let go.
+        """
         if kind == "committed":
             self.resting.pop(identity, None)
             self.proven.add(identity)
@@ -299,8 +302,8 @@ class NativeGateway:
         seconds = _REST_SECONDS[min(failures, len(_REST_SECONDS)) - 1]
         self.resting[identity] = (failures, now + seconds)
         logger.info(
-            "Model Hub sends whole conversations for %s s: source=%s model=%s reason=%s%s",
-            seconds, binding.source, binding.model, "provider_error" if failed else kind,
+            "Model Hub sends whole conversations for %s s: source=%s model=%s reason=%s why=%s%s",
+            seconds, binding.source, binding.model, "provider_error" if failed else kind, why or "-",
             " (only those with a search in them)" if isinstance(identity, tuple) else "",
         )
 
@@ -425,7 +428,7 @@ class NativeGateway:
         visible = False
         reusable = True
         work = None
-        received = None
+        received = why = None
         gen = route = source = release_transport = None
         ended_here = False
         disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
@@ -584,6 +587,7 @@ class NativeGateway:
                 if isinstance(result, ReceivedUpstreamError):
                     received = result
                     disposition = received.disposition()
+                    why = f"{received.code}:{received.status}"
                 else:
                     disposition = result
                     if disposition['disposition'] == 'committed' and not reusable:
@@ -594,7 +598,8 @@ class NativeGateway:
             except NotSent:
                 ended_here = True  # After the write only our own authority says this.
                 disposition = {"disposition": "unknown"} if work is not None and work.attempted else FRESH
-            except AmbiguousWrite:
+            except AmbiguousWrite as lost:
+                why = str(lost) or None
                 # A Stop, a reader that has gone or a replaced engine says nothing about the Source.
                 ended_here = (not self._owns(token, turn, grant) or request.transport is None
                               or request.transport.is_closing() or not adapter.supervisor.native_route_current(route))
@@ -649,7 +654,7 @@ class NativeGateway:
             if not ended_here:
                 self._learn(
                     learns, binding, kind, parent=parent, sent=work is not None and work.attempted,
-                    failed=received is not None, frame_bytes=disposition.get("frame_bytes", 0),
+                    failed=received is not None, frame_bytes=disposition.get("frame_bytes", 0), why=why,
                 )
             if kind in ("not_sent", "not_begun"):
                 # No answer has begun. Ordinary HTTP sends the full request, and a refusal is classified,
