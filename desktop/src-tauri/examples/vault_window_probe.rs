@@ -33,7 +33,7 @@ fn main() {}
 fn main() {
     macos_vault_window::app_lock_did_unlock();
     if let Some(page) = std::env::var_os("AVIBE_VAULT_WINDOW_PROBE_PAGE") {
-        vault_page_cases::run(page == "carried");
+        vault_page_cases::run(&page.to_string_lossy());
         return;
     }
     probe::run();

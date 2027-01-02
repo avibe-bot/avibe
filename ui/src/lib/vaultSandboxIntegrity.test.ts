@@ -102,9 +102,14 @@ describe('fail-closed local release authority', () => {
       await expect(verifyVaultSandboxIntegrity()).rejects.toMatchObject({ code: 'sandbox_app_unavailable' });
     });
 
-    it('does not send a frame that never came up to the browser', () => {
+    it('says that the app did not open it when the frame never comes up, and offers no browser', async () => {
       shell([VAULT_SANDBOX_EXPECTED_BUILD_HASH]);
-      expect(recordVaultPasskeyOutcome({ code: 'sandbox_ready_timeout' })).toBe(false);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const failed = expect(getVaultSandboxClient()).rejects.toMatchObject({ code: 'sandbox_app_unavailable' });
+      while (!document.querySelector('iframe')) await new Promise((next) => setImmediate(next));
+      await vi.advanceTimersByTimeAsync(15_000);
+      await failed;
+      expect(recordVaultPasskeyOutcome({ code: 'sandbox_app_unavailable' })).toBe(false);
       expect(vaultPasskeyHandoff()).toBeNull();
     });
   });

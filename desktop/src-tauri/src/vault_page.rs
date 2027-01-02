@@ -24,19 +24,20 @@
 //!   exactly the one it made. `Info.plist` names the host in an App Transport
 //!   Security exception, without which WebKit refuses whatever the app says;
 //!   the exception alone accepts nothing.
-//! - **What is left from before.** A service worker registered under the name
-//!   by an earlier page would answer in the page's place. It is taken away at
-//!   every start, before the page can be loaded. The page's own storage stays:
-//!   it holds which approvals were already used.
+//! - **What is left from before.** The network's page came under the same
+//!   address, to be kept for a year, and WebKit takes what it has kept without
+//!   asking anybody; a service worker registered under the name would answer in
+//!   the page's place. Both are taken away at every start, before the page can
+//!   be loaded. The page's own storage stays: it holds which approvals were
+//!   already used.
 //!
-//! If any of this fails, [`ready`] stays false and the page is not loaded, in
-//! the frame or in the window, and the name leads nowhere: there is no way back
-//! to the network. The
+//! If any of this fails the page is not loaded, in the frame or in the window,
+//! and the name leads nowhere: there is no way back to the network. The
 //! Workbench learns from `window.__AVIBE_DESKTOP_VAULT_PAGES__` which releases
 //! the app carries, an empty list if it cannot serve any, and says so.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     collections::HashMap,
     io::Read,
     net::{Ipv4Addr, SocketAddrV4},
@@ -64,11 +65,11 @@ use objc2_foundation::{
 };
 use objc2_security::SecTrust;
 use objc2_web_kit::{
-    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebsiteDataRecord,
-    WKWebsiteDataTypeServiceWorkerRegistrations,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebsiteDataRecord, WKWebsiteDataTypeDiskCache,
+    WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeServiceWorkerRegistrations,
 };
 use sha2::{Digest, Sha256};
-use tauri::Webview;
+use tauri::{AppHandle, Manager, Webview};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -390,23 +391,80 @@ fn asks_for_the_page(head: &[u8]) -> bool {
     line.eq_ignore_ascii_case(format!("CONNECT {HOST}:443 HTTP/1.1").as_bytes())
 }
 
+/// How long clearing a store may take. The Workbench waits 15 seconds for the
+/// frame, so this ends first.
+const CLEARING_LIMIT: Duration = Duration::from_secs(10);
+
 thread_local! {
-    /// How many stores are being cleared of what an earlier page left.
-    static CLEARING: Cell<usize> = const { Cell::new(0) };
-    /// A step of [`install`] failed: the page stays unloaded for this start.
-    static SHUT: Cell<bool> = const { Cell::new(false) };
+    static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// Whether the page may be loaded now. Main thread. Always true where
-/// [`install`] was never called, as in the window's own probe.
-pub(crate) fn ready() -> bool {
-    !SHUT.get() && CLEARING.get() == 0
+/// Main thread only.
+#[derive(Default)]
+struct State {
+    /// A step of [`install`] failed: the page stays unloaded for this start.
+    shut: bool,
+    /// The stores being cleared of what an earlier page left.
+    clearing: Vec<u64>,
+    started: u64,
+    /// Who waits for the page to be loadable, or to be known not to be.
+    waiting: Vec<Waiter>,
+}
+
+type Waiter = Box<dyn FnOnce(bool)>;
+
+impl State {
+    fn start_clearing(&mut self) -> u64 {
+        self.started += 1;
+        self.clearing.push(self.started);
+        self.started
+    }
+
+    /// The clearing `id` names ended, or ran out of time. One that ran out of
+    /// time shuts the page for good: what it was to take away may be there
+    /// still, whatever WebKit says later. Returns who waits no longer.
+    fn end_clearing(&mut self, id: u64, in_time: bool) -> Vec<Waiter> {
+        let Some(at) = self.clearing.iter().position(|one| *one == id) else {
+            return Vec::new();
+        };
+        self.clearing.remove(at);
+        self.shut |= !in_time;
+        if self.shut || self.clearing.is_empty() {
+            std::mem::take(&mut self.waiting)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Whether this app cannot serve the page, for as long as it runs. Never where
+/// [`install`] was not called, as in the window's own probe. Main thread.
+pub(crate) fn shut() -> bool {
+    STATE.with_borrow(|state| state.shut)
+}
+
+/// Calls `then` with whether the page may be loaded: at once, or when what an
+/// earlier page left is gone. Main thread.
+pub(crate) fn when_ready(then: impl FnOnce(bool) + 'static) {
+    let known = STATE.with_borrow(|state| (state.shut || state.clearing.is_empty()).then_some(!state.shut));
+    match known {
+        Some(ready) => then(ready),
+        None => STATE.with_borrow_mut(|state| state.waiting.push(Box::new(then))),
+    }
+}
+
+fn end_clearing(id: u64, in_time: bool) {
+    let (waiting, ready) = STATE.with_borrow_mut(|state| (state.end_clearing(id, in_time), !state.shut));
+    for waiter in waiting {
+        waiter(ready);
+    }
 }
 
 /// Makes `window`'s web view take the page from this app, in its frames and in
 /// every window opened from it, which share its data store.
 pub(crate) fn install(window: &Webview) {
-    let _ = window.with_webview(|platform| {
+    let app = window.app_handle().clone();
+    let _ = window.with_webview(move |platform| {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -428,11 +486,11 @@ pub(crate) fn install(window: &Webview) {
         );
         if answerer.is_none() || !routed || !answers_challenges(&webview) {
             eprintln!("this app cannot serve the Vault's page; it stays shut");
-            SHUT.set(true);
+            STATE.with_borrow_mut(|state| state.shut = true);
         }
-        clear_workers(&webview);
+        clear_leftovers(&webview, &app);
         let builds = answerer
-            .filter(|_| !SHUT.get())
+            .filter(|_| !shut())
             .map(|answerer| answerer.service.pages.builds.as_slice());
         // SAFETY: Main thread; the script is made of constants and sums.
         unsafe {
@@ -455,11 +513,11 @@ fn marker(builds: &[String]) -> String {
     )
 }
 
-/// Takes away the service workers left under the host by an earlier page. Only
-/// they can answer in the page's place; nothing else of the name is touched.
-/// WebKit keeps them by site, so those of every host of `avibe.bot` go; a page
-/// that wants its own registers it again. Sign-ins and storage stay.
-fn clear_workers(webview: &WKWebView) {
+/// Takes away what can answer in the page's place without this app being
+/// asked: kept copies of an earlier page, and service workers it registered.
+/// WebKit holds both by site, so those of every host of `avibe.bot` go; they
+/// come again when a page of theirs is loaded. Sign-ins and storage stay.
+fn clear_leftovers(webview: &WKWebView, app: &AppHandle) {
     // SAFETY: Main thread; the store lives as long as the web view, and WebKit
     // calls each block once, on the main thread.
     unsafe {
@@ -467,8 +525,18 @@ fn clear_workers(webview: &WKWebView) {
         if !store.isPersistent() {
             return;
         }
-        CLEARING.set(CLEARING.get() + 1);
-        let kinds = NSSet::from_slice(&[WKWebsiteDataTypeServiceWorkerRegistrations]);
+        let id = STATE.with_borrow_mut(State::start_clearing);
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(CLEARING_LIMIT).await;
+            let _ = app.run_on_main_thread(move || end_clearing(id, false));
+        });
+        let kinds = NSSet::from_slice(&[
+            WKWebsiteDataTypeServiceWorkerRegistrations,
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache,
+        ]);
         let (held, asked) = (store.clone(), kinds.clone());
         let found = RcBlock::new(move |records: std::ptr::NonNull<NSArray<WKWebsiteDataRecord>>| {
             let left: Vec<_> = records
@@ -476,11 +544,10 @@ fn clear_workers(webview: &WKWebView) {
                 .iter()
                 .filter(|record| holds_host(&record.displayName().to_string()))
                 .collect();
-            let done = RcBlock::new(|| CLEARING.set(CLEARING.get() - 1));
             held.removeDataOfTypes_forDataRecords_completionHandler(
                 &asked,
                 &NSArray::from_retained_slice(&left),
-                &done,
+                &RcBlock::new(move || end_clearing(id, true)),
             );
         });
         store.fetchDataRecordsOfTypes_completionHandler(&kinds, &found);
@@ -719,6 +786,38 @@ mod tests {
         ] {
             assert_eq!(asks_for_the_page(head.as_bytes()), taken, "{head:?}");
         }
+    }
+
+    #[test]
+    fn who_waits_for_the_stores_hears_once_and_a_late_end_opens_nothing() {
+        let heard = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let waiter = || -> Waiter {
+            let heard = heard.clone();
+            Box::new(move |ready| heard.borrow_mut().push(ready))
+        };
+        let end = |state: &mut State, id, in_time| {
+            let waiting = state.end_clearing(id, in_time);
+            let ready = !state.shut;
+            waiting.into_iter().for_each(|waiter| waiter(ready));
+        };
+        let mut state = State::default();
+        let (first, second) = (state.start_clearing(), state.start_clearing());
+        state.waiting.push(waiter());
+        end(&mut state, first, true);
+        assert!(heard.borrow().is_empty(), "one store is not cleared yet");
+        end(&mut state, second, true);
+        assert_eq!(*heard.borrow(), [true]);
+        // Its time runs out after it has ended: nothing.
+        end(&mut state, second, false);
+        assert!(!state.shut);
+
+        let late = state.start_clearing();
+        state.waiting.push(waiter());
+        end(&mut state, late, false);
+        assert_eq!(*heard.borrow(), [true, false]);
+        end(&mut state, late, true);
+        assert!(state.shut, "what WebKit says later does not open it");
+        assert_eq!(heard.borrow().len(), 2);
     }
 
     #[test]

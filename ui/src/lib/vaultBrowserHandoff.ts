@@ -106,8 +106,7 @@ const NOT_WHERE_IT_RUNS = new Set([
   'sandbox_browser_required', 'sandbox_entry_unavailable', 'sandbox_browser_unavailable',
 ]);
 const notWhereItRuns = (code: string): boolean =>
-  NOT_WHERE_IT_RUNS.has(code) || (code === 'sandbox_ready_timeout' && desktopVaultPages() !== null)
-  || code.startsWith('invalid_') || code.startsWith('context_')
+  NOT_WHERE_IT_RUNS.has(code) || code.startsWith('invalid_') || code.startsWith('context_')
   || code.startsWith('policy_context_') || code.startsWith('standard_upgrade_context_')
   || code.startsWith('upgrade_') || code.startsWith('rotation_') || code.endsWith('_invalid');
 

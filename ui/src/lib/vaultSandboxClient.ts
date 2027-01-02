@@ -1194,7 +1194,10 @@ export class VaultSandboxClient {
       };
       const timer = window.setTimeout(() => {
         cleanup();
-        reject(new VaultSandboxError('sandbox_ready_timeout', 'Sandbox did not become ready', true));
+        // An app that serves the sandbox itself needs no connection for it: the app did not show it.
+        reject(desktopVaultPages()
+          ? new VaultSandboxError('sandbox_app_unavailable', 'The app did not show the sandbox')
+          : new VaultSandboxError('sandbox_ready_timeout', 'Sandbox did not become ready', true));
       }, DEFAULT_TIMEOUT_MS);
       this.cancelReady = () => {
         cleanup();

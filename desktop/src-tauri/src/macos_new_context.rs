@@ -128,7 +128,14 @@ unsafe extern "C-unwind" fn decide_policy(
         return;
     }
     if crate::macos_vault_window::allows_sandbox_frame(webview, url.as_ref(), target_main_frame, should_download) {
-        handler.call((WKNavigationActionPolicy::Allow,));
+        let handler = handler.copy();
+        crate::vault_page::when_ready(move |ready| {
+            handler.call((if ready {
+                WKNavigationActionPolicy::Allow
+            } else {
+                WKNavigationActionPolicy::Cancel
+            },));
+        });
         return;
     }
     if let Some(url) = url

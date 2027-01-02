@@ -321,7 +321,7 @@ pub(crate) fn allows_sandbox_frame(
             .openers
             .iter()
             .any(|opener| opener.key == key && opener.webview.load().is_some_and(|live| std::ptr::eq(&*live, webview)));
-        opener && crate::vault_page::ready() && frame_may_load(&policy.origin, url, main_frame, download)
+        opener && frame_may_load(&policy.origin, url, main_frame, download)
     })
 }
 
@@ -1276,11 +1276,22 @@ define_class!(
                     committed,
                 )
             });
-            handler.call((if allowed {
-                WKNavigationActionPolicy::Allow
-            } else {
-                WKNavigationActionPolicy::Cancel
-            },));
+            if !allowed {
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
+            let (handler, id) = (handler.copy(), self.ivars().id);
+            crate::vault_page::when_ready(move |ready| {
+                handler.call((if ready {
+                    WKNavigationActionPolicy::Allow
+                } else {
+                    WKNavigationActionPolicy::Cancel
+                },));
+                if !ready {
+                    // It has nothing to show, now or later.
+                    close(id, false, Destroy::AfterThisTurn);
+                }
+            });
         }
 
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
@@ -1721,7 +1732,7 @@ unsafe extern "C-unwind" fn create_web_view(
         match classify(url.as_ref(), &policy.origin) {
             Request::Other => None,
             Request::Sandbox | Request::Reserve => Some(
-                (crate::vault_page::ready()
+                (!crate::vault_page::shut()
                     && admits(opener.webview.load().is_some() && in_place, state.children.len()))
                 .then(|| (policy, opener.app.clone())),
             ),
