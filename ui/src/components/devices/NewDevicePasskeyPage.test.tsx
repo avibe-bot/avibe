@@ -51,6 +51,21 @@ it('asks the browser for his passkey where he stands, and goes on through the or
   expect(sent()).toEqual({ answer: { rawId: 'AQI', type: 'public-key', response: { clientDataJSON: 'Aw', authenticatorData: 'BA', signature: 'BQ' } } });
 });
 
+it('goes through the sign-in once, though it hears a moment later that he is in', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  render(<NewDeviceWaitPage />);
+  await screen.findByText('在这台设备上验证');
+  await waitFor(() => expect(asks()).toBe(1));
+  fireEvent.click(press());
+  await waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+  const heard = fetched.mock.calls.filter(([path]) => path === '/auth/new-device/wait').length;
+  home.state = 'in';
+  await act(() => vi.advanceTimersByTimeAsync(4_000));
+  expect(fetched.mock.calls.filter(([path]) => path === '/auth/new-device/wait').length).toBe(heard + 1);
+  // The page is still there, and the sign-in that is under way is not begun anew.
+  expect(replace).toHaveBeenCalledTimes(1);
+});
+
 it.each([['again', '验证没有通过，请再试一次。'], ['late', '没有完成，请再试一次。'], ['broken off', '没有完成，请再试一次。']])('says it, and has a new question for the next press (%s)', async (what, words) => {
   if (what === 'broken off') get.mockRejectedValueOnce(new DOMException('', 'NotAllowedError')); else home.says = what;
   render(<NewDeviceWaitPage />);

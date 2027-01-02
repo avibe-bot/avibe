@@ -16,6 +16,7 @@ const ASK_MS = 3_000;
 /** Nobody answers a page left open all day every three seconds. */
 const ASK_LATER_MS = 15_000;
 const SOON = 100;
+const ON_ITS_WAY_MS = 10_000;
 
 const send = (path: string, body: object) => withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
   const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
@@ -41,7 +42,11 @@ export function NewDeviceWaitPage() {
   const [full] = useState(() => new URLSearchParams(window.location.search).has('full'));
   const unnamed = t('devices.kindName.other');
 
+  /** When he was last sent through the sign-in. This page still stands for seconds then and hears once more that he is in. */
+  const went = useRef(0);
   const signIn = useCallback(() => {
+    if (Date.now() - went.current < ON_ITS_WAY_MS) return;
+    went.current = Date.now();
     const next = new URLSearchParams(window.location.search).get('next') ?? '/';
     window.location.replace(`/auth/login?${new URLSearchParams({ next }).toString()}`);
   }, []);
