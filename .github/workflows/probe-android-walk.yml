@@ -1,0 +1,365 @@
+name: Probe Android walk 0.1.3
+
+# Runs only on this throwaway probe branch, never merged.
+on:
+  push:
+    branches: [probe/android-walk-0.1.3-sesx7sv9v367x]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  ANDROID_BUILD_TOOLS: '35.0.0'
+  NEW_VERSION: '0.1.3'
+  NEW_CODE: '4'
+  # Commit the new App and the served Workbench are built from. Head of the version PR #7702.
+  NEW_SHA: 'd8a97acf1151be857491ef5d9f08d39ce29b00d3'
+  # Empty: rehearsal, both Apps built from source with one throwaway key. Else the signed file of that run over the public ones.
+  RELEASE_RUN_ID: ''
+  SIGNED_NEW_SHA256: ''
+
+jobs:
+  upgrade-walk:
+    name: Emulator upgrade walk (${{ matrix.leg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: from-0.1.2, apis: '35', compat: '', old: '0.1.2', code: '3', old_sha: '9658b53238eec69e34addeb147080e687f301948', old_file: '53955dbf28de3c15b7c3b7ba0e3afdc28786f586297a46c1e8ebfae25968f010' }
+          - { leg: from-0.1.2-compat, apis: '34', compat: '1', old: '0.1.2', code: '3', old_sha: '9658b53238eec69e34addeb147080e687f301948', old_file: '53955dbf28de3c15b7c3b7ba0e3afdc28786f586297a46c1e8ebfae25968f010' }
+          - { leg: from-0.1.1, apis: '35', compat: '', old: '0.1.1', code: '2', old_sha: '75181bae2b33df130af7a2d1da026f5292df15b4', old_file: 'ab37c75f42f41cef7167a0cbc250e15ca7863fba58cd3ec7b1466f70c70727b6' }
+    env:
+      OLD_VERSION: ${{ matrix.old }}
+      OLD_CODE: ${{ matrix.code }}
+      OLD_SHA: ${{ matrix.old_sha }}
+      PUBLIC_OLD_SHA256: ${{ matrix.old_file }}
+    timeout-minutes: 75
+    steps:
+      - name: Check KVM and disk
+        run: |
+          ls -la /dev/kvm
+          sudo chmod 666 /dev/kvm
+          df -h /
+          echo "ANDROID_USER_HOME=$RUNNER_TEMP/android-home" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/android-home/avd" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install Android SDK, build tools, and emulator
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" \
+            "build-tools;$ANDROID_BUILD_TOOLS" \
+            "platform-tools" \
+            "emulator"
+          mkdir -p "$ANDROID_AVD_HOME"
+
+      - name: Build the Workbench the made-up instance serves
+        run: |
+          set -euo pipefail
+          new_src="$RUNNER_TEMP/new-src"
+          git fetch --no-tags origin "$NEW_SHA"
+          git worktree add --detach "$new_src" "$NEW_SHA"
+          echo "NEW_SRC=$new_src" >> "$GITHUB_ENV"
+          npm ci --prefix "$new_src/ui"
+          npm --prefix "$new_src/ui" run build
+
+      - name: Fetch and verify the public 0.1.0 file and the signed 0.1.1 file (never re-signed)
+        if: env.RELEASE_RUN_ID != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          apks="$RUNNER_TEMP/android-upgrade-build/apks"
+          mkdir -p "$apks"
+          gh release download "android-v$OLD_VERSION-$OLD_CODE" --repo avibe-bot/avibe \
+            --pattern "Avibe_$OLD_VERSION-${OLD_CODE}_android.apk" --output "$apks/old-signed.apk"
+          if [ -n "$RELEASE_RUN_ID" ]; then
+            # The file android-release.yml signed from NEW_SHA, before it is published (publish=false).
+            gh run view "$RELEASE_RUN_ID" --repo avibe-bot/avibe \
+              --json workflowName,displayTitle,event,headBranch,conclusion,url
+            gh run download "$RELEASE_RUN_ID" --repo avibe-bot/avibe \
+              --name "avibe-android-release-$NEW_SHA" --dir "$apks/signed"
+            mv "$apks/signed/avibe-android-release.apk" "$apks/new-signed.apk"
+          fi
+          python3 probe-android-upgrade/verify_public.py "$apks"
+
+      - name: Build OLD (9412ad5ec1) and NEW (0.1.1) release APKs and sign both with one throwaway key
+        if: env.RELEASE_RUN_ID == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          work="$RUNNER_TEMP/android-upgrade-build"
+          mkdir -p "$work/apks"
+
+          # 1. Build NEW release APK from NEW_SHA
+          (cd "$NEW_SRC" && ./android/gradlew --project-dir android --no-daemon :app:assembleRelease)
+          new_unsigned="$work/apks/new-unsigned.apk"
+          cp "$NEW_SRC/android/app/build/outputs/apk/release/app-release-unsigned.apk" "$new_unsigned"
+          "$tools/aapt" dump badging "$new_unsigned" | head -n 1
+
+          # 2. Build OLD release APK from commit 9412ad5ec1 in a clean git worktree
+          git worktree add --detach "$work/old-src" "$OLD_SHA"
+          (
+            cd "$work/old-src"
+            npm ci --prefix ui
+            ./android/gradlew --project-dir android --no-daemon :app:assembleRelease
+          )
+          old_unsigned="$work/apks/old-unsigned.apk"
+          cp "$work/old-src/android/app/build/outputs/apk/release/app-release-unsigned.apk" "$old_unsigned"
+          "$tools/aapt" dump badging "$old_unsigned" | head -n 1
+          git worktree remove --force "$work/old-src"
+
+          # 3. Generate one throw-away release keystore and sign BOTH APKs identically
+          ks="$work/throwaway.jks"
+          keytool -genkeypair -v -keystore "$ks" -storetype PKCS12 \
+            -alias throwaway -keyalg RSA -keysize 2048 -validity 30 \
+            -storepass throwaway123 -keypass throwaway123 \
+            -dname "CN=Avibe Throwaway Test, O=Avibe Test"
+
+          for kind in old new; do
+            "$tools/zipalign" -P 16 -f 4 "$work/apks/${kind}-unsigned.apk" "$work/apks/${kind}-aligned.apk"
+            "$tools/apksigner" sign \
+              --ks "$ks" --ks-key-alias throwaway \
+              --ks-pass pass:throwaway123 --key-pass pass:throwaway123 \
+              --out "$work/apks/${kind}-signed.apk" "$work/apks/${kind}-aligned.apk"
+            "$tools/apksigner" verify --verbose --print-certs "$work/apks/${kind}-signed.apk" | grep -E "Verifies|Verified using v2|Number of signers|Signer #1 certificate SHA-256"
+          done
+          rm -f "$ks"
+
+      - name: Generate ephemeral CA and server certificate for made-up avibe.bot hosts
+        run: |
+          set -euo pipefail
+          tls="$RUNNER_TEMP/tls"
+          mkdir -p "$tls"
+          cat > "$tls/ca.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_ca
+          prompt = no
+          [dn]
+          CN = Avibe Upgrade Test CA
+          [v3_ca]
+          basicConstraints = critical, CA:TRUE
+          keyUsage = critical, keyCertSign, cRLSign
+          subjectKeyIdentifier = hash
+          EOF
+          openssl req -x509 -newkey rsa:2048 -nodes -days 7 \
+            -keyout "$tls/ca.key" -out "$tls/ca.pem" -config "$tls/ca.cnf"
+
+          ca_hash=$(openssl x509 -inform PEM -subject_hash_old -in "$tls/ca.pem" | head -n 1)
+          openssl x509 -in "$tls/ca.pem" -out "$tls/${ca_hash}.0"
+          openssl x509 -in "$tls/ca.pem" -text -fingerprint -noout >> "$tls/${ca_hash}.0"
+          echo "CA_HASH=$ca_hash" >> "$GITHUB_ENV"
+
+          cat > "$tls/leaf.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = avibe.bot
+          [v3_req]
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          subjectAltName = DNS:avibe.bot, DNS:auth.avibe.bot, DNS:workstation.avibe.bot, DNS:shared.avibe.bot
+          EOF
+          openssl req -newkey rsa:2048 -nodes -keyout "$tls/leaf.key" -out "$tls/leaf.csr" -config "$tls/leaf.cnf"
+          openssl x509 -req -in "$tls/leaf.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" -CAcreateserial \
+            -out "$tls/leaf.crt" -days 7 -extensions v3_req -extfile "$tls/leaf.cnf"
+
+      - name: Start local DNS, HTTPS fixture, boot emulator, inject system CA, and run upgrade walk
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          tls="$RUNNER_TEMP/tls"
+          work="$RUNNER_TEMP/android-upgrade-build"
+          artifacts="$RUNNER_TEMP/walk-artifacts"
+          mkdir -p "$artifacts"
+
+          # Start DNS responder on 127.0.0.2:53 (resolving *.avibe.bot -> 127.0.0.1 inside emulator)
+          # and HTTPS fixture on 127.0.0.1:18443 (forwarded via adb reverse tcp:443 tcp:18443).
+          sudo python3 probe-android-upgrade/dns_server.py 127.0.0.2 53 127.0.0.1 > "$artifacts/dns.log" 2>&1 &
+          DNS_PID=$!
+          TLS_CERT_PATH="$tls/leaf.crt" TLS_KEY_PATH="$tls/leaf.key" UI_DIST_DIR="$NEW_SRC/ui/dist" HTTPS_PORT=18443 \
+            node probe-android-upgrade/https_fixture.mjs > "$artifacts/https.log" 2>&1 &
+          HTTPS_PID=$!
+          sleep 2
+          curl -fsS --cacert "$tls/ca.pem" --resolve avibe.bot:18443:127.0.0.1 https://avibe.bot:18443/api/config/auth
+          echo ""
+
+          # Select the highest KVM-accelerated google_apis;x86_64 image that includes arm64-v8a translation
+          # so the unmodified ARM-only release APK (0.1.1-2) installs and runs cleanly.
+          EMU_PID=""
+          cleanup() {
+            timeout 5 adb logcat -d > "$artifacts/logcat.txt" 2>/dev/null || true
+            if [ -n "$EMU_PID" ]; then kill "$EMU_PID" 2>/dev/null || true; fi
+            sudo kill "$DNS_PID" 2>/dev/null || true
+            kill "$HTTPS_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          chosen_api=""
+          for api in ${{ matrix.apis }}; do
+            pkg="system-images;android-${api};google_apis;x86_64"
+            avd="avibe_upgrade_api${api}"
+            echo "=== Trying $pkg ==="
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$pkg"
+            echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+              --force --name "$avd" --package "$pkg" --device pixel_6
+            emulator -avd "$avd" \
+              -dns-server 127.0.0.2 \
+              -memory 4096 \
+              -no-window -no-audio -no-boot-anim -no-snapshot \
+              -gpu swiftshader_indirect \
+              > "$artifacts/emulator-api${api}.log" 2>&1 &
+            EMU_PID=$!
+
+            online=0
+            for i in $(seq 1 90); do
+              if ! kill -0 "$EMU_PID" 2>/dev/null; then
+                echo "Emulator api${api} exited early"
+                cat "$artifacts/emulator-api${api}.log"
+                break
+              fi
+              if adb get-state 2>/dev/null | grep -q "^device$"; then
+                online=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$online" -ne 1 ]; then
+              kill "$EMU_PID" 2>/dev/null || true; wait "$EMU_PID" 2>/dev/null || true; EMU_PID=""
+              continue
+            fi
+            for i in $(seq 1 120); do
+              boot=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+              if [ "$boot" = "1" ]; then break; fi
+              sleep 2
+            done
+            abilist=$(adb shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')
+            wv=$(adb shell dumpsys webviewupdate 2>/dev/null | grep -E 'Current WebView package' || true)
+            echo "API $api -> ABI list: $abilist | WebView: $wv"
+            if echo "$abilist" | grep -qE "arm64-v8a|armeabi-v7a"; then
+              chosen_api="$api"
+              break
+            fi
+            echo "API $api lacks arm64-v8a translation ($abilist); stopping and trying next candidate..."
+            adb emu kill 2>/dev/null || true
+            kill "$EMU_PID" 2>/dev/null || true; wait "$EMU_PID" 2>/dev/null || true; EMU_PID=""
+            sleep 2
+          done
+          if [ -z "$chosen_api" ]; then
+            echo "::error::No google_apis;x86_64 image had arm64-v8a translation!"
+            exit 1
+          fi
+          echo "Using API $chosen_api with arm64-v8a translation"
+          adb shell input keyevent 82 || true
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          # A slow launcher must not cover the App with "isn't responding". walk.py reads the App's own
+          # crashes and ANRs from the log instead, so this cannot hide one of ours.
+          adb shell settings put global hide_error_dialogs 1
+          adb logcat -G 16M
+
+          # Root & inject ephemeral CA into /system/etc/security/cacerts AND /apex/com.android.conscrypt/cacerts (API 34/35)
+          # The emulator can drop its adb connection for a moment right after boot.
+          rooted=""
+          for i in $(seq 1 10); do
+            timeout 30 adb wait-for-device || true
+            timeout 20 adb root || true
+            sleep 2
+            timeout 30 adb wait-for-device || true
+            if [ "$(timeout 10 adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then rooted=1; break; fi
+            echo "adb root: try $i failed"
+          done
+          [ -n "$rooted" ] || { echo "::error::No root on the emulator"; exit 1; }
+          adb push "$tls/${CA_HASH}.0" "/data/local/tmp/${CA_HASH}.0"
+          adb shell "
+            set -e
+            rm -rf /data/local/tmp/cacerts
+            mkdir -p /data/local/tmp/cacerts
+            if [ -d /apex/com.android.conscrypt/cacerts ]; then
+              cp -a /apex/com.android.conscrypt/cacerts/. /data/local/tmp/cacerts/
+            else
+              cp -a /system/etc/security/cacerts/. /data/local/tmp/cacerts/
+            fi
+            cp /data/local/tmp/${CA_HASH}.0 /data/local/tmp/cacerts/${CA_HASH}.0
+            mount -t tmpfs tmpfs /system/etc/security/cacerts
+            cp -a /data/local/tmp/cacerts/. /system/etc/security/cacerts/
+            chmod 755 /system/etc/security/cacerts
+            chmod 644 /system/etc/security/cacerts/*
+            chcon -R u:object_r:system_file:s0 /system/etc/security/cacerts
+            if [ -d /apex/com.android.conscrypt/cacerts ]; then
+              mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts
+              for pid in 1 \$(pidof zygote64 zygote webview_zygote 2>/dev/null); do
+                nsenter --mount=/proc/\$pid/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true
+              done
+              ls -la /apex/com.android.conscrypt/cacerts/${CA_HASH}.0
+              zpid=\$(pidof zygote64 | awk '{print \$1}')
+              if [ -n \"\$zpid\" ]; then
+                nsenter --mount=/proc/\$zpid/ns/mnt -- ls -la /apex/com.android.conscrypt/cacerts/${CA_HASH}.0
+              fi
+            else
+              ls -la /system/etc/security/cacerts/${CA_HASH}.0
+            fi
+            printf '127.0.0.1 localhost avibe.bot auth.avibe.bot workstation.avibe.bot shared.avibe.bot\n::1 ip6-localhost\n' > /data/local/tmp/hosts
+            chmod 644 /data/local/tmp/hosts
+            chcon u:object_r:system_file:s0 /data/local/tmp/hosts
+            mount --bind /data/local/tmp/hosts /system/etc/hosts
+            for pid in 1 \$(pidof zygote64 zygote webview_zygote 2>/dev/null); do
+              nsenter --mount=/proc/\$pid/ns/mnt -- /bin/mount --bind /data/local/tmp/hosts /system/etc/hosts 2>/dev/null || true
+            done
+          "
+
+          # Forward emulator 127.0.0.1:443 -> host 127.0.0.1:18443 (adbd runs as root)
+          adb reverse tcp:443 tcp:18443
+          adb reverse --list
+
+          # Verify host resolution from emulator (must resolve to 127.0.0.1 immediately)
+          adb shell "cat /system/etc/hosts; ping -c 1 avibe.bot"
+
+          # Run the interactive upgrade walk
+          new_apk="$work/apks/new-signed.apk"
+          [ -f "$new_apk" ] || new_apk=""
+          WALK_ARTIFACTS="$artifacts" WALK_COMPAT="${{ matrix.compat }}" \
+          OLD_APK="$work/apks/old-signed.apk" \
+          NEW_APK="$new_apk" \
+          CA_CERT_PATH="$tls/ca.pem" \
+          HTTPS_PORT="18443" \
+            python3 -u probe-android-upgrade/walk.py
+          python3 -m pip install --quiet --break-system-packages pillow
+          WALK_ARTIFACTS="$artifacts" WALK_COMPAT="${{ matrix.compat }}" OLD_APK="$work/apks/old-signed.apk" NEW_APK="$new_apk" \
+          CA_CERT_PATH="$tls/ca.pem" HTTPS_PORT="18443" python3 -u probe-android-upgrade/extras.py
+
+      - name: Upload walk evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-upgrade-walk-evidence-${{ matrix.leg }}
+          path: ${{ runner.temp }}/walk-artifacts
+          retention-days: 7
