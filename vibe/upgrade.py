@@ -362,6 +362,7 @@ def execute_upgrade_plan(
         mark_install_generation(plan.activation.candidate_launcher, os.getpid())
     if plan.release_spec_index is None:
         return run(plan.command, env=plan.env, **run_kwargs)
+    from vibe import __version__
     from vibe.release_dependencies import prepare_release
 
     # Resolve and inspect the target, never constrain a new version with this
@@ -369,7 +370,7 @@ def execute_upgrade_plan(
     with tempfile.TemporaryDirectory(prefix="avibe-release-") as scratch:
         command = list(plan.command)
         requested = command[plan.release_spec_index]
-        spec, constraints = prepare_release(requested, Path(scratch))
+        spec, constraints = prepare_release(requested, Path(scratch), __version__)
         command[plan.release_spec_index] = spec
         if constraints is not None:
             if plan.method == "pip":
@@ -1973,7 +1974,7 @@ def _read_release_index(raw: bytes) -> object:
         try:
             write_atomic(path, json.dumps({"age": age}))
         except OSError as exc:
-            logger.debug("Could not remember the release list: %s", exc)
+            logger.warning("Could not remember the release list, so an older one would be accepted: %s", exc)
     return index
 
 

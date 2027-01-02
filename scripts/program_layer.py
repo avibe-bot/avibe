@@ -535,9 +535,9 @@ def signer(avault: str, bundle: Mapping[str, Any]):
 # ----- the index --------------------------------------------------------------
 
 
-def fetch_public(name: str, *, limit: int = 64 * 1024) -> bytes | None:
+def fetch_public(name: str, *, limit: int = 64 * 1024, base: str = BASE_URL) -> bytes | None:
     request = urllib.request.Request(
-        f"{BASE_URL}/{name}?t={time.time_ns()}", headers={"User-Agent": "avibe-program-layer-publisher", "Cache-Control": "no-cache"}
+        f"{base}/{name}?t={time.time_ns()}", headers={"User-Agent": "avibe-program-layer-publisher", "Cache-Control": "no-cache"}
     )
     for delay in (1, 3, 0):
         try:
@@ -557,6 +557,16 @@ def fetch_public(name: str, *, limit: int = 64 * 1024) -> bytes | None:
     raise LayerError(f"{name} cannot be read ({problem})")
 
 
+def claimed(raw: bytes) -> list[str]:
+    """The withdrawals a document names, whoever signed it."""
+
+    try:
+        names = json.loads(base64.b64decode(json.loads(raw)["payload"]))["withdrawn"]
+        return [name for name in names if isinstance(name, str)]
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
 def current_index(keys: dict[str, str], raw: bytes | None) -> dict[str, Any]:
     """The newest index with its layer's place.
 
@@ -574,11 +584,7 @@ def current_index(keys: dict[str, str], raw: bytes | None) -> dict[str, Any]:
         value = _opened("index", raw, keys)
     except LayerError as exc:
         print(f"::warning title=Index not accepted::{exc}")
-        try:
-            names = json.loads(base64.b64decode(json.loads(raw)["payload"]))["withdrawn"]
-            return {**begin, "withdrawn": [name for name in names if isinstance(name, str) and _NAME_RE.fullmatch(name)]}
-        except (KeyError, TypeError, ValueError):
-            return begin
+        return {**begin, "withdrawn": [name for name in claimed(raw) if _NAME_RE.fullmatch(name)]}
     return {**value, "place": value.get("place", 0)}
 
 
@@ -626,24 +632,25 @@ def may_replace(new: Mapping[str, Any], stored: Mapping[str, Any]) -> None:
 
 
 class Mirror:
-    """The bucket's `program/` objects, through its S3 API."""
+    """The bucket's objects under one prefix, through its S3 API."""
 
-    def __init__(self, bucket: str, endpoint: str) -> None:
+    def __init__(self, bucket: str, endpoint: str, prefix: str = PREFIX) -> None:
         self._end = ["--bucket", bucket, "--endpoint-url", endpoint]
+        self._prefix = prefix
 
     def _call(self, *arguments: str) -> subprocess.CompletedProcess:
         return subprocess.run(["aws", "s3api", *arguments, *self._end], capture_output=True, timeout=300)
 
     def read(self, name: str) -> tuple[bytes, str] | None:
-        listing = self._call("list-objects-v2", "--prefix", PREFIX + name, "--output", "json")
+        listing = self._call("list-objects-v2", "--prefix", self._prefix + name, "--output", "json")
         if listing.returncode:
             raise LayerError("the mirror could not be listed")
         contents = (json.loads(listing.stdout) if listing.stdout.strip() else {}).get("Contents") or []
-        if not any(item.get("Key") == PREFIX + name for item in contents):
+        if not any(item.get("Key") == self._prefix + name for item in contents):
             return None
         with tempfile.TemporaryDirectory(prefix="avibe-layer-") as temporary:
             path = Path(temporary) / "object"
-            fetched = self._call("get-object", "--key", PREFIX + name, "--output", "json", str(path))
+            fetched = self._call("get-object", "--key", self._prefix + name, "--output", "json", str(path))
             if fetched.returncode:
                 raise LayerError(f"{name} could not be read from the mirror")
             return path.read_bytes(), json.loads(fetched.stdout)["ETag"]
@@ -654,7 +661,7 @@ class Mirror:
             path = Path(temporary) / "object"
             path.write_bytes(body)
             written = self._call(
-                "put-object", "--key", PREFIX + name, "--body", str(path), "--content-type", content_type,
+                "put-object", "--key", self._prefix + name, "--body", str(path), "--content-type", content_type,
                 "--cache-control", cache, "--metadata", f"sha256={hashlib.sha256(body).hexdigest()}", *condition,
             )
         if written.returncode:

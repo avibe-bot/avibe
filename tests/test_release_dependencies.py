@@ -246,27 +246,22 @@ def test_only_the_running_pip_is_stopped_before_install(tmp_path):
         assert execute_upgrade_plan(candidate, run=install).returncode == 0
 
 
-def test_artifact_cdn_failure_retries_same_version_not_latest(monkeypatch, tmp_path):
+def test_artifact_cdn_failure_takes_the_same_file_from_our_mirror(monkeypatch, tmp_path):
     data = wheel(tmp_path).read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
     primary = "https://files.pythonhosted.org/avibe_os-3.2.6-py3-none-any.whl"
-    monkeypatch.setattr(release, "_official_wheel", lambda version: (primary, digest))
-    seen = []
-
-    def mirror(version):
-        seen.append(version)
-        return "https://dl.avibe.bot/releases/v3.2.6/avibe_os-3.2.6-py3-none-any.whl", digest
+    monkeypatch.setattr(release, "_official_wheel", lambda *_: (primary, hashlib.sha256(data).hexdigest()))
+    asked = []
 
     def get(url, limit):
+        asked.append(url)
         if url == primary:
             raise OSError("blocked CDN")
         return data
 
-    monkeypatch.setattr(release, "_mirror_wheel", mirror)
     monkeypatch.setattr(release, "_get", get)
     _, constraints = release.prepare_release("avibe-os", tmp_path / "out")
     assert constraints.read_text() == PINS
-    assert seen == ["3.2.6"]
+    assert asked == [primary, "https://dl.avibe.bot/releases/v3.2.6/avibe_os-3.2.6-py3-none-any.whl"]
 
 
 def release_list(digest, tag="v3.2.6"):
@@ -317,7 +312,7 @@ def test_the_resolver_trusts_the_root_keys_the_app_carries():
     assert release.ROOTS == {root["key_id"]: root["public_key"] for root in roots}
 
 
-def test_the_mirror_cannot_replace_the_digest_pypi_gave(monkeypatch, tmp_path, signed):
+def test_the_mirror_cannot_replace_the_digest_pypi_gave(monkeypatch, tmp_path):
     ours, other = wheel(tmp_path).read_bytes(), wheel(tmp_path, headers="Summary: other\n").read_bytes()
     primary = "https://files.pythonhosted.org/avibe_os-3.2.6-py3-none-any.whl"
     metadata = {"urls": [{"filename": "avibe_os-3.2.6-py3-none-any.whl", "url": primary, "digests": {"sha256": hashlib.sha256(ours).hexdigest()}}]}
@@ -326,10 +321,7 @@ def test_the_mirror_cannot_replace_the_digest_pypi_gave(monkeypatch, tmp_path, s
     def get(url, limit):
         if url == primary:
             raise OSError("blocked CDN")
-        if "pypi.org" in url:
-            return json.dumps(metadata).encode()
-        # Even a list with a true signature does not overrule PyPI's digest.
-        return signed(release_list(hashlib.sha256(served["wheel"]).hexdigest())) if url == release.RELEASE_LIST else served["wheel"]
+        return json.dumps(metadata).encode() if "pypi.org" in url else served["wheel"]
 
     monkeypatch.setattr(release, "_get", get)
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
@@ -338,13 +330,42 @@ def test_the_mirror_cannot_replace_the_digest_pypi_gave(monkeypatch, tmp_path, s
     assert Path(release.prepare_release("avibe-os==3.2.6", tmp_path / "out")[0]).read_bytes() == ours
 
 
-def test_a_first_install_takes_no_release_older_than_its_installer(monkeypatch, signed):
-    monkeypatch.setattr(release, "_get", lambda *_: signed(release_list("a" * 64)))
-    assert release._mirror_wheel(None)[1] == "a" * 64
-    monkeypatch.setattr(release, "OLDEST_FIRST_INSTALL", "3.3.0")
-    with pytest.raises(ValueError, match="as new as this installer"):
-        release._mirror_wheel(None)
-    assert release._mirror_wheel("3.2.6")[1] == "a" * 64  # A version somebody names is taken.
+@pytest.mark.parametrize(
+    ("newest", "floor", "running", "taken"),
+    [
+        ("3.3.0", "3.3.0", "", True),
+        ("3.2.9", "3.3.0", "", False),  # A first install, led to a release older than its installer.
+        ("3.3.0", "3.3.0", "3.4.0", False),  # An upgrade, led back by an old list with a true signature.
+        ("3.4.1", "3.3.0", "3.4.0", True),
+        ("3.4.0", "3.3.0", "3.4.0rc2", True),
+        ("3.3.0", "3.3.0", "3.4.0rc2", False),
+        ("3.3.0", "3.3.0", "0.0.0.dev0", True),  # A source build knows no version of its own.
+        ("3.3.0", "3.3.0", "3.4.1.dev12+g0123456", True),
+    ],
+)
+def test_without_pypi_nobody_is_led_back_to_an_older_release(monkeypatch, signed, newest, floor, running, taken):
+    def get(url, limit):
+        if "pypi.org" in url:
+            raise OSError("unreachable")
+        return signed(release_list("a" * 64, f"v{newest}"))
+
+    monkeypatch.setattr(release, "_get", get)
+    monkeypatch.setattr(release, "OLDEST_FIRST_INSTALL", floor)
+    if taken:
+        assert release._official_wheel(None, running)[1] == "a" * 64
+    else:
+        with pytest.raises(ValueError, match="no release as new as"):
+            release._official_wheel(None, running)
+    assert release._official_wheel(newest, running)[1] == "a" * 64  # A version somebody names is taken.
+
+
+def test_an_upgrade_tells_the_resolver_which_version_runs(monkeypatch, tmp_path):
+    asked = []
+    monkeypatch.setattr("vibe.__version__", "3.4.0")
+    monkeypatch.setattr(release, "prepare_release", lambda spec, _to, running: asked.append((spec, running)) or (spec, None))
+    plan = UpgradePlan(["uv", "tool", "install", "avibe-os"], {}, "uv", release_spec_index=3)
+    execute_upgrade_plan(plan, run=lambda command, **_kwargs: subprocess.CompletedProcess(command, 0))
+    assert asked == [("avibe-os", "3.4.0")]
 
 
 def test_missing_constraints_does_not_invoke_installer(tmp_path):

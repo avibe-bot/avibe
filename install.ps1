@@ -676,8 +676,9 @@ PYPI_METADATA = "https://pypi.org/pypi/avibe-os/{version}json"
 #: The release list the layer key signed. index/releases.json beside it lists the
 #: same without a signature, for Avibes that read no other; nothing here trusts it.
 RELEASE_LIST = "https://dl.avibe.bot/index/releases.signed.json"
-#: The lowest release a first install takes from the signed list when PyPI does not
-#: answer: an old list has a true signature too. Raised with each stable (docs/release.md).
+#: Without a version named and with PyPI silent, the signed list's newest release is
+#: taken, and none below this one or the running one: an old list has a true
+#: signature too. Raised with each stable (docs/release.md).
 OLDEST_FIRST_INSTALL = "3.3.0"
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 8 * 1024 * 1024
@@ -868,7 +869,7 @@ def _public_version(value: str) -> tuple[str, tuple[int, ...], bool] | None:
     return canonical, key, phase is None
 
 
-def _official_wheel(version: str | None) -> tuple[str, str]:
+def _official_wheel(version: str | None, running: str = "") -> tuple[str, str]:
     """PyPI first; the signed release list on our mirror is an independent route."""
     try:
         metadata = json.loads(_get(PYPI_METADATA.format(version=f"{version}/" if version else ""), MAX_METADATA_BYTES))
@@ -877,10 +878,10 @@ def _official_wheel(version: str | None) -> tuple[str, str]:
             raise ValueError("Expected one non-yanked universal Avibe wheel")
         return wheels[0]["url"], wheels[0]["digests"]["sha256"]
     except (OSError, ValueError, KeyError, TypeError):
-        return _mirror_wheel(version)
+        return _mirror_wheel(version, running)
 
 
-def _mirror_wheel(version: str | None) -> tuple[str, str]:
+def _mirror_wheel(version: str | None, running: str = "") -> tuple[str, str]:
     metadata = signed_releases(_get(RELEASE_LIST, MAX_METADATA_BYTES))
     candidates = []
     for release in metadata.get("releases", []):
@@ -906,13 +907,16 @@ def _mirror_wheel(version: str | None) -> tuple[str, str]:
     if not candidates:
         raise ValueError("No matching official Avibe release wheel")
     key, url, digest = max(candidates)
-    if version is None and key < _public_version(OLDEST_FIRST_INSTALL)[1]:
-        raise ValueError("The release list names no release as new as this installer")
+    oldest = [known[1] for known in map(_public_version, (OLDEST_FIRST_INSTALL, running)) if known]
+    if version is None and key < max(oldest):
+        raise ValueError("The release list names no release as new as this Avibe or its installer")
     return url, digest
 
 
-def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
+def prepare_release(spec: str, destination: Path, running: str = "") -> tuple[str, Path | None]:
     """Return a local wheel and its constraints, with explicit legacy compatibility.
+
+    ``running`` is the version an upgrade starts from; the mirror never leads below it.
 
     Only old published versions (<=3.2.5) may omit constraints. Source/editable
     installs are developer-owned and retain their existing package-manager path.
@@ -925,7 +929,7 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
     parsed = urllib.parse.urlsplit(spec)
     local = Path(spec).expanduser()
     if match:
-        url, digest = _official_wheel(match[1])
+        url, digest = _official_wheel(match[1], running)
     elif parsed.scheme == "https" and parsed.path.endswith(".whl"):
         url = urllib.parse.urlunsplit(parsed._replace(fragment=""))
         digest = urllib.parse.parse_qs(parsed.fragment).get("sha256", [None])[0]
@@ -942,11 +946,11 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
         except OSError:
             if not match or urllib.parse.urlsplit(url).hostname == "dl.avibe.bot":
                 raise
-            # Metadata can be reachable while the artifact CDN is not. Retry
-            # only the same release, never resolve a different latest version, and
-            # keep the digest PyPI gave: the mirror then only carries the file.
-            selected = Path(urllib.parse.urlsplit(url).path).name.removeprefix("avibe_os-").removesuffix("-py3-none-any.whl")
-            url, _ = _mirror_wheel(selected)
+            # Metadata can be reachable while the artifact CDN is not. Our mirror then
+            # carries the same file, and the digest stays the one PyPI gave.
+            name = Path(urllib.parse.urlsplit(url).path).name
+            selected = name.removeprefix("avibe_os-").removesuffix("-py3-none-any.whl")
+            url = f"https://dl.avibe.bot/releases/v{selected}/{name}"
             data = _get(url, MAX_WHEEL_BYTES)
         if (match or digest is not None) and (
             not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
