@@ -1,0 +1,263 @@
+name: iroh Android binary gate
+run-name: Android API 26 iroh binary qualification (no portmapper, 16 KB aligned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional pinned iroh-android-v<upstream>-<revision> tag (owner approval required)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Validate publication without writing a tag or release"
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/iroh-android-gate.yml
+      - packaging/iroh-android/**
+      - packaging/iroh-apple/license-sources.json
+      - android/licenses/iroh-rust-policy-overlay.json
+      - scripts/cargo_notices.py
+      - tests/test_cargo_notices.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iroh-android-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  IROH_GATE_DIR: packaging/iroh-android
+
+jobs:
+  gate:
+    name: Android API 26 qualified iroh binary gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out Avibe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test ELF checker and publication refusals offline
+        run: python3 -m unittest discover -s packaging/iroh-android -p 'test_release.py'
+
+      - name: Install pinned Rust toolchain and Android targets
+        run: |
+          set -euo pipefail
+          source "$IROH_GATE_DIR/versions.env"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" \
+            aarch64-linux-android \
+            armv7-linux-androideabi \
+            i686-linux-android \
+            x86_64-linux-android
+          rustc +"$RUST_VERSION" --version
+          cargo +"$RUST_VERSION" --version
+
+      - name: Install pinned Android NDK, SDK, emulator image and tcpdump
+        run: |
+          set -euo pipefail
+          source "$IROH_GATE_DIR/versions.env"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sudo chmod 666 /dev/kvm
+          command -v tcpdump >/dev/null 2>&1 || sudo apt-get install -y -q tcpdump
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "platform-tools" \
+            "emulator" \
+            "ndk;$ANDROID_NDK_VERSION" \
+            "$ANDROID_EMULATOR_IMAGE"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Check out pinned iroh-ffi commit
+        run: |
+          set -euo pipefail
+          source "$IROH_GATE_DIR/versions.env"
+          checkout_dir="$RUNNER_TEMP/iroh-ffi"
+          git init -q "$checkout_dir"
+          git -C "$checkout_dir" remote add origin https://github.com/n0-computer/iroh-ffi.git
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git -C "$checkout_dir" fetch --depth=1 origin \
+              "$IROH_FFI_COMMIT" \
+              "refs/tags/$IROH_FFI_TAG:refs/tags/$IROH_FFI_TAG" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
+          git -C "$checkout_dir" checkout --detach "$IROH_FFI_COMMIT"
+          test "$(git -C "$checkout_dir" rev-parse HEAD)" = "$IROH_FFI_COMMIT"
+          test "$(git -C "$checkout_dir" rev-parse "$IROH_FFI_TAG^{commit}")" = "$IROH_FFI_COMMIT"
+          echo "IROH_SOURCE=$checkout_dir" >> "$GITHUB_ENV"
+
+      - name: Download and verify upstream published iroh-android AAR
+        run: |
+          set -euo pipefail
+          source "$IROH_GATE_DIR/versions.env"
+          upstream_aar="$RUNNER_TEMP/iroh-android-upstream.aar"
+          curl --fail --location --retry 3 "$UPSTREAM_AAR_URL" --output "$upstream_aar"
+          echo "$UPSTREAM_AAR_SHA256  $upstream_aar" | sha256sum --check --strict
+          echo "UPSTREAM_AAR=$upstream_aar" >> "$GITHUB_ENV"
+
+      - name: Build qualified Android AAR and verify ELF alignment and API floor
+        run: |
+          set -euo pipefail
+          output_dir="$RUNNER_TEMP/iroh-android-artifacts"
+          bash "$IROH_GATE_DIR/build-iroh-android.sh" "$IROH_SOURCE" "$UPSTREAM_AAR" "$output_dir" \
+            | tee "$RUNNER_TEMP/iroh-android-build.log"
+          echo "IROH_OUTPUT=$output_dir" >> "$GITHUB_ENV"
+
+      - name: Collect redistribution notices for all four Android targets
+        run: |
+          set -euo pipefail
+          python3 "$IROH_GATE_DIR/release.py" support \
+            --source "$IROH_SOURCE" --directory "$IROH_OUTPUT" \
+            --lockfile "$IROH_SOURCE/Cargo.lock" \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target i686-linux-android \
+            --target x86_64-linux-android
+
+      - name: Set up Node for Android mobile UI bundle
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Verify strict Gradle consumption and capture full direct connection on emulator
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          npm ci --prefix ui
+          bash "$IROH_GATE_DIR/test-android-runtime.sh" "$GITHUB_WORKSPACE" "$IROH_OUTPUT"
+
+      - name: Upload qualified Android artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iroh-android-gate-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-*.aar
+            ${{ runner.temp }}/iroh-android-artifacts/iroh-android-*.aar.sha256
+            ${{ runner.temp }}/iroh-android-artifacts/manifest.json
+            ${{ runner.temp }}/iroh-android-artifacts/feature-graph-*.txt
+            ${{ runner.temp }}/iroh-android-artifacts/elf-check.log
+            ${{ runner.temp }}/iroh-android-artifacts/gradle-verification.log
+            ${{ runner.temp }}/iroh-android-artifacts/android-runtime-test.json
+            ${{ runner.temp }}/iroh-android-artifacts/android-runtime-test.log
+            ${{ runner.temp }}/iroh-android-artifacts/control-capture.log
+            ${{ runner.temp }}/iroh-android-artifacts/qualified-capture.log
+
+      - name: Upload redistribution notice support bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iroh-android-support-${{ github.sha }}
+          path: ${{ runner.temp }}/iroh-android-artifacts/iroh-android-support.zip
+          if-no-files-found: error
+
+  manifest:
+    name: Publication manifest (read-only dry run)
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: iroh-android-gate-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: iroh-android-support-${{ github.sha }}
+          path: dist
+      - name: Validate same-run candidate and requested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 "$IROH_GATE_DIR/release.py" prepare --directory dist --tag "$RELEASE_TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iroh-android-release-candidate-${{ github.sha }}
+          path: dist/iroh-android-release.json
+          if-no-files-found: error
+
+  publish:
+    name: Owner-triggered Android iroh asset publication
+    needs: [gate, manifest]
+    if: >-
+      github.repository == 'avibe-bot/avibe' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/master' &&
+      inputs.release_tag != '' && inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    # This is the only write-capable job. Owner approval is a procedure, not an
+    # environment reviewer lock; repository writers can dispatch this workflow.
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: iroh-android-publication
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: iroh-android-gate-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: iroh-android-support-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: iroh-android-release-candidate-${{ github.sha }}
+          path: dist
+      - name: Require exact-SHA master backstop and refuse mismatched or existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 "$IROH_GATE_DIR/release.py" preflight --directory dist --tag "$RELEASE_TAG"
+      - name: Publish only this run's verified artifacts (never latest)
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "Avibe iroh Android binary ${{ inputs.release_tag }}"
+          make_latest: "false"
+          prerelease: false
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          body: |
+            <!-- avibe:update-notification=none -->
+            Qualified iroh Android AAR (no portmapper, 16 KB aligned, API 26), not an Avibe product release.
+            See iroh-android-release.json for the upstream/core versions, NDK/Rust toolchain,
+            emulator runtime proof, provenance, URLs and SHA-256 checksums.
+            Consume iroh-android-support.zip with the AAR for redistribution license/NOTICE texts.
+          files: |
+            dist/iroh-android-*.aar
+            dist/iroh-android-*.aar.sha256
+            dist/iroh-android-support.zip
+            dist/manifest.json
+            dist/iroh-android-release.json
+            dist/elf-check.log
+            dist/gradle-verification.log
+            dist/android-runtime-test.json
+            dist/android-runtime-test.log
+            dist/control-capture.log
+            dist/qualified-capture.log
+            dist/feature-graph-*.txt
