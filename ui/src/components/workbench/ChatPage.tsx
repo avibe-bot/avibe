@@ -161,6 +161,7 @@ import {
   resolveWorkSendOriginSync,
   sameHomeIdentity,
 } from '../../lib/homeIdentity';
+import { getLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
@@ -4137,6 +4138,7 @@ export const ChatPage: React.FC = () => {
           capturedOrigin: readerHomeMark && readerPrincipal
             ? { homeMark: readerHomeMark, principal: readerPrincipal }
             : undefined,
+          fallbackOwnerKey: readerPrincipal ?? getLocalSnapshotPrincipal(),
         };
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
@@ -4144,9 +4146,11 @@ export const ChatPage: React.FC = () => {
         if (!send.allowed) {
           const liveNow = getConfirmedHomeIdentity();
           const readerOrHomeChanged = isDocumentHomeMismatched() || Boolean(
-            send.origin
-            && liveNow
-            && !sameHomeIdentity(send.origin, liveNow),
+            liveNow
+            && (
+              (send.origin && !sameHomeIdentity(send.origin, liveNow))
+              || (readerPrincipal && liveNow.homeMark !== LOCAL_HOME_MARK && liveNow.principal !== readerPrincipal)
+            ),
           );
           if (readerOrHomeChanged) {
             // Preserve Alice's refused message under her own stored v2 recovery
@@ -6013,6 +6017,7 @@ export const ChatPage: React.FC = () => {
             ?? (readerHomeMark && readerPrincipal
               ? { homeMark: readerHomeMark, principal: readerPrincipal }
               : undefined),
+          fallbackOwnerKey: readerPrincipal ?? getLocalSnapshotPrincipal(),
         };
         const send = needsHomeRevalidationWait()
           ? await prepareWorkSendOrigin(sendOpts)
