@@ -2236,14 +2236,25 @@ def _oauth_device_id() -> str:
         return brought
     asked = getattr(g, "device_id_asked", None)
     if asked is None or asked[0] != brought:
-        from storage import known_devices
+        from storage import device_guard, known_devices
         from storage.db import get_cached_sqlite_engine
         from storage.importer import ensure_sqlite_state
 
         ensure_sqlite_state()
         with get_cached_sqlite_engine().connect() as conn:
-            asked = g.device_id_asked = (brought, known_devices.counts_on(conn, known_devices.browser_hash(brought), _request_road()))
+            asked = g.device_id_asked = (brought, device_guard.counts_on(conn, known_devices.browser_hash(brought), _request_road()))
     return brought if asked[1] else ""
+
+
+def _handshake_device_id() -> str:
+    """The number to compare with the one a sign-in began with. Nothing is looked up or entered under it: where the
+    store does not answer, it is what was brought, and the entering that follows asks the store again."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        return _oauth_device_id()
+    except (OSError, SQLAlchemyError):
+        return _brought_device_id()
 
 
 def _new_device_id(cloud, number: str | None = None) -> str:
@@ -2325,7 +2336,7 @@ def _oauth_store_record_device_bound(secret: str, record: dict[str, Any] | None)
     cannot present a victim's value.
     """
     expected = (record or {}).get("device_hash")
-    device_id = _oauth_device_id()
+    device_id = _handshake_device_id()
     if not expected or not device_id:
         return False
     return hmac.compare_digest(str(expected), _oauth_device_hash(secret, device_id))
@@ -11171,7 +11182,7 @@ def remote_access_auth_callback():
         return _oauth_callback_error_response("invalid_oauth_state", next_target=next_target)
     # The number this sign-in began with is entered, and no other that came into the browser meanwhile: then it begins once more, by itself.
     # An older version's start may not have said it.
-    if began_with and not hmac.compare_digest(str(began_with), _oauth_device_hash(cloud.signing_secret, _oauth_device_id())) and (
+    if began_with and not hmac.compare_digest(str(began_with), _oauth_device_hash(cloud.signing_secret, _handshake_device_id())) and (
             once_more := _restart_vibe_cloud_login_from_state(config, url_state_token)) is not None:
         return once_more
     try:
@@ -12567,7 +12578,7 @@ def new_device_waits():
     if request.path == '/auth/new-device/leave':
         with get_cached_sqlite_engine().begin() as conn:
             conn.exec_driver_sql('BEGIN IMMEDIATE')
-            device_guard.leave(conn, binding, browser)
+            device_guard.leave(conn, binding, browser, _request_road())
         _tell_devices_waiting()
         return _new_device_link_answer({'state': 'none'})
     with get_cached_sqlite_engine().connect() as conn:
@@ -13169,19 +13180,6 @@ def remote_access_logout():
         else None
     )
     revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
-    if identity is not None:
-        # A session that does not count here for its road alone ends nothing here either: the device it belongs
-        # to keeps its session and its standing. This browser's copy is cleared below, as for anybody.
-        from sqlalchemy.exc import SQLAlchemyError
-        from storage import device_guard
-        from storage.db import get_cached_sqlite_engine
-
-        try:
-            with get_cached_sqlite_engine().connect() as conn:
-                if device_guard.on_another_road(conn, identity["browser_session_id"], _request_road()):
-                    identity = proof = None
-        except (OSError, SQLAlchemyError):
-            identity, proof, revocation_recorded = None, None, False  # Not known whose it is: nothing is ended, and it says so.
     deferred = False
     signed_in = False
     go = None

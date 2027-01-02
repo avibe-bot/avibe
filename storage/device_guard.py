@@ -51,6 +51,13 @@ def owner_of(conn) -> str | None:
         return None
 
 
+def counts_on(conn, browser: str, road: str | None) -> bool:
+    """Whether the number a browser shows is its own on this road. Where an entry with a road of its own carries the
+    number, it is that device's only there: by any other way it says nothing, and whoever shows it is a new device.
+    With the switch off no road is asked for, as in ``holds``."""
+    return not is_on(conn) or set(conn.scalars(select(known.c.road).where(known.c.browser == browser, known.c.road.is_not(None)))) <= {road}
+
+
 def on_another_road(conn, session_id: str, road: str | None) -> bool:
     """Whether this session is one that ``holds`` refuses here for its road alone. Then whoever shows it ends nothing
     with it either: what the device has stays as it is."""
@@ -190,7 +197,7 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
     It waits under a number of its own. What it writes and drops is filed under the number, so one that an entry with
     another road carries is refused here: the sign-in gives such a comer a fresh number before it asks."""
     subject = identity["sub"]
-    if not known_devices.counts_on(conn, browser, road):
+    if not counts_on(conn, browser, road):
         raise LookupError("this number is another device's on this road")
     row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
     if row and row["standing"] == WAITING and row["waits_until"] > now:
@@ -360,8 +367,8 @@ def somebody_answers(conn, binding: str, subject: str, now: int) -> bool:
         sessions.c.cookie_exp > now, sessions.c.expires_at > now).limit(1)) is not None
 
 
-def leave(conn, binding: str, browser: str) -> None:
+def leave(conn, binding: str, browser: str, road: str | None) -> None:
     """The waiting device gives up, also where somebody has just said yes to it and it has not come in."""
     row = of_browser(conn, binding, browser)
-    if row and (row["standing"] in (WAITING, REFUSED) or row["standing"] == KNOWN and row["waits_until"] is not None):
+    if row and counts_on(conn, browser, road) and (row["standing"] in (WAITING, REFUSED) or row["standing"] == KNOWN and row["waits_until"] is not None):
         known_devices.drop(conn, row["key"])

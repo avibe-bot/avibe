@@ -410,9 +410,13 @@ def revoke_browser_session(
     binding: str | None = None,
     subject: str | None = None,
     on_revoked: Callable[[], None] | None = None,
+    road: str | None = None,
 ) -> bool:
-    """Commit the session tombstone first; return whether scoped Health cleanup is deferred."""
-    from storage import device_registry, device_health_registry
+    """Commit the session tombstone first; return whether scoped Health cleanup is deferred.
+
+    ``road``: the transport key by which whoever signs out came, None by any other way. A session that does not count
+    there for its road alone (``device_guard.on_another_road``) ends nothing: its device keeps it."""
+    from storage import device_guard, device_registry, device_health_registry
 
     _ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
@@ -420,6 +424,8 @@ def revoke_browser_session(
     def _write():
         with _begin_immediate_transaction(engine) as conn:
             locked_now = max(now, int(time.time()))
+            if device_guard.on_another_road(conn, session_id, road):
+                return [], False
             pending, revoked = device_registry._revoke_sid_live(
                 conn,
                 session_id,

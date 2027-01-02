@@ -62,12 +62,6 @@ def drop(conn, key: str) -> None:
     conn.execute(known.delete().where(known.c.key == key))
 
 
-def counts_on(conn, browser: str, road: str | None) -> bool:
-    """Whether the number a browser shows is its own on this road. Where an entry with a road of its own carries the
-    number, it is that device's only there: by any other way it says nothing, and whoever shows it is a new device."""
-    return set(conn.scalars(select(known.c.road).where(known.c.browser == browser, known.c.road.is_not(None)))) <= {road}
-
-
 def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
     """The session this browser holds as far as we know. It has room for one: the next sign-in takes it over."""
     return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
@@ -181,6 +175,8 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
     """A device that was signed in before devices were remembered. Nobody is told about it, and it gets no first coming."""
     row = conn.execute(select(sessions).where(sessions.c.session_id == session_id, sessions.c.binding == binding,
                                               sessions.c.subject == subject, sessions.c.expires_at > now)).mappings().first()
+    from storage.device_guard import counts_on
+
     if row is None or recorded(conn, session_id) or not counts_on(conn, browser, road):
         return
     current = {name: row[name] for name in ("session_id", "device_id", "kind", "display_name", "email")}
@@ -215,13 +211,13 @@ def move(conn, *, binding: str, key: str, from_browser: str, to_browser: str, no
     row = conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
     if row is None or row["browser"] != from_browser or not still_known(conn, {**row, "session_id": None}, now):
         return False
-    if row["road"] not in (None, road) or not counts_on(conn, to_browser, road):
+    from storage.device_guard import counts_on, holds, is_on
+
+    if is_on(conn) and row["road"] not in (None, road) or not counts_on(conn, to_browser, road):
         return False
     other = conn.execute(select(known.c.key, known.c.session_id, known.c.road).where(
         known.c.binding == binding, known.c.subject == row["subject"], known.c.browser == to_browser, known.c.key != key)).first()
     if other:
-        from storage.device_guard import holds
-
         # Asked of the entry, not of a request: whether it is signed in where it counts, on its own road.
         if conn.scalar(select(sessions.c.session_id).where(
                 sessions.c.session_id == other.session_id, sessions.c.cookie_exp > now, sessions.c.expires_at > now)) and holds(conn, other.session_id, other.road):
@@ -250,13 +246,16 @@ def continues(conn, session_id: str, now: int) -> list[Mapping[str, Any]] | None
     row = conn.execute(select(known).where(known.c.session_id == session_id)).mappings().first()
     if row is None or row["kind"] != "desktop_app" or not row["recorded"]:
         return None
+    # One with a road of its own is another device as far as this goes: its entry is neither carried on here nor
+    # dropped, and its run is not one of the earlier runs that end.
+    bound = select(known.c.session_id).where(known.c.session_id == sessions.c.session_id, known.c.road.is_not(None))
     runs = conn.execute(select(sessions).where(
         sessions.c.binding == row["binding"], sessions.c.subject == row["subject"], sessions.c.device_id == row["device_id"],
-        sessions.c.kind == "desktop_app", sessions.c.session_id != session_id, sessions.c.expires_at > now)).mappings().all()
+        sessions.c.kind == "desktop_app", sessions.c.session_id != session_id, sessions.c.expires_at > now,
+        ~exists(bound))).mappings().all()
     earlier = conn.execute(select(known).where(
         known.c.binding == row["binding"], known.c.subject == row["subject"], known.c.device_id == row["device_id"],
         known.c.kind == "desktop_app", known.c.key != row["key"]).order_by(known.c.last_seen.desc())).mappings().all()
-    # One with a road of its own is another device as far as this goes: it is neither carried on here nor dropped.
     earlier = [each for each in earlier if each["road"] is None and still_known(conn, each, now)]
     if not earlier:
         # A run from before devices were remembered: its session is still in the list, and nobody ever wrote down whose it is.

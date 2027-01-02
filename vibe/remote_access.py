@@ -9156,6 +9156,7 @@ def revoke_browser_session_with_cleanup(
             binding=payload.get("_device_binding"),
             subject=payload.get("sub"),
             on_revoked=lambda: (publish_browser_session_revoked(session_id), on_ended()),
+            road=payload.get(SESSION_ROAD_KEY),
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)

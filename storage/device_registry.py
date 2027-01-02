@@ -422,8 +422,10 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                 return ENDED
         # ``road``: the transport key this sign-in came by. The number of a device that has a road of its own is
         # nobody's by another way: nothing is looked up, taken over or written under it then.
-        if browser and not known_devices.counts_on(conn, known_devices.browser_hash(browser), road):
+        if browser and not device_guard.counts_on(conn, known_devices.browser_hash(browser), road):
             raise SessionNotRegistered('session_not_registered')
+        if previous and device_guard.on_another_road(conn, previous["sid"], road):
+            previous = None  # It was proved before the lock; it is asked again here.
         old = _replaced(conn, binding, subject, previous, locked_now)
         # The one this browser is known by. Beside the one it shows it is another only where somebody mixed two browsers'
         # cookies; it ends as well, or it would go on with no device written down for it.
