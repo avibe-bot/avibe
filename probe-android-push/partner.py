@@ -20,7 +20,8 @@ import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
 
-from rows import once
+sys.dont_write_bytecode = True  # Beside these files lies nothing but themselves: their sums are printed before a key is there.
+from rows import once  # noqa: E402
 
 ROOT = Path(os.environ["RUNNER_TEMP"]) / "homes"
 FENCE, PROC = Path("/sys/fs/cgroup/pushwalk/homes"), Path("/proc")
