@@ -272,7 +272,9 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
   adoptedKeyBySessionId.clear();
   adoptedSessionBySessionId.clear();
   if (clearAllKeys) {
-    const active = activeRemoteScope();
+    const parsedDeparting = parseOwnerKey(previousPrincipal);
+    const active = (parsedDeparting && parsedDeparting.homeMark !== LOCAL_HOME_MARK ? parsedDeparting : null)
+      ?? activeRemoteScope();
     if (active) {
       const seg = `${encodeURIComponent(active.homeMark)}:${encodeURIComponent(active.principal)}`;
       clearStoredDraftKeys((key) => {
@@ -318,9 +320,9 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
   notify();
 }
 
-subscribeLocalSnapshotForget(() => {
-  lastKnownPrincipal = getLocalSnapshotPrincipal();
-  resetOnReaderBoundary(true);
+subscribeLocalSnapshotForget((departingOwner) => {
+  lastKnownPrincipal = departingOwner ?? getLocalSnapshotPrincipal();
+  resetOnReaderBoundary(true, departingOwner);
 });
 
 subscribeLocalSnapshotPrincipal((next) => {

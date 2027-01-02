@@ -76,11 +76,12 @@ export async function uploadWorkbenchAttachment(
   form.append('upload_id', uploadId);
   form.append('file', file, file.name);
 
+  const originHeaders = originHeadersFor(effectiveOrigin);
   let response: Response;
   try {
     response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: 'POST',
-      headers: originHeadersFor(effectiveOrigin),
+      ...(Object.keys(originHeaders).length > 0 ? { headers: originHeaders } : {}),
       body: form,
     });
   } catch (error) {
@@ -91,12 +92,15 @@ export async function uploadWorkbenchAttachment(
   }
   if (response.status === 403 || response.status === 409) {
     const body = (await response.clone().json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+    const nestedError = body?.error && typeof body.error === 'object'
+      ? (body.error as { code?: unknown }).code
+      : undefined;
     const code = typeof body?.code === 'string'
       ? body.code
       : typeof body?.error === 'string'
         ? body.error
-        : typeof (body?.error as { code?: unknown } | undefined)?.code === 'string'
-          ? String((body?.error as { code?: unknown }).code)
+        : typeof nestedError === 'string'
+          ? nestedError
           : null;
     if (isOriginMismatchRejection(response.status, code)) {
       quarantineRefusedWork(qKey);

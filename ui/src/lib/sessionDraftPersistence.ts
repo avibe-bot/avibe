@@ -1,10 +1,14 @@
 import {
   canSendWorkForOrigin,
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isRemoteHostContext,
+  parseOwnerKey,
   quarantineRefusedWork,
   sameHomeIdentity,
   type HomeIdentity,
 } from './homeIdentity';
+import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { originOfDraftRecord, SessionDraftLocalCache } from './sessionDraftLocalCache';
 
 export type SessionDraftServerState = {
@@ -108,7 +112,7 @@ export class SessionDraftPersistence {
    *  in-flight read, in memory and in storage, and refuse new ones until
    *  ``reopen``. Writes already on the wire cannot be recalled, but whatever
    *  they answer is ignored. */
-  discardAll(): void {
+  discardAll(departingOwner?: string | null): void {
     this.epoch += 1;
     this.sealed = true;
     this.cancelAllLocalFlushes();
@@ -119,7 +123,7 @@ export class SessionDraftPersistence {
     this.observedServerVersions.clear();
     this.serverEpochs.clear();
     this.invalidations.clear();
-    this.localCache.clearAll();
+    this.localCache.clearAll(departingOwner);
   }
 
   /** Another reader is known: drafts are accepted again. */
@@ -128,8 +132,11 @@ export class SessionDraftPersistence {
   }
 
   /** Drop in-memory draft state when the active home or person changes without
-   *  deleting any other home's stored records from localStorage. */
+   *  losing coalesced local edits or deleting any other home's stored records. */
   dropInMemoryForIdentityChange(): void {
+    // Persist any coalesced edits under their OWN stored originating scope
+    // before clearing in-memory entries (local storage only, zero network).
+    this.flushAllLocalCache();
     this.epoch += 1;
     this.cancelAllLocalFlushes();
     this.entries.clear();
@@ -150,7 +157,7 @@ export class SessionDraftPersistence {
   }
 
   cache(sessionId: string, text: string): void {
-    if (this.sealed) return;
+    if (this.sealed || isDocumentHomeMismatched()) return;
     this.observeInvalidation(sessionId);
     // Flush any other session's pending coalesced write on session switch so
     // switching away commits the previous session's draft immediately.
@@ -162,7 +169,19 @@ export class SessionDraftPersistence {
     const current = this.entries.get(sessionId);
     const cached = !current ? this.localCache.read(sessionId) : null;
     const confirmedOrigin = getConfirmedHomeIdentity();
-    const entryOrigin = current?.origin ?? originOfDraftRecord(cached) ?? confirmedOrigin;
+    const displayOrigin = parseOwnerKey(getLocalSnapshotPrincipal());
+    // Existing unmarked legacy records keep origin=null (never relabelled).
+    // Brand-new drafts on a remote host MUST NEVER fall back to unmarked v1
+    // storage while provisional or revalidating: bind to displayOrigin (v2,
+    // send-blocked until live confirmation) or omit originOverride so writeScope
+    // blocks persisting an unmarked record.
+    const hasExistingLegacyRecord = Boolean((current && current.origin === null) || (cached && originOfDraftRecord(cached) === null));
+    const entryOrigin: HomeIdentity | null | undefined =
+      current?.origin
+      ?? originOfDraftRecord(cached)
+      ?? confirmedOrigin
+      ?? displayOrigin
+      ?? (hasExistingLegacyRecord || !isRemoteHostContext() ? null : undefined);
     const resolvesConflict = Boolean(current?.conflict && current.text !== text);
     const baseUpdatedAt = resolvesConflict && this.serverVersions.has(sessionId)
       ? this.serverVersions.get(sessionId)!
@@ -231,7 +250,7 @@ export class SessionDraftPersistence {
       rebaseOnConflict,
       rebaseOnConflictServerText,
       serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
-      origin: originOfDraftRecord(local),
+      origin: entryOrigin === undefined ? null : originOfDraftRecord(local),
     });
   }
 
@@ -605,7 +624,7 @@ export class SessionDraftPersistence {
         result = await write({
           text,
           expectedUpdatedAt: beforeWrite.baseUpdatedAt,
-          origin: entryOrigin,
+          ...(entryOrigin ? { origin: entryOrigin } : {}),
         });
       } catch {
         result = { ok: false };

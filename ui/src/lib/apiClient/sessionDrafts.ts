@@ -202,10 +202,10 @@ export function createSessionDraftsController(transport: ApiTransport) {
     let sealedByOtherTab = false;
     let checking = false;
     let lastCheckAt = 0;
-    const discardDrafts = () => {
+    const discardDrafts = (departingOwner?: string | null) => {
       discards += 1;
       sealedByOtherTab = false;
-      sessionDraftPersistence.discardAll();
+      sessionDraftPersistence.discardAll(departingOwner);
       sessionDraftQuotes.discardAll();
       passages.discardAll();
       sessionDraftAttachmentsCache.discardAll();

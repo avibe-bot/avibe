@@ -304,7 +304,7 @@ test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across 
   await pageB1.waitForTimeout(800);
   expect(homeBDelayed.draftPuts).toEqual([]);
   expect(homeBDelayed.asrPosts).toBe(0);
-  expect(await pageB1.getByRole('textbox').first().inputValue()).toBe('');
+  expect((await pageB1.getByRole('textbox').first().textContent())?.trim() ?? '').toBe('');
   await pageB1.close();
 
   // --- (1c) Cold open on Home B with DIFFERENT account (remote:bob), empty ses_main ---
@@ -317,7 +317,7 @@ test('Home B receives ZERO draft PUTs and ZERO audio uploads from Home A across 
   await pageB2.waitForTimeout(800);
   expect(homeBOther.draftPuts).toEqual([]);
   expect(homeBOther.asrPosts).toBe(0);
-  expect(await pageB2.getByRole('textbox').first().inputValue()).toBe('');
+  expect((await pageB2.getByRole('textbox').first().textContent())?.trim() ?? '').toBe('');
 
   // Verify Home A's stored v2 draft was NOT deleted by Home B.
   const homeADraftStillPresent = await pageB2.evaluate((mark) => {
@@ -347,7 +347,7 @@ test('positive control: current home draft saves with BOTH origin headers and su
 
   // Reload and verify draft survives on Home B.
   await page.reload();
-  await expect(page.getByRole('textbox').first()).toHaveValue('fresh draft on Home B');
+  await expect(page.getByRole('textbox').first()).toContainText('fresh draft on Home B');
 });
 
 test('update case: unmarked pre-update draft stays visible and saves without origin headers, while post-update draft stays bound to Home A', async ({
@@ -355,7 +355,6 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   context,
 }) => {
   const homeA = createHome(HOME_A_MARK, 'alice');
-  let activeHome = homeA;
 
   // Seed an unmarked pre-update v1 dirty draft before opening the updated app.
   await page.addInitScript(() => {
@@ -375,11 +374,11 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
     }
   });
 
-  await attachHomeServer(page, () => activeHome);
+  await attachHomeServer(page, () => homeA);
   await open(page, `/chat/${SESSION_ID}`);
 
   // Pre-update unmarked draft appears in composer and syncs with NEITHER origin header.
-  await expect(page.getByRole('textbox').first()).toHaveValue('pre-update unsaved draft');
+  await expect(page.getByRole('textbox').first()).toContainText('pre-update unsaved draft');
   await expect.poll(() => homeA.draftPuts.some((p) => p.text === 'pre-update unsaved draft')).toBe(true);
   const legacyPut = homeA.draftPuts.find((p) => p.text === 'pre-update unsaved draft')!;
   expect(legacyPut.originInstance).toBeUndefined();
@@ -408,6 +407,6 @@ test('update case: unmarked pre-update draft stays visible and saves without ori
   await expect(pageB.getByRole('textbox').first()).toBeVisible();
   await pageB.waitForTimeout(800);
   expect(homeB.draftPuts).toEqual([]);
-  expect(await pageB.getByRole('textbox').first().inputValue()).toBe('');
+  expect((await pageB.getByRole('textbox').first().textContent())?.trim() ?? '').toBe('');
   await pageB.close();
 });

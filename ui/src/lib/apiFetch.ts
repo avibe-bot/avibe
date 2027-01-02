@@ -1,6 +1,11 @@
 import i18n from 'i18next';
 import { appLanguageFor, LANGUAGE_CHOICE_KEY, type AppLanguage } from '../i18n/options';
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
+import {
+  canSendWorkForOrigin,
+  ORIGIN_INSTANCE_HEADER,
+  ORIGIN_PRINCIPAL_HEADER,
+} from './homeIdentity';
 import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
 import { inputTerminalHint } from './inputSource';
@@ -282,6 +287,49 @@ function forwardsAppLanguage(method: string, requestPath: string): boolean {
   return method === 'PUT' && requestPath === '/api/permissions/authorized-users';
 }
 
+function isPendingWorkMutation(method: string, requestPath: string): boolean {
+  if (method === 'PUT') return /^\/api\/sessions\/[^/]+\/draft$/.test(requestPath);
+  if (method === 'POST') {
+    return (
+      requestPath === '/api/asr/transcribe'
+      || requestPath === '/api/sessions'
+      || /^\/api\/sessions\/[^/]+\/(?:messages|attachments)$/.test(requestPath)
+    );
+  }
+  return false;
+}
+
+/**
+ * Recheck originating home+person synchronously at the actual fetch/replay
+ * boundary (after async CSRF token acquisition or CSRF-403 refresh) so a
+ * home/account switch while awaiting CSRF can never send a stale body.
+ */
+function originGateRefusal(method: string, requestPath: string, headers: Headers): Response | null {
+  if (!MUTATING_METHODS.has(method)) return null;
+  const originInstance = headers.get(ORIGIN_INSTANCE_HEADER)?.trim() ?? '';
+  const originPrincipal = headers.get(ORIGIN_PRINCIPAL_HEADER)?.trim() ?? '';
+  if (originInstance || originPrincipal) {
+    if (
+      !originInstance
+      || !originPrincipal
+      || !canSendWorkForOrigin({ homeMark: originInstance, principal: originPrincipal })
+    ) {
+      return new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return null;
+  }
+  if (isPendingWorkMutation(method, requestPath) && !canSendWorkForOrigin(null)) {
+    return new Response(JSON.stringify({ ok: false, code: 'origin_mismatch' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  return null;
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -354,6 +402,8 @@ export async function apiFetch(
   }
 
   nextInit.headers = headers;
+  const preFetchRefusal = originGateRefusal(method, requestPath, headers);
+  if (preFetchRefusal) return preFetchRefusal;
   let response: Response;
   if (isMutating) {
     // Evict synchronously as soon as the mutation settles or rejects/aborts,
@@ -379,6 +429,8 @@ export async function apiFetch(
     // Read once more at the replay boundary in case another tab won the race.
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
+    const replayRefusal = originGateRefusal(method, requestPath, headers);
+    if (replayRefusal) return replayRefusal;
     try {
       response = await fetch(input, { ...nextInit, headers });
     } finally {

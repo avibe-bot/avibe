@@ -459,14 +459,16 @@ export class SessionDraftLocalCache {
     }
   }
 
-  /** Remove every draft record of the active reader being forgotten (explicit sign-out/revocation).
+  /** Remove every draft record of the active/departing reader being forgotten (explicit sign-out/revocation).
    *  Never removes marked records belonging to a different home. */
-  clearAll(): void {
+  clearAll(departingOwner?: string | null): void {
     this.memoryInvalidations.clear();
     try {
       const target = getSafeLocalStorage(this.storage);
       if (!target) return;
-      const remoteScope = this.activeRemoteScope();
+      const parsedDeparting = parseOwnerKey(departingOwner);
+      const remoteScope = (parsedDeparting && parsedDeparting.homeMark !== LOCAL_HOME_MARK ? parsedDeparting : null)
+        ?? this.activeRemoteScope();
       const scopePrefix = remoteScope ? this.scopeSegment(remoteScope) : null;
       for (const key of this.keys(target)) {
         if (

@@ -260,13 +260,17 @@ export async function writeLocalSnapshot(key: string, schema: number, value: unk
  *  revocation use this: a write still scheduled for the reader (a debounce timer,
  *  a page being hidden) must not put back what was just removed. */
 export async function forgetLocalSnapshots(): Promise<void> {
+  // Capture the departing owner BEFORE clearing confirmed identity / principal
+  // so forget listeners (e.g. sessionDraftPersistence.discardAll) know which
+  // home+person's marked drafts to remove without touching other homes' data.
+  const departingOwner = principal;
   // Every tab's pending writes were captured under the old generation.
   bumpSignOutGeneration();
   invalidateConfirmedHomeIdentity();
   setLocalSnapshotPrincipal(null);
   for (const listener of [...forgetListeners]) {
     try {
-      listener();
+      listener(departingOwner);
     } catch {
       // One store failing to let go must not keep the others from doing so.
     }
@@ -277,11 +281,11 @@ export async function forgetLocalSnapshots(): Promise<void> {
 // Stores that hold a reader's own unsent input (drafts) are not emptied by an
 // ordinary whole-store clear, which a quota failure or an access change also
 // runs. They let go only when the reader is forgotten, here.
-const forgetListeners = new Set<() => void>();
+const forgetListeners = new Set<(departingOwner: string | null) => void>();
 
 /** Called synchronously each time the reader is forgotten (sign-out,
  *  revocation), before anything is awaited. */
-export function subscribeLocalSnapshotForget(listener: () => void): () => void {
+export function subscribeLocalSnapshotForget(listener: (departingOwner: string | null) => void): () => void {
   forgetListeners.add(listener);
   return () => {
     forgetListeners.delete(listener);

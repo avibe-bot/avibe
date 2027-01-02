@@ -57,7 +57,7 @@ export function setUnmarkedWorkDispositionForTests(next: UnmarkedWorkDisposition
  * Returns null when absent (old/cached document or non-remote host).
  */
 export function readDocumentHomeMark(): string | null {
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
   const meta = document.querySelector(`meta[name="${HOME_MARK_META_NAME}"]`);
   const content = meta?.getAttribute('content')?.trim() ?? '';
   return content || null;
@@ -123,8 +123,18 @@ let liveSessionConfirmed = false;
 // Set once a live /api/session reports remote: true so loopback-proxied tests
 // keep enforcing the remote gate even if a document lacked the meta tag.
 let observedRemoteSession = false;
+// First remote homeMark this already-open document bound to (or its served meta).
+// If a live /api/session later answers a DIFFERENT remote homeMark in the same
+// document, this document belongs to the old home and is permanently sealed for
+// sending until a fresh reload loads the new home's document.
+let boundRemoteHomeMark: string | null = null;
+let documentHomeMismatched = false;
 let confirmedEpoch = 0;
 const confirmedListeners = new Set<(next: HomeIdentity | null) => void>();
+
+export function isDocumentHomeMismatched(): boolean {
+  return documentHomeMismatched;
+}
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '']);
 
@@ -202,14 +212,34 @@ export function setConfirmedHomeIdentity(
 export function recordLiveAuthSession(session: SessionInfo | null | undefined): HomeIdentity | null {
   if (session?.remote) observedRemoteSession = true;
   const identity = homeIdentityFromSession(session);
+  if (identity && identity.homeMark !== LOCAL_HOME_MARK) {
+    const docMark = readDocumentHomeMark();
+    if (
+      documentHomeMismatched
+      || (docMark && docMark !== LOCAL_HOME_MARK && identity.homeMark !== docMark)
+      || (boundRemoteHomeMark !== null && identity.homeMark !== boundRemoteHomeMark)
+    ) {
+      // Already-open document of Home A just heard Home B answer: permanently
+      // seal this document so stale React state/Composer timers can never
+      // re-label or send Home A's text to Home B.
+      documentHomeMismatched = true;
+      setConfirmedHomeIdentity(null, { liveSession: false });
+      return null;
+    }
+    if (boundRemoteHomeMark === null) {
+      boundRemoteHomeMark = identity.homeMark;
+    }
+  }
   const isCurrent = Boolean(
-    session && (
+    !documentHomeMismatched
+    && session
+    && (
       (!session.remote && session.author_id === 'local')
       || (session.remote && session.authenticated && session.authorization_state === 'current')
     ),
   );
-  setConfirmedHomeIdentity(identity, { liveSession: isCurrent });
-  return identity;
+  setConfirmedHomeIdentity(documentHomeMismatched ? null : identity, { liveSession: isCurrent });
+  return documentHomeMismatched ? null : identity;
 }
 
 /**
@@ -303,13 +333,22 @@ export function clearQuarantinedWorkForTests(): void {
   quarantinedForHomeMark = null;
   quarantinedWorkKeys.clear();
   observedRemoteSession = false;
+  boundRemoteHomeMark = null;
+  documentHomeMismatched = false;
 }
 
 // Capture-phase invalidation on remote tab resume / network reconnect so no
 // bubble-phase component listener (PendingVoiceTakes, Composer, workbenchEvents)
 // can send a body before a fresh live GET /api/session reconfirms who answers.
 function attachRemoteResumeInvalidation(): void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  if (
+    typeof document === 'undefined'
+    || typeof window === 'undefined'
+    || typeof document.addEventListener !== 'function'
+    || typeof window.addEventListener !== 'function'
+  ) {
+    return;
+  }
   const invalidateIfRemote = () => {
     if (confirmedIdentity && confirmedIdentity.homeMark !== LOCAL_HOME_MARK) {
       invalidateConfirmedHomeIdentity();
