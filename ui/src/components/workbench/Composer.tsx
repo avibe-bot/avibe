@@ -103,7 +103,9 @@ import type { MentionReference } from '../../lib/mentions';
 import {
   getConfirmedHomeIdentity,
   isRemoteHostContext,
+  isSameReaderOwner,
   LOCAL_HOME_MARK,
+  ownerKeyOf,
   parseOwnerKey,
   resolveWorkSendOriginSync,
   sameHomeIdentity,
@@ -279,8 +281,10 @@ type VoiceRecordingSession = {
   recorderFallback?: boolean;
   /** The take kept on the device until its text is inserted (lib/voiceTakeStore). */
   keeper?: VoiceTakeKeeper;
-  /** Originating home+person captured when this recording was made. */
-  origin: HomeIdentity | null;
+  /** Originating home+person captured when this recording was made (undefined while remote provisional v2). */
+  origin?: HomeIdentity | null;
+  /** Provisional owner key captured at recording start before live `/api/session` answered. */
+  fallbackOwnerKey: string | null;
 };
 
 // Composer remounts when the user switches chats. Keep pending or retryable
@@ -289,6 +293,12 @@ const voiceSessionsById = new Map<string, VoiceRecordingSession>();
 
 const voiceSessionBelongsToCurrentReader = (session?: VoiceRecordingSession | null): boolean => {
   if (!session) return false;
+  if (session.origin === undefined) {
+    const active = getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal());
+    const activeKey = active ? ownerKeyOf(active) : getLocalSnapshotPrincipal();
+    if (!session.fallbackOwnerKey) return !isRemoteHostContext();
+    return Boolean(activeKey && isSameReaderOwner(session.fallbackOwnerKey, activeKey));
+  }
   if (session.origin === null) {
     return !isRemoteHostContext() || unmarkedWorkDisposition() === 'legacy-passthrough';
   }
@@ -319,7 +329,7 @@ subscribeLocalSnapshotForget((departingOwner) => {
   const departing = parseOwnerKey(departingOwner);
   for (const [key, session] of [...voiceSessionsById.entries()]) {
     const matchesDeparting = departing
-      ? (session.origin === null || sameHomeIdentity(session.origin, departing))
+      ? (session.origin == null || sameHomeIdentity(session.origin, departing))
       : !voiceSessionBelongsToCurrentReader(session);
     if (!matchesDeparting) continue;
     session.liveness?.stop();
@@ -352,6 +362,7 @@ const settleVoiceSession = async (
           signal: session.abortController.signal,
           context: session.context,
           origin: session.origin,
+          fallbackOwnerKey: session.fallbackOwnerKey,
           retryUntil: (retryAnchorMs ?? session.stoppedAt ?? startedAt) + VOICE_SETTLE_RETRY_WINDOW_MS,
         });
       } finally {
@@ -1539,6 +1550,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           signal: hedgeSignal,
           context: session.context,
           origin: session.origin,
+          fallbackOwnerKey: session.fallbackOwnerKey,
           retryUntil: (session.stoppedAt ?? Date.now()) + VOICE_SETTLE_RETRY_WINDOW_MS,
         }),
       }, (outcome) => {
@@ -1794,9 +1806,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
       const abortController = new AbortController();
       const captureRetries = new AbortController();
-      const origin = resolveWorkSendOriginSync({
-        fallbackOwnerKey: getLocalSnapshotPrincipal(),
+      const fallbackOwnerKey = getLocalSnapshotPrincipal();
+      const resolvedOrigin = resolveWorkSendOriginSync({
+        fallbackOwnerKey,
       }).origin;
+      const origin = resolvedOrigin === null && isRemoteHostContext() ? undefined : resolvedOrigin;
       const session: VoiceRecordingSession = {
         lockToken,
         stopWatchingLock,
@@ -1814,6 +1828,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         activity: voiceRuntime.createVoiceActivity(),
         keeper: voiceKeepTarget ? new voiceRuntime.VoiceTakeKeeper(dictationId, { target: voiceKeepTarget, intent: 'insert' }) : undefined,
         origin,
+        fallbackOwnerKey,
         transcriptionQueue: new voiceRuntime.VoiceTranscriptionQueue({
           concurrency: VOICE_TRANSCRIPTION_CONCURRENCY,
           signal: abortController.signal,
@@ -1821,6 +1836,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           dictationId,
           context,
           origin,
+          fallbackOwnerKey,
         }),
       };
       session.realtimeState = 'connecting';
@@ -1835,6 +1851,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         after: insertion.after,
         context,
         origin,
+        fallbackOwnerKey,
         signal: abortController.signal,
         onWireSend: (backedUp) => {
           if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;

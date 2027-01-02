@@ -2634,4 +2634,48 @@ describe('home + person identity contract', () => {
     const blockedForBob = await docA.voiceStore.saveVoiceTakeAudio('t-upgrade', 1, new Blob(['def']), fence);
     expect(blockedForBob).toBe(false);
   });
+
+  it('refuses dictation started under a bare v2 boot principal (Alice) when live /api/session confirms Bob', async () => {
+    const docA = await freshDocument(HOME_A);
+    const consent = await import('./voiceConsent');
+    const voice = await import('./voiceTranscription');
+    const { VoiceRealtimeSession } = await import('./voiceRealtime');
+    const asrCalls: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('csrf')) return new Response(JSON.stringify({ csrf_token: 'tok' }), { status: 200 });
+      if (url.includes('cloud/token')) return new Response('{}', { status: 503 });
+      if (url.includes('asr/transcribe')) {
+        asrCalls.push(new Headers(init?.headers).get('X-Avibe-Origin-Principal'));
+        return new Response(JSON.stringify({ text: 'leaked', cleanup: 'success' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    // Legacy v2 boot replay displays Alice without a homeMark.
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    consent.noteVoiceStatus({ consent: 'granted', available: true } as never);
+    const segments = [{ blob: new Blob(['x'.repeat(4000)], { type: 'audio/webm' }), sequence: 0, final: true, durationMs: 1200 }] as never;
+    const realtime = new VoiceRealtimeSession({
+      before: 'alice draft',
+      after: '',
+      fallbackOwnerKey: 'remote:alice',
+      openSocket: vi.fn(),
+    });
+
+    // Live /api/session confirms Bob on Home A -> BOTH realtime and HTTP dictation MUST refuse Alice's recording!
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    await expect(realtime.start()).rejects.toThrow('realtime_origin_blocked');
+    await expect(
+      voice.finalizeVoiceDictation(
+        segments,
+        { dictationId: 'd-v2-mismatch', before: '', after: '' },
+        { fallbackOwnerKey: 'remote:alice', retryDelaysMs: [] } as never,
+      ),
+    ).rejects.toThrow();
+    expect(asrCalls).toEqual([]);
+  });
 });

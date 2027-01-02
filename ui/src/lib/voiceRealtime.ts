@@ -5,7 +5,7 @@ import {
   type AvibeWebSocketConnection,
 } from './avibeFetch';
 import {
-  canSendWorkForOrigin,
+  isRemoteHostContext,
   resolveWorkSendOriginSync,
   type HomeIdentity,
 } from './homeIdentity';
@@ -62,6 +62,8 @@ export type VoiceRealtimeOptions = {
   /** Originating home+person captured when this recording started; enforced before sending
    *  the handshake context or any audio frame. */
   origin?: HomeIdentity | null;
+  /** Provisional owner key captured when this recording started before live `/api/session` answered. */
+  fallbackOwnerKey?: string | null;
   signal?: AbortSignal;
   openSocket?: (
     path: string,
@@ -225,7 +227,8 @@ export class VoiceRealtimeSession {
   private standbyFailHook: ((error: Error) => void) | null = null;
   private standbySessionActive = false;
   private invalidateHandshakeToken: (() => void) | null = null;
-  private readonly origin: HomeIdentity | null;
+  private readonly origin: HomeIdentity | null | undefined;
+  private readonly fallbackOwnerKey: string | null;
   private tokenMs?: number;
   private wsOpenMs?: number;
   private readyMs?: number;
@@ -237,13 +240,22 @@ export class VoiceRealtimeSession {
     this.options = options;
     this.openSocket = options.openSocket ?? openAvibeWebSocket;
     this.useStandbyPool = options.openSocket === undefined;
-    this.origin = options.origin !== undefined
-      ? options.origin
-      : resolveWorkSendOriginSync({ fallbackOwnerKey: getLocalSnapshotPrincipal() }).origin;
+    this.fallbackOwnerKey = options.fallbackOwnerKey !== undefined
+      ? options.fallbackOwnerKey
+      : getLocalSnapshotPrincipal();
+    if (options.origin !== undefined) {
+      this.origin = options.origin;
+    } else {
+      const resolved = resolveWorkSendOriginSync({ fallbackOwnerKey: this.fallbackOwnerKey }).origin;
+      this.origin = resolved === null && isRemoteHostContext() ? undefined : resolved;
+    }
   }
 
   private originAllowed(): boolean {
-    return canSendWorkForOrigin(this.origin);
+    return resolveWorkSendOriginSync({
+      capturedOrigin: this.origin,
+      fallbackOwnerKey: this.fallbackOwnerKey,
+    }).allowed;
   }
 
   private markStandbySessionActive(): void {
