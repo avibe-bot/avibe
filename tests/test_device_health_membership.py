@@ -5,12 +5,14 @@ from types import SimpleNamespace
 import pytest
 
 from core.handlers import device_health_membership as membership, devices
+from core.mobile_health_contract import MobileError
 from core.scheduled_tasks import ScheduledTaskService
 from storage import device_health_access as access
 from tests.test_device_health_access import family  # noqa: F401
 from tests.test_device_health_cleanup import install  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
-from tests.test_device_health_people import retained
+from tests.test_device_health_people import count, retained, send_count
+from tests.test_device_health_service import _asks
 from vibe import remote_access
 
 
@@ -53,6 +55,26 @@ def test_a_change_of_rights_is_asked_about_at_once(family, issuer):  # noqa: F81
     membership.ask()
     assert len(issuer.asked) == 2
     assert all(person['self'] for person in devices.health_people(devices.invocation())['people'])
+
+
+def test_somebody_put_back_within_the_week_finds_his_days_and_his_phone_goes_on(family, issuer):  # noqa: F811
+    store, member, grant, clock = family
+    before = retained(store, 'member')
+    issuer.answers += ['none', 'none', 'member', 'none']
+    membership.ask()
+    clock.now += 6 * 86400
+    membership.ask()
+    with pytest.raises(MobileError):
+        count(_asks(member))
+    clock.now += 3600
+    membership.ask()
+    assert retained(store, 'member')[:len(before)] == before
+    assert count(_asks(member)) == 222
+    send_count(member, grant, 333, seq=3)  # the same consent: nobody is asked again
+    assert count(_asks(member)) == 333
+    clock.now += 86400
+    membership.ask()  # out once more: the seven days begin anew
+    assert len(issuer.asked) == 4 and retained(store, 'member')
 
 
 @pytest.mark.parametrize('failure', [404, 401, 429, 503, 'offline'])
