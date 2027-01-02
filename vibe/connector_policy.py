@@ -62,19 +62,36 @@ def _history() -> Path | None:
 # If storage failed, retry the write on the next observation, but do not
 # forget a confirmed public round trip in this process in the meantime.
 _unwritten: set[Path] = set()
+# A UI process lives on one OS release. Only a history read on a worker or
+# a confirmed return updates this hint. Never use it to grant an exception.
+_delivered_home: tuple | None = None
+
+
+def delivery_known() -> bool:
+    """No filesystem or platform queries on the ASGI loop."""
+    return _delivered_home == (paths._home_key(), paths.pinned_service_home())
 
 
 def first_use() -> bool:
     """Only positive absence permits the first-use exception. Never expire it by pin."""
+    return first_use_status() is True
+
+
+def first_use_status() -> bool | None:
+    global _delivered_home
     path = _history()
-    if path is None or path in _unwritten:
+    if path is None:
+        return None
+    if path in _unwritten:
         return False
     try:
         path.lstat()
     except FileNotFoundError:
+        _delivered_home = None
         return True
     except OSError:
-        pass
+        return None
+    _delivered_home = paths._home_key(), paths.pinned_service_home()
     return False
 
 
@@ -179,10 +196,16 @@ def running_target(state: dict, pid: int) -> dict[str, str]:
     return target(receipt['ui_port'])
 
 
-def _matches(process: psutil.Process, command: list[str]) -> bool:
+def _matches(process: psutil.Process, command: list[str]) -> bool | None:
     # Process.exe() may guess from argv[0] when the kernel won't identify the image.
-    return (process._proc.exe() == command[0] and process.cmdline() == command
-            and process.environ().get(PROCESS_HOME_ENV) == str(paths.physical_home(paths.get_vibe_remote_dir())))
+    image = process._proc.exe()
+    if not image or image != command[0]:
+        return False if image else None
+    argv = process.cmdline()
+    if not argv or argv != command:
+        return False if argv else None
+    home = process.environ().get(PROCESS_HOME_ENV)
+    return home == str(paths.physical_home(paths.get_vibe_remote_dir())) if home else None
 
 
 def _receive(fd: int, deadline: float) -> bytes:
@@ -220,7 +243,7 @@ def spawn_macos(
     command: list[str], pid_path: Path, stdout: str, stderr: str, env: dict[str, str], *,
     ui_port: int, require_policy: bool, publish: Callable[[int, dict[str, Any]], None],
     withdraw: Callable[[int], None], fallback: str | None = None, watch_start: bool = False,
-    comparison_owner: list | None = None,
+    comparison_owner: list | None = None, on_permitted: Callable[[], None] | None = None,
 ) -> int:
     """Hold the child at the exec boundary until the parent has admitted this launch."""
     failure = None
@@ -279,6 +302,8 @@ def spawn_macos(
                         or time.monotonic() >= deadline or (answer == b'U' and not first_use())
                         or os.write(permit, b'G') != 1):
                     raise RuntimeError
+                if on_permitted:
+                    on_permitted()
                 # CLOEXEC closes the result pipe. A failed exec or early death
                 # can also close it: only the final image proves handover.
                 if _receive(result, deadline) != b'':
@@ -299,6 +324,10 @@ def spawn_macos(
                                 try:
                                     if _listening(psutil.Process(pid).net_connections(kind='tcp'), port):
                                         break
+                                except psutil.NoSuchProcess:
+                                    # The child may have exited since poll(). Only the
+                                    # parent's next poll can establish that it did.
+                                    pass
                                 except (psutil.Error, OSError):
                                     break  # An inspection error is not a failure.
                                 time.sleep(.05)
@@ -321,7 +350,8 @@ def _listening(rows, port: int) -> bool:
     return any(row.status == psutil.CONN_LISTEN and row.laddr == ('127.0.0.1', port) for row in rows)
 
 
-def _observe(record: dict, ui_port: int, *, scope=None) -> str:
+def _verified(record: dict, ui_port: int, *, scope=None) -> bool | None:
+    """None is incomplete evidence, False a contradiction. Only True proves ownership."""
     from vibe import remote_access
 
     try:
@@ -330,29 +360,39 @@ def _observe(record: dict, ui_port: int, *, scope=None) -> str:
         if (type(pid) is not int or pid <= 0 or type(receipt['version']) is not int
                 or receipt['version'] != VERSION or receipt['ui_port'] != ui_port
                 or receipt['state'] not in ('applied', 'unprotected')):
-            return 'unknown'
+            return False
         start, binary = receipt['start'], receipt['binary']
         port = urlsplit(url).port
         if (not port or url != f'http://127.0.0.1:{port}' or not managed_binary(binary)
-                or not isinstance(start, str) or not start or runtime.process_start_token(pid) != start):
-            return 'unknown'
+                or not isinstance(start, str) or not start):
+            return False
+        birth = runtime.process_start_token(pid)
+        if birth != start:
+            return False if birth is not None else None
         process = psutil.Process(pid)
-        if not _matches(process, remote_access._connector_command(binary, url)):
-            return 'unknown'
+        matches = _matches(process, remote_access._connector_command(binary, url))
+        if not matches:
+            return matches
         rows = process.net_connections(kind='tcp')
         if not _listening(rows, port):
-            return 'unknown'
+            return None
         if scope is not None:
             from vibe import local_origin
             if not local_origin.accepted_peer(scope, rows, ui_port):
-                return 'unknown'
+                return False
         info = os.stat(binary)
-        if ((info.st_dev, info.st_ino) == (receipt['device'], receipt['inode'])
-                and info.st_ino and runtime.process_start_token(pid) == start):
-            return receipt['state']
+        if not info.st_ino or (info.st_dev, info.st_ino) != (receipt['device'], receipt['inode']):
+            return False
+        birth = runtime.process_start_token(pid)
+        return birth == start if birth is not None else None
+    except psutil.NoSuchProcess:
+        return False
     except (KeyError, TypeError, ValueError, OSError, psutil.Error, AttributeError):
-        pass
-    return 'unknown'
+        return None
+
+
+def _observe(record: dict, ui_port: int) -> str:
+    return record['network_policy']['state'] if _verified(record, ui_port) else 'unknown'
 
 
 def _pair(record: dict) -> dict:
@@ -373,15 +413,24 @@ def needs_delivery(record: dict) -> bool:
         return True
 
 
-def owns_active(record: dict, *, scope=None, comparing: bool = False) -> bool:
+def active_evidence(record: dict, *, scope=None, comparing: bool = False) -> bool | None:
     from vibe import connector_comparison, remote_access as remote
 
     receipt = record.get('network_policy')
     expected = 'unprotected' if comparing else 'applied'
-    return (isinstance(receipt, dict) and receipt.get('state') == expected
-            and (not comparing or connector_comparison.pending(record))
-            and remote._read_pid() == record.get('pid') and remote._state_connector('active') == record
-            and _observe(record, receipt.get('ui_port'), scope=scope) == expected)
+    if (not isinstance(receipt, dict) or receipt.get('state') != expected
+            or (comparing and not connector_comparison.pending(record))):
+        return False
+    marker, active = remote._read_pid(), remote._state_connector('active')
+    if (marker is not None and marker != record.get('pid')) or (active is not None and active != record):
+        return False
+    if marker is None or active is None:
+        return None
+    return _verified(record, receipt.get('ui_port'), scope=scope)
+
+
+def owns_active(record: dict, *, scope=None, comparing: bool = False) -> bool:
+    return active_evidence(record, scope=scope, comparing=comparing) is True
 
 
 def registration(record: dict) -> bool | None:
@@ -398,9 +447,11 @@ def registration(record: dict) -> bool | None:
 
 
 def remember_delivery(record: dict) -> None:
+    global _delivered_home
     path = _history()
     if path is None:
         return
+    _delivered_home = paths._home_key(), paths.pinned_service_home()
     try:
         if needs_delivery(record):
             write_atomic(path, json.dumps(_pair(record)))

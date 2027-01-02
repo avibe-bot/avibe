@@ -828,12 +828,12 @@ def _spawn_connector(
         binary = command[0]
         key = connector_policy.request_key(binary) if not candidate else None
 
-        def launch(*, confined, fallback=None, comparing=False):
+        def launch(*, confined, fallback=None, comparing=False, on_permitted=None):
             return connector_policy.spawn_macos(
                 command, pid_path, stdout, stderr, env, ui_port=ui_port, require_policy=confined,
                 publish=record, withdraw=withdraw, fallback=fallback,
                 watch_start=bool(key and confined and not require_policy),
-                comparison_owner=connector_comparison.owner() if comparing else None,
+                comparison_owner=connector_comparison.owner() if comparing else None, on_permitted=on_permitted,
             )
 
         if candidate:
@@ -876,8 +876,9 @@ def _spawn_connector(
                 except FileNotFoundError:
                     continue
                 raise connector_policy.HandoverFailed()
-            if reason == 'early_exit' and (not network_interfaces(require_up=True)['interfaces']
-                    or not connector_policy.early_exit(key, exits)):
+            if reason != 'tried_unreachable' and not network_interfaces(require_up=True)['interfaces']:
+                raise connector_policy.HandoverFailed()
+            if reason == 'early_exit' and not connector_policy.early_exit(key, exits):
                 raise connector_policy.HandoverFailed()
             if reason == 'tried_unreachable' and not connector_policy.tried_unreachable(binary):
                 raise connector_policy.HandoverFailed()
@@ -888,11 +889,14 @@ def _spawn_connector(
                 return launch(confined=False, fallback=reason)
             url = _public_health_url(live)
             expected = origin_service_for_pairing(live)
-            # Live comparisons have already claimed this boot before retiring
-            # the old line. Only a reaped start failure claims at this point.
-            if not url or (not comparison and not connector_comparison.available(binary, reserve=True)):
+            if not url:
                 raise connector_policy.HandoverFailed()
-            pid = launch(confined=False, fallback=reason, comparing=True)
+            if comparison:
+                # Retiring the live line already spent this boot's comparison.
+                pid = launch(confined=False, fallback=reason, comparing=True)
+            else:
+                with connector_comparison.reservation(binary) as spend:
+                    pid = launch(confined=False, fallback=reason, comparing=True, on_permitted=spend)
             connector_comparison.start(published['active'], expected, url)
             return pid
     if require_policy or comparison:
@@ -5158,6 +5162,19 @@ def _restart_exited_connector(
     return True
 
 
+def _sole_connector(active: dict) -> bool:
+    """Never replace a line on ambiguous spare ownership, even malformed residue."""
+    state = _read_state_file()
+    if (state.get('pid') != active['pid'] or state.get('active') != active or any(state.get(k) is not None
+            for k in ('candidate', 'draining', 'pending_tail_rollback'))):
+        return False
+    try:
+        _candidate_pid_path().lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _retry_undelivered_connector(
     trial: connector_delivery.Trial, origin: tunnel_quality.RequestPathSample | None,
 ) -> bool:
@@ -5181,17 +5198,7 @@ def _retry_undelivered_connector(
                 if (_connector_lane_reserved_locked() or connection_settings.journal.owns_connector_lane()
                         or tunnel_renewal.lane_busy(unknown_is_busy=True)):
                     return False
-            # The general lane check can ignore malformed residue. Never
-            # remove this launch or its records on ambiguous spare ownership.
-            state = _read_state_file()
-            if (state.get('active') != active or any(state.get(k) is not None
-                    for k in ('candidate', 'draining', 'pending_tail_rollback'))):
-                return False
-            try:
-                _candidate_pid_path().lstat()
-            except FileNotFoundError:
-                pass
-            else:
+            if not _sole_connector(active):
                 return False
             with _CONNECTOR_LOCK:
                 config = V2Config.load()
@@ -5212,26 +5219,29 @@ def _retry_undelivered_connector(
                 matches = connector_comparison.origin_matches(active, origin_service_for_pairing(config), trial.url)
                 if matches is False or (registered and not matches):
                     return False
-                if (not network_interfaces(require_up=True)['interfaces'] or not trial.retry_reason(origin)
-                        or not connector_comparison.available(binary, reserve=True)):
+                if not network_interfaces(require_up=True)['interfaces'] or not trial.retry_reason(origin):
                     return False
-                live = V2Config.load()
-                process = connector_comparison.matching_process(active)
-                observed = connector_policy.registration(active)
-                if observed is True:
-                    trial.ever_registered = True
-                if (process is None or observed is not registered
-                        or not connector_requested() or not connector_policy.first_use() or binding_cut.held()
-                        or binding_health.connector_start_denial(live) or not live.remote_access.vibe_cloud.enabled
-                        or _resolve_binary(live) != binary or _runtime_signature(live, binary) != _running_signature(pid)
-                        or not trial.retry_reason(origin, retire=reason)
-                        or not runtime.stop_pid(pid, timeout=8, process=process)):
-                    return False
-                if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
-                        or _state_connector('active') != active):
-                    return True
-                _pid_path().unlink()
-                _state_path().unlink()
+                with connector_comparison.reservation(binary) as spend:
+                    live = V2Config.load()
+                    process = connector_comparison.matching_process(active)
+                    observed = connector_policy.registration(active)
+                    if observed is True:
+                        trial.ever_registered = True
+                    if (process is None or observed is not registered
+                            or not connector_requested() or not connector_policy.first_use() or binding_cut.held()
+                            or binding_health.connector_start_denial(live) or not live.remote_access.vibe_cloud.enabled
+                            or _resolve_binary(live) != binary or _runtime_signature(live, binary) != _running_signature(pid)
+                            or not network_interfaces(require_up=True)['interfaces']
+                            or not trial.retry_reason(origin, retire=reason)
+                            or not runtime.stop_pid(pid, timeout=8, process=process, on_signaled=spend)):
+                        return False
+                    if (_cloudflared_pid_state(pid) != 'dead' or _read_pid() != pid
+                            or _state_connector('active') != active):
+                        return True
+                    # An already exited process can be reaped without a signal.
+                    spend()
+                    _pid_path().unlink()
+                    _state_path().unlink()
                 if connector_requested():
                     _start(config, record_request=False, comparison=reason)
                 return True
@@ -6077,6 +6087,7 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
             except Exception:
                 process = None
             if process is None or pid != active.get('pid'):
+                _report_runtime_status_async(config, event='stop_failed', last_error='cloudflared_process_unknown')
                 return {**status(config), 'ok': False, 'error': 'cloudflared_process_unknown', 'stopped': False}
             stopped = runtime.stop_pid(pid, timeout=8, process=process)
         else:
@@ -6249,16 +6260,25 @@ def _start(
             }
             _report_runtime_status_async(config, event="start_failed", last_error=str(failure.get("error")))
             return {**status(config), **failure}
-        comparing = connector_comparison.reconcile(_state_connector('active') or {}, restart=False)
+        active = _state_connector('active') or {}
+        comparing = connector_comparison.reconcile(active, restart=False)
         current = status(config)
         if comparing:
             try:
-                if (current.get('running') and _running_signature(current.get('pid')) == _runtime_signature(config, binary)
-                        and connector_comparison.matching_process(_state_connector('active') or {}) is not None):
-                    return {**current, 'ok': True, 'started': False}
+                running = _running_signature(active['pid']) if current.get('running') else None
+                if running is not None and connector_comparison.matching_process(active) is not None:
+                    if running == _runtime_signature(config, binary):
+                        return {**current, 'ok': True, 'started': False}
+                    # A new pairing need not wait for the old comparison. Its
+                    # worker can only act on the old, still-pending publication.
+                    with _connector_lifecycle(timeout=0, required=True):
+                        if _sole_connector(active):
+                            comparing = not connector_comparison.withdraw(active, restart=False)
             except Exception:
                 pass  # The active trial still owns the lane until reconciliation.
-            return {**current, 'ok': False, 'error': 'remote_access_busy', 'started': False}
+            if comparing:
+                return {**current, 'ok': False, 'error': 'remote_access_busy', 'started': False}
+            current = status(config)
         if current.get("pid_state") == "unknown":
             _report_runtime_status_async(config, event="start_failed", last_error="cloudflared_process_unknown")
             return {**current, "ok": False, "error": "cloudflared_process_unknown", "started": False}

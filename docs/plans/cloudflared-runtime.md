@@ -81,9 +81,12 @@ checks: they include LAN services and still apply if the UI uses that number.
 Before the first confirmed delivery on a macOS version, compare one ordinary
 startup after a reaped launcher failure, three consecutive pre-listener exits,
 two minutes of observed non-registration, or evidence of a delivery failure
-on a registered line at least two minutes old. For network failures require
-an up non-loopback, non-link-local address. This is not an Internet test:
-VPNs and virtual bridges can keep addresses while offline.
+on a registered line at least two minutes old. All four require an up
+non-loopback, non-link-local address. This is not an Internet test: VPNs
+and virtual bridges can keep addresses while offline. Verify the boot
+reservation by reading it back, even when replacing a malformed record.
+Return an unused reservation if the decision is revoked before signalling
+the live line or, for a failed start, permitting the ordinary child.
 
 Registration, including a positive `/ready` response, only describes the
 transport. To remember success, the UI's existing public health probe must
@@ -110,9 +113,12 @@ to the same origin or an HTTP status. Version -1 is not a configured route.
 The comparison uses the configured transport. Publish its pending status
 before exec, poll for the origin every 200 ms and reject a mismatched route
 immediately. Require registration within two minutes and a matching route
-within five seconds of observing registration. Only a delivery comparison
-also needs a public round trip, through that ordinary launch. It cannot earn
-a protected success. These are startup checks, not continuous monitoring.
+within five seconds of observing registration. Resolve missing observations
+by polling within the original deadlines, including at the final locked check.
+Never extend either deadline or carry a good sample across a failed read.
+Only a delivery comparison also needs a public round trip, through that
+ordinary launch. It cannot earn a protected success. These are startup
+checks, not continuous monitoring.
 
 If the comparison fails, stop the verified generation and resume confined
 starts without another comparison this boot. Reconcile an interrupted trial

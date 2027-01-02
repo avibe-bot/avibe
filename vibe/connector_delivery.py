@@ -135,7 +135,7 @@ def carrying(active: dict) -> bool:
 async def observe(scope) -> None:
     """One-way traffic preserves service. It can never grant a permanent receipt."""
     global _inspecting
-    if policy.platform != 'darwin':
+    if policy.platform != 'darwin' or policy.delivery_known():
         return
     from vibe import local_origin
 
