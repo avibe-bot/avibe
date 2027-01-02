@@ -4,7 +4,7 @@
 // is the Apple Health sheet as shipped, and as a member of an Avibe meets it. Static: no handlers, no
 // effects, tokens from ui/src/index.css only.
 import type { ReactNode } from 'react';
-import { Heart, Info } from 'lucide-react';
+import { Heart, Info, Mic } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { cn } from '@/lib/utils';
@@ -126,8 +126,10 @@ export function AiServicesQuestion({
         )}
         {speech && (
           <li data-ai-speech="" className={row}>
-            {/* The product has no mark of this service. */}
-            <span className="w-6 shrink-0" />
+            {/* The product has no mark of this service: its own microphone stands for what the row does. */}
+            <span className="grid w-6 shrink-0 place-items-center">
+              <Mic aria-hidden className="size-[18px]" />
+            </span>
             <span className="min-w-0 flex-1">{t('阿里云百炼', 'Alibaba Cloud Model Studio')}</span>
             {/* The two uses stay whole each when the word takes two lines. */}
             <span className={what}>
