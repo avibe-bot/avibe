@@ -29,6 +29,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
@@ -1537,6 +1538,19 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     test.setTimeout(180_000);
     const ctx = await makeContext(browser, device, { theme: 'light', engine });
     const page = await ctx.newPage();
+    // The line itself: the browser's own "offline" leaves an open WebSocket alive.
+    const home = new URL(ready.base_url);
+    let down = false;
+    const lines = new Set<net.Socket>();
+    const proxy = net.createServer((near) => {
+      if (down) { near.destroy(); return; }
+      const far = net.connect(Number(home.port), home.hostname);
+      near.pipe(far).pipe(near);
+      for (const s of [near, far]) { lines.add(s); s.on('error', () => {}); s.on('close', () => { lines.delete(s); near.destroy(); far.destroy(); }); }
+    });
+    await new Promise<void>((done) => { proxy.listen(0, '127.0.0.1', done); });
+    const base = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
+    const cut = (off: boolean) => { down = off; if (off) for (const s of lines) s.destroy(); };
     const chat = `/chat/${ready.seed.ordinary_chat_id}`;
     const seen: { at: string; notice: string | null; status: string | null; typing: boolean; top: number }[] = [];
     const look = async (at: string) => {
@@ -1549,20 +1563,20 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     };
     const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
     try {
-      await page.goto(`${ready.base_url}${chat}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.goto(`${base}${chat}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(page.getByText('P2_SEED_ANSWER').first()).toBeVisible({ timeout: 20_000 });
       await go('/inbox');
       await page.waitForTimeout(1_500);
       await go(chat);
       await page.waitForTimeout(6_000); // what the device saves of it
       await look('connected');
-      await ctx.setOffline(true);
+      cut(true);
       for (const s of [5, 15, 45]) { await page.waitForTimeout((s === 5 ? 5 : s === 15 ? 10 : 30) * 1_000); await look(`away ${s} s`); }
       await shot(page, outDir, 'p1-open-chat-away-45s');
-      await ctx.setOffline(false);
-      for (const n of [4, 12, 20]) { await page.waitForTimeout(n === 4 ? 4_000 : 8_000); await look(`back ${n} s`); }
+      cut(false);
+      for (const n of [4, 12, 20, 28]) { await page.waitForTimeout(n === 4 ? 4_000 : 8_000); await look(`back ${n} s`); }
       await shot(page, outDir, 'p2-back');
-      await ctx.setOffline(true);
+      cut(true);
       await go('/inbox');
       await page.waitForTimeout(1_500);
       await go(chat);
@@ -1571,6 +1585,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await shot(page, outDir, 'p3-opened-while-away');
     } finally {
       await writeCaseReport(outDir, 'p', { case: 'p', ok: true, seen });
+      proxy.close();
       await ctx.close().catch(() => {});
     }
   });
