@@ -434,6 +434,7 @@ def create_app(
 
     # Falling through admission's transaction, as opposed to answering from inside it.
     _ADMITTED = object()
+    _WRITER_BUSY = object()
 
     async def _run_store_step(operation: Callable[[], Any]) -> Any:
         from core.runtime_work import RuntimeWorkSupervisor
@@ -667,10 +668,13 @@ def create_app(
             nonlocal effective_delivery_intent, execution_id, scope_id, target_was_busy
             with run_update_event_transaction(get_cached_sqlite_engine()) as conn:
                 from sqlalchemy import select
-                from storage.agent_session_rows import reserve_write_lock
+                from storage.agent_session_rows import try_reserve_write_lock
                 from storage.models import agent_runs, agent_sessions
 
-                reserve_write_lock(conn)
+                # The Run is already marked started. Only a refused BEGIN can
+                # repeat: no reads, nonlocal changes, or handoff have happened.
+                if not try_reserve_write_lock(conn, busy_only=True):
+                    return _WRITER_BUSY
                 scope_id = _scope_id_for_session(conn, session_id)
                 dedupe_key = message_deliveries.native_dedupe_key(
                     submission_platform,
@@ -877,11 +881,20 @@ def create_app(
                     )
             return _ADMITTED
 
-        admission_step, admission_cancelled = await _off_loop(_admit_delivery)
-        if admission_cancelled and not delivery_owner_transferred and step_failed(admission_step):
-            # A failed admission moved nothing to the Delivery: answer the cancellation, not its error.
-            answer_caught_cancellation(admission_step)
-        admission = admission_step.result()
+        delay = 0.05
+        while True:
+            admission_step, admission_cancelled = await _off_loop(_admit_delivery)
+            if admission_cancelled and not delivery_owner_transferred and step_failed(admission_step):
+                answer_caught_cancellation(admission_step)
+            admission = admission_step.result()
+            if admission is not _WRITER_BUSY:
+                break
+            if admission_cancelled:
+                raise asyncio.CancelledError
+            # Keep the original claim pending, not a worker or a connection.
+            # Stop may cancel this wait; never exhaust it into a failed Run.
+            await asyncio.sleep(delay)
+            delay = min(0.5, delay * 2)
         if admission is not _ADMITTED:
             if admission_cancelled and not getattr(admission, "delivery_owner_transferred", False):
                 raise asyncio.CancelledError
