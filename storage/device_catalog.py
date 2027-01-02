@@ -147,6 +147,64 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         row['functions'].append({'kind':'health', 'on':True, 'data':[], 'can_change':True})
 
 
+def health_for_list(reg, rows, viewer, instance, identity, store, now):
+    """Read only. Extend the owner's existing catalog, never mutation or audit authority."""
+    from dataclasses import replace
+    from config.v2_config import V2Config
+    from core.handlers.devices import _scope
+    from core.mobile_health_contract import MobileError
+    from storage import device_health_retirement as retire, device_health_source as sources
+    from storage.device_health_history_owner import HistoryOwner
+    from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, Selection
+
+    if store is None:
+        return False, False
+    scope = _scope(V2Config.load())
+    if scope[:2] != (instance, viewer[0]):
+        return None, False
+    owner = retire.observed_owner(reg, scope)
+    # Only a remembered owner (or his own original grant) can see others.
+    owner_sub = identity.get('owner_subject') if identity and identity.get('id') == instance else None
+    if owner and owner_sub and owner.subject != owner_sub:
+        return None, False
+    account = viewer[1] or owner_sub
+    subject = owner.subject if owner else owner_sub
+    if not subject or not account or (account == subject and owner_sub != subject):
+        return False, False
+    history = False
+    has_own_source = False
+    with _paired_reader(store) as private:
+        try:
+            proof = HistoryOwner.capture(reg, instance, subject, (identity or {}).get('owner'))
+            eligible, params = replace(proof, account=account).predicate(private)
+            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
+        except (MobileError, sqlite3.Error, OSError):
+            history = None  # Unknown history does not make the phone list unavailable.
+        if owner is None:
+            return history, False
+        for row in rows.values():
+            person = (row.get('account') or {}).get('subject')
+            if (not person or person == subject or row['push_only'] or row['kind'] != 'iphone_app'
+                    or person != account and not (viewer[2] and account == owner_sub == subject)):
+                continue
+            try:
+                src = sources.current(reg, owner, now, person)
+                if not src.grant or src.grant.device != row['id']:
+                    continue
+                selection = Selection.published(store.source, reg, {'published_identity': src.grant.identity})
+                if selection.awaiting_application(private):
+                    feature = {'kind':'health', 'on':True, 'diagnostic':{'code':APPROVED_WAITING_FOR_PHONE}}
+                else:
+                    device = selection.device(private)
+                    _, feature, _ = next(mobile_registry.paired_rows(private, device['id'], device['instance_id']))
+                row['functions'].append({**feature, 'can_change': person == account})
+                has_own_source |= person == account
+            except (MobileError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration):
+                continue  # A broken member record never takes away a sibling's row.
+    return history, has_own_source
+
+
 def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, source=None):
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:

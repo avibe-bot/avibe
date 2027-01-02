@@ -11698,20 +11698,12 @@ async def device_list():
             return *snap, sign_outs, viewer[2]
 
         def paired_catalog(reg, identity):
-            from contextlib import closing
             from storage.device_legacy_provider import catalog_store
             try:
                 with catalog_store(reg) as store:
-                    history = False
-                    if store is not None and identity and identity.get('owner_subject') and identity['id'] == scope[0]:
-                        from storage.device_health_history_owner import HistoryOwner
-                        owner = HistoryOwner.capture(reg, scope[0], identity['owner_subject'], identity.get('owner'))
-                        with closing(store.open_reader(5)) as private:
-                            private.row_factory = sqlite3.Row  # open_reader already pinned this transaction
-                            eligible, params = owner.predicate(private)
-                            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
-                                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
-                    return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
+                    snap = snapshot(reg, identity or {}, paired_store=store)
+                    history, own = device_catalog.health_for_list(reg, snap[0], viewer, scope[0], identity, store, time.time())
+                    return *snap, {'health_history': history, '_own_health': own}
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure
             except (MobileError, sqlite3.Error, OSError):
@@ -11753,11 +11745,12 @@ async def device_list():
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
     fields = {**fields, **guard_fields}
+    own_health = health_fields.pop('_own_health', False) or health_fields.get('health_history') is True
     if storage_state is not None and 'health_history' in health_fields:
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
         if not reset_in_progress() and context:
-            if storage_state.state == 'ready' and context.owns_instance:
+            if storage_state.state == 'ready' and (context.owns_instance or own_health):
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
                   and context.has_role('member')):
