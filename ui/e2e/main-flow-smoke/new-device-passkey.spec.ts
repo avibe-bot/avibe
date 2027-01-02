@@ -28,6 +28,7 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
   const evidence: EvidenceRecord[] = [];
   const violations: EgressViolation[] = [];
   let behind = '';
+  let atHome = '';
   let chrome: Browser;
   let owner: Awaited<ReturnType<typeof open>>;
   /** The key as its keeper has it: on every device of his. */
@@ -40,12 +41,16 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     await during?.(context);
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
-    const devtools = await context.newCDPSession(page);
+    return Object.assign(page, { keeper: await withKeeper(page) });
+  };
+  /** A keeper of software in this page, with the key as he has it. */
+  const withKeeper = async (page: Page): Promise<{ devtools: CDPSession; authenticatorId: string }> => {
+    const devtools = await page.context().newCDPSession(page);
     await devtools.send('WebAuthn.enable');
     const { authenticatorId } = await devtools.send('WebAuthn.addVirtualAuthenticator', { options: {
       protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
     if (kept) await devtools.send('WebAuthn.addCredential', { authenticatorId, credential: kept as never });
-    return Object.assign(page, { keeper: { devtools, authenticatorId } as { devtools: CDPSession; authenticatorId: string } });
+    return { devtools, authenticatorId };
   };
   /** What the key is after its use: it counts its touches, and an older copy of it is not believed. */
   const keep = async ({ keeper: { devtools, authenticatorId } }: Awaited<ReturnType<typeof open>>) => {
@@ -72,6 +77,7 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     const info = await harness.start({ hostA: NAME });
     expect(info.instances.a.origin).toBe(ORIGIN);
     behind = `https://127.0.0.1:${info.instances.a.port}`;
+    atHome = info.instances.a.local_origin;
     await harness.setIdpMode('normal', false);
     chrome = await playwright.chromium.launch({ args: [`--host-resolver-rules=MAP ${NAME}:443 127.0.0.1:${info.instances.a.port}`] });
   });
@@ -153,6 +159,27 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     await expect(row(owner, 'counts')).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('[data-wait-way]')).toHaveCount(3, { timeout: 20_000 });
     evidence.push({ id: 'BSMOKE-011-NEG', kind: 'negative', engine: 'chromium', status: 'passed', observed: { signed_out_device_stops_it: true } });
+  });
+
+  test('at the computer itself he takes it away, and makes a new one in the page beside it', async () => {
+    kept = undefined;
+    const computer = await open(paired);
+    await computer.goto(`${atHome}/settings/remote-access`);
+    await row(computer, 'counts').locator('[data-passkey-delete]').click();
+    await row(computer, 'counts').locator('[data-passkey-remove]').click();
+    await expect(row(computer, 'none')).toBeVisible();
+    const beside = computer.context().waitForEvent('page');
+    await row(computer, 'none').locator('[data-passkey-make]').click();
+    const page = await beside;
+    await withKeeper(page);
+    await expect(page.locator('[data-passkey-page="ready"]')).toBeVisible({ timeout: 20_000 });
+    // Nobody is signed in there, and what was asked has left the address.
+    expect(page.url()).toBe(`${ORIGIN}/new-device/passkey`);
+    expect(await mayRead(page)).toBe(401);
+    await page.locator('[data-passkey-make]').click();
+    await expect(page.locator('[data-passkey-page="done"]')).toBeVisible({ timeout: 20_000 });
+    await expect(row(computer, 'counts')).toBeVisible({ timeout: 20_000 });
+    evidence.push({ id: 'BSMOKE-013', kind: 'positive', engine: 'chromium', status: 'passed', observed: { made_beside_the_computer: true } });
     await assertZeroLoopbackViolations(harness, violations);
   });
 });
