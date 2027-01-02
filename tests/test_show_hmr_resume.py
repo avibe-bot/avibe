@@ -324,6 +324,51 @@ await settle(); await settle(); await settle();
     assert (result["reloads"], result["pageReloads"]) == (0, 1)
 
 
+@pytest.mark.parametrize("live_update", [False, True])
+@pytest.mark.parametrize("answer", ["({ ok: false, status: 502 })", "{ throw new TypeError('no net'); }"])
+def test_an_edit_missed_in_the_cut_is_asked_for_until_there_is_an_answer(answer, live_update):
+    result = _run(
+        _IN_FRONT
+        + f"""
+sockets[0].drop();
+page.entryStamp = '4-200';
+page.answer = () => {answer};
+sockets[1].open();
+await settle(); await settle(); await settle();
+await online();
+if (page.reloads) throw new Error('no answer is no change');
+page.answer = null;
+if ({str(live_update).lower()}) {{
+  // Another edit comes live before the question is answered.
+  page.entryStamp = '5-300';
+  sockets[1].deliver('{{"type":"update"}}');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+}}
+await online();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, 1, 2)
+
+
+def test_it_stops_asking_once_it_knows():
+    result = _run(
+        _IN_FRONT
+        + """
+sockets[0].drop();
+page.answer = () => ({ ok: false, status: 502 });
+sockets[1].open();
+await settle(); await settle(); await settle();
+page.answer = null;
+await online();
+const asked = page.fetched.length;
+await online(); await online();
+vite.messages.push(String(page.fetched.length - asked));
+"""
+    )
+    assert result["messages"] == ["0"]
+    assert (result["reloads"], result["pageReloads"], result["hmrOpen"]) == (0, 0, True)
+
+
 def test_a_restarted_runtime_gets_its_own_token():
     result = _run(
         _IN_FRONT

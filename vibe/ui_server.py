@@ -22392,16 +22392,33 @@ _SHOW_HMR_RESUME_SCRIPT = """
         });
       });});
     }
-    function reloadIfSourceChanged(){
-      withSourceStamp(function(stamp){if(stamp!==show.contentStamp)location.reload();});
+    // The socket is back: was there an edit meanwhile? Asked until somebody
+    // answers, for an open socket tells nothing of what it missed.
+    var unsure=false;
+    function reloadIfSourceChanged(socket,wait){
+      function mine(){return current===socket&&socket.readyState===1&&!closedByPage;}
+      if(!canAsk())return;
+      unsure=true;
+      askSource(function(stamp){
+        if(!mine())return;
+        if(stamp===null){
+          later(wait,function(){whenVisible(function(){
+            if(mine())reloadIfSourceChanged(socket,Math.min(wait*2,15000));
+          });});
+          return;
+        }
+        unsure=false;
+        if(stamp!==show.contentStamp)location.reload();
+      });
     }
     // An update Vite applied live is source the page already shows: move the
-    // baseline so the next return does not reload for it.
+    // baseline so the next return does not reload for it. Not before the
+    // question above is answered: it would hide the edit that was missed.
     function refreshBaseline(socket){
       clearTimeout(baselineTimer);
       baselineTimer=setTimeout(function(){
         withSourceStamp(function(stamp){
-          if(current===socket&&socket.readyState===1)show.contentStamp=stamp;
+          if(current===socket&&socket.readyState===1&&!unsure)show.contentStamp=stamp;
         });
       },300);
     }
@@ -22418,7 +22435,7 @@ _SHOW_HMR_RESUME_SCRIPT = """
         var queued=pending;pending=[];
         queued.forEach(function(data){socket.send(data);});
         if(!reconnecting)self.dispatchEvent(new Event('open'));
-        else reloadIfSourceChanged();
+        else reloadIfSourceChanged(socket,1000);
       });
       socket.addEventListener('message',function(event){
         if(current!==socket)return;
