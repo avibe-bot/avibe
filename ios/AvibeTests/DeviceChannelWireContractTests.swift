@@ -155,6 +155,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
 
     /// Files this test does not parse, each with why.
     private static let deferred: [String: String] = [
+        "claim_health_connect_member": "somebody who does not own the Avibe is asked with words this App does not have yet; it leaves the claim alone (testAClaimWithWordsThisAppDoesNotKnowIsLeftAlone)",
         "health_days_ack": "an entry point exists in HealthSyncTests (uploader.onComplete) but is not wired to the fixtures here; not covered in this PR",
         "health_days_history_ack": "same as health_days_ack (history stream); not covered in this PR",
         "error_409_grant_retired": "an entry point exists in HealthSyncTests (HealthDeviceClient.overLink) but is not wired to the fixture here; not covered in this PR",
@@ -365,6 +366,12 @@ final class DeviceChannelWireContractTests: XCTestCase {
                 XCTAssertNil(parsed.itemID, name)
             }
         }
+    }
+
+    func testAClaimWithWordsThisAppDoesNotKnowIsLeftAlone() async throws {
+        let parsed = try await claimed("claim_health_connect_member")
+        XCTAssertEqual(parsed.operation, .healthConnect)
+        XCTAssertNil(HealthRequestClaim.request(from: parsed))
     }
 
     func testAnEmptyClaimAnswerIsNoClaimAndNoFailure() async throws {

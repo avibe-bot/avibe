@@ -251,7 +251,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
         config = _fixture_config()
         config.save()
 
-        grants = {"owner": ("owner", "owner"), "member": ("viewer", "email")}
+        grants = {"owner": ("owner", "owner"), "member": ("viewer", "email"), "relative": ("member", "email")}
 
         def mock_device_json(cfg, method, suffix, payload=None, **kwargs):
             assert suffix == "authorization-context" and method == "POST"
@@ -911,6 +911,34 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
             fixtures["result_schedule_canceled_late.json"] = _http_fixture(
                 "POST", routes.RESULT_PATH, late_result_body, late_result_resp
             )
+
+            # A member connects his own, beside the owner: `notice` is the version of the words before the consent
+            # that an App has to know; one that does not leaves the claim alone.
+            accept_instance_account(INSTANCE_ID, "relative", "member")
+            phone_c = _login_phone(
+                config, "relative", "member", installation="iphone-relative", display_name="Relative iPhone"
+            )
+            bearer_c = secrets.token_urlsafe(32)
+            code_c = issue_link_code(phone_c, bearer_c)
+            redeem_c = native.post(routes.REDEEM_PATH, json={"code": code_c, "credential": bearer_c})
+            assert redeem_c.status_code == 200, redeem_c.text
+            auth_c = {"Authorization": "Bearer " + bearer_c}
+            manifest_c = native.put(
+                routes.MANIFEST_PATH, headers=auth_c, json={**manifest_body, "capabilities": {"health": "available"}}
+            )
+            assert manifest_c.status_code == 200, manifest_c.text
+            connect_c = phone_c.signed.post(
+                routes.SIGNED_HEALTH_CONNECT_PATH, base_url=ORIGIN, headers=csrf_headers(phone_c.signed, ORIGIN), json={}
+            )
+            assert connect_c.status_code == 200, connect_c.text
+            pushed_payloads.clear()
+            claim_member_resp = native.post(routes.CLAIM_PATH, headers=auth_c, json=poll_body)
+            assert claim_member_resp.status_code == 200, claim_member_resp.text
+            fixtures["claim_health_connect_member.json"] = _http_fixture(
+                "POST", routes.CLAIM_PATH, poll_body, claim_member_resp
+            )
+            member_args = claim_member_resp.json()["requests"][0]["args"]
+            assert member_args["notice"] == 2 and "replaces_device_name" not in member_args
 
             # ------------------------------------------------------------------
             # 5. 503 instance_eligibility_unavailable: proof unavailable on claim
