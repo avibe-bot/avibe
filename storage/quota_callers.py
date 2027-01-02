@@ -21,14 +21,14 @@ MEMBER = "quota-member:"
 AUTOMATIC = ("scheduled", "task_run", "watch")
 
 WAITING_PREFIX = (
-    "#<{session}> was cut at {cut_at}: the quota of {cause_source} ran out. "
+    "#<{session}> was cut at {cut_at}: {cause}. "
     "It continues by itself when its route is available again{expected}"
 )
 CANCEL = "\nTo end it instead: `vibe runs cancel {run_id}`."
 WAITING = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
-    "#<{session}> was stopped{by} while it waited for quota and will not continue. "
+    "#<{session}> was stopped{by} while it waited for {what} and will not continue. "
     "What it wrote before the cut at {cut_at} is in its record."
 )
 # Only what the stop recorded: a person's Stop control, or the Session whose
@@ -234,14 +234,15 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
         prior = metadata.get("quota_wait") or {}
         waiting = prior.get("notice")
         if not waiting and owner["state"] != "accepted":
-            reset = cut.get("reset_at")
+            reset, source = cut.get("reset_at"), " ".join(cut["source_label"].splitlines())
             waiting = _notify(conn, run, "waiting", WAITING.format(
                 session=run["session_id"], cut_at=_time(cut["at"]), run_id=rid,
-                cause_source=" ".join(cut["source_label"].splitlines()),
+                cause=f"{source} was not available" if cut.get("away") else f"the quota of {source} ran out",
                 expected=EXPECTED.format(reset_at=_time(reset)) if reset and store._utc_instant(reset) > store._utc_instant(cut["at"]) else "",
             ))
         store._rebind_runs(conn, [rid], delivery["id"], source_turn_id=cut["turn_id"],
-                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting})
+                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting,
+                                       **({"away": True} if cut.get("away") else {})})
     if not store.cas_delivery(conn, owner["id"], expected_version=owner["version"], expected_states=(owner["state"],),
                               values={}, history_event={"kind": "quota_participants", "version": 1, "members": members}):
         raise RuntimeError("lost quota group")
@@ -298,7 +299,9 @@ def stop_outcomes(
                 or members.get(run["delivery_id"]) != rid):
             continue
         metadata = store._json_object(run["metadata_json"])
-        line = partial(STOPPED.format, session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))
+        wait = metadata["quota_wait"]
+        line = partial(STOPPED.format, session=owner["session_id"], cut_at=_time(wait["at"]),
+                       what="its provider" if wait.get("away") else "quota")
         outcome = line(by=_by(stopped_by))
         metadata["quota_stopped"] = True
         if _by(stopped_by):

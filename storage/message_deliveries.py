@@ -3500,12 +3500,15 @@ def _outage_hold_query(route: tuple[str, str]) -> Select:
 def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any]]:
     """Live FIFO candidates; Session and route eligibility belong to the runtime owner."""
     from storage.messages_service import canonical_message_timestamp
-    from storage.quota_continuations import cuts
+    from storage.quota_continuations import cuts, pressed
 
     def route_order(row):
         # Keep a wait's Session position across re-cuts, but let other
         # Sessions try the route before that same request gets another turn.
+        # Where somebody pressed Retry, his chat is the next.
         history = cuts(row) if is_quota_row(row) else []
+        if history and pressed(row):
+            return "", row["id"]
         cut_at = history[-1].get("at") if history else None
         return canonical_message_timestamp(cut_at or row["submitted_at"]) or "", row["id"]
 
@@ -3640,7 +3643,7 @@ def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
 
 
 _QUOTA_MINUTES = (5, 10, 20, 30)
-_AWAY_MINUTES = (1, 2, *_QUOTA_MINUTES)  # Most outages are short.
+AWAY_MINUTES = (1, 2, *_QUOTA_MINUTES)  # Most outages are short.
 
 
 def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
@@ -3650,7 +3653,7 @@ def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
     try:
         minutes = pace["minutes"]
         remaining = (_utc_instant(pace["next"]) - now).total_seconds()
-        if type(minutes) is int and minutes in _AWAY_MINUTES and remaining <= 1800:
+        if type(minutes) is int and minutes in AWAY_MINUTES and remaining <= 1800:
             return minutes, remaining
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         pass
@@ -3682,7 +3685,7 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
             if cut.get("reset_at"):
                 state.pop("quota_pace", None)
             elif trial or person or not prior:
-                steps = _AWAY_MINUTES if cut.get("away") else _QUOTA_MINUTES
+                steps = AWAY_MINUTES if cut.get("away") else _QUOTA_MINUTES
                 further = trial and prior and not person
                 minutes = next((step for step in steps if step > prior), steps[-1]) if further else steps[0]
                 state["quota_pace"] = {"minutes": minutes, "next": (now + timedelta(minutes=minutes)).isoformat()}

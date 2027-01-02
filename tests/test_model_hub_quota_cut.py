@@ -587,6 +587,27 @@ def test_quota_cut_facts_require_the_current_exact_ending(tmp_path, guard, proje
         assert (facts.source_id, facts.source_label, facts.requested_model) == ("src_primary01", "Primary", "shared-model")
 
 
+@pytest.mark.parametrize("refusal,lifted", [
+    (_outcome(RawOutcomeKind.HTTP_ERROR, status=429, source_id=TEAM), True),
+    (_quota(TEAM), False),  # Nobody brings a quota back by pressing.
+])
+async def test_his_press_asks_a_provider_that_rests_at_once_and_only_where_it_was_away(tmp_path, refusal, lifted):
+    service, clock, models = configured_service(
+        tmp_path, sources=[_source(TEAM, "Team")],
+        outcomes=[refusal] * (2 if lifted else 1) + [_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=TEAM)])
+    route = "codex", models["codex"]
+    facts, _, _ = await _post_turn(service, models["codex"])
+    assert facts is not None and facts.away is lifted
+    asked = len(service.adapter.invocations)
+    assert not await service.route_eligible_for_held_trial(*route)
+    await service.try_away_route_now(*route)
+    assert await service.route_eligible_for_held_trial(*route) is lifted
+    if lifted:
+        facts, _, _ = await _post_turn(service, models["codex"])
+        assert facts is None
+        assert len(service.adapter.invocations) == asked + 1
+
+
 @pytest.mark.parametrize("supply,away,cut", [
     ("waiting", True, True), ("degraded", True, True), ("ok", True, True), ("interrupted", True, False),
     ("ok", False, False),

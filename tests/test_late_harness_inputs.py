@@ -279,7 +279,7 @@ def test_quota_trial_does_not_relabel_transferred_work_as_a_late_input(managers,
     _run(engine, "transfer", row["id"], source_kind="agent", created_at="2026-11-29T11:00:00Z")
     with _reads(other) as reads:
         trial = _render(restarted, [row])
-    assert trial.startswith("[Harness: continuation after a quota stop]\n") and LATE_HOW not in trial
+    assert trial.startswith("[Harness: continuation after a cut]\n") and LATE_HOW not in trial
     assert not any("agent_runs.created_at" in sql.partition("FROM")[0] for sql, _ in reads)
 
 

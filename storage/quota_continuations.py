@@ -19,8 +19,10 @@ from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
 _CLOCK_MARGIN = timedelta(minutes=1)
-# So often in a row a chat may fail while others get through. Then it is its own request, not the provider.
+# So often in a row a chat may fail while others get through. Then it is its own request, not the provider. Until then
+# it keeps its own distances, or it would put the provider to rest for everybody again and again.
 _TRIES_BESIDE_OTHERS = 8
+_PRESSED = "quota_pressed"
 Row = dict[str, Any]
 
 
@@ -113,10 +115,22 @@ def wake(controller: Any) -> None:
 
 
 def try_now(conn: Connection, owner: Row) -> None:
-    """He pressed Retry and waits for nobody's distance. A provider that is away may be back at any moment; a quota is not."""
+    """He pressed Retry: his chat is the next to try, at once. A provider that is away may be back at any moment; a quota is not.
+
+    The Hub's own rest after the last failure is lifted where the press arrives (``try_away_route_now``).
+    """
     cut, route = current_cut(conn, owner), store.outage_route(conn, owner)
     if cut and cut.get("away") and route and owner["state"] == "queued":
         store.forget_quota_distance(conn, route)
+        store.cas_delivery(conn, owner["id"], expected_version=owner["version"], expected_states=("queued",), values={},
+                           history_event={"kind": _PRESSED, "at": store.turn_now_iso()})
+
+
+def away_route(engine: Engine, owner_id: str) -> tuple[str, str] | None:
+    with engine.connect() as conn:
+        owner = store.get_delivery(conn, owner_id)
+        cut = current_cut(conn, owner) if owner and owner["state"] == "queued" else None
+        return store.outage_route(conn, owner) if cut and cut.get("away") else None
 
 
 def try_wake(controller: Any, *, turn_id: str | None = None) -> None:
@@ -168,6 +182,22 @@ async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | 
 def cuts(row: Row) -> list[Row]:
     return [event for event in store._history(row.get("delivery_history_json"))["events"]
             if isinstance(event, dict) and event.get("kind") == KIND]
+
+
+def pressed(row: Row) -> bool:
+    """Whether he pressed Retry since the last cut."""
+    kinds = [event.get("kind") for event in store._history(row.get("delivery_history_json"))["events"] if isinstance(event, dict)]
+    return next((kind for kind in reversed(kinds) if kind in (KIND, _PRESSED)), None) == _PRESSED
+
+
+def rests_alone(row: Row) -> bool:
+    """It failed while others got through: its next try is its own matter, and nobody waits for it."""
+    history = cuts(row) if store.is_quota_row(row) else []
+    beside = history[-1].get("failed_beside_others") if history else 0
+    if not beside or pressed(row):
+        return False
+    minutes = store.AWAY_MINUTES[min(beside, len(store.AWAY_MINUTES)) - 1]
+    return store._utc_instant(history[-1]["at"]) + timedelta(minutes=minutes) > store._utc_instant(store.turn_now_iso())
 
 
 def latest_cut_turn_id(row: Row) -> str | None:
@@ -266,7 +296,8 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             event["unanswered"] = last["unanswered"]
     if cut.get("away"):
         beside = previous[-1].get("failed_beside_others", 0) if previous else 0
-        beside = 0 if quota_episode._progress(conn, turn, cut) else beside + bool(
+        # room: the mark that every silent ending in a chat app leaves is no progress.
+        beside = 0 if quota_episode._progress(conn, turn, cut, room=True) else beside + bool(
             store.outage_route_state(conn, route).get("verified"))
         if beside > _TRIES_BESIDE_OTHERS:
             return None
@@ -359,7 +390,7 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = (), *, marked
     else:
         tail = ("Messages that came after it were cut too and are not answered yet." if cut.get("unanswered") else
                 "If that work is done by now, output only `<silent>reason</silent>`.")
-    why = f"{source} could not be reached, so it did not finish" if cut.get("away") else (
+    why = f"{source} was not available, so it did not finish" if cut.get("away") else (
         f"the quota of {source} ran out before it finished")
     text = (
         f"Your {position} Turn was cut at {at}: {why}. "

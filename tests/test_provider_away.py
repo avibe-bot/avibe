@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 
 import pytest
 
-from storage import agent_events_service, message_deliveries as store, quota_continuations as quota, quota_notices
+from core.backend_failure_retry import RetryUnavailable, reserve_retry
+from core.input_admission import InputEnvelope, InputProvenance, InputSender
+from storage import (
+    agent_events_service, message_deliveries as store, messages_service, quota_continuations as quota, quota_notices,
+)
 from tests import test_quota_episode as episodes
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_quota_continuation import ROUTE, _cut, _evidence
@@ -18,6 +22,7 @@ from tests.test_quota_episode import episode  # noqa: F401
 from tests.test_quota_route_distance import _try, policy_clock  # noqa: F401
 from tests.test_quota_wait_queue import queue  # noqa: F401
 from tests.test_session_delivery_fsm import _fsm_schema_template, _seed_session, managers  # noqa: F401
+from vibe.authorization import instance_owner_context
 
 SID = "held"
 WAITS = {"en": "Can't reach Fixture1. This goes on by itself when it's back.", "zh": "连不上 Fixture1，恢复以后自己接着做。"}
@@ -61,7 +66,8 @@ def test_a_used_up_quota_keeps_its_own_distances_after_an_outage(managers, polic
     assert _try(gate, engine)
 
 
-def test_a_chat_that_alone_fails_while_others_get_through_ends_as_before(managers, policy_clock):
+@pytest.mark.parametrize("silent", [False, True])  # In a chat app every failed try leaves the mark of a silent ending.
+def test_a_chat_that_alone_fails_while_others_get_through_ends_as_before(managers, policy_clock, silent):
     gate, _, engine, _, _ = managers
     _seed(engine, SID)
     tries = 0
@@ -69,7 +75,12 @@ def test_a_chat_that_alone_fails_while_others_get_through_ends_as_before(manager
         policy_clock[0] += 31
         with engine.begin() as conn:
             assert store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
-        _cut(gate, _try(gate, engine), away=True)
+        turn = _try(gate, engine)
+        if silent:
+            with engine.begin() as conn:
+                agent_events_service.append(conn, scope_id=None, session_id=SID, platform="slack", turn_id=turn,
+                                            event_type="silent_terminal", text="")
+        _cut(gate, turn, away=True)
         tries += 1
         assert tries < 20
     assert tries == 9
@@ -93,6 +104,38 @@ def test_it_waits_on_as_long_as_nobody_gets_through_and_as_long_as_it_gets_ahead
         assert _waits(engine)
 
 
+def test_a_chat_that_alone_fails_keeps_its_own_distance_and_holds_up_nobody(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    tries = []
+    for minute in range(70):
+        policy_clock[0] = minute
+        with engine.begin() as conn:  # All the time others get through.
+            store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+        if gate._outage_candidates(ROUTE)[1]:
+            tries.append(minute)
+            _cut(gate, _try(gate, engine), away=True)
+    assert tries == [0, 1, 3, 8, 18, 38, 68]
+
+
+def test_the_chat_where_he_pressed_is_the_next_to_try(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, "first", "second", "his")
+    policy_clock[0] = 1
+    _cut(gate, _try(gate, engine), away=True)
+    policy_clock[0] = 2
+    with engine.begin() as conn:
+        quota.try_now(conn, quota.pending(conn, "his"))
+    order = []
+    for minute in (2, 3, 5, 10):
+        policy_clock[0] = minute
+        turn = _try(gate, engine)
+        with engine.connect() as conn:
+            order.append(store.get_turn(conn, turn)["session_id"])
+        _cut(gate, turn, away=True)
+    assert order == ["his", "second", "first", "his"]  # Once. Then it is one of them again.
+
+
 @pytest.mark.parametrize("away", [True, False])
 def test_his_press_tries_at_once_where_the_provider_is_away(managers, policy_clock, away):
     gate, _, engine, _, _ = managers
@@ -110,7 +153,7 @@ def test_the_model_is_told_what_happened_and_what_it_had_done():
     cut = {"at": "2026-12-25T00:00:00Z", "source_label": "Fixture", "reply": False, "tool_calls": 2, "tool_results": 2,
            "model_output_possible": True, "away": True}
     first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
-    assert ": Fixture could not be reached, so it did not finish. Before the cut it had completed 2 tool calls. " in first
+    assert ": Fixture was not available, so it did not finish. Before the cut it had completed 2 tool calls. " in first
     assert "quota" not in first and second.startswith("The route is available again since ")
 
 
@@ -122,12 +165,45 @@ def test_the_sentence_names_no_quota_and_no_time(language):
     assert quota_notices.send_plain_text(cut) == OVER[language]
 
 
-@pytest.mark.usefixtures("the_old_way")
-async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(queue, monkeypatch):
+@pytest.fixture
+def away(queue, monkeypatch, the_old_way):
     facts = episodes.QuotaCutFacts
     monkeypatch.setattr(episodes, "QuotaCutFacts", lambda *args: replace(facts(*args), away=True))
     monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     queue.wait_text = WAITS["en"]
+    return queue
+
+
+def _press(queue):
+    with queue.engine.begin() as conn:
+        rows = messages_service.list_session_messages(conn, session_id=queue.sid, types=messages_service.TRANSCRIPT_TYPES,
+                                                      authorization_context=instance_owner_context())["messages"]
+        notice = [row for row in rows if row["type"] == "notify"][-1]
+        return reserve_retry(
+            conn, session_id=queue.sid, notice_id=notice["id"], authorization=instance_owner_context(),
+            envelope=InputEnvelope(session_id=queue.sid, scope_id=None, sender=InputSender("user"), kind="user", text="Retry",
+                                   dispatch_text="Retry", provenance=InputProvenance(source="failure_retry")))["id"]
+
+
+async def test_every_press_finds_the_one_wait_and_adds_no_work(away):
+    queue = away
+    await queue.person()
+    for _ in range(3):  # He presses, it is tried, it is still away, and he presses on the same line again.
+        with queue.engine.connect() as conn:
+            waits = quota.pending(conn, queue.sid)["id"]
+        assert _press(queue) == waits
+        await queue.recover()
+        with pytest.raises(RetryUnavailable):
+            _press(queue)  # While it is being tried.
+        await queue.cut("quota_continuation")
+    await queue.recover()
+    await queue.reply("quota_continuation", "Plan ready")
+    assert [text for kind, text in queue.chat() if kind == "result"] == ["Plan ready"]
+    assert not _waits(queue.engine, queue.sid) and [kind for _, kind, _ in queue.turns] == ["person"] + ["quota_continuation"] * 4
+
+
+async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(away):
+    queue = away
     await queue.person()
     for _ in range(3):  # It is still away, and nobody hears that again.
         await queue.recover()
@@ -135,7 +211,7 @@ async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(queue, monke
     assert queue.chat() == [("user", "Write the plan"), ("notify", WAITS["en"])]
     await queue.recover()
     told = await queue.reply("quota_continuation", "Plan ready")
-    assert "Fixture1 could not be reached" in told and "Write the plan" not in told
+    assert "Fixture1 was not available" in told and "Write the plan" not in told
     assert [row for row in queue.chat() if row[0] != "harness"] == [
         ("user", "Write the plan"), ("notify", OVER["en"]), ("result", "Plan ready"),
     ]
