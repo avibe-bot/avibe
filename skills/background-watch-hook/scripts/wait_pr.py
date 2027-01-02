@@ -598,11 +598,11 @@ def _codex_summary_code_review(body: str) -> dict[str, Any] | None:
     return code_review if isinstance(code_review, dict) else None
 
 
-def _has_check(repo: str, head: str, token: str | None) -> bool:
+def _has_check(repo: str, head: str, token: str | None, cache: Any = None) -> bool:
     # Existence only. Include skipped checks, unselected workflows and external CI.
     url = f"https://api.github.com/repos/{repo}/commits/{head}"
-    runs = github_get(f"{url}/check-runs?filter=all&per_page=1", token)["check_runs"]
-    statuses = [] if runs else github_get(f"{url}/statuses?per_page=1", token)
+    runs = github_get(f"{url}/check-runs?filter=all&per_page=1", token, cache=cache)["check_runs"]
+    statuses = [] if runs else github_get(f"{url}/statuses?per_page=1", token, cache=cache)
     if not isinstance(runs, list) or not isinstance(statuses, list):
         raise RuntimeError("Invalid GitHub check or status inventory")
     return bool(runs or statuses)
@@ -3511,7 +3511,7 @@ def main() -> int:
             if args.seed_state or status != "open" or (now - since).total_seconds() < 45 * 60:
                 return None
             if pickup.get(head) != "checks":
-                probe = github_request(lambda: _has_check(args.repo, head, token), unauthenticated=token is None)
+                probe = github_request(lambda: _has_check(args.repo, head, token, cache), unauthenticated=token is None)
                 if probe.error:
                     print(f"GitHub pickup check failed: {probe.error}", file=sys.stderr)
                     return None
