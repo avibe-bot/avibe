@@ -202,6 +202,16 @@ const server = createServer({ cert, key }, async (req, res) => {
     }
     if (path.startsWith('/auth/v1/')) {
       if (req.headers.cookie) return sendJson(400, { error: 'unexpected_cookie' });
+      if (path === '/auth/v1/otp' && req.method === 'POST') {
+        // The real one needs a few seconds until the mail is on its way; the address field stands there meanwhile.
+        await new Promise((done) => setTimeout(done, 5000));
+        return sendJson(200, {});
+      }
+      if (path === '/auth/v1/verify' && req.method === 'POST') {
+        console.log(`[https] a code came: ${body.token}`);
+        if (body.token !== '654321') return sendJson(403, { code: 403, error_code: 'otp_expired', msg: 'Token has expired or is invalid' });
+        return sendJson(200, { access_token: 'fixture-normal', refresh_token: 'fixture-refresh' });
+      }
       if (path === '/auth/v1/token' && req.method === 'POST') {
         stats.passwordSignIns++;
         if (body.email !== account.email || body.password !== 'fixture-password') {
