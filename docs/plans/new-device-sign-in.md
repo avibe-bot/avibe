@@ -84,7 +84,8 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 - **Who answers**: the owner (`vibe_instance_access_source = owner`, the account pinned above) or the person at the
   computer for any device; everybody else for the devices of his own account. Only a confirmed device has a session to
   answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.
-- **Ways in**: the card on a confirmed device, the same card at the computer, and `vibe remote allow` in its terminal.
+- **Ways in**: the card on a confirmed device, the same card at the computer, `vibe remote allow` in its terminal, and his
+  passkey (Part 3).
 - **A yes** holds for that browser and that account, for an hour until it is used: the device signs in once more through
   the ordinary door. A no wins, also when it comes later; then the device is signed out.
 - **What ends a yes**: signed out by itself, from elsewhere or by the mail's link; 400 days without a visit. A sign-in
@@ -114,9 +115,50 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 | `refused` | a no; the next sign-in asks again |
 | `gone` | signed out from elsewhere |
 
+## Part 3: the passkey
+
+For when none of his devices is with him and he is not at the computer. Decided by the owner on 2027-01-02: a passkey of its own,
+apart from the one he signs in to avibe.bot with and from the Vault's. This Avibe keeps its public half and judges every touch;
+avibe.bot has no part in it.
+
+- **Its name is this Avibe's own address** (relying party: the host of the public address). A browser offers it on a page there and
+  on no other, so the sign-in at avibe.bot never lists it, and no other Avibe's page can ask for it. `/.well-known/webauthn`, by which an
+  address may lend its passkeys to others, is always "not found". A changed address ends the key for good, and the row says so.
+- **One at a time.** A new one takes the place of the one before in the same write. The page makes each under a holder of its own, for a store
+  overwrites a key whose holder comes again, also where this Avibe did not take the new one. A store lists it as "Confirm new devices" with the
+  address, and the row shows where it is kept, as far as the key says so, and the day it was made.
+- **He makes it where he is in**, on a confirmed device of the owner's own, and only while the switch is on: with it off, anybody signed
+  in as him could prepare one. The row under the switch
+  is there as long as the switch is on. His other confirmed devices are told of a new one. No Agent makes, touches or removes it.
+- **At the computer itself** the pages stand at 127.0.0.1, where no browser makes a passkey for a name. The browser beside it opens
+  `/new-device/passkey#…` at this Avibe's own address, one button, without a sign-in. It can answer only what was asked at the
+  computer a moment ago; the question stands behind the `#`, which no server and no log sees. The page takes it out of the address bar before
+  anything is drawn; a browser that syncs its open tabs may show it on his other devices until then.
+- **The question** is 32 bytes made here, for one purpose (making, touching again, or this one waiting device), one browser, five minutes, good
+  once. The page has it before the press, for Safari asks only straight from one.
+- **Home judges** (`storage/device_passkeys.py`): its own question; its own public address as the page, not framed, and as the key's name; the
+  person there and verified; the signature by the public half written down when it was made; the counter as seen here. A yes is the same as any
+  other: the device signs in once more through the ordinary door. But none of his devices said it, so a mail and a notice that have not
+  gone out by then still do, at once and as those of a sign-in.
+- **What stops it**: the end from elsewhere of one of his own devices that was let in, by a sign-out, the mail's link, or a late no
+  (`device_passkeys.stop`, wherever a device leaves). Passkeys are synced: this one may lie on the phone he lost. It counts again once he touches
+  it where he is in, and a question asked before is too late. The row names the device. An entry that is gone already, his own sign-out on the
+  device itself, and other people's devices take nothing. Nor does a sign-out at avibe.bot itself: it ends
+  the sign-in, and the device stays confirmed here too. A lost phone is signed out in this Avibe's own list.
+- **What ends it**: he deletes it; another owner or pairing; a changed address. Turning the switch off keeps it, and the row shows it again with
+  the switch.
+- **For whom**: the owner's own account only. The waiting page tells the browser which key to ask for, by its identifier, and nothing else of it. Five wrong answers end this way for that request; the
+  others stay.
+- **What it does not hold against**: whoever has this passkey, and whoever controls the address itself, as above. A key made after
+  a phone was lost reaches that phone too while it is still in the same account of its store. A page at this address, a shared
+  Show Page too, can ask for the touch like the waiting page; it gets a question only in a browser that itself waits or is in as the owner.
+- **Not there**: for an organisation, in a page saved to the home screen, in the Desktop app's window to another computer's Avibe, and in the iPhone
+  app until it names the capability `homePasskey`, and there only for an address under avibe.bot. There the row says that it can be done in a browser.
+
 ## Going back to an older version
 
-Both tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
+All tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
 signed out in either direction. The switch means nothing to an older version: there new devices come in unasked. Back
 on this version, whoever came in meanwhile has to be confirmed. And a browser that came for the first time meanwhile is new once more: its
-number has no mark and is not in the list.
+number has no mark and is not in the list. A device that was signed out while an older version ran did not stop the
+passkey: if it was lost, he deletes the passkey and makes a new one.

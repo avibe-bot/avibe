@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import i18n from 'i18next';
 
 import { ApiError, INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
-import type { InboxFeedResult, InboxFirstLetter, InboxSession } from './ApiContext';
+import type { ArchiveUnavailableSummary, InboxFeedResult, InboxFirstLetter, InboxSession } from './ApiContext';
 import { inboxReadStartedAt } from '../lib/apiClient/domains/sessionsApi';
 import { ToastContext } from './ToastContext';
 import { seenThread } from '../components/workbench/letters/threadsApi';
@@ -326,6 +326,17 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const { active: feedActive, isActive: isFeedActive, activate: activateFeed } =
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
+  const archiveUnavailable = useMemo<ArchiveUnavailableSummary | null>(() => {
+    const ids = inboxSessions
+      .filter((s) => s.archive_unavailable)
+      .map((s) => s.session_id);
+    if (ids.length === 0) return null;
+    return {
+      code: 'archive_unavailable',
+      affected_session_ids: ids,
+      recovery_action: 'restore_matching_archive',
+    };
+  }, [inboxSessions]);
   const [firstLetters, setFirstLetters] = useState<InboxFirstLetter[]>([]);
   const [appBadgeFirstLettersCount, setAppBadgeFirstLettersCount] = useState(0);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
@@ -2502,12 +2513,14 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
       ...actionsValue,
     }),
     [
       actionsValue,
+      archiveUnavailable,
       categoryBySession,
       firstLetters,
       inboxSessions,
@@ -2537,6 +2550,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
     }),

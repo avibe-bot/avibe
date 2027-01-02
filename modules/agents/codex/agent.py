@@ -858,17 +858,17 @@ class CodexAgent(BaseAgent):
                 if interrupted_request:
                     await self._remove_ack_reaction(interrupted_request)
 
-            # Render once at the actual Turn boundary. Besides keeping the
-            # payload byte-stable, this avoids repeating admission
-            # side effects while the same request refreshes and starts.
+            # Only a thread already loaded before this request needs a refresh.
+            # Start, resume and fork all took this Turn's shell config at open.
+            # Rechecking it here can resume a new thread before its first rollout.
             if not prompt_rendered:
                 developer_instructions = await self._build_thread_developer_instructions(request)
                 prompt_rendered = True
-            await self._refresh_thread_developer_instructions_if_needed(
-                transport,
-                request,
-                thread_id,
-            )
+                await self._refresh_thread_developer_instructions_if_needed(
+                    transport,
+                    request,
+                    thread_id,
+                )
             self._bind_runtime_agent_session_id(request)
             thread_id = await self._start_turn(
                 transport,

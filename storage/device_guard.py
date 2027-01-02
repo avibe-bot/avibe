@@ -17,6 +17,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, known_devices
 from storage.known_devices import EXTENSION, GONE, SEEN, Origin
+from storage.models import remote_device_passkeys as passkeys
 from storage.models import remote_device_push_links as push_links
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -76,6 +77,15 @@ def is_named(row, named: Mapping[str, Any] | None) -> bool:
     return bool(named["owner"]) and (row["email"] or "").casefold() == named["owner"].casefold()
 
 
+def _only_his(conn, owner: str | None) -> None:
+    """A passkey goes with the owner it was made for: named another one, it lets nobody in for him. Nor does what was asked under the one before."""
+    from storage import device_passkeys
+
+    device_passkeys.drop_questions(conn)
+    if owner:
+        conn.execute(passkeys.delete().where(passkeys.c.subject != owner))
+
+
 def unpin(conn) -> None:
     """The pairing ended, and with it who the owner was. The switch stays on."""
     conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json="{}"))
@@ -91,6 +101,7 @@ def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject:
     if is_on(conn):
         return len({row["device_id"] for row in live})
     conn.execute(insert(state_meta).values(key=_KEY, value_json=json.dumps({"owner": owner}), updated_at=str(now)))
+    _only_his(conn, owner)
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing == KNOWN).values(standing=SEEN))
     yes = dict(standing=KNOWN, yes_by="guardOn", yes_device=None, yes_at=now, waits_until=None)
     for row in live:
@@ -262,19 +273,28 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
     if row["standing"] == KNOWN:
         if yes:
             return "yes"
+        from storage import device_passkeys
+
+        device_passkeys.stop(conn, row, now)  # In this write: by the next one it may have signed out by itself.
         if row["session_id"]:
             return "end"
     elif row["waits_until"] <= now:
         return "expired"
     values = dict(standing=KNOWN, yes_by=by, yes_device=device, yes_at=now, waits_until=now + YES_SECONDS) if yes else dict(standing=REFUSED)
     conn.execute(known.update().where(known.c.key == key).values(**values))
-    conn.execute(mails.delete().where(mails.c.device_key == key))
+    owed = mails.c.device_key == key
+    if yes and by == "passkey":
+        # None of his devices said this yes: what has not gone out by now says that the device is in, and is not put off.
+        conn.execute(mails.update().where(owed).values(kind="signed_in", next_at=now, rung=0))
+    else:
+        conn.execute(mails.delete().where(owed))
     if not yes:
         known_devices.end_link(conn, row, now)
     device_activity.record(conn, kind="letIn" if yes else "keptOut", binding=binding, subject=row["subject"], device=row["device_id"], now=now,
                            actor=actor, actor_subject=actor_subject, name=row["display_name"])
     if yes and is_named(row, named) and owner_of(conn) is None:
         conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json=json.dumps({"owner": row["subject"]}), updated_at=str(now)))
+        _only_his(conn, row["subject"])
     return "yes" if yes else "no"
 
 

@@ -135,8 +135,8 @@
         "why": "Avibe couldn't read its database. Nothing was changed."
       },
       "registry_recovery_files_present": {
-        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
-        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+        "do": "Leave everything as it is and write to <mail>{{support}}</mail>. We'll help you recover it.",
+        "why": "Avibe's database is missing or empty. Nothing was changed."
       },
       "registry_busy": {
         "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
@@ -4586,6 +4586,7 @@
     "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
     "restart_to_link_phone": "Restart Avibe once to use phone features.",
+    "restart_to_link_phone_linked": "<restart>Restart Avibe once</restart> to use phone features.",
     "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
     "remote_access_credentials_corrupt": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
     "invalid_field_name": "Use 1–64 lowercase letters, digits or underscores for field names, starting with a letter.",
@@ -4608,6 +4609,8 @@
     "retry_pending_input": "This conversation already has pending input. Retry would duplicate or reorder it.",
     "retry_original_unavailable": "The original unsent input is no longer available for a safe retry.",
     "runtime_install_inspection_failed": "Show Runtime status could not be inspected. No install or repair was attempted.",
+    "archive_unavailable": "This older conversation can't be read right now: the file that holds it is missing or damaged. A Bot can help you bring it back from a backup.",
+    "archive_unavailable_many": "{{count}} older conversations can't be read right now: the file that holds them is missing or damaged. A Bot can help you bring them back from a backup.",
     "model_hub_engine_archive_checksum_mismatch": "The CPA download failed its integrity check. Retry the installation.",
     "model_hub_engine_archive_download_failed": "CPA could not be downloaded. Check your network connection and retry.",
     "model_hub_engine_archive_size_mismatch": "The CPA download size did not match this Avibe release.",
@@ -10806,11 +10809,10 @@
     },
     "guard": {
       "title": "New devices need my confirmation",
-      "lead": "A device not seen before gets in only once you tap “It’s me”.",
-      "lastWay": "If none of your other devices works any more, a new one can be confirmed only on the computer that runs Avibe.",
+      "lead": "A device we haven’t seen gets in only after you tap “It’s me”.",
       "desktopFirst": "Avibe desktop apps on other computers have to be updated before they can open this one again.",
-      "justOn_one": "The {{count}} device below is signed in now and counts as confirmed from this moment. Please check it: open one you do not know and sign it out.",
-      "justOn_other": "The {{count}} devices below are signed in now and count as confirmed from this moment. Please check them: open one you do not know and sign it out.",
+      "justOn_one": "The device below counts as confirmed. If you don’t know it, open it and sign it out.",
+      "justOn_other": "The {{count}} devices below count as confirmed. If you don’t know one, open it and sign it out.",
       "justOnDismiss": "OK",
       "failed": "That did not work. Try again.",
       "waiting": "Waiting for you",
@@ -10846,6 +10848,7 @@
       "yesBy": {
         "device": "On {{device}}",
         "host": "On the computer that runs Avibe",
+        "passkey": "With a passkey",
         "guardOn": "Signed in when the switch was turned on"
       },
       "wait": {
@@ -10856,12 +10859,18 @@
         "ownerHow": "Ask them to open Avibe and tap “Allow”",
         "full": "Too many new devices are already waiting, so this one cannot come in for now. Answer them first on a device you use, or on the computer that runs Avibe, then sign in again.",
         "thisDevice": "This device",
-        "ways": "Either way works",
+        "ways": "Any of these works",
         "known": "A device you use",
         "knownHow": "Open Avibe, tap “It’s me”",
         "knownNone": "None yet",
         "host": "The computer that runs Avibe",
         "hostHow": "Open Avibe, tap “It’s me”",
+        "passkey": "Passkey",
+        "passkeyHow": "Verify on this device",
+        "passkeyAction": "Use passkey",
+        "passkeyChecking": "Confirming…",
+        "passkeyFailed": "That did not pass. Try again.",
+        "passkeyEnded": "The passkey cannot be used for this request any more.",
         "noScreen": "If that computer has no screen, run <command>vibe remote allow</command> in its terminal.",
         "listening": "Waiting for you to confirm",
         "listeningOwner": "Waiting for the owner to allow it",
@@ -10900,6 +10909,9 @@
         "asked": "{{device}} is waiting to be confirmed",
         "letIn": "{{device}} was confirmed",
         "letInBy": "{{device}} was confirmed · by {{actor}}",
+        "letInPasskey": "{{device}} was confirmed with a passkey",
+        "passkeyCounts": "The passkey in {{name}} can now confirm new devices",
+        "passkeyCountsPlain": "The passkey can now confirm new devices",
         "keptOut": "{{device}} was refused",
         "keptOutBy": "{{device}} was refused · by {{actor}}",
         "keptOutLink": "{{device}} was refused · by the link in the mail",
@@ -10913,6 +10925,35 @@
         "signOutPlain": "This device is signed out and cannot open this Avibe any more. When it signs in again, it has to be confirmed again.",
         "signOutPerson": "Ends this device’s access only. {{person}} stays on the access list. When this device signs in again, it has to be confirmed again.",
         "signOutPersonPlain": "Ends this device’s access only. They stay on the access list. When this device signs in again, it has to be confirmed again."
+      },
+      "passkey": {
+        "title": "Passkey for new devices",
+        "none": "Not created",
+        "create": "Create",
+        "createElsewhere": "Create in a browser",
+        "createIt": "Create passkey",
+        "enable": "Turn on",
+        "enableElsewhere": "Turn on in a browser",
+        "enableIt": "Turn on passkey",
+        "why": "Use it to confirm a new device when none of your others is at hand. It’s separate from the ones for signing in and for the Vault, and only your own Avibe keeps and checks it.",
+        "whyLabel": "Why a separate one",
+        "madeOn": "{{date}}",
+        "stopped": "Off since “{{device}}” was signed out. If that device is lost, delete this passkey and create a new one.",
+        "moved": "The address of this Avibe has changed. Create a new one.",
+        "removeAsk": "Once deleted, it can no longer confirm new devices.",
+        "keptAs": "Confirm new devices · {{host}}",
+        "page": {
+          "create": "Create a passkey for new devices",
+          "enable": "Turn on the passkey for new devices",
+          "done": "Passkey created",
+          "doneAgain": "Passkey turned on",
+          "doneLead": "You can close this page and go back to Avibe.",
+          "late": "This request has expired",
+          "lateLead": "Go back to Settings › Devices in Avibe and start again.",
+          "lost": "No answer arrived",
+          "lostLead": "Go back to Settings › Devices in Avibe to see whether the passkey was created.",
+          "lostLeadAgain": "Go back to Settings › Devices in Avibe to see whether the passkey was turned on."
+        }
       }
     }
   },
@@ -11652,6 +11693,7 @@
         "keyReplaced": "Not delivered: the other side changed its key.",
         "keyChanged": "Not sent: the other side changed its key.",
         "expired": "Not confirmed within 14 days.",
+        "avibeGone": "Not confirmed: that Avibe has been deleted at avibe.bot.",
         "notSent": "Not sent.",
         "unknown": "Not known whether it arrived."
       },
@@ -11785,6 +11827,7 @@
     "cross": "Cross off",
     "crossedToday": "Crossed off today",
     "putBack": "Put back",
+    "keptNotFound": "This saved message can't be found right now.",
     "byYou": "Crossed off by you",
     "byOwner": "Crossed off by the owner",
     "byOther": "Crossed off by somebody else",

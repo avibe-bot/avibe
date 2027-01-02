@@ -963,8 +963,11 @@ class MessageHandler(BaseHandler):
             if context.on_inbound_result is not None:
                 from core.vibe_agents import AgentUnavailableError
                 from modules.agents.model_hub import ModelSupplyRefusal
+                from storage.session_archive import ArchiveUnavailable
 
-                retryable = not isinstance(e, (AgentUnavailableError, ModelSupplyRefusal, _EmptyDelivery))
+                retryable = not isinstance(
+                    e, (AgentUnavailableError, ModelSupplyRefusal, _EmptyDelivery, ArchiveUnavailable)
+                )
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception
             try:
@@ -1023,6 +1026,7 @@ class MessageHandler(BaseHandler):
 
         from core.vibe_agents import AgentUnavailableError
         from modules.agents.model_hub import ModelSupplyRefusal
+        from storage.session_archive import ArchiveUnavailable
 
         if isinstance(error, AgentUnavailableError) and error.reason in {"disabled", "missing"}:
             agent = error.agent_name
@@ -1043,7 +1047,15 @@ class MessageHandler(BaseHandler):
                 cause=error,
             )
             return
-        if isinstance(error, ModelSupplyRefusal):
+        if isinstance(error, ArchiveUnavailable):
+            from vibe.archive_copy import archive_unavailable_human_message
+
+            error_text = archive_unavailable_human_message(
+                self._get_lang(),
+                affected_session_ids=error.affected_session_ids,
+                session_id=error.session_id,
+            )
+        elif isinstance(error, ModelSupplyRefusal):
             error_text = f"❌ {error}"
         else:
             detail = str(error)

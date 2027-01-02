@@ -1,6 +1,23 @@
 # Bounded retries for worker-thread SQLite writes
 
-Status: implemented by `fix/sqlite-turn-write-retries`.
+## Transcript exception: wait for the writer, not in a worker
+
+The three-attempt budget below proved too short for a Vibey Turn. For its
+transcript, keep the Session lock but release the worker and connection between
+whole, rolled-back attempts. Bound contention by two minutes of monotonic time;
+keep the exact BUSY classifier. Never rerun a model call, tool or notification.
+A Stop or service shutdown can end the wait, but cannot abandon an in-flight
+transaction. Once the run is stopped, allow its cleanup writes one shared
+50 ms retry for a race with the Stop receipt, then leave them to recovery.
+Retry only the transcript, not admission or terminal settlement.
+
+The old tests cover three immediate misses, not a Turn whose answer would be
+lost on the third miss. Hold a real second connection beyond 15 seconds on a
+fake clock; verify one response, one provider call, Stop and shutdown, deadline,
+and unrelated work getting a worker while twenty Sessions wait. Keep the
+failed-COMMIT rollback and same-Session order tests.
+
+## Original shared policy (unchanged for other writers)
 
 ## Background
 
