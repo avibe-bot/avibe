@@ -1,7 +1,7 @@
 // Proposed: two things the App says. Before an Avibe is opened: one native sheet says what he sends, who
 // passes it on and to which AI services by name, and asks for his yes (it comes only when a name stands
 // there to which he has not said yes on this phone). On the account page: one row 「Apple 健康」 with its
-// state at the row's end; it opens the Apple Health sheet that ships, and a member of an Avibe meets the
+// state; it opens the Apple Health sheet that ships, and a member of an Avibe meets the
 // same sheet with one sentence where the button stands. The sheets are native: kit/ios-consent-sheets.tsx
 // draws stand-ins; the pages under them and the account page are the shipped ones.
 // Both languages: `npm run design:shot -- mobile-app/disclosures --lang en`.
@@ -90,6 +90,8 @@ const accountSheet = (health: Health) => () => (
 
 const off: Health = { syncedTo: null, onOpen: noop };
 const on: Health = { syncedTo: personal.name, onOpen: noop };
+// The state at the row's end, where a long one is cut.
+const atEnd = (health: NonNullable<Health>): Health => ({ ...health, atEnd: true });
 
 const frame = (name: string, title: string, render: () => ReactNode, home = false) => ({
   name,
@@ -111,8 +113,10 @@ const designFrames = frames([
   frame('ai-unnamed', 'App · 这台 Avibe 说不出用了哪几家：三家的名字，和「或这台 Avibe 上接好的其他服务」', () => (
     <AiServicesQuestion instance={personal.name} services={ANY_SERVICE} others underneath={list} />
   )),
-  frame('health-row-off', 'App · 账号页 ·「Apple 健康」一行，行尾是状态：未连接', accountSheet(off), true),
-  frame('health-row-on', 'App · 账号页 ·「Apple 健康」一行，行尾是状态：已同步到哪一台', accountSheet(on), true),
+  frame('health-row-off', 'App · 账号页 ·「Apple 健康」一行，名字下面是状态：未连接', accountSheet(off), true),
+  frame('health-row-on', 'App · 账号页 ·「Apple 健康」一行，名字下面是状态：已同步到哪一台（整句，行高不变）', accountSheet(on), true),
+  frame('health-row-off-end', 'App · 账号页 · 状态在行尾：未连接', accountSheet(atEnd(off)), true),
+  frame('health-row-on-end', 'App · 账号页 · 状态在行尾：已同步到哪一台（名字长了会被截断）', accountSheet(atEnd(on)), true),
   frame('health-owner', 'App · 点那一行：现有的 Apple 健康页（主人，未连接）', () => (
     <AppleHealthSheet instance={personal.name} origin={personal.url} underneath={accountPage(off)} />
   )),

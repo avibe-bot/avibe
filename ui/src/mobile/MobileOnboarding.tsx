@@ -949,7 +949,7 @@ function Account({
    * Apple Health on this iPhone: the Avibe it syncs to (null: not connected), and what opens its sheet
    * (ui/design: mobile-app/disclosures/health-row-*).
    */
-  health?: { syncedTo: string | null; onOpen: () => void };
+  health?: { syncedTo: string | null; atEnd?: boolean; onOpen: () => void };
 }) {
   const { t } = useTranslation();
   const current = session.instances.find((instance) => instance.id === session.selected_instance_id);
@@ -1041,6 +1041,7 @@ function Account({
             icon={Heart}
             label={t('mobileApp.account.health')}
             value={health.syncedTo === null ? t('mobileApp.account.healthOff') : t('mobileApp.account.healthOn', { name: health.syncedTo })}
+            valueAtEnd={health.atEnd}
             disabled={locked}
             onClick={health.onOpen}
           />

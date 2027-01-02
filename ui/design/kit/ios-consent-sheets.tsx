@@ -5,6 +5,7 @@
 // effects, tokens from ui/src/index.css only.
 import type { ReactNode } from 'react';
 import { Heart, Info } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
@@ -15,6 +16,7 @@ function FormSheet({
   underneath,
   title,
   details = false,
+  fit = false,
   bar,
   children,
 }: {
@@ -22,23 +24,28 @@ function FormSheet({
   title: string;
   /** The button at the bar's end that opens the sheet's details. */
   details?: boolean;
+  /** As tall as what it says (a sheet of little content), the page behind it in view; else the full sheet. */
+  fit?: boolean;
   bar: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="relative h-full">
-      <DimmedUnderlying scaled>{underneath}</DimmedUnderlying>
+      <DimmedUnderlying scaled={!fit}>{underneath}</DimmedUnderlying>
       <section
         aria-modal="true"
-        data-form-sheet=""
-        className="absolute inset-x-0 bottom-0 top-[calc(env(safe-area-inset-top)+0.75rem)] z-20 flex flex-col overflow-hidden rounded-t-3xl bg-background text-foreground shadow-elevation-3-up"
+        data-form-sheet={fit ? 'fit' : 'full'}
+        className={cn(
+          'absolute inset-x-0 bottom-0 z-20 flex flex-col overflow-hidden rounded-t-3xl bg-background text-foreground shadow-elevation-3-up',
+          !fit && 'top-[calc(env(safe-area-inset-top)+0.75rem)]',
+        )}
       >
         <header className="relative flex h-14 shrink-0 items-center justify-center px-12">
           <h1 className="truncate text-[17px] font-semibold leading-6">{title}</h1>
           {details && <Info aria-hidden className="absolute right-4 size-[22px] text-primary-ink" />}
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">{children}</div>
-        <footer className="flex shrink-0 flex-col gap-2 border-t border-edge bg-background px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]">{bar}</footer>
+        <div className={cn('px-4 pb-4', !fit && 'min-h-0 flex-1 overflow-y-auto')}>{children}</div>
+        <footer className={cn('flex shrink-0 flex-col gap-2 bg-background px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.25rem)]', !fit && 'border-t border-edge')}>{bar}</footer>
       </section>
     </div>
   );
@@ -73,10 +80,12 @@ export function AiServicesQuestion({
   underneath: ReactNode;
 }) {
   const t = useDraft();
+  const { language } = useTranslation().i18n;
   return (
     <FormSheet
       underneath={underneath}
       title={t('你发的内容会交给 AI 服务', 'What you send goes to AI services')}
+      fit
       bar={(
         <>
           <span className={yes}>{t('同意并继续', 'Agree and Continue')}</span>
@@ -84,11 +93,13 @@ export function AiServicesQuestion({
         </>
       )}
     >
-      <p className="px-4 pt-2 text-[17px] leading-[24px]">
-        {t(
-          `你在这里发的消息、图片、文件和语音，会由「${instance}」交给它用的 AI 服务：`,
-          `${instance} passes the messages, photos, files, and voice you send here to the AI services it uses:`,
-        )}
+      <p className="px-4 pt-1 text-[17px] leading-[24px]">
+        {language.startsWith('en')
+          ? `${instance} passes the messages, photos, files, and voice you send here to the AI services it uses:`
+          // Each phrase stays whole when the sentence breaks.
+          : ['你在这里发的消息、图片、文件和语音，', `会由「${instance}」`, '交给它用的 AI 服务：'].map((phrase) => (
+            <span key={phrase} className="inline-block">{phrase}</span>
+          ))}
       </p>
       <ul data-ai-services="" className={cn(group, 'mt-3')}>
         {services.map((service) => (

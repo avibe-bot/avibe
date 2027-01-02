@@ -11,10 +11,19 @@ const raised = 'rounded-3xl border border-edge bg-surface/80 p-5 shadow-elevatio
 const textLink =
   'inline-flex min-h-11 items-center gap-1 text-sm font-medium text-foreground underline underline-offset-4';
 
-type AccountLinkRowProps = { icon: LucideIcon; label: string; value?: string; disabled?: boolean; onClick?: () => void };
+type AccountLinkRowProps = {
+  icon: LucideIcon;
+  label: string;
+  /** The row's state. Under the name it is said whole and the row keeps its height; `valueAtEnd` puts it at
+   *  the row's end, where a long one is cut. */
+  value?: string;
+  valueAtEnd?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+};
 
-/** One row on Account and its pages that opens another page, or a sheet; `value` is its state, at the row's end. */
-export function AccountLinkRow({ icon: Icon, label, value, disabled, onClick }: AccountLinkRowProps) {
+/** One row on Account and its pages that opens another page, or a sheet. */
+export function AccountLinkRow({ icon: Icon, label, value, valueAtEnd = false, disabled, onClick }: AccountLinkRowProps) {
   return (
     <button
       type="button"
@@ -28,9 +37,18 @@ export function AccountLinkRow({ icon: Icon, label, value, disabled, onClick }: 
       <span className="grid size-11 shrink-0 place-items-center rounded-2xl bg-mint-soft">
         <Icon className="size-5 text-mint-ink" aria-hidden="true" />
       </span>
-      {/* With a state beside it the name never breaks; the state gives way. */}
-      <span className={cn('text-base font-semibold', value ? 'shrink-0 whitespace-nowrap' : 'min-w-0 flex-1')}>{label}</span>
-      {value ? <span data-row-value="" className="min-w-0 flex-1 truncate text-right text-sm text-muted">{value}</span> : null}
+      {value && valueAtEnd ? (
+        <>
+          {/* With a state beside it the name never breaks; the state gives way. */}
+          <span className="shrink-0 whitespace-nowrap text-base font-semibold">{label}</span>
+          <span data-row-value="end" className="min-w-0 flex-1 truncate text-right text-sm text-muted">{value}</span>
+        </>
+      ) : (
+        <span className="min-w-0 flex-1">
+          <span className="block text-base font-semibold">{label}</span>
+          {value ? <span data-row-value="below" className="block truncate text-xs leading-5 text-muted">{value}</span> : null}
+        </span>
+      )}
       <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden="true" />
     </button>
   );
