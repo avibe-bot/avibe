@@ -33,7 +33,7 @@ def test_shared_vectors_distinguish_time_from_invalidity():
             assert result.fields.tls_spki_sha256[0] == PENDING
 
 
-@pytest.mark.parametrize('now', [None, False, True, float('nan'), -1, 2**53])
+@pytest.mark.parametrize('now', [None, False, True, '1800000000', 1800000000.5, float('nan'), -1, 2**53])
 def test_invalid_clock_is_not_a_time_verdict(now):
     row = cases()[0]
     assert verify(row['statement'], public_key=row['public_key'], instance_id=row['instance_id'], now=now) is None
@@ -128,6 +128,9 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
     home_signing.refresh(_cloud(), None)
     cloud = _cloud()
     path = store.path(KEY, cloud.home_signing_key_generation)
+    stray = store.path(KEY, 'ab' * 16)
+    stray.write_text('sibling')
+    store.signer_record.write_text('unchanged')
     if damage == 'lost':
         path.unlink()
     elif damage == 'corrupt':
@@ -143,6 +146,7 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
         monkeypatch.setattr(api, 'avault_system_unseal', deny)
     assert home_signing.refresh(cloud, _statement()) is None
     assert _cloud().home_signing_key_generation == cloud.home_signing_key_generation
+    assert stray.exists() and store.signer_record.read_text() == 'unchanged'
     assert cloud.runtime_credentials()[-1] == 'test-instance_secret'
     assert 'private error' not in caplog.text
 
@@ -175,8 +179,77 @@ def test_an_older_save_and_collection_keep_only_the_same_bindings_key(home, chan
     assert list(store.signer_envelopes()) == [store.path(KEY, cloud.home_signing_key_generation)]
 
 
-@pytest.mark.parametrize('damage', ['missing', 'unreadable', 'partial', 'wrong_type', 'bad_record'])
-def test_damaged_rollback_evidence_never_generates_a_key(home, monkeypatch, damage):
+def test_interrupted_retirement_removes_the_record_last(home, monkeypatch):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    envelope, = store.signer_envelopes()
+    unlink = Path.unlink
+
+    def stop_after_first(path, **kwargs):
+        unlink(path, **kwargs)
+        if path in (envelope, store.signer_record):
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'unlink', stop_after_first)
+        with pytest.raises(KeyboardInterrupt):
+            api.save_config({'remote_access': {'vibe_cloud': {'instance_secret': 'other-owner'}}})
+    assert not envelope.exists() and store.signer_record.exists()
+
+
+def test_config_wins_after_interruption_between_record_and_save(home, monkeypatch):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    signed = home_signing.refresh(old, _statement())
+    snapshot = {}
+
+    def stop_before_save(*args, **kwargs):
+        snapshot.update({path: path.read_bytes() for path in [store.signer_record, *store.signer_envelopes()]})
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(V2Config, 'save', stop_before_save)
+        with pytest.raises(KeyboardInterrupt):
+            home_signing._create(store, old)
+    # A process exit would have skipped both exception handlers. Replay that disk image.
+    for path, data in snapshot.items():
+        path.write_bytes(data)
+    assert len(list(store.signer_envelopes())) == 2 and _cloud() == old
+    assert json.loads(store.signer_record.read_bytes())['generation'] != old.home_signing_key_generation
+    home_signing.refresh(_cloud(), None)
+    assert json.loads(store.signer_record.read_bytes())['generation'] == old.home_signing_key_generation
+    assert list(store.signer_envelopes()) == [store.path(KEY, old.home_signing_key_generation)]
+    _older_save(store)
+    home_signing.refresh(_cloud(), None)
+    assert home_signing.refresh(_cloud(), _statement()) == signed
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_repairs_missing_backup_while_direct_is_off(home, reports, monkeypatch):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    original = store.signer_record.read_bytes()
+    store.signer_record.unlink()
+    monkeypatch.setattr(direct_lifecycle, 'CONFIG_POLL_INTERVAL_SECONDS', 0.02)
+    async with _owner(V2Config.load(), reports, rendezvous=DirectRendezvous(), config_loader=V2Config.load):
+        await _wait(store.signer_record.exists)
+        assert store.signer_record.read_bytes() == original
+
+
+def test_restore_after_older_save_removes_stray_sibling(home):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    _older_save(store)
+    store.path(KEY, 'ab' * 16).write_text('sibling')
+    home_signing.refresh(_cloud(), None)
+    assert _cloud() == old
+    assert list(store.signer_envelopes()) == [store.path(KEY, old.home_signing_key_generation)]
+
+
+@pytest.mark.parametrize('damage', ['orphan', 'missing', 'unreadable', 'bad_record'])
+def test_no_config_name_or_usable_backup_starts_fresh(home, damage):
     store, _ = home
     home_signing.refresh(_cloud(), None)
     old = _cloud()
@@ -189,9 +262,20 @@ def test_damaged_rollback_evidence_never_generates_a_key(home, monkeypatch, dama
     elif damage == 'bad_record':
         store.signer_record.write_text('damaged')
     else:
-        data = json.loads(store.config_path.read_bytes())
-        data['remote_access']['vibe_cloud']['home_signing_key_generation'] = 123 if damage == 'wrong_type' else 'ab' * 16
-        store.config_path.write_text(json.dumps(data))
+        store.signer_record.unlink()  # Earlier retirement interrupted before deleting the envelope.
+    home_signing.refresh(_cloud(), None)
+    current = _cloud().home_signing_key_generation
+    assert current and current != old.home_signing_key_generation
+    assert list(store.signer_envelopes()) == [store.path(KEY, current)]
+    assert json.loads(store.signer_record.read_bytes())['generation'] == current
+    assert home_signing.refresh(_cloud(), _statement()) is not None
+
+
+@pytest.mark.parametrize('generation', [123, 'ab' * 16])
+def test_partial_or_wrong_type_name_never_generates_a_key(home, monkeypatch, generation):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    _older_save(store, home_signing_key_generation=generation)
     monkeypatch.setattr(api, 'avault_system_seal', lambda *a, **kw: pytest.fail('unexpected replacement'))
     assert home_signing.refresh(_cloud(), _statement()) is None
     assert _cloud().home_signing_key_ref is None
@@ -275,6 +359,9 @@ def test_command_distinguishes_unavailable_custody_from_interruption_after_commi
         off.setattr(api, 'avault_supports_system_secrets', lambda: False)
         assert home_signing.new_key() == 1
         assert capsys.readouterr().out.strip() == 'This computer cannot make a new key now. Nothing was changed.'
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old, = store.signer_envelopes()
     original = V2Config.save
 
     def interrupt(*args, **kwargs):
@@ -286,8 +373,12 @@ def test_command_distinguishes_unavailable_custody_from_interruption_after_commi
     assert home_signing.new_key() == 1
     message = capsys.readouterr().out
     assert 'not certain whether the key was replaced' in message and 'Nothing was changed.' not in message
+    current = _cloud().home_signing_key_generation
+    assert old != store.path(KEY, current)
+    assert set(store.signer_envelopes()) == {old, store.path(KEY, current)}
     assert home_signing.refresh(_cloud(), _statement()) is not None
-    assert json.loads(home[0].signer_record.read_bytes())['generation'] == _cloud().home_signing_key_generation
+    assert json.loads(store.signer_record.read_bytes())['generation'] == current
+    assert list(store.signer_envelopes()) == [store.path(KEY, current)]
 
 
 class _Transport(FakeSupervisor):

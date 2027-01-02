@@ -55,14 +55,26 @@ def cases():
         case('short_tls', tls_spki_sha256=[encode(bytes(31))]), case('non_list_tls', tls_spki_sha256=tls[0]),
         case('invalid_utf8', raw=b'{"unknown":"\xff",' + body[1:]), case('not_object', raw=b'[]'),
         case('blank_id', instance_id='  ', expected_id='  '), case('whitespace', 'in_time', raw=body),
-        case('now_string', now=str(issued)), case('now_float', now=issued + 0.5),
+        case('oversized_payload', extra='x' * 6000),
     ]
-    for field in ('payload', 'signature', 'public_key'):
-        for kind in ('padding', 'alphabet'):
-            row = case(f'{field}_{kind}', extra='>>>???')
-            original = row['statement'][field]
-            bad = original + '=' if kind == 'padding' else original.replace('-', '+').replace('_', '/')
-            assert bad != original
+    assert len(rows[-1]['statement']['payload']) > 8192
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    for field in ('payload', 'signature', 'public_key', 'tls'):
+        for kind in ('padding', 'alphabet', 'trailing_bits'):
+            name = f'{field}_{kind}'
+            row = case(name, extra='>>>???')
+            original = encode(b'\xfb\xff' * 16) if field == 'tls' else row['statement'][field]
+            padding = '=' * (-len(original) % 4)
+            if kind == 'padding':
+                bad = original + padding
+            elif kind == 'alphabet':
+                bad = original.replace('-', '+').replace('_', '/')
+            else:
+                bad = original[:-1] + alphabet[alphabet.index(original[-1]) | 1]
+            assert bad != original and base64.urlsafe_b64decode(bad + '=' * (-len(bad) % 4)) == base64.urlsafe_b64decode(original + padding)
+            if field == 'tls':
+                rows.append(case(name, tls_spki_sha256=[bad]))
+                continue
             row['statement'][field] = bad
             if field == 'public_key':
                 row['public_key'] = bad

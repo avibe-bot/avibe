@@ -1318,6 +1318,19 @@ def test_an_instance_that_publishes_nothing_says_not_now_and_never_no(instance, 
     assert answer.headers["Cache-Control"] == "no-store"
 
 
+@pytest.mark.parametrize('origin, peer', [(ORIGIN, REMOTE_PEER), ('http://127.0.0.1:5123', {})])
+def test_statement_budget_applies_before_ingress_check(instance, monkeypatch, origin, peer):
+    from vibe import ui_server
+
+    monkeypatch.setattr(ui_server, '_auth_ratelimit', type(ui_server._auth_ratelimit)())
+    monkeypatch.setattr(ui_server, '_AUTH_RATELIMIT_MAX_PER_WINDOW', 1)
+    client = app.test_client()
+    path = '/api/direct/home-statement'
+    assert client.get(path, base_url=origin, environ_base=peer).status_code == 404
+    refused = client.get(path, base_url=origin, environ_base=peer)
+    assert refused.status_code == 429 and 'Retry-After' in refused.headers
+
+
 def test_statement_is_only_in_ready_and_on_currently_admitted_direct_streams(instance, monkeypatch):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from vibe import ui_compat

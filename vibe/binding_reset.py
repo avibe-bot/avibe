@@ -20,7 +20,7 @@ from contextlib import suppress
 from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import VibeCloudRemoteAccessConfig
-from vibe.system_secrets import (REMOTE_CUSTODY, SystemSecretStore, remote_config_lock as config_file_lock,
+from vibe.system_secrets import (REMOTE_FIELDS, SystemSecretStore, remote_config_lock as config_file_lock,
                                  resolve_remote_access)
 from vibe import binding_admission as gate, desktop_local_instance as local, remote_access as remote
 from vibe.personal_claim_client import ClaimError
@@ -384,8 +384,10 @@ def _advance(record, *, open_source=None):
                     setattr(cleared, field, restored)
                 base = copy.deepcopy(cfg)
                 cfg.remote_access.vibe_cloud = cleared
-                with SystemSecretStore().publishing(base, cfg, {item.key: None for item in REMOTE_CUSTODY}):
+                with SystemSecretStore().publishing(base, cfg, {item.key: None for item in REMOTE_FIELDS}):
                     cfg.save()
+            # A replay after the blank settings were committed skips publication.
+            SystemSecretStore().retire_signers()
             from vibe import tunnel_renewal
             if tunnel_renewal.ENABLED:
                 tunnel_renewal.retire()

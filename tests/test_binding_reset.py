@@ -65,7 +65,8 @@ def _enable_browser_for_reset(monkeypatch):
     return setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
 
 
-def test_reset_drops_even_an_unreadable_home_signing_key(paired_reset_base):
+@pytest.mark.parametrize('interrupt', [False, True], ids=['normal', 'after_clear_save'])
+def test_reset_drops_even_an_unreadable_home_signing_key(paired_reset_base, monkeypatch, interrupt):
     from config.credential_fields import HOME_SIGNING_KEY
     from vibe.system_secrets import SystemSecretStore
 
@@ -82,6 +83,20 @@ def test_reset_drops_even_an_unreadable_home_signing_key(paired_reset_base):
     config.save()
     with gate.admitted('reset'), config_file_lock():
         reset._seal(config)
+    if interrupt:
+        save = V2Config.save
+
+        def cut_after_clear(cfg, *args, **kwargs):
+            save(cfg, *args, **kwargs)
+            if not cfg.remote_access.vibe_cloud.instance_id:
+                raise OSError('after clear save')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(V2Config, 'save', cut_after_clear)
+            with pytest.raises(OSError, match='after clear save'):
+                reset.resume()
+        assert reset._read()['phase'] == 'clear' and not V2Config.load().remote_access.vibe_cloud.instance_id
+        assert path.exists() and store.signer_record.exists()
     assert reset.resume() == {'state': 'unpaired'}
     assert not path.exists() and not store.signer_record.exists()
     assert V2Config.load().remote_access.vibe_cloud.home_signing_key_ref is None

@@ -938,7 +938,12 @@ class DirectAccessLifecycle:
                 self._rendezvous.publish_statement((fields, wire), publisher=self._publisher)
                 self._home_issued = fields.issued_at
         if not endpoint and (cloud.home_signing_key_ref is not None or cloud.home_signing_key_generation is not None):
-            return
+            # Tidy once per observed key while direct is off, not on every poll.
+            from config.credential_fields import HOME_SIGNING_KEY, valid_generation
+
+            if (self._home_retry or cloud.home_signing_key_ref != HOME_SIGNING_KEY.key
+                    or not valid_generation(cloud.home_signing_key_generation)):
+                return
         if self._home_issued is not None and 0 <= now - self._home_issued < LIFETIME - 3600:
             return
         if suspend_elapsed() < self._home_retry:

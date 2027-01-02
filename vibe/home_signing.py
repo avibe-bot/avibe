@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from base64 import urlsafe_b64encode
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import HOME_SIGNING_KEY, valid_generation
-from config.v2_config import V2Config, VibeCloudRemoteAccessConfig, config_file_lock
+from config.v2_config import V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_recovery_refusal
 from vibe import binding_admission
 from vibe.home_statement import Statement, verify
 from vibe.system_secrets import SystemSecretStore
@@ -40,44 +39,64 @@ def _record(store: SystemSecretStore) -> bytes | None:
         return None
 
 
+def _current(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig) -> V2Config | None:
+    live = V2Config.load(store.config_path, recover=False)
+    if (live.has_saved_binding or config_recovery_refusal(live, 'remote_access')
+            or live.remote_access.vibe_cloud != expected or not SystemSecretStore().allow_remote_access_sealing):
+        return None
+    return live
+
+
+def _backup(store: SystemSecretStore, candidate: V2Config, previous: bytes, binding: str | None) -> str | None:
+    """Only settings with both signer fields absent may consult this copy."""
+    try:
+        record = json.loads(previous)
+        generation = record['generation']
+        if record['binding'] == binding and valid_generation(generation):
+            cloud = candidate.remote_access.vibe_cloud
+            cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
+            cloud.home_signing_key_generation = generation
+            _open_key(store, candidate)
+            return generation
+    except (KeyError, ValueError, TypeError, RecursionError):
+        pass  # No usable backup for this binding.
+    return None
+
+
+def _tidy(store: SystemSecretStore, generation: str, binding: str | None) -> None:
+    marker = json.dumps({'binding': binding, 'generation': generation}).encode()
+    if _record(store) != marker:
+        write_atomic(store.signer_record, marker)
+    store.retire_signers(generation)
+
+
 def _create(store: SystemSecretStore, expected: VibeCloudRemoteAccessConfig, *, automatic: bool = False) -> bool:
-    """A save by an older release drops unknown settings. Restore only the same issuer pairing."""
+    """Prepare outside the lock, then recheck both settings and backup at publication."""
     binding = _binding(expected)
     previous = _record(store)
     restore = None
-    if automatic:
-        if previous is None:
-            if any(store.signer_envelopes()):
-                return False  # No reliable name for an existing envelope.
-        else:
-            record = json.loads(previous)
-            generation, epoch = record['generation'], record['binding']
-            if not valid_generation(generation) or (epoch is not None and not re.fullmatch('[0-9a-f]{64}', epoch)):
-                return False
-            if epoch == binding:
-                # Never adopt a missing, damaged or unopenable generation. Do not hold
-                # the settings lock while opening the envelope.
-                candidate = V2Config.load(store.config_path, recover=False)
-                cloud = candidate.remote_access.vibe_cloud
-                if cloud != expected:
-                    return False
-                cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
-                cloud.home_signing_key_generation = generation
-                _open_key(store, candidate)
-                restore = generation
+    if automatic and previous is not None:
+        candidate = _current(store, expected)
+        if candidate is None:
+            return False
+        restore = _backup(store, candidate, previous, binding)
 
     # Never put even a temporary plaintext or a mask on a config object.
     prepared = {} if restore else store.prepare({HOME_SIGNING_KEY.key: Ed25519PrivateKey.generate().private_bytes_raw().hex()})
     with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):
-        live = V2Config.load(store.config_path, recover=False)
-        if (live.has_saved_binding or live.remote_access.vibe_cloud != expected or _record(store) != previous
-                or not SystemSecretStore().allow_remote_access_sealing):
+        live = _current(store, expected)
+        if live is None or _record(store) != previous:
             return False
         if restore:
             live.remote_access.vibe_cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
             live.remote_access.vibe_cloud.home_signing_key_generation = restore
             live.save(store.config_path)
+            _tidy(store, restore, binding)
             return True
+        if automatic:
+            # Nothing in settings or the backup names a usable key.
+            store.retire_signers()
+            previous = None
         with store.publishing(live, live, prepared):
             marker = {'binding': binding, 'generation': live.remote_access.vibe_cloud.home_signing_key_generation}
             try:
@@ -100,11 +119,16 @@ def _open_key(store: SystemSecretStore, config: V2Config) -> Ed25519PrivateKey:
     return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
 
 
-def _sign(store: SystemSecretStore, config: V2Config, statement: Statement) -> tuple[str, dict[str, str]]:
-    """Return only the local public key and signed wire."""
+def _sign(store: SystemSecretStore, config: V2Config, statement: Statement | None) -> dict[str, str] | None:
+    # Even without an endpoint, a named key must open before we may tidy its siblings.
     key = _open_key(store, config)
+    instance = config.remote_access.vibe_cloud.instance_id
+    if statement is None or statement.instance_id != instance:
+        return None
     public_key = urlsafe_b64encode(key.public_key().public_bytes_raw()).decode('ascii').rstrip('=')
-    return public_key, statement.sign(key)
+    signed = statement.sign(key)
+    checked = verify(signed, public_key=public_key, instance_id=instance, now=statement.issued_at)
+    return signed if checked and checked.fields == statement else None
 
 
 def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> dict[str, str] | None:
@@ -116,21 +140,17 @@ def refresh(cloud: VibeCloudRemoteAccessConfig, statement: Statement | None) -> 
         if cloud.home_signing_key_ref is None and cloud.home_signing_key_generation is None:
             _create(store, cloud, automatic=True)
             return None  # The config observer will see the committed generation.
-        if statement is None or statement.instance_id != cloud.instance_id:
+        config = _current(store, cloud)
+        if config is None:
             return None
-        config = V2Config.load(store.config_path, recover=False)
-        if config.has_saved_binding or config.remote_access.vibe_cloud != cloud:
-            return None
-        public_key, signed = _sign(store, config, statement)
-        # Validate the wire against the local key and the exact snapshot requested by
-        # the lifecycle. The lifecycle checks the clock again when publishing it.
-        checked = verify(signed, public_key=public_key, instance_id=cloud.instance_id, now=statement.issued_at)
-        if checked is None or checked.fields != statement:
-            return None
-        # Custody ran without the config lock. Do not export an obsolete result.
-        if (V2Config.load(store.config_path, recover=False).remote_access.vibe_cloud == cloud
-                and SystemSecretStore().allow_remote_access_sealing and not binding_admission.reset_in_progress()):
-            return signed
+        signed = _sign(store, config, statement)
+        binding = _binding(cloud)
+        # Custody ran outside the lock. Only the still-current config can name
+        # a generation to keep, regardless of what an interrupted writer recorded.
+        with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):
+            if _current(store, cloud) is not None:
+                _tidy(store, cloud.home_signing_key_generation, binding)
+                return signed
     except Exception:
         pass  # Optional; never send credential or provider text to logs or an asyncio exception.
     return None

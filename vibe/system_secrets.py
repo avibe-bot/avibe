@@ -12,7 +12,7 @@ import stat
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
@@ -226,21 +226,14 @@ class SystemSecretStore:
         item = HOME_SIGNING_KEY
         return (self.root / item.group).glob(f'default.{item.field}.*.envelope.json')
 
-    def _retire_signers(self, keep: Prepared | None) -> None:
-        # Reset and re-pair must not rely on an intact reference. The config
-        # writer lock excludes another publication, including recovery.
-        current = self.path(keep.key, keep.generation) if keep else None
-        if not keep:
-            try:
-                self.signer_record.unlink(missing_ok=True)
-            except OSError:
-                pass
+    def retire_signers(self, keep: str | None = None) -> None:
+        """Under the config writer lock, keep only the committed generation, if any."""
+        current = self.path(HOME_SIGNING_KEY.key, keep) if keep else None
         for path in self.signer_envelopes():
             if path != current:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                path.unlink(missing_ok=True)
+        if current is None:
+            self.signer_record.unlink(missing_ok=True)
 
     def prepare(self, updates: Mapping[str, str | None]) -> dict[str, Prepared | None]:
         """No lock and no published envelope until every replacement verifies."""
@@ -351,7 +344,11 @@ class SystemSecretStore:
                     path.unlink(missing_ok=True)
             raise
         if HOME_SIGNING_KEY.key in prepared:
-            self._retire_signers(prepared[HOME_SIGNING_KEY.key])
+            signer = prepared[HOME_SIGNING_KEY.key]
+            # A failed optional cleanup must not fail a committed pairing.
+            # The next refresh retries; reset also sweeps in its replayable phase.
+            with suppress(OSError):
+                self.retire_signers(signer.generation if signer else None)
         for path in deleted:
             path.unlink(missing_ok=True)
 
