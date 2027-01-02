@@ -1408,6 +1408,151 @@ final class AIConsentTests: XCTestCase {
         _ = await openTask.value
     }
 
+    func testAccountHealthSourceChangedPreservesContextForSecondClaimAndShowsSheetThenCleansUp() async throws {
+        let discovery = StubAIServiceDiscovery()
+        let openaiOnly = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true
+        )
+        discovery.resultsByInstance["instance-1"] = openaiOnly
+        discovery.resultsByInstance["instance-shared"] = openaiOnly
+
+        let healthAPI = StubHealthAccountAPI()
+        let requestID = "dreq_11223344556677889900aabbccddeeff"
+        let displayID1 = "11111111111111111111111111111111"
+        let displayID2 = "22222222222222222222222222222222"
+        let linkEpoch = "33333333333333333333333333333333"
+        healthAPI.connectOutcome = .request(id: requestID)
+        healthAPI.approvalAnswers = [.sourceChanged]
+
+        let linkStore = MemoryDeviceLinkStore()
+        linkStore.records = [
+            DeviceLinkRecord(
+                accountID: "account-1",
+                instanceID: "instance-1",
+                origin: "https://instance-one.example",
+                installationID: "install-source-changed",
+                current: DeviceLinkCredential(
+                    bearer: "bearer-source-changed-AAAAAAAAAAAAAAAAAAAAAAAA",
+                    deviceID: "dev_1",
+                    linkEpoch: linkEpoch,
+                    shellVersion: "2.0 (100)"
+                ),
+                candidate: nil
+            )
+        ]
+
+        let channel = FakeDeviceChannel()
+        let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+        let leaseExpires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(60))
+        var claimCount = 0
+        channel.respond = { request in
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": linkEpoch],
+                    retryAfter: nil
+                )
+            case .claim:
+                if request.body["request_id"] as? String == requestID || claimCount == 1 {
+                    claimCount += 1
+                    let isSecond = claimCount >= 2
+                    let args: [String: Any] = isSecond
+                        ? [
+                            "metrics": ["steps", "sleep"],
+                            "confirmed_metrics": [] as [String],
+                            "replaces_device_name": "Updated iPhone",
+                        ]
+                        : [
+                            "metrics": ["steps", "sleep"],
+                            "confirmed_metrics": [] as [String],
+                        ]
+                    return DeviceChannelResponse(
+                        status: 200,
+                        body: [
+                            "device_channel": 1,
+                            "requests": [
+                                [
+                                    "id": requestID,
+                                    "operation": "health.connect",
+                                    "instance_id": "instance-1",
+                                    "device_id": "dev_1",
+                                    "link_epoch": linkEpoch,
+                                    "generation": claimCount,
+                                    "lease_token": "lease-token-sc-\(claimCount)-0123456789abcdef",
+                                    "deadline_at": deadline,
+                                    "lease_expires_at": leaseExpires,
+                                    "display_id": isSecond ? displayID2 : displayID1,
+                                    "args": args,
+                                ]
+                            ],
+                        ],
+                        retryAfter: nil
+                    )
+                }
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "requests": []], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["device_channel": 1, "ok": true], retryAfter: nil)
+            }
+        }
+
+        let healthDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HealthSourceChangedTest.\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: healthDir) }
+        let healthSync = HealthSyncCoordinator(
+            credentials: HealthMemoryCredentials(),
+            reader: HealthFakeReader(),
+            directory: healthDir
+        )
+
+        let appModel = try await makeConsentAppModel(
+            discovery: discovery,
+            healthAPI: healthAPI,
+            healthSync: healthSync,
+            deviceLinkStore: linkStore,
+            deviceChannelClient: channel,
+            healthDataAvailable: true,
+            includeSharedInstance: true
+        )
+        appModel.aiConsentStore.recordConsent(accountID: "account-1", instanceID: "instance-1", result: openaiOnly)
+        appModel.aiConsentStore.recordConsent(accountID: "account-1", instanceID: "instance-shared", result: openaiOnly)
+
+        // Select the SHARED Avibe so selectedInstance != owned instance-1.
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-shared")
+        try await waitUntil {
+            if case .browser(let rt) = appModel.route { return rt.instance.id == "instance-shared" }
+            return false
+        }
+        appModel.showAccount()
+
+        // Account resolves owned instance-1 even while instance-shared is selected.
+        let openTask = Task { @MainActor in await appModel.openHealthFromAccount() }
+        try await waitUntil { appModel.accountHealthSheet != nil }
+        appModel.confirmAccountHealthConnect()
+
+        // 1st claim skips the sheet (pre-approved), gets `source_changed` from approval,
+        // and triggers `.claimAgain`. The Account context stays alive so the 2nd claim
+        // targets owned `instance-1` (NOT `instance-shared`) and shows the refreshed sheet.
+        try await waitUntil(timeout: .seconds(5)) {
+            healthSync.consent?.target.instanceID == "instance-1"
+                && healthSync.consent?.displayID == displayID2
+        }
+        XCTAssertEqual(healthSync.consent?.target.instanceID, "instance-1")
+        XCTAssertEqual(healthSync.consent?.replacesName, "Updated iPhone")
+        XCTAssertEqual(healthAPI.approvalCalls.count, 1)
+
+        // Once the 2nd claim finishes, the Account context is cleared and targetProvider
+        // returns the selected shared Avibe again.
+        healthSync.answerConsent(false)
+        _ = await openTask.value
+        try await waitUntil(timeout: .seconds(5)) {
+            healthSync.targetProvider?()?.instanceID == "instance-shared"
+        }
+        XCTAssertEqual(healthSync.targetProvider?()?.instanceID, "instance-shared")
+    }
+
     func testAppModelAccountHealthOlderHomeStagesDraftWithoutSending() async throws {
         let discovery = StubAIServiceDiscovery()
         discovery.resultsByInstance["instance-1"] = AIServiceDiscoveryResult(
@@ -1476,8 +1621,23 @@ final class AIConsentTests: XCTestCase {
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
         healthDataAvailable: Bool = false,
+        includeSharedInstance: Bool = false,
         onGranted: @escaping @MainActor (String, String) async -> Void = { _, _ in }
     ) async throws -> AppModel {
+        let sharedJSON = includeSharedInstance
+            ? """
+                        ,
+                        {
+                          "id": "instance-shared",
+                          "name": "Shared Team",
+                          "host": "shared.example",
+                          "url": "https://shared.example",
+                          "relationship": "shared",
+                          "owner_email": "teammate@example.com",
+                          "available": true
+                        }
+            """
+            : ""
         let server = try LocalHTTPServer { request in
             switch (request.method, request.path) {
             case ("GET", "/api/config/auth"):
@@ -1508,7 +1668,7 @@ final class AIConsentTests: XCTestCase {
                           "relationship": "owner",
                           "owner_email": "max@example.com",
                           "available": true
-                        }
+                        }\(sharedJSON)
                       ]
                     }
                     """
@@ -1609,6 +1769,8 @@ private final class StubHealthAccountAPI: HealthAccountAPIClient {
     var connectOutcome: SelfHealthConnectOutcome = .olderHome
     var connectCalls: [VoiceCaptureTarget] = []
     var draftCalls: [(target: VoiceCaptureTarget, text: String)] = []
+    var approvalAnswers: [HealthPageAnswer?] = []
+    var approvalCalls: [(id: String, displayID: String)] = []
 
     func requestSelfHealthConnect(
         target: VoiceCaptureTarget,
@@ -1625,7 +1787,11 @@ private final class StubHealthAccountAPI: HealthAccountAPIClient {
         displayID: String,
         timeout: TimeInterval
     ) async -> HealthPageAnswer? {
-        nil
+        approvalCalls.append((id, displayID))
+        if !approvalAnswers.isEmpty {
+            return approvalAnswers.removeFirst()
+        }
+        return nil
     }
 
     func stageMainBotHealthDraft(

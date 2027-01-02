@@ -204,6 +204,12 @@ final class HealthSyncCoordinator: ObservableObject {
 
     /// Resolves the Account page's Apple Health row status and sheet form from
     /// this phone's live Health pairing and the account's instance list.
+    ///
+    /// A link-only device (`channelLink != nil`) counts as connected ONLY once a
+    /// committed grant (`channelGrant`) exists in its store; an unconfirmed journal
+    /// entry left after an ambiguous network answer stays "not connected" so the
+    /// owner can retry via Account. Old-style devices (`channelLink == nil`) stay
+    /// connected as before.
     func accountStatus(
         accountID: String?,
         instances: [MobileInstance],
@@ -212,13 +218,26 @@ final class HealthSyncCoordinator: ObservableObject {
     ) -> (status: HealthAccountStatus, form: HealthAccountSheetForm?) {
         let pairing: HealthAccountSnapshot.ConnectedPairing?
         if let snapshot = try? deviceSnapshot(), let saved = snapshot.saved {
-            let confirmed = snapshot.store.state.confirmedMetrics
-            pairing = HealthAccountSnapshot.ConnectedPairing(
-                accountID: saved.accountID,
-                instanceID: saved.instanceID,
-                origin: saved.origin,
-                confirmedMetrics: confirmed.isEmpty ? HealthQueryWindow.legacyMetrics : confirmed
-            )
+            let state = snapshot.store.state
+            let isCommitted: Bool
+            if saved.isLinkOnly {
+                isCommitted = (state.channelGrant?.isEmpty == false)
+            } else {
+                isCommitted = state.committedDeviceID == nil || state.committedDeviceID == saved.deviceID
+            }
+            if isCommitted {
+                let confirmed = saved.isLinkOnly
+                    ? (state.confirmedMetrics ?? [])
+                    : (state.confirmedMetrics ?? HealthQueryWindow.legacyMetrics)
+                pairing = HealthAccountSnapshot.ConnectedPairing(
+                    accountID: saved.accountID,
+                    instanceID: saved.instanceID,
+                    origin: saved.origin,
+                    confirmedMetrics: confirmed
+                )
+            } else {
+                pairing = nil
+            }
         } else {
             pairing = nil
         }

@@ -385,8 +385,10 @@ final class AppModel: ObservableObject {
         speechKeyWasAlreadyAccepted: Bool
     )?
     /// Active Account-initiated Health connect context; kept alive until
-    /// `HealthRequestClaimHandler.handle` completes (not merely until claim handoff).
+    /// `HealthRequestClaimHandler.handle` completes (including across `.claimAgain`),
+    /// bounded by the request's deadline, opening another Avibe, or sign-out.
     private var activeAccountHealthConnect: (target: HealthConnectionTarget, requestID: String)?
+    private var activeAccountHealthConnectExpiryTask: Task<Void, Never>?
     /// In-memory wanted Health connection when the owner tapped Allow on Account
     /// before this phone had a usable device link to that Avibe. Carried on once
     /// automatically as soon as the Avibe opens and its device link becomes usable;
@@ -1227,7 +1229,10 @@ final class AppModel: ObservableObject {
                 canPresent: { [weak self] instanceID in self?.canPresentHealthDecision(instanceID: instanceID) ?? false },
                 isInFront: { UIApplication.shared.applicationState == .active },
                 approval: { [weak self] claim, displayID in await self?.askHealthApproval(claim, displayID: displayID) },
-                onFinished: { [weak self] requestID in self?.finishAccountHealthClaim(requestID: requestID) }
+                onFinished: { [weak self] requestID in self?.finishAccountHealthClaim(requestID: requestID) },
+                onClaimAgain: { [weak self] requestID, deadlineAt in
+                    self?.scheduleAccountHealthClaimExpiry(requestID: requestID, deadlineAt: deadlineAt)
+                }
             ))
             // Health's device moves onto the link of its instance (#4510 D7):
             // each accepted manifest there names its grant and history.
@@ -1777,11 +1782,30 @@ final class AppModel: ObservableObject {
         continuation.resume(returning: healthAccountStatus())
     }
 
-    private func finishAccountHealthClaim(requestID: String) {
-        guard activeAccountHealthConnect?.requestID == requestID else { return }
+    private func clearActiveAccountHealthConnect() {
+        activeAccountHealthConnectExpiryTask?.cancel()
+        activeAccountHealthConnectExpiryTask = nil
         activeAccountHealthConnect = nil
         healthSync?.setAccountPreApprovedRequestID(nil)
+    }
+
+    private func finishAccountHealthClaim(requestID: String) {
+        guard activeAccountHealthConnect?.requestID == requestID else { return }
+        clearActiveAccountHealthConnect()
         finishAccountHealthSheet()
+    }
+
+    private func scheduleAccountHealthClaimExpiry(requestID: String, deadlineAt: Date) {
+        guard activeAccountHealthConnect?.requestID == requestID else { return }
+        activeAccountHealthConnectExpiryTask?.cancel()
+        let remaining = max(0, deadlineAt.timeIntervalSinceNow)
+        activeAccountHealthConnectExpiryTask = Task { @MainActor [weak self] in
+            if remaining > 0 {
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+            guard !Task.isCancelled else { return }
+            self?.finishAccountHealthClaim(requestID: requestID)
+        }
     }
 
     /// Called when the owner taps Allow and Continue on `HealthConsentView`
@@ -1880,8 +1904,7 @@ final class AppModel: ObservableObject {
                 userInitiated: true
             )
             if !opened, activeAccountHealthConnect?.requestID == requestID {
-                activeAccountHealthConnect = nil
-                healthSync?.setAccountPreApprovedRequestID(nil)
+                clearActiveAccountHealthConnect()
                 if fromAccountSheet {
                     finishAccountHealthSheet()
                 }
@@ -5060,6 +5083,12 @@ final class AppModel: ObservableObject {
         {
             pendingAccountHealthConnect = nil
         }
+        if let active = activeAccountHealthConnect,
+           active.target.accountID != runtime.account.id || active.target.instanceID != runtime.instance.id
+        {
+            clearActiveAccountHealthConnect()
+            finishAccountHealthSheet()
+        }
         if let pendingPushOpened,
            pendingPushOpened.instanceOrigin
                 != WebOrigin(url: runtime.instance.url)?.serialized
@@ -6361,11 +6390,10 @@ final class AppModel: ObservableObject {
         aiConsentBackgroundRefreshTask = nil
         aiConsentPendingOpen = nil
         aiConsentPrompt = nil
-        activeAccountHealthConnect = nil
+        clearActiveAccountHealthConnect()
         pendingAccountHealthConnect = nil
         isAccountHealthConnecting = false
         accountHealthSheet = nil
-        healthSync?.setAccountPreApprovedRequestID(nil)
         finishAccountHealthSheet()
         // An account change ends a claimed confirmation too.
         invalidatePendingSystemSchedule(includingClaims: true)

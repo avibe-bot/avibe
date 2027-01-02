@@ -323,4 +323,129 @@ final class HealthAccountStateTests: XCTestCase {
             .unavailable(code: "device_unavailable")
         )
     }
+
+    func testHealthSyncCoordinatorAccountStatusLinkOnlyGrantAndLegacyDevice() throws {
+        let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot", relationship: "owner")
+
+        // 1. Link-only device WITHOUT a committed grant (e.g. after ambiguous consent response) -> NOT connected.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("HealthStatusLinkNoGrant.\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = try HealthDeviceStore(directory: dir)
+            try store.update {
+                $0.channelLink = "dev_1#epoch1"
+                $0.channelGrant = nil
+                $0.confirmedMetrics = []
+            }
+            let creds = HealthMemoryCredentials()
+            creds.identity = HealthDeviceIdentity.linkOnly(
+                installationID: "install-1",
+                accountID: "acct-1",
+                instanceID: "inst-1",
+                instanceName: "Mac Studio",
+                origin: "https://home.avibe.bot",
+                deviceID: "dev_1",
+                websiteDataStoreID: UUID()
+            )
+            let coordinator = HealthSyncCoordinator(credentials: creds, reader: HealthFakeReader(), directory: dir)
+            let (status, form) = coordinator.accountStatus(
+                accountID: "acct-1",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                healthDataAvailable: true
+            )
+            XCTAssertTrue(status.available)
+            XCTAssertFalse(status.connected)
+            XCTAssertNil(status.syncedInstanceName)
+            XCTAssertTrue(status.canConnect)
+            if case .ownerNotConnected(let target, _) = form {
+                XCTAssertEqual(target.instanceID, "inst-1")
+            } else {
+                XCTFail("Expected ownerNotConnected for ungranted link-only device, got \(String(describing: form))")
+            }
+        }
+
+        // 2. Link-only device WITH a committed grant -> connected.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("HealthStatusLinkGranted.\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = try HealthDeviceStore(directory: dir)
+            try store.update {
+                $0.channelLink = "dev_1#epoch1"
+                $0.channelGrant = "grant_committed_1"
+                $0.confirmedMetrics = ["steps", "sleep"]
+            }
+            let creds = HealthMemoryCredentials()
+            creds.identity = HealthDeviceIdentity.linkOnly(
+                installationID: "install-1",
+                accountID: "acct-1",
+                instanceID: "inst-1",
+                instanceName: "Mac Studio",
+                origin: "https://home.avibe.bot",
+                deviceID: "dev_1",
+                websiteDataStoreID: UUID()
+            )
+            let coordinator = HealthSyncCoordinator(credentials: creds, reader: HealthFakeReader(), directory: dir)
+            let (status, form) = coordinator.accountStatus(
+                accountID: "acct-1",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                healthDataAvailable: true
+            )
+            XCTAssertTrue(status.available)
+            XCTAssertTrue(status.connected)
+            XCTAssertEqual(status.syncedInstanceName, "Mac Studio")
+            if case .ownerConnected(let target, let metrics) = form {
+                XCTAssertEqual(target.instanceID, "inst-1")
+                XCTAssertEqual(metrics, ["steps", "sleep"])
+            } else {
+                XCTFail("Expected ownerConnected for granted link-only device, got \(String(describing: form))")
+            }
+        }
+
+        // 3. Old-style legacy device (`channelLink == nil`, released 4-metric nil scope) -> connected as today.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("HealthStatusLegacy.\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = try HealthDeviceStore(directory: dir)
+            try store.update {
+                $0.committedDeviceID = "dev_legacy"
+                $0.channelLink = nil
+                $0.channelGrant = nil
+                $0.confirmedMetrics = nil
+            }
+            let creds = HealthMemoryCredentials()
+            creds.identity = HealthDeviceIdentity(
+                installationID: "install-legacy",
+                accountID: "acct-1",
+                instanceID: "inst-1",
+                instanceName: "Mac Studio",
+                origin: "https://home.avibe.bot",
+                deviceID: "dev_legacy",
+                credential: "legacy-bearer-token-value"
+            )
+            let coordinator = HealthSyncCoordinator(credentials: creds, reader: HealthFakeReader(), directory: dir)
+            let (status, form) = coordinator.accountStatus(
+                accountID: "acct-1",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                healthDataAvailable: true
+            )
+            XCTAssertTrue(status.available)
+            XCTAssertTrue(status.connected)
+            XCTAssertEqual(status.syncedInstanceName, "Mac Studio")
+            if case .ownerConnected(let target, let metrics) = form {
+                XCTAssertEqual(target.instanceID, "inst-1")
+                XCTAssertEqual(metrics, HealthQueryWindow.legacyMetrics)
+            } else {
+                XCTFail("Expected ownerConnected for legacy device, got \(String(describing: form))")
+            }
+        }
+    }
 }
