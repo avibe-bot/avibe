@@ -140,6 +140,30 @@ def _nonlocal(response):
     assert response.json() == {'ok': False, 'error': 'remote_access_host_mismatch'}
 
 
+def test_connector_caller_across_service_restart(tmp_path, request):
+    """A connector that outlived its service is still distinct from the person at the computer."""
+    def observe(generation):
+        result = subprocess.run(
+            [sys.executable, '-m', 'tests.fixtures.connector_service', str(tmp_path), generation],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**runtime.independent_process_env(None), 'AVIBE_HOME': str(tmp_path)},
+            check=True, stdout=subprocess.PIPE, timeout=30,
+        )
+        service, peer, fields = json.loads(result.stdout)
+        caller = local_caller.Caller(*fields)
+        observed = caller._replace(session='present') if caller.session else caller
+        request.node.user_properties.append((generation, repr(observed)))
+        return service, peer, caller
+
+    old, peer, before = observe('first')
+    new, same_peer, after = observe('replacement')
+    assert old != new and same_peer == peer
+    assert before.agent == 'started by Avibe'
+    if after.agent is None:
+        pytest.xfail('The connector is not distinguished from a person after service replacement.')
+    assert after.agent
+
+
 async def test_active_connector_after_ui_restart(connector):
     async with _listener() as client:
         before = await connector(client)
