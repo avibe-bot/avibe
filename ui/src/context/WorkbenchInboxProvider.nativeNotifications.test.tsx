@@ -11,6 +11,10 @@ import { NotificationPreferencesContext } from './NotificationPreferencesContext
 import { useWorkbenchInbox } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
 import { DEFAULT_NOTIFICATION_PREFERENCES as preferences } from '../lib/notificationPreferences';
+import { createSessionsApi, inboxReadStartedAt } from '../lib/apiClient/domains/sessionsApi';
+import { createApiTransport } from '../lib/apiClient/transport';
+import { invalidateInFlightGets } from '../lib/inFlightGets';
+import type { TFunction } from 'i18next';
 
 // In the native App the Web UI names the unread Sessions of each whole unread
 // map it reads (`notifications.reconcile`, docs/plans/ios-app.md section 4), so
@@ -74,11 +78,11 @@ const mount = () => render(
   </BotRosterContext.Provider>,
 );
 
-const installShell = (capabilities: Record<string, number>) => {
+const installShell = (capabilities: Record<string, number>, platform = 'ios') => {
   const call = vi.fn(async () => null);
   Object.defineProperty(window, 'avibeNative', {
     configurable: true,
-    value: { contract: 1, platform: 'ios', shellVersion: '1.0 (1)', capabilities, call, on: vi.fn(() => () => undefined) },
+    value: { contract: 1, platform, shellVersion: '1.0 (1)', capabilities, call, on: vi.fn(() => () => undefined) },
   });
   return call;
 };
@@ -105,6 +109,8 @@ afterEach(() => {
   Reflect.deleteProperty(window, 'avibeNative');
   Reflect.deleteProperty(document, 'visibilityState');
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  invalidateInFlightGets();
 });
 
 describe('naming the unread Sessions to the native App', () => {
@@ -172,5 +178,66 @@ describe('naming the unread Sessions to the native App', () => {
     });
     await settle();
     expect(reconcileCalls(call)).toEqual([]);
+  });
+
+  // The mock owns only fetch. The production sessions API, transport cache,
+  // apiFetch single-flight and Inbox provider carry the time to the native call.
+  it.each(['cached', 'joining', 'simultaneous'] as const)(
+    'keeps the actual read time on Android through %s reuse, then advances on a fresh read',
+    async (reuse) => {
+      const call = installShell({ app: 1, notifications: 1 }, 'android');
+      let answer!: (response: Response) => void;
+      const fetch = vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; }));
+      vi.stubGlobal('fetch', fetch);
+      const transport = createApiTransport({
+        showToast: vi.fn(),
+        tRef: { current: ((key: string) => key) as TFunction },
+      });
+      const sessions = createSessionsApi({ transport, emitLocalSessionActivity: () => {} }).api;
+      apiRef.current = { ...sessions, connectWorkbenchEvents: () => () => {} };
+      const firstStarted = clock.now;
+      // A cache-bypassing first call makes the other two cases exercise the
+      // real single-flight layer, not merely the parsed-response cache.
+      const first = sessions.listInbox({ platform: 'avibe', limit: 30, cache: reuse === 'cached' });
+      const response = () => Response.json({ sessions: [], unread_by_session: { ses_b: 1 }, next_cursor: null });
+      if (reuse === 'cached') {
+        answer(response());
+        await first;
+        clock.now += 500;
+      } else if (reuse === 'joining') {
+        clock.now += 8_000;
+      }
+      mount();
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      if (reuse !== 'cached') {
+        answer(response());
+        await first;
+        await settle();
+      }
+      expect(reconcileCalls(call)[0]).toEqual({ unreadSessions: ['ses_b'], asOf: firstStarted });
+
+      clock.now += 20_000;
+      const freshStarted = clock.now;
+      fetch.mockResolvedValueOnce(Response.json({ sessions: [], unread_by_session: {}, next_cursor: null }));
+      await act(async () => { await inbox.current?.refresh(); });
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(reconcileCalls(call).at(-1)).toEqual({ unreadSessions: [], asOf: freshStarted });
+    },
+  );
+
+  it('records a background-push read without adding metadata to its wire payload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      Response.json({ sessions: [], unread_by_session: {}, next_cursor: null })));
+    const transport = createApiTransport({
+      showToast: vi.fn(),
+      tRef: { current: ((key: string) => key) as TFunction },
+    });
+    const sessions = createSessionsApi({ transport, emitLocalSessionActivity: () => {} }).api;
+    const startedAt = clock.now;
+    const result = await sessions.listInbox({ backgroundPush: true, countsOnly: true });
+    expect(inboxReadStartedAt(result)).toBe(startedAt);
+    expect(Object.keys(result).sort()).toEqual(['next_cursor', 'sessions', 'unread_by_session']);
   });
 });

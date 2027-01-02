@@ -108,3 +108,24 @@ dismissal, native authority over stale instance opt-outs, exact status copy
 selection and recovery, event cleanup, Android connectivity retry, and existing
 iOS behavior. The new stale-opt-out, invitation, and limitation regressions
 also fail against the base implementation.
+
+## Android tray reconciliation timestamps
+
+The follow-up change carries `listInbox`'s request-start evidence through its
+parsed-response cache in a private WeakMap. A cached object keeps its original
+time; a new response gets a new time. The existing `inFlightGetSince(path)`
+provides the earliest eligible in-flight request start, including GETs that
+bypass the 1.5-second parsed cache but join an existing request.
+
+Only Android's five GET-driven `notifications.reconcile` calls consume this
+metadata. Missing metadata is insufficient evidence to clear notifications.
+The mark-read POST keeps its original before-write time, and iOS keeps its
+existing policy. No API payload, request frequency, cache policy, or timer
+changes. The native integration must advertise `notifications: 1` and use the
+provided `asOf` when retiring delivered notifications.
+
+`WorkbenchInboxProvider.nativeNotifications.test.tsx` runs the real sessions
+API, transport, and single-flight layer with synthetic fetch responses:
+cached reuse, joining an eight-second-old request, simultaneous callers, a
+subsequent fresh request, and the background-push path. These checks accompany
+the existing iOS tests and transport/apiFetch suites.
