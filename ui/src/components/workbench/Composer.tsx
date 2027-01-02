@@ -573,7 +573,7 @@ export interface ComposerProps {
   disabled?: boolean;
   /** Keep a retained draft editable while an uncertain send is inspected. */
   sendDisabled?: boolean;
-  /** ``onSend`` draws the message in the conversation at once, before it is answered. */
+  /** The page draws a spoken message that is on its way to the server now. */
   drawsSent?: boolean;
   /** Override the row container — e.g. a narrower max-width on the home canvas. */
   className?: string;

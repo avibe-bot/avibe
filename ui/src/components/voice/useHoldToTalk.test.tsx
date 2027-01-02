@@ -6440,6 +6440,36 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     expect(onUnsentAway).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it('tells nothing of an earlier send while the next words are still being found, and is right again after a tap over a send', async () => {
+    let settleSecond!: (ok: boolean) => void;
+    send.mockResolvedValueOnce(true).mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleSecond = resolve; }));
+    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['idle', false]);
+
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['settling', false]);
+    await act(async () => pipeline.takes[1].resolve('第二句'));
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['settling', true]);
+
+    down(el);
+    await elapse(50);
+    up(el);
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['settling', true]);
+    await act(async () => settleSecond(false));
+    await flush();
+    expect([hold.phase, hold.sendOut]).toEqual(['interrupted', false]);
+  });
+
   it('tells a send out from one that waits behind another, and keeps nothing of a take thrown away meanwhile', async () => {
     const onUnsentAway = vi.fn();
     const settle: Array<(ok: boolean) => void> = [];

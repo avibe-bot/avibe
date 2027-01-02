@@ -1,4 +1,4 @@
-import { Suspense, useEffect, type CSSProperties } from 'react';
+import { Suspense, useEffect, useState, type CSSProperties } from 'react';
 import { CloudOff, Loader2, Mic, MicOff, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { Trans, useTranslation } from 'react-i18next';
@@ -100,8 +100,8 @@ export function ComposerHoldCard({
   to: VoiceTarget;
   /** The names of the files staged in the composer: they go with the spoken message. */
   attachments?: string[];
-  /** The page draws a message the moment it leaves: from then on the card would say the same words twice. Did it
-   *  not go, the card is back with them. */
+  /** The page draws the spoken message that is on its way: from then on the card would say the same words twice.
+   *  Did it not go, the card is back with them. */
   drawsSent?: boolean;
   /** Fallback for putting an interrupted take's text into the draft when `editLocked` is absent. */
   onEditFirst: () => void;
@@ -115,6 +115,10 @@ export function ComposerHoldCard({
   };
 }) {
   const { phase, outcome, dismiss, canUndoCancel = false } = hold;
+  // Drawn once, it stays there until the answer, as the sent row or as the server's own, which can come first.
+  const [drawn, setDrawn] = useState(false);
+  const out = phase === 'settling' && Boolean(hold.sendOut);
+  if (drawn !== (out && (drawn || drawsSent))) setDrawn(!drawn);
   const quiet = outcome === 'cancelled' || outcome === 'kept' || outcome === 'too-short' || outcome === 'asking';
   useEffect(() => {
     if (phase === 'pressing') {
@@ -128,7 +132,7 @@ export function ComposerHoldCard({
     return () => clearTimeout(timer);
   }, [canUndoCancel, dismiss, outcome, quiet]);
   const card = live(phase) || phase === 'locked' || phase === 'settling' || phase === 'interrupted';
-  if (drawsSent && phase === 'settling' && hold.sendOut) return null;
+  if (out && (drawn || drawsSent)) return null;
   const note = !card && outcome && outcome !== 'sent' ? outcome : null;
   if (!card && !note) {
     if (!pending?.target) return null;

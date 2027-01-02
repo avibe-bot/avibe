@@ -334,6 +334,8 @@ const keptForLater = (take: Take | null): boolean => Boolean(take?.hasKeep && !t
 
 type InFlightSend = {
   take: Take | null;
+  /** The words have left: it no longer waits behind an earlier one. */
+  out?: boolean;
   detachedPriors: Take[];
   words: string;
   seconds: number;
@@ -1012,6 +1014,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!mounted.current) return;
     setSettleForState(null);
     setCanDetachSend(false);
+    setSendOut(false);
     setGeoState(null);
     updateText('');
     updateStash('');
@@ -1036,7 +1039,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     sending.detached = true;
     if (activeSendRef.current === sending) {
       activeSendRef.current = null;
-      if (mounted.current) setCanDetachSend(false);
+      if (mounted.current) {
+        setCanDetachSend(false);
+        setSendOut(false);
+      }
     }
     if (sending.pendingOutcome) {
       const { ok, blockedByLock } = sending.pendingOutcome;
@@ -1104,6 +1110,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       setFinalizing(false);
       setSettleFor('send');
       setCanDetachSend(sending.detachable);
+      setSendOut(Boolean(sending.out));
       toPhase('settling');
       return true;
     }
@@ -1301,6 +1308,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (priorSend) await priorSend;
       if (mounted.current && desktopVoiceLock.allowed()) {
         invoked = true;
+        inFlight.out = true;
         if (activeSendRef.current === inFlight) setSendOut(true);
         let sendMetadata: VoiceMessageMetadata = baseMetadata;
         if (current && (current.hasKeep || current.sendClientId)) {
@@ -1324,7 +1332,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     inFlightSendsRef.current.delete(inFlight);
     if (activeSendRef.current === inFlight) {
       activeSendRef.current = null;
-      if (mounted.current) setCanDetachSend(false);
+      if (mounted.current) {
+        setCanDetachSend(false);
+        setSendOut(false);
+      }
     }
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
