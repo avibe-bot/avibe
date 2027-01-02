@@ -49,8 +49,7 @@ from core.runtime_work import (
     RuntimeWorkSupervisor,
     answer_caught_cancellation,
     land_step,
-    rearm_caught_cancellation,
-    step_failed,
+    store_step,
 )
 from core.run_settlement import (
     INTERRUPT_REASON_DELIVERY_TARGET_MISSING,
@@ -1878,7 +1877,7 @@ class ScheduledTaskService:
         is raised after it, so the caller sees exactly what committed.
         """
 
-        step, cancelled = await self._land_runtime_step(operation, *args, **kwargs)
+        step, cancelled = await land_step(self._runtime_step(operation, *args, **kwargs))
         if cancelled:
             answer_caught_cancellation(step)
         return step.result()
@@ -1899,22 +1898,17 @@ class ScheduledTaskService:
         at once, even where no await follows.
         """
 
-        step, cancelled = await self._land_runtime_step(operation, *args, **kwargs)
-        if cancelled:
-            if step_failed(step):
-                answer_caught_cancellation(step)
-            rearm_caught_cancellation()
-        return step.result()
+        return await store_step(self._runtime_step(operation, *args, **kwargs))
 
-    async def _land_runtime_step(self, operation, /, *args, **kwargs):  # noqa: ANN001, ANN202
-        """Run one store step on the runtime-work door and ``land_step`` it."""
+    def _runtime_step(self, operation, /, *args, **kwargs):  # noqa: ANN001, ANN202
+        """Submit one store step to the runtime-work executor when awaited."""
 
         call = partial(operation, *args, **kwargs)
         supervisor = getattr(self.controller, "runtime_work_supervisor", None)
         # Gate on the type: a stand-in controller's attribute can be callable without being awaitable.
         if isinstance(supervisor, RuntimeWorkSupervisor):
-            return await land_step(supervisor.run_sync(call))
-        return await land_step(asyncio.to_thread(call))
+            return supervisor.run_sync(call)
+        return asyncio.to_thread(call)
 
     def _start_legacy_runtime_work_probes(self) -> None:
         if self.store.sqlite_backend is None:
@@ -6070,7 +6064,7 @@ class ScheduledTaskService:
 
             if (
                 request.request_type not in {"task_run", "scheduled"}
-                and not metadata_allows_harness_runtime(request.metadata)
+                and not await self._store_step(metadata_allows_harness_runtime, request.metadata)
             ):
                 raise PermissionError(HARNESS_ACCESS_FORBIDDEN_CODE)
             if request.request_type in {"task_run", "scheduled"}:
@@ -6152,7 +6146,7 @@ class ScheduledTaskService:
             }:
                 if not request.prompt:
                     raise ValueError("hook request requires prompt")
-                user_context = self._resource_user_context(request.metadata)
+                user_context = await self._store_step(self._resource_user_context, request.metadata)
                 if request.session_policy == "create_per_run":
                     session_id = await self._store_step(
                         self._reserve_runtime_session,
@@ -7062,7 +7056,7 @@ class ScheduledTaskService:
         failure_code: Optional[str] = None
         session_id = task.session_id
         session_key = task.session_key
-        if not metadata_allows_harness_runtime(task.metadata):
+        if not await self._store_step(metadata_allows_harness_runtime, task.metadata):
             error = HARNESS_ACCESS_FORBIDDEN_CODE
             if not await self._store_step(self.store.suspend_task, task.id, error=error):
                 logger.warning(
@@ -7076,7 +7070,7 @@ class ScheduledTaskService:
                 session_id=session_id,
                 failure_code=HARNESS_ACCESS_FORBIDDEN_CODE,
             )
-        user_context = self._resource_user_context(task.metadata)
+        user_context = await self._store_step(self._resource_user_context, task.metadata)
         binding_change: Optional[SessionBindingChange] = None
         # HFR-276: an earlier fire of THIS definition may have reserved a replacement
         # session it could not give back. The id is recorded on the definition, so the
@@ -8975,9 +8969,15 @@ class ScheduledTaskService:
 
     @staticmethod
     def _resource_user_context(metadata: Optional[dict[str, Any]]) -> Any:
-        from storage.resource_access_service import resource_user_context_from_metadata
+        from storage.resource_access_service import (
+            HARNESS_ACCESS_FORBIDDEN_CODE, metadata_has_remote_resource_context, resource_user_context_from_metadata,
+        )
 
-        return resource_user_context_from_metadata(metadata)
+        context = resource_user_context_from_metadata(metadata)
+        # A binding lost since the admission check must not become a local caller.
+        if metadata_has_remote_resource_context(metadata) and (context is None or not context.has_role("member")):
+            raise PermissionError(HARNESS_ACCESS_FORBIDDEN_CODE)
+        return context
 
     @staticmethod
     def _require_execution_agent_access(
