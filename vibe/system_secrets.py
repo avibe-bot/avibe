@@ -218,6 +218,30 @@ class SystemSecretStore:
             raise ValueError("invalid system credential generation")
         return self.root / item.group / f"default.{item.field}.{generation}.envelope.json"
 
+    @property
+    def signer_record(self) -> Path:
+        return remote_key_home() / 'home-signing.json'
+
+    def signer_envelopes(self) -> Iterator[Path]:
+        item = HOME_SIGNING_KEY
+        return (self.root / item.group).glob(f'default.{item.field}.*.envelope.json')
+
+    def _retire_signers(self, keep: Prepared | None) -> None:
+        # Reset and re-pair must not rely on an intact reference. The config
+        # writer lock excludes another publication, including recovery.
+        current = self.path(keep.key, keep.generation) if keep else None
+        if not keep:
+            try:
+                self.signer_record.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for path in self.signer_envelopes():
+            if path != current:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def prepare(self, updates: Mapping[str, str | None]) -> dict[str, Prepared | None]:
         """No lock and no published envelope until every replacement verifies."""
         from config.platform_registry import get_platform_descriptor
@@ -264,7 +288,6 @@ class SystemSecretStore:
     ) -> Iterator[None]:
         """Caller holds config_file_lock, passes a lock-fresh base, and commits inside this scope."""
         published, deleted = [], []
-        retired_signer = None
         try:
             for key, update in prepared.items():
                 item = _STORED[key]
@@ -306,12 +329,8 @@ class SystemSecretStore:
                     write_atomic(path, json.dumps(doc))
                     published.append(path)
                 if item == HOME_SIGNING_KEY:
-                    # No general reader holds this generation. Remove the old envelope
-                    # after commit; a failed unlink is left to ordinary collection.
                     target.home_signing_key_ref = key if update else None
                     target.home_signing_key_generation = update.generation if update else None
-                    if previous is not None:
-                        retired_signer = previous
                     continue
                 if not update and previous is not None:
                     deleted.append(previous)
@@ -331,11 +350,8 @@ class SystemSecretStore:
                 for path in published:
                     path.unlink(missing_ok=True)
             raise
-        if retired_signer is not None:
-            try:
-                retired_signer.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if HOME_SIGNING_KEY.key in prepared:
+            self._retire_signers(prepared[HOME_SIGNING_KEY.key])
         for path in deleted:
             path.unlink(missing_ok=True)
 
@@ -492,7 +508,9 @@ class SystemSecretStore:
         return result
 
     def gc_unreferenced_envelopes(self, grace_seconds: float = 600) -> int:
-        managed = (*FIELDS, HOME_SIGNING_KEY) if self.allow_remote_access_sealing else ACTIVE_FIELDS
+        # The signer also has a rollback record, not visible in an older
+        # config. Only its own publication, replacement or reset collects it.
+        managed = FIELDS if self.allow_remote_access_sealing else ACTIVE_FIELDS
         with config_file_lock(self.config_path):
             # A partially unreadable config can have its own recoverable refs.
             # Validate under the writer lock without making recovery backups,

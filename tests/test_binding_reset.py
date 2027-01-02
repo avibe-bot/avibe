@@ -71,16 +71,20 @@ def test_reset_drops_even_an_unreadable_home_signing_key(paired_reset_base):
 
     config, _, _ = paired_reset_base
     cloud = config.remote_access.vibe_cloud
-    cloud.home_signing_key_ref = HOME_SIGNING_KEY.key
-    cloud.home_signing_key_generation = '01' * 16
-    path = SystemSecretStore().path(HOME_SIGNING_KEY.key, cloud.home_signing_key_generation)
+    cloud.home_signing_key_ref = 'broken-reference'
+    cloud.home_signing_key_generation = 'broken-generation'
+    store = SystemSecretStore()
+    store.signer_record.parent.mkdir(parents=True, exist_ok=True)
+    store.signer_record.write_text('broken record')
+    path = store.path(HOME_SIGNING_KEY.key, '01' * 16)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('damaged')
     config.save()
     with gate.admitted('reset'), config_file_lock():
         reset._seal(config)
     assert reset.resume() == {'state': 'unpaired'}
-    assert not path.exists() and V2Config.load().remote_access.vibe_cloud.home_signing_key_ref is None
+    assert not path.exists() and not store.signer_record.exists()
+    assert V2Config.load().remote_access.vibe_cloud.home_signing_key_ref is None
 
 
 def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset_base, monkeypatch):

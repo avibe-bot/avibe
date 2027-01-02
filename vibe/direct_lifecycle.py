@@ -931,11 +931,13 @@ class DirectAccessLifecycle:
             if not self._home_task.done():
                 return
             task, self._home_task = self._home_task, None
+            if task.cancelled():
+                return
             asked, fields, wire = task.result()
             if asked == inputs and fields and wire and fields.issued_at <= now < fields.expires_at:
                 self._rendezvous.publish_statement((fields, wire), publisher=self._publisher)
                 self._home_issued = fields.issued_at
-        if not endpoint and cloud.home_signing_key_ref is not None:
+        if not endpoint and (cloud.home_signing_key_ref is not None or cloud.home_signing_key_generation is not None):
             return
         if self._home_issued is not None and 0 <= now - self._home_issued < LIFETIME - 3600:
             return

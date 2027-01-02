@@ -16,7 +16,7 @@ TEXT = {
         "Show the devices that signed in and wait for a yes, and answer for them one by one. It asks its questions "
         "at the terminal, so it runs by hand only: not from an Agent, a Task, a script or a pipe. An SSH session works."
     ),
-    "not_interactive": "vibe remote allow asks its question at the terminal, so it runs by hand only. Run it yourself in a terminal; an SSH session works.",
+    "not_interactive": "vibe remote {command} asks its question at the terminal, so it runs by hand only. Run it yourself in a terminal; an SSH session works.",
     "not_bound": "Remote access is not set up on this computer, so no device can be waiting.",
     "off": "New devices do not need your confirmation: the switch under Settings > Devices is off.",
     "none": "No device is waiting.",
@@ -53,7 +53,7 @@ def remembered(config) -> dict | None:
         return None
 
 
-def by_hand() -> bool:
+def by_hand(command: str) -> bool:
     from vibe.local_caller import CallerGone, agent_at_terminal
     from vibe.remote_rebind import _interactive
 
@@ -62,7 +62,7 @@ def by_hand() -> bool:
             return True
     except CallerGone:
         pass
-    print(TEXT["not_interactive"], file=sys.stderr)
+    print(TEXT["not_interactive"].format(command=command), file=sys.stderr)
     return False
 
 
@@ -73,7 +73,7 @@ def run() -> int:
     from storage.importer import ensure_sqlite_state
     from vibe.remote_access import device_binding, end_confirmed_device
 
-    if not by_hand():
+    if not by_hand("allow"):
         return 1
     config = V2Config.load()
     if not config.remote_access.vibe_cloud.is_runtime_paired():

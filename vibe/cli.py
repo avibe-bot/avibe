@@ -17560,7 +17560,7 @@ def build_parser(*, account_browser: bool = False):
     from vibe.remote_allow import TEXT as _allow_text
     from vibe.remote_rebind import TEXT as _rebind_text
 
-    key_help = "Make a new key for this computer. Devices that remember this computer must be confirmed here again."
+    key_help = "Make a new key for this computer. A device that remembers the old key will no longer recognise this computer. Asks at the terminal."
     remote_subparsers.add_parser("new-key", help=key_help, description=key_help)
     remote_subparsers.add_parser(
         "allow",

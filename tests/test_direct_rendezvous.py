@@ -1338,14 +1338,33 @@ def test_statement_is_only_in_ready_and_on_currently_admitted_direct_streams(ins
     assert _post(_signed_in(config), _body()).get_json()['home_statement'] == wire
     public = read()
     assert public.status_code == 404 and public.get_json() == {'ok': False, 'error': 'not_found'}
+    assert client.get(path, base_url='http://127.0.0.1:5123').status_code == 404
     peer = {'peer': 'unknown'}
     monkeypatch.setattr(ui_compat.CompatRequest, 'direct_ingress', property(lambda self: peer))
     assert read().status_code == 404
     peer['peer'] = CLIENT_ENDPOINT
     answer = read()
     assert answer.status_code == 200 and answer.get_json() == wire and 'no-store' in answer.headers['Cache-Control']
+    assert client.post(path, base_url=ORIGIN, environ_base=REMOTE_PEER).status_code in (403, 405)
+    from vibe import ui_server
+    with monkeypatch.context() as patch:
+        patch.setattr(ui_server, '_auth_ratelimit', type(ui_server._auth_ratelimit)())
+        patch.setattr(ui_server, '_AUTH_RATELIMIT_MAX_PER_WINDOW', 1)
+        assert read().status_code == 200
+        refused = read()
+        assert refused.status_code == 429 and 'Retry-After' in refused.headers
     peer['peer'] = '3' * 64
     assert read().status_code == 404 and read().get_json() == public.get_json()
+    rendezvous.offer(instance_id='inst_123', hostname='alex.avibe.bot', subject='viewer',
+                     client_endpoint_id=peer['peer'], session=('binding', 'session'))
+    assert read().status_code == 200
+    assert rendezvous.end_session('session') == 1
+    assert read().status_code == 404
+    _offer(rendezvous, client=peer['peer'])
+    assert read().status_code == 200
+    rendezvous._clock.now += 301
+    assert read().status_code == 404
+    _offer(rendezvous)
     peer['peer'] = CLIENT_ENDPOINT
     rendezvous.publish_statement(None, publisher=None)
     assert read().status_code == 404 and read().get_json() == public.get_json()

@@ -10391,6 +10391,8 @@ def direct_home_statement():
     from vibe.direct_rendezvous import current_home_statement, is_endpoint_id
 
     peer = (getattr(request, 'direct_ingress', None) or {}).get('peer')
+    if is_endpoint_id(peer) and _auth_rate_limited():
+        return _auth_rate_limit_response()
     statement = current_home_statement(peer=peer) if is_endpoint_id(peer) else None
     response = jsonify(statement or {"ok": False, "error": "not_found"})
     response.headers['Cache-Control'] = 'no-store'

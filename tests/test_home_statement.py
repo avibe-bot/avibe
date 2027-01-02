@@ -33,6 +33,12 @@ def test_shared_vectors_distinguish_time_from_invalidity():
             assert result.fields.tls_spki_sha256[0] == PENDING
 
 
+@pytest.mark.parametrize('now', [None, False, True, float('nan'), -1, 2**53])
+def test_invalid_clock_is_not_a_time_verdict(now):
+    row = cases()[0]
+    assert verify(row['statement'], public_key=row['public_key'], instance_id=row['instance_id'], now=now) is None
+
+
 def _cloud():
     return V2Config.load().remote_access.vibe_cloud
 
@@ -49,7 +55,7 @@ def home(custody):
     return store, calls
 
 
-def test_private_value_never_enters_config_diagnostics_logs_or_ordinary_consumers(home, monkeypatch, caplog, tmp_path):
+def test_private_value_never_enters_config_diagnostics_logs_or_ordinary_consumers(home, monkeypatch, caplog, tmp_path, capsys):
     store, calls = home
     sealed = []
     seal = api.avault_system_seal
@@ -72,7 +78,14 @@ def test_private_value_never_enters_config_diagnostics_logs_or_ordinary_consumer
     config = V2Config.load()
     with pytest.raises(KeyError):
         system_secrets.consumer_value(config, KEY)
-    out = json.dumps([api.config_to_payload(config), remote_access.status(config), signed])
+    from types import SimpleNamespace
+    from vibe import cli
+
+    monkeypatch.setattr(remote_access, 'live_direct_status', lambda _: None)
+    monkeypatch.setattr(remote_rebind, 'read_state', lambda: (None, None))
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    out = capsys.readouterr().out + json.dumps([api.config_to_payload(config), api.config_to_payload(config, include_secrets=True),
+                                               remote_access.status(config), signed])
     assert 'home_signing_key' not in out and [KEY] not in calls
     api.save_config({'remote_access': {'vibe_cloud': {'home_signing_key': 'input', 'home_signing_key_ref': None,
                                                       'home_signing_key_generation': '12' * 16}}})
@@ -134,6 +147,80 @@ def test_failed_signer_does_not_replace_key_or_pause_pairing(home, monkeypatch, 
     assert 'private error' not in caplog.text
 
 
+def _older_save(store, **changes):
+    # The last schema's save drops fields it doesn't declare, including both signing fields.
+    data = json.loads(store.config_path.read_bytes())
+    cloud = data['remote_access']['vibe_cloud']
+    del cloud['home_signing_key_ref'], cloud['home_signing_key_generation']
+    cloud.update(changes)
+    store.config_path.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize('change', [{}, {'instance_id': 'different-instance'}, {'instance_secret': 'new-owner'}])
+def test_an_older_save_and_collection_keep_only_the_same_bindings_key(home, change):
+    from dataclasses import replace
+
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    pin = home_signing.refresh(old, _statement())['public_key']
+    _older_save(store, **change)
+    assert store.gc_unreferenced_envelopes(grace_seconds=0) == 0
+    assert _cloud().home_signing_key_ref is None
+    home_signing.refresh(_cloud(), None)
+    cloud = _cloud()
+    signed = home_signing.refresh(cloud, replace(_statement(), instance_id=cloud.instance_id))
+    assert (signed['public_key'] == pin) is (not change)
+    assert (old.home_signing_key_generation == cloud.home_signing_key_generation) is (not change)
+    assert list(store.signer_envelopes()) == [store.path(KEY, cloud.home_signing_key_generation)]
+
+
+@pytest.mark.parametrize('damage', ['missing', 'unreadable', 'partial', 'wrong_type', 'bad_record'])
+def test_damaged_rollback_evidence_never_generates_a_key(home, monkeypatch, damage):
+    store, _ = home
+    home_signing.refresh(_cloud(), None)
+    old = _cloud()
+    envelope = store.path(KEY, old.home_signing_key_generation)
+    _older_save(store)
+    if damage == 'missing':
+        envelope.unlink()
+    elif damage == 'unreadable':
+        envelope.write_text('damaged')
+    elif damage == 'bad_record':
+        store.signer_record.write_text('damaged')
+    else:
+        data = json.loads(store.config_path.read_bytes())
+        data['remote_access']['vibe_cloud']['home_signing_key_generation'] = 123 if damage == 'wrong_type' else 'ab' * 16
+        store.config_path.write_text(json.dumps(data))
+    monkeypatch.setattr(api, 'avault_system_seal', lambda *a, **kw: pytest.fail('unexpected replacement'))
+    assert home_signing.refresh(_cloud(), _statement()) is None
+    assert _cloud().home_signing_key_ref is None
+
+
+def test_sealed_handover_retires_every_signer_but_settings_and_routine_rotations_keep_it(home):
+    store, _ = home
+    values = {item.field: 'test-' + item.field for item in system_secrets.REMOTE_FIELDS}
+    store.put_and_commit({item.key: values[item.field] for item in system_secrets.REMOTE_FIELDS})
+    home_signing.refresh(_cloud(), None)
+    cloud = _cloud()
+    assert cloud.instance_secret_ref and cloud.home_signing_key_ref
+    api.save_config({'remote_access': {'vibe_cloud': {'direct': True}}})
+    assert _cloud().home_signing_key_generation == cloud.home_signing_key_generation
+    for name in ('session_secret', 'tunnel_token'):
+        store.put_and_commit({getattr(cloud, name + '_ref'): 'next-' + name})
+        assert _cloud().home_signing_key_generation == cloud.home_signing_key_generation
+    extra = store.path(KEY, 'af' * 16)
+    extra.write_text('retired')
+    damaged = V2Config.load()
+    damaged.remote_access.vibe_cloud.home_signing_key_ref = 'damaged'
+    damaged.save()
+    values['instance_secret'] = 'successor'
+    ready = store.prepare({item.key: values[item.field] for item in system_secrets.REMOTE_FIELDS})
+    api.save_config({'remote_access': {'vibe_cloud': values}}, _pairing_handover='new', _pairing_prepared=ready)
+    assert _cloud().home_signing_key_generation is None
+    assert not store.signer_record.exists() and not list(store.signer_envelopes())
+
+
 def test_publication_checks_the_signed_bytes_against_the_requested_fields(home, monkeypatch):
     from dataclasses import replace
 
@@ -161,8 +248,9 @@ def test_only_the_person_at_the_terminal_can_replace_the_key(home, monkeypatch, 
     home_signing.refresh(_cloud(), None)
     old = _cloud().home_signing_key_generation
     monkeypatch.setattr('builtins.input', lambda _: pytest.fail('unexpected prompt'))
-    monkeypatch.setattr(remote_rebind, '_interactive', lambda: False)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
     assert home_signing.new_key() == 1
+    assert capsys.readouterr().err.startswith('vibe remote new-key asks its question at the terminal,')
     monkeypatch.setattr(remote_rebind, '_interactive', lambda: True)
     monkeypatch.setattr(local_caller, 'agent_at_terminal', lambda: True)
     assert home_signing.new_key() == 1
@@ -178,6 +266,28 @@ def test_only_the_person_at_the_terminal_can_replace_the_key(home, monkeypatch, 
     monkeypatch.setattr('builtins.input', lambda _: 'NEW KEY')
     assert home_signing.new_key() == 0 and _cloud().home_signing_key_generation != old
     assert 'This computer has a new key.' in capsys.readouterr().out
+
+
+def test_command_distinguishes_unavailable_custody_from_interruption_after_commit(home, monkeypatch, capsys):
+    monkeypatch.setattr(remote_rebind, '_interactive', lambda: True)
+    monkeypatch.setattr(local_caller, 'agent_at_terminal', lambda: False)
+    with monkeypatch.context() as off:
+        off.setattr(api, 'avault_supports_system_secrets', lambda: False)
+        assert home_signing.new_key() == 1
+        assert capsys.readouterr().out.strip() == 'This computer cannot make a new key now. Nothing was changed.'
+    original = V2Config.save
+
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr('builtins.input', lambda _: 'NEW KEY')
+    monkeypatch.setattr(V2Config, 'save', interrupt)
+    assert home_signing.new_key() == 1
+    message = capsys.readouterr().out
+    assert 'not certain whether the key was replaced' in message and 'Nothing was changed.' not in message
+    assert home_signing.refresh(_cloud(), _statement()) is not None
+    assert json.loads(home[0].signer_record.read_bytes())['generation'] == _cloud().home_signing_key_generation
 
 
 class _Transport(FakeSupervisor):

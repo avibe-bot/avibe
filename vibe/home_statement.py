@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 PREFIX = b"avibe-home-statement-v1\n"
 LIFETIME = 86400
+MAX_TIME = 2**53 - 1
 
 
 def _encode(raw: bytes) -> str:
@@ -40,7 +41,8 @@ class Statement:
         if (not isinstance(self.instance_id, str) or not self.instance_id.strip()
                 or not isinstance(self.endpoint_id, str) or not re.fullmatch('[0-9a-f]{64}', self.endpoint_id)
                 or type(self.issued_at) is not int or type(self.expires_at) is not int
-                or not 0 < self.expires_at - self.issued_at <= LIFETIME
+                or not 0 <= self.issued_at < self.expires_at <= MAX_TIME
+                or self.expires_at - self.issued_at > LIFETIME
                 or len(self.tls_spki_sha256) not in (1, 2) or len(set(self.tls_spki_sha256)) != len(self.tls_spki_sha256)):
             raise ValueError("invalid statement")
         for fingerprint in self.tls_spki_sha256:
@@ -58,6 +60,10 @@ class Verified:
     time: Literal['in_time', 'not_yet', 'expired']
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError('non-JSON constant')
+
+
 def _unique(pairs: list[tuple[str, object]]) -> dict:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -68,14 +74,14 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
 def verify(statement: dict, *, public_key: str, instance_id: str, now: int) -> Verified | None:
     """None means invalid, never merely out of time. The caller supplies the trusted public key."""
     try:
-        if statement['public_key'] != public_key:
+        if type(now) is not int or not 0 <= now <= MAX_TIME or statement['public_key'] != public_key:
             return None
         key = Ed25519PublicKey.from_public_bytes(_decode(public_key, 32))
         payload = _decode(statement['payload'])
         key.verify(_decode(statement['signature'], 64), payload)
         if not payload.startswith(PREFIX):
             return None
-        data = json.loads(payload[len(PREFIX):].decode('utf-8'), object_pairs_hook=_unique)
+        data = json.loads(payload[len(PREFIX):].decode('utf-8'), object_pairs_hook=_unique, parse_constant=_reject_constant)
         if data['instance_id'] != instance_id or not isinstance(data['tls_spki_sha256'], list):
             return None
         fields = Statement(instance_id, data['endpoint_id'], tuple(data['tls_spki_sha256']),
