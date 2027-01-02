@@ -411,7 +411,7 @@ class SQLiteTranscriptStore:
         Publication compares the metadata read in that snapshot, so a concurrent
         repair or unrelated metadata writer cannot be overwritten.
         """
-        snapshot, publications = await asyncio.to_thread(self._load_runtime, session_id, resume=True)
+        snapshot, publications = await asyncio.to_thread(self._load_runtime, session_id)
         if publications:
             def publish(conn: Connection) -> None:
                 for row_id, expected, updated in publications:
@@ -448,7 +448,7 @@ class SQLiteTranscriptStore:
         """Project a current or historical snapshot without publishing checkpoint metadata."""
         if context_seq is not None:
             return await asyncio.to_thread(self._preview_cut, session_id, context_seq)
-        runtime, _ = await asyncio.to_thread(self._load_runtime, session_id)
+        runtime, _ = await asyncio.to_thread(self._load_runtime, session_id, resume=False)
         return runtime
 
     def _preview_cut(self, session_id: str, seq: int) -> RunTranscript:
@@ -464,7 +464,7 @@ class SQLiteTranscriptStore:
                 raise ValueError("context_seq precedes the active version")
             return compact_runtime(list(mask.apply(row for row in rows if row.context_seq <= seq)))
 
-    def _load_runtime(self, session_id: str, *, resume=False):
+    def _load_runtime(self, session_id: str, *, resume=True):
         from storage.agent_runtime_transcript import read_runtime
 
         with self._engine.begin() as conn, _history(conn, session_id, resume=resume):
@@ -2127,7 +2127,7 @@ def _history(conn, session_id, *, resume=False, local=False):
     # before selecting the generations; a resume owns the writer instead.
     if resume:
         rehydrate(conn, session_id, ancestry=True)
-    elif not conn.connection.dbapi_connection.in_transaction:
+    if not conn.connection.dbapi_connection.in_transaction:
         conn.exec_driver_sql('BEGIN')
     sessions = [session_id] if local or resume else [sid for sid, _ in _ancestry(conn, session_id)]
     return projection(conn, sessions)

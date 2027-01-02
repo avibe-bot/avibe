@@ -6,6 +6,7 @@ from functools import wraps
 import re
 
 from sqlalchemy import event
+from sqlalchemy.engine import Connection
 
 from storage import session_archive as archive
 from storage.archive_rows import KINDS, Rows, affected, registry
@@ -28,9 +29,22 @@ def _locations(db, ids):
             yield mid
 
 
-def _owners(cold, ids):
-    return {row[0] for mid in ids if (row := cold.execute(
-        'SELECT session_id FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone())}
+def _owners(cold, ids, live):
+    owners = set()
+    for mid in ids:
+        row = cold.execute('SELECT session_id FROM archived_message_loc WHERE message_id=?', (mid,)).fetchone()
+        if not row or row[0] not in live:
+            # A negative location isn't a proof. Verify the live message
+            # frames themselves, including their exact locator membership.
+            for sid, pointer in live.items():
+                if sid not in owners:
+                    with affected([sid]):
+                        for _, rows, _ in archive.chunks(cold, sid, pointer, select_chunk=lambda kind, *_: kind == 'messages'):
+                            if any(row['id'] in ids for row in rows):
+                                owners.add(sid)
+            break
+        owners.add(row[0])
+    return owners
 
 
 @contextmanager
@@ -40,6 +54,11 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
     Only readers enter this scope. Nested readers share the same connection;
     searches can additionally resolve a quoted message outside the hit frames.
     """
+    # Query builders also accept statement-only executors. Leave them and
+    # pre-cut hot-only reads in their original transaction mode.
+    if not isinstance(conn, Connection) or not archive.participates(conn.connection.driver_connection):
+        yield
+        return
     db = conn.connection.driver_connection
     owner = not db.in_transaction
     if owner:
@@ -64,20 +83,23 @@ def projection(conn, sessions=None, *, ids=None, kinds=KINDS, pattern=None):
             rows = Rows(db)
             with affected(live), archive.reader(archive.archive_path(registry(db))) as cold:
                 if ids is not None and sessions is None:
-                    owners = _owners(cold, ids)
+                    owners = _owners(cold, ids, live)
                     live = {sid: value for sid, value in live.items() if sid in owners}
                 if query_only:
                     db.execute('PRAGMA query_only=OFF')
                 try:
-                    selected = None
+                    selected = hits = None
                     if pattern:
                         from storage.message_search_words import matching_frames
                         selected = matching_frames(db, cold, pattern, escaped=True)
                         if selected is not None:
                             hits = {sid for sid, _ in selected}
-                            live = {sid: value for sid, value in live.items() if sid in hits}
 
                     def include(sid, kind, idx, low, high):
+                        # Prune frames, not generations: chunks still verifies
+                        # each authoritative manifest and locator cardinality.
+                        if hits is not None and sid not in hits:
+                            return False
                         if kind == 'messages' and selected is not None:
                             return (sid, idx) in selected
                         return kind in kinds

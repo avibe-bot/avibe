@@ -213,7 +213,11 @@ def _rows(conn, marks, context=None):
     targets = {(r.session_id, r.message_id) for r in marks}
     if not targets:
         return
-    sources = quotes._sources(conn, targets, gone=True)
+    with quotes._sources(conn, targets, gone=True) as sources:
+        yield from _render_rows(conn, marks, context, targets, sources)
+
+
+def _render_rows(conn, marks, context, targets, sources):
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
     chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:

@@ -34,11 +34,17 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
+@contextmanager
 def _sources(conn, targets, *, apps=False, gone=False):
     """``apps``: also what stands in a chat app. Only a button pressed there quotes it. ``gone``: also what was taken out of the
     chat since: what somebody has marked or kept he still finds on his list."""
-    with archive_reads.projection(conn, {sid for sid, _ in targets}, ids={mid for _, mid in targets}):
-        return _projected_sources(conn, targets, apps, gone)
+    if not targets:
+        yield {}
+        return
+    # A source's selected words may come from an earlier revision. Keep
+    # both inputs in the same snapshot through selection and rendering.
+    with archive_reads.projection(conn, {sid for sid, _ in targets}, kinds={'messages', 'agent_events', 'message_revisions'}):
+        yield _projected_sources(conn, targets, apps, gone)
 
 
 def _projected_sources(conn, targets, apps, gone):
@@ -77,7 +83,8 @@ def _display(row, body, *, old=False):
 
 def source(conn, sid, mid, *, gone=False):
     """A message of this chat that can be pointed at, or None."""
-    return _sources(conn, {(sid, mid)}, gone=gone).get((sid, mid))
+    with _sources(conn, {(sid, mid)}, gone=gone) as sources:
+        return sources.get((sid, mid))
 
 
 def shown(row):
@@ -204,9 +211,9 @@ def capture(conn, sid, value, *, previous=None, letter=None):
     if uid := letter_named(value):
         return dict(message_id=LETTER + uid, author='letter', at=letter['at'], version=None, span=None, form=2,
                     letter=letter) if letter and letter['id'] == uid else False
-    with _optional(conn):
-        mid, selection = request_key(value) or ('', '')
-        row = _sources(conn, {(sid, mid)}).get((sid, mid))
+    mid, selection = request_key(value) or ('', '')
+    with _optional(conn), _sources(conn, {(sid, mid)}) as sources:
+        row = sources.get((sid, mid))
         if not row:
             return False
         body = json.loads(row['content_json'] or '{}')
@@ -232,8 +239,8 @@ def capture(conn, sid, value, *, previous=None, letter=None):
 def pressed(conn, sid, mid, held=None):
     """A button he pressed quotes the message it stands on, whole, as he had it before him: in version ``held`` where the page
     says so. Every surface sends the message alone, so the quote is made here (owner, 2026-12-29)."""
-    with _optional(conn):
-        if row := _sources(conn, {(sid, mid)}, apps=True).get((sid, mid)):
+    with _optional(conn), _sources(conn, {(sid, mid)}, apps=True) as sources:
+        if row := sources.get((sid, mid)):
             row, body = _as_of(conn, sid, row, json.loads(row['content_json'] or '{}'), held) or (row, {'withdrawn': True})
             if not body.get('withdrawn') and any(_display(row, body)):
                 return dict(message_id=mid, author=row['author'], at=row['created_at'], version=body.get('revision'), span=None, form=2)
@@ -309,9 +316,8 @@ def passages(conn, sid, text, value, context=None):
     from core.mention_resolution import render_plain_mentions_in_conn
 
     found, taken, standing = [], [], {}
-    with _optional(conn):
-        wished = targets(value)
-        rows = _sources(conn, {(sid, mid) for mid, *_ in wished}) if wished else {}
+    wished = targets(value)
+    with _optional(conn), _sources(conn, {(sid, mid) for mid, *_ in wished}) as rows:
         for mid, words, source, nth, held in sorted(wished, key=lambda one: -len(one[1])):
             row = rows.get((sid, mid))
             body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
@@ -451,9 +457,9 @@ def named(conn, sid, content):
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
             said.append(' '.join(filter(None, (f"all of {quote['number'] or room_numbers.number_for(conn, sid, quote['message_id']) or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
-        rows = _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) if any('nth' in each for each in inside) else {}
-        numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
-                   f"{_which_of(conn, sid, each, rows.get((sid, each['message_id'])))}" for each in inside]
+        with _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) as rows:
+            numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
+                       f"{_which_of(conn, sid, each, rows.get((sid, each['message_id'])))}" for each in inside]
         said += numbers if len(set(numbers)) > 1 else numbers[:1]
     return ', '.join(said) or None
 
@@ -538,7 +544,8 @@ def _sentences(conn, sid, answer, answered):
                 ids = conn.exec_driver_sql('''SELECT id FROM messages WHERE session_id=? AND type='user' AND author='user'
                     AND created_at <= ? AND id != ? ORDER BY created_at DESC, id DESC LIMIT ?''',
                     (sid, answer['created_at'], answered['id'], _NEAR)).scalars().all()
-                near = list(_sources(conn, {(sid, mid) for mid in ids}).values())
+                with _sources(conn, {(sid, mid) for mid in ids}) as sources:
+                    near = list(sources.values())
             holders = [row for row in near if _stands_in(words, row)]
             source = holders[0] if len(holders) == 1 else None
         if source:
@@ -566,8 +573,7 @@ def project(conn, rows, context=None, *, editable=False):
         elif mid := _answered(row.get('author'), row.get('metadata')):
             pending.append((row, None, (row.get('session_id'), mid)))
     if pending and conn is not None:
-        with _optional(conn):
-            sources = _sources(conn, {key for _, _, key in pending}, apps=True)
+        with _optional(conn), _sources(conn, {key for _, _, key in pending}, apps=True) as sources:
             room_numbers.attach(conn, list(sources.values()))
             with _optional(conn):
                 attach_sender_labels(conn, list(sources.values()))
@@ -589,8 +595,8 @@ def project(conn, rows, context=None, *, editable=False):
     if of_letters and conn is not None:
         _letters_shown(conn, of_letters, context)
     if inside and conn is not None:
-        with _optional(conn):
-            sources = _sources(conn, {(row.get('session_id'), each['message_id']) for row, refs in inside for each in refs})
+        with _optional(conn), _sources(conn, {(row.get('session_id'), each['message_id'])
+                                             for row, refs in inside for each in refs}) as sources:
             for row, refs in inside:
                 row['passages'] = [found for each in refs if (source := sources.get((row.get('session_id'), each['message_id'])))
                                    and (found := _shown_place(conn, row['session_id'], row.get('text') or '', each, source))]

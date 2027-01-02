@@ -30,7 +30,8 @@ def freeze(path, sid=SID, kinds=('messages',)):
         store.executescript(session_archive.SCHEMA)
         with store:
             for kind in sorted(kinds):
-                cursor = db.execute(f'SELECT rowid,* FROM {kind} WHERE session_id=? ORDER BY rowid ASC', (sid,))
+                owner = 'author_session_id' if kind == 'message_revisions' else 'session_id'
+                cursor = db.execute(f'SELECT rowid,* FROM {kind} WHERE {owner}=? ORDER BY rowid ASC', (sid,))
                 names = [info[0] for info in cursor.description][1:]
                 for idx, (rowid, *cells) in enumerate(cursor):
                     values = dict(zip(names, cells))
@@ -40,7 +41,7 @@ def freeze(path, sid=SID, kinds=('messages',)):
                         codec, size, data, at = db.execute('SELECT codec,raw_bytes,data,created_at FROM payload_blobs WHERE sha256=?', (ref,)).fetchone()
                         doc['refs']['payload_blobs'] = {ref: [codec, size, {'base64': base64.b64encode(data).decode()}, at]}
                     raw = json.dumps(doc, ensure_ascii=False).encode()
-                    stamp = values.get('created_at') or values.get('submitted_at')
+                    stamp = values.get('created_at') or values.get('submitted_at') or values.get('at')
                     times = [stamp, values.get('delivered_at') or stamp]
                     meta = [kind, idx, min(times), max(times), 1, len(raw), 'zlib', sha256(raw).hexdigest()]
                     manifest.append(meta)
@@ -51,7 +52,8 @@ def freeze(path, sid=SID, kinds=('messages',)):
             store.execute('INSERT INTO archived_sessions VALUES (?,?,?,1,?)', (sid, 'first', AT, bundle))
         words = db.execute('SELECT id,content_text FROM messages WHERE session_id=? AND content_text!=\'\'', (sid,)).fetchall()
         for kind in kinds:
-            db.execute(f'DELETE FROM {kind} WHERE session_id=?', (sid,))
+            owner = 'author_session_id' if kind == 'message_revisions' else 'session_id'
+            db.execute(f'DELETE FROM {kind} WHERE {owner}=?', (sid,))
         db.executemany('INSERT OR REPLACE INTO message_search_words(message_id,text) VALUES(?,?)', words)
         db.execute('INSERT OR REPLACE INTO message_search_words_state(id,ready) VALUES(1,1)')
         db.execute('INSERT INTO state_meta VALUES(?,?,?)', ('archive.live:' + sid,
@@ -225,6 +227,75 @@ def test_archive_failure_reaches_http_as_a_recoverable_code(history):
     assert body['code'] == body['error']['code'] == 'archive_unavailable'
     assert body['session_id'] == SID and body['affected_session_ids'] == [SID]
     assert body['recovery_action'] == 'restore_matching_archive'
+    engine.dispose()
+
+
+@pytest.mark.parametrize('damage', ['missing', 'orphan'])
+def test_missing_locator_does_not_hide_a_live_message(history, damage):
+    cold = freeze(history)
+    with closing(sqlite3.connect(cold)) as db, db:
+        if damage == 'missing':
+            db.execute("DELETE FROM archived_message_loc WHERE message_id='z'")
+        else:
+            db.execute("UPDATE archived_message_loc SET session_id='orphan' WHERE message_id='z'")
+    engine = create_sqlite_engine(history)
+    with engine.connect() as conn:
+        assert messages_service.get_message(conn, 'now')['text'] == 'Hot words'
+        for read in (lambda: messages_service.get_message(conn, 'z'), lambda: messages_service.search_messages(conn, query='needle')):
+            with pytest.raises(session_archive.ArchiveUnavailable) as error:
+                read()
+            assert error.value.session_id == SID
+    engine.dispose()
+
+
+def test_saved_draft_keeps_the_selected_words_of_a_cold_revision(history):
+    from storage.message_deliveries import get_draft_state
+
+    engine = create_sqlite_engine(history)
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET composer_draft_updated_at=? WHERE id=?', (AT, SID))
+        conn.exec_driver_sql("UPDATE messages SET content_json=? WHERE id='a'", (json.dumps({'revision': 1}),))
+        message_quotes.save_draft(conn, SID, AT, {'message_id': 'a', 'text': 'reply'}, None)
+        conn.exec_driver_sql('''INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
+            VALUES('a',1,?,'agent',?,?)''', (SID, AT, json.dumps({'text': 'Other reply', 'revision': 1})))
+        conn.exec_driver_sql("UPDATE messages SET content_text='New words',content_json=? WHERE id='a'", (json.dumps({'revision': 2}),))
+        expected = get_draft_state(conn, SID)
+        assert expected['quote']['selection'] == 'reply'
+    freeze(history, kinds=('messages', 'message_revisions'))
+    with engine.connect() as conn:
+        assert get_draft_state(conn, SID) == expected
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_revisions').first()
+    engine.dispose()
+
+
+async def test_p0_restores_and_collects_outside_the_controller_loop(history, monkeypatch):
+    import threading
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import archive_writes
+    from tests.test_session_delivery_fsm import _context, _Controller
+
+    freeze(history)
+    engine = create_sqlite_engine(history)
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    threads = []
+    unpack, collect = session_archive._unpack, archive_writes.collect
+
+    def decode(*args):
+        threads.append(threading.get_ident())
+        return unpack(*args)
+
+    def purge(db):
+        threads.append(threading.get_ident())
+        return collect(db)
+
+    monkeypatch.setattr(session_archive, '_unpack', decode)
+    monkeypatch.setattr(archive_writes, 'collect', purge)
+    result = await manager._admit_p0(DeliveryRequest(session_id=SID, priority='p0'), 'claude', _context(SID))
+    assert result.state == 'settled'
+    assert len(threads) == 3 and threading.get_ident() not in threads
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? ORDER BY rowid', (SID,)).scalars().all() == ['z', 'a']
     engine.dispose()
 
 

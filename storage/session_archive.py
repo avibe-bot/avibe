@@ -226,6 +226,23 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
     _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
 
 
+def participates(db: sqlite3.Connection) -> bool:
+    """Preserve legacy transaction boundaries until the representation cut.
+
+    No mover may publish even the first generation before epoch 5. From
+    that cut on, always reserve before deciding a writer has no pointer,
+    even when every generation has just been rehydrated. The other arm
+    admits live pointers independently of epoch (including rehearsal).
+    """
+    try:
+        return db.execute("""SELECT 1 FROM main.state_meta WHERE key GLOB 'archive.live:*'
+            OR (key='compatibility_epoch' AND CAST(value_json AS INTEGER)>=5) LIMIT 1""").fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if str(exc) == 'no such table: main.state_meta':
+            return False
+        raise
+
+
 def pointers(db: sqlite3.Connection, sessions=None) -> dict[str, str]:
     """Use the caller's pinned registry snapshot. Old schemas need no sibling."""
     if sessions is not None and not sessions:

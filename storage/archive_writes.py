@@ -10,22 +10,26 @@ from storage import session_archive as archive
 from storage.archive_rows import Rows, affected, registry
 
 
+def live_for_writer(conn, sid, *, ancestry=False):
+    """Only a reserved writer may act on this answer. No frame I/O."""
+    db = conn.connection.driver_connection
+    if ancestry and archive.participates(db):
+        from storage.agent_transcript import _ancestry
+        return archive.pointers(db, [member for member, _ in reversed(_ancestry(conn, sid))])
+    return archive.pointers(db, [sid])
+
+
 def rehydrate(conn, sid, *, ancestry=False, reserved=False):
     if not sid:
         return
     from storage.agent_session_rows import reserve_write_lock
 
     db = conn.connection.driver_connection
-    # Never decide that a Session is hot based on a pre-reservation snapshot.
     if not reserved:
+        if not archive.participates(db):
+            return
         reserve_write_lock(conn)
-    if ancestry and db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='state_meta'").fetchone() and db.execute(
-            "SELECT 1 FROM main.state_meta WHERE key GLOB 'archive.live:*' LIMIT 1").fetchone():
-        from storage.agent_transcript import _ancestry
-        sessions = [member for member, _ in reversed(_ancestry(conn, sid))]
-    else:
-        sessions = [sid]
-    live = archive.pointers(db, sessions)
+    live = live_for_writer(conn, sid, ancestry=ancestry)
     if not live:
         return
     path = archive.archive_path(registry(db))
