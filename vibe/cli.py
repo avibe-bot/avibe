@@ -15326,10 +15326,22 @@ def cmd_remote_status(args):
     return 0 if result.get("ok") else 1
 
 
-def cmd_remote_start(args):
-    from vibe import remote_access
+def _personal_connector_switch() -> str | None:
+    from vibe.local_caller import agent_at_terminal
+    from vibe.remote_rebind import _interactive
+    from vibe.runtime import process_start_token
 
-    result = remote_access.start()
+    if _in_ssh_session() or not _interactive() or agent_at_terminal():
+        return None
+    sid = os.getsid(0)
+    birth = process_start_token(sid)
+    return f'terminal:{sid}:{birth}' if birth else None
+
+
+def cmd_remote_start(args):
+    from vibe import connector_recovery, remote_access
+
+    result = remote_access.start(**connector_recovery.personal_args(_personal_connector_switch))
     if getattr(args, "json", False):
         _print_cli_payload("remote_start", **result)
     else:
@@ -15373,11 +15385,11 @@ def cmd_remote_start(args):
 
 
 def cmd_remote_stop(args):
-    from vibe import remote_access, remote_login_agent
+    from vibe import connector_recovery, remote_access, remote_login_agent
 
     # The person's word, not that of whatever Avibe started: that has no say over a link.
     unsettled = not remote_login_agent._inside_avibe() and remote_login_agent.still_runs()
-    result = remote_access.stop()
+    result = remote_access.stop(**({} if unsettled else connector_recovery.personal_args(_personal_connector_switch)))
     if unsettled:  # What still runs may bind this computer and turn it on after us: not a finished stop.
         print(remote_login_agent.TEXT["stop_again"], file=sys.stderr)
         if result.get("ok"):

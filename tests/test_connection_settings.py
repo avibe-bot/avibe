@@ -955,7 +955,8 @@ def test_start_entries_respect_registered_route_and_ui_restart(rig, monkeypatch,
     monkeypatch.setattr(ra, '_allocate_metrics_url', lambda: 'http://127.0.0.1:12345')
     monkeypatch.setattr(ra, '_clear_cloudflared_logs', lambda: None)
     monkeypatch.setattr(ra.runtime, 'spawn_background', lambda *a, **kw: 707)
-    def publish(pid, cfg, binary, metrics_url, *, requested_protocol):
+    def publish(pid, cfg, binary, metrics_url, *, requested_protocol, network_policy):
+        assert network_policy is None
         fleet.slots['active'] = dict(pid=pid, metrics_url=metrics_url, started_at=rig.clock[0], requested_protocol=requested_protocol)
     monkeypatch.setattr(ra, '_write_state', publish)
     monkeypatch.setattr(ra, '_retire_legacy_cloudflared', lambda *args: None)

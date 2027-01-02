@@ -784,6 +784,36 @@ def test_offline_and_three_unproven_candidates_never_displace_the_serving_line(l
     assert status() == 'renewed' and live.probes == 90
 
 
+def test_failed_handover_only_replaces_a_confirmed_down_line_after_three_misses(live, monkeypatch):
+    advance(live, 'token')
+
+    def refuse(*args, **kwargs):
+        raise remote.connector_policy.HandoverFailed()
+
+    def busy(*args, **kwargs):
+        raise RuntimeError('remote_access_busy')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, '_start_candidate_connector', busy)
+        with pytest.raises(RuntimeError, match='remote_access_busy'):
+            advance(live)
+        assert json.loads(renew._path().read_bytes())['step']['misses'] == 0
+        patch.setattr(remote, '_start_candidate_connector', refuse)
+        for n in range(1, 4):
+            with pytest.raises(remote.connector_policy.HandoverFailed):
+                advance(live)
+            assert json.loads(renew._path().read_bytes())['step']['misses'] == n
+            assert runtime.pid_alive(live.pid) and not remote._state_connector('candidate')
+    monkeypatch.setattr(renew, '_reachable', lambda config: True)
+    live.monitor.down = live.active
+    assert advance(live) == 15 and remote._read_pid() == live.pid  # Back up since the last sample.
+    live.lines.write_text('0')
+    assert advance(live) == 15 and not runtime.pid_alive(live.pid)
+    assert get('active', '/digest').text == digest(live.new)
+    advance(live, 'finished')
+    assert status() == 'renewed'
+
+
 def test_live_but_refused_old_child_does_not_hold_up_a_new_one(live, monkeypatch):
     with pytest.raises(renew._Retry):
         advance(live, 'lost')

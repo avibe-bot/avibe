@@ -21,14 +21,16 @@ def _start_connector(ready: Path) -> None:
     script = Path(__file__).with_name('renewal_connector.py')
     command = [sys.executable, '-I', str(script), '--metrics', '127.0.0.1:0', '--two-origins', str(ready)]
 
-    pid = remote_access._spawn_connector(config, 'auto', command)
-    deadline = time.monotonic() + 10
-    while not ready.exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError('Connector did not publish its port')
-        time.sleep(0.02)
-    url = f'http://127.0.0.1:{ready.read_text()}'
-    remote_access._write_state(pid, config, sys.executable, url, requested_protocol='auto')
+    def publish(pid, policy):
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Connector did not publish its port')
+            time.sleep(0.02)
+        url = f'http://127.0.0.1:{ready.read_text()}'
+        return remote_access._write_state(pid, config, sys.executable, url, requested_protocol='auto')
+
+    remote_access._spawn_connector(config, 'auto', command, publish=publish)
 
 
 def observe(first: bool) -> None:
