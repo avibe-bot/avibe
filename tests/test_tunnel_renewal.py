@@ -1171,6 +1171,22 @@ def test_waits_release_the_lane_without_accepting_a_late_token(live, monkeypatch
     assert status() == 'open_after_token'
 
 
+def test_done_survives_an_issuer_that_cannot_answer(live):
+    # Seen twice in avibe.bot's own tests on 2027-01-01, cause unknown: the line stays, the same question is repeated.
+    advance(live, 'token')
+    advance(live)
+    serving = remote._read_pid()
+    for _ in range(3):
+        with pytest.raises(renew._Retry):
+            advance(live, 'unavailable')
+        assert status() == 'open_after_token' and remote._read_pid() == serving and remote._RECOVERY_THREAD is None
+        assert get('active', '/ready').json()['readyConnections'] == 4
+    assert advance(live, 'finished') and status() == 'renewed'
+    assert remote._read_pid() == serving and get('active', '/digest').text == digest(live.new)
+    done = [r for r in live.requests if r['step'] == 'done']
+    assert len(done) == 4 and len({(r['operation_id'], r['connector_id']) for r in done}) == 1
+
+
 def test_no_done_sent_if_final_check_leaves_less_than_ten_seconds(live, monkeypatch):
     advance(live, 'token')
     advance(live)
