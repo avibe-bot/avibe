@@ -19,7 +19,10 @@ import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -547,6 +550,10 @@ open class MainActivity : Activity() {
         onboarding = null
         root.removeView(browser.view)
         browser.close()
+        if (isDestroyed || isFinishing) return browser.destroy()
+        // Its last picture stands until the next frame, which opening an instance can hold up. A view destroyed
+        // before that turns white there, whatever the theme. The posted step runs after that frame is drawn.
+        Choreographer.getInstance().postFrameCallback { Handler(Looper.getMainLooper()).post(browser::destroy) }
     }
 
     private fun showAccountFromRuntime(fragment: String): Boolean {

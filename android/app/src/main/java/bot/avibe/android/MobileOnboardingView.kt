@@ -174,15 +174,17 @@ internal class MobileOnboardingView(
         }
     }
 
+    /** Answers nothing any more from here on; [destroy] follows once the view is off the screen. */
+    fun close() {
+        closed = true
+        view.stopLoading()
+    }
+
     /**
      * The message listeners go with the view. Do not remove them first: up to Chromium 125 that frees what the
      * page's first message on a listener still calls, and the App crashes.
      */
-    fun close() {
-        closed = true
-        view.stopLoading()
-        view.destroy()
-    }
+    fun destroy() = view.destroy()
 
     private fun trustedPage(uri: Uri?) = uri?.path == "/mobile/mobile.html" && trustedAsset(uri)
     private fun trustedAsset(uri: Uri) = uri.scheme == "https" && uri.encodedAuthority == "appassets.androidplatform.net" &&
