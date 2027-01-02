@@ -67,9 +67,6 @@ type WaitingRead = {
 /** One per distinct read: however many callers wait for the same, it is asked once. */
 const waiting = new Map<string, WaitingRead>();
 
-/** Who waits for the line itself (`whenLineStands`). */
-const lineWaiters = new Set<() => void>();
-
 let probeTimer: ReturnType<typeof setTimeout> | null = null;
 let probeTries = 0;
 let stopListening: (() => void) | null = null;
@@ -139,22 +136,10 @@ function drop(key: string, read: WaitingRead): void {
   read.timer = null;
   if (waiting.get(key) === read) waiting.delete(key);
   read.question?.controller.abort();
-  restIfNobodyWaits();
-}
-
-function restIfNobodyWaits(): void {
-  if (waiting.size > 0 || lineWaiters.size > 0) return;
+  if (waiting.size > 0) return;
   stopProbe();
   stopListening?.();
   stopListening = null;
-}
-
-/** The page is seen again, or the browser says the line is back. */
-function onReturn(): void {
-  askAll();
-  if (lineWaiters.size === 0) return;
-  if (probeTimer !== null) clearTimeout(probeTimer);
-  probeTimer = setTimeout(() => void probe(), 0);
 }
 
 function askAll(): void {
@@ -168,8 +153,8 @@ function askAll(): void {
 
 function listenForTheLine(): void {
   if (stopListening || typeof window === 'undefined') return;
-  const stopReactivation = onPageReactivated(onReturn);
-  window.addEventListener('online', onReturn);
+  const stopReactivation = onPageReactivated(askAll);
+  window.addEventListener('online', askAll);
   // What one reader asked for is not answered to the next one.
   let reader = getLocalSnapshotPrincipal();
   const stopReader = subscribeLocalSnapshotPrincipal((next) => {
@@ -180,7 +165,7 @@ function listenForTheLine(): void {
   stopListening = () => {
     stopReactivation();
     stopReader();
-    window.removeEventListener('online', onReturn);
+    window.removeEventListener('online', askAll);
   };
 }
 
@@ -206,29 +191,16 @@ async function askForTheLine(): Promise<boolean> {
   return there;
 }
 
-/** Resolves once this instance answers: with false when it does at once, with true when the line was away. */
-export async function whenLineStands(): Promise<boolean> {
-  if (await askForTheLine()) return false;
-  await new Promise<void>((resolve) => {
-    lineWaiters.add(resolve);
-    listenForTheLine();
-    lookForTheLine();
-  });
-  return true;
-}
-
 async function probe(): Promise<void> {
+  const mine = probeTimer;
   // Nobody looks at the page: its reads keep their own pauses, and its return asks them all.
   const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
   const there = !hidden && await askForTheLine();
+  // Nobody waited any more meanwhile: whoever waits now has a question of his own out.
+  if (probeTimer !== mine) return;
   probeTimer = null;
-  if (there) {
-    for (const go of [...lineWaiters]) go();
-    lineWaiters.clear();
-  }
-  if (waiting.size === 0 && lineWaiters.size === 0) {
+  if (waiting.size === 0) {
     probeTries = 0;
-    restIfNobodyWaits();
   } else if (there) {
     // Only a line that was seen to be away has come back. One read nobody answers, while the line stands, keeps its pauses.
     const wasAway = probeTries > 0;
@@ -296,6 +268,20 @@ export async function untilAnswered(
   });
 }
 
+/**
+ * Resolves once this instance answers: with false when it does at once, with true when the line was away.
+ * It is a waiting read like any other, and ends like one: rejects when its `signal` is aborted, or the reader changes.
+ */
+export async function whenLineStands(signal?: AbortSignal): Promise<boolean> {
+  let away = false;
+  const ask = async () => {
+    if (!await askForTheLine()) throw new TypeError('No line');
+    return new Response(null);
+  };
+  await untilAnswered(ask, ask, { key: 'the line', signal, onUnanswered: () => { away = true; } });
+  return away;
+}
+
 /** Ends every waiting read, as if its caller had left. */
 export function abandonUnansweredReads(): void {
   const reason = new DOMException('The reader has changed', 'AbortError');
@@ -308,5 +294,5 @@ export function abandonUnansweredReads(): void {
       waiter.reject(reason);
     }
   }
-  restIfNobodyWaits();
+  stopProbe();
 }

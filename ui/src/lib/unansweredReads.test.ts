@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from './apiFetch';
 import { invalidateInFlightGets } from './inFlightGets';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
-import { abandonUnansweredReads } from './unansweredReads';
+import { abandonUnansweredReads, whenLineStands } from './unansweredReads';
 
 type Said = 'cut' | 'half' | Response | (() => Response);
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -305,6 +305,47 @@ describe('a read nobody answers', () => {
     const once = follow(apiFetch('/api/todos', { unanswered: 'fail' }));
     await wait(0);
     expect(once.error).toBeInstanceOf(TypeError);
+  });
+
+  it('tells when the line is back, also to a page that came back without the focus', async () => {
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    line.away = true;
+    const seen = follow(whenLineStands());
+    await wait(5_000);
+    hidden.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(60_000);
+    line.away = false;
+    hidden.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(20_000);
+    expect(seen.value).toBe(true);
+    vi.restoreAllMocks();
+    expect(await whenLineStands()).toBe(false);
+  });
+
+  it('has one question for the line out at a time, however often the page comes back', async () => {
+    line.away = true;
+    follow(whenLineStands());
+    await wait(2_000);
+    for (let i = 0; i < 5; i += 1) { window.dispatchEvent(new Event('online')); await wait(10); }
+    asked.length = 0;
+    await wait(10_000);
+    // The small question a second, and the wait's own one at its longest pause.
+    expect(reads('/health')).toBeLessThanOrEqual(12);
+  });
+
+  it('asks for no line any more once the reader has changed', async () => {
+    line.away = true;
+    const seen = follow(whenLineStands());
+    await wait(5_000);
+    abandonUnansweredReads();
+    await wait(0);
+    expect(seen.error).toMatchObject({ name: 'AbortError' });
+    asked.length = 0;
+    await wait(60_000);
+    expect(asked).toEqual([]);
   });
 
   it('lets the reader\'s own session read fail as before', async () => {

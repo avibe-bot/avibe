@@ -274,6 +274,7 @@ export function prefetchRoutePages(): () => void {
 /** `queue` keeps what is still to fetch. */
 export function prefetchInTurn(queue: { preload: () => Promise<unknown> }[]): () => void {
   let stopped = false;
+  const ends = new AbortController();
   let cancelIdle: (() => void) | null = null;
   const schedule = () => {
     if (stopped) return;
@@ -291,12 +292,14 @@ export function prefetchInTurn(queue: { preload: () => Promise<unknown> }[]): ()
     queue.shift();
     page.preload().catch(async () => {
       // Cut on its way: it keeps its turn for when the line is back, and the others are not spent on no line.
-      if (await whenLineStands()) queue.unshift(page);
+      // A wait that was ended says nothing about the page: it keeps its turn, too.
+      if (await whenLineStands(ends.signal).catch(() => true)) queue.unshift(page);
     }).finally(schedule);
   }
   schedule();
   return () => {
     stopped = true;
+    ends.abort();
     cancelIdle?.();
     cancelIdle = null;
     document.removeEventListener('visibilitychange', schedule);

@@ -46,7 +46,8 @@ async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean, 
     } catch (error) {
       if (!awaited() || !isChunkLoadError(error)) throw error;
       const leaving = Date.now() - leavingAt < LEAVING_MS;
-      if (waitsForLine && !leaving && await whenLineStands()) {
+      // Its wait ends without an answer when the reader changes: then it just tries again.
+      if (waitsForLine && !leaving && await whenLineStands().catch(() => true)) {
         tries = 0;
         continue;
       }
