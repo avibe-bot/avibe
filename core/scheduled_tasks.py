@@ -77,6 +77,7 @@ from core.scheduled_restart import scheduled_clock_hold
 from core import failure_notices
 from core.folder_health import read_folder
 from core.backend_failure import emit_replayed_backend_failure
+from core.local_failure import LocalFailure, known_refusal, local_failure
 from core.agent_path import with_managed_tools
 from core.caller_context import background_command_env
 from core.command_runner import (
@@ -3494,7 +3495,50 @@ class ScheduledTaskService:
             ).order_by(messages.c.created_at.desc()).limit(1)).mappings().first()
             return dict(row) if row else None
 
+    @staticmethod
+    def _failure_session_title(session_id: str) -> str:
+        from storage.models import agent_sessions
+
+        with get_cached_sqlite_engine().connect() as conn:
+            title = conn.scalar(select(agent_sessions.c.title).where(agent_sessions.c.id == session_id))
+        return ' '.join(str(title or '').split()) or session_id
+
+    def _notice_reason(self, run, notice) -> tuple[str | None, LocalFailure | None]:
+        """The catalog sentence, and local evidence only when the fault is ours."""
+        language = getattr(getattr(self.controller, 'config', None), 'language', 'en')
+        diagnostic = str(run.get('error') or '')
+        if refusal := known_refusal(diagnostic, language):
+            return refusal, None
+        kind = notice.get('error_kind')
+        reason = local_failure(diagnostic, language, kind=kind, backend='Vibey' if kind else 'Avibe')
+        # Before dispatch, the service itself failed. After that, an untyped
+        # diagnostic may be the provider's (quota, refusal, ...), not ours.
+        if kind or reason.kind == 'database_busy':
+            return reason.detail, reason
+        if run.get('delivery_id') or failure_notices.notice_turn_id(notice) or (run.get('metadata') or {}).get('turn_id'):
+            return None, None
+        return reason.detail, reason
+
+    async def _session_failure_headline(self, session_id):
+        if not session_id:
+            return self._t('harness.notice.sessionFailedFallback')
+        title = await self._store_step(self._failure_session_title, session_id)
+        return self._t('harness.notice.botSessionFailedFallback', session=title)
+
+    async def _definition_failure_headline(self, run):
+        definition_id = run.get('task_id') or run.get('definition_id')
+        name, _ = await self._store_step(self._definition_display_fields, definition_id)
+        kind = str(run.get('run_type') or run.get('request_type') or '')
+        return self._t(
+            'harness.notice.watchFailedFallback' if kind.startswith('watch') else 'harness.notice.taskFailedFallback',
+            name=' '.join(str(name or definition_id or run['id']).split()),
+        )
+
     async def _emit_independent_failure_notice(self, run, notice, evidence, source: str) -> bool:
+        if run.get('task_id') or run.get('definition_id'):
+            body = await self._definition_failure_headline(run)
+        else:
+            body = await self._session_failure_headline(source)
         # Retain a local failure record without asking the failed Session's model
         # to process a new message. The ordinary live notification already does
         # this for some Turns; the shared failure identity deduplicates that row.
@@ -3506,20 +3550,19 @@ class ScheduledTaskService:
                 )
                 context.platform_specific["suppress_delivery"] = True
                 same_session = source == run.get("session_id")
-                body = (await self._store_step(self._failure_notice_body, run, notice) if same_session
-                        else self._t("harness.notice.sessionFailedFallback"))
+                sentence, reason = self._notice_reason(run, notice)
                 await emit_replayed_backend_failure(
                     self.controller, context, str(run.get("agent_backend") or "harness"),
-                    body, failure_id=str(notice.get("failure_id") or run["id"]),
+                    sentence or body, failure_id=str(notice.get("failure_id") or run["id"]),
                     turn_id=failure_notices.notice_turn_id(notice) if same_session else None,
-                    display_text=body,
+                    display_text=sentence or body, error_kind=reason.kind if reason else None,
+                    local_error_detail=reason.detail if reason else None,
                 )
             except Exception:
                 logger.warning("Could not retain local failure notice for %s", source, exc_info=True)
 
         metadata = run.get("metadata") or {}
-        fingerprint = str(notice.get("independent_failure_fingerprint")
-                          or metadata.get("failure_code") or run.get("error") or "unknown")
+        fingerprint = str(metadata.get("failure_code") or run.get("error") or "unknown")
         key = hashlib.sha256(json.dumps([source, fingerprint]).encode()).hexdigest()
         prefix = f"owner-failure:{key}:"
         previous = await self._store_step(self._recent_independent_failure_receipt, prefix)
@@ -3528,11 +3571,9 @@ class ScheduledTaskService:
             return True
         owner_notice = {**notice, "failure_id": prefix + str(notice.get("failure_id") or run["id"])}
         targets = []
-        body = self._t("harness.notice.sessionFailedFallback")
         if await self._store_step(self._main_can_receive_bot_failure, source):
             targets.append((ParsedSessionKey(platform="avibe", scope_type="project", scope_id=MAIN_BOT_SESSION_ID),
                             MAIN_BOT_SESSION_ID))
-            body = self._t("harness.notice.botSessionFailedFallback", session=source)
         targets.append((ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID),
                         WORKSPACE_NOTICE_SESSION_ID))
         return await self._emit_notice_to_targets(
@@ -3660,13 +3701,22 @@ class ScheduledTaskService:
             # A bare Run error can carry Turn provenance without a shared
             # notification. Do not turn that provenance into a new fallback id.
             provenance = turn_id or (run.get("metadata") or {}).get("turn_id")
-            if prewrite:
-                # The live failure froze proof before any Turn or Delivery was
-                # required. The return lookup itself checks the active sender.
+            # The scheduler can fail even before it creates the Delivery. No Turn
+            # exists to own a person's input then. The reserved sender is the
+            # evidence, just as for a live pre-write failure.
+            if (not provenance and not run.get('delivery_id') and run_type == 'agent_run'
+                    and run.get('source_kind') == 'agent' and run.get('source_actor')
+                    and run['source_actor'] == run.get('callback_session_id')
+                    and run['source_actor'] not in (run.get('session_id'), WORKSPACE_NOTICE_SESSION_ID)):
+                dispatch = run_id
+            elif prewrite:
                 dispatch = run_id
             elif provenance:
-                dispatch = await self._run_runtime_sync(dispatch_failure_origin, provenance, run.get("session_id"))
+                dispatch = await self._run_runtime_sync(dispatch_failure_origin, provenance, run.get("session_id"), live=False)
         if dispatch == run_id:
+            # A letter is the sender's work even when the receiver is a Bot.
+            # An automation origin or a Turn with person input never qualifies.
+            independent_source = None
             # The sender's own callback may fail independently. Wait for that
             # outcome, not another participant's successful callback.
             callback_status, callback_id = await self._run_runtime_sync(
@@ -3692,6 +3742,7 @@ class ScheduledTaskService:
                 store.run_callback_state,
                 run_id,
             )
+        failed_callback = None
         if independent_source is None and callback_status == "failed" and not (
             failure_notices.is_binding_change(notice) or failure_notices.is_interruption(notice)
         ):
@@ -3700,10 +3751,9 @@ class ScheduledTaskService:
             callback = await self._run_runtime_sync(store.get_run, callback_id) if callback_id else None
             if callback and callback.get("status") == "failed":
                 independent_source = callback.get("session_id") or run.get("callback_session_id")
-                callback_metadata = callback.get("metadata") or {}
-                notice = {**notice, "independent_failure_fingerprint": (
-                    callback_metadata.get("failure_code") or callback.get("error") or "unknown"
-                )}
+                failed_callback = callback
+        if dispatch == run_id and not independent_source:
+            notice = {**notice, 'letter_fallback': True}
         if independent_source:
             notice = {**notice, "independent_failure_source": independent_source}
         if dispatch and independent_source and notice.get("turn_fallback_run_id") == dispatch:
@@ -3833,6 +3883,13 @@ class ScheduledTaskService:
             # The originating Run was removed. Never fall back to broadcasting an
             # unrelated participant's private diagnostics to its delivery address.
             emitting_run = {"id": origin_id, "run_type": "scheduled"}
+        if failed_callback and independent_source:
+            # The parent owns the receipt, but the failure we describe is the
+            # callback's. Never attribute the original Turn's cause to its sender.
+            emitting_run = failed_callback
+            notification = (failed_callback.get('metadata') or {}).get('turn_failure_notification') or {}
+            notice = {'failure_id': notice['failure_id'], 'independent_failure_source': independent_source,
+                      'error_kind': notification.get('error_kind') if isinstance(notification, dict) else None}
         emit = asyncio.ensure_future(self._emit_failure_notice(emitting_run, notice, evidence))
         try:
             delivered = await asyncio.wait_for(
@@ -4006,7 +4063,14 @@ class ScheduledTaskService:
         definition_failure = kind in {"scheduled", "task_run", "task_escalation", "watch", "watch_runtime"} or is_report
         if definition_failure and not failure_notices.is_binding_change(notice):
             return await self._emit_definition_failure(run, notice, evidence)
-        body = self._failure_notice_body(run, notice)
+        # Only the Agent handoff below may quote the diagnostic or the command.
+        if notice.get('letter_fallback'):
+            body = await self._session_failure_headline(run.get('session_id'))
+            target = ParsedSessionKey(platform='avibe', scope_type='project', scope_id=WORKSPACE_NOTICE_SESSION_ID)
+            return await self._emit_notice_to_targets(run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)])
+        body = ''
+        if failure_notices.is_binding_change(notice) or notice.get('interrupt_reason') == SETTLED_BY_RESTARTED:
+            body = await self._store_step(self._failure_notice_body, run, notice)
         return await self._emit_notice_to_targets(run, notice, evidence, body, self._failure_notice_targets(run))
 
     async def _emit_definition_failure(self, run, notice, evidence: DeliveryEvidence) -> bool:
@@ -4021,8 +4085,6 @@ class ScheduledTaskService:
                 run = original
                 metadata = run.get("metadata") or {}
                 kind = str(run.get("run_type") or run.get("request_type") or "")
-        definition_id = run.get("task_id") or run.get("definition_id")
-        name, _ = await self._store_step(self._definition_display_fields, definition_id)
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
         owner, auth = self._definition_failure_owner(run)
@@ -4055,10 +4117,7 @@ class ScheduledTaskService:
                 evidence.accepted_run_id = report_id
                 self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
                 return True
-        body = self._t(
-            "harness.notice.watchFailedFallback" if kind.startswith("watch") else "harness.notice.taskFailedFallback",
-            name=" ".join(str(name or definition_id or run["id"]).split()),
-        )
+        body = await self._definition_failure_headline(run)
         target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID)
         return await self._emit_notice_to_targets(
             run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)],
@@ -4069,6 +4128,19 @@ class ScheduledTaskService:
         self, run, notice, evidence, body, targets, *, workspace_creator_session_id: Optional[str] = None,
     ) -> bool:
         failure_id = str(notice.get("failure_id") or f"failure:{run['id']}")
+        reason = None
+        if not failure_notices.is_binding_change(notice) and not failure_notices.is_interruption(notice):
+            # Neither a missed schedule nor a command's nonzero exit is an internal error.
+            if not body or (not notice.get('schedule_missed') and run.get('exit_code') in (None, 0)):
+                sentence, reason = self._notice_reason(run, notice)
+                if sentence:
+                    body = '\n'.join(filter(None, (body, sentence)))
+                elif not body:
+                    body = await self._session_failure_headline(run.get('session_id'))
+        elif not body:
+            body = self._t('harness.notice.interrupted',
+                           name=await self._store_step(self._failure_session_title, run.get('session_id') or run['id']),
+                           reason=self._t(failure_notices.notice_reason_i18n_key(notice.get('interrupt_reason'))))
         last_rung: Optional[DeliveryEvidence] = None
         first_raise: Optional[DeliveryEvidence] = None
         try:
@@ -4136,7 +4208,9 @@ class ScheduledTaskService:
                             if session_id and session_id == run.get("session_id")
                             else None
                         ),
-                        local_error_detail=notice.get("local_error_detail") if workspace_creator_session_id is None else None,
+                        local_error_detail=(notice.get('local_error_detail') if workspace_creator_session_id is None else None)
+                        or (reason.detail if reason else None),
+                        error_kind=reason.kind if reason else None,
                         **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                         delivery=rung,
                     )

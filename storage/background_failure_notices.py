@@ -823,6 +823,7 @@ def _owed_failure_notice_for_transition(
         **({"dispatcher_owned_start_failure": True} if turn_notification.get("dispatcher_owned_start_failure") is True else {}),
         **({"harness_failure_origin_run_id": origin} if (origin := turn_notification.get("harness_failure_origin_run_id")) else {}),
         "turn_notification_ack_evidence": turn_notification.get("ack_evidence"),
+        **({'error_kind': turn_notification['error_kind']} if 'error_kind' in turn_notification else {}),
         **(
             {"local_error_detail": turn_notification["local_error_detail"]}
             if isinstance(turn_notification.get("local_error_detail"), str)

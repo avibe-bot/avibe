@@ -2603,7 +2603,7 @@ async def test_unsupported_resume_keeps_its_diagnostic_out_of_the_notice_and_run
     harness = _Harness(engine, tmp_path, "telegram", [[refusal]], language=language)
     await harness.agent.handle_message(harness.request("read the file"))
     reason = i18n_t("vibeyAgent.error.internal", language, backend="Vibey")
-    assert harness.controller.im_client.sent == [f"❌ {reason}"]
+    assert harness.controller.im_client.sent == [reason]
     assert harness.controller.terminal_errors == [reason]
     assert harness.controller.terminals[0]["is_error"]
     [notice] = harness.rows("notify")
@@ -3694,17 +3694,45 @@ async def test_a_run_failure_is_reported_to_model_hub_like_the_other_backends(en
     assert len(reported) == 1 and harness.controller.terminals[-1]["is_error"] is True
 
 
-async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engine, session, tmp_path, published) -> None:
-    """MH-TURN-RESULT-001: the Turn's Model Hub record holds what Vibey observed through the shared failure bridge:
-    the stall's kind and sanitized diagnostic, never a guessed protocol error or failing-request output phase."""
-    from core.agent_core.ai.provider import ProviderError
-    from core.handlers.model_hub.provenance import BoundedProvenanceStore, TurnCorrelationRegistry
-    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
-    from modules.agents.model_hub import ModelHubRuntimeRouter
-    from tests.test_model_hub_l3 import _assert_valid
+@pytest.mark.parametrize('language, kind, expected', [
+    ('en', 'database_busy', 'Avibe was too busy just now, so this stopped.'),
+    ('zh', 'database_busy', 'Avibe 刚才太忙，这一步停下了。'),
+    ('en', 'RuntimeError', 'Vibey stopped because of an internal error. Try again; if it happens again, the service log names the cause.'),
+    ('zh', 'ValueError', 'Vibey 因内部错误而停止。可以重试；如果再次出现，服务日志里记录了原因。'),
+])
+async def test_local_turn_failure_after_model_answer(engine, session, tmp_path, published, language, kind, expected, monkeypatch):
+    """MH-TURN-RESULT-001: the notice and record agree even if the model answered before a local fault."""
+    import sqlite3
+    from sqlalchemy.exc import OperationalError
+    from core.handlers.model_hub.classification import ResolutionDecision
+    from tests.test_model_hub_l3 import RawOutcomeKind, _assert_valid, _outcome
 
-    stall = ProviderError("stalled", "provider sent no data for 600s\n\u202e上游 key=sk-proj-stall0secret0value", False)
-    harness = _Harness(engine, tmp_path, "telegram", [[stall]])
+    failure = (OperationalError('BEGIN IMMEDIATE', (), sqlite3.OperationalError('database is locked'))
+               if kind == 'database_busy' else (RuntimeError if language == 'en' else ValueError)('Traceback: /private/path/to/file'))
+    harness = _Harness(engine, tmp_path, 'telegram', [[Done(assistant('answer'))]], language=language)
+    request, registry, turn_id = _hub_request(harness, tmp_path)
+
+    async def fail_write(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(harness.agent, '_run_turn', fail_write)
+    registry.finish_attempt(turn_id, outcome=_outcome(RawOutcomeKind.SUCCESS, source_id='src_stalled01'),
+                            decision=ResolutionDecision('return'))
+    await harness.agent.handle_message(request)
+    registry.settle(turn_id, settled_by='terminal_result')
+    assert harness.controller.im_client.sent == [expected]
+    [row] = harness.rows('notify')
+    record = registry.store.get(turn_id)
+    for info in (json.loads(row['metadata_json']), record['terminal_error']):
+        assert info['error_kind'] == kind and info['local_error_detail'] == expected
+        assert 'BEGIN IMMEDIATE' not in str(info) and '/private/' not in str(info)
+    _assert_valid('turn-provenance.schema.json', record)
+
+
+def _hub_request(harness, tmp_path):
+    from core.handlers.model_hub.provenance import BoundedProvenanceStore, TurnCorrelationRegistry
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+
     registry = TurnCorrelationRegistry(BoundedProvenanceStore(tmp_path / "provenance.json"))
     router = ModelHubRuntimeRouter(
         service=SimpleNamespace(), turn_gateway=SimpleNamespace(correlation=registry), overlay_path=tmp_path / "overlay.json"
@@ -3727,6 +3755,19 @@ async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engin
         turn_id, source_id="src_stalled01", resolved_model_id="test-model", channel="hub", via_mapping=False
     )
 
+    return request, registry, turn_id
+
+
+async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engine, session, tmp_path, published) -> None:
+    """MH-TURN-RESULT-001: the Turn's Model Hub record holds what Vibey observed through the shared failure bridge:
+    the stall's kind and sanitized diagnostic, never a guessed protocol error or failing-request output phase."""
+    from core.agent_core.ai.provider import ProviderError
+    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+    from tests.test_model_hub_l3 import _assert_valid
+
+    stall = ProviderError("stalled", "provider sent no data for 600s\n\u202e上游 key=sk-proj-stall0secret0value", False)
+    harness = _Harness(engine, tmp_path, "telegram", [[stall]])
+    request, registry, turn_id = _hub_request(harness, tmp_path)
     await harness.agent.handle_message(request)
     registry.settle(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT)
 
@@ -4370,7 +4411,8 @@ async def test_a_turn_that_fails_before_settlement_names_its_kind_or_none(
     with caplog.at_level(logging.WARNING, logger="modules.agents.vibey.agent"):
         await harness.agent.handle_message(request)
 
-    assert harness.controller.im_client.sent == [f"❌ {i18n_t(f'vibeyAgent.error.{copy}', 'en', backend='Vibey')}"]
+    expected = i18n_t(f'vibeyAgent.error.{copy}', 'en', backend='Vibey')
+    assert harness.controller.im_client.sent == [expected if kind else f'❌ {expected}']
     [notice] = harness.rows("notify")
     assert json.loads(notice["metadata_json"]).get("error_kind") == kind
     if break_turn == "raise":

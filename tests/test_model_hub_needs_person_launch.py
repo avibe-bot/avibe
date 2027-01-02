@@ -259,7 +259,7 @@ def test_work_nobody_watches_fails_once_for_its_sender(chat, engine, tmp_path, k
     assert (talked.starts, talked.held()) == (["work"], [])
     assert (settled["status"], settled["error"]) == ("failed", sentence)
     assert told == ([f"Error: {sentence}"] if kind == "letter" else [])
-    assert [row["content_text"] for row in talked.notices()] == [sentence]
+    assert [row["content_text"] for row in talked.notices()] == ([] if kind == 'letter' else [sentence])
 
 
 BODIES = {
