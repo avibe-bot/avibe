@@ -171,7 +171,8 @@ export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
   if (mayChat === false) return known;
   const read = beginVoiceConsentRead();
   try {
-    const response = await apiFetch('/api/asr/status');
+    // A press waits for it: with no answer it ends, and does not begin to record when the line is back.
+    const response = await apiFetch('/api/asr/status', { unanswered: 'fail' });
     if (response.ok) noteVoiceStatus(await response.json(), read);
   } catch {
     // Unknown stays unknown: the question stays up and the answer is saved when given.

@@ -248,6 +248,25 @@ async def test_a_model_the_engine_has_not_registered_yet_keeps_its_place(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("comes", [True, False])
+async def test_a_sign_in_that_is_slow_after_a_start_is_waited_for_and_not_called_a_missing_model(tmp_path, comes):
+    """2027-01-03 00:57: for 95 seconds after its start the engine did not offer one subscription's model. Whoever has only
+    that one read "does not offer it, choose another model", and the chat had ended."""
+    starting = replace(LACKS_IT, http_status=400, error_code=None, upstream_detail=None,
+                       local_model_unregistered=True, engine_still_starting=True)
+    service, clock, asked = _two_sources(
+        tmp_path, [starting] * (4 if comes else 30) + [replace(SERVED, source_id=RELAY)], order=(RELAY,))
+    if comes:
+        assert (await _ask(service)).source_id == RELAY and len(asked()) == 5
+        return
+    with pytest.raises(ModelHubError) as raised:
+        await _ask(service)
+    assert raised.value.code == RECOVERY_EXHAUSTED_CODE and sum(clock.delays) >= 60
+    cut = raised.value.turn_outcome.quota_cut  # The chat then waits and goes on by itself (avibe#7796).
+    assert (cut.source_id, cut.away) == (RELAY, True)
+
+
+@pytest.mark.asyncio
 async def test_a_source_without_the_model_and_no_other_says_so_at_once(tmp_path):
     service, clock, _asked = _two_sources(tmp_path, [LACKS_IT], order=(RELAY,))
     with pytest.raises(ModelHubError) as raised:

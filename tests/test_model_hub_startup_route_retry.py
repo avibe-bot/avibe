@@ -423,7 +423,7 @@ def test_startup_local_route_miss_is_bounded_and_never_retries_if_route_never_re
             assert outcome.retry_after == "60"
             assert outcome.response_correlation_ids == (("x-request-id", "req-attempt-1"),)
             assert outcome.response_received_at is not None
-            assert classify_outcome(outcome).reason == "model_unavailable"
+            assert classify_outcome(outcome).reason == "network"
 
         asyncio.run(run())
         elapsed = time.monotonic() - started
@@ -482,8 +482,9 @@ def test_startup_retry_does_not_fire_if_grace_deadline_elapses_during_poll(
         server.server_close()
 
 
-@pytest.mark.parametrize("ready_at_offset", [None, -10.0], ids=["no-ready-at", "past-startup-window"])
-def test_steady_state_local_route_miss_does_not_poll_or_retry(ready_at_offset: float | None) -> None:
+@pytest.mark.parametrize("ready_at_offset,starting", [(None, False), (-10.0, True), (-601.0, False)],
+                         ids=["no-ready-at", "past-startup-window", "long-past-it"])
+def test_steady_state_local_route_miss_does_not_poll_or_retry(ready_at_offset: float | None, starting: bool) -> None:
     """After the startup grace window (or without ready_at), local misses fail immediately with no poll."""
 
     prefix = "source-gemini-oauth"
@@ -510,6 +511,7 @@ def test_steady_state_local_route_miss_does_not_poll_or_retry(ready_at_offset: f
             outcome = await handle.outcome()
             assert outcome.local_model_unregistered
             assert outcome.http_status == 400
+            assert outcome.engine_still_starting is starting  # A sign-in may still be renewing. Later the model is missing.
 
         asyncio.run(run())
         assert len(state["posts"]) == 1

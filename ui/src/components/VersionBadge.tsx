@@ -769,6 +769,16 @@ export const VersionBadge: React.FC<{
     return () => window.clearTimeout(timer);
   }, [capabilities.can_manage_instance, isDesktopManaged, isRemoteInDesktopClient, loadAutoUpdateSetting]);
 
+  const answeringVersion = async () => {
+    try {
+      return normalizeVersion((await api.getVersion({ cache: false, background: true })).current);
+    } catch (error) {
+      // A refusal is an answer too: this page may have been signed out by the restart.
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) return null;
+      throw error;
+    }
+  };
+
   const handleUpgrade = async () => {
     if (desktopShellOwnsUpdater && desktopActions) {
       setUpgrading(true);
@@ -840,7 +850,7 @@ export const VersionBadge: React.FC<{
               window.location.reload();
             },
             undefined,
-            { isMigrating: isServiceMigratingNow },
+            { isMigrating: isServiceMigratingNow, answering: answeringVersion, from: normalizeVersion(startedFrom) },
           );
         } else if (result.ok) {
           void checkVersion(true);
@@ -979,7 +989,7 @@ export const VersionBadge: React.FC<{
           window.location.reload();
         },
         undefined,
-        { isMigrating: isServiceMigratingNow },
+        { isMigrating: isServiceMigratingNow, answering: answeringVersion, from: versionInfo && normalizeVersion(versionInfo.current) },
       );
     } catch (error) {
       console.error('Failed to restart Avibe:', error);

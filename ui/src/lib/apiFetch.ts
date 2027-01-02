@@ -6,6 +6,7 @@ import { reportRemoteAuthorizationState } from './remoteAuth';
 import { inputTerminalHint } from './inputSource';
 import { pageRequestsReleased } from './pageConnections';
 import { PAGE_REPORT_HEADER, takePageReport } from './pageReport';
+import { untilAnswered } from './unansweredReads';
 
 const CSRF_COOKIE_NAME = 'vibe_csrf_token';
 const CSRF_HEADER_NAME = 'X-Vibe-CSRF-Token';
@@ -282,9 +283,48 @@ function forwardsAppLanguage(method: string, requestPath: string): boolean {
   return method === 'PUT' && requestPath === '/api/permissions/authorized-users';
 }
 
+export type ApiFetchInit = RequestInit & {
+  /** `fail`: this read rejects when nobody answers it, instead of waiting for an answer. For callers to whom just that
+   *  is the news, or who ask again by themselves. */
+  unanswered?: 'fail';
+  /** The read got no answer and goes on waiting for one. Called once. */
+  onUnanswered?: () => void;
+};
+
+/** A read of this instance that waits for its answer (`lib/unansweredReads`). */
+function waitsForAnswer(input: RequestInfo | URL, init: RequestInit, unanswered: 'fail' | undefined): input is string | URL {
+  if (unanswered === 'fail' || typeof window === 'undefined' || (typeof Request !== 'undefined' && input instanceof Request)) return false;
+  if ((init.method || 'GET').toUpperCase() !== 'GET' || init.body != null || init.keepalive) return false;
+  // Who the reader is, is what the guard and the event stream ask to learn whether anybody is there at all.
+  if (isOwnSessionRead(input)) return false;
+  try {
+    return new URL(String(input), window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A request of this page to its instance. A read nobody answers waits quietly until somebody does, or until its
+ * `signal` is aborted: it rejects for no lost line. An answer that refuses is an answer. A write is sent once.
+ */
 export async function apiFetch(
   input: RequestInfo | URL,
-  init: RequestInit = {},
+  { unanswered, onUnanswered, ...init }: ApiFetchInit = {},
+): Promise<Response> {
+  if (!waitsForAnswer(input, init, unanswered)) return sendOnce(input, init);
+  return untilAnswered(() => sendOnce(input, init), (signal) => sendOnce(input, { ...init, signal }), {
+    key: buildInFlightGetKey(input, init, new Headers(init.headers)),
+    signal: init.signal ?? undefined,
+    onUnanswered,
+    // The guard shows what Avibe does while it starts.
+    startingUpIsAnswer: new URL(String(input), window.location.href).pathname === '/api/config',
+  });
+}
+
+async function sendOnce(
+  input: RequestInfo | URL,
+  init: RequestInit,
 ): Promise<Response> {
   const method = (init.method || 'GET').toUpperCase();
   const nextInit: RequestInit = { ...init };

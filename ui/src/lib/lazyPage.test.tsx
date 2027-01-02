@@ -6,7 +6,8 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ErrorBoundary } from '@/components/ui/error-boundary';
-import { lazyPage } from './lazyPage';
+import { lazyPage, routePage } from './lazyPage';
+import { setLocalSnapshotPrincipal } from './localSnapshots';
 
 // Routed pages and the chat composer's editor load on demand (lazyPage). What
 // the reader must not see from it: a page whose code is already here flashing
@@ -184,6 +185,9 @@ describe('lazyPage', () => {
       await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
     };
     const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    // A part of a page does not ask whether the line stands.
+    const line = vi.fn(async () => { throw new TypeError('Load failed'); });
+    vi.stubGlobal('fetch', line);
     try {
       const once = vi.fn<() => Promise<typeof Counter>>().mockRejectedValueOnce(lost).mockResolvedValue(Counter);
       await open(once);
@@ -212,8 +216,86 @@ describe('lazyPage', () => {
       expect(screen.queryByText('failed')).toBeNull();
       await pass(12_000);
       expect(screen.getByText('failed')).toBeTruthy();
+      expect(line).not.toHaveBeenCalled();
+      cleanup();
+
+      // The page of a route, and the line stands: the file is gone.
+      vi.setSystemTime(Date.now() + 3_600_000);
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
+      const goneForGood = vi.fn<() => Promise<typeof Counter>>().mockRejectedValue(lost);
+      const Gone = routePage<{ label: string }>(goneForGood);
+      await mount(<Boundary><Suspense fallback={<p>loading</p>}><Gone label="page" /></Suspense></Boundary>);
+      await pass(1_000);
+      expect(screen.getByText('failed')).toBeTruthy();
+      expect(goneForGood).toHaveBeenCalledTimes(2);
     } finally {
       errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for the line when its code was cut, and then opens, without asking for a reload', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 3_600_000); // the document is not being left any more
+    let away = true;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (away) throw new TypeError('Load failed');
+      return Response.json({ status: 'ok' });
+    }));
+    const load = vi.fn(async () => {
+      if (away) throw new TypeError('Importing a module script failed.');
+      return Counter;
+    });
+    const Page = routePage<{ label: string }>(load);
+    try {
+      await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(screen.getByText('loading')).toBeTruthy();
+      expect(load).toHaveBeenCalledTimes(1);
+      away = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+      expect(screen.getByText('page 0')).toBeTruthy();
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops asking for the line after a sign-out, and its next opening starts anew', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 7_200_000); // the document is not being left any more
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    setLocalSnapshotPrincipal('remote:alice');
+    let away = true;
+    const health = vi.fn(async () => {
+      if (away) throw new TypeError('Load failed');
+      return Response.json({ status: 'ok' });
+    });
+    vi.stubGlobal('fetch', health);
+    const load = vi.fn(async () => {
+      if (away) throw new TypeError('Importing a module script failed.');
+      return Counter;
+    });
+    const Page = routePage<{ label: string }>(load);
+    const open = () => mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
+    try {
+      await open();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      cleanup();
+      setLocalSnapshotPrincipal(null);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const asked = health.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(health).toHaveBeenCalledTimes(asked);
+      expect(load).toHaveBeenCalledTimes(1);
+      away = false;
+      await open();
+      expect(screen.getByText('page 0')).toBeTruthy();
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });

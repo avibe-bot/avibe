@@ -19047,7 +19047,7 @@ def build_parser(*, account_browser: bool = False):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data --help",
     )
-    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,slim,skill-usage}")
+    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,slim,skill-usage,archive}")
     data_subparsers.required = True
     skill_usage_parser = data_subparsers.add_parser(
         "skill-usage", help="Inspect or clear local Skill statistics (Instance Member or Owner)",
@@ -19183,6 +19183,43 @@ def build_parser(*, account_browser: bool = False):
         help="Maximum number of write batches to run in this pass.",
     )
     _add_json_flag(data_slim_parser)
+
+    data_archive_parser = data_subparsers.add_parser(
+        "archive",
+        help="Offline recovery for archived conversation history (local terminal)",
+        description="Offline local tools for restoring or returning older archived conversations.",
+        error_help_command="vibe data archive --help",
+    )
+    data_archive_subparsers = data_archive_parser.add_subparsers(dest="archive_command", required=True)
+    archive_restore_parser = data_archive_subparsers.add_parser(
+        "restore",
+        help="Restore a verified matching archive.sqlite without modifying vibe.sqlite",
+        description=(
+            "Put back a verified archive.sqlite from a matching backup (a backup file, daily "
+            "<date>.archive.sqlite, or backup directory) while leaving live vibe.sqlite and device "
+            "state completely untouched. Moves any existing archive.sqlite into state/replaced-archive-<id>/ "
+            "before replacing it. Requires Avibe to be stopped (`vibe stop`)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe data archive restore --help",
+    )
+    archive_restore_parser.add_argument(
+        "source",
+        help="Path to the backup archive.sqlite, daily <date>.archive.sqlite, or backup directory.",
+    )
+    _add_json_flag(archive_restore_parser)
+    archive_rehydrate_parser = data_archive_subparsers.add_parser(
+        "rehydrate-all",
+        help="Return all archived conversations from archive.sqlite back into vibe.sqlite",
+        description=(
+            "Move every currently archived conversation back into vibe.sqlite in per-conversation "
+            "order, preserving newer messages and keeping archive.sqlite in place. "
+            "Requires Avibe to be stopped (`vibe stop`)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe data archive rehydrate-all --help",
+    )
+    _add_json_flag(archive_rehydrate_parser)
 
     show_new_parser = show_subparsers.add_parser(
         "new",
@@ -20212,6 +20249,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("model-requests", "export"): "member",
     ("data", "retention"): "member",
     ("data", "slim"): "member",
+    ("data", "archive", "restore"): "member",
+    ("data", "archive", "rehydrate-all"): "member",
     # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py) at Member.
     # This floor is reached only if argparse ever dispatches it. ``mcp-add`` /
     # ``mcp-discover`` are listed in ``vibe --help`` with add_help=False and also
@@ -20321,6 +20360,8 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
         ) from exc
     if path[:1] == ("surface",) and current_invocation_authority() is not None:
         raise TaskCliError("Use the local Owner terminal to manage Surfaces.", code="forbidden")
+    if path[:2] == ("data", "archive") and current_invocation_authority() is not None:
+        raise TaskCliError("Use a local terminal for offline archive maintenance.", code="forbidden")
 
 
 def _require_internal_activation_admission(command: str) -> None:
@@ -20914,6 +20955,14 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_data_retention(args))
         if args.data_command == "slim":
             sys.exit(cmd_data_slim(args))
+        if args.data_command == "archive":
+            from vibe.cli_archive import cmd_archive_rehydrate_all, cmd_archive_restore
+
+            if args.archive_command == "restore":
+                sys.exit(cmd_archive_restore(args))
+            if args.archive_command == "rehydrate-all":
+                sys.exit(cmd_archive_rehydrate_all(args))
+            parser.error("data archive command is required")
         parser.error("data command is required")
     if args.command == "task":
         if args.task_command == "add":

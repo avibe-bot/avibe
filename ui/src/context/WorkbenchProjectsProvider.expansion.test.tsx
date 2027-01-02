@@ -263,7 +263,7 @@ describe('the projects a reader leaves open', () => {
     await settle();
 
     expect(state.current!.isExpanded('a')).toBe(true);
-    expect(api.listSessions).toHaveBeenCalledWith(expect.objectContaining({ place: 'a' }));
+    expect(api.listSessions).toHaveBeenCalledWith(expect.objectContaining({ place: 'a' }), expect.anything());
     expect(state.current!.sessionsOf('a').loading).toBe(false);
     expect(state.current!.sessionsOf('a').sessions?.map((row) => row.id)).toEqual(['a-live']);
   });

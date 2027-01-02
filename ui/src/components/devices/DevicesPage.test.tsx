@@ -88,6 +88,9 @@ beforeEach(async () => {
   // The build these pages ship in first has no binding again; a test that needs it says so.
   vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(false);
   vi.spyOn(devicesApi, 'address').mockResolvedValue(null);
+  // Nobody answers these two here; a test that needs them says so.
+  vi.spyOn(devicesApi, 'rebind').mockRejectedValue(new LostAnswer());
+  vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockRejectedValue(new LostAnswer());
 });
 afterEach(() => {
   cleanup();

@@ -8,7 +8,7 @@ import type {
 } from '../../topicList/wire';
 import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import { apiFetch } from '../../apiFetch';
-import { ApiError, type ApiTransport } from '../transport';
+import { ApiError, type ApiGetOptions, type ApiTransport } from '../transport';
 
 /** Others can read the target Project; the reader is asked before anything moves. */
 export const PROJECT_SHARED = 'project_shared';
@@ -27,24 +27,28 @@ export function createTopicListApi(transport: ApiTransport) {
 
   return {
     /** The whole list, with the rows of each place in ``open`` at that length. */
-    readTopicList: (open: readonly { place: TopicPlace; length: number }[]): Promise<TopicListAnswer> => {
+    readTopicList: (
+      open: readonly { place: TopicPlace; length: number }[], options?: Pick<ApiGetOptions, 'onUnanswered'>,
+    ): Promise<TopicListAnswer> => {
       const search = new URLSearchParams();
       for (const { place, length } of open) search.append('open', `${placeParam(place)}:${length}`);
       return getJson<TopicListAnswer>(`/api/topic-list?${search}`, {
         quiet: true,
+        ...options,
       });
     },
     readTopicPage: ({ place, cursor, limit }: {
       place: TopicPlace;
       cursor?: string | null;
       limit: number;
-    }): Promise<TopicPageAnswer> => {
+    }, options?: Pick<ApiGetOptions, 'unanswered' | 'onUnanswered'>): Promise<TopicPageAnswer> => {
       const search = new URLSearchParams({ place: placeParam(place) });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
       return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, {
         // Initial page reads show an inline error/retry; cursor pagination has none yet.
         quiet: !cursor,
+        ...options,
       });
     },
     readPartnerTopicsPage: ({ partner, cursor, limit = 3 }: {
