@@ -5343,8 +5343,8 @@
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
       "navQuiet": "收件箱：有未读，通知已关闭",
-      "navTodos_one": "收件箱，{{count}} 件待办",
-      "navTodos_other": "收件箱，{{count}} 件待办"
+      "navTodos_one": "收件箱，{{count}} 件急的待办",
+      "navTodos_other": "收件箱，{{count}} 件急的待办"
     },
     "notifications": {
       "title": "通知",

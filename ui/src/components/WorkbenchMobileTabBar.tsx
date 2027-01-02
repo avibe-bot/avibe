@@ -29,7 +29,7 @@ function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
   const liveBadge = needsLiveInboxBadge
     ? (inbox.badgeTotal ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
     : 0;
-  const todo = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
+  const { urgent: todo } = useQuietTodoCount({ badge: liveBadge, totalUnread: inbox.totalUnread ?? 0, unreadLoaded: inbox.unreadLoaded });
   const spokenName = todo > 0 ? t('workbench.inbox.navTodos', { count: todo }) : undefined;
 
   return useMemo(() => {

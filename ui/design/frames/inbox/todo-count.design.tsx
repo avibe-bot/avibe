@@ -1,10 +1,10 @@
-// The Inbox icon says that things wait to be done (owner decision, 2027-01-02; avibe-bot/avibe#7639: with everything
-// read, the icon showed nothing while six to-dos waited inside). The third tab of the Inbox stays as it is; no entry
-// of its own.
-//   something unread            the number of unread, exactly as today
-//   nothing unread, to-dos open  their number, quietly: the unread pill's shape and place without its colour
-//   neither                      nothing
-// The number is the number of rows the Inbox opens with then (「都看完了，还有这些在等你」) and of its 待办 tab.
+// The Inbox icon says that something urgent waits to be done (owner decision, 2027-01-02; avibe-bot/avibe#7639). Only the
+// urgent ones: he leaves the others lying on purpose, and a number that stands there for days disturbs (the same day).
+//   something unread                the number of unread, exactly as before
+//   nothing unread, urgent to-dos    their number, quietly: the unread pill's shape and place without its colour
+//   neither                          nothing, also while others wait
+// The list under 「都看完了，还有这些在等你」, the 待办 tab with its number and the peek's line hold all of them. 「待办」 under a
+// message opens that tab.
 //   desk-*, phone-*   the three states, elsewhere in the product; the Inbox once it is opened; more than 99; the peek,
 //                     whose head line names the to-dos then
 // A filled grey pill, a bare figure and grey figures in the ring were tried and dropped (Product, 2027-01-02).
@@ -49,7 +49,7 @@ const SIX: TodoItem[] = [
   todo(5, 'ship', pick('说明：发布日志', 'Notes: changelog'), pick('确认这一版要写进更新说明的三条', 'Confirm the three highlights for release notes'), 520),
   todo(6, 'main', null, pick('下周的值班表，看一下有没有冲突', 'Check next week’s rota for clashes'), 900, 'later'),
 ];
-const MANY: TodoItem[] = Array.from({ length: 120 }, (_, k) => todo(100 + k, 'planner', pick(`整理：第 ${k + 1} 项`, `Triage: item ${k + 1}`), pick('看一眼，定下做不做', 'Have a look and decide'), 60 + k * 30));
+const MANY: TodoItem[] = Array.from({ length: 120 }, (_, k) => todo(100 + k, 'planner', pick(`整理：第 ${k + 1} 项`, `Triage: item ${k + 1}`), pick('看一眼，定下做不做', 'Have a look and decide'), 60 + k * 30, 'urgent'));
 
 const READ = [
   inboxRow('ses_main', null, '', pick('今天的发布检查好了，等你回一句。', 'Release checks are green; waiting on your word.'), 12, 0),
@@ -115,16 +115,16 @@ const phone = (name: string, title: string, state: State, route = '/projects'): 
 
 const designFrames = frames([
   desk('desk-unread', '桌面 · 有未读：未读的数字，和今天一样', 'unread'),
-  desk('desk-todos', '桌面 · 都看完了，还有 6 件待办：它们的数字，安静的', 'todos'),
+  desk('desk-todos', '桌面 · 都看完了，6 件待办里 1 件急的：只有它的数字，安静的', 'todos'),
   desk('desk-none', '桌面 · 都看完了，也没有待办：什么都没有', 'none'),
   desk('desk-todos-inbox', '桌面 · 点开收件箱：「都看完了，还有这些在等你」，正好 6 行', 'todos', '/inbox'),
-  desk('desk-many', '桌面 · 超过 99 件：99+', 'many'),
+  desk('desk-many', '桌面 · 超过 99 件急的：99+', 'many'),
   { ...desk('desk-todos-peek', '桌面 · 鼠标停在图标上：浮层标题下面那一行，多说一句「6 件待办」', 'todos'), hover: 'a[href="/inbox"]', hoverWait: 400 },
   phone('phone-unread', '手机 · 有未读：未读的数字，和今天一样', 'unread'),
-  phone('phone-todos', '手机 · 都看完了，还有 6 件待办', 'todos'),
+  phone('phone-todos', '手机 · 都看完了，6 件待办里 1 件急的', 'todos'),
   phone('phone-none', '手机 · 都看完了，也没有待办', 'none'),
   phone('phone-todos-inbox', '手机 · 点开收件箱：正好 6 行', 'todos', '/inbox'),
-  phone('phone-many', '手机 · 超过 99 件：99+', 'many'),
+  phone('phone-many', '手机 · 超过 99 件急的：99+', 'many'),
 ]);
 
 export default designFrames;
