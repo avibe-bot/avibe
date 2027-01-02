@@ -9,10 +9,10 @@ permissions:
   contents: read
 
 env:
-  APP_SHA: '189e367a196183347967672de0a4db302daf2cdc'         # The commit the App is built from.
-  WALK_MODE: dry  # rehearsal | whole
+  APP_SHA: '0d25cf28b74dd8a4228ac615ffc2c30ca894f69e'         # The commit the App is built from.
+  WALK_MODE: rehearsal  # rehearsal | whole
   WALK_API: '35'
-  WALK_CURRENT: none      # The name of the current test Avibe.
+  WALK_CURRENT: Current      # The name of the current test Avibe.
   WALK_OLDER: ''        # The name of the one on 3.3.0.
   WALK_CODES: '1'
   WALK_BOX: probe/android-push-box
