@@ -1880,13 +1880,6 @@ export const ChatPage: React.FC = () => {
   useEffect(() => { queueRowsRef.current = queue; }, [queue]);
   const voiceTakeTarget = sessionId && !isPendingTopicId(sessionId) ? sessionId : null;
   const bootstrapRequestGenerationRef = useRef(0);
-  /** Ends a first read of the chat that waits for its answer, once a newer one or another chat takes its place. One that is
-   *  on its way goes on: the newer one joins it, and the device keeps what it brings. */
-  const endBootstrapRef = useRef<() => void>(() => undefined);
-  useEffect(() => () => {
-    bootstrapRequestGenerationRef.current += 1;
-    endBootstrapRef.current();
-  }, []);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
   // older response cannot restore a claimed projection after a newer
@@ -2981,10 +2974,6 @@ export const ChatPage: React.FC = () => {
   const refresh = useCallback(async () => {
     if (!sessionId || isPendingTopicId(sessionId)) return;
     const requestGeneration = ++bootstrapRequestGenerationRef.current;
-    endBootstrapRef.current();
-    const ends = new AbortController();
-    let waits = false;
-    endBootstrapRef.current = () => { if (waits) ends.abort(); };
     const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
     const chatSnapshotRead = beginChatSnapshotBootstrap(sessionId);
     const requestIsCurrent = () => (
@@ -3043,10 +3032,7 @@ export const ChatPage: React.FC = () => {
         };
       }
       const bootstrap = await api.getSessionBootstrap(sessionId, {
-        signal: ends.signal,
         onUnanswered: () => void (async () => {
-          waits = true;
-          if (!requestIsCurrent()) return ends.abort();
           if (!isSavedChatPainted()) await whenChatSnapshotRead();
           if (!answered && requestIsCurrent() && isSavedChatPainted()) readSavedChat(true);
         })(),
@@ -3277,7 +3263,6 @@ export const ChatPage: React.FC = () => {
   // loading state.
   useLayoutEffect(() => {
     bootstrapRequestGenerationRef.current += 1;
-    endBootstrapRef.current();
     // Returning to the same session must not revive an earlier send's ownership.
     queueSendGenerationRef.current += 1;
     turnEpochRef.current += 1;
@@ -4978,19 +4963,9 @@ export const ChatPage: React.FC = () => {
       setJumpTarget(targetMsg);
       startHighlight(targetMsg);
     });
-    const ends = new AbortController();
-    let waits = false;
     void (async () => {
       try {
-        const res = await api.listSessionMessages(requestSessionId, {
-          aroundId: targetMsg,
-          cache: false,
-          signal: ends.signal,
-          onUnanswered: () => {
-            waits = true;
-            if (cancelled) ends.abort();
-          },
-        });
+        const res = await api.listSessionMessages(requestSessionId, { aroundId: targetMsg, cache: false });
         if (cancelled || requestSessionId !== sessionIdRef.current) return;
         answered = true;
         const window = res.messages.filter(isTranscriptMessage);
@@ -5031,7 +5006,6 @@ export const ChatPage: React.FC = () => {
       }
     })();
     return () => {
-      if (waits) ends.abort();
       // ``cancelled`` trips only on session-change / unmount / a new ``msg``
       // target — NOT on a ``messages`` change (it isn't a dep), so an SSE or
       // reconcile update can't cancel the in-flight around-fetch (Codex P2).

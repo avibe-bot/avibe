@@ -1309,18 +1309,6 @@ describe('ChatPage history this device saved', () => {
     expect(screen.getByText('history 111')).toBeTruthy();
   });
 
-  it('ends a first read that waits for its answer when he leaves, and lets one on its way go on', async () => {
-    for (const waits of [false, true]) {
-      serve({});
-      const view = mount();
-      await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalled());
-      const options = mocks.api.getSessionBootstrap.mock.calls.at(-1)![1] as { onUnanswered: () => void; signal: AbortSignal };
-      if (waits) await act(async () => options.onUnanswered());
-      view.unmount();
-      expect(options.signal.aborted).toBe(waits);
-    }
-  });
-
   it('keeps a saved chat the server fails before the device has read it', async () => {
     await storePage('tail', span(1, 30), null, true);
     // A later load: only IndexedDB holds it, and the server fails first.
