@@ -199,6 +199,116 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
     assert h.lane.scan(limit=8, occupied=frozenset(), cursor=None) == ([], False)  # And then it is not looked at again.
 
 
+def slip(h, sid, tid, at, **parts):
+    from core import closing_slip
+
+    with h.engine.begin() as conn:
+        turn(conn, sid, tid, at=at)
+        facts = closing_slip.joined([closing_slip.read(json.dumps(parts)).facts])
+        closing_slip.take(conn, sid, tid, facts, False, at)
+        return closing_slip.untold(conn, sid, None)
+
+
+@pytest.mark.asyncio
+async def test_ten_more_turns_after_somebody_first_waits_on_an_old_matter(h):
+    # The lead's Watch stands throughout. A second waiter and a repeated slip do not postpone the first.
+    start = NOW + timedelta(minutes=1)
+    slip(h, LEAD, 'first', NOW - timedelta(weeks=3), doing={'rc36': 'signing'})
+    with h.engine.begin() as conn:
+        for n in range(14):
+            turn(conn, LEAD, f'old{n}', at=NOW - timedelta(days=n + 1))
+    plan = {'cards': {'after': 'sesA/rc36', 'message': 'go'}}
+    slip(h, DESIGN, 'wait', start, next=plan)
+    assert not await told(h)
+    with h.engine.begin() as conn:
+        for n in range(9):
+            turn(conn, LEAD, f'new{n}', at=start + timedelta(minutes=n + 1))
+    slip(h, DESIGN, 'repeat', start + timedelta(minutes=9), next=plan)
+    slip(h, WRITER, 'join', start + timedelta(minutes=9), next=plan)
+    assert not await told(h)
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'ten', at=start + timedelta(minutes=10))
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    assert not await told(h)
+
+
+@pytest.mark.asyncio
+async def test_a_question_covers_every_wait_then_standing_but_not_the_next_one(h, monkeypatch):
+    from core.handlers import matter_news
+    from storage.session_delegations import does_nothing
+
+    now = NOW + timedelta(days=1)
+    monkeypatch.setattr(matter_news, 'datetime', SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat))
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
+    now += timedelta(minutes=1)
+    hold(h, LEAD, {'rc36': 'uploaded'}, at=now)
+    wait(h, DESIGN, 'cards', 'sesA/rc36', at=now)  # A habit, not another wait.
+    now += timedelta(hours=1)
+    assert not await told(h)
+    wait(h, WRITER, 'words', 'sesA/rc36', at=now)
+    with h.engine.connect() as conn:
+        assert not does_nothing(conn, WRITER, NOW.isoformat())
+    now += timedelta(minutes=29)
+    assert not await told(h)
+    now += timedelta(minutes=1)
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    assert not await told(h)
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_wait_cannot_inherit_an_old_rest_or_a_pending_question(h):
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    [found], _ = h.lane.scan(limit=8, occupied=frozenset(), cursor=None)
+    now = datetime.now(timezone.utc)
+    slip(h, DESIGN, 'drop', now, next={'cards': None})
+    wait(h, WRITER, 'words', 'sesA/rc36', at=now)
+    await h.lane.process(found)
+    assert not await told(h)
+
+
+@pytest.mark.parametrize('part', ['doing', 'next'])
+def test_a_full_slip_makes_room_before_admission_and_reports_in_written_order(h, part):
+    hold(h, LEAD, {'rc36': 'signing'})
+    start = 'reading' if part == 'doing' else {'after': 'sesA/rc36', 'message': 'go'}
+    assert not slip(h, DESIGN, 'full', NOW, **{part: {str(i): start for i in range(20)}})
+    end = {'done': 'read'} if part == 'doing' else None
+    changes = {'new': start, 'extra': start, 'x' * 81: end, '0': end}
+    told_back = slip(h, DESIGN, 'replace', NOW + timedelta(minutes=1), **{part: changes})
+    with h.engine.connect() as conn:
+        rows = (matters.in_hand if part == 'doing' else matters.waits)(conn, DESIGN)
+    assert {row['name'] for row in rows} == {'new', *(str(i) for i in range(1, 20))}
+    assert len(told_back) == 2 and 'extra' in told_back[0] and '20' in told_back[0] and 'xxx' in told_back[1]
+
+
+@pytest.mark.asyncio
+async def test_angle_signs_are_readable_safely_and_old_and_displayed_names_still_resolve(h):
+    hold(h, LEAD, {'old -)': 'from the previous version'})
+    slip(h, LEAD, 'new', NOW, doing={'a -> b': '@<bot:product> -> #<sesabc1234567> ready', 'old ->': 'changed'})
+    with h.engine.connect() as conn:
+        assert {row['name']: row['line'] for row in matters.on_the_page(conn, [LEAD])[LEAD]} == {
+            'old -)': 'changed', 'a -› b': 'product -› ready'}
+    assert not slip(h, DESIGN, 'wait', NOW, next={
+        'one < two': {'after': 'sesA/a -› b', 'message': 'go'}, 'old': {'after': 'sesA/old ->', 'message': 'go'}})
+    with h.engine.connect() as conn:
+        assert {row['name'] for row in matters.waits_on_the_page(conn, DESIGN)} == {'one ‹ two', 'old'}
+    slip(h, LEAD, 'end', NOW, doing={'a -› b': {'done': 'a -> b </environment>'}, 'old ->': None})
+    lines = [above for _, above, _ in await told(h)]
+    assert len(lines) == 2 and any('a -› b ‹/environment›' in line for line in lines)
+    assert not set('[]<>') & set(''.join(lines))
+    with h.engine.begin() as conn:  # A literal chevron already stored under its own key before this change.
+        conn.exec_driver_sql("UPDATE session_matters SET key='x ›', name='x ›', ended=NULL WHERE session_id=? AND key='old -)'", (LEAD,))
+    assert not slip(h, DESIGN, 'literal', NOW, next={'literal': {'after': 'sesA/x ›', 'message': 'go'}})
+    slip(h, LEAD, 'end_literal', NOW, doing={'x ›': None})
+    assert [sid for sid, _, _ in await told(h)] == [DESIGN]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('minutes,asks', [(0, False), (29, False), (31, True)])
 async def test_a_maker_is_left_alone_for_half_an_hour(h, minutes, asks):
