@@ -1907,13 +1907,35 @@ def _state_file_lock(target: Path) -> Iterator[None]:
         yield
         return
 
+    import stat as _stat
+
+    lock_path = target.with_name(f"{target.name}.lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     handle = None
     try:
-        handle = os.open(target.with_name(f"{target.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        for _ in range(16):
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                fd_stat = os.fstat(fd)
+                path_stat = os.lstat(lock_path)
+                if (
+                    _stat.S_ISREG(fd_stat.st_mode)
+                    and fd_stat.st_dev == path_stat.st_dev
+                    and fd_stat.st_ino == path_stat.st_ino
+                ):
+                    handle = fd
+                    break
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
     except OSError:
-        if handle is not None:
-            os.close(handle)
+        handle = None
+    if handle is None:
         yield
         return
 
@@ -2056,11 +2078,8 @@ def _verify_state_file_writable(
             return
 
         # Somebody else's file is not ours to touch AT ALL -- not to adopt, and not to
-        # probe. The probe below is an ``os.replace`` of bytes read a moment earlier,
-        # and the owner's own cursor writes do NOT take this lock, so probing a foreign
-        # path can land stale bytes over a cursor it has just advanced or a ``pending``
-        # handoff it is mid-way through, making the owning watch replay or lose
-        # activity. Returning here costs nothing: ``_load_state_file`` refuses the same
+        # probe. Probing a foreign path could still touch its mtime or rewrite bytes we
+        # do not own, so hand the path back here: ``_load_state_file`` refuses the same
         # file moments later, with the same conflict, before a single poll.
         conflict = _owner_conflict(
             _state_file_owner(target),
@@ -2130,51 +2149,55 @@ def _write_state_file(
     }
     target = Path(path)
     scratch = None
-    # Re-checked on every replace, not just at startup: the claim can lose a race with
-    # a waiter that created the file in the same instant, or a person can point another
-    # watch at the same path mid-run. Clobbering that watch's cursors would make it
-    # re-baseline and skip real activity, so hand the path back and stop instead.
-    conflict = _owner_conflict(
-        _state_file_owner(target),
-        repo=repo,
-        pr_number=pr_number,
-        watch_identity=watch_identity,
-        watch_id=watch_id,
-        watch_identity_aliases=watch_identity_aliases,
-    )
-    if conflict is not None:
-        raise StateFileOwnershipError(f"State file {path} now {conflict}")
-    # Quiet polls often reproduce the complete snapshot. Compare the file, not
-    # just an in-memory cache: deletion/corruption must still be repaired. Keep
-    # JSON types significant while ignoring dictionary insertion order.
-    try:
-        existing = json.loads(target.read_text(encoding="utf-8"))
-        if json.dumps(existing, sort_keys=True) == json.dumps(payload, sort_keys=True):
-            return
-    except (OSError, ValueError):
-        pass
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Written aside and moved into place: a cycle killed mid-write must not
-        # leave a truncated file that the next cycle has to discard.
-        handle, scratch = _state_file_scratch(target)
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream)
-        os.replace(scratch, target)
-        scratch = None
     except OSError as err:
-        # Terminal, not a warning. The caller asked for cursors that survive the
-        # process; continuing without them lets the next cycle re-baseline from the
-        # current PR and silently drop everything that arrived in between, which is
-        # the exact loss ``--state-file`` exists to prevent.
         raise StatePersistenceError(f"Could not write state file {path}: {err}") from err
-    finally:
-        # A failed write must not leave its scratch file behind in the state dir.
-        if scratch is not None:
-            try:
-                os.unlink(scratch)
-            except OSError:
-                pass
+    with _state_file_lock(target):
+        # Re-checked on every replace, not just at startup: the claim can lose a race with
+        # a waiter that created the file in the same instant, or a person can point another
+        # watch at the same path mid-run. Clobbering that watch's cursors would make it
+        # re-baseline and skip real activity, so hand the path back and stop instead.
+        conflict = _owner_conflict(
+            _state_file_owner(target),
+            repo=repo,
+            pr_number=pr_number,
+            watch_identity=watch_identity,
+            watch_id=watch_id,
+            watch_identity_aliases=watch_identity_aliases,
+        )
+        if conflict is not None:
+            raise StateFileOwnershipError(f"State file {path} now {conflict}")
+        # Quiet polls often reproduce the complete snapshot. Compare the file, not
+        # just an in-memory cache: deletion/corruption must still be repaired. Keep
+        # JSON types significant while ignoring dictionary insertion order.
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            if json.dumps(existing, sort_keys=True) == json.dumps(payload, sort_keys=True):
+                return
+        except (OSError, ValueError):
+            pass
+        try:
+            # Written aside and moved into place: a cycle killed mid-write must not
+            # leave a truncated file that the next cycle has to discard.
+            handle, scratch = _state_file_scratch(target)
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream)
+            os.replace(scratch, target)
+            scratch = None
+        except OSError as err:
+            # Terminal, not a warning. The caller asked for cursors that survive the
+            # process; continuing without them lets the next cycle re-baseline from the
+            # current PR and silently drop everything that arrived in between, which is
+            # the exact loss ``--state-file`` exists to prevent.
+            raise StatePersistenceError(f"Could not write state file {path}: {err}") from err
+        finally:
+            # A failed write must not leave its scratch file behind in the state dir.
+            if scratch is not None:
+                try:
+                    os.unlink(scratch)
+                except OSError:
+                    pass
 
 
 def _check_state_file_path(path: str | None) -> None:

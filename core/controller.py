@@ -291,7 +291,11 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
     from sqlalchemy import select
 
     from core.agent_core.tools.jobs import call_instance, prune_finished_jobs
-    from core.watch_cursor_retention import collect_referenced_watch_cursors, prune_watch_cursors
+    from core.watch_cursor_retention import (
+        collect_live_watch_cursor_delta,
+        collect_watch_cursor_retention_plan,
+        prune_watch_cursors,
+    )
     from modules.agents.vibey.prompt_snapshot import prune_prompt_snapshots
     from storage.agent_transcript import has_call_instance_result
     from storage.background import SQLiteBackgroundTaskStore
@@ -405,36 +409,63 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
                 logger.warning("Agent-core prompt retention pass failed; preserving snapshots", exc_info=True)
 
     if has_cursors:
-        referenced_cursors: frozenset[str] = frozenset()
-        cursors_safe = True
         try:
             with track_read_op("controller_watch_cursor_pruning"), engine.connect() as conn:
-                referenced_cursors = collect_referenced_watch_cursors(conn)
-        except Exception:
-            logger.warning("Watch-cursor retention skipped: could not query active definitions", exc_info=True)
-            cursors_safe = False
-        if cursors_safe:
-            try:
-                cursor_stats = prune_watch_cursors(
-                    cursors_dir,
-                    referenced_names=referenced_cursors,
-                )
-                has_more = has_more or cursor_stats.has_more
-                if cursor_stats.deleted or cursor_stats.has_more:
-                    logger.info(
-                        "Watch-cursor retention pass scanned=%d deleted=%d bytes_reclaimed=%d "
-                        "skipped_referenced=%d skipped_recent=%d skipped_locked=%d skipped_invalid=%d has_more=%s",
-                        cursor_stats.scanned,
-                        cursor_stats.deleted,
-                        cursor_stats.bytes_reclaimed,
-                        cursor_stats.skipped_referenced,
-                        cursor_stats.skipped_recent,
-                        cursor_stats.skipped_locked,
-                        cursor_stats.skipped_invalid,
-                        cursor_stats.has_more,
+                initial_version = conn.exec_driver_sql("PRAGMA data_version").scalar()
+                plan = collect_watch_cursor_retention_plan(conn)
+                # Release the read snapshot so subsequent PRAGMA data_version checks
+                # observe concurrent Watch/Task registrations from other connections.
+                conn.rollback()
+                if not plan.unresolved_live and plan.deleted_candidates:
+                    live_refs = set(plan.referenced_folded)
+                    state: dict[str, Any] = {
+                        "version": initial_version,
+                        "max_updated_at": plan.snapshot_max_updated_at,
+                        "max_rowid": plan.snapshot_max_rowid,
+                        "unresolved": False,
+                    }
+
+                    def _recheck_unreferenced(cursor_name: str) -> bool:
+                        try:
+                            current_version = conn.exec_driver_sql("PRAGMA data_version").scalar()
+                            if current_version != state["version"]:
+                                delta_refs, delta_unres, new_u, new_r = collect_live_watch_cursor_delta(
+                                    conn,
+                                    since_updated_at=state["max_updated_at"],
+                                    since_rowid=state["max_rowid"],
+                                )
+                                live_refs.update(delta_refs)
+                                state["unresolved"] = state["unresolved"] or delta_unres
+                                state["max_updated_at"] = new_u
+                                state["max_rowid"] = new_r
+                                state["version"] = current_version
+                        finally:
+                            conn.rollback()
+                        if state["unresolved"]:
+                            return False
+                        return cursor_name.casefold() not in live_refs
+
+                    cursor_stats = prune_watch_cursors(
+                        cursors_dir,
+                        plan=plan,
+                        recheck_unreferenced=_recheck_unreferenced,
                     )
-            except Exception:
-                logger.warning("Watch-cursor retention pass failed; preserving cursors", exc_info=True)
+                    has_more = has_more or cursor_stats.has_more
+                    if cursor_stats.deleted or cursor_stats.has_more:
+                        logger.info(
+                            "Watch-cursor retention pass scanned=%d deleted=%d bytes_reclaimed=%d "
+                            "skipped_referenced=%d skipped_recent=%d skipped_locked=%d skipped_invalid=%d has_more=%s",
+                            cursor_stats.scanned,
+                            cursor_stats.deleted,
+                            cursor_stats.bytes_reclaimed,
+                            cursor_stats.skipped_referenced,
+                            cursor_stats.skipped_recent,
+                            cursor_stats.skipped_locked,
+                            cursor_stats.skipped_invalid,
+                            cursor_stats.has_more,
+                        )
+        except Exception:
+            logger.warning("Watch-cursor retention pass failed; preserving cursors", exc_info=True)
 
     return has_more
 

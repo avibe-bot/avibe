@@ -10,16 +10,23 @@ import math
 import os
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Generic, TypeVar
+from typing import Any, Callable, Generic, Iterator, TypeVar
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no flock
+    fcntl = None  # type: ignore[assignment]
 
 
 RETRY_EXIT_CODE = 75
@@ -497,16 +504,17 @@ class ResponseCache:
                 return
             compressed = gzip.compress(encoded, compresslevel=1)
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-            try:
-                with os.fdopen(fd, "wb") as fp:
-                    fp.write(compressed)
-                os.replace(tmp_name, path)
-            except Exception:
+            with _http_cache_lock(path):
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                    with os.fdopen(fd, "wb") as fp:
+                        fp.write(compressed)
+                    os.replace(tmp_name, path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
         except Exception:
             pass
 
@@ -514,10 +522,11 @@ class ResponseCache:
     def remove_file(path: Path | None) -> None:
         if path is None:
             return
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        with _http_cache_lock(path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def summary(self) -> str:
         total = self.revalidated + self.downloaded
@@ -527,6 +536,57 @@ class ResponseCache:
             f"{total} GitHub request(s): {self.revalidated} revalidated as 304 "
             f"(free of rate limit), {self.downloaded} downloaded"
         )
+
+
+def _lock_path_for_http_cache(path: Path) -> Path | None:
+    for suffix in (".http-cache.json.gz", ".http-cache.json"):
+        if path.name.endswith(suffix):
+            base = path.name[: -len(suffix)]
+            if base:
+                return path.with_name(f"{base}.lock")
+    return None
+
+
+@contextmanager
+def _http_cache_lock(path: Path) -> Iterator[None]:
+    """Serialize HTTP cache writes/removals with the parent state file's sidecar lock."""
+    lock_path = _lock_path_for_http_cache(path)
+    if fcntl is None or lock_path is None:
+        yield
+        return
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    handle: int | None = None
+    try:
+        for _ in range(16):
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                fd_stat = os.fstat(fd)
+                path_stat = os.lstat(lock_path)
+                if (
+                    stat.S_ISREG(fd_stat.st_mode)
+                    and fd_stat.st_dev == path_stat.st_dev
+                    and fd_stat.st_ino == path_stat.st_ino
+                ):
+                    handle = fd
+                    break
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+    except OSError:
+        handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            finally:
+                os.close(handle)
 
 
 def github_get(url: str, token: str | None, *, cache: ResponseCache | None = None) -> Any:
