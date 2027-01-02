@@ -155,7 +155,9 @@ def _is_connector(line: list[psutil.Process]) -> bool:
 def agent_at_terminal() -> bool:
     """Whether this very program, run at a terminal, descends from an Agent, or from the terminal of the pages, which opens from afar too.
 
-    What the system merely keeps together says nothing here: he may have started Avibe from the login he sits at now.
+    Only Avibe's own App or service manager can speak for a detached program. A shared login cannot: he may have started Avibe
+    from that very terminal on a Mac. Linux without a directly managed service unit and Windows have no such mark either.
+    Losing the session leader (on Windows, the direct parent) leaves nobody to vouch for the terminal: raise CallerGone.
     """
     return _terminal_descent(pages_are_local=False)
 
@@ -264,8 +266,7 @@ def _pages_terminal(process: psutil.Process) -> bool:
 def _terminal_descent(*, pages_are_local: bool) -> bool:
     """Walk from the command outwards. An unknown live identity raises CallerGone.
 
-    A chain that simply ends is complete. Environment visibility is optional:
-    a parent such as a login shell may belong to a different OS account.
+    Environment visibility is optional: a parent such as a login shell may belong to a different OS account.
     """
     from vibe.runtime import recorded_pid_matches
 
@@ -297,18 +298,62 @@ def _terminal_descent(*, pages_are_local: bool) -> bool:
         answer = marked(line)
         if answer is not None:
             return answer
+        if not pages_are_local:
+            if _kept_at_terminal(process.pid, numbers):
+                return True
+            # On Windows psutil checks the recorded parent PID against the child's start,
+            # so an empty line with a known parent number also covers a reused number.
+            if sys.platform == 'win32' and not line and process.ppid() > 0:
+                raise CallerGone
         if os.name == 'posix':
             # A terminal's session can outlive the direct parent.
             sid = os.getsid(0)
             if sid != os.getpid() and all(p.pid != sid for p in line):
-                try:
-                    leader = psutil.Process(sid)
-                except psutil.NoSuchProcess:
-                    return False
-                return marked([leader, *leader.parents()]) is True
+                leader = psutil.Process(sid)
+                if marked([leader, *leader.parents()]):
+                    return True
+                if not pages_are_local and leader.status() == psutil.STATUS_ZOMBIE:
+                    raise CallerGone
         return False
     except (psutil.Error, OSError) as exc:
         raise CallerGone from exc
+
+
+def _kept_at_terminal(pid: int, numbers: dict[Path, int | None]) -> bool:
+    """A keeper specific to Avibe, not just the same terminal, editor or SSH login. Never count the CLI itself as a root."""
+    from vibe.runtime import recorded_pid_matches
+
+    if sys.platform == 'darwin':
+        keeper = _responsible(pid)
+        if keeper is None:
+            return False
+        for path, root in numbers.items():
+            if not root or _responsible(root) != keeper or not recorded_pid_matches(path, root, require_readable=True):
+                continue
+            if keeper in (1, root):  # launchd or a job responsible for itself
+                return True
+            try:
+                if psutil.Process(keeper).exe().endswith('.app/Contents/MacOS/avibe-desktop'):
+                    return True
+            except (psutil.Error, OSError):
+                pass  # No evidence of an Avibe-specific keeper.
+    elif sys.platform == 'linux':
+        unit = _unit(pid)
+        if unit is None:
+            return False
+        for path, root in numbers.items():
+            if not root or _unit(root) != unit or not recorded_pid_matches(path, root, require_readable=True):
+                continue
+            try:
+                service = psutil.Process(root)
+                manager = service.parent()
+                # An orphan adopted by systemd can have the same parent. Only the process
+                # the manager actually started has its own number in SYSTEMD_EXEC_PID.
+                if manager and manager.name() == 'systemd' and service.environ().get('SYSTEMD_EXEC_PID') == str(root):
+                    return True
+            except (psutil.Error, OSError, ValueError):
+                pass
+    return False
 
 
 def _pid(path: Path, *, require_readable: bool = False) -> int | None:

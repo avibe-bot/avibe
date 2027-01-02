@@ -593,6 +593,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if not {'vibe/local_origin.py', 'tests/test_ui_connector_origin.py'}.isdisjoint(paths):
         groups = groups | {'windows-connector-origin'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if not {'vibe/local_caller.py', 'vibe/remote_allow.py', 'tests/test_agent_at_a_terminal.py', 'tests/test_terminal_caller.py'}.isdisjoint(paths):
+        groups = groups | {'terminal-caller'}
+        extra_jobs = extra_jobs | {'windows-control-ipc', 'macos-native-checks', 'model-hub-lifecycle-native'}
     if 'core/macos_desktop_wake.py' in paths or 'tests/test_macos_desktop_wake.py' in paths:
         groups = groups | {'macos-desktop-wake'}
         extra_jobs = extra_jobs | {'macos-native-checks', 'model-hub-lifecycle-native'}
