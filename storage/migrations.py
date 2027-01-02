@@ -175,6 +175,7 @@ class MigrationPreflight:
     skip_snapshot: bool = False
     recovered_hot_journal: bool = False
     clone_first_backup: bool = False
+    allow_backup_omission: bool = False
     backup_omitted: bool = False
     imports_complete: bool = False
     fresh_registry: bool = False
@@ -912,15 +913,21 @@ def _run_migrations_locked(
         _current_revisions, target_revisions = backup_revisions
         try:
             backup_path = create_sqlite_migration_backup(
-                target_db, to_revisions=target_revisions, clone_first=decision.clone_first_backup,
+                target_db,
+                to_revisions=target_revisions,
+                clone_first=decision.clone_first_backup,
+                fallback_migration_space=(decision.clone_first_backup and not decision.allow_backup_omission),
                 binding=_migration_binding(target_db, cfg),
             )
-        except BackupCopySpaceUnavailableError:
-            if not decision.clone_first_backup:
-                raise
+        except BackupCopySpaceUnavailableError as exc:
+            if not decision.allow_backup_omission:
+                # Clone preparation may have checkpointed WAL; never omit a required
+                # non-epoch-3 backup, and report the post-attempt state honestly.
+                raise InsufficientMigrationSpaceError(exc.plan, recovered=True) from exc
             # Only capacity admission after an unsupported/busy clone attempt
-            # can omit the copy. Never reinterpret disk I/O or corruption errors.
-            # The receipt is written by 0089 inside its DDL/epoch transaction.
+            # on the proven epoch-3 boundary can omit the copy. Never reinterpret
+            # disk I/O or corruption errors. The receipt is written by 0089
+            # inside its DDL/epoch transaction.
             cfg.attributes["epoch3_backup_omitted"] = target_db.stat().st_size
             decision = replace(decision, backup_omitted=True)
         except InsufficientMigrationSpaceError as exc:
@@ -936,7 +943,7 @@ def _run_migrations_locked(
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
-    rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
+    rollback_witness = _epoch3_transaction_state(target_db) if decision.allow_backup_omission else None
     from storage.device_empty_move import DeviceDataAppeared, finish_empty
     binding = _migration_binding(target_db, cfg)
     if binding is not None:
@@ -1067,7 +1074,7 @@ def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: s
             # coordinated reserve, despite unchanged available capacity.
             decision = replace(
                 preflight_database(db_path, cfg=cfg, revision=revision),
-                recovered_hot_journal=True, clone_first_backup=False,
+                recovered_hot_journal=True, clone_first_backup=False, allow_backup_omission=False,
             )
     require_upgrade_space(db_path, decision)
     return decision
@@ -1081,15 +1088,19 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     """
     if (
         decision.compatible_open or decision.backup_revisions is None
-        or decision.skip_snapshot or decision.clone_first_backup or decision.backup_omitted
+        or decision.skip_snapshot or decision.allow_backup_omission or decision.backup_omitted
     ):
         return None
     from storage.migration_space import plan_space
 
     current, target = decision.backup_revisions
-    plan = plan_space(db_path, migration=True, coordinated=(
+    coordinated = (
         not decision.recovered_hot_journal and current == {"20261112_0088"} and target == {"20261114_0089"}
-    )).require(recovered=decision.recovered_hot_journal)
+    )
+    clone_backed = decision.clone_first_backup and not decision.recovered_hot_journal
+    plan = plan_space(
+        db_path, migration=True, coordinated=coordinated, clone_backed=clone_backed,
+    ).require(recovered=decision.recovered_hot_journal)
     logger.info("SQLite upgrade space admission: %s", plan.to_dict())
     return plan
 
@@ -1234,6 +1245,7 @@ def preflight_database(
     current_revisions: set[str] = set()
     skip_snapshot = False
     clone_first_backup = False
+    allow_backup_omission = False
     backup_omitted = False
     imports_complete = False
     try:
@@ -1367,7 +1379,8 @@ def preflight_database(
                 # Importer repair is independent of 0089 and already runs
                 # without a new snapshot on the released 0088 startup path.
                 # Completion permits skipping that work, never controls S2.
-                clone_first_backup = _compatible_schema_problem(conn, script=script) is None
+                allow_backup_omission = _compatible_schema_problem(conn, script=script) is None
+                clone_first_backup = allow_backup_omission
                 imports_complete = completed_sqlite_imports(conn)
             if epoch == 3 and current_revisions == target_revisions == {"20261114_0089"}:
                 from storage.importer import completed_sqlite_imports
@@ -1406,11 +1419,16 @@ def preflight_database(
         (current_revisions, target_revisions)
         if tables - {"alembic_version"} and current_revisions != target_revisions else None
     )
+    if not clone_first_backup and backup is not None and not skip_snapshot and not backup_omitted:
+        from storage.migration_space import supports_filesystem_clone
+
+        clone_first_backup = supports_filesystem_clone(db_path)
     return MigrationPreflight(
         effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
         imports_complete=imports_complete, move_after_parent=move_after_parent, fresh_registry=fresh_registry,
-        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted,
+        clone_first_backup=clone_first_backup, allow_backup_omission=allow_backup_omission,
+        backup_omitted=backup_omitted,
     )
 
 

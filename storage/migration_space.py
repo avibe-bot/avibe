@@ -8,6 +8,7 @@ epoch-3 migration separately tries an actual clone before requesting a copy plan
 from __future__ import annotations
 
 from contextlib import closing
+import ctypes
 from dataclasses import asdict, dataclass
 import importlib
 import math
@@ -15,8 +16,22 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import struct
+import sys
 
 _MIB = 1024 * 1024
+_GIB = 1024 * _MIB
+# Clone-backed migrations copy zero existing database bytes up front; cap the
+# pre-mutation workspace/temp reserve so multi-ten-GB databases on APFS/Btrfs
+# are not blocked behind a 5.5x full-copy threshold while still refusing
+# genuinely full disks before any WAL checkpoint or directory creation.
+_CLONE_MIGRATION_WORKSPACE_CAP_BYTES = 2 * _GIB
+# Linux <linux/magic.h> superblock magics for unconditionally reflink-capable filesystems.
+_LINUX_CLONE_FS_MAGICS = frozenset({
+    0x9123683E,  # BTRFS_SUPER_MAGIC
+    0xCA451A4E,  # BCACHEFS_STATFS_MAGIC
+    0x7461636F,  # OCFS2_SUPER_MAGIC
+})
 _BOUNDARY_MODULE = "storage.alembic.versions.20261114_0089_coordinated_writers"
 
 
@@ -123,22 +138,94 @@ def _sqlite_temp_directory(conn: sqlite3.Connection) -> Path:
     raise OSError("SQLite temporary directory is unavailable; cannot verify migration capacity")
 
 
+def _darwin_volume_supports_clone(directory: Path) -> bool:
+    class _AttrList(ctypes.Structure):
+        _fields_ = [
+            ("bitmapcount", ctypes.c_uint16),
+            ("reserved", ctypes.c_uint16),
+            ("commonattr", ctypes.c_uint32),
+            ("volattr", ctypes.c_uint32),
+            ("dirattr", ctypes.c_uint32),
+            ("fileattr", ctypes.c_uint32),
+            ("forkattr", ctypes.c_uint32),
+        ]
+
+    getattrlist = ctypes.CDLL(None, use_errno=True).getattrlist
+    getattrlist.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(_AttrList),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint,
+    ]
+    getattrlist.restype = ctypes.c_int
+    # ATTR_BIT_MAP_COUNT = 5, ATTR_VOL_INFO = 0x80000000, ATTR_VOL_CAPABILITIES = 0x00020000
+    alist = _AttrList(5, 0, 0, 0x80000000 | 0x00020000, 0, 0, 0)
+    buf = ctypes.create_string_buffer(64)
+    if getattrlist(os.fsencode(directory), ctypes.byref(alist), buf, ctypes.sizeof(buf), 0) != 0:
+        return False
+    length, _cap0, cap1, _cap2, _cap3, _val0, val1, _val2, _val3 = struct.unpack_from("<I4I4I", buf.raw, 0)
+    if length < 36:
+        return False
+    # VOL_CAPABILITIES_INTERFACES (index 1), VOL_CAP_INT_CLONE = 0x00010000
+    vol_cap_int_clone = 0x00010000
+    return bool((val1 & vol_cap_int_clone) and (cap1 & vol_cap_int_clone))
+
+
+def _linux_volume_supports_clone(directory: Path) -> bool:
+    statfs = ctypes.CDLL(None, use_errno=True).statfs
+    statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    statfs.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(256)
+    if statfs(os.fsencode(directory), buf) != 0:
+        return False
+    fs_type = ctypes.c_ulong.from_buffer(buf).value
+    return fs_type in _LINUX_CLONE_FS_MAGICS
+
+
+def supports_filesystem_clone(db_path: Path, *, backups_dir: Path | None = None) -> bool:
+    """Read-only probe for same-volume COW clone support without mutating disk state."""
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
+    try:
+        source = db_path.expanduser().resolve()
+        source_dir = _existing_directory(source.parent)
+        backup_dir = _existing_directory(backups_dir or source.parent / "backups")
+        source_dev = source_dir.stat().st_dev
+        if source_dev != backup_dir.stat().st_dev:
+            return False
+        if sys.platform == "darwin":
+            return _darwin_volume_supports_clone(source_dir)
+        return _linux_volume_supports_clone(source_dir)
+    except OSError:
+        return False
+
+
 def plan_space(
-    db_path: Path, *, backups_dir: Path | None = None, migration: bool = False, coordinated: bool = False,
+    db_path: Path,
+    *,
+    backups_dir: Path | None = None,
+    migration: bool = False,
+    coordinated: bool = False,
+    clone_backed: bool = False,
 ) -> SpacePlan:
     """Inspect existing bytes/capacity without mkdir, checkpoint or RW connection.
 
     The exact 3.2.6→epoch-3 transition sizes its fixed-key partial index from a
-    read-only Skill-index scan. Other migration paths use a deliberately looser
-    two-database workspace policy. Distinct volumes may share APFS/Btrfs pools:
-    compare the all-role total against each capacity reading, rather than assume
-    independent capacity. This can over-refuse but never double-spends a pool.
+    read-only Skill-index scan. When ``clone_backed`` is True (only on volumes
+    verified to support same-device COW cloning), the rollback clone reserves 0
+    upfront copy bytes and bounds migration workspace/temp headroom instead of
+    demanding 5.5× full-copy space. Other migration paths use a deliberately
+    looser two-database workspace policy. Distinct volumes may share APFS/Btrfs
+    pools: compare the all-role total against each capacity reading, rather than
+    assume independent capacity. This can over-refuse but never double-spends a pool.
     """
     try:
         source = db_path.expanduser().resolve()
         main = source.stat().st_size
         journals = _file_size(source.with_name(source.name + "-wal")) + _file_size(source.with_name(source.name + "-journal"))
-        backup = main + journals
+        logical_db_bytes = main + journals
+        backup = 0 if clone_backed else logical_db_bytes
         database_workspace, temporary = journals, 0
         rows = None
         temporary_dir = None
@@ -162,9 +249,13 @@ def plan_space(
                     wal_bytes = 32 + math.ceil(index_bytes / page_size) * (page_size + 24)
                     database_workspace += index_bytes + wal_bytes
                     temporary = 2 * index_bytes if rows else 0
+                elif clone_backed:
+                    workspace_cap = min(logical_db_bytes, _CLONE_MIGRATION_WORKSPACE_CAP_BYTES)
+                    database_workspace += workspace_cap
+                    temporary = workspace_cap
                 else:
-                    database_workspace += 2 * backup
-                    temporary = 2 * backup
+                    database_workspace += 2 * logical_db_bytes
+                    temporary = 2 * logical_db_bytes
                 if temporary:
                     temporary_dir = _sqlite_temp_directory(conn)
         roles = [(source.parent, database_workspace), ((backups_dir or source.parent / "backups"), backup)]

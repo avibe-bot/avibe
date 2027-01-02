@@ -941,13 +941,19 @@ def create_sqlite_migration_backup(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    fallback_migration_space: bool = False,
     binding: RegistryBinding | None = None,
 ) -> Path:
     binding = _backup_binding(db_path, binding)
     source = binding.path if binding is not None else db_path
     with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None):
         return _create_sqlite_migration_backup_locked(
-            source, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first,
+            source,
+            backups_dir=backups_dir,
+            to_revisions=to_revisions,
+            now=now,
+            clone_first=clone_first,
+            fallback_migration_space=fallback_migration_space,
             binding=binding,
         )
 
@@ -959,6 +965,7 @@ def _create_sqlite_migration_backup_locked(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    fallback_migration_space: bool = False,
     binding: RegistryBinding | None = None,
 ) -> Path:
     """Hold a rollback point for the database as it stands, in a bounded window.
@@ -1035,7 +1042,11 @@ def _create_sqlite_migration_backup_locked(
             binding.check()
         if clone_first and not cloned:
             try:
-                plan_space(source_path, backups_dir=target_root).require()
+                plan_space(
+                    source_path,
+                    backups_dir=target_root,
+                    migration=fallback_migration_space,
+                ).require()
             except InsufficientMigrationSpaceError as exc:
                 raise BackupCopySpaceUnavailableError(exc.plan) from exc
         with closing(sqlite3.connect(temp_db)) as destination:

@@ -287,3 +287,163 @@ def test_late_failure_is_not_relabelled_as_premutation_refusal(old_db, monkeypat
     monkeypatch.setattr(migrations.command, "upgrade", full)
     with pytest.raises(sqlite3.OperationalError, match="database or disk is full"):
         migrations.run_migrations(old_db)
+
+
+def test_supports_filesystem_clone_checks_same_volume_and_platform(tmp_path, monkeypatch):
+    db = tmp_path / "state" / "vibe.sqlite"
+    db.parent.mkdir()
+    db.write_bytes(b"")
+    other_backups = tmp_path / "other-vol" / "backups"
+    other_backups.mkdir(parents=True)
+
+    # Cross-device backups cannot clone even on a clone-capable OS.
+    real_stat = Path.stat
+    resolved_other = other_backups.resolve()
+
+    def fake_stat(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self == resolved_other:
+            return SimpleNamespace(st_dev=st.st_dev + 9999, st_size=st.st_size, st_mode=st.st_mode)
+        return st
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(space, "_darwin_volume_supports_clone", lambda _: True)
+    monkeypatch.setattr(space, "_linux_volume_supports_clone", lambda _: True)
+    monkeypatch.setattr(space.sys, "platform", "darwin")
+    assert space.supports_filesystem_clone(db) is True
+    assert space.supports_filesystem_clone(db, backups_dir=other_backups) is False
+
+    # Unsupported OS fails closed.
+    monkeypatch.setattr(space.sys, "platform", "win32")
+    assert space.supports_filesystem_clone(db) is False
+
+
+def test_clone_backed_plan_caps_large_db_workspace_and_preserves_wal_and_floor(tmp_path, monkeypatch):
+    db = tmp_path / "state" / "vibe.sqlite"
+    db.parent.mkdir()
+    db.write_bytes(b"")
+    wal = tmp_path / "state" / "vibe.sqlite-wal"
+    wal.write_bytes(b"")
+
+    gib = 1024**3
+    mib = 1024**2
+    real_stat = Path.stat
+    resolved_db = db.resolve()
+    resolved_wal = wal.resolve()
+
+    def fake_sizes(main_bytes: int, wal_bytes: int):
+        def _stat(self, *args, **kwargs):
+            st = real_stat(self, *args, **kwargs)
+            if self == resolved_db:
+                return SimpleNamespace(st_size=main_bytes, st_dev=st.st_dev, st_mode=st.st_mode)
+            if self == resolved_wal:
+                return SimpleNamespace(st_size=wal_bytes, st_dev=st.st_dev, st_mode=st.st_mode)
+            return st
+        return _stat
+
+    free(monkeypatch, 35 * gib)
+
+    # 26.3 GiB DB + 10 MiB WAL: full-copy demands ~145 GiB, clone-backed demands ~4.4 GiB.
+    monkeypatch.setattr(Path, "stat", fake_sizes(int(26.3 * gib), 10 * mib))
+    full_plan = space.plan_space(db, migration=True, clone_backed=False)
+    clone_plan = space.plan_space(db, migration=True, clone_backed=True)
+    assert full_plan.required_bytes > 140 * gib
+    assert clone_plan.backup_bytes == 0
+    assert 4 * gib < clone_plan.required_bytes < 5 * gib
+    clone_plan.require()
+    with pytest.raises(space.InsufficientMigrationSpaceError):
+        full_plan.require()
+
+    # Large 10 GiB WAL is never capped: journals stay accounted for in full.
+    monkeypatch.setattr(Path, "stat", fake_sizes(26 * gib, 10 * gib))
+    wal_plan = space.plan_space(db, migration=True, clone_backed=True)
+    assert wal_plan.database_workspace_bytes == 12 * gib
+    assert wal_plan.required_bytes > 15 * gib
+
+    # Tiny DB still enforces the >=256 MiB floor before any mutation.
+    monkeypatch.setattr(Path, "stat", fake_sizes(mib, 0))
+    free(monkeypatch, 1)
+    with pytest.raises(space.InsufficientMigrationSpaceError):
+        space.plan_space(db, migration=True, clone_backed=True).require()
+
+
+def test_non_epoch3_clone_first_migration_succeeds_below_full_copy_reserve(tmp_path, monkeypatch):
+    import shutil
+
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    full_plan = space.plan_space(db, migration=True, clone_backed=False)
+    clone_plan = space.plan_space(db, migration=True, clone_backed=True)
+    assert clone_plan.required_bytes < full_plan.required_bytes
+
+    # Available space fits clone-backed reserve, but NOT the full 5.5x copy reserve.
+    free(monkeypatch, clone_plan.required_bytes)
+    monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
+    monkeypatch.setattr(backups, "_clone_file", shutil.copyfile)
+
+    decision = migrations.preflight_for_write(db, revision="20261112_0088")
+    assert decision.clone_first_backup is True
+    assert decision.allow_backup_omission is False
+
+    result = migrations.run_migrations(db, revision="20261112_0088")
+    assert result.backup_omitted is False
+    manifests = list((db.parent / "backups").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())["copy_method"] == "filesystem_clone"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0088",)
+
+
+def test_non_epoch3_clone_fallback_refuses_without_omitting_backup_or_running_ddl(tmp_path, monkeypatch):
+    import errno
+
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    full_plan = space.plan_space(db, migration=True, clone_backed=False)
+    clone_plan = space.plan_space(db, migration=True, clone_backed=True)
+    assert clone_plan.required_bytes < full_plan.required_bytes
+
+    free(monkeypatch, clone_plan.required_bytes)
+    monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: True)
+
+    def fail_enotsup(_src, _dst):
+        raise OSError(errno.ENOTSUP, "fixture clone unsupported at runtime")
+
+    monkeypatch.setattr(backups, "_clone_file", fail_enotsup)
+    monkeypatch.setattr(migrations.command, "upgrade", lambda *a, **kw: pytest.fail("DDL ran without backup"))
+
+    with pytest.raises(space.InsufficientMigrationSpaceError) as exc_info:
+        migrations.run_migrations(db, revision="20261112_0088")
+
+    # Must report recovered=True (nothing_changed=False) honestly and never omit a non-epoch-3 backup.
+    assert exc_info.value.startup_refusal["nothing_changed"] is False
+    assert not list((db.parent / "backups").glob("avibe-sqlite-*"))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20261112_0087",)
+        assert conn.execute("SELECT 1 FROM state_meta WHERE key='storage.epoch3_backup_skipped'").fetchone() is None
+
+
+def test_non_clone_volume_keeps_full_copy_reserve_before_wal_checkpoint(tmp_path, monkeypatch):
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    with closing(sqlite3.connect(db)) as keeper:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('k','\"v\"','now')")
+        keeper.commit()
+        assert Path(str(db) + "-wal").stat().st_size > 0
+        full_plan = space.plan_space(db, migration=True, clone_backed=False)
+        clone_plan = space.plan_space(db, migration=True, clone_backed=True)
+        assert clone_plan.required_bytes < full_plan.required_bytes
+
+        before = protected_bytes(db)
+        free(monkeypatch, clone_plan.required_bytes)
+        monkeypatch.setattr(space, "supports_filesystem_clone", lambda *a, **kw: False)
+        monkeypatch.setattr(
+            backups, "_try_clone_sqlite_snapshot", lambda *a, **kw: pytest.fail("non-clone volume tried clone")
+        )
+
+        with pytest.raises(space.InsufficientMigrationSpaceError) as exc_info:
+            migrations.run_migrations(db, revision="20261112_0088")
+        assert exc_info.value.startup_refusal["nothing_changed"] is True
+        assert protected_bytes(db) == before
