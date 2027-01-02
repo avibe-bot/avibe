@@ -39,6 +39,12 @@ fn main() {
     probe::run();
 }
 
+/// The macro may stand only once in a program: it embeds `Info.plist`.
+#[cfg(target_os = "macos")]
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg(any(target_os = "macos", test))]
 #[path = "support/main_thread_diag.rs"]
 mod main_thread_diag;
@@ -304,7 +310,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         let (report_tx, report_rx) = mpsc::channel();
         std::thread::spawn(move || serve(listener, port, report_tx));
 
-        let mut app = tauri::Builder::default().build(tauri::generate_context!()).unwrap();
+        let mut app = tauri::Builder::default().build(crate::context()).unwrap();
         if !focus {
             // The event loop activates the app at launch unless it cannot be.
             app.set_activation_policy(tauri::ActivationPolicy::Prohibited);

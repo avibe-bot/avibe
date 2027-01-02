@@ -222,7 +222,7 @@ pub fn run(name: &str) {
     let noted = asked.clone();
     std::thread::spawn(move || elsewhere(proxy, noted));
 
-    let app = tauri::Builder::default().build(tauri::generate_context!()).unwrap();
+    let app = tauri::Builder::default().build(crate::context()).unwrap();
     let mut once = Some(reports);
     app.run(move |app, event| {
         if let tauri::RunEvent::ExitRequested { api, code: None, .. } = &event {
