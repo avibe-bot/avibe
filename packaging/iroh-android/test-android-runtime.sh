@@ -422,13 +422,14 @@ assert_owned_emulator() {
     tail -n 80 "$WORK_ROOT/emulator.log" >&2 || true
     exit 1
   }
-  local reported_avd
-  reported_avd=$("${adb_cmd[@]}" emu avd name 2>/dev/null | tr -d '\r' | sed -n '1p')
+  local reported_avd qemu_prop
+  reported_avd=$( ("${adb_cmd[@]}" emu avd name 2>/dev/null || true) | tr -d '\r' | sed -n '1p')
   [[ "$reported_avd" = "$AVD_NAME" ]] || {
     echo "serial $ANDROID_SERIAL reports AVD '$reported_avd', expected owned '$AVD_NAME'" >&2
     exit 1
   }
-  [[ "$("${adb_cmd[@]}" shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r')" = "1" ]] || {
+  qemu_prop=$( ("${adb_cmd[@]}" shell getprop ro.kernel.qemu 2>/dev/null || true) | tr -d '\r')
+  [[ "$qemu_prop" = "1" ]] || {
     echo "serial $ANDROID_SERIAL is not a QEMU emulator" >&2
     exit 1
   }
@@ -442,9 +443,10 @@ for _ in $(seq 1 150); do
     tail -n 80 "$WORK_ROOT/emulator.log" >&2 || true
     exit 1
   }
-  reported_avd=$("${adb_cmd[@]}" emu avd name 2>/dev/null | tr -d '\r' | sed -n '1p')
+  reported_avd=$( ("${adb_cmd[@]}" emu avd name 2>/dev/null || true) | tr -d '\r' | sed -n '1p')
   if [[ "$reported_avd" = "$AVD_NAME" ]]; then
-    if [[ "$("${adb_cmd[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]]; then
+    boot_prop=$( ("${adb_cmd[@]}" shell getprop sys.boot_completed 2>/dev/null || true) | tr -d '\r')
+    if [[ "$boot_prop" = "1" ]]; then
       booted=1
       break
     fi
@@ -492,7 +494,7 @@ run_capture() {
   # Launch tcpdump and capture its exact remote PID. Verify it stays alive and
   # writes the pcap global header (>= 24 bytes) before issuing start marker.
   local remote_pid
-  remote_pid=$("${adb_cmd[@]}" shell "rm -f '$remote_pcap' '$remote_err'; tcpdump -i any -n -w '$remote_pcap' </dev/null >/dev/null 2>'$remote_err' & echo \$!" | tr -d '\r\n')
+  remote_pid=$("${adb_cmd[@]}" shell "rm -f '$remote_pcap' '$remote_err'; tcpdump -U -i any -n -w '$remote_pcap' </dev/null >/dev/null 2>'$remote_err' & echo \$!" | tr -d '\r\n')
   [[ "$remote_pid" =~ ^[0-9]+$ ]] || { echo "failed to capture remote tcpdump PID for $label: '$remote_pid'" >&2; exit 1; }
 
   local tcpdump_ready=0
