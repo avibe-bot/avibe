@@ -18,7 +18,8 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import device_activity_events, remote_device_sessions, remote_known_devices
 from tests.test_device_guard import ORIGIN, his, install, is_in, put_guard, sign_in  # noqa: F401 - fixtures
 from tests.test_known_devices import new_browser, rows
-from vibe import direct_lifecycle, remote_access, ui_compat, ui_server
+from vibe import direct_lifecycle, direct_rendezvous, remote_access, ui_compat, ui_server
+from vibe.direct_ingress import transport_key
 from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
 
 ROAD, OTHER = "a1" * 32, "b2" * 32
@@ -108,10 +109,11 @@ def test_one_entry_says_both_the_standing_and_the_road(install, monkeypatch, his
     ("192.0.2.5", None), (7, None),
 ])
 def test_the_road_is_the_ingress_label_of_the_stream_and_only_a_key(label, road):
-    assert ui_server._road({"peer": label}) == road
+    assert transport_key({"peer": label}) == road
+    assert (road is not None) == direct_rendezvous.is_endpoint_id(label)  # One form, written in two modules.
     socket = type("Socket", (), {"scope": {ui_server.DIRECT_INGRESS_SCOPE_KEY: {"peer": label}}})()
     assert ui_server._websocket_road(socket) == road
-    assert ui_server._road(None) is None and ui_server._road({}) is None
+    assert transport_key(None) is None and transport_key({}) is None and transport_key("peer") is None
     assert ui_server._websocket_road(type("Socket", (), {"scope": {}})()) is None
 
 

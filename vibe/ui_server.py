@@ -103,7 +103,7 @@ from modules.agents.catalog import (
     display_name_for_backend,
 )
 from vibe import direct_path_use, switch_proof, ui_liveness
-from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY, transport_key
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
@@ -1157,20 +1157,13 @@ def _is_direct_ingress_request() -> bool:
     return getattr(request, "direct_ingress", None) is not None
 
 
-def _road(ingress: Any) -> str | None:
-    """The transport key a request or socket came by: the ingress's own label for the stream, None by any other way."""
-    from vibe.direct_rendezvous import is_endpoint_id
-
-    peer = (ingress or {}).get("peer")
-    return peer if is_endpoint_id(peer) else None
-
-
 def _request_road() -> str | None:
-    return _road(getattr(request, "direct_ingress", None))
+    """The transport key this request came by: the ingress's own label for its stream, None by any other way."""
+    return transport_key(getattr(request, "direct_ingress", None))
 
 
 def _websocket_road(websocket: Any) -> str | None:
-    return _road((getattr(websocket, "scope", None) or {}).get(DIRECT_INGRESS_SCOPE_KEY))
+    return transport_key((getattr(websocket, "scope", None) or {}).get(DIRECT_INGRESS_SCOPE_KEY))
 
 
 def _is_loopback_origin_proxy_request() -> bool:
