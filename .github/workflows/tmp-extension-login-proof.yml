@@ -1,0 +1,33 @@
+name: TEMPORARY extension login proof
+on:
+  pull_request:
+    paths: ['browser-extension/tmp-login/**', '.github/workflows/tmp-extension-login-proof.yml']
+permissions:
+  contents: read
+jobs:
+  first-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: As a system service of its own user, and behind a fence
+        run: |
+          sudo apt-get -yqq --no-install-recommends install xvfb xauth nftables unzip libgbm1 libnss3 >/dev/null 2>&1
+          sudo mkdir -p /w/chromium /w/playwright /w/extension; cd /w; sudo chmod 755 /w
+          sudo curl -fSs --max-time 120 -o chromium.zip https://storage.googleapis.com/chrome-for-testing-public/156.0.8078.4/linux64/chrome-linux64.zip
+          sudo bash -c 'umask 077; cd /w; unzip -q chromium.zip -d chromium; rm chromium.zip; curl -fSs -o p.tgz https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.1.tgz; tar -xzf p.tgz --strip-components=1 -C playwright; rm p.tgz'
+          printf '%s' '{"manifest_version":3,"name":"first","version":"1","permissions":["activeTab","scripting","tabs"],"action":{"default_popup":"popup.html"},"background":{"service_worker":"worker.js"}}' | sudo tee extension/manifest.json >/dev/null
+          echo '<!doctype html><p>Synthetic window</p>' | sudo tee extension/popup.html >/dev/null; echo 'chrome.runtime.onInstalled.addListener(()=>{});' | sudo tee extension/worker.js >/dev/null
+          sudo cp "$GITHUB_WORKSPACE/browser-extension/tmp-login/first-run.mjs" /w/first-run.mjs; sudo chmod 644 /w/first-run.mjs
+          sudo chmod -R a+rX /w/chromium /w/playwright /w/extension
+          sudo install -o root -g root -m 4755 chromium/chrome-linux64/chrome_sandbox chromium/chrome-linux64/chrome-sandbox
+          sudo groupadd -g 1101 b; sudo useradd -u 1101 -g 1101 -d /run/w -s /usr/sbin/nologin -M b; sudo install -d -m 700 -o 1101 -g 1101 /run/w
+          node=$(readlink -f "$(command -v node)"); sudo install -m 755 "$node" /usr/local/bin/node-first; sudo cp "$GITHUB_WORKSPACE"/browser-extension/tmp-login/{stay.mjs,live.py} /w/; sudo chmod 644 /w/stay.mjs /w/live.py
+          sudo systemd-run --quiet --unit=first-browser --uid=1101 --gid=1101 --property=LimitCORE=0 --property=TimeoutStopSec=3 --property=RuntimeMaxSec=70s \
+            --property=StandardOutput=append:/run/first.log --property=StandardError=append:/run/first.log --setenv=HOME=/run/w --setenv=XDG_RUNTIME_DIR=/run/w --setenv=LANG=C.UTF-8 --setenv=LC_ALL=C.UTF-8 \
+            /usr/bin/xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/local/bin/node-first /w/stay.mjs
+          for _ in $(seq 1 25); do sudo test -f /run/w/ready && break; sleep 1; done
+          sudo python3 -I -B /w/live.py; sudo cat /run/first.log | head -20
