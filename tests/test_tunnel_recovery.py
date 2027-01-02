@@ -984,6 +984,29 @@ def test_ra_tq_043_no_age_out_or_third_process_on_uncertain_exit(monkeypatch, tm
     assert not remote_access.stop(config)['ok'] and alive == {active, loser} and not stopped
 
 
+@pytest.mark.parametrize('road', ['latency', 'tail_latency', 'worker', 'rollback'])
+def test_ra_tq_043_damaged_owner_blocks_another_speed_leg(monkeypatch, tmp_path, road):
+    """An idle winner does not prove the untracked losing replica has exited."""
+    config, active, loser, alive, stopped = _holding_speed_drain(monkeypatch, tmp_path)
+    state = remote_access._read_state()
+    state['draining'] = None
+    pending = dict(speed_trial=True, active_pid=active, previous_protocol='http2')
+    if road == 'rollback':
+        state['pending_tail_rollback'] = pending
+    runtime.write_json(remote_access._state_path(), state)
+    marker = remote_access._speed_owner_path()
+    marker.write_bytes(b'{')
+    monkeypatch.setattr(remote_access, '_spawn_connector', lambda *a, **kw: pytest.fail('third connector'))
+    monkeypatch.setattr(remote_access.threading.Thread, 'start', lambda thread: pytest.fail('reserved speed trial'))
+    if road == 'worker':
+        remote_access._run_route_optimization(config, 'latency', _quality(250))
+    elif road == 'rollback':
+        assert not remote_access._start_rollback_replacement(pending)
+    else:
+        assert not remote_access.optimize_route(config, trigger=road, automatic_snapshot=_quality(250))['ok']
+    assert marker.read_bytes() == b'{' and alive == {active, loser} and not stopped
+
+
 def test_ra_tq_043_cleanup_busy_retries_rejected_candidate(monkeypatch, tmp_path):
     _, _, pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(240))
     candidate = {'pid': pid, 'metrics_url': 'http://127.0.0.1:29002', 'started_at': time.time()}
@@ -1152,6 +1175,8 @@ def test_ra_tq_043_damaged_drain_needs_program_and_home(monkeypatch, tmp_path, e
             return [self.exe(), 'tunnel', 'run']
 
         def environ(self):
+            if self.pid == 999:
+                return {PROCESS_HOME_ENV: str(foreign / 'deleted')}
             assert self.pid == loser
             if case == 'denied':
                 raise psutil.AccessDenied(self.pid)
@@ -1163,7 +1188,8 @@ def test_ra_tq_043_damaged_drain_needs_program_and_home(monkeypatch, tmp_path, e
     def listed():
         if case == 'no-list':
             raise PermissionError
-        return list(alive)
+        # A vanished foreign home must not hide the live replica after it.
+        return [999, *alive] if case == 'our' else list(alive)
 
     def stop(pid, **kw):
         if pid == loser:

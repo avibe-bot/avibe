@@ -1337,8 +1337,11 @@ def _retire_damaged_speed_owner(config: V2Config | None) -> bool:
                 if not _is_cloudflared_executable(exe) or process.cmdline()[1:2] != ['tunnel']:
                     continue
                 stamp = process.environ().get(PROCESS_HOME_ENV)
-                if not stamp or not os.path.isabs(stamp) or not os.path.samefile(stamp, home):
-                    continue
+                try:
+                    if not stamp or not os.path.isabs(stamp) or not os.path.samefile(stamp, home):
+                        continue
+                except FileNotFoundError:
+                    continue  # A vanished foreign home cannot hide the next connector.
                 if process.is_running() and not runtime.stop_pid(pid, timeout=8, process=process):
                     return False
                 if process.is_running() and process.status() not in local_origin._EXITED:
@@ -4255,7 +4258,7 @@ def optimize_route(
         else:
             _preempt_speed()
         with _connector_lifecycle(timeout=0):
-            if active != _state_connector('active') or (speed and not _fresh_zero(sample, active)):
+            if active != _state_connector('active') or (speed and not _can_start_speed_leg(sample, active)):
                 return _optimization_refused(current, 'route_optimization_auto_wait', now)
             thread = threading.Thread(
                 target=_run_route_optimization,
@@ -4391,6 +4394,12 @@ def _idle_speed_sample(record: dict | None):
 
 def _fresh_zero(sample, record):
     return sample is not None and sample[0] == record and _speed_clock() < sample[2]
+
+
+def _can_start_speed_leg(sample, active):
+    # Under L, at reservation and before each spawn. Even if the aggregate
+    # lost its slot, a damaged independent record may still name a live peer.
+    return _speed_owner() != {} and _fresh_zero(sample, active)
 
 
 def _drain_speed(record: dict) -> bool:
@@ -4736,7 +4745,7 @@ def _run_tail_protocol_recovery(
                     )
                 ):
                     raise RuntimeError("route_optimization_cancelled")
-                if not manual and not _fresh_zero(sample, active):
+                if not manual and not _can_start_speed_leg(sample, active):
                     raise RuntimeError('connector_in_use')
                 candidate_pid, metrics_url = _start_candidate_connector(
                     live_config,
@@ -4980,7 +4989,7 @@ def _run_route_optimization(
                 # within the candidate readiness window.
                 route_down = tunnel_quality.route_unavailable(previous)
                 requested_protocol = "http2" if route_down and previous_protocol == "quic" else "auto"
-            if speed and not _fresh_zero(sample, active):
+            if speed and not _can_start_speed_leg(sample, active):
                 raise RuntimeError('connector_in_use')
             candidate_pid, metrics_url = _start_candidate_connector(
                 loaded,
@@ -5563,7 +5572,7 @@ def _start_rollback_replacement(pending: dict[str, Any]) -> bool:
                 or _RECOVERY_CANCEL_EVENT.is_set()
             ):
                 return False
-            if pending.get('speed_trial') and not _fresh_zero(sample, active):
+            if pending.get('speed_trial') and not _can_start_speed_leg(sample, active):
                 return False
             candidate_pid, metrics_url = _start_candidate_connector(
                 loaded,
