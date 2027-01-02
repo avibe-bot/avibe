@@ -1,0 +1,206 @@
+package bot.avibe.android.push
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.UUID
+
+internal class TestStore : PushStore {
+    private var state = JSONObject()
+    override fun <T> change(block: (JSONObject) -> T): T {
+        val snapshot = JSONObject(state.toString())
+        return block(snapshot).also { state = JSONObject(snapshot.toString()) }
+    }
+    override fun <T> serialized(block: () -> T) = block()
+}
+
+/** The relay owns the generation fence, including a delayed PATCH with a higher provider generation. */
+private class FakeRelay : PushRelay, PushBinding, PushToken {
+    var generation = 0L
+    var revoked = false
+    var provider: JSONObject? = null
+    var unavailable = false
+    var calls = mutableListOf<String>()
+    var token = "a".repeat(40)
+    val active = mutableSetOf<String>()
+    var afterSend: (String) -> Unit = {}
+    private lateinit var id: String
+    private lateinit var credential: String
+    override fun current() = token.also { calls.add("token") }
+    override fun delete() { calls.add("deleteToken"); token = UUID.randomUUID().toString() }
+
+    override fun bind(id: String, authorization: String, generation: Long): RelayResponse {
+        calls.add("bind")
+        assertEquals(4, UUID.fromString(id).version())
+        assertTrue(authorization.startsWith("AvibeInstallation $id."))
+        assertEquals(32, decodeBase64Url(authorization.substringAfter('.')).size)
+        if (this.generation == 0L) {
+            this.id = id
+            credential = authorization
+        }
+        assertEquals(credential, authorization)
+        if (generation > this.generation) {
+            this.generation = generation
+            revoked = false
+            active.clear()
+        }
+        return ok().put("bind_generation", generation).put("provider", provider ?: JSONObject.NULL)
+            .put("active_registration_ids", JSONArray(active)).response()
+    }
+
+    private fun ok() = JSONObject().put("ok", true).put("installation_id", id)
+    private fun JSONObject.response() = RelayResponse(200, this)
+    private fun error(code: Int, reason: String) = RelayResponse(code, JSONObject().put("error", JSONObject().put("code", reason)))
+
+    override fun send(method: String, path: String, authorization: String, body: JSONObject?): RelayResponse {
+        assertEquals(credential, authorization)
+        calls.add(method)
+        val kid = path.substringAfterLast('/')
+        val response = when (method) {
+            "PATCH" -> {
+                assertEquals("/installations/$id/provider", path)
+                if (revoked) return error(409, "stale_generation")
+                if (unavailable) return error(503, "relay_unavailable")
+                val patch = body!!
+                assertEquals("production", patch.getString("environment"))
+                assertEquals("bot.avibe.android", patch.getString("topic"))
+                ok().put("provider_generation", patch.getLong("provider_generation"))
+                    .put("topic", TOPIC).put("environment", "production").put("invalid", false)
+                    .put("device_token_sha256", patch.getString("device_token").toByteArray().digest())
+                    .also { provider = it }.response()
+            }
+            "PUT" -> {
+                if (revoked || body!!.getLong("bind_generation") != generation) return error(409, "stale_generation")
+                assertTrue(registrationId.matches(kid))
+                val replaces = body.getJSONArray("replaces_registration_ids")
+                for (i in 0 until replaces.length()) active.remove(replaces.getString(i))
+                active.add(kid)
+                ok().put("registration_id", kid).put("endpoint", "$RELAY/$kid").put("bind_generation", generation)
+                    .put("vapid_key_sha256", body.getString("vapid_key_sha256")).response()
+            }
+            "POST" -> {
+                assertEquals("/installations/$id/revoke", path)
+                assertEquals(generation, body!!.getLong("through_bind_generation"))
+                revoked = true
+                active.clear()
+                provider = null
+                ok().put("through_bind_generation", generation).put("revoked", true).response()
+            }
+            "DELETE" -> {
+                active.remove(kid)
+                ok().put("registration_id", kid).put("revoked", true).response()
+            }
+            else -> error("unexpected method")
+        }
+        afterSend(method)
+        return response
+    }
+
+    fun late(method: String): RelayResponse = send(method, if (method == "PATCH") "/installations/$id/provider" else "/registrations/${randomId()}",
+        credential, JSONObject().put("provider_generation", Long.MAX_VALUE).put("bind_generation", generation))
+}
+
+class PushCoordinatorTest {
+    private val relay = FakeRelay()
+    private val store = TestStore()
+    private val coordinator = PushCoordinator(store, relay, relay)
+    private val scope = PushScope("alice", "one", "https://one.example")
+    private val vapid = ReceiverKey.generate().publicKey.base64Url()
+    private fun subscribe(target: PushScope = scope, key: String = vapid) =
+        coordinator.subscribe(target, key, false, relay).getString("endpoint")
+
+    @Test fun noConsentMeansNoTokenOrNetworkEvenOnAutomaticRegistration() {
+        assertEquals("denied", coordinator.status(scope, vapid).getString("permission"))
+        assertTrue(runCatching { subscribe() }.isFailure)
+        coordinator.refreshToken()
+        coordinator.cleanup()
+        assertTrue(relay.calls.isEmpty())
+    }
+
+    @Test fun onlyTheConfirmedInstanceOwnsDisplayAndDeletingOneLeavesTheOthers() {
+        coordinator.consent(scope.account)
+        val endpoint = subscribe()
+        assertFalse(coordinator.ownsDisplay(scope))
+        coordinator.confirm(scope, endpoint)
+        assertTrue(coordinator.ownsDisplay(scope))
+        assertFalse(coordinator.ownsDisplay(scope.copy(account = "bob")))
+        assertFalse(coordinator.ownsDisplay(scope.copy(origin = "https://other.example")))
+        val other = scope.copy(instance = "two")
+        coordinator.confirm(other, subscribe(other, ReceiverKey.generate().publicKey.base64Url()))
+        coordinator.unsubscribe(scope)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertTrue(coordinator.ownsDisplay(other))
+        assertNotNull(relay.provider)
+        assertEquals(1, relay.active.size)
+        assertEquals(1, relay.calls.count { it == "PATCH" })
+    }
+
+    @Test fun disablingNotificationsFencesLateWritesAndReopeningResendsToken() = retireAndReopen(null, scope)
+    @Test fun logoutFencesLateWritesAndReopeningResendsToken() = retireAndReopen(scope.account, scope)
+    @Test fun switchingAccountsFencesLateWritesAndReopeningResendsToken() = retireAndReopen(scope.account, scope.copy(account = "bob"))
+
+    private fun retireAndReopen(account: String?, next: PushScope) {
+        coordinator.consent(scope.account)
+        val endpoint = subscribe()
+        coordinator.confirm(scope, endpoint)
+        coordinator.retire(account)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertTrue(runCatching { subscribe() }.isFailure)
+        store.change { assertFalse(it.has("records")); assertFalse(it.has("token")) }
+        val restarted = PushCoordinator(store, relay, relay)
+        restarted.cleanup()
+        assertTrue(relay.active.isEmpty())
+        assertNull(relay.provider)
+        assertTrue("deleteToken" in relay.calls)
+        for (method in listOf("PATCH", "PUT")) {
+            val response = relay.late(method)
+            assertEquals(409, response.status)
+            assertEquals("stale_generation", response.error)
+        }
+        relay.calls.clear()
+        restarted.consent(next.account)
+        val fresh = restarted.subscribe(next, vapid, false, relay)
+        assertNotEquals(endpoint, fresh.getString("endpoint"))
+        assertEquals(2L, relay.generation)
+        assertEquals(listOf("bind", "token", "PATCH", "PUT"), relay.calls)
+        assertEquals(2L, relay.provider!!.getLong("provider_generation"))
+    }
+
+    @Test fun staleResponsesCannotRestoreAnOptedOutAccount() {
+        for (delayed in listOf("PATCH", "PUT")) {
+            coordinator.consent(scope.account)
+            relay.afterSend = { if (it == delayed) coordinator.retire() }
+            assertTrue(runCatching { subscribe() }.isFailure)
+            assertFalse(coordinator.ownsDisplay(scope))
+            coordinator.cleanup()
+            assertNull(relay.provider)
+            assertTrue(relay.active.isEmpty())
+        }
+    }
+
+    @Test fun providerRotationAndInvalidationAdvanceGenerationWithoutChangingEndpoint() {
+        coordinator.consent(scope.account)
+        val endpoint = subscribe()
+        coordinator.confirm(scope, endpoint)
+        relay.token = "b".repeat(40)
+        coordinator.refreshToken()
+        assertEquals(2L, relay.provider!!.getLong("provider_generation"))
+        relay.provider!!.put("invalid", true)
+        coordinator.recheck(scope.account, relay)
+        assertEquals(endpoint, coordinator.status(scope, vapid).getString("endpoint"))
+        assertEquals(3L, relay.provider!!.getLong("provider_generation"))
+        assertTrue("deleteToken" in relay.calls)
+    }
+
+    @Test fun unavailableRelayFallsBackAndRetriesTheSameGenerationOnNextStart() {
+        coordinator.consent(scope.account)
+        relay.unavailable = true
+        assertTrue(runCatching { subscribe() }.isFailure)
+        assertFalse(coordinator.ownsDisplay(scope))
+        assertTrue(relay.active.isEmpty())
+        relay.unavailable = false
+        PushCoordinator(store, relay, relay).subscribe(scope, vapid, false, relay)
+        assertEquals(1L, relay.provider!!.getLong("provider_generation"))
+    }
+}

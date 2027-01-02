@@ -26,6 +26,7 @@ const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; S
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
 const compatibilityChat = process.argv.includes('--compat-chat');
 const compatibilityVoice = process.argv.includes('--compat-voice');
+const push = process.argv.includes('--push') ? await import('./push/relay.mjs') : null;
 const localNotifications = process.argv.includes('--local-notifications');
 const compatibilityVisual = process.argv.includes('--compat-visual');
 const changeRouteDuringLoad = process.argv.includes('--route-during-load');
@@ -62,6 +63,11 @@ const server = createServer(async (req, res) => {
   }
   const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
+  if (push && (path.startsWith('/api/push/apns/') || path === '/__fixture/push')) {
+    if (req.method === 'PUT' || req.method === 'PATCH') body = await readJson(req);
+    const result = push.relay(req, path, body, verified(req, session));
+    return finish(result.ok === false ? 409 : 200, result);
+  }
   if (req.method === 'GET' && path === '/__fixture/observations') {
     if (compatibilityChat) return finish(200, { ...observations, ...compatibilityObservations });
     if (failAfterCallback) return finish(200, observations);
@@ -196,6 +202,9 @@ if (process.argv.includes('--workbench')) {
       res.end(JSON.stringify(value));
     };
     const session = sessions.get(sessionKeyFor(req));
+    if (push && path.startsWith('/api/web-push/') && verified(req, session)) {
+      return json(push.instance(req, path, req.method === 'GET' ? {} : await readJson(req)));
+    }
     if (generatedDownloads && verified(req, session) && req.method === 'GET') {
       if (path === '/api/models/runtime/status') return json({ runtime: {
         contract_version: 23, enabled: true,

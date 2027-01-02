@@ -6,7 +6,7 @@ import { WebPushReconciler } from './WebPushReconciler';
 
 const { api, native, activity, reconcile } = vi.hoisted(() => ({
   api: {},
-  native: { hasNativeCapability: vi.fn() },
+  native: { hasNativeCapability: vi.fn(), isAndroidCompatibility: vi.fn(), watchNativeCompatibilityReady: vi.fn() },
   activity: { onPageReactivated: vi.fn(), readPageActivity: vi.fn() },
   reconcile: { reconcileWebPush: vi.fn(), restoreWebPushAfterBinding: vi.fn() },
 }));
@@ -37,6 +37,7 @@ beforeEach(() => {
   state.canReadInstance = true;
   state.loaded = true;
   state.enabled = true;
+  native.isAndroidCompatibility.mockReturnValue(false);
   native.hasNativeCapability.mockReturnValue(true);
   activity.onPageReactivated.mockReturnValue(() => undefined);
   activity.readPageActivity.mockReturnValue(true);
@@ -52,6 +53,17 @@ afterEach(() => {
 });
 
 describe('WebPushReconciler', () => {
+  it('reconciles when the compatibility bridge arrives after mount', async () => {
+    let ready: (() => void) | undefined;
+    native.isAndroidCompatibility.mockReturnValue(true);
+    native.hasNativeCapability.mockReturnValue(false);
+    native.watchNativeCompatibilityReady.mockImplementation((probe) => { ready = probe; });
+    render(<WebPushReconciler />);
+    native.hasNativeCapability.mockReturnValue(true);
+    ready?.();
+    await waitFor(() => expect(reconcile.reconcileWebPush).toHaveBeenCalledWith(api));
+  });
+
   it('reconciles on instance load and every page reactivation', async () => {
     let reactivate: (() => void) | undefined;
     activity.onPageReactivated.mockImplementation((callback: () => void) => {

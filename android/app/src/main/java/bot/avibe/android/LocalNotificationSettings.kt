@@ -11,12 +11,16 @@ internal enum class LocalNotificationPermission(val wireValue: String) {
 internal data class LocalNotificationStatus(
     val enabled: Boolean,
     val permission: LocalNotificationPermission,
+    val googleServices: Boolean? = null,
+    val pushOptInRequired: Boolean = false,
 ) {
     val state: String get() = if (enabled && permission == LocalNotificationPermission.GRANTED) "on" else "off"
 
     fun toJson(): JSONObject = JSONObject()
         .put("state", state)
         .put("permission", permission.wireValue)
+        .put("googleServices", googleServices)
+        .put("pushOptInRequired", pushOptInRequired)
 }
 
 internal data class LocalNotificationTestResult(

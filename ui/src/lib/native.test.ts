@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Blob as NodeBlob, Buffer } from 'node:buffer';
 
 import {
+  ANDROID_COMPAT_BRIDGE_READY,
+  confirmAndroidPush,
   disableNativeLocalNotifications,
   enableNativeLocalNotifications,
   hasAndroidLocalNotifications,
@@ -481,6 +483,31 @@ describe('native shell bridge', () => {
         { vapidPublicKey: 'AQIDBA', forceResubscribe: true },
       ],
     ]);
+  });
+
+  it('waits for an Android compatibility bridge before acknowledging a valid tap', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const handler = vi.fn();
+    const stop = onNativePushOpened(handler);
+    const call = vi.fn(async () => ({}));
+    const off = vi.fn();
+    const on = vi.fn((_event: string, receive: (payload: unknown) => void) => {
+      receive({ id: 'bad', url: '//another.example/chat/1' });
+      receive({ id: 'tap', url: '/chat/ses_1' });
+      return off;
+    });
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { push: 1 }, call, on },
+    });
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    await confirmAndroidPush('endpoint');
+    expect(handler).toHaveBeenCalledExactlyOnceWith('/chat/ses_1');
+    expect(call.mock.calls).toEqual([
+      ['push.openedAck', { id: 'tap' }], ['push.openedReady', {}], ['push.confirm', { endpoint: 'endpoint' }],
+    ]);
+    stop();
+    expect(off).toHaveBeenCalledOnce();
   });
 
   it('normalizes same-origin native notification paths and rejects foreign origins', () => {

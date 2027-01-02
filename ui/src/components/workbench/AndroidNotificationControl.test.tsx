@@ -5,13 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AndroidNotificationControl } from './AndroidNotificationControl';
 
-const { native, page, toast } = vi.hoisted(() => ({
+const { native, page, toast, push, api } = vi.hoisted(() => ({
+  api: {},
+  push: { enableWebPush: vi.fn(), disableWebPush: vi.fn() },
   page: { reactivate: new Set<() => void>() },
   toast: { showToast: vi.fn() },
   native: {
     areAndroidNotificationSettingsPending: vi.fn(),
     disableNativeLocalNotifications: vi.fn(),
     enableNativeLocalNotifications: vi.fn(),
+    hasNativeCapability: vi.fn(),
     hasAndroidNotificationSettings: vi.fn(),
     nativeLocalNotificationStatus: vi.fn(),
     testNativeLocalNotifications: vi.fn(),
@@ -20,6 +23,8 @@ const { native, page, toast } = vi.hoisted(() => ({
 }));
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('@/context/ApiContext', () => ({ useApi: () => api }));
+vi.mock('@/lib/webPush', () => push);
 vi.mock('@/lib/native', () => native);
 vi.mock('@/context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('@/lib/pageActivity', () => ({
@@ -31,6 +36,7 @@ vi.mock('@/lib/pageActivity', () => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
+  native.hasNativeCapability.mockReturnValue(true);
   native.hasAndroidNotificationSettings.mockReturnValue(true);
   native.areAndroidNotificationSettingsPending.mockReturnValue(false);
   native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'off', permission: 'notDetermined' });
@@ -51,6 +57,7 @@ describe('Android notification controls', () => {
     fireEvent.click(await screen.findByText('workbench.inbox.notifications.enable'));
     await screen.findByText('workbench.inbox.notifications.enabled');
     expect(native.enableNativeLocalNotifications).toHaveBeenCalledOnce();
+    await waitFor(() => expect(push.enableWebPush).toHaveBeenCalledWith(api));
 
     fireEvent.click(screen.getByText('workbench.inbox.notifications.test'));
     await waitFor(() => expect(native.testNativeLocalNotifications).toHaveBeenCalledWith());
@@ -62,6 +69,26 @@ describe('Android notification controls', () => {
     fireEvent.click(screen.getByText('workbench.inbox.notifications.disable'));
     await screen.findByText('workbench.inbox.notifications.enable');
     expect(native.disableNativeLocalNotifications).toHaveBeenCalledOnce();
+    await waitFor(() => expect(push.disableWebPush).toHaveBeenCalledWith(api));
+  });
+
+  it('offers explicit consent on an upgrade with already granted local permission', async () => {
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'on', permission: 'granted', pushOptInRequired: true });
+    render(<AndroidNotificationControl />);
+    const enable = await screen.findByText('workbench.inbox.notifications.enable');
+    expect(push.enableWebPush).not.toHaveBeenCalled();
+    fireEvent.click(enable);
+    await waitFor(() => expect(push.enableWebPush).toHaveBeenCalledWith(api));
+  });
+
+  it('explains the local-only limit on a phone without Google services', async () => {
+    native.hasNativeCapability.mockReturnValue(false);
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'off', permission: 'granted', googleServices: false });
+    render(<AndroidNotificationControl />);
+    await screen.findByText('workbench.inbox.notifications.noGoogle');
+    fireEvent.click(screen.getByText('workbench.inbox.notifications.enable'));
+    await screen.findByText('workbench.inbox.notifications.enabled');
+    expect(push.enableWebPush).not.toHaveBeenCalled();
   });
 
   it('stays off when Android denies the permission request', async () => {
@@ -73,6 +100,7 @@ describe('Android notification controls', () => {
     await waitFor(() => expect(native.enableNativeLocalNotifications).toHaveBeenCalledOnce());
     expect(screen.getByText('workbench.inbox.notifications.enable')).toBeTruthy();
     expect(screen.queryByText('workbench.inbox.notifications.enabled')).toBeNull();
+    expect(push.enableWebPush).not.toHaveBeenCalled();
   });
 
   it('waits for the compatibility bridge and never renders the browser fallback', async () => {

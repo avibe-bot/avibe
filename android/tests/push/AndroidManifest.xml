@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application android:name=".push.ProbeApplication" android:networkSecurityConfig="@xml/fixture_network_security" tools:replace="android:name">
+        <receiver android:name=".push.ProbeReceiver" android:exported="true" />
+    </application>
+</manifest>

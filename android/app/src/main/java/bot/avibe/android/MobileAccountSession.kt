@@ -1,6 +1,10 @@
 package bot.avibe.android
 
 import android.content.Context
+import bot.avibe.android.push.push
+import bot.avibe.android.push.PushBinding
+import bot.avibe.android.push.PushScope
+import bot.avibe.android.push.PushTap
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +28,7 @@ internal data class InstanceSelection(
 
 /** Account operations share a queue across Activity recreation. Only a fresh discovery can open an instance. */
 internal class MobileAccountSession(context: Context, private val isolatedProcess: Boolean) {
+    private val push = context.push
     private val preferences = if (isolatedProcess) CompatibilityWebView.preferences(context)
         else context.getSharedPreferences("mobile_account", Context.MODE_PRIVATE)
     private val executor = Executors.newSingleThreadExecutor()
@@ -58,15 +63,52 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
 
     private fun profile(): Profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
 
+    fun recheckPush(account: String) {
+        val submittedProfile = profileName
+        executor.execute {
+            runCatching {
+                check(profileName == submittedProfile && confirmsAccount(account))
+                push.coordinator.recheck(account, PushBinding(transport()::bindPush))
+            }
+        }
+    }
+
+    fun subscribePush(scope: PushScope, vapid: String, force: Boolean, complete: (Result<JSONObject>) -> Unit) {
+        val submittedProfile = profileName
+        executor.execute {
+            val result = runCatching {
+                check(profileName == submittedProfile && confirmsAccount(scope.account))
+                val transport = transport()
+                push.coordinator.subscribe(scope, vapid, force, PushBinding(transport::bindPush))
+            }
+            main.post { complete(if (profileName == submittedProfile) result else Result.failure(AccountError("stale_session"))) }
+        }
+    }
+
+    private fun transport(): MobileAccountTransport {
+        val task = java.util.concurrent.FutureTask { if (isolatedProcess) CookieManager.getInstance() else profile().cookieManager }
+        main.post(task)
+        return MobileAccountTransport(task.get(5, java.util.concurrent.TimeUnit.SECONDS), BuildConfig.LOCAL_FIXTURE)
+    }
+
+    fun openPush(tap: PushTap, complete: (InstanceSelection?) -> Unit) {
+        val submittedProfile = profileName
+        executor.execute {
+            val selected = runCatching {
+                check(profileName == submittedProfile && confirmsAccount(tap.scope.account))
+                val row = selection(adopt(transport().discover()), tap.scope.instance)
+                row?.takeIf { it.accountId == tap.scope.account && it.origin.url == tap.scope.origin }
+            }.getOrNull()
+            main.post { complete(selected.takeIf { profileName == submittedProfile }) }
+        }
+    }
+
     fun submit(method: String, params: JSONObject, restore: Boolean, complete: (Result<Answer>) -> Unit) {
         val submittedProfile = profileName
         executor.execute {
             val answer = runCatching {
                 if (profileName != submittedProfile || (isolatedProcess && CompatibilityWebView.retired)) throw AccountError("stale_session")
-                val task = java.util.concurrent.FutureTask { if (isolatedProcess) CookieManager.getInstance() else profile().cookieManager }
-                main.post(task)
-                val transport = MobileAccountTransport(task.get(5, java.util.concurrent.TimeUnit.SECONDS), BuildConfig.LOCAL_FIXTURE)
-                perform(transport, method, params, restore)
+                perform(transport(), method, params, restore)
             }
             val completedProfile = profileName
             main.post {
@@ -138,6 +180,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             }
             "session.logout" -> {
                 attempt = null
+                push.retire(preferences.getString("account", null))
                 runCatching { transport.endSession() }
                 Answer(rotate())
             }
@@ -238,6 +281,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
             return rotate()
         }
         if (account != null) {
+            push.retireOtherAccount(account)
             preferences.edit().putString("account", account).apply()
             val remembered = preferences.getString(selectionKey(account), null)
             val rows = instances(discovered)
@@ -253,6 +297,7 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
         challengeEmail = null
         val old = profileName
         val next = if (isolatedProcess) CompatibilityWebView.newGeneration() else newProfileName()
+        push.retire(preferences.getString("account", null))
         commitAccountRotation(preferences, next)
         profileName = next
         if (isolatedProcess) CompatibilityWebView.retire() else {

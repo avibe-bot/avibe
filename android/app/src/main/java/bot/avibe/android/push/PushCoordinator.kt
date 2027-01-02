@@ -1,0 +1,268 @@
+package bot.avibe.android.push
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.KeyFactory
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.UUID
+
+internal interface PushToken {
+    fun start() {}
+    fun current(): String
+    fun delete()
+}
+
+internal fun interface PushBinding {
+    fun bind(id: String, authorization: String, generation: Long): RelayResponse
+}
+
+internal data class PushScope(val account: String, val instance: String, val origin: String)
+
+internal fun JSONObject.receiver() = ReceiverKey(
+    KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(decodeBase64Url(getString("private")))),
+    decodeBase64Url(getString("public")), decodeBase64Url(getString("auth")),
+)
+
+internal fun JSONObject.subscription() = JSONObject().put("endpoint", "$RELAY/${getString("kid")}")
+    .put("keys", JSONObject().put("p256dh", getString("public")).put("auth", getString("auth")))
+
+internal fun JSONObject.records() = getJSONObject("records")
+internal fun JSONObject.active() = optBoolean("ready") && optBoolean("confirmed")
+private fun JSONObject.record(scope: PushScope): JSONObject? = optJSONObject("records")?.optJSONObject(scope.instance)
+    ?.takeIf { optString("account") == scope.account && it.optString("origin") == scope.origin }
+private fun JSONObject.authorization() = "AvibeInstallation ${getString("id")}.${getString("secret")}"
+private fun JSONObject.installation() = "/installations/${getString("id")}"
+private fun JSONObject.generation() = getLong("generation")
+private fun JSONObject.requireCurrent(generation: Long) {
+    check(optLong("generation") == generation && has("account"))
+}
+
+/** Network calls are serialized separately from state. A local opt-out never waits for a response. */
+internal class PushCoordinator(
+    private val store: PushStore,
+    private val relay: PushRelay,
+    private val token: PushToken,
+) {
+    fun consent(account: String) = store.change { state ->
+        check(!state.has("account") || state.getString("account") == account)
+        if (!state.has("account")) {
+            if (!state.has("id")) state.put("id", UUID.randomUUID().toString()).put("secret", randomId())
+            state.put("generation", Math.addExact(state.optLong("generation"), 1L))
+                .put("account", account).put("records", JSONObject())
+        }
+    }
+
+    fun retire(account: String? = null) = store.change { state ->
+        if (state.has("account") && (account == null || state.getString("account") == account)) {
+            if (state.optBoolean("bindSent")) state.put("revoke", state.generation())
+            val endpoints = JSONObject()
+            val records = state.records()
+            for (instance in records.keys()) {
+                val record = records.getJSONObject(instance)
+                endpoints.put(instance, JSONObject().put("kid", record.getString("kid")).put("origin", record.getString("origin")))
+            }
+            endpoints.put("account", state.getString("account"))
+            state.put("retired", endpoints)
+            if (state.optBoolean("tokenRequested")) state.put("deleteToken", true)
+            for (key in listOf("account", "records", "token", "tokenRequested", "bindSent", "providerReady", "unavailable", "deletions", "seen", "taps")) {
+                state.remove(key)
+            }
+        }
+    }
+
+    fun enabled(account: String) = store.change { it.optString("account") == account }
+    fun ownsDisplay(scope: PushScope) = store.change { it.optBoolean("providerReady") && it.record(scope)?.active() == true }
+
+    fun status(scope: PushScope, vapid: String?): JSONObject = store.change { state ->
+        val enabled = state.optString("account") == scope.account
+        val record = state.record(scope)
+        val on = record != null && vapid != null && record.optString("hash") == vapidHash(vapid) &&
+            record.optBoolean("ready") && state.optBoolean("providerReady")
+        val result = if (on) record.subscription() else JSONObject()
+        result.put("state", if (on) "on" else if (enabled) "off" else "unavailable")
+            .put("permission", if (enabled) "granted" else "denied")
+            .put("revokeState", if (record == null) "absent" else "active")
+        val retired = state.optJSONObject("retired")?.takeIf { it.optString("account") == scope.account }
+            ?.optJSONObject(scope.instance)?.takeIf { it.optString("origin") == scope.origin }?.optString("kid").orEmpty()
+        if (!enabled && retired.isNotEmpty()) {
+            result.put("endpoint", "$RELAY/$retired").put("revokeState", "pending")
+        }
+        result
+    }
+
+    fun confirm(scope: PushScope, endpoint: String) = store.change { state ->
+        val record = checkNotNull(state.record(scope))
+        check(record.optBoolean("ready") && endpoint == "$RELAY/${record.getString("kid")}")
+        record.put("confirmed", true)
+    }
+
+    fun cleanup() = store.serialized { cleanupLocked() }
+
+    private fun cleanupLocked() {
+        val state = store.change { it }
+        val deletion = if (state.optBoolean("deleteToken")) runCatching {
+            token.delete()
+            store.change { it.remove("deleteToken") }
+        } else null
+        if (state.has("revoke")) {
+            val generation = state.getLong("revoke")
+            val response = relay.send("POST", "${state.installation()}/revoke", state.authorization(),
+                JSONObject().put("through_bind_generation", generation))
+            if (response.status != 404) {
+                val reply = response.success(200)
+                check(reply.getString("installation_id") == state.getString("id") &&
+                    reply.getLong("through_bind_generation") == generation && reply.opt("revoked") == true)
+            }
+            store.change { if (it.optLong("revoke") == generation) it.remove("revoke") }
+        }
+        deletion?.getOrThrow()
+        val pending = state.optJSONObject("deletions") ?: return
+        for (kid in pending.keys()) {
+            val response = relay.send("DELETE", "/registrations/$kid", state.authorization(), null)
+            if (response.status != 404 && response.status != 410) {
+                val reply = response.success(200)
+                check(reply.getString("registration_id") == kid && reply.opt("revoked") == true)
+            }
+            store.change { it.optJSONObject("deletions")?.remove(kid) }
+        }
+    }
+
+    fun unsubscribe(scope: PushScope) {
+        store.change { state ->
+            val record = state.record(scope)
+            if (record == null) {
+                state.optJSONObject("retired")?.takeIf { it.optString("account") == scope.account }?.remove(scope.instance)
+                return@change
+            }
+            val pending = state.optJSONObject("deletions") ?: JSONObject().also { state.put("deletions", it) }
+            pending.put(record.getString("kid"), true)
+            state.records().remove(scope.instance)
+            state.optJSONObject("retired")?.remove(scope.instance)
+        }
+        cleanup()
+    }
+
+    fun subscribe(scope: PushScope, vapid: String, force: Boolean, binding: PushBinding): JSONObject {
+        val hash = vapidHash(vapid)
+        val generation = store.change { check(it.optString("account") == scope.account); it.generation() }
+        return store.serialized {
+            cleanupLocked()
+            val reply = bind(generation, binding)
+            register(scope, generation, hash, force, reply.getJSONArray("active_registration_ids"))
+        }
+    }
+
+    /** A previously valid token may have been invalidated since the last foreground session. */
+    fun recheck(account: String, binding: PushBinding) = store.serialized {
+        val generation = store.change {
+            if (it.optString("account") == account && it.optBoolean("tokenRequested")) it.generation() else null
+        } ?: return@serialized
+        val reply = bind(generation, binding)
+        val active = reply.getJSONArray("active_registration_ids")
+        val ids = (0 until active.length()).map(active::getString)
+        store.change { state ->
+            state.requireCurrent(generation)
+            val records = state.records()
+            for (instance in records.keys()) {
+                val record = records.getJSONObject(instance)
+                if (record.getString("kid") !in ids && record.optBoolean("ready")) record.put("confirmed", false).put("ready", false)
+            }
+        }
+    }
+
+    private fun bind(generation: Long, binding: PushBinding): JSONObject {
+        val state = store.change { it.requireCurrent(generation); it.put("bindSent", true) }
+        val reply = binding.bind(state.getString("id"), state.authorization(), generation).success(200, 201)
+        check(reply.getString("installation_id") == state.getString("id") && reply.getLong("bind_generation") == generation)
+        val provider = if (reply.isNull("provider") && reply.has("provider")) null else reply.getJSONObject("provider")
+        val invalid = provider?.getBoolean("invalid") == true
+        store.change {
+            it.requireCurrent(generation)
+            it.put("tokenRequested", true)
+            if (invalid || provider == null) it.put("providerReady", false)
+        }
+        if (invalid) token.delete()
+        val current = token.current()
+        val matches = provider != null && !invalid && provider.getString("device_token_sha256") == current.toByteArray().digest() &&
+            provider.getString("topic") == TOPIC && provider.getString("environment") == "production" &&
+            provider.getLong("provider_generation") == state.optLong("providerGeneration") && state.optString("token") == current
+        if (!matches) patch(generation, current, invalid)
+        else store.change { it.requireCurrent(generation); it.put("providerReady", true) }
+        return reply
+    }
+
+    fun refreshToken() = store.serialized {
+        val generation = store.change { if (it.has("account") && it.optBoolean("tokenRequested") && !it.optBoolean("unavailable")) it.generation() else null }
+            ?: return@serialized
+        val current = token.current()
+        if (store.change { it.requireCurrent(generation); it.optString("token") != current || !it.optBoolean("providerReady") }) {
+            patch(generation, current, false)
+        }
+    }
+
+    private fun patch(generation: Long, current: String, invalid: Boolean) {
+        require(current.matches(Regex("[A-Za-z0-9_:.\\-]{32,2048}")))
+        val state = store.change {
+            it.requireCurrent(generation)
+            if (invalid || it.optString("token") != current || it.optBoolean("providerReady")) {
+                it.put("providerGeneration", Math.addExact(it.optLong("providerGeneration"), 1L))
+            }
+            it.put("token", current).put("providerReady", false)
+        }
+        val number = state.getLong("providerGeneration")
+        val body = JSONObject().put("provider_generation", number).put("device_token", current)
+            .put("topic", TOPIC).put("environment", "production")
+        val response = relay.send("PATCH", "${state.installation()}/provider", state.authorization(), body)
+        if (response.status == 503 && response.error == "relay_unavailable") {
+            store.change { it.requireCurrent(generation); it.put("unavailable", true) }
+        }
+        val reply = response.success(200)
+        check(reply.getString("installation_id") == state.getString("id") && reply.getLong("provider_generation") == number &&
+            reply.getString("device_token_sha256") == current.toByteArray().digest() && reply.getString("topic") == TOPIC &&
+            reply.getString("environment") == "production" && !reply.getBoolean("invalid"))
+        store.change { it.requireCurrent(generation); it.put("providerReady", true).remove("unavailable") }
+    }
+
+    private fun register(scope: PushScope, generation: Long, hash: String, force: Boolean, active: JSONArray): JSONObject {
+        val ids = (0 until active.length()).map { active.getString(it).also { id -> require(registrationId.matches(id)) } }
+        val state = store.change { data ->
+            data.requireCurrent(generation)
+            val old = data.records().optJSONObject(scope.instance)
+            if (old == null || old.optString("hash") != hash || old.optString("origin") != scope.origin ||
+                old.optBoolean("ready") && (force || old.getString("kid") !in ids)) {
+                val key = ReceiverKey.generate()
+                val replacements = JSONArray()
+                if (old != null && old.getString("kid") in ids) replacements.put(old.getString("kid"))
+                val record = JSONObject().put("kid", randomId()).put("origin", scope.origin).put("hash", hash)
+                    .put("private", key.privateKey.encoded.base64Url()).put("public", key.publicKey.base64Url())
+                    .put("auth", key.auth.base64Url()).put("replaces", replacements)
+                data.records().put(scope.instance, record)
+            }
+            data
+        }
+        val record = checkNotNull(state.record(scope))
+        val kid = record.getString("kid")
+        if (!record.optBoolean("ready")) {
+            val body = JSONObject().put("bind_generation", generation).put("vapid_key_sha256", hash)
+                .put("replaces_registration_ids", record.getJSONArray("replaces"))
+            val response = relay.send("PUT", "/registrations/$kid", state.authorization(), body)
+            if (response.status == 409 && response.error == "replacement_set_changed") {
+                val replacements = response.json.getJSONArray("active_registration_ids")
+                for (i in 0 until replacements.length()) require(registrationId.matches(replacements.getString(i)))
+                store.change { it.requireCurrent(generation); it.record(scope)?.put("replaces", replacements) }
+                error("registration_changed")
+            }
+            val reply = response.success(200, 201)
+            check(reply.getString("registration_id") == kid && reply.getString("endpoint") == "$RELAY/$kid" &&
+                reply.getLong("bind_generation") == generation && reply.getString("vapid_key_sha256") == hash)
+        }
+        return store.change {
+            it.requireCurrent(generation)
+            val saved = checkNotNull(it.record(scope))
+            check(saved.getString("kid") == kid)
+            saved.put("ready", true).subscription()
+        }
+    }
+
+    private fun vapidHash(value: String): String = decodeBase64Url(value).also { WebPushCrypto.publicKey(it) }.digest()
+}

@@ -6,7 +6,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useToast } from '../../context/ToastContext';
 import { isDesktopShell } from '../../lib/desktopShell';
 import type { SetupItem } from '../../lib/homePreferences';
-import { isNativeShell } from '../../lib/native';
+import { isAndroidNativeShell, isNativeShell } from '../../lib/native';
 import { getEnabledPlatforms } from '../../lib/platforms';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
@@ -61,7 +61,7 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
   const surfaceActive = useRouteSurfaceActive();
   const desktop = useIsDesktop();
   const { capabilities } = useInstanceAuthorization();
-  const canPush = capabilities.can_read_instance && !isNativeShell();
+  const canPush = capabilities.can_read_instance && !isNativeShell() && !isAndroidNativeShell();
   const [facts, setFacts] = useState<Facts>(UNKNOWN);
   const { showToast } = useToast();
   const { t } = useTranslation();

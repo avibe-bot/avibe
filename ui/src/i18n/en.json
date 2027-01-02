@@ -5312,6 +5312,7 @@
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
         "unsupportedLockdown": "Lockdown Mode stops browsers from getting push notifications. Use the Avibe App to get them.",
+        "noGoogle": "This phone has no Google services. Notifications stop when the system closes the app.",
         "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",

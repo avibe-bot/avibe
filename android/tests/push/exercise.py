@@ -1,0 +1,164 @@
+"""Opt-in API 35 exercise, on a disposable offline emulator and a fresh loopback server only."""
+
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import time
+from xml.etree import ElementTree
+
+import httpx
+from websockets.sync.client import connect
+
+PACKAGE = "bot.avibe.android.pushprobe"
+SERIAL = os.environ["ANDROID_SERIAL"]
+PORT = os.environ["ANDROID_ADB_SERVER_PORT"]
+ROOT = Path(__file__).resolve().parents[3]
+CDP = "127.0.0.1:19547"
+ORIGIN = "http://127.0.0.1:48651/"
+assert re.fullmatch(r"emulator-\d+", SERIAL) and PORT.isdecimal() and PORT != "5037"
+
+
+def adb(*args):
+    return subprocess.check_output(["adb", "-H", "127.0.0.1", "-P", PORT, "-s", SERIAL, *args], text=True, timeout=25).strip()
+
+
+def wait(probe, label):
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if value := probe():
+            return value
+        time.sleep(0.2)
+    raise AssertionError(label)
+
+
+def evaluate(page, expression):
+    with connect(f"ws://{CDP}/devtools/page/{page}", proxy=None, open_timeout=3) as socket:
+        socket.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {
+            "expression": expression, "returnByValue": True, "awaitPromise": True,
+        }}))
+        while (reply := json.loads(socket.recv(timeout=8))).get("id") != 1:
+            pass
+    assert "exceptionDetails" not in reply["result"]
+    return reply["result"]["result"].get("value")
+
+
+def main():
+    assert adb("shell", "getprop", "ro.kernel.qemu") == "1"
+    assert adb("shell", "getprop", "ro.build.version.sdk") == "35"
+    assert "Active default network: none" in adb("shell", "dumpsys", "connectivity")
+    assert not adb("shell", "pm", "list", "packages", PACKAGE)
+    assert not adb("forward", "--list") and not adb("reverse", "--list")
+    client = httpx.Client(trust_env=False, timeout=5)
+
+    def relay():
+        return client.get("http://127.0.0.1:48652/__fixture/push").raise_for_status().json()
+
+    def target(prefix):
+        try:
+            pages = client.get(f"http://{CDP}/json/list").raise_for_status().json()
+        except httpx.TransportError:
+            return None
+        return next((row["id"] for row in pages if row["url"].startswith(prefix)), None)
+
+    def launch():
+        adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/bot.avibe.android.MainActivity", "--ez", "fixture_compatibility", "true")
+        forward()
+
+    def forward():
+        pid = wait(lambda: adb("shell", "pidof", f"{PACKAGE}:account_webview"), "isolated account process")
+        assert pid.isdecimal()
+        adb("forward", "tcp:19547", f"localabstract:webview_devtools_remote_{pid}")
+
+    def inject(data):
+        args = ["shell", "am", "broadcast", "-n", f"{PACKAGE}/bot.avibe.android.push.ProbeReceiver"]
+        for key, value in data.items():
+            args.extend(["--es", key, value])
+        adb(*args)
+
+    def tray():
+        dump = adb("shell", "dumpsys", "notification", "--noredact")
+        return dump.split("Notification List:", 1)[-1].split("  Snoozed notifications", 1)[0]
+
+    def settings(page):
+        evaluate(page, "document.querySelector('a[href=\"/inbox\"]').click()")
+        press(page, "Notification settings")
+
+    scenario = runpy.run_path(str(ROOT / "tests/scenarios/auth_setup/test_android_compat_account_scenario.py"))
+    for name in ("press", "fill"):
+        scenario[name].__globals__.update(evaluate=evaluate, wait_for=wait)
+    press, fill = scenario["press"], scenario["fill"]
+    assert relay()["requests"] == []
+    apk = ROOT / "android/app/build/outputs/apk/pushProbe/app-pushProbe.apk"
+    adb("install", str(apk))
+    try:
+        for port in (48651, 48652):
+            adb("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}")
+        adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+        launch()
+        account = wait(lambda: target("https://appassets.androidplatform.net/mobile/mobile.html"), "account")
+        press(account, "Continue with email")
+        fill(account, "#mobile-login-email", "normal@example.test")
+        press(account, "Sign in with password")
+        fill(account, "#mobile-login-password", "fixture-password")
+        press(account, "Sign in")
+        press(account, "Personal workstation", prefix=True)
+        page = wait(lambda: target(ORIGIN), "Workbench")
+        wait(lambda: evaluate(page, "!!window.avibeAndroidVoice"), "compatibility bridge")
+        assert evaluate(page, "window.avibeAndroidVoice.call('push.subscribe',{vapidPublicKey:'test'}).then(()=>false,()=>true)")
+        assert relay()["requests"] == []
+        assert "push-state" not in adb("shell", "run-as", PACKAGE, "ls", "no_backup")
+        assert "fixture_token" not in adb("shell", "run-as", PACKAGE, "ls", "shared_prefs")
+        print("Granted OS permission alone: no consent, no token, no relay traffic")
+        settings(page)
+        press(page, "Enable notifications")
+        data = wait(lambda: (result if "message" in (result := relay()) else None), "instance subscription")
+        assert data["requests"] == ["PUT binding", "PATCH provider", "PUT registration"]
+        wait(lambda: evaluate(page, "[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Disable' && !b.disabled)"),
+             "Web finished confirming the instance subscription")
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        inject(data["message"])
+
+        wait(lambda: "Hello from the fixture" in tray(), "decrypted message")
+        inject(data["message"])
+        assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
+        inject(data["quiet"])
+        wait(lambda: "Updated words" in tray(), "quiet replacement")
+        time.sleep(0.3)
+        assert sum(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines()) == 1
+        print("Encrypted data, duplicate and quiet replacement: one notification")
+        adb("shell", "cmd", "statusbar", "expand-notifications")
+        time.sleep(0.6)
+        layout = "/data/local/tmp/avibe-push-probe.xml"
+        adb("shell", "uiautomator", "dump", layout)
+        xml = ElementTree.fromstring(adb("exec-out", "cat", layout))
+        node = next(n for n in xml.iter("node") if n.get("text") == "Updated words")
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        time.sleep(1)
+        forward()
+        page = wait(lambda: target(ORIGIN + "chat/ses_main"), "notification tap opens the conversation")
+        inject(data["quiet"])
+        assert not any(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines())
+        print("Tap opened ses_main; a late quiet update did not resurrect the notification")
+        settings(page)
+        press(page, "Disable")
+        wait(lambda: not relay()["provider"] and not relay()["active"], "whole-device revoke")
+        inject(data["message"])
+        assert not any(line.strip().startswith("NotificationRecord(") and "tag=push:" in line for line in tray().splitlines())
+        assert "fixture_token" not in adb("shell", "run-as", PACKAGE, "ls", "shared_prefs")
+        press(page, "Enable notifications")
+        wait(lambda: relay()["active"] == 1 and relay()["requests"].count("PATCH provider") == 2, "fresh provider")
+        print("Disable revoked the provider and registration; re-enable sent a fresh token")
+    finally:
+        adb("uninstall", PACKAGE)
+        adb("forward", "--remove", "tcp:19547")
+        for port in (48651, 48652):
+            adb("reverse", "--remove", f"tcp:{port}")
+        client.close()
+
+
+if __name__ == "__main__":
+    main()

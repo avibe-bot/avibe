@@ -45,6 +45,8 @@ export type NativePushPermission = 'granted' | 'notDetermined' | 'denied';
 export type NativeLocalNotificationStatus = {
   state: 'on' | 'off';
   permission: NativePushPermission;
+  googleServices?: boolean;
+  pushOptInRequired?: boolean;
 };
 export type NativeLocalNotificationTestResult = NativeLocalNotificationStatus & {
   posted: boolean;
@@ -285,7 +287,7 @@ export function isNativeShell(): boolean {
 }
 
 function bridgeForCapability(capability: string): AvibeNative | null {
-  if (capability === 'accountPresentation' || capability === 'instancePresentation') {
+  if (capability === 'accountPresentation' || capability === 'instancePresentation' || capability === 'push') {
     return bridge() ?? androidCompatibilityBridge();
   }
   return bridge();
@@ -1241,27 +1243,34 @@ export async function nativePushUnsubscribeOutcome(): Promise<NativePushUnsubscr
   }
 }
 
-export function onNativePushOpened(
-  handler: (path: string) => void,
-): () => void {
-  const native = bridge();
-  if (!native || (native.capabilities.push ?? 0) < 1) return () => undefined;
-  return native.on('push.opened', (payload) => {
-    if (
-      payload
-      && typeof payload === 'object'
-      && 'url' in payload
-      && typeof payload.url === 'string'
-    ) {
+// Android owns display only after the instance accepts this exact endpoint.
+export async function confirmAndroidPush(endpoint: string): Promise<void> {
+  if (isAndroidNativeShell() && hasNativeCapability('push')) {
+    await callNative('push', 'push.confirm', { endpoint });
+  }
+}
+
+export function onNativePushOpened(handler: (path: string) => void): () => void {
+  let stop: (() => void) | undefined;
+  const watch = watchNativeCompatibilityReady(() => {
+    const native = bridgeForCapability('push');
+    if (stop || !native || (native.capabilities.push ?? 0) < 1) return;
+    stop = native.on('push.opened', (payload) => {
+      if (!payload || typeof payload !== 'object' || !('url' in payload) || typeof payload.url !== 'string') return;
       try {
         const parsed = new URL(payload.url, window.location.origin);
         if (parsed.origin !== window.location.origin) return;
         handler(parsed.pathname + parsed.search + parsed.hash);
+        if (native.platform === 'android' && 'id' in payload && typeof payload.id === 'string') {
+          void native.call('push.openedAck', { id: payload.id }).catch(() => {});
+        }
       } catch {
         // Ignore malformed navigation payloads from the native shell.
       }
-    }
+    });
+    if (native.platform === 'android') void native.call('push.openedReady', {}).catch(() => {});
   });
+  return () => { watch?.(); stop?.(); };
 }
 
 function isCounter(value: unknown): value is number {

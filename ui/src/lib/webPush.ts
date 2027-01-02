@@ -8,6 +8,7 @@ import type {
 import { isIosDevice, isStandalonePwa } from './platform';
 import { nativeDeviceLabel } from './deviceReport';
 import {
+  confirmAndroidPush,
   hasNativeCapability,
   nativePushStatus,
   nativePushStatusOutcome,
@@ -824,6 +825,7 @@ async function postNativePushRegistration(
     } else if (disabledIntentStore?.isDisabled()) {
       throw new Error('native_push_disabled');
     }
+    await confirmAndroidPush(registration.endpoint);
     store.clear();
     await rememberWebPushEndpoint(registration.endpoint);
   });
@@ -1421,6 +1423,7 @@ async function reconcileWebPushOnce(
       if (serverStatus.current_subscription_enabled) {
         await withNativePushLifecycleLock(async () => {
           assertNativePushIntentCurrent(intent);
+          await confirmAndroidPush(nativeState.endpoint);
           if (pendingRegistration) pendingRegistrationStore.clear();
           await rememberWebPushEndpoint(nativeState.endpoint);
         });
@@ -1478,6 +1481,7 @@ async function reconcileWebPushOnce(
             if (repairedStatus.current_subscription_enabled) {
               await withNativePushLifecycleLock(async () => {
                 assertNativePushIntentCurrent(intent);
+                await confirmAndroidPush(repaired.endpoint);
                 await rememberWebPushEndpoint(repaired.endpoint);
               });
               return { support, status: 'enabled' };
