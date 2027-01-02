@@ -2,14 +2,21 @@
 // ChatPage inside the App with the App's own card above the field and no second line from the page
 // (what he sends then comes back to the field, as the page does today), and the App's screen when
 // nothing is kept. The way on is the code on the computer: the scan stands in Retry's place, in the
-// card and on the screen, and opens the scanner. Both languages:
+// card and on the screen, and opens the scanner. Forgetting a computer: a long press on its row in
+// the App's list (the shipped page, nothing new on its surface) asks one question. Both languages:
 // `npm run design:shot -- mobile-app/computer-silent --lang en`.
+import { Hand } from 'lucide-react';
+import { InstanceSheetPage } from '@/mobile/MobileOnboarding';
+import type { MobileInstance } from '@/mobile/bridge';
 import { frames } from '../../frame';
-import { CodeScanner, KeptPageCard, NothingKeptScreen, type ScanState } from '../../kit/app-computer-silent';
+import { CodeScanner, ForgetComputerQuestion, KeptPageCard, NothingKeptScreen, type ScanState } from '../../kit/app-computer-silent';
+import { GestureNote, SheetLanguage, SheetPanel, Underneath } from '../../kit/mobile-instance-sheet';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
+import { agentsApi, mainRunningFixtures } from '../../shell/teamFixtures';
 import { agentSays, CHAT_ID, chatFixtures, chatPhone, chatRoute, userSays } from '../chat/fixtures';
 import { settingsConfig } from '../settings/fixtures';
-import { personal } from './fixtures';
+import { homeFactsApi, workbenchFixtures } from '../workbench/fixtures';
+import { account, noop, personal, signedInSession } from './fixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const tText = (zh: string, en: string) => (isEn ? en : zh);
@@ -35,11 +42,47 @@ const kept = (api: Record<string, unknown> = {}) => chatFixtures({
   api: { ...config, ...api },
   extra: { nativeShell: IOS_APP_CAPABILITIES, nativeInstanceName: NAME },
 });
-const conversation = (scan = false) => () => (
+const conversation = (withScan = false) => () => (
   <>
     {chatPhone()}
-    <KeptPageCard instance={NAME} scan={scan} />
+    <KeptPageCard instance={NAME} scan={withScan} />
   </>
+);
+
+// The App's list of instances in its sheet over the Home, as shipped.
+const other = (id: string, name: string, host: string, extra: Partial<MobileInstance> = {}): MobileInstance => ({
+  ...personal, id, name, host, url: `https://${host}`, ...extra,
+});
+const instances = [
+  personal,
+  other('lab', 'Lab', 'lab-app.avibe.bot'),
+  other('team', 'Product team', 'team-app.avibe.bot', { relationship: 'shared', owner_email: 'Zhou Min' }),
+];
+const listFixtures = workbenchFixtures({
+  ...agentsApi,
+  ...homeFactsApi({ model: true, push: false, computerUse: true, chatApps: true, paired: true }),
+  '/api/session': { remote: true, authenticated: true, email: account.email },
+  ...config,
+}, { ...mainRunningFixtures, nativeShell: { ...IOS_APP_CAPABILITIES, instancePresentation: 1 }, nativeInstanceName: NAME });
+const list = (over: 'hold' | 'ask') => () => (
+  <SheetLanguage lang={isEn ? 'en' : 'zh'}>
+    <Underneath>
+      <SheetPanel>
+        <InstanceSheetPage
+          session={signedInSession(instances)}
+          locked={false}
+          refreshing={false}
+          stale={false}
+          rows={{ openingId: null, failure: null, expandedId: null, onOpen: noop }}
+          onClose={noop}
+          onRefresh={noop}
+          onAdd={noop}
+        />
+      </SheetPanel>
+      {over === 'hold' && <GestureNote icon={<Hand className="size-3.5" />} zh="长按这一行" en="Touch and hold the row" className="right-8 top-[13.75rem]" />}
+    </Underneath>
+    {over === 'ask' && <ForgetComputerQuestion instance={NAME} />}
+  </SheetLanguage>
 );
 
 const base = { ...IPHONE_17_PRO, status: 'proposed' as const };
@@ -70,6 +113,8 @@ const designFrames = frames([
   scan('scan-wrong', 'App · 扫描 · 不是这个 Avibe 的二维码：同一行说明，相机继续', 'wrong'),
   scan('scan-expired', 'App · 扫描 · 二维码已过期', 'expired'),
   scan('scan-no-camera', 'App · 扫描 · 没有相机权限：去 iPhone 的设置', 'noCamera'),
+  { ...base, name: 'forget-hold', title: 'App · 忘记一台电脑 · 实例列表和今天一样：长按一行', route: '/', fixtures: listFixtures, render: list('hold') },
+  { ...base, name: 'forget-ask', title: 'App · 忘记一台电脑 · 长按后问一句', route: '/', fixtures: listFixtures, render: list('ask') },
 ]);
 
 export default designFrames;

@@ -1,11 +1,14 @@
 // Proposed: the App when the computer does not answer. Native iOS chrome the web cannot render, drawn
 // from the SwiftUI views in ios/Avibe/RootView.swift. The card over a kept page and the screen with
 // nothing kept are shipped (their words are the App's own). New: where the way on is the code on the
-// computer, the scan stands in Retry's place, and the scanner. Static: no handlers, no effects, tokens
-// from ui/src/index.css only.
+// computer, the scan stands in Retry's place, and the scanner; and the question before the App forgets
+// a computer. Static: no effects, tokens from ui/src/index.css only.
 import { CameraOff, WifiOff, X } from 'lucide-react';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
+
+const noop = () => {};
 
 /** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`): one line each, as the App cuts
  *  them, clear of the field. `scan`: the way on is the code on the computer. */
@@ -56,22 +59,21 @@ export type ScanState = 'scanning' | 'wrong' | 'expired' | 'noCamera';
  *  the line's place while the camera goes on looking. The dark ground stands for the camera's picture. */
 export function CodeScanner({ instance, state = 'scanning' }: { instance: string; state?: ScanState }) {
   const t = useDraft();
-  // Each part stays whole when the line breaks.
+  // Each part stays whole when the line breaks; after a Chinese comma no space follows.
   const line = {
-    scanning: [t('在电脑上打开', 'On your computer, open'), t('设置 › 设备 › 添加设备', 'Settings › Devices › Add a device')],
+    scanning: [t('在电脑上打开 ', 'On your computer, open '), t('设置 › 设备 › 添加设备', 'Settings › Devices › Add a device')],
     wrong: [t(`这不是 ${instance} 的二维码。`, `This code isn't ${instance}'s.`)],
-    expired: [t('二维码已过期，', 'This code has expired.'), t('请扫电脑上现在这个。', 'Scan the one on your computer now.')],
-    noCamera: [],
+    expired: [t('二维码已过期，', 'This code has expired. '), t('请扫电脑上现在这个。', 'Scan the one on your computer now.')],
+    noCamera: [t('要扫码，', 'To scan, '), t('请允许 Avibe 使用相机。', 'allow Avibe to use the camera.')],
   }[state];
+  const parts = line.map((part) => <span key={part} className="inline-block whitespace-pre">{part}</span>);
   return (
     <div className="relative flex h-full flex-col bg-island pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-island-foreground">
       <div className="flex h-11 shrink-0 items-center px-4 text-[17px] leading-6">{t('取消', 'Cancel')}</div>
       {state === 'noCamera' ? (
         <div className="flex flex-1 flex-col items-center justify-center px-10 pb-11 text-center">
           <CameraOff aria-hidden className="size-12 text-island-foreground/60" />
-          <p className="mt-4 text-[17px] font-semibold leading-6">
-            <span className="inline-block">{t('要扫码，', 'To scan,')}</span> <span className="inline-block">{t('请允许 Avibe 使用相机。', 'allow Avibe to use the camera.')}</span>
-          </p>
+          <p className="mt-4 text-[17px] font-semibold leading-6">{parts}</p>
           <span className="mt-6 rounded-full bg-island-foreground px-4 py-2 text-[15px] font-medium leading-5 text-island">{t('打开设置', 'Open Settings')}</span>
         </div>
       ) : (
@@ -80,10 +82,30 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
             {t('相机画面', 'Camera')}
           </div>
           <p data-scan-line="" className={cn('mt-6 flex min-h-12 items-start justify-center text-[15px] leading-6', state !== 'scanning' && 'font-semibold')}>
-            <span>{line.map((part) => <span key={part} className="mx-0.5 inline-block">{part}</span>)}</span>
+            <span>{parts}</span>
           </p>
         </div>
       )}
     </div>
+  );
+}
+
+/** The question before the App forgets a computer, asked by a long press on its row in the App's
+ *  list: the shipped ConfirmDialog with draft words. */
+export function ForgetComputerQuestion({ instance }: { instance: string }) {
+  const t = useDraft();
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={noop}
+      destructive
+      title={t('忘记这台电脑？', 'Forget this computer?')}
+      description={t(
+        `之后要再打开「${instance}」，这台手机需要重新扫描电脑上的二维码，或作为新设备等待确认。`,
+        `To open ${instance} again, this phone will need to scan the code on that computer, or wait to be confirmed as a new device.`,
+      )}
+      confirmLabel={t('忘记', 'Forget')}
+      onConfirm={noop}
+    />
   );
 }
