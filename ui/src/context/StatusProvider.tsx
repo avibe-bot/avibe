@@ -83,7 +83,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       nonMigratingFastSinceRef.current = null;
       if (migratingSinceRef.current === null) migratingSinceRef.current = now;
       if (now - migratingSinceRef.current >= MIGRATING_CEILING_MS) {
-        effective = UNREACHABLE_SERVICE_READINESS;
+        effective = { ...UNREACHABLE_SERVICE_READINESS, healthOk: raw.healthOk };
         fastPollCappedRef.current = true;
       } else {
         fastPollCappedRef.current = false;
@@ -95,7 +95,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (now - nonMigratingFastSinceRef.current >= NON_MIGRATING_FAST_POLL_WINDOW_MS) {
           fastPollCappedRef.current = true;
           if (raw.state === 'restarting') {
-            effective = UNREACHABLE_SERVICE_READINESS;
+            effective = { ...UNREACHABLE_SERVICE_READINESS, healthOk: raw.healthOk };
           }
         } else {
           fastPollCappedRef.current = false;

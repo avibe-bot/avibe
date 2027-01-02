@@ -719,6 +719,11 @@ export class SessionDraftPersistence {
         current.baseUpdatedAt = server.updatedAt;
         this.cancelSessionLocalFlush(sessionId);
         current.localWritePending = false;
+        const hadPendingLegacyRetire = Boolean(current.pendingLegacyRetire);
+        if (hadPendingLegacyRetire) {
+          this.localCache.retireLegacySession(sessionId, current.origin);
+          current.pendingLegacyRetire = false;
+        }
         this.localCache.acknowledge(
           sessionId,
           current.localId,
@@ -726,6 +731,9 @@ export class SessionDraftPersistence {
           server.updatedAt,
           current.origin,
         );
+        if (hadPendingLegacyRetire) {
+          this.localCache.writeClean(sessionId, server.text, server.updatedAt, current.origin);
+        }
         this.cleanupSuccessfulEntry(sessionId);
       } else if (current.dirty && !current.conflict) {
         // A newer edit was made while this request was in flight. Advance only

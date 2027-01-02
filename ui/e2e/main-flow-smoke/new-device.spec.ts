@@ -92,7 +92,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     }));
     await phone.goto(`${origin}/settings/remote-access`);
     await phone.getByRole('switch', { name: guard.title }).click();
-    await expect(phone.locator('[data-guard-just-on]')).toContainText('1 device below is signed in now');
+    await expect(phone.locator('[data-guard-just-on]')).toContainText(guard.justOn_one);
     await phone.getByRole('button', { name: guard.justOnDismiss, exact: true }).click();
 
     // He is anywhere in his Avibe; the card comes by itself.
@@ -141,7 +141,9 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
   test('without any confirmed device the terminal of the computer opens it', async () => {
     await phone.getByRole('switch', { name: guard.title }).click();
     await expect(phone.locator('[data-guard-just-on]')).toBeVisible();
-    // The cookies of his only device at hand are cleared: to his Avibe he is new.
+    // The cookies of his only device at hand are cleared: to his Avibe he is new. No page stands open meanwhile: one that is
+    // refused loads itself anew, and that would break off the visit below.
+    await phone.goto('about:blank');
     await phone.context().clearCookies();
     await phone.goto(`${origin}/`);
     await expect(waitPage(phone)).toBeVisible({ timeout: 30_000 });

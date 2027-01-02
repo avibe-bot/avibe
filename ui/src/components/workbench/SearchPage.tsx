@@ -9,6 +9,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Switch } from '../ui/switch';
 import { AppSearchResultSection } from './search/AppSearchResults';
+import { ArchiveUnavailableNotice } from './ArchiveUnavailableNotice';
 import { SearchResultGroup } from './search/SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './search/useAppSearch';
 import { KeptListOnDemand } from './todo/LazyKeptList';
@@ -92,11 +93,11 @@ export const SearchPage: React.FC = () => {
     }
   };
 
-  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
-  const showKept = keeps.length > 0 || keepsRefreshFailed || (!keepsLoadedOnce && keepsStatus === 'failed');
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed, keepsArchiveUnavailable } = useTodos();
+  const showKept = keeps.length > 0 || keepsRefreshFailed || Boolean(keepsArchiveUnavailable?.affected_session_ids?.length) || (!keepsLoadedOnce && keepsStatus === 'failed');
   const trimmed = query.trim();
-  const sessions = results?.sessions ?? [];
-  const hasResults = appResults.length > 0 || sessions.length > 0;
+  const sessions = (results?.sessions ?? []).filter((s) => !(s.archive_unavailable && s.matches.length === 0));
+  const hasResults = appResults.length > 0 || sessions.length > 0 || Boolean(results?.archive_unavailable?.affected_session_ids?.length);
   const showHint = trimmed.length === 0;
   const showError = trimmed.length > 0 && !loading && !!error;
   const showEmpty = trimmed.length > 0 && !loading && !appsLoading && results !== null && !hasResults;
@@ -181,6 +182,7 @@ export const SearchPage: React.FC = () => {
         )}
         {hasResults && (
           <div className="flex flex-col gap-1.5">
+            <ArchiveUnavailableNotice summary={results?.archive_unavailable} />
             <AppSearchResultSection results={appResults} onSelect={openSearchApp} />
             {sessions.map((session) => (
               <SearchResultGroup

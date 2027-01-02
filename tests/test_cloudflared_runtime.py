@@ -137,9 +137,6 @@ def remote_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config = _config()
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
-    # These install and restart tests run shell scripts, not native stock
-    # images. Use the same ordinary launch path for the stand-ins on every OS.
-    monkeypatch.setattr(remote_access.connector_policy, "managed_macos", lambda config, binary: False)
     monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL", None)
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
 
@@ -373,6 +370,39 @@ def test_version_probe_runs_without_a_console(tmp_path: Path, monkeypatch: pytes
 
     assert version == "2026.10.0"
     assert consoles == [False]
+
+
+def test_reading_the_status_again_does_not_start_the_same_binary_again(
+    remote_home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core import cloudflared_runtime
+
+    _pin_test_cloudflared(tmp_path, monkeypatch)
+    assert CloudflaredRuntimeManager().ensure()["ok"] is True
+    binary = CloudflaredRuntimeManager().resolve_binary()
+    os.utime(binary, (1, 1))  # Installed a while ago.
+    started, run = [], cloudflared_runtime.subprocess.run
+
+    def counted(command, *args, **kwargs):
+        started.extend(command[-1:] if str(command[0]) == str(binary) else [])
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(cloudflared_runtime.subprocess, "run", counted)
+
+    readings = [remote_access.status(remote_home) for _ in range(3)]
+
+    assert {each["binary_version"] for each in readings} == {"cloudflared version 2026.10.0 (built test)"}
+    assert started == ["--version"]
+
+
+def test_another_file_in_the_same_place_is_asked_anew(tmp_path: Path) -> None:
+    path = tmp_path / "cloudflared"
+    for version in ("2026.10.0", "2026.10.1"):  # The same length, and both written long ago.
+        os.utime(_fake_cloudflared(path, version), (int(version[-1]) + 1, int(version[-1]) + 1))
+        assert remote_access._version(str(path)) == f"cloudflared version {version} (built test)"
+    path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    os.utime(path, (9, 9))
+    assert remote_access._version(str(path)) is None
 
 
 def test_a_new_pin_replaces_an_earlier_verified_install(remote_home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

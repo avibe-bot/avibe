@@ -113,7 +113,7 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
                                         event_type=event_type, text="private arguments")
     _cut(gate, source)
     with engine.connect() as conn:
-        cut = quota.current_cut(conn, quota.pending(conn, SID))
+        cut = {**quota.current_cut(conn, quota.pending(conn, SID)), "backend": "vibey"}  # Nobody else records results.
         value = quota.fact(cut, datetime.fromisoformat(cut["at"].replace("Z", "+00:00")), ("ses_caller",))
         assert "had completed 1 tool call and started 1 more whose result is not known." in value.model_text
         assert value.model_text.endswith("#<ses_caller> is still waiting for the result of this work.")
@@ -138,6 +138,38 @@ def test_cut_note_reports_only_recorded_work(reply, calls, results, possible, ac
     first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
     assert first.endswith(f"Before the cut it {activity}. If that work is done by now, output only `<silent>reason</silent>`.")
     assert second.startswith("The route is available again since ")
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex", "opencode"])
+@pytest.mark.parametrize("reply,calls,activity", [
+    (False, 1, "had made 1 tool call; a result missing from your history is unknown"),
+    (True, 3, "had written output and made 3 tool calls; a result missing from your history is unknown"),
+    (False, 0, "had written nothing"),
+])
+def test_cut_note_calls_no_finished_command_of_another_program_unknown(managers, backend, reply, calls, activity):
+    """Only its calls are recorded here. Said to be unknown, a finished command may be run again.
+
+    Nor is a history promised: after a change of the program the wait goes on in one that has none of these calls.
+    """
+    from datetime import datetime
+
+    from storage import agent_events_service
+
+    gate, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    with engine.begin() as conn:
+        for _ in range(calls):  # As the program's adapter leaves them: no result.
+            agent_events_service.append(conn, scope_id=None, session_id=SID, platform="avibe", turn_id=turn,
+                                        event_type="tool_call", text="a step")
+    _cut(gate, turn)
+    with engine.connect() as conn:
+        cut = quota.current_cut(conn, quota.pending(conn, SID))
+    assert (cut["backend"], cut["tool_calls"], cut["tool_results"]) == ("codex", calls, 0)
+    gate._unpark_switched_outage_holds(SID, ROUTE, ("claude", "another-model"))
+    with engine.connect() as conn:
+        assert quota.current_cut(conn, quota.pending(conn, SID)) == cut  # The note still speaks of the program that was cut.
+    text = quota.fact({**cut, "backend": backend, "reply": reply}, datetime.fromisoformat(cut["at"].replace("Z", "+00:00"))).model_text
+    assert f"Before the cut it {activity}. " in text and "not known" not in text
 
 
 def test_quota_cut_hints_at_a_fresh_delivery_scan(managers):
@@ -641,7 +673,7 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypat
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
     assert send.await_count == int(canceled)
     if canceled:
-        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        assert send.await_args.args[1] == "Stopped. It won't go on by itself."
     find_spy.assert_called_once()
     assert find_spy.call_args.args[0].message_id is None
     assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")
@@ -668,7 +700,7 @@ def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, 
         spec = store.scheduled_delivery_provenance(payload)["platform_specific"]
         label = harness_label(spec)
         rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
-        assert rendered.startswith("[Harness: continuation after a quota stop, 20")
+        assert rendered.startswith("[Harness: continuation after a cut, 20")
         assert "may have begun to write." in row["dispatch_text"]
         assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
     other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")

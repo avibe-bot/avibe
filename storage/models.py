@@ -2452,6 +2452,36 @@ remote_new_device_mails = Table(
     Column("next_at", Integer, nullable=False, index=True),
 )
 
+# The owner's passkey for letting in a new device, the public half only: made on this Avibe's own page and judged here.
+remote_device_passkeys = Table(
+    "remote_device_passkeys", metadata,
+    Column("key", String, primary_key=True),
+    Column("binding", String, nullable=False, index=True),
+    Column("subject", String, nullable=False),  # The owner whose it is: it lets in devices of this account only.
+    Column("address", String, nullable=False),  # The name it was made for. At another address it counts for nothing.
+    Column("credential_id", String, nullable=False),
+    Column("public_key", String, nullable=False),
+    Column("alg", Integer, nullable=False),
+    Column("sign_count", Integer, nullable=False),
+    Column("keeper", String, nullable=False),  # Where it is kept, as far as the key says so (`passkey_provider`).
+    Column("made_at", Integer, nullable=False),
+    Column("used_at", Integer),
+    Column("stopped", String),  # The device whose sign-out stopped it. Null: it counts.
+)
+
+# One row for each question, so that two open pages do not take it from each other. ``about``: the key of a waiting request, or what it is for in
+# the settings. ``challenge``: what the touch has to sign, null once a wrong answer came; such a row stays as long as the request.
+remote_device_passkey_asks = Table(
+    "remote_device_passkey_asks", metadata,
+    Column("key", String, primary_key=True),
+    Column("about", String, nullable=False),
+    Column("binding", String, nullable=False),
+    Column("challenge", String),
+    Column("browser", String, nullable=False),
+    Column("until", Integer, nullable=False),
+    Column("wrong", Integer, nullable=False),
+)
+
 remote_account_revocations = Table(
     "remote_account_revocations", metadata,
     Column("digest", String, primary_key=True),
@@ -2639,6 +2669,34 @@ vault_secrets = Table(
     Index("ix_vault_secrets_name_kind", "name", "kind"),
 )
 Index("uq_vault_secrets_name_folded", func.lower(vault_secrets.c.name), unique=True)
+
+# The opaque source envelope is in state_meta, denied to data query even on rollback.
+vault_sources = Table(
+    "vault_sources", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("connected_at", Integer, nullable=False),
+    Column("connected_by", String, nullable=False),
+    Column("organization_id", String),
+    Column("last_look", Integer, nullable=False),
+    Column("last_code", String),
+    Column("retry_until", Integer),
+    Column("look_id", String),
+)
+vault_source_vaults = Table(
+    "vault_source_vaults", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("vault_id", String, primary_key=True),
+    Column("title", String, nullable=False),
+    Column("content_version", Integer),
+    Column("state", String, nullable=False),
+    Column("active_items", Integer, nullable=False),
+)
+vault_source_requests = Table(
+    "vault_source_requests", metadata,
+    Column("source_id", String, primary_key=True),
+    Column("utc_hour", Integer, primary_key=True),
+    Column("requests", Integer, nullable=False),
+)
 
 # This side row is value-free. The opaque envelope stays behind the existing
 # vault_secrets data-query fence, including when running a released predecessor.

@@ -1213,6 +1213,10 @@ class MobileStore:
             select_device, snapshot_metric = self.active_device, health_reads.snapshot_metric
         else:
             select_device, snapshot_metric = selection.device, selection.snapshot
+            if selection.grant and selection.grant.account != selection.grant.owner:
+                # Recheck the person's registry fence before the final read
+                # audit, even when reducing a single day.
+                optimistic = True
         # Recompute all read inputs across retries; never carry forward a winner or cursor.
         enrollment = None
         for _ in self._attempts(optimistic, proof):

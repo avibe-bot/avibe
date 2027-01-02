@@ -169,7 +169,7 @@ import { AttachmentDownloadAnchor } from '../ui/attachment-downloads';
 import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
 import { MediaSessionContext } from '../ui/media-session-context';
-import { ChatOfflineNotice } from './ChatOfflineState';
+import { ChatAwayNotice, ChatOfflineNotice } from './ChatOfflineState';
 import { useServiceReadiness } from '../../lib/useServiceReadiness';
 import { readLocalStoreAround, readLocalStoreOlder } from '../../lib/localStore';
 import { VaultApprovalFloat, VaultChatRequests } from '../ui/vault-chat-requests';
@@ -6971,11 +6971,11 @@ export const ChatPage: React.FC = () => {
             ) : null}
           </div>
         )}
-        {(serviceMigrating || offlineSessionId === sessionId) && (
+        {serviceMigrating || offlineSessionId === sessionId ? (
           <div className="shrink-0 px-3 pt-3 pb-2 md:px-8">
             <ChatOfflineNotice migrating={serviceMigrating} />
           </div>
-        )}
+        ) : <ChatAwayNotice connected={eventStreamConnected} />}
         <ChatMailFriendsContext.Provider value={mailFriendsEnabled ? mailFriends : null}>
           <ToolRewriteProvider
             bootstrapConfig={cachedBootstrapConfig}

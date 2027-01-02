@@ -102,7 +102,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, connector_delivery, switch_proof, ui_liveness
+from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
@@ -2121,7 +2121,8 @@ _PWA_PUBLIC_ASSETS = frozenset(
 
 # The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
 # Nor does the waiting device about itself: that it holds no session is the point.
-_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave"})
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave",
+                                    "/auth/new-device/passkey", "/auth/new-device/passkey/ask"})
 
 
 # What anybody may send without a sign-in: a link's secret, a passkey's answer, a form of a few fields.
@@ -2144,6 +2145,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
         or path in _NEW_DEVICE_LINK_PATHS
+        or path == "/.well-known/webauthn"
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
@@ -4561,10 +4563,6 @@ class _SetupNetworkMiddleware:
             finally:
                 ui_liveness.loopback.reset(token)
             return
-        # A visitor can be using this generation even if this computer
-        # cannot reach its own public address. This is not an admission check.
-        if scope.get('path') != '/health' or not conn.headers.get(connector_delivery.CHALLENGE):
-            await connector_delivery.observe(scope)
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
         # take locality, host, or a port from this scheme hint.
@@ -5136,7 +5134,14 @@ def handle_exception(e):
 
     from storage.session_archive import ArchiveUnavailable
     if isinstance(e, ArchiveUnavailable):
-        return _coded_error_response(e.code, e.code, 503, session_id=e.session_id,
+        from vibe.archive_copy import archive_unavailable_human_message
+
+        message = archive_unavailable_human_message(
+            _request_ui_language(),
+            affected_session_ids=e.affected_session_ids,
+            session_id=e.session_id,
+        )
+        return _coded_error_response(e.code, message, 503, session_id=e.session_id,
                                      affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
@@ -5199,9 +5204,6 @@ async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
-    challenge = request.headers.get(connector_delivery.CHALLENGE)
-    if challenge:
-        result.headers.update(await connector_delivery.answer(request._request.scope, challenge))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -7557,8 +7559,12 @@ def _vault_error_response(exc):
     if isinstance(exc, api.VaultApiError):
         message = str(exc)
         if exc.message_key:
-            message = t(exc.message_key, settings_service.load_config_or_default().language)
+            message = t(exc.message_key, settings_service.load_config_or_default().language, **exc.message_args)
+            if exc.code == "not_to_file" and (name := exc.message_args.get("entry_name")):
+                message = f"{name}: {message}"
         payload = {"ok": False, "code": exc.code, "message": message}
+        if exc.retry_after_secs is not None:
+            payload["retry_after_secs"] = exc.retry_after_secs
         if exc.minimum_version is not None:
             payload["minimum_version"] = exc.minimum_version
         return jsonify(payload), exc.status
@@ -7583,17 +7589,100 @@ def vault_secrets_get():
     from vibe import api
 
     try:
-        return jsonify(
-            api.get_vault_secrets(
-                tag=request.args.get("tag") or None,
-                tags=request.args.getlist("tag"),
-                query=request.args.get("q") or None,
-                kind=request.args.get("kind") or None,
-                protection=request.args.get("protection") or None,
-            )
+        context, binding = _vault_owner_session_binding()
+        result = api.get_vault_secrets(
+            user_context=context,
+            tag=request.args.get("tag") or None,
+            tags=request.args.getlist("tag"),
+            query=request.args.get("q") or None,
+            kind=request.args.get("kind") or None,
+            protection=request.args.get("protection") or None,
         )
+        result["capabilities"]["onepassword_manage"] = bool(binding)
+        return jsonify(result)
     except ValueError as exc:
         return _vault_error_response(exc)
+
+
+async def _vault_source_request(starlette_request: FastAPIRequest, operation: str, source_id: str | None = None):
+    from storage import vault_service as vs
+    from vibe import api, vault_sources
+
+    async def handler():
+        context, binding = _vault_owner_session_binding()
+        if operation in {"challenge", "connect", "disconnect"} and not binding:
+            return _vault_owner_only_response()
+        if context is None or not context.has_role("member"):
+            return _vault_owner_only_response()
+        data = request.json if operation != "disconnect" else {}
+
+        def perform():
+            engine = api._vault_engine()
+            if not isinstance(data, dict):
+                raise vs.SourceError("failed")
+            if operation == "challenge":
+                return vault_sources.challenge(engine, data, user_context=context, binding=binding)
+            if operation == "connect":
+                return vault_sources.connect(engine, data, user_context=context, binding=binding)
+            if operation == "disconnect":
+                return vault_sources.disconnect(engine, source_id, user_context=context)
+            if operation == "sync" and type(data.get("force", False)) is bool:
+                return vault_sources.sync(engine, reason="manual" if data.get("force") else "page", user_context=context)
+            if operation == "item" and isinstance(data.get("name"), str):
+                name = data["name"]
+                with engine.connect() as conn:
+                    row = vs.require_secret_access(conn, name, user_context=context)
+                    if not vault_sources.store.is_source(row):
+                        raise vs.SourceError("wrong_kind")
+                vault_sources.prepare(engine, [name], user_context=context, opening=True)
+                with engine.connect() as conn:
+                    current = vs.require_secret_access(conn, name, user_context=context)
+                    if current["id"] != row["id"]:
+                        raise vs.SourceError("not_found")
+                    return {"ok": True, "secret": vs.get_secret_meta(conn, name, user_context=context)}
+            raise vs.SourceError("failed")
+
+        try:
+            response = jsonify(await asyncio.to_thread(perform))
+            status = 200
+        except vs.VaultSecretAccessError:
+            return _vault_owner_only_response()
+        except api.AvaultAuthorizationRequiredError as exc:
+            return _vault_no_store_error(api._vault_api_error_from_avault(exc, prefix="avault"))
+        except Exception as exc:
+            # Do not echo input, raw agent diagnostics, SQL parameters or foreign titles.
+            code = "not_found" if isinstance(exc, vs.SecretNotFoundError) else "failed"
+            error = exc if isinstance(exc, vs.SourceError) else vs.SourceError(code)
+            return _vault_no_store_error(api._vault_field_service_error(error))
+        response.headers["Cache-Control"] = "no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/sources/challenge", include_in_schema=False)
+async def vault_source_challenge(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "challenge")
+
+
+@app.post("/api/vault/sources/connect", include_in_schema=False)
+async def vault_source_connect(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "connect")
+
+
+@app.delete("/api/vault/sources/{source_id}", include_in_schema=False)
+async def vault_source_disconnect(starlette_request: FastAPIRequest, source_id: str):
+    return await _vault_source_request(starlette_request, "disconnect", source_id)
+
+
+@app.post("/api/vault/sources/sync", include_in_schema=False)
+async def vault_source_sync(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "sync")
+
+
+@app.post("/api/vault/sources/item", include_in_schema=False)
+async def vault_source_item(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "item")
 
 
 @app.get("/api/vault/secrets/{name}/hd-reconciliation", include_in_schema=False)
@@ -11756,7 +11845,7 @@ async def device_list():
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
         if not reset_in_progress() and context:
-            if storage_state.state == 'ready':
+            if storage_state.state == 'ready' and context.owns_instance:
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
                   and context.has_role('member')):
@@ -11835,7 +11924,8 @@ async def device_health_clear(starlette_request: FastAPIRequest):
 
         def clear():
             if device_channel_release.SHIPS_V1:
-                from storage import device_health_retirement as retire
+                from storage import device_health_retirement as retire, device_health_personal as personal
+                from core.handlers.devices import _scope
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
@@ -11844,7 +11934,9 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 def begin(reg):
                     if recheck_state(sampled, reg).state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
-                    return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
+                    config = _load_remote_access_config()
+                    scope = _scope(config) if context.is_remote or config.remote_access.vibe_cloud.runtime_credentials() else None
+                    return personal.begin(reg, context, scope, retire.paired(reg,open_paired_source), caller='devices')
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
                     if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
@@ -11853,10 +11945,12 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                             intent = begin(reg)
                     else:
                         intent = begin(reg)
-                retire.finish_erase(intent,open_source=open_paired_source)
+                personal.finish(intent,open_source=open_paired_source)
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
+                if not context.owns_instance:
+                    raise DeviceError('device_access_forbidden', 403)
                 path = existing_mobile_store_path()
                 if path is None:
                     return {'ok': True, 'purged': True}
@@ -11909,6 +12003,33 @@ def device_function(device_id):
             from storage.device_cutover import CutoverNotReady, open_paired_source
             from core.mobile_health_contract import MobileError
             from core.handlers.device_health_transaction import changed
+            if channel_writer and kind == 'health' and not _request_authorization_context().owns_instance:
+                from core.handlers import devices, device_health_service as health
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
+                with _device_health_access(viewer, clearing=True) as (live, conn, _):
+                    if not live.is_remote or conn is None or recheck_state(sampled, conn).state != 'ready':
+                        raise DeviceError('device_access_forbidden', 403)
+                    scope = devices._scope(_load_remote_access_config())
+                    owner = retire.observed_owner(conn, scope)
+                    if not owner or owner.subject == live.subject:
+                        raise DeviceError('device_access_forbidden', 403)
+                    try:
+                        result, key, obligation = health.stop(conn, owner, scope, live, device=device_id,
+                                                             open_source=open_paired_source)
+                    except MobileError as exc:
+                        raise DeviceError(exc.code, exc.status) from None
+                    if not result['disconnected']:
+                        raise DeviceError('device_access_forbidden', 403)
+                try:
+                    retire.finish_withdrawal(obligation, key=key, open_source=open_paired_source)
+                except (OSError, sqlite3.Error, CutoverNotReady):
+                    raise DeviceError('private_storage_unavailable',503) from None
+                except MobileError as exc:
+                    raise DeviceError(exc.code, exc.status) from None
+                finally:
+                    changed()
+                return jsonify({'function': {'kind':'health','on':False,'data':[],'can_change':False}})
             with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
                 now = int(time.time())
                 if not channel_writer:
@@ -12112,6 +12233,7 @@ def device_sign_out(device_id=None):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()  # It may have stopped his passkey: an open page elsewhere shows that too.
     result = {'ok': True, 'revoked_sessions': count, 'sign_out_results': results}
     if deferred or (binding and not caller and ids):
         # Conditional local cleanup is unconfirmed; never reveal whether this scope had a Health pairing.
@@ -12209,6 +12331,7 @@ def new_device_link():
         return _new_device_link_answer({'error': 'try_again'}, 503)
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()
     return _new_device_link_answer(said('done', row))
 
 
@@ -12389,7 +12512,7 @@ def devices_waiting_answer(key):
 @app.route('/auth/new-device/leave', methods=['POST'])
 def new_device_waits():
     """The waiting device about itself. Its private cookie is all it shows, and all it is told is how its own request stands."""
-    from storage import device_guard, known_devices
+    from storage import device_guard, device_passkeys, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe import remote_access
@@ -12413,11 +12536,203 @@ def new_device_waits():
         state = device_guard.state_of(row, now)
         if state == 'none':
             return _new_device_link_answer({'state': state})
+        at = _passkey_place(config)
+        way = device_passkeys.way(conn, row, at) if at else None
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
-            'invited': device_guard.of_another(conn, row['subject']),
+            'invited': device_guard.of_another(conn, row['subject']), **({'passkey': way} if way else {}),
             'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
                        'country': row['country'], 'via': row['via']}})
+
+
+def _passkey_place(config):
+    """Where his passkey for new devices is made and touched: a page at this Avibe's own address. None where there is no such way, and for a
+    page at another name of it: a browser asks for no key there that counts here."""
+    from storage.device_passkeys import SHIPS, place
+
+    cloud = config.remote_access.vibe_cloud if config is not None and SHIPS else None
+    at = place(cloud.public_url) if cloud and cloud.instance_kind != 'organization' else None
+    elsewhere = at is not None and _is_remote_access_request(config) and _effective_normalized_host() != at.rp_id
+    return None if elsewhere else at
+
+
+def _passkey_answer():
+    """What the browser gave for the touch. A few kilobytes; it is judged where the key is kept."""
+    body = request.json
+    answer = body['answer'] if isinstance(body, dict) and set(body) == {'answer'} else None
+    return answer if isinstance(answer, dict) and len(json.dumps(answer)) <= 16384 else None
+
+
+# The browser's names for it (https://w3c.github.io/webauthn). Anybody can send here: any other name is not written down.
+_PASSKEY_BROKEN = frozenset({'AbortError', 'ConstraintError', 'InvalidStateError', 'NotAllowedError', 'NotReadableError', 'NotSupportedError', 'SecurityError',
+                             'TimeoutError', 'TypeError', 'UnknownError'})
+
+
+def _passkey_was_not_given():
+    """Whether this says why the browser brought no answer: a sheet he closed, or one the system never showed. For the log alone, once a minute for each."""
+    from vibe.device_metadata import describe
+
+    body = request.json
+    broken = body['broken'] if isinstance(body, dict) and set(body) == {'broken'} else None
+    if not isinstance(broken, dict):
+        return False
+    name = broken.get('name') if isinstance(broken.get('name'), str) and broken['name'] in _PASSKEY_BROKEN else 'other'
+    after = broken.get('after') if type(broken.get('after')) is int and 0 <= broken['after'] <= 600_000 else -1
+    do = 'making it' if broken.get('do') == 'make' else 'touching it'
+    device = describe(request.headers)
+    # A sheet that never came is not lost behind one he closed, and a stranger fills no log: sixteen lines a minute at most.
+    _log_oauth_diag(f'passkey_broken:{device["kind"]}:{do}:{0 <= after < 700}',
+                    'a passkey for new devices was asked for and not given: %s after %d ms, %s, on %s %s%s', name, after, do,
+                    device['display_name'] or device['kind'], device['app_version'] or '', ', too long after the press' if broken.get('pressed') is False else '')
+    return True
+
+
+@app.route('/.well-known/webauthn', methods=['GET'])
+def no_other_address_has_his_passkey():
+    """Here an address may lend its passkeys to others. This one never does, whatever page lies at it."""
+    return _new_device_link_answer({'error': 'not_found'}, 404)
+
+
+@app.route('/auth/new-device/passkey/ask', methods=['POST'])
+@app.route('/auth/new-device/passkey', methods=['POST'])
+def new_device_passkey():
+    """The third way in: the browser that waits asks for a question and brings the touch.
+
+    The answer to a question asked at the computer itself comes here as well: the browser beside it opened this Avibe's own
+    address, for only there is a passkey made, and need not be signed in. Who knows that question was handed it there.
+    """
+    from storage import device_guard, device_passkeys as passkeys, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+
+    if _auth_rate_limited(waits=True):
+        return _auth_rate_limit_response()
+    config = _load_remote_access_config()
+    at = _passkey_place(config) if config is not None and _is_remote_access_request(config) else None
+    if at is None:
+        return _new_device_link_answer({'state': 'none'})
+    asks = request.path.endswith('/ask')
+    if not asks and _passkey_was_not_given():
+        return _new_device_link_answer({'state': 'noted'})
+    if not asks and (credential := _passkey_answer()) is None:
+        return _new_device_link_answer({'error': 'invalid_passkey_answer'}, 400)
+    ensure_sqlite_state()
+    binding = remote_access.device_binding(config)
+    browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
+
+    def open_one(conn, now):
+        """The request of this browser that may ask, or the question this answer is to, where this browser may bring it."""
+        if asks:
+            row = device_guard.of_browser(conn, binding, browser) if browser else None
+            return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
+        asked = passkeys.asked(conn, binding, credential)
+        if asked is None or asked['until'] <= now:
+            return None
+        if asked['browser'] == passkeys.HOST:
+            return asked if device_guard.owner_of(conn) is not None else None
+        return asked if asked['browser'] == browser and device_guard.by_key(conn, binding, asked['about']) is not None else None
+
+    # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
+    with get_cached_sqlite_engine().connect() as conn:
+        if open_one(conn, int(time.time())) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        now = int(time.time())  # It may have waited for its place.
+        if (found := open_one(conn, now)) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
+        if asks:
+            asked = passkeys.ask(conn, binding=binding, about=found['key'], browser=browser, now=now)
+            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked, 'id': passkeys.which(conn, binding, found['subject'])}})
+        if found['browser'] == passkeys.HOST:
+            state = passkeys.settle(conn, binding=binding, subject=device_guard.owner_of(conn), at=at, browser=passkeys.HOST, credential=credential, now=now)
+        else:
+            state = passkeys.prove(conn, binding=binding, at=at, browser=browser, credential=credential, now=now)
+    _tell_devices_waiting()
+    if state == 'made':
+        _tell_a_passkey_was_made(config)
+    return _new_device_link_answer({'state': state})
+
+
+def _tell_a_passkey_was_made(config, device=None, name=None):
+    """To his confirmed devices but the one it was made on (``device``; None: at this computer). Beside the answer, for it goes out to each."""
+    from datetime import datetime
+    from core.web_push_notifications import push_new_device
+    from vibe.i18n import t
+
+    title = t('newDevice.passkeyMade', config.language)
+    line = t('newDevice.linePlain', config.language, device=name or t('newDevice.unknown' if device else 'newDevice.host', config.language),
+             time=datetime.now().strftime('%H:%M'))
+
+    def tell():
+        try:
+            push_new_device(title, line, 'passkey', lambda: True, but=device)
+        except Exception:
+            logger.warning('the notice about a new passkey could not be sent', exc_info=True)
+
+    threading.Thread(target=tell, name='passkey-made', daemon=True).start()
+
+
+@app.route('/api/devices/passkeys', methods=['GET'])
+@app.route('/api/devices/passkeys/ask', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['DELETE'])
+def devices_passkeys():
+    """The owner's passkey for letting in a new device: how it stands, making it, touching it again after it was stopped, taking it away.
+
+    Asked for by himself, at this computer or where he is in while the switch is on: then he is on a confirmed device."""
+    from storage import device_guard, device_passkeys as passkeys
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
+    if not viewer or not viewer[0] or config is None or not reads and not _his_own_answer(viewer):
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    asks, do, credential = request.path.endswith('/ask'), None, None
+    if asks:
+        body = request.json
+        do = body.get('do') if isinstance(body, dict) and set(body) == {'do'} else None
+        if do not in (passkeys.MAKE, passkeys.TOUCH):
+            return jsonify({'error': 'invalid_passkey_question'}), 400
+    elif request.method == 'POST' and (credential := _passkey_answer()) is None:
+        return jsonify({'error': 'invalid_passkey_answer'}), 400
+    ensure_sqlite_state()
+    binding, at = viewer[0], _passkey_place(config)
+    here = f'session:{viewer[3]}' if viewer[3] else passkeys.HOST  # Whoever asks brings the answer.
+    engine = get_cached_sqlite_engine()
+    with engine.connect() if reads else engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+        now = int(time.time())
+        if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3]):
+            return jsonify({'error': 'owner_required'}), 403
+        his = device_guard.owner_of(conn) if at is not None and device_guard.is_on(conn) else None
+        if his is None:
+            return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+        if request.method == 'DELETE':
+            passkeys.remove(conn, binding, his)
+        if reads or request.method == 'DELETE':
+            return _passkeys_said(passkeys.standing(conn, binding, his, at))
+        if asks:
+            if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
+                return jsonify({'error': 'no_passkeys_here'}), 409
+            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now),
+                        **({'id': passkeys.which(conn, binding, his)} if do == passkeys.TOUCH else {})}
+            # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
+            return _passkeys_said({'question': question} if viewer[3] else {
+                'go': f"{at.origin}/new-device/passkey#{now + passkeys.ASK_SECONDS}.{'.'.join(question.values())}"})
+        state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
+        device, name = _caller_device(conn, viewer)
+    _tell_devices_waiting()  # His other open pages show the row as well.
+    if state == 'made':
+        _tell_a_passkey_was_made(config, device, name)
+    return _passkeys_said({'state': state})
+
+
+def _passkeys_said(body):
+    response = jsonify(body)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 _unbind_confirmations = {}
@@ -17247,6 +17562,11 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None:
+                # The room owns the question, even when another Session owns
+                # the answering Turn. A negative admission is itself durable.
+                from storage.archive_writes import rehydrate
+                rehydrate(conn, session_id, reserved=True)
             if answer is not None and answer.quick and where.topic:
                 from core.topic_ending import press
 
@@ -17406,6 +17726,10 @@ async def sessions_messages_create(session_id: str):
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
+                if quota_wake:
+                    from storage import quota_continuations
+
+                    quota_continuations.try_now(conn, row)
             else:
                 from storage import empty_topic
 
@@ -22087,16 +22411,20 @@ def _show_page_content_stamp(session_id: str) -> str | None:
 
 
 # Vite's HMR client reloads the page whenever its socket closes and the server
-# answers a ping again. A phone drops every socket when the App or browser goes
-# to the background, so each return reloaded an already-loaded Show Page and
-# lost its state. This wraps only the `vite-hmr` socket: a drop after the page
-# has been hidden reconnects quietly, so Vite never sees it. A drop while the
-# page stayed visible (a runtime restart), or a reconnect that does not open,
-# still reaches Vite, which then pings and reloads as before. After a quiet
-# reconnect the page reloads once only if its source changed while it was
-# away (see _show_page_content_stamp), so an Agent's edit is not missed. Runs
-# before the page's first module script, so it is in place when Vite opens
-# its socket.
+# answers a ping again. A Show Page loses its socket when a phone goes to the
+# background, when the line from outside is changed and when the runtime
+# restarts, and each time lost the reader's place and what he had typed. This
+# wraps only the `vite-hmr` socket: once it has opened, a drop reconnects
+# quietly and Vite never sees it. After the reconnect the page reloads only if
+# its source changed meanwhile (see _show_page_content_stamp), so an Agent's
+# edit is not missed. A reconnect that does not open, or is closed at once (so
+# the server tells a session that has ended), asks for the page's own
+# document: refused or sent to the sign-in, the page reloads, so its reader
+# stands there and not on a dead page; the source unchanged, the socket is
+# tried again with the token of the runtime that runs now; no answer, it waits.
+# A page without a stamp keeps the older rule: only a drop around a trip to the
+# background is quiet, any other is Vite's. Runs before the page's first module
+# script, so it is in place when Vite opens its socket.
 _SHOW_HMR_RESUME_SCRIPT = """
 (function(){
   var Native=globalThis.WebSocket;
@@ -22140,41 +22468,111 @@ _SHOW_HMR_RESUME_SCRIPT = """
     self.close=function(code,reason){closedByPage=true;if(current)current.close(code,reason);};
     var show=globalThis.__AVIBE_SHOW__||{};
     var baselineTimer=null;
-    function withSourceStamp(run){
-      if(!show.contentStamp||!show.basePath||typeof fetch!=='function')return;
-      fetch(show.basePath,{cache:'no-store',credentials:'same-origin'})
-        .then(function(response){return response.ok?response.text():'';})
-        .then(function(html){
-          var match=/"contentStamp":"([^"]*)"/.exec(html);
-          if(match)run(match[1]);
+    function canAsk(){return !!(show.contentStamp&&show.basePath&&typeof fetch==='function');}
+    function read(path){
+      var stop=typeof AbortController==='function'?new AbortController():null;
+      var timer=setTimeout(function(){if(stop)stop.abort();},10000);
+      function done(answer){clearTimeout(timer);return answer;}
+      // Not followed: a sign-in elsewhere would only look like no answer.
+      return fetch(path,{cache:'no-store',credentials:'same-origin',redirect:'manual',signal:stop?stop.signal:undefined})
+        .then(function(response){
+          if(!response.ok)return {status:response.type==='opaqueredirect'?302:response.status,text:''};
+          // The page that stands in while the runtime starts again: not yet.
+          if(response.headers&&response.headers.get('X-Avibe-Show-Recovery'))return {status:503,text:''};
+          return response.text().then(function(text){return {status:200,text:text};});
         })
-        .catch(function(){});
+        .then(done,function(){return done({status:0,text:''});});
     }
-    function reloadIfSourceChanged(){
-      withSourceStamp(function(stamp){if(stamp!==show.contentStamp)location.reload();});
+    // The stamp of the source now; 'gone' when this page is no longer given to
+    // its reader, null when nobody answers. Inside Avibe's own page or the App
+    // the page around it brings the sign-in: here it is no answer yet.
+    function askSource(run){
+      if(!canAsk())return;
+      read(show.basePath).then(function(answer){
+        var match=/"contentStamp":"([^"]*)"/.exec(answer.text);
+        var refused=[403,404,410].indexOf(answer.status)>=0;
+        // This very page without a stamp: its reader may only read it now.
+        var lowered=answer.text.indexOf('__AVIBE_SHOW__')>=0;
+        var signIn=window.parent===window&&[200,302,401].indexOf(answer.status)>=0;
+        run(match?match[1]:refused||lowered||signIn?'gone':null);
+      });
+    }
+    function withSourceStamp(run){
+      askSource(function(stamp){if(stamp&&stamp!=='gone')run(stamp);});
+    }
+    // Spread a little, so that many open pages do not come back in one step.
+    function later(wait,run){
+      function go(){clearTimeout(timer);window.removeEventListener('online',soon);run();}
+      function soon(){clearTimeout(timer);timer=setTimeout(go,Math.random()*2000);}
+      var timer=setTimeout(go,wait*(1+Math.random()*0.3));
+      window.addEventListener('online',soon);
+    }
+    // A runtime that was started again takes only its own token.
+    function renewToken(run){
+      read(show.basePath+'@vite/client').then(function(answer){
+        var match=/const wsToken = "([^"]+)"/.exec(answer.text);
+        if(match)url=String(url).replace(/([?&]token=)[^&]*/,function(_,key){return key+match[1];});
+        run();
+      });
+    }
+    // The line is cut, or the runtime away: stay as we are until we know more.
+    function retry(lost,wait){
+      function mine(){return current===lost&&!closedByPage;}
+      later(wait,function(){whenVisible(function(){
+        if(!mine())return;
+        var next=Math.min(wait*2,15000);
+        askSource(function(stamp){
+          if(!mine())return;
+          if(stamp===null){retry(lost,next);return;}
+          if(stamp!==show.contentStamp){location.reload();return;}
+          renewToken(function(){if(mine())connect(true,next);});
+        });
+      });});
+    }
+    // The socket is back: was there an edit meanwhile? Asked until somebody
+    // answers, for an open socket tells nothing of what it missed.
+    var unsure=false;
+    function reloadIfSourceChanged(socket,wait){
+      function mine(){return current===socket&&socket.readyState===1&&!closedByPage;}
+      if(!canAsk())return;
+      unsure=true;
+      askSource(function(stamp){
+        if(!mine())return;
+        if(stamp===null){
+          later(wait,function(){whenVisible(function(){
+            if(mine())reloadIfSourceChanged(socket,Math.min(wait*2,15000));
+          });});
+          return;
+        }
+        unsure=false;
+        if(stamp!==show.contentStamp)location.reload();
+      });
     }
     // An update Vite applied live is source the page already shows: move the
-    // baseline so the next return does not reload for it.
+    // baseline so the next return does not reload for it. Not before the
+    // question above is answered: it would hide the edit that was missed.
     function refreshBaseline(socket){
       clearTimeout(baselineTimer);
       baselineTimer=setTimeout(function(){
         withSourceStamp(function(stamp){
-          if(current===socket&&socket.readyState===1)show.contentStamp=stamp;
+          if(current===socket&&socket.readyState===1&&!unsure)show.contentStamp=stamp;
         });
       },300);
     }
-    function connect(reconnecting){
+    function connect(reconnecting,wait){
       var socket=new Native(url,protocols);
       var opened=false;
+      var openedAt=0;
       var hidesAtOpen=hides;
       current=socket;
       socket.addEventListener('open',function(){
         opened=true;
+        openedAt=Date.now();
         hidesAtOpen=hides;
         var queued=pending;pending=[];
         queued.forEach(function(data){socket.send(data);});
         if(!reconnecting)self.dispatchEvent(new Event('open'));
-        else reloadIfSourceChanged();
+        else reloadIfSourceChanged(socket,1000);
       });
       socket.addEventListener('message',function(event){
         if(current!==socket)return;
@@ -22189,9 +22587,12 @@ _SHOW_HMR_RESUME_SCRIPT = """
         clearTimeout(baselineTimer);
         // A background drop arrives while hidden or right after the return.
         // A reconnect that a second trip away dropped before it opened gets
-        // another try; any other drop is Vite's to handle.
+        // another try. One that did not open, or not for long, asks first, with
+        // a pause that grows.
         var away=hidden()||(hides!==hidesAtOpen&&Date.now()-shownAt<10000);
-        if((opened||reconnecting)&&!closedByPage&&away){
+        var brief=!opened||Date.now()-openedAt<5000;
+        if(reconnecting&&brief&&!closedByPage&&!away&&canAsk()){retry(socket,wait||1000);return;}
+        if((opened||reconnecting)&&!closedByPage&&(away||canAsk())){
           whenVisible(function(){if(current===socket)connect(true);});
           return;
         }

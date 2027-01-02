@@ -63,7 +63,7 @@ it.each([true, false])('shows how it stands when the answer to turning it (on: %
   expect(stands()).toBe(String(on));
   expect(screen.queryByText('没有完成，请再试一次。')).toBeNull();
   // On, he is asked to look through the list all the same.
-  expect(document.querySelector('[data-guard-just-on]')?.textContent ?? null).toEqual(on ? expect.stringContaining('下面 2 台设备') : null);
+  expect(document.querySelector('[data-guard-just-on]')?.textContent ?? null).toEqual(on ? expect.stringContaining('下面这 2 台算已确认') : null);
 });
 
 it('says that it did not go through, until it is seen to have changed after all', async () => {

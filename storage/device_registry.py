@@ -13,6 +13,8 @@ from core import device_channel_release
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
+from storage.models import remote_device_passkey_asks as asks
+from storage.models import remote_device_passkeys as passkeys
 from storage.models import remote_device_sessions as sessions
 from storage import device_activity, device_functions, device_guard, device_health_registry, device_proofs, known_devices
 from storage import device_push_registry as device_push
@@ -100,7 +102,7 @@ def retire_every_binding(name, *, now, successor):
     epochs = set()
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
-        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding)
+        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding, passkeys.c.binding, asks.c.binding)
                  for binding in conn.scalars(select(column).distinct())}
         if device_channel_release.SHIPS_V1:
             from storage import browser_channel_lifecycle, device_channel_registry as channel
@@ -899,7 +901,7 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             known_devices.address_changed(conn, ids, binding=binding, now=now)
         else:
             # The same choice as `stmt`, over every device remembered and not only those with a session.
-            for row in known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None,
+            for row in known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None, now=now,
                                             subject=subject if (caller if device_id is None else not owner) else None):
                 known_devices.tell_ended(conn, row, now=now, actor=actor or (keeper.device_id if keeper else 'host'), actor_subject=subject)
         prune(conn, now)

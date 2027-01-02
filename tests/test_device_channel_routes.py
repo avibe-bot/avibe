@@ -17,8 +17,14 @@ def test_shipping_release_registers_native_routes_and_signed_self_routes():
     # The HTTP floor is any signed role; the handler checks the exact live SID and installation.
     for path in (routes.SIGNED_LINK_PATH, routes.SIGNED_APPROVAL_PATH):
         assert required_instance_role('POST', path) == 'viewer'
+    # Self-initiated Health connect is strictly Owner-only at both HTTP and handler boundaries.
+    assert required_instance_role('POST', routes.SIGNED_HEALTH_CONNECT_PATH) == 'owner'
     registered = {(method, route.path) for route in ui_server.app.routes for method in (getattr(route, 'methods', ()) or ())}
-    assert routes.CHANNEL_NATIVE_ROUTES | {('POST', routes.SIGNED_LINK_PATH), ('POST', routes.SIGNED_APPROVAL_PATH)} <= registered
+    assert routes.CHANNEL_NATIVE_ROUTES | {
+        ('POST', routes.SIGNED_LINK_PATH),
+        ('POST', routes.SIGNED_APPROVAL_PATH),
+        ('POST', routes.SIGNED_HEALTH_CONNECT_PATH),
+    } <= registered
 
 
 def test_unproved_listener_refuses_native_work_without_forgetting_pair(monkeypatch):

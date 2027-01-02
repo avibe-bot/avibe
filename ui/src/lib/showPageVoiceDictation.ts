@@ -43,6 +43,7 @@ import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from './voiceContext';
 import {
   VoiceRealtimeSession,
+  type VoiceRealtimeCleanupProgress,
   type VoiceRealtimeOptions,
   type VoiceRealtimePreview,
   type VoiceRealtimeTimings,
@@ -66,7 +67,7 @@ type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'> 
   enableProgressiveFallback?: (segmentMs?: number) => void;
 };
 type VoiceRealtime = Pick<VoiceRealtimeSession, 'abort' | 'finish' | 'sendPcm' | 'start'>
-  & Partial<Pick<VoiceRealtimeSession, 'timings'>>;
+  & Partial<Pick<VoiceRealtimeSession, 'timings' | 'streamCleanupMinChars'>>;
 type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
 
 export type VoiceDictationMetrics = {
@@ -92,6 +93,8 @@ export type ShowPageVoiceDictationInput = {
   onPreview?: (text: string) => void;
   /** The same preview, with the settled text and the tail the recognizer may still revise apart. */
   onPreviewParts?: (preview: VoiceRealtimePreview) => void;
+  /** Called as closed tidied stretches stream back after release on long takes. */
+  onCleanupProgress?: (progress: VoiceRealtimeCleanupProgress) => void;
   /** The conversation this dictation is spoken into, for realtime recognition and its HTTP
    *  fallback alike; one still loading is waited for briefly (`resolveVoiceContext`). */
   context?: VoiceContextSource;
@@ -574,6 +577,15 @@ export class ShowPageVoiceDictation {
     return this.trace.captureClass();
   }
 
+  /** Minimum spoken character count advertised by the active realtime server for in-place
+   *  streaming cleanup, or `null` when realtime failed or the server does not support it. */
+  streamCleanupMinChars(): number | null {
+    if (!this.realtime || this.realtimeState === 'failed' || this.captureError !== undefined) {
+      return null;
+    }
+    return this.realtime.streamCleanupMinChars?.() ?? null;
+  }
+
   /** Realtime path and timing summary for hold-to-talk reliability telemetry. */
   metrics(): VoiceDictationMetrics {
     this.captureRealtimeTimings();
@@ -904,6 +916,16 @@ export class ShowPageVoiceDictation {
         }
         this.input.onPreview?.(combined);
         this.input.onPreviewParts?.(preview);
+      },
+      onCleanupProgress: (progress) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+          || this.setAsideRequested
+          || this.realtimeState === 'failed'
+        ) return;
+        this.input.onCleanupProgress?.(progress);
       },
       onError: (error) => {
         this.handleRealtimeFailure(generation, error);

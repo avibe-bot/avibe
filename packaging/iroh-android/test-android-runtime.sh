@@ -545,10 +545,16 @@ run_capture() {
 
   local tcpdump_stopped=0
   for _ in $(seq 1 15); do
-    if ! "${adb_cmd[@]}" shell "kill -0 $remote_pid" >/dev/null 2>&1; then
+    local stop_state
+    stop_state=$("${adb_cmd[@]}" shell "if kill -0 $remote_pid 2>/dev/null; then echo alive; else echo stopped; fi" | tr -d '\r\n')
+    if [[ "$stop_state" = "stopped" ]]; then
       tcpdump_stopped=1
       break
     fi
+    [[ "$stop_state" = "alive" ]] || {
+      echo "ERROR: unexpected remote tcpdump stop-check output for pid $remote_pid: '$stop_state'" >&2
+      exit 1
+    }
     sleep 1
   done
   [[ "$tcpdump_stopped" -eq 1 ]] || {

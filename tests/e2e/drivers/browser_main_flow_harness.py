@@ -248,6 +248,12 @@ def _b64url_uint(value: int) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def _authority(host: str, port: int) -> str:
+    """How a browser names it. An Avibe's own name stands for port 443: there the browser is told where to find it
+    (``--host-resolver-rules``), as some things exist only under such a name."""
+    return host if host.endswith(".avibe.bot") else f"{host}:{port}"
+
+
 def _generate_loopback_tls_cert(target_dir: Path, hostnames: tuple[str, ...]) -> tuple[Path, Path]:
     """Create an ephemeral self-signed SAN certificate for loopback hostnames."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -451,7 +457,7 @@ class LoopbackOIDCProvider:
                             "created_at": time.time(),
                         }
                     callback_url = (
-                        f"https://{client.public_host}:{client.tls_port}/auth/callback"
+                        f"https://{_authority(client.public_host, client.tls_port)}/auth/callback"
                         f"?{urllib.parse.urlencode({'code': code, 'state': state})}"
                     )
                     with provider._lock:
@@ -710,7 +716,7 @@ class LoopbackTLSProxy:
             is_event_stream = is_upgrade or path == "/api/events" or path.startswith("/api/events?")
             if not is_upgrade:
                 filtered_headers.append(("Connection", "close"))
-            filtered_headers.append(("X-Forwarded-Host", f"{self.public_host}:{self.port}"))
+            filtered_headers.append(("X-Forwarded-Host", _authority(self.public_host, self.port)))
             filtered_headers.append(("X-Forwarded-Proto", "https"))
             filtered_headers.append(("X-Forwarded-For", "127.0.0.1"))
 
@@ -925,7 +931,7 @@ class IsolatedAvibeInstance:
 
     @property
     def origin(self) -> str:
-        return f"https://{self.public_host}:{self.tls_proxy.port}"
+        return f"https://{_authority(self.public_host, self.tls_proxy.port)}"
 
     def set_agent_mode(self, mode: str) -> None:
         if mode not in ("reply", "error"):
@@ -1191,7 +1197,7 @@ class IsolatedAvibeInstance:
                         conn.request(
                             "GET",
                             "/api/session",
-                            headers={"Host": f"{self.public_host}:{self.tls_proxy.port}"},
+                            headers={"Host": _authority(self.public_host, self.tls_proxy.port)},
                         )
                         resp = conn.getresponse()
                         body = resp.read()

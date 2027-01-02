@@ -42,12 +42,15 @@ const REPLY_CONTEXT_CAPABILITY = 'realtime_reply_context';
 const USER_PREVIOUS_CONTEXT_CAPABILITY = 'realtime_user_previous_context';
 
 export type VoiceRealtimePreview = { text: string; stash: string };
+export type VoiceRealtimeCleanupProgress = { text: string; rest: string; spokenEnd: number };
 export type VoiceRealtimeFinal = {
   text: string;
   cleanup: 'success' | 'fallback';
   asrFinishMs?: number;
   cleanupMs?: number;
 };
+
+const DEFAULT_STREAM_CLEANUP_MIN_CHARS = 90;
 
 export type VoiceRealtimeOptions = {
   before: string;
@@ -67,6 +70,8 @@ export type VoiceRealtimeOptions = {
   ) => Promise<AvibeWebSocketConnection>;
   onReady?: () => void;
   onPreview?: (preview: VoiceRealtimePreview) => void;
+  /** Called as closed tidied stretches arrive from a streaming-cleanup-capable server on long takes. */
+  onCleanupProgress?: (progress: VoiceRealtimeCleanupProgress) => void;
   /** Called from `sendPcm` with whether outbound audio was already backed up *before* queuing
    *  the new frame (socket not open/started, pending JS frames, or non-zero `bufferedAmount`). */
   onWireSend?: (backedUp: boolean) => void;
@@ -100,8 +105,9 @@ const parseOptionalTimingMs = (value: unknown): number | undefined => (
 
 export const parseVoiceRealtimeMessage = (value: unknown):
   | { type: 'ack' }
-  | { type: 'ready'; protocol: string }
+  | { type: 'ready'; protocol: string; streamCleanup?: boolean; streamCleanupMinChars?: number }
   | { type: 'preview'; text: string; stash: string }
+  | { type: 'cleanup'; text: string; rest: string; spokenEnd: number }
   | { type: 'final'; text: string; cleanup: 'success' | 'fallback'; asrFinishMs?: number; cleanupMs?: number }
   | { type: 'error'; code: string }
   | { type: 'finished' }
@@ -117,7 +123,17 @@ export const parseVoiceRealtimeMessage = (value: unknown):
   const message = parsed as Record<string, unknown>;
   if (message.type === 'ack') return { type: 'ack' };
   if (message.type === 'ready' && message.protocol === VOICE_REALTIME_PROTOCOL) {
-    return { type: 'ready', protocol: VOICE_REALTIME_PROTOCOL };
+    const streamCleanup = message.streamCleanup === true;
+    const minChars = typeof message.streamCleanupMinChars === 'number'
+      && Number.isFinite(message.streamCleanupMinChars)
+      && message.streamCleanupMinChars >= 1
+      ? Math.round(message.streamCleanupMinChars)
+      : undefined;
+    return {
+      type: 'ready',
+      protocol: VOICE_REALTIME_PROTOCOL,
+      ...(streamCleanup ? { streamCleanup: true, streamCleanupMinChars: minChars ?? DEFAULT_STREAM_CLEANUP_MIN_CHARS } : {}),
+    };
   }
   if (
     message.type === 'preview'
@@ -125,6 +141,21 @@ export const parseVoiceRealtimeMessage = (value: unknown):
     && typeof message.stash === 'string'
   ) {
     return { type: 'preview', text: message.text, stash: message.stash };
+  }
+  if (
+    message.type === 'cleanup'
+    && typeof message.text === 'string'
+    && typeof message.rest === 'string'
+    && typeof message.spokenEnd === 'number'
+    && Number.isFinite(message.spokenEnd)
+    && message.spokenEnd >= 0
+  ) {
+    return {
+      type: 'cleanup',
+      text: message.text,
+      rest: message.rest,
+      spokenEnd: Math.round(message.spokenEnd),
+    };
   }
   if (
     message.type === 'final'
@@ -200,6 +231,7 @@ export class VoiceRealtimeSession {
   private readyMs?: number;
   private asrFinishMs?: number;
   private cleanupMs?: number;
+  private cleanupStreamMinChars: number | null = null;
 
   constructor(options: VoiceRealtimeOptions) {
     this.options = options;
@@ -234,6 +266,12 @@ export class VoiceRealtimeSession {
       ...(this.asrFinishMs !== undefined ? { asrFinishMs: this.asrFinishMs } : {}),
       ...(this.cleanupMs !== undefined ? { cleanupMs: this.cleanupMs } : {}),
     };
+  }
+
+  /** Minimum spoken character count advertised by the server for in-place streaming cleanup,
+   *  or `null` when the connected server does not advertise `streamCleanup` (older server). */
+  streamCleanupMinChars(): number | null {
+    return this.cleanupStreamMinChars;
   }
 
   async start(): Promise<void> {
@@ -409,6 +447,9 @@ export class VoiceRealtimeSession {
         const message = parseVoiceRealtimeMessage((event as MessageEvent).data);
         if (!message || message.type !== 'ready') return;
         handshakeCompleted = true;
+        this.cleanupStreamMinChars = message.streamCleanup
+          ? (message.streamCleanupMinChars ?? DEFAULT_STREAM_CLEANUP_MIN_CHARS)
+          : null;
         this.capturingStandbyReplay = false;
         this.standbySentAudio = [];
         this.standbyReplayOverflow = false;
@@ -540,6 +581,13 @@ export class VoiceRealtimeSession {
     } else if (message.type === 'preview') {
       this.options.onWireEcho?.('preview');
       this.options.onPreview?.(message);
+    } else if (message.type === 'cleanup') {
+      if (this.aborted || this.finished) return;
+      this.options.onCleanupProgress?.({
+        text: message.text,
+        rest: message.rest,
+        spokenEnd: message.spokenEnd,
+      });
     } else if (message.type === 'final') {
       if (this.aborted || this.finished) return;
       this.finished = true;

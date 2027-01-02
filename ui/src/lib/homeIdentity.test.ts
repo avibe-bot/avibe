@@ -2263,4 +2263,100 @@ describe('home + person identity contract', () => {
     );
     expect((await docVerifyB.voiceStore.readVoiceTakes('ses_b')).map((t) => t.id)).toEqual(['take-quota-b']);
   });
+
+  it('prevents a post-invalidation readAuthSession() from joining an older in-flight /api/session GET', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { createWorkbenchEventsController } = await import('./apiClient/workbenchEvents');
+    const { createApiTransport } = await import('./apiClient/transport');
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchSpy = vi.fn(
+      () => new Promise<Response>((resolve) => { resolvers.push(resolve); }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const transport = createApiTransport({ showToast: vi.fn(), tRef: { current: ((k: string) => k) as never } });
+    const controller = createWorkbenchEventsController({
+      transport,
+      clearSessionDraftCaches: vi.fn(),
+      syncSessionDrafts: vi.fn(),
+    } as never);
+
+    // First /api/session read starts before invalidation.
+    const firstRead = controller.readAuthSession({ quiet: true });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Invalidation runs (e.g. foreground resume / reconnect) while first read is still in flight.
+    docA.homeIdentity.invalidateConfirmedHomeIdentity();
+
+    // Second /api/session read after invalidation MUST start a fresh underlying fetch, never join fetch #1.
+    const secondRead = controller.readAuthSession({ quiet: true });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Delayed first response resolves with Home A -> MUST NOT re-confirm sending!
+    resolvers[0](new Response(JSON.stringify(remoteSession(HOME_A, 'alice')), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await firstRead;
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(false);
+
+    // Fresh post-invalidation response resolves -> confirms live session.
+    resolvers[1](new Response(JSON.stringify(remoteSession(HOME_A, 'alice')), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await secondRead;
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+  });
+
+  it('retires legacy v1 draft on cloud autosave acknowledgement even when quota rejected the initial v2 write with no further edits', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const backing = new Map<string, string>([
+      [
+        'avibe.session-draft.v1.ses_qautosave',
+        JSON.stringify({
+          version: 1,
+          text: 'original legacy words',
+          serverUpdatedAt: null,
+          dirty: true,
+          mutationId: 'm_old',
+          savedAt: Date.now() - 5000,
+        }),
+      ],
+    ]);
+    const quotaStorage: Storage = {
+      get length() { return backing.size; },
+      clear: () => backing.clear(),
+      getItem: (k) => backing.get(k) ?? null,
+      key: (i) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k) => { backing.delete(k); },
+      // Simulate quota full until the legacy v1 key is removed (then room opens for clean v2).
+      setItem: (k, v) => {
+        if (backing.has('avibe.session-draft.v1.ses_qautosave')) {
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+        backing.set(k, v);
+      },
+    };
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(quotaStorage),
+    );
+    persistence.cache('ses_qautosave', 'edited words');
+    expect(backing.has('avibe.session-draft.v1.ses_qautosave')).toBe(true);
+
+    // Autosave succeeds without any further keystroke -> v1 must be retired and peek() must NOT return old legacy words.
+    const saved = await persistence.save('ses_qautosave', 'edited words', async () => ({
+      ok: true,
+      server: { text: 'edited words', updatedAt: 'r1' },
+    }));
+    expect(saved.ok).toBe(true);
+    expect(backing.has('avibe.session-draft.v1.ses_qautosave')).toBe(false);
+    expect(persistence.peek('ses_qautosave')).toBe('edited words');
+  });
 });

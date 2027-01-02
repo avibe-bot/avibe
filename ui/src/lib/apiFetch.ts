@@ -3,6 +3,7 @@ import { appLanguageFor, LANGUAGE_CHOICE_KEY, type AppLanguage } from '../i18n/o
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
 import {
   canSendWorkForOrigin,
+  getHomeInvalidationGeneration,
   isDocumentHomeMismatched,
   isLiveSessionConfirmed,
   ORIGIN_INSTANCE_HEADER,
@@ -375,7 +376,13 @@ export async function apiFetch(
     && init.cache !== 'reload';
 
   if (isDeduplicableGet) {
-    const key = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    const baseKey = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    // Partition own `/api/session` single-flight dedupe by invalidation
+    // generation so a post-invalidation read never joins an older in-flight
+    // request and tags a delayed pre-invalidation response as fresh.
+    const key = isOwnSessionRead(input)
+      ? `${baseKey}\n__homeGen=${getHomeInvalidationGeneration()}`
+      : baseKey;
     return runSingleFlightGet(key, input as string | URL, init.signal ?? undefined, async (sharedSignal) => {
       const requestHeaders = new Headers(headers);
       const fetchInit: RequestInit = { ...nextInit, headers: requestHeaders };

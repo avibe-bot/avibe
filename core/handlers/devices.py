@@ -186,16 +186,22 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
 
 
-def health_status(ctx):
+def health_people(ctx):
+    _enabled()
+    from core.handlers.device_health_service import people
+    return people(ctx)
+
+
+def health_status(ctx, *, person=None):
     _enabled()
     from core.handlers.device_health_service import status
-    return status(ctx, open_source=ctx.open_source)
+    return status(ctx, person=person, open_source=ctx.open_source)
 
 
-def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
+def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None, person=None):
     _enabled()
     from core.handlers.device_health_service import read
-    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,open_source=ctx.open_source)
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,person=person,open_source=ctx.open_source)
 
 
 def disconnect_health(ctx, *, device=None):
@@ -355,11 +361,32 @@ def report_manifest(token, data, *, open_source=None):
     return result
 
 
+def request_self_health_connect(context, viewer, *, open_source=None):
+    _enabled()
+    require_health_instance()
+    from core.handlers import device_schedule
+    from core.mobile_health_authority import require_health_authority
+    require_health_authority(context)
+    if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
+        raise MobileError('instance_not_eligible', 403)
+    with _preflight_read() as db:
+        device_id = registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))['device_id']
+
+    def check_issuer(reg, now):
+        if registry.issuer(reg, viewer[0], viewer[1], viewer[3], now)['device_id'] != device_id:
+            raise MobileError('instance_not_eligible', 403)
+
+    ctx = device_schedule.Invocation(session_id=None, authority=context, open_source=open_source)
+    return device_schedule.create_request(
+        ctx, 'health.connect', {}, device=device_id, wait=0, reuse_open=True, check_device=check_issuer,
+    )
+
+
 def issue_health_approval(context, viewer, data, *, open_source=None):
     _enabled()
     require_health_instance()
     from core.handlers.device_health_transaction import live_writer
-    from core.mobile_health_authority import require_health_authority
+    from core.mobile_health_authority import require_health_authority, require_health_owner
     object_fields(data, {'id', 'metrics', 'display_id'})
     text(data['id']); metrics(data['metrics'])
     if not registry.usable_epoch(data['display_id']):
@@ -367,6 +394,7 @@ def issue_health_approval(context, viewer, data, *, open_source=None):
     require_health_authority(context)
     if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
         raise MobileError('instance_not_eligible', 403)
+    require_health_owner(context, 'connect')  # also a request that was open before this rule
     with _preflight_read() as db:
         registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
     with live_writer(open_source=open_source, new_health_work=True) as w:

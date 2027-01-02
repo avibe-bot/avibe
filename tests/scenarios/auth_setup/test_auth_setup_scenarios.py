@@ -1035,6 +1035,11 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
             assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
             assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
             assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
+        with store.transaction(read_only=True) as db:
+            audits = [dict(row) for row in db.execute('SELECT * FROM accesses')]
+        assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id
+                   for r in audits) is (instance_kind == 'personal')
+        assert '987654321' not in json.dumps(audits)
         assert devices.erase_health(ctx) == {'purged': True}
     from tests.fixtures.device_storage.released_health_days import dated_upload
     stale_upload = dict(dated_upload(seq=22, day=day, names=['steps']),
@@ -1047,8 +1052,8 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     with store.transaction(read_only=True) as db:
         assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
         audits = [dict(row) for row in db.execute('SELECT * FROM accesses')]
-    assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id
-               for r in audits) is (instance_kind == 'personal')
+    assert not any(r['operation'] == 'health.read' for r in audits)
+    assert any(r['operation'] == 'health.revoke' and r['session_id'] == session_id for r in audits)
     assert '987654321' not in json.dumps(audits)
 
 

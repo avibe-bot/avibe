@@ -245,6 +245,10 @@ def test_a_letter_and_his_words_keep_their_order_and_a_read_letter_does_not_retu
     _accept(h, read, into_turn=turn, finish=False)
     _consume(h, "msg_" + read.id, 2)
     _accept(h, unread, into_turn=turn, finish=False)
+    # Simulate a live steer, not the fixture's default next-Turn priority.
+    with h.engine.begin() as conn:
+        table = store.message_deliveries
+        conn.execute(table.update().where(table.c.id == 'msg_' + unread.id).values(priority='p1'))
     _steer_words(h, turn, "Mine", now="2099-01-01T00:00:01Z")
     _steer_words(h, turn, "Pressed", now="2099-01-01T00:00:02Z", author="harness", source="harness", message_type="harness", author_name="show_intent")
     assert _settle(h.engine, turn, {"output_provenance": {"read_through": 2}})

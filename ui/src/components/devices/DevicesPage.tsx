@@ -41,6 +41,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
+import { usePasskey } from './usePasskey';
 import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
@@ -52,13 +53,25 @@ const FOLLOW_FOR_MS = 120_000;
 /** Bound on holding the finishing spinner after damaged sign-in reaches `bound` while waiting for the first status read. */
 const DAMAGED_SIGN_IN_SETTLE_MS = 10_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
-const MemoDevicesPageView = memo(function MemoDevicesPageView({
-  timeDisplayKey: _timeDisplayKey,
-  ...props
-}: DevicesPageViewProps & { timeDisplayKey: string }) {
-  void _timeDisplayKey;
-  return <DevicesPageView {...props} />;
-});
+const MemoDevicesPageView = memo(
+  function MemoDevicesPageView({
+    timeDisplayKey: _timeDisplayKey,
+    ...props
+  }: DevicesPageViewProps & { timeDisplayKey: string }) {
+    void _timeDisplayKey;
+    return <DevicesPageView {...props} />;
+  },
+  (prev, next) => {
+    const keys = Object.keys(next) as Array<keyof typeof next>;
+    if (keys.length !== Object.keys(prev).length) return false;
+    for (const key of keys) {
+      // Raw `now` ticks are gated by `timeDisplayKey` (calendar day, relative-time buckets, and unbind releaseAt crossing).
+      if (key === 'now') continue;
+      if (!Object.is(prev[key], next[key])) return false;
+    }
+    return true;
+  },
+);
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -1123,6 +1136,9 @@ export function DevicesPage() {
     const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
     return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
   }, [guardChange, snapshot.devices, snapshot.guard]);
+  const { passkey, onMakePasskey, onRemovePasskey } = usePasskey({
+    may: snapshot.guard?.canChange === true, on: snapshot.guard?.on, devices: remoteDevices(snapshot.devices).map((each) => each.id).sort().join(), remote,
+  });
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1142,10 +1158,12 @@ export function DevicesPage() {
   const handleOpenDownloads = useCallback(() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer'), []);
   const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
 
-  const timeDisplayKey = useMemo(
-    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now, Boolean(measurement.result)),
-    [activity, devices, measurement.result, now, snapshot.unlinkedHealth],
-  );
+  const unbindReleaseAt = unbindProp?.state === 'done' ? unbindProp.releaseAt : undefined;
+  const timeDisplayKey = useMemo(() => {
+    const base = computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now, Boolean(measurement.result));
+    const unbindPast = unbindReleaseAt && Date.parse(unbindReleaseAt) <= now ? '1' : '0';
+    return `${base}|${unbindPast}`;
+  }, [activity, devices, measurement.result, now, snapshot.unlinkedHealth, unbindReleaseAt]);
 
   // Reserve the route band skeleton inside ReachCard only while reach is on and at least one of
   // the two inputs (native path read, pageVia) has not answered yet, bounded to 3 s so a route
@@ -1196,6 +1214,7 @@ export function DevicesPage() {
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
       unbind={unbindProp}
+      now={now}
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
@@ -1234,6 +1253,9 @@ export function DevicesPage() {
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
       guard={guard}
+      passkey={passkey}
+      onMakePasskey={onMakePasskey}
+      onRemovePasskey={onRemovePasskey}
       answering={answering ?? undefined}
       guardOn={snapshot.guard?.on}
       onGuardChange={handleGuardChange}

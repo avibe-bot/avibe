@@ -681,7 +681,8 @@ def test_device_list_reports_live_storage_state_without_opening_unstaged_health(
                     assert response['health_history'] is None and response['unlinked_health'] == []
                 else:
                     assert response['device_storage'] == {'state': 'ready'}
-                    assert response['device_clear_action'] == {'method': 'POST', 'path': '/api/devices/health/clear'}
+                    assert response['device_clear_action'] == (
+                        {'method': 'POST', 'path': '/api/devices/health/clear'} if can_clear_storage else None)
                     assert response['health_history'] is False
 
     if before_private is not None:

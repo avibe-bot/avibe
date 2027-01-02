@@ -141,6 +141,10 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "It is not sent again by itself."
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
+    "avibe_gone": (
+        "Not confirmed, and no confirmation can come any more: the Avibe that this letter to {to_addr} was left for has been deleted at avibe.bot. "
+        "If the letter still waited there, it was deleted too, unread."
+    ),
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
     "files": "Not sent yet: its files go to avibe.bot first. Then the letter goes by itself.",
     "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",

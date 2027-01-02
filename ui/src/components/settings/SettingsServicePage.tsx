@@ -20,7 +20,7 @@ import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@
 import { applyAppTitle } from '@/lib/documentTitle';
 import { formatStartupRefusalMessage } from '@/lib/startupRefusal';
 import { useServiceControlAction } from '@/lib/useServiceControlAction';
-import { deriveReadinessFromStatus, resolveServiceDisplayState } from '@/lib/useServiceReadiness';
+import { deriveReadinessFromStatus, resolveServiceDisplayState, serviceStateKey } from '@/lib/useServiceReadiness';
 
 // ui/design: settings/service/default. Two cards:
 // run control: header [16, 20] + value rows [12, 20] with bottom borders;
@@ -42,12 +42,17 @@ export const SettingsServicePage: React.FC = () => {
     }
   }, [location.hash, navigate]);
   // Land focus on the section heading (never the immediate Restart button) when linked here.
+  // Defer by one animation frame so SettingsOverlayDialog's Radix onOpenAutoFocus runs first
+  // and freezes the initiating link as its Escape return target.
   useEffect(() => {
-    if (location.hash !== `#${SERVICE_RUNTIME_ANCHOR}`) return;
-    const heading = runtimeHeadingRef.current;
-    if (!heading) return;
-    heading.scrollIntoView?.({ block: 'start' });
-    heading.focus({ preventScroll: true });
+    if (location.hash !== `#${SERVICE_RUNTIME_ANCHOR}`) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const heading = runtimeHeadingRef.current;
+      if (!heading) return;
+      heading.scrollIntoView?.({ block: 'start' });
+      heading.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [location.hash, location.key]);
   const [config, setConfig] = useState<any>(null);
   const [uiSaving, setUiSaving] = useState(false);
@@ -72,7 +77,7 @@ export const SettingsServicePage: React.FC = () => {
     }).catch(() => {});
   }, [api]);
 
-  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
+  const { isRunning, isMigrating, isStarting, isOffline } = resolveServiceDisplayState(status, readiness);
   // Runtime changes trigger a read; only the setting endpoint can say the
   // saved browser decision has been loaded by both processes.
   const browserRuntimeRevision = [readiness.state, status.service_pid ?? status.pid, status.ui_pid].join(':');
@@ -259,7 +264,7 @@ export const SettingsServicePage: React.FC = () => {
                     : 'bg-muted'
               )}
             />
-            {isRunning ? t('common.running') : isStarting ? t('common.starting') : t('common.stopped')}
+            {t(serviceStateKey({ isRunning, isStarting, isOffline }))}
           </span>
         }
       >

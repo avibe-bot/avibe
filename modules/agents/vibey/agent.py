@@ -58,6 +58,7 @@ from core.agent_core.agent.events import (
     ToolStarted,
 )
 from core.agent_core.agent.hooks import AgentInput
+from core.agent_core.agent.lifecycle import RunAborted
 from core.agent_core.agent.loop import Agent
 from core.agent_core.agent.preview import RequestPreview
 from core.agent_core.agent.models import ModelSelection, RetryPolicy
@@ -294,7 +295,8 @@ class _Run:
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
-    accepted_input_ids: set[str] = field(default_factory=set)
+    attempt_by_input: dict[str, str] = field(default_factory=dict)
+    deferred_steers: tuple[AgentInput, ...] = ()
     #: The inputs the last request took out (``InputsSent``): a retry sends the same ones again.
     sent_inputs: tuple[str, ...] = ()
     steer_admission: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -446,12 +448,51 @@ class VibeyAgent(BaseAgent):
             await self._fail(request, None, f"{display_name_for_backend(BACKEND)} turn has no Session, Turn, or input identity.")
             return
         turn = _Run(request, session_id, turn_id, self._instance)
-        async with self._held(session_id, run=turn) as runtime:
+
+        cancelled = False
+        cleanup_retry = True
+
+        def interrupted() -> bool:
+            return cancelled or getattr(self.controller, "shutdown_requested", False) is True
+
+        async def wait_for_writer(delay: float) -> None:
+            nonlocal cleanup_retry
+            # After the run ended, recording interrupted tools and returned
+            # inputs can race the Stop receipt writer. Allow one short retry
+            # across all cleanup, never extend an active run's wait on Stop.
+            if cleanup_retry and turn.stop_requested and (turn.reason == "aborted" or turn.settled) and not interrupted():
+                cleanup_retry = False
+                await asyncio.sleep(0.05)
+                if not interrupted():
+                    return
+            # Stop has an event; service shutdown has a flag. Check the latter
+            # without making another SQLite attempt on each check.
+            loop = asyncio.get_running_loop()
+            until = loop.time() + delay
+            while not turn.stop_event.is_set() and not interrupted():
+                remaining = until - loop.time()
+                if remaining <= 0:
+                    return
+                try:
+                    await asyncio.wait_for(turn.stop_event.wait(), min(remaining, 0.05))
+                except asyncio.TimeoutError:
+                    pass
+            raise RunAborted()
+
+        async def execute(runtime: _SessionRuntime) -> None:
             try:
                 with capture_model_requests(
                     self.request_artifacts, session_id=session_id, turn_id=turn_id, version=self._version
                 ):
                     await self._run_turn(runtime, turn, input_id)
+            except RunAborted:
+                if cancelled:
+                    raise asyncio.CancelledError
+                # Resume can write before Agent.run owns the abort. Shutdown
+                # leaves this Turn open for the restart, like a cut model call.
+                if self._service_stopping(turn):
+                    await asyncio.Event().wait()
+                await self._settle_stopped(turn)
             except Exception as error:
                 if turn.settled:
                     # Raised during or after settlement (its emits, or a failure notice): the
@@ -481,6 +522,22 @@ class VibeyAgent(BaseAgent):
                 if turn.router is not None:
                     await turn.router.aclose()
                 self._prune_jobs_soon()
+
+        async with self._held(session_id, run=turn) as runtime, self._transcript.turn_writes(session_id, wait_for_writer):
+            # RunScope joins admitted writes even on cancellation. Signal their
+            # backoff *before* cancelling the run, then join through any second
+            # cancellation without releasing the Session under a transaction.
+            task = asyncio.create_task(execute(runtime))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
+                joined = asyncio.gather(task, return_exceptions=True)
+                while not joined.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(joined)
+                raise
 
     async def _run_turn(self, runtime: _SessionRuntime, turn: _Run, input_id: str) -> None:
         request, session_id = turn.request, turn.session_id
@@ -569,6 +626,19 @@ class VibeyAgent(BaseAgent):
         # Native acceptance materializes the input row the loop consumes, and binds this
         # process's generation: steers held for the Turn are dispatched once its Agent exists.
         self._accept_native_start(request, session_id)
+        # The initial request has no earlier work to go on with. Wait for its
+        # exact row, not a timeout or a second dispatch of the Turn.
+        while not resuming and not await self.store.input_ready(session_id, input_id):
+            owner = await asyncio.to_thread(self._active_turn, session_id)
+            if not owner or owner['id'] != turn.turn_id or turn.stop_requested or self._service_stopping(turn):
+                raise RunAborted()
+            manager = getattr(self.controller, 'session_turns', None)
+            if manager is not None and hasattr(type(manager), 'retry_vibey_start_receipt'):
+                manager.retry_vibey_start_receipt(context)
+            try:
+                await asyncio.wait_for(turn.stop_event.wait(), 0.1)
+            except asyncio.TimeoutError:
+                pass
         indicator = getattr(self.controller, "processing_indicator", None)
         if indicator is not None:
             # The ack message goes once the native write is accepted, as for the other backends.
@@ -596,11 +666,12 @@ class VibeyAgent(BaseAgent):
                     agent_input,
                     turn_id=turn.turn_id,
                     turn_inputs=resume_turn_inputs,
-                    pending_inputs=await self._recovered_inputs(session_id),
+                    pending_inputs=await self._resume_steers(turn),
                 )
                 if transcript_resume
                 else turn.agent.run(agent_input, turn_id=turn.turn_id, turn_inputs=resume_turn_inputs or ())
             )
+            turn.deferred_steers = ()
             transcript_resume = False
             resume_turn_inputs = None
             async for event in stream:
@@ -1272,10 +1343,10 @@ class VibeyAgent(BaseAgent):
             return step.result()
 
         async with run.steer_admission:
-            if message_id in run.accepted_input_ids or (
+            if message_id in run.attempt_by_input or (
                 run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit, person=person)
             ):
-                run.accepted_input_ids.add(message_id)
+                run.attempt_by_input[message_id] = request.attempt_id
                 run.accepted_steers.add(request.attempt_id)
                 return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
         return steer_result(SteerOutcome.REFUSED, reason="run_closed")
@@ -1692,6 +1763,7 @@ class VibeyAgent(BaseAgent):
         agent = Agent(
             session_id=session_id,
             discard_blank_final=None if speaks_by_send else discard_blank_final,
+            steer_ready=lambda mid: self.store.input_ready(session_id, mid),
             closing=closing,
             speaks_by_send=speaks_by_send,
             speaks_in_apps=(
@@ -2217,10 +2289,35 @@ class VibeyAgent(BaseAgent):
         if run.reason not in _COMPLETED:
             return None
         pending = await run.agent.take_pending_inputs()
-        if not pending:
+        # Release only a trailing run of reservations. Once any receipt wins,
+        # its predecessors must come with it, in admission order. Reconcile
+        # those exact accepted attempts, never dispatch another steer.
+        for index in reversed(range(len(pending))):
+            mid = pending[index].message_id
+            if await self.store.input_ready(run.session_id, mid) or await self._transcript.release_unstored_steer(
+                run.session_id, run.turn_id, mid, run.attempt_by_input[mid],
+            ):
+                pending = pending[:index + 1]
+                break
+        else:
             return None
         for item in pending[:-1]:
-            await self.store.consume_input(run.session_id, item.message_id, item.message)
+            mid = item.message_id
+            while not await self.store.input_ready(run.session_id, mid):
+                owner = await asyncio.to_thread(self._active_turn, run.session_id)
+                if not owner or owner['id'] != run.turn_id or run.stop_requested or self._service_stopping(run):
+                    raise RunAborted()
+                receipt = await self.controller.session_turns._finish_steer(
+                    mid, steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id),
+                    context=run.request.context, expected_attempt_id=run.attempt_by_input[mid],
+                )
+                if receipt.state == 'accepted':
+                    break
+                if receipt.state != 'reconciling_steer' or receipt.reason != 'receipt_persistence_lost':
+                    raise RunAborted()
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(run.stop_event.wait(), 0.1)
+            await self.store.consume_input(run.session_id, mid, item.message)
         run.reason = None
         run.overflow_relieved = False
         return pending[-1]
@@ -2258,7 +2355,10 @@ class VibeyAgent(BaseAgent):
             if pending and defer_continuation and await self._deferred_continuation_open(run.session_id):
                 # Durable accepted rows restore the queue at resume, including after shutdown.
                 return ()
-            for item in pending:
+            for i, item in enumerate(pending):
+                if not await self.store.input_ready(run.session_id, item.message_id):
+                    run.deferred_steers = pending[i:]
+                    break
                 entry = await self.store.consume_input(run.session_id, item.message_id, item.message)
                 consumed.append(entry.context_seq)
         except Exception:
@@ -2320,6 +2420,14 @@ class VibeyAgent(BaseAgent):
     def _active_turn(self, session_id: str) -> Optional[dict[str, Any]]:
         with self._engine.connect() as conn:
             return delivery_store.active_turn(conn, session_id)
+
+    async def _resume_steers(self, turn: _Run) -> tuple[AgentInput, ...]:
+        recovered = await self._recovered_inputs(turn.session_id)
+        pending = turn.deferred_steers
+        # A receipt may have committed since take_pending_inputs. Keep the
+        # in-process queue's order, without restoring a second copy from T3.
+        waiting = {item.message_id for item in pending}
+        return tuple(item for item in recovered if item.message_id not in waiting) + pending
 
     async def _recovered_inputs(self, session_id: str) -> tuple[AgentInput, ...]:
         inputs = []
@@ -3625,6 +3733,9 @@ class VibeyAgent(BaseAgent):
                 request.context, diagnostic or (kind or "error"), error_kind=_hub_error_kind(kind)
             )
         output = terminal_output_for(request)
+        run = self._run_for(self._session_id(request.context), (request.context.platform_specific or {}).get('turn_token'))
+        if run and run.agent is not None:
+            output = replace(output, metadata={**output.metadata, delivery_store.READ_THROUGH_KEY: run.agent.read_through})
         if kind:
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})

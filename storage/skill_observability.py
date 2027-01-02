@@ -207,6 +207,80 @@ def validate(observation: Any, *, now: datetime) -> dict[str, Any]:
     return envelope
 
 
+def _daily_deltas(event: dict) -> list[dict]:
+    """Prepare only the submitted increments, never read or replace a bucket total."""
+    catalog = event["event_type"] == "skill.catalog_result"
+    entries = event["content"]["entries"] if catalog else [event["content"]]
+    deltas = []
+    for entry in entries:
+        if entry["skill_key"] is None:
+            continue
+        counts = dict.fromkeys(COUNTERS, 0)
+        maximum = 0
+        revision = ""
+        if catalog:
+            counts["catalog_offer_count"] = 1
+        else:
+            success = entry["outcome"] == "success"
+            counts["load_success_count" if success else "load_failure_count"] = 1
+            duration = entry["duration_ms"]
+            if duration is not None:
+                counts["load_duration_samples"] = 1
+                counts["load_duration_ms_sum"] = maximum = duration
+            if success:
+                counts["loaded_body_bytes_sum"] = entry["body_bytes"]
+            revision = entry["skill_revision"] or ""
+        observed = event["metadata"]["observed_at"]
+        deltas.append({
+            "day": observed[:10],
+            "skill_key": entry["skill_key"],
+            "skill_name": entry["skill_name"],
+            "source_kind": entry["source_kind"],
+            "skill_revision": revision,
+            **counts,
+            "load_duration_ms_max": maximum,
+            "first_observed_at": observed,
+            "last_observed_at": observed,
+        })
+    return deltas
+
+
+def _daily_upsert():
+    stmt = insert(skill_usage_daily)
+    return stmt.on_conflict_do_update(
+        index_elements=[
+            skill_usage_daily.c.day,
+            text("coalesce(scope_id, '')"),
+            text("coalesce(session_id, '')"),
+            *[
+                skill_usage_daily.c[key]
+                for key in (
+                    "skill_key",
+                    "skill_revision",
+                    "backend",
+                    "model",
+                    "trigger_kind",
+                    "platform",
+                    "avibe_version",
+                )
+            ],
+        ],
+        set_={
+            **{key: skill_usage_daily.c[key] + stmt.excluded[key] for key in COUNTERS},
+            "load_duration_ms_max": func.max(
+                skill_usage_daily.c.load_duration_ms_max, stmt.excluded.load_duration_ms_max
+            ),
+            "first_observed_at": func.min(
+                skill_usage_daily.c.first_observed_at, stmt.excluded.first_observed_at
+            ),
+            "last_observed_at": func.max(skill_usage_daily.c.last_observed_at, stmt.excluded.last_observed_at),
+        },
+    )
+
+
+_DAILY_UPSERT = _daily_upsert()
+
+
 def record(
     conn: Connection,
     observation: dict,
@@ -218,6 +292,8 @@ def record(
     """Caller owns the transaction. Accepted event and buckets commit together."""
     now = now or utc_now()
     event = validate(observation, now=now)
+    body = json.dumps(event["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    deltas = _daily_deltas(event)
     # Acquire SQLite's writer reservation before reading clear/disable state.
     conn.execute(text("update state_meta set updated_at = updated_at where key = :key"), {"key": CLEARED_THROUGH_KEY})
     if not enabled():
@@ -262,7 +338,6 @@ def record(
         meta["model"] = None
         meta["trigger_kind"] = "standalone" if not session and meta["trigger_kind"] == "standalone" else "unknown"
     meta["context_ref"] = turn_id
-    body = json.dumps(event["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     meta_json = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload = {
         "id": event["id"],
@@ -312,77 +387,20 @@ def record(
 
         compact_event(conn, event["id"], event["content"])
 
-    entries = event["content"]["entries"] if catalog else [event["content"]]
-    for entry in entries:
-        if entry["skill_key"] is None:
-            continue
-        counts = dict.fromkeys(COUNTERS, 0)
-        maximum = 0
-        revision = ""
-        if catalog:
-            counts["catalog_offer_count"] = 1
-        else:
-            success = entry["outcome"] == "success"
-            counts["load_success_count" if success else "load_failure_count"] = 1
-            duration = entry["duration_ms"]
-            if duration is not None:
-                counts["load_duration_samples"] = 1
-                counts["load_duration_ms_sum"] = maximum = duration
-            if success:
-                counts["loaded_body_bytes_sum"] = entry["body_bytes"]
-            revision = entry["skill_revision"] or ""
-        observed = meta["observed_at"]
-        values = {
-            "day": observed[:10],
-            "scope_id": payload["scope_id"],
-            # The grain index coalesces NULL. Share offers within the scope;
-            # individual events and all load outcomes retain their Session.
-            "session_id": None if catalog else payload["session_id"],
-            "skill_key": entry["skill_key"],
-            "skill_name": entry["skill_name"],
-            "source_kind": entry["source_kind"],
-            "skill_revision": revision,
-            "backend": payload["backend"] or "",
-            "model": meta["model"] or "",
-            "trigger_kind": meta["trigger_kind"],
-            "platform": platform,
-            "avibe_version": meta["avibe_version"],
-            **counts,
-            "load_duration_ms_max": maximum,
-            "first_observed_at": observed,
-            "last_observed_at": observed,
-        }
-        stmt = insert(skill_usage_daily).values(**values)
+    if deltas:
+        # Bind the current attribution once for the page. All increments still
+        # depend on the unique receipt and run against the locked bucket totals.
         conn.execute(
-            stmt.on_conflict_do_update(
-                index_elements=[
-                    skill_usage_daily.c.day,
-                    text("coalesce(scope_id, '')"),
-                    text("coalesce(session_id, '')"),
-                    *[
-                        skill_usage_daily.c[key]
-                        for key in (
-                            "skill_key",
-                            "skill_revision",
-                            "backend",
-                            "model",
-                            "trigger_kind",
-                            "platform",
-                            "avibe_version",
-                        )
-                    ],
-                ],
-                set_={
-                    **{key: skill_usage_daily.c[key] + stmt.excluded[key] for key in COUNTERS},
-                    "load_duration_ms_max": func.max(
-                        skill_usage_daily.c.load_duration_ms_max, stmt.excluded.load_duration_ms_max
-                    ),
-                    "first_observed_at": func.min(
-                        skill_usage_daily.c.first_observed_at, stmt.excluded.first_observed_at
-                    ),
-                    "last_observed_at": func.max(skill_usage_daily.c.last_observed_at, stmt.excluded.last_observed_at),
-                },
-            )
+            _DAILY_UPSERT.values(
+                scope_id=payload["scope_id"],
+                session_id=None if catalog else payload["session_id"],
+                backend=backend or "",
+                model=meta["model"] or "",
+                trigger_kind=meta["trigger_kind"],
+                platform=platform,
+                avibe_version=meta["avibe_version"],
+            ),
+            deltas,
         )
     conn.execute(
         insert(state_meta)

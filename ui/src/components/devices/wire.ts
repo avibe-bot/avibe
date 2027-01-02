@@ -7,7 +7,7 @@ import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiCont
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
   AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
-  DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
+  DeviceStorageState, DirectState, HealthData, PasskeyWay, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
 
@@ -74,7 +74,7 @@ export function recordFromWire(raw: unknown): DeviceRecord | undefined {
     ip: text(row.ip),
     seen: row.via === 'direct' || row.via === 'tunnel' ? row.via : undefined,
     ...(row.recorded === false ? { recorded: false as const } : {}),
-    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' ? { yes: { by: yes.by } } : {}),
+    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' || yes.by === 'passkey' ? { yes: { by: yes.by } } : {}),
   };
 }
 
@@ -301,6 +301,15 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
+/** `/api/devices/passkeys`: how the owner's passkey stands. Null where there is no such way. */
+export function passkeyFromWire(body: Record<string, unknown>): PasskeyWay | null {
+  const state = (['none', 'counts', 'stopped', 'moved'] as const).find((each) => each === body.state);
+  return state ? {
+    state, keeper: text(body.keeper), stopped: text(body.stopped),
+    madeAt: typeof body.made_at === 'number' ? new Date(body.made_at * 1000).toISOString() : undefined,
+  } : null;
+}
+
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */
 export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undefined) => string | null): DeviceActivity | null {
   const row = record(raw);
@@ -321,9 +330,12 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
     case 'guardOn':
     case 'guardOff': {
       const actor = text(row.actor_device_id);
+      if (row.kind === 'letIn' && actor === 'passkey') return { ...base, event: { kind: 'letIn', passkey: true } };
       if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
       return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
     }
+    case 'passkeyCounts':
+      return { ...base, event: { kind: 'passkeyCounts', name: text(row.name) ?? null } };
     case 'signedOut': {
       const actor = text(row.actor_device_id);
       if (actor === 'link') return { ...base, event: { kind: 'signedOut', link: true } };
@@ -556,26 +568,14 @@ export function renameRefusal(body: unknown): RenameRefusal {
   const error = record(body);
   const code = text(error.error) ?? 'unknown';
   if (code === 'name_holding_limit_reached') {
-    return { code, held: typeof error.held_count === 'number' ? error.held_count : undefined, earliestReleaseAt: instant(error.earliest_release_at) };
+    return {
+      code,
+      ...(typeof error.limit === 'number' ? { limit: error.limit } : {}),
+      held: typeof error.held_count === 'number' ? error.held_count : undefined,
+      earliestReleaseAt: instant(error.earliest_release_at),
+    };
   }
   return RENAME_CODES.has(code) ? { code } as RenameRefusal : { code: 'unknown', raw: code };
-}
-
-export function renameDeviceFromWire(raw: unknown, selfId?: string): RenameDevice | null {
-  const row = record(raw);
-  const id = text(row.id);
-  if (!id) return null;
-  const kind = KINDS[String(row.kind)];
-  return {
-    id,
-    name: text(row.display_name) ?? null,
-    kind: row.kind === 'home_screen_app' ? 'homeScreen' : kind?.kind ?? 'other',
-    self: id === selfId || undefined,
-    pushOnly: row.push_only === true || undefined,
-    account: text(record(row.account).email),
-    cleanup: row.state === 'cleared' ? 'cleared' : row.state === 'unconfirmed' ? 'unconfirmed' : undefined,
-    lastActiveAt: instant(row.last_active_at),
-  };
 }
 
 function retiredFromWire(raw: unknown): RetiredName | null {
@@ -585,7 +585,6 @@ function retiredFromWire(raw: unknown): RetiredName | null {
   return {
     hostname,
     releaseAt: instant(row.release_at),
-    devices: list(row.devices).map((each) => renameDeviceFromWire(each)).filter((each): each is RenameDevice => each !== null),
   };
 }
 
@@ -606,6 +605,7 @@ export function addressFromWire(raw: unknown): AddressState | null {
     operation: operationState && text(operation.hostname) ? {
       state: operationState,
       hostname: text(operation.hostname)!,
+      ...(operation.is_return === true ? { isReturn: true } : {}),
       // A refused change carries its extra fields (the holding limit's numbers) beside its code.
       error: operation.error ? renameRefusal(operation) : undefined,
     } : undefined,

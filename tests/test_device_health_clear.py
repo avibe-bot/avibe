@@ -120,7 +120,8 @@ def forbidden(*args, **kwargs):
 
 @pytest.mark.parametrize('role,source', [('viewer', 'email'), ('editor', 'email'), ('member', 'email'),
                                           ('owner', 'email'), ('owner', 'owner')])
-def test_current_instance_user_can_erase_but_gains_no_other_device_rights(install, monkeypatch, role, source, moved_clear_seed):
+def test_only_the_owner_can_erase_the_owners_days(install, monkeypatch, role, source, moved_clear_seed):
+    """Even a viewer can clear their own data, never the owner's."""
     from core.handlers import device_health_transaction, mobile_health
 
     store, owner_cookie, target = moved_clear_seed()
@@ -144,10 +145,12 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
             assert all(r['account']['subject'] == subject for r in rows) and rows
             assert not data['others'] and not data['unattributed'] and 'unbind' not in data
             assert sign_out(browser, target + '/health/revoke').status_code == 403
+            calls.clear()
+        before = counts(store)
         response = clear(browser)  # Even the owner's POST does not ask who owns it.
         assert response.status_code == 200 and response.get_json() == {'ok': True, 'purged': True}
         assert response.headers['Cache-Control'] == 'no-store' and published == [True]
-        assert counts(store) == (0, 0, 0, 0, 0, 1)
+        assert counts(store) == ((0, 0, 0, 0, 0, 1) if owner else before)
         assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
 
 
@@ -159,10 +162,10 @@ def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(ins
         assert sign_out(owner, target + '/health/revoke').status_code == 200
         assert counts(store)[0] == 0 and counts(store)[1] > 0
         assert listing(owner)['health_history'] is True
-        successor = client(login(install, 'successor', 'member'))
-        mock_device_access(monkeypatch, {'successor': ('member', 'email')})
+        successor = client(login(install, 'successor', 'owner'))
+        mock_device_access(monkeypatch, {'successor': ('owner', 'owner')})
         assert clear(successor).status_code == 200
-        assert listing(successor)['health_history'] is False
+        assert counts(store)[1] == 0
 
 
 def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp_path):
@@ -226,11 +229,7 @@ def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, mon
             assert data['health_history'] is (who != 'member')
             # The owner still sees the Health link on the phone it belongs to; nobody else does.
             assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
-            if who == 'member':
-                clear_access = mock_device_access(monkeypatch, {'member': ('member', 'email')})
-                assert clear(browser).status_code == 200
-                assert clear_access == [{'sub': 'member', 'email': 'member@test.invalid'}]
-                assert counts(store) == (0, 0, 0, 0, 0, 1)
+            assert (data['device_clear_action'] is None) is (who == 'member')
 
 
 @pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
@@ -359,7 +358,7 @@ def test_unproven_remote_refusal_is_independent_of_private_database(install, mon
             store, _, _ = moved_clear_seed()
             before = counts(store)
         # Separate subjects keep the issuer's first denial distinct from already-persisted revocation.
-        browser = client(login(install, f'user-{seeded}', 'member'))
+        browser = client(login(install, f'user-{seeded}', 'owner'))
         with monkeypatch.context() as m:
             m.setattr(remote_access, '_device_json_request', cloud)
             m.setattr(mobile_health_authority, 'require_health_authority', forbidden)
@@ -536,7 +535,8 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
     from core.handlers import device_health_transaction
 
     store, cookie, _ = moved_clear_seed()
-    original = MobileStore.revoke_locked
+    from storage import device_health_personal as personal
+    original = personal._purge
     request = remote_access._device_json_request
     ordering = []
     def begin_signout():
@@ -546,31 +546,31 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
         begin_signout()
         ordering.append('unlocked proof')
         return request(*args, **kwargs)
-    def revoke(store, conn, **kwargs):
+    def revoke(conn, store, intent):
         with pytest.raises(sqlite3.OperationalError, match='locked'):
             begin_signout()
         ordering.append('guarded revoke')
-        return original(store, conn, **kwargs)
+        return original(conn, store, intent)
     def notify():
         begin_signout()
         ordering.append('unlocked notification')
     with serving_paired_origin(monkeypatch, install):
         monkeypatch.setattr(remote_access, '_device_json_request', issuer)
-        monkeypatch.setattr(MobileStore, 'revoke_locked', revoke)
+        monkeypatch.setattr(personal, '_purge', revoke)
         monkeypatch.setattr(device_health_transaction, 'changed', notify)
         assert clear(client(cookie)).status_code == 200
         assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]
 
 
-@pytest.mark.parametrize('via', ['loopback', 'remote-member'])
+@pytest.mark.parametrize('via', ['loopback', 'remote-owner'])
 def test_unreadable_store_is_unknown_not_absent_and_does_not_break_catalog(install, monkeypatch, via):
     path = mobile_store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'not a sqlite database')
     browser, origin = ui_server.app.test_client(), LOCAL_ORIGIN
-    if via == 'remote-member':
-        mock_device_access(monkeypatch, {'person': ('viewer', 'email')})
-        browser, origin = client(login(install, 'person', 'viewer')), ORIGIN
+    if via == 'remote-owner':
+        mock_device_access(monkeypatch, {'person': ('owner', 'owner')})
+        browser, origin = client(login(install, 'person', 'owner')), ORIGIN
     data = listing(browser, origin)
     assert data['mine'] and data['health_history'] is None
     response = clear(browser, origin)

@@ -1,8 +1,8 @@
 """Health admission checks that an invocation belongs to this installation.
 
-Every account that uses this instance may use Health: any recognized instance
-role is admitted and all of them are equivalent, as is standalone local
-execution (``instance_owner_context()``). Refused: a context with no or an
+Any recognized account may stop or clear its own Health. Reading requires a
+member or owner, and connecting requires the owner. Standalone local execution
+(``instance_owner_context()``) acts as the owner. Refused: a context with no or an
 unknown role (remote or not), a declared remote caller without valid claims,
 or one whose claims name another instance, binding or instance kind than this
 installation's current ready binding. Session or Agent labels never count.
@@ -51,6 +51,15 @@ def require_health_authority(context: AuthorizationContext | None) -> None:
         # Only authority I/O lives in this boundary. Never turn unknown authority
         # into local administration, an availability diagnostic, or a traceback.
         raise _refused() from None
+
+
+HEALTH_OWNER_ONLY = {'connect': 'health_connect_owner_only'}
+
+
+def require_health_owner(context: AuthorizationContext | None, action: str) -> None:
+    """The person at this machine or the account the instance belongs to, after ``require_health_authority``."""
+    if context is None or not context.owns_instance:
+        raise MobileError(HEALTH_OWNER_ONLY[action], 403)
 
 
 def resolve_health_command_context() -> AuthorizationContext:

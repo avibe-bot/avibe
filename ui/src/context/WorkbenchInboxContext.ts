@@ -1,6 +1,6 @@
 import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
-import type { InboxFirstLetter, InboxSession } from './ApiContext';
+import type { ArchiveUnavailableSummary, InboxFirstLetter, InboxSession } from './ApiContext';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
 import type { InboxCategory } from '../lib/notificationPreferences';
 
@@ -44,6 +44,8 @@ export interface InboxState {
   nextCursor: string | null;
   /** The feed's live read for this window; see `InboxFeedStatus`. */
   feedStatus: InboxFeedStatus;
+  /** Optional summary when one or more archived conversations in the inbox cannot be read. */
+  archiveUnavailable?: ArchiveUnavailableSummary | null;
   loading: boolean;
   /** A "Load more" is under way: from the click until a page shows the reader
    *  something, the feed ends, or a bounded number of pages showed nothing. */

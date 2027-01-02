@@ -90,22 +90,32 @@ export type DeviceRecord = {
   seen?: 'direct' | 'tunnel';
   /** False for a device taken over from before such things were written down: `at` is its sign-in, not its first coming. */
   recorded?: false;
-  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, or nobody,
+  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, his passkey, or nobody,
    *  because it was signed in when the switch was turned on. */
-  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' };
+  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' } | { by: 'passkey' };
 };
 
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
+/** The owner's passkey as a way to let a new device in, as the row under the switch shows it. `none` yet; it `counts`; `stopped`
+ *  by the sign-out of the device named there, until he touches it again; `moved`: made for an address this Avibe no longer has.
+ *  `keeper`: where it is kept, as the Vault's keys say it. `fresh`: it counts since a moment ago, by this page. `failed`: the last try came to nothing. */
+export type PasskeyWay = {
+  state: 'none' | 'counts' | 'stopped' | 'moved'; keeper?: string; madeAt?: string; stopped?: string;
+  fresh?: boolean; failed?: boolean | 'neverAsked'; busy?: boolean;
+};
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }
   | { kind: 'firstSignedIn' | 'asked'; country?: string; ip?: string }
-  /** New devices that need a yes: let in or refused, by whom or by the mail's link; and the switch itself. */
-  | { kind: 'letIn' | 'guardOn' | 'guardOff'; actor?: string | null }
+  /** New devices that need a yes: let in or refused, by whom, by his passkey or by the mail's link; the switch itself; and the keys. */
+  | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
+  | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
+  /** His passkey lets in a new device from then on. `name`: where it is kept. */
+  | { kind: 'passkeyCounts'; name: string | null }
   | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
   | { kind: 'signedOut'; actor?: string | null; link?: boolean }
@@ -308,50 +318,31 @@ export type TunnelStatus = {
 
 // ── Changing the domain (docs/plans/instance-address-change.md) ────────────────────────────────
 
-export type RenameDeviceKind = DeviceKind | 'homeScreen';
-/** A device in the list shown before and after a rename. */
-export type RenameDevice = {
-  id: string;
-  name: string | null;
-  kind: RenameDeviceKind;
-  self?: boolean;
-  pushOnly?: boolean;
-  /** After the rename only. */
-  cleanup?: 'cleared' | 'unconfirmed';
-  lastActiveAt?: string;
-  /** The account it was signed in as, when the instance says. */
-  account?: string;
-  /** Someone else's device: their account, where the page can tell without guessing. */
-  person?: string;
-};
-
-/** A name this Avibe gave up and still cleans up after: this account can take it back until
+/** A name this Avibe gave up: this account can take it back until
  *  `releaseAt` (the real day; absent when avibe.bot gave none). */
-export type RetiredName = { hostname: string; releaseAt?: string; devices: RenameDevice[] };
+export type RetiredName = { hostname: string; releaseAt?: string };
 
 export type RenameRefusal =
   | { code: 'taken' | 'invalid_prefix' | 'same_address' | 'confirmation_expired' | 'operation_in_progress'
       | 'address_changed' | 'pairing_invalid' | 'remote_access_configuration_mismatch' | 'rebind_required' | 'unavailable'
       | 'owner_required' | 'rename_ineligible' }
   /** The account holds as many names as it may: the instance passes the numbers through. */
-  | { code: 'name_holding_limit_reached'; held?: number; earliestReleaseAt?: string }
+  | { code: 'name_holding_limit_reached'; limit?: number; held?: number; earliestReleaseAt?: string }
   | { code: 'unknown'; raw: string };
 
 export type RenameStep =
-  /** The new name, what happens, the devices. `earlier`: the refusal is of a change found
+  /** The new name and what happens. `earlier`: the refusal is of a change found
    *  unfinished when the page was opened again, not of something just pressed. */
   | { step: 'form'; name: string; busy?: boolean; refusal?: RenameRefusal; earlier?: boolean }
   /** The second question; its button waits `countdown` seconds. */
   | {
     step: 'confirm'; name: string; hostname: string; countdown: number; busy?: boolean; refusal?: RenameRefusal;
-    isReturn: boolean; releaseAt?: string; holdDays?: number; healthConnected: boolean; devices: RenameDevice[];
+    isReturn: boolean; releaseAt?: string; holdDays?: number; healthConnected: boolean;
   }
   /** avibe.bot has not answered yet: the change is still running. */
-  | { step: 'pending'; hostname: string }
-  /** Afterwards, at this computer: the list for the name just given up (`previous`). */
-  | { step: 'done'; hostname: string; previous: string; retired: RetiredName | null }
-  /** Later: the same list for a name given up earlier. */
-  | { step: 'cleanup'; retired: RetiredName };
+  | { step: 'pending'; hostname: string; isReturn?: boolean }
+  /** Afterwards, at this computer: the new address and the name just given up (`previous`). */
+  | { step: 'done'; hostname: string; previous: string; retired: RetiredName | null };
 
 export type AddressState = {
   hostname: string;
@@ -364,7 +355,7 @@ export type AddressState = {
   /** The real day the current name would be released if it were changed now. */
   releaseAtIfChangedNow?: string;
   /** A change left unfinished or failed, found when the page is opened again. */
-  operation?: { state: 'pending' | 'applying' | 'failed'; hostname: string; error?: RenameRefusal };
+  operation?: { state: 'pending' | 'applying' | 'failed'; hostname: string; isReturn?: boolean; error?: RenameRefusal };
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { previousHostname: string; hostname: string };
   retired: RetiredName[];

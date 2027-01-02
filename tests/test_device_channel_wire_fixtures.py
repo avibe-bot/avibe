@@ -187,6 +187,7 @@ def _login_phone(config: V2Config, subject: str, role: str, *, installation: str
         subject=subject,
         instance_id=INSTANCE_ID,
         instance_role=role,
+        instance_access_source="owner" if role == "owner" else "email",
         instance_kind="personal",
     )
     return SimpleNamespace(
@@ -697,6 +698,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
             grant_a1 = consent_resp.json()["grant_id"]
             pending_status = devices.health_status(ctx)
             assert pending_status == {"read_allowed": False, "sync_state": "unknown",
+                                      "person": {"id": "hp_1538882d512e8a4f91687ffa", "name": "owner", "self": True},
                                       "diagnostic": {"code": "health_approved_waiting_for_phone"}}
             command_fixture = FIXTURES_DIR.parent / 'device_command' / 'health_status_approved_waiting.json'
             assert command_fixture.read_bytes() == _canonical_json(pending_status).encode('utf-8')
@@ -765,7 +767,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
 
             # Second phone (Phone B): connect claim includes replaces_device_name.
             phone_b = _login_phone(
-                config, "member", "viewer", installation="iphone-secondary", display_name="Backup iPhone"
+                # Replacement is between two phones belonging to the same person.
+                config, "owner", "owner", installation="iphone-secondary", display_name="Backup iPhone"
             )
             bearer_b = secrets.token_urlsafe(32)
             code_b = issue_link_code(phone_b, bearer_b)

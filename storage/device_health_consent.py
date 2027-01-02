@@ -62,7 +62,7 @@ def check_issued(code, now):
 
 def _known(reg, owner, link, proof, now):
     digest = registry.digest(proof)
-    saved = sources.slot(reg,owner)
+    saved = sources.slot(reg,owner,link['subject'])
     if saved and saved.get('replay') and saved['replay'][0] == digest:
         g = saved['grant']
         if (g['account'],g['device'],g['epoch']) == (link['subject'],link['device_id'],link['epoch']):
@@ -97,6 +97,10 @@ class _HealthWriter:
 
     def __init__(self, reg, private, store, owner, now, *, source=None):
         sources.admit(reg,owner)
+        if source is not None:
+            from storage.device_health_partition import split
+            from storage.device_health_retirement import _queue_id
+            split(reg, private, _queue_id(reg))
         if source is None and not store.read_owner_settled(private,owner.subject):
             raise MobileError('instance_eligibility_unavailable', 503)
         self.reg, self.private, self.store, self.owner, self.now = reg, private, store, owner, now
@@ -111,9 +115,11 @@ class _HealthWriter:
         if self.published:
             raise RuntimeError('finish the publication transaction before reading its grant')
 
-    def _source(self):
+    def _source(self, account=None):
         self._check_unpublished()
-        src = sources.current(self.reg,self.owner,self.now)
+        src = sources.current(self.reg,self.owner,self.now,account)
+        if account is not None and account != self.owner.subject:
+            return src
         if src.legacy:
             if sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,allow_ended=True,
                                      source=self.paired_source) is None:
@@ -148,7 +154,7 @@ class _HealthWriter:
             self._changed()
         return target
 
-    def enqueue(self, account, device, epoch, operation, requested, session, **kwargs):
+    def enqueue(self, account, device, epoch, operation, requested, session, *, reuse_open=False, eligible=None, **kwargs):
         """Caller selected the exact account and link. Freeze its sequence in the enqueue commit."""
         link = sources.scoped_link(self.reg,self.owner,account,device,self.now,epoch=epoch)
         if not link or link['link_state'] != 'usable':
@@ -157,7 +163,7 @@ class _HealthWriter:
         if manifest.get('capabilities',{}).get('health') != 'available':
             raise MobileError('device_unavailable', 409)
         data.install(self.private)
-        src = self._source()
+        src = self._source(account)
         current = self._active(src)
         mine = self._same(src,link)
         confirmed = metrics(json.loads(current['metrics'])) if mine else []
@@ -170,6 +176,13 @@ class _HealthWriter:
                 return None, False
             operation, args = 'health.refresh', wire.health_args('health.refresh',{},confirmed)
         target = self._reconcile_displacement(link)
+        if reuse_open and session is None and operation in wire.HEALTH:
+            queue.expire(self.private, target, self.now, health_only=True)
+            needed = set(args.get('metrics', ()))
+            for existing in queue.pending_health_at_revision(self.private, target, operation, target.grant_revision):
+                existing_metrics = set(json.loads(existing['args']).get('metrics', ()))
+                if needed.issubset(existing_metrics) and (eligible is None or eligible(link, existing)):
+                    return existing, False
         req, created = queue.create(self.private,target,operation,args,session,self.now,**kwargs)
         if created:
             self._changed()
@@ -199,7 +212,7 @@ class _HealthWriter:
         """Bind source+lease at claim disclosure, not later at page approval."""
         link = self._native(token)
         req = _request(self.private,link,claim['id'],self.now,lease=claim['lease_token'])
-        src = self._source()
+        src = self._source(link['subject'])
         lease, display_id = data.display(self.private,req,src.stamp)
         args = json.loads(req['args'])
         name = sources.replacement_name(self.reg, self.owner, src, link)
@@ -236,7 +249,7 @@ class _HealthWriter:
         if not registry.usable_epoch(display_id):
             raise MobileError('invalid_payload')
         req = _request(self.private,link,rid,self.now)
-        src = self._source()
+        src = self._source(link['subject'])
         if not secrets.compare_digest(display_id,data.display_id(rid,req['lease_token'],src.stamp)):
             raise MobileError('source_changed', 409)
         digest, _, _ = self._scope(src,link,req,_names(additions))
@@ -254,7 +267,7 @@ class _HealthWriter:
                 # invalidated. Never accept current work through this branch.
                 raise MobileError('source_changed', 409)
         req = _request(self.private,link,rid,self.now,lease=lease)
-        src = self._source()
+        src = self._source(link['subject'])
         names = _names(additions)
         if replay:
             if not self._same(src,link) or not secrets.compare_digest(replay,_key(self.owner,link,req,names)):
@@ -274,7 +287,8 @@ class _HealthWriter:
                    mode='expand' if mine else 'new',request=rid)
         registry._consume(self.reg,code)
         sources.publish(self.reg,self.owner,link,src,grant,self.now,replay=[registry.digest(approval),intent])
-        self.published = self.consumed_consent = True
+        self.published = True
+        self.consumed_consent = grant.account
         return {'grant_id':grant.id}
 
     def adopt(self, code, candidate, old_token):

@@ -3,7 +3,7 @@
 // reached (set once), the devices (one row each, a detail with its functions and one way out), and
 // recent activity. No pairing key anywhere: remote access uses the sign-in at avibe.bot.
 // A view: props only. `DevicesPage` reads the APIs, maps them onto `./types`, and passes handlers.
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import {
   AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, Laptop, LoaderCircle,
   LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone, TriangleAlert,
@@ -25,7 +25,7 @@ import { RestartAvibeSentence } from '../RestartAvibeSentence';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
-import { AfterNo, GuardRow, KnockAnswers } from './NewDevice';
+import { AfterNo, GuardRow, KnockAnswers, PasskeyRow } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { ClaimDoneDialog } from './ClaimDoneDialog';
 import { RebindDialogs } from './RebindViews';
@@ -41,7 +41,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
+  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, PasskeyWay, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth, WaitingAnswer,
 } from './types';
 
@@ -105,6 +105,9 @@ export type DevicesPageActions = {
   /** 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
   onGuardChange?: (on: boolean) => void;
   onDismissGuardNote?: () => void;
+  /** His passkey made or touched again, at the switch or from the row, and taken away. */
+  onMakePasskey?: () => void;
+  onRemovePasskey?: () => void;
   onAnswerWaiting?: (deviceId: string, yes: boolean) => void;
 };
 
@@ -137,6 +140,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
+  /** Current clock epoch ms for checking whether a stored unbind receipt's release day has passed. */
+  now?: number;
   /** Whether synced Health history is kept on this Avibe: boolean when read, `null` when the read
    *  failed (clearing is still available), omitted when clearing is unavailable. */
   healthHistory?: boolean | null;
@@ -200,6 +205,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   guard?: GuardState;
   /** Whether it is on, for everybody: what signing a device out means follows from it. */
   guardOn?: boolean;
+  /** His passkey as a way to confirm, for the owner. Absent where there is no such way (an organisation's Avibe). */
+  passkey?: PasskeyWay;
   /** The waiting device answered in its detail a moment ago. */
   answering?: WaitingAnswer;
 };
@@ -244,10 +251,12 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = [], owner = tru
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, desktopFirst, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, passkey, desktopFirst, actions }: {
   reach: Reach;
   /** The second gate, under the first. */
   guard?: GuardState;
+  /** His passkey as a way to confirm a new device where nothing else is at hand: a line under the second gate. */
+  passkey?: PasskeyWay;
   /** One of his Desktop apps has to be updated before it can come in while the switch for new devices is on. */
   desktopFirst?: boolean;
   /** Under the switch while it is off. */
@@ -572,6 +581,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       )}
       {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
       {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
+      {/* The third way belongs to that gate: there while the gate is on. */}
+      {/* Without remote access there is no address to make it at: then only one that is there is shown. */}
+      {guard?.on && passkey && (reach.state === 'on' || passkey.state === 'counts') && !operate && !damaged && <PasskeyRow passkey={passkey} onMake={actions.onMakePasskey} onRemove={actions.onRemovePasskey} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}
@@ -858,7 +870,7 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, owner = true, computerOnly = false, storageWaiting = false, proposed, actions }: {
+function AddDevice({ kind, host, account, inline = false, restart = false, owner = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
   kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; owner?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
   proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
@@ -997,10 +1009,12 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 }
 
 export function DevicesPageView({
-  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, tunnelRenewedElsewhere = false, remote: remoteSession = false, organization = false, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [], now,
+  healthHistory, unrecognizedChange, tunnelRenewedElsewhere = false, remote: remoteSession = false, organization = false, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, passkey, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
+  const [mountNow] = useState(() => Date.now());
+  const clockMs = now ?? mountNow;
   // The notice about an address changed elsewhere sends the owner to binding again (and then
   // 「更改域名」) only where this instance has binding again.
   const outsideWayOut = rebindOffered;
@@ -1129,22 +1143,27 @@ export function DevicesPageView({
           </div>
         </Notice>
       )}
-      {owner && unbind?.state === 'done' && (
-        <Notice tone="plain">
-          <div className="text-balance text-[14px] font-semibold">{t('devices.unbind.done')}</div>
-          {unbind.host && (
-            <p className="mt-1">
-              <KeptTail
-                text={unbind.originalAccount
-                  ? (unbind.releaseAt
-                    ? t('devices.rebind.asNewCloud.loseName', { host: unbind.host, date: longDay(unbind.releaseAt, i18n.language) })
-                    : t('devices.rebind.asNewCloud.loseNameDays', { host: unbind.host, count: unbind.holdDays ?? 30 }))
-                  : unbindNameKeptText(t, unbind.host, unbind.releaseAt ? longDay(unbind.releaseAt, i18n.language) : undefined, unbind.holdDays)}
-              />
-            </p>
-          )}
-        </Notice>
-      )}
+      {owner && unbind?.state === 'done' && (() => {
+        const releaseMs = unbind.releaseAt ? Date.parse(unbind.releaseAt) : NaN;
+        const past = Number.isFinite(releaseMs) && releaseMs <= clockMs;
+        const nameLine = !unbind.host || past
+          ? null
+          : unbind.originalAccount
+            ? (unbind.releaseAt
+              ? t('devices.rebind.asNewCloud.loseName', { host: unbind.host, date: longDay(unbind.releaseAt, i18n.language) })
+              : t('devices.rebind.asNewCloud.loseNameDays', { host: unbind.host, count: unbind.holdDays ?? 30 }))
+            : unbindNameKeptText(t, unbind.host, unbind.releaseAt ? longDay(unbind.releaseAt, i18n.language) : undefined);
+        return (
+          <Notice tone="plain">
+            <div className="text-balance text-[14px] font-semibold">{t('devices.unbind.done')}</div>
+            {nameLine && (
+              <p className="mt-1">
+                <KeptTail text={nameLine} />
+              </p>
+            )}
+          </Notice>
+        );
+      })()}
       {owner && unrecognizedChange && (outsideWayOut ? (
         <Notice tone="danger" action={<Button variant="destructive" size="sm" onClick={actions.onOpenRebind}>{t('devices.outsideChange.action')}</Button>}>
           <div className="text-balance text-[14px] font-semibold">{t('devices.outsideChange.title')}</div>
@@ -1194,7 +1213,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} desktopFirst={devices.some(desktopTooOld)} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} passkey={passkey} desktopFirst={devices.some(desktopTooOld)} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>

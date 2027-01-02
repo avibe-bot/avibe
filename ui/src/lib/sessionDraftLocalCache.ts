@@ -217,6 +217,27 @@ export class SessionDraftLocalCache {
     }
   }
 
+  /** Remove superseded pre-update v1 keys for ``sessionId`` once the server
+   *  has durably acknowledged the migrated draft (freeing quota even if
+   *  localStorage rejected the earlier v2 dirty write). */
+  retireLegacySession(
+    sessionId: string,
+    origin: HomeIdentity | null | undefined,
+  ): void {
+    if (!origin || origin.homeMark === LOCAL_HOME_MARK) return;
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return;
+    try {
+      target.removeItem(this.key(sessionId, null));
+      const mutPrefix = this.mutationPrefix(sessionId, null);
+      for (const key of this.keys(target)) {
+        if (key.startsWith(mutPrefix)) target.removeItem(key);
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
   /** Session IDs in local storage whose latest cached draft is non-empty for the active home+person. */
   listNonEmptySessionIds(): string[] {
     const target = getSafeLocalStorage(this.storage);

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import stat
@@ -1031,6 +1032,9 @@ def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str
     )
 
 
+OP_HELPER_NAME = re.compile(r"avault-op-[0-9a-f]{12}")
+
+
 def _verify_staged_avault_path_stat(
     exec_path: str | Path,
     *,
@@ -1049,7 +1053,21 @@ def _verify_staged_avault_path_stat(
     except OSError:
         return None
     if entries != [expected_binary_name]:
-        return None
+        # Exactly one inert sibling is allowed on resident-agent platforms.
+        # Only avault authenticates its bytes and starts it. This checks the
+        # generation layout, not the helper digest, and never changes the
+        # checks on the file Python is about to run.
+        if os.name == "nt" or expected_binary_name != "avault" or len(entries) != 2 or expected_binary_name not in entries:
+            return None
+        entries.remove(expected_binary_name)
+        if not OP_HELPER_NAME.fullmatch(entries[0]):
+            return None
+        try:
+            st = (gen_dir / entries[0]).lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o500:
+            return None
     return _verify_private_executable_file_strict_stat(
         bin_path,
         expected_sha256=expected_sha256,
@@ -1064,7 +1082,7 @@ def verify_staged_avault_path(
     expected_size: int,
     expected_binary_name: str,
 ) -> bool:
-    """Verify an already-staged generation directory, its full ancestor chain, and its sole binary file."""
+    """Verify a staged generation, its full ancestor chain, and the avault binary."""
     return (
         _verify_staged_avault_path_stat(
             exec_path,

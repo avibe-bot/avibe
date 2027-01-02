@@ -1691,12 +1691,14 @@ class _BackgroundFailureNoticeMixin:
             merged = dict(notice)
             merged.update(fields)
             merged["updated_at"] = now
-            metadata[OWED_FAILURE_NOTICE_KEY] = merged
             stmt = update(agent_runs).where(agent_runs.c.id == run_id)
             if expect is not None:
                 stmt = stmt.where(*owed_notice_state_unchanged(expect))
             result = conn.execute(
-                stmt.values(metadata_json=bg._json_dumps(metadata), updated_at=now)
+                stmt.values(
+                    metadata_json=bg._set_run_metadata(agent_runs.c.metadata_json, {OWED_FAILURE_NOTICE_KEY: merged}),
+                    updated_at=now,
+                )
             )
             if expect is not None and not result.rowcount:
                 # LOST, and nothing was written. Reporting ``None`` rather than the

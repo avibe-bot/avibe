@@ -78,9 +78,12 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "MacBook instead",
         # Erasing Health data: the command, what it erases, one confirming question.
         "`vibe device health disconnect --erase`",
-        "deletes the days stored on this Avibe; the iPhone's own Health records stay",
+        "deletes their days stored on this Avibe; the iPhone's own Health records stay",
         "Ask the user ONE question first",
-        "Delete the Health data stored on this Avibe? Your iPhone's own Health records stay.",
+        "Delete your Health data stored on this Avibe? Your iPhone's own Health records stay.",
+        # Everybody's own, and how to read somebody else's.
+        "Everyone here has their own Health; without `--person` a command is about the user you are talking with. "
+        "`vibe device health people` says who has connected; `--person` reads one of them",
         "run it only on a yes",
         # Only five words are the phone family; `voice` is a separate optional hardware entry.
         "For phones use only `list`, `alarm`, `reminder`, `health` and `request`",

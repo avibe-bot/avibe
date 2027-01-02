@@ -58,14 +58,14 @@ transaction, as an input snapshot is registered: the media sweep keeps exactly
 the files some row registers (``vibey-hosted-tools.md`` §7.3).
 
 Contention. A write whose transaction meets another writer holding SQLite
-(``SQLITE_BUSY``) rolls back and runs again whole, a bounded number of times
-(``retry_sqlite_write``), still under the Session's lock: each attempt allocates
+(``SQLITE_BUSY``) rolls back and runs again whole. During a Vibey Turn, wait
+up to two minutes on the loop, still under the Session's lock: each attempt allocates
 and re-reads afresh, and its rows are exposed only by its commit. A write that
 never gets the writer raises, so no uncommitted entry is taken as written.
 
 Cancellation. A worker thread cannot be interrupted, so a cancelled write keeps
-the Session's lock until its transaction settles, retries included, and only
-then raises: when a write call returns or raises, the rows already show whether
+the Session's lock until its transaction settles. A Turn can stop between
+attempts: when a write call returns or raises, the rows already show whether
 it committed.
 """
 
@@ -74,10 +74,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
+from time import monotonic
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
 from sqlalchemy import and_, bindparam, func, literal, literal_column, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -111,7 +113,8 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.archive_reads import projection
 from storage.archive_writes import rehydrate
 from storage.context_boundary import latest as latest_return
-from storage.db import retry_sqlite_write, try_read_index
+from storage.db import _is_sqlite_busy, retry_sqlite_write, try_read_index
+from storage.message_search_index import _capped_busy_timeout
 from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
 from storage.message_deliveries import TURN_OWNER_STATES
 from storage.models import (
@@ -392,6 +395,16 @@ class SQLiteTranscriptStore:
         self._engine = engine
         self._render = render
         self._locks: dict[str, asyncio.Lock] = {}
+        self._turn_waits: dict[str, Callable[[float], Awaitable[None]]] = {}
+
+    @asynccontextmanager
+    async def turn_writes(self, session_id: str, wait: Callable[[float], Awaitable[None]]) -> AsyncIterator[None]:
+        """The adapter holds this Session exclusively, including while settling its Turn."""
+        self._turn_waits[session_id] = wait
+        try:
+            yield
+        finally:
+            del self._turn_waits[session_id]
 
     def forget(self, session_id: str) -> None:
         """Drop an idle Session's write lock; the next write creates it again."""
@@ -522,6 +535,39 @@ class SQLiteTranscriptStore:
             return result
 
         return await asyncio.to_thread(work)
+
+    async def release_unstored_steer(
+        self, session_id: str, turn_id: str, message_id: str, expected_attempt_id: str,
+    ) -> bool:
+        """At a successful close, consume a racing receipt or release the exact untouched reservation.
+
+        The adapter has closed admission and removed this item from its queue. Nothing reached
+        the model. Reuse the Delivery (including its Run, Show event and send time); do not
+        manufacture an unconsumed Message in the old Turn. A stale receipt loses its attempt CAS.
+        """
+        from core.session_turns import SessionTurnManager
+        from storage import message_deliveries as deliveries
+
+        def work(conn: Connection) -> bool:
+            row = deliveries.get_delivery(conn, message_id)
+            if not row or row['session_id'] != session_id:
+                return False
+            if row['state'] == 'accepted':
+                return row['turn_id'] == turn_id and row['message_id'] == message_id
+            attempt = row['current_attempt_id']
+            if (attempt != expected_attempt_id or row['current_target_turn_id'] != turn_id
+                    or row['current_receipt_outcome'] != 'accepted' or row['state'] != 'reconciling_steer'):
+                return False
+            active = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) == 'active'
+            for member in deliveries.attempt_deliveries(conn, attempt):
+                if not SessionTurnManager._record_definitive_delivery_attempt(
+                    conn, member['id'], expected_version=member['version'], expected_states=('reconciling_steer',),
+                    outcome='unread', next_state='queued' if active else 'retired',
+                ):
+                    raise RuntimeError('Lost Vibey steer reservation')
+            return False
+
+        return await self._write(session_id, work)
 
     async def consume_input(self, session_id: str, message_id: str, message: UserMessage) -> ContextEntry:
         if not isinstance(message, UserMessage):
@@ -1204,10 +1250,31 @@ class SQLiteTranscriptStore:
         async def land():
             if images is not None:
                 await _prepare_images(*images)
+
             def commit(conn):
+                reserve_write_lock(conn)
                 rehydrate(conn, session_id, ancestry=True, reserved=True)
                 return work(conn)
-            return await asyncio.to_thread(self._commit, commit)
+
+            wait = self._turn_waits.get(session_id)
+            if wait is None:
+                return await asyncio.to_thread(self._commit, commit)
+
+            deadline = monotonic() + 120
+            delay = 0.05
+            while True:
+                result, busy = await asyncio.to_thread(self._try_commit, commit)
+                if busy is None:
+                    return result
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise busy
+                # No connection or worker is held here. Only the Session's
+                # own next write queues behind us, never a different Session.
+                await wait(min(delay, remaining))
+                if monotonic() >= deadline:
+                    raise busy
+                delay = min(delay * 2, 0.5)
 
         return await self._serialized(session_id, land)
 
@@ -1221,10 +1288,21 @@ class SQLiteTranscriptStore:
                 await _settle(commit)
                 raise
 
+    def _try_commit(self, work: Callable[[Connection], _T]) -> tuple[_T | None, Exception | None]:
+        # Restore the pooled connection *outside* the retry boundary. A failure
+        # there must never replay a transaction that already committed.
+        with track_read_op("transcript_mutate"), self._engine.connect() as conn, _capped_busy_timeout(conn, 0):
+            try:
+                with conn.begin():
+                    return work(conn), None
+            except Exception as exc:
+                if not _is_sqlite_busy(exc):
+                    raise
+                return None, exc
+
     def _commit(self, work: Callable[[Connection], _T]) -> _T:
         def attempt() -> _T:
             with track_read_op("transcript_mutate"), self._engine.begin() as conn:
-                reserve_write_lock(conn)
                 return work(conn)
 
         return retry_sqlite_write(attempt)

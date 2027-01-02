@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 from core import device_channel_contract as wire
 from core.handlers import devices, device_health_service as health, device_schedule as schedule, device_health_transaction as tx
+from core.mobile_health_authority import require_health_owner
 from core.mobile_health_contract import MobileError, object_fields, text
 from storage import device_request_store as queue
 from storage.resource_access_service import metadata_with_resource_user_context
@@ -10,12 +11,16 @@ from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe.authorization import current_invocation_authority
 
 
-def create_command(receipt, ctx, operation, args, device, until):
+def create_command(receipt, ctx, operation, args, device, until, *, reuse_open=False, check_device=None):
     with health.admitted(ctx) as expected, ExitStack() as stack:
         connect = operation == 'health.connect'
-        object_fields(args, set(), set() if connect else {'metrics'})
+        object_fields(args, set(), set() if connect else {'metrics', 'person'})
         if not connect and device is not None:
             raise MobileError('invalid_payload')
+        if connect:
+            require_health_owner(ctx.authority, 'connect')
+        else:
+            health.persons.require_reader(ctx)
         health._preflight(ctx,connect=connect,device=device,expected=expected,open_source=ctx.open_source)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
@@ -23,25 +28,39 @@ def create_command(receipt, ctx, operation, args, device, until):
         with devices._observed_transaction(observation) as (reg, owner, now, _):
             devices.require_health_instance()
             health._check_scope(expected, (owner.instance, owner.binding, owner.pairing_epoch))
+            if check_device is not None:
+                check_device(reg, now)
             health._session(reg,ctx)
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
             else:
-                selected = health.sources.current(reg,owner,now).link
+                legacy = None
+                if args.get('person') is not None and ctx.open_source is not None:
+                    source = health.retire.paired(reg, ctx.open_source)
+                    legacy = health._legacy(reg, owner, source.existing_store(), source)
+                account = health.persons.resolve(reg, owner, ctx, args.get('person'), refresh=True, legacy=legacy)
+                selected = health.sources.current(reg,owner,now,account).link
                 if selected is None or selected['subject'] != schedule.acting_subject(ctx.authority, owner):
                     raise MobileError('not_connected', 409)
             health._prepare(reg,owner,create=True,source=health.retire.paired(reg,ctx.open_source))
         with tx.live_writer(receipt=receipt, observation=observation, open_source=ctx.open_source,
                             new_health_work=True) as w:
+            if check_device is not None:
+                check_device(w.reg, w.now)
             health._session(w.reg,ctx)
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
             else:
-                row = w._source().link
+                row = w._source(selected['subject']).link
             if row is None or any(row[k] != selected[k] for k in ('binding','subject','device_id','epoch','grant_revision')):
                 raise MobileError('instance_eligibility_unavailable', 503)
             w.service_link = row
+            eligible = None
+            if reuse_open:
+                from core.handlers.device_native_delivery import _eligible
+                eligible = lambda link, req: req['session_id'] is None or _eligible(w.reg, link, req)
             req, _ = w.enqueue(row['subject'],row['device_id'],row['epoch'],operation,args.get('metrics'),ctx.session_id,
+                               reuse_open=reuse_open, eligible=eligible,
                                metadata=metadata_with_resource_user_context(None,ctx.authority))
             if req is None:
                 return {'connected':True, 'already_connected':True}
