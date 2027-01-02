@@ -278,6 +278,8 @@ const designFrames = frames([
     { reach: { state: 'off', surface: 'browser', problem: { code: 'unreachable' } }, devices: onlyHost }),
   frame('off-desktop', '未开启 · 在 Avibe Desktop 里：一个动作，请壳打开认领弹窗（App 自己的登录、起名）', at(700),
     { reach: { state: 'off', surface: 'desktop' }, devices: onlyHost }),
+  frame('off-desktop-refused', '未开启 · 在 Avibe Desktop 里：点了开启，App 这次没有打开弹窗', at(700),
+    { reach: { state: 'off', surface: 'desktop', refused: true }, devices: onlyHost }),
   frame('waiting', '请求已发出，avibe.bot 上还没有确认：可以取消', at(640),
     { reach: { state: 'starting', waiting: true }, devices: onlyHost }),
   frame('retrying', '请求还开着，实例暂时连不上 avibe.bot、在重试：不说「等待确认」', at(640),

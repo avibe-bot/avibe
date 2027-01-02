@@ -335,6 +335,11 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           <Button variant="brand" disabled={reach.busy} onClick={actions.onTurnOn}>{t('devices.reach.turnOn')}</Button>
           <p className="text-[12px] leading-relaxed text-muted"><KeptTail text={t('devices.reach.desktopHint')} /></p>
         </div>
+        {reach.refused && (
+          <p role="alert" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-destructive-ink">
+            <KeptTail text={t('devices.reach.dialogNotOpened')} />
+          </p>
+        )}
       </SettingsPanel>
     );
   }

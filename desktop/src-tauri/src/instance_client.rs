@@ -2189,6 +2189,16 @@ pub fn caller_can_present(app: &AppHandle, label: &str, current: &Url) -> bool {
         .and_then(|origin| origin.clone())
         .is_some_and(|origin| origin.matches_url_origin(current))
 }
+/// The pages of this computer's Workbench that may ask for the claim dialog. A page left out here
+/// has a button that does nothing: every page with 「开启远程访问」 belongs in it.
+const CLAIM_ROUTES: [&str; 5] = [
+    "/",
+    "/setup",
+    "/setup/remote-access",
+    "/settings/devices",
+    "/settings/remote-access",
+];
+
 /// Source authority is independent of physical-window admission. A committed
 /// document can request presentation while the window serializer is occupied,
 /// but a hidden, not-yet-published candidate cannot acquire that authority.
@@ -2204,7 +2214,22 @@ fn claim_source_allowed(state: &Presentation, local: Option<&LoopbackOrigin>, so
         && source.username().is_empty()
         && source.password().is_none()
         // Enumerate the Workbench entry routes; never infer membership from a shared origin or a prefix.
-        && matches!(source.path(), "/" | "/setup" | "/settings/devices" | "/settings/remote-access")
+        && CLAIM_ROUTES.contains(&source.path())
+}
+
+/// The page whose request for the claim dialog is turned down is told, so its button does not seem dead.
+/// The event carries nothing, and grants nothing. The Workbench listens for it by the same name (`ui/src/desktop/claimContract.json`).
+const CLAIM_REFUSED_EVENT: &str = "avibe:desktop-claim-refused";
+fn claim_refused(app: &AppHandle, label: &str) {
+    let (app, label) = (app.clone(), label.to_owned());
+    // Never from inside the navigation callback, nor under a lock of this module.
+    tauri::async_runtime::spawn(async move {
+        if let Some(view) = app.get_webview(&label) {
+            let _ = view.eval(format!(
+                "if (window.self === window.top) window.dispatchEvent(new Event('{CLAIM_REFUSED_EVENT}'))"
+            ));
+        }
+    });
 }
 
 fn presentation_source_allowed(
@@ -2457,6 +2482,10 @@ pub fn presentation_request(
         let queue = client.presentations.lock().expect("presentation intent");
         let views = client.view.views.lock().expect("views");
         let Some(origin) = views.workbench(label, queue.window) else {
+            // A dialog that is still opening is no refusal: a second press came too early.
+            if views.account.is_none() {
+                claim_refused(app, label);
+            }
             return true;
         };
         Some((queue.window, queue.document, queue.sequence, origin))
@@ -2578,6 +2607,8 @@ pub fn presentation_request(
             Some((label, &receiver)),
             approval.as_ref().and_then(|a| a.intent.show_entry),
         );
+    } else if view == "claim" {
+        claim_refused(app, label);
     }
     true
 }
@@ -2896,6 +2927,7 @@ fn apply_presentation(app: &AppHandle) {
                 let state = native.presentation.lock().expect("presentation");
                 let local = native.local_origin.lock().expect("local origin");
                 if !claim_source_allowed(&state, local.as_ref(), &current) {
+                    claim_refused(&app, receiver.label());
                     return Err(ClientError::new("stale_generation"));
                 }
             }
@@ -6116,11 +6148,22 @@ mod tests {
         let source = Url::parse("http://127.0.0.1:1984/settings/remote-access").unwrap();
         let allows = |p: &Presentation| claim_source_allowed(p, Some(&local), &source);
         assert!(allows(&p));
+        // What the Workbench counts on: its pages with the button, and the name of our refusal.
+        let agreed: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ui/src/desktop/claimContract.json")).unwrap();
+        let pages = agreed["pages"].as_object().unwrap();
+        assert!(!pages.is_empty());
+        for path in pages.values().map(|path| path.as_str().unwrap()) {
+            let source = Url::parse(&format!("http://127.0.0.1:1984{path}")).unwrap();
+            assert!(claim_source_allowed(&p, Some(&local), &source), "{path}");
+        }
+        assert_eq!(agreed["refusedEvent"], CLAIM_REFUSED_EVENT);
         assert!(!claim_source_allowed(&p, None, &source));
         for url in [
             "http://127.0.0.1:1985/",
             "https://fixture.avibe.bot/",
             "http://127.0.0.1:1984/show/fixture",
+            "http://127.0.0.1:1984/setup/remote-access/other",
             "http://127.0.0.1:1984/api/status",
             "http://user@127.0.0.1:1984/",
         ] {
