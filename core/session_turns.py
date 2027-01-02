@@ -246,6 +246,9 @@ def _as_backend_activity_item(item: dict[str, Any]) -> dict[str, Any]:
 # provenance; user metadata cannot establish it.
 SCHEDULED_PROVENANCE_KEY = "scheduled_provenance"
 SCHEDULED_QUEUE_MERGE_WINDOW_SECONDS = 60
+# The width sweep in docs/plans/turn-start-lots.md chose one automatic
+# start at a time. This is an orphan bound, not the pacing interval.
+_START_LOT_SECONDS = 15.0
 SCHEDULED_QUEUE_BURST_HINT_THRESHOLD = 3
 SCHEDULED_QUEUE_FULL_DETAIL_LIMIT = 3
 _SHOW_CHECKPOINT_DEFERRED_START_KEY = "_avibe_show_git_deferred_start"
@@ -1073,6 +1076,9 @@ class SessionTurnManager:
         self._unwritten_acceptances: set[str] = set()
         self._control_writers: dict[tuple[str, str], asyncio.Task] = {}
         self._dispatching_starts: dict[str, str] = {}
+        # Only the SQLite writer replaces this snapshot. It owns no inputs:
+        # every waiting letter remains in its Session's ordinary FIFO.
+        self._automatic_start: tuple[str, float] | None = None
         self._managed_resume_claims: set[asyncio.Future[bool]] = set()
         self._shutting_down: bool = False
         self._managed_restart: _ManagedRestart | None = None
@@ -3418,6 +3424,34 @@ class SessionTurnManager:
         self._schedule_delivery_recovery_recheck()
         return True
 
+    def _waiting_for_start(self, conn: Connection) -> bool:
+        pending = self._automatic_start
+        if pending is None:
+            return False
+        turn_id, opened = pending
+        remaining = _START_LOT_SECONDS - (time.monotonic() - opened)
+        # A rollback leaves no row. A native receipt materializes the initial
+        # inputs and changes starting to active in one commit. Never wait for
+        # a model response or inspect the history of other Sessions.
+        c = session_turn_rows.c
+        if remaining <= 0 or conn.scalar(select(c.state).where(c.id == turn_id)) != 'starting':
+            return False
+        self._schedule_delivery_recovery_recheck(remaining)
+        return True
+
+    def _wake_after_start(self, turn_id: str) -> None:
+        pending = self._automatic_start
+        if pending and pending[0] == turn_id:
+            from core.runtime_work import RuntimeWorkLane
+
+            # A hint must not turn a committed receipt into a failed start.
+            supervisor = getattr(self.controller, 'runtime_work_supervisor', None)
+            if supervisor is not None:
+                try:
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                except Exception:
+                    logger.warning('Could not wake queued starts', exc_info=True)
+
     @track_read_op("delivery_tx")
     def _claim_start_batch(
         self,
@@ -3432,6 +3466,7 @@ class SessionTurnManager:
         attempt_id: str | None = None,
         explicit_retry: bool = False,
         replaying_start: bool = False,
+        already_running: bool = False,
         checked_restart: tuple[int, ...] | None = None,
         outage_trial: tuple[tuple[str, str], str] | None = None,
     ) -> dict[str, Any] | None:
@@ -3565,6 +3600,21 @@ class SessionTurnManager:
             cls._retire_unstartable_deliveries(conn, session_id, unstartable)
             return None
 
+        # Charge automatic starts, not steers, manual promotions, a replay
+        # tied to an existing attempt, or a backend reporting live work.
+        automatic = not (already_running or replaying_start or explicit_retry) and (
+            outage_trial is not None or not any(delivery_store.new_person_input(conn, row) for row in deliveries)
+        )
+        if automatic and self._waiting_for_start(conn):
+            for row in deliveries:
+                if row['state'] == 'reserved' and not delivery_store.cas_delivery(
+                    conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                    values={'state': 'queued', 'priority': 'p3'},
+                    history_event={'kind': 'queue', 'reason': 'start_lot'},
+                ):
+                    raise RuntimeError('lost waiting start admission')
+            return None
+
         run_ids = list(
             dict.fromkeys(
                 run_id
@@ -3597,6 +3647,8 @@ class SessionTurnManager:
             dispatch_text=dispatch_text,
             attempt_id=attempt_id,
         )
+        if automatic:
+            self._automatic_start = (turn_id, time.monotonic())
         if outage_trial:
             row = claimed["deliveries"][0]
             if not delivery_store.cas_delivery(
@@ -8478,7 +8530,13 @@ class SessionTurnManager:
 
         checked_restart = await self._run_off_loop(check_restart_owner) if restart_may_be_pending() else None
         with run_update_event_transaction(self._sqlite_engine()) as conn:
-            reserve_write_lock(conn)
+            if expected_head_id is not None:
+                # A recovery page of queued letters must not serialize five-second
+                # SQLite waits on the controller loop. The lane retries a miss.
+                if not _try_reserve_write_lock(conn):
+                    return False
+            else:
+                reserve_write_lock(conn)
             turn_id = self._claim_fifo_batch_in_transaction(
                 conn,
                 owner=None,
@@ -10287,6 +10345,8 @@ class SessionTurnManager:
                         .values(agent_status=projected_status)
                     )
                     status_changed = bool(projected.rowcount)
+        if result.get('changed'):
+            self._wake_after_start(turn_id)
         if voice_token is not None and result.get("changed"):
             # The authoritative transaction has committed. The optional signal
             # can be lost; its durable result remains recoverable on wake.
@@ -11953,6 +12013,8 @@ class SessionTurnManager:
                 and not has_pending_interrupt
                 and delivery_store.pending_steer_for_turn(conn, logical_turn_id)
             )
+        if bound is not None:
+            self._wake_after_start(logical_turn_id)
         return materialized, has_pending_interrupt, has_pending_steer
 
     def schedule_native_start(
@@ -12402,6 +12464,9 @@ class SessionTurnManager:
                 .limit(page_limit + 1)
             )
             open_rows = [dict(row) for row in conn.execute(open_query).mappings()]
+            # Don't send a whole page back to the writer while the same lot
+            # is starting. The writer still makes the authoritative decision.
+            full = bool(open_rows) and self._waiting_for_start(conn)
             for row in open_rows:
                 row["outage_route"] = delivery_store.outage_route(conn, row)
                 if (
@@ -12421,6 +12486,10 @@ class SessionTurnManager:
                             delivery_expected_native_turn_id=ordinary["current_expected_native_turn_id"],
                             delivery_history_json=ordinary["delivery_history_json"], outage_route=None,
                         )
+                if full and not row.get('awaits_input'):
+                    head = delivery_store.get_delivery(conn, row['delivery_id'])
+                    if head and not delivery_store.new_person_input(conn, head):
+                        row['awaits_input'] = True
 
             # The inclusive lower bound covers every NOT NULL text key, including
             # the empty string, and gives SQLite an index range even on page one.
@@ -18534,6 +18603,7 @@ class SessionTurnManager:
                         backend=backend,
                         deliveries=[delivery],
                         dispatch_text="",
+                        already_running=True,
                     )
                     if claimed is None:
                         return False

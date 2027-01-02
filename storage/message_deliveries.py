@@ -746,14 +746,17 @@ def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[st
     return page or person_input(conn, row, snapshot=payload)
 
 
+def new_person_input(conn: Connection, row: dict[str, Any]) -> bool:
+    """A person's own new words, not a retry, carry or reaction."""
+    payload = execution_delivery_payload(conn, row)
+    return (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None
+            and turn_carry(row) is None and not (payload.get("metadata") or {}).get("reaction"))
+
+
 def person_began_turn(conn: Connection, turn_id: str) -> bool:
     """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
-    for row in initial_deliveries_for_turn(conn, turn_id):
-        payload = execution_delivery_payload(conn, row)
-        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
-                and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
-            return True
-    return False
+    return any(not is_outage_trial(row, turn_id) and new_person_input(conn, row)
+               for row in initial_deliveries_for_turn(conn, turn_id))
 
 
 def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
