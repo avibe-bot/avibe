@@ -10927,7 +10927,7 @@
         "enableElsewhere": "Turn on in a browser",
         "enableIt": "Turn on passkey",
         "ask": "If none of your other devices works any more, a passkey can confirm a new one.",
-        "why": "This passkey is only for confirming new devices. It's separate from the ones for signing in and for the Vault, and only your own Avibe keeps and checks it.",
+        "why": "This passkey is only for confirming new devices. It’s separate from the ones for signing in and for the Vault, and only your own Avibe keeps and checks it.",
         "whyLabel": "Why a separate one",
         "madeOn": "{{date}}",
         "stopped": "Turned off when you signed out “{{device}}”. If that device is lost, delete this passkey and create a new one.",
