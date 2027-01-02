@@ -3020,6 +3020,63 @@ final class VoiceCaptureTests: XCTestCase {
         _ = await sending.value
         XCTAssertEqual(world.instance.sent, ["hello"])
     }
+
+    func testFinishSendAcquiresBackgroundTaskBeforeStoppingAudioAndReleasesOnCompletion() async {
+        let world = World()
+        world.instance.holdPost = true
+        let controller = world.controller()
+
+        XCTAssertEqual(await controller.toggle(), .started)
+        world.audio?.duration = 3
+        let finish = Task { await controller.finish(send: true, cause: "max") }
+        await world.instance.untilHolding()
+
+        let holdIndex = world.events.firstIndex(of: "deliverHold")
+        let stopIndex = world.events.firstIndex(of: "stop")
+        XCTAssertNotNil(holdIndex)
+        XCTAssertNotNil(stopIndex)
+        if let holdIndex, let stopIndex {
+            XCTAssertLessThan(holdIndex, stopIndex, "beginBackgroundTask must start before audio.stop() deactivates the session")
+        }
+        XCTAssertEqual(world.deliverHolds, 1, "background task stays held while deliver() is in flight")
+        XCTAssertEqual(world.deliverHoldAcquires, 1)
+
+        world.instance.release()
+        let sent = await finish.value
+        XCTAssertTrue(sent)
+        XCTAssertEqual(world.deliverHolds, 0, "background task is released once deliver() finishes")
+        XCTAssertEqual(world.deliverHoldReleases, 1)
+    }
+
+    func testCancelDoesNotAcquireDeliverHoldAndAccountTransitionReleasesActiveDeliverHold() async {
+        // Cancel acquires no delivery hold.
+        let cancelWorld = World()
+        let cancelController = cancelWorld.controller()
+        XCTAssertEqual(await cancelController.toggle(), .started)
+        cancelWorld.audio?.duration = 3
+        XCTAssertFalse(await cancelController.finish(send: false, cause: "island"))
+        XCTAssertEqual(cancelWorld.deliverHoldAcquires, 0)
+        XCTAssertEqual(cancelWorld.deliverHolds, 0)
+
+        // Account transition releases an in-flight delivery hold at once and never double-releases.
+        let world = World()
+        world.instance.holdPost = true
+        let controller = world.controller()
+        XCTAssertEqual(await controller.toggle(), .started)
+        world.audio?.duration = 3
+        let finish = Task { await controller.finish(send: true, cause: "interrupted") }
+        await world.instance.untilHolding()
+        XCTAssertEqual(world.deliverHolds, 1)
+
+        _ = controller.cancelForAccountTransition()
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(world.deliverHoldReleases, 1)
+
+        world.instance.release()
+        _ = await finish.value
+        XCTAssertEqual(world.deliverHolds, 0)
+        XCTAssertEqual(world.deliverHoldReleases, 1)
+    }
 }
 
 // MARK: Fakes
@@ -3075,6 +3132,10 @@ private final class World {
     var released = 0
     /// Background holds for a kept take's retries now open.
     var retryHolds = 0
+    /// Background holds for delivering a stopped take.
+    var deliverHolds = 0
+    var deliverHoldAcquires = 0
+    var deliverHoldReleases = 0
     /// Presses that left no message (`capture_earlier`).
     var earlier: [String] = []
     /// Where takes that are not sent yet are kept; two Worlds on one
@@ -3176,6 +3237,16 @@ private final class World {
             },
             endProcess: { self.ended += 1 },
             noteEndDecision: { self.endDecisions.append($0) },
+            holdWhileDelivering: {
+                self.deliverHoldAcquires += 1
+                self.deliverHolds += 1
+                self.events.append("deliverHold")
+                return {
+                    self.deliverHoldReleases += 1
+                    self.deliverHolds -= 1
+                    self.events.append("deliverRelease")
+                }
+            },
             holdWhileRetrying: {
                 self.retryHolds += 1
                 return { self.retryHolds -= 1 }
