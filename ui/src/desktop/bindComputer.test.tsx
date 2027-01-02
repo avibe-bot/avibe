@@ -827,6 +827,13 @@ it.each(['local_instance_conflict', 'pairing_recovery_required'])('an older atte
   expect(screen.queryByRole('button', { name: copy.restart })).toBeNull();
 });
 
+it('an app that an Agent opened says so, and offers no second try that would end the same', async () => {
+  mount({ open: { receipt: 'r' }, read: refuse('agent_opened_this') });
+  await opened();
+  await screen.findByText(copy.problem.agentOpened);
+  expect(screen.queryByRole('button', { name: copy.restart })).toBeNull();
+});
+
 it('a sign-in that no longer matches the account asks to sign in again', async () => {
   mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')), confirm: refuse('subject_mismatch') });
   await opened();

@@ -104,6 +104,7 @@ const states: State[] = [
   { name: 'problem-busy', title: '弹窗 · 旧版绑定还在进行：关闭，稍后再开', render: bind({ kind: 'problem', problem: 'busy' }) },
   { name: 'problem-unavailable', title: '弹窗 · 这台电脑不能绑定（墓碑）：死路，请联系我们', render: bind({ kind: 'problem', problem: 'unavailable' }) },
   { name: 'problem-storage', title: '弹窗 · 钥匙串写不进去（保留：要人做不同的事）', render: bind({ kind: 'problem', problem: 'storage' }) },
+  { name: 'problem-agent-opened', title: '弹窗 · App 是 Agent 打开的：自己退出再打开', render: bind({ kind: 'problem', problem: 'agentOpened' }) },
   { name: 'conflict', title: '弹窗 · 这台电脑属于另一个账号（owner_conflict）', render: bind({ kind: 'conflict' }) },
 
   { name: 'setup-complete', title: '设置完成 · 登录不再自动登记本机', render: column(<SetupCompleteView onLocal={noop} onSignIn={noop} />) },

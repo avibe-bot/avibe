@@ -164,6 +164,7 @@
         "unknown": "这次没有完成。",
         "reauth": "avibe.bot 还是要求重新验证，这次没有完成。",
         "storage": "这台电脑现在保存不了登录。稍后重新登录。",
+        "agentOpened": "没有绑定。这个 App 是 Agent 打开的，Avibe 没法确认是你本人在操作。请完全退出 App，自己重新打开再试。",
         "unavailable": "这台电脑现在不能绑定。请联系 <mail>{{support}}</mail>。"
       },
       "changed": "验证好了，但这几项和刚才不一样了：{{fields}}。看一下，再按一次。",

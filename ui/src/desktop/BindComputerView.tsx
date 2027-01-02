@@ -120,9 +120,9 @@ export function LocalTooOldLine({ phase, onUpgrade }: { phase?: 'running' | 'fai
 
 export type EligibleName = { prefix: string; host: string };
 /** Why a step could not go on, as one sentence; never a raw code. */
-export type BindProblem = 'unreachable' | 'signedOut' | 'rateLimited' | 'expired' | 'busy' | 'notResponding' | 'changed' | 'codeInvalid' | 'lost' | 'reauth' | 'storage' | 'unavailable' | 'unknown';
+export type BindProblem = 'unreachable' | 'signedOut' | 'rateLimited' | 'expired' | 'busy' | 'notResponding' | 'changed' | 'codeInvalid' | 'lost' | 'reauth' | 'storage' | 'unavailable' | 'agentOpened' | 'unknown';
 /** Problems whose only safe next step is closing, not another attempt right away. */
-const CLOSE_ONLY: BindProblem[] = ['busy', 'rateLimited', 'changed', 'signedOut', 'storage', 'unavailable'];
+const CLOSE_ONLY: BindProblem[] = ['busy', 'rateLimited', 'changed', 'signedOut', 'storage', 'unavailable', 'agentOpened'];
 
 /** What a review native returned after a verification changed from the one the person confirmed. */
 export type BindField = 'account' | 'computer' | 'name' | 'availability';

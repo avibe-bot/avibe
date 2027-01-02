@@ -207,7 +207,8 @@ impl Frame {
 
 fn known_error(code: &str) -> ClientError {
     match code {
-        "already_bound"
+        "agent_opened_this"
+        | "already_bound"
         | "binding_unavailable"
         | "claim_in_progress"
         | "claim_unavailable"

@@ -61,6 +61,7 @@ const PROBLEMS: Record<string, BindProblem> = {
   // avibe.bot no longer accepts this computer (a deleted, never-paired one; or one whose earlier
   // pairing needs a browser on it): trying again cannot change it, so it is a dead end.
   binding_unavailable: 'unavailable', paired_installation_loopback_required: 'unavailable',
+  agent_opened_this: 'agentOpened',
   already_bound: 'changed', local_binding_changed: 'changed',
   // An older Desktop's attempt still holds this computer (shown as not bound): it is still running,
   // or still publishing. Pressing again gets the same refusal, so the sentence says to wait.

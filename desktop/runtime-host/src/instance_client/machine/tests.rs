@@ -128,6 +128,15 @@ async fn hostile_or_truncated_frames_have_only_fixed_errors() {
 }
 
 #[tokio::test]
+async fn an_app_that_an_agent_opened_is_told_so_in_place_of_a_ticket() {
+    let bytes = b"{\"event\":\"result\",\"v\":1,\"outcome\":\"error\",\"code\":\"agent_opened_this\"}\n";
+    assert_eq!(
+        read(&mut &bytes[..]).await.unwrap().ticket().err().unwrap().code,
+        "agent_opened_this"
+    );
+}
+
+#[tokio::test]
 async fn a_notice_needs_a_publication_sample_from_this_claim_and_exact_existing_target() {
     let local = "fixture-instance";
     let generation = "c".repeat(64);
