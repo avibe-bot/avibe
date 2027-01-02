@@ -536,6 +536,30 @@ class SQLiteTranscriptStore:
 
         return await asyncio.to_thread(work)
 
+    async def claim_local_resume(self, session_id: str, turn_id: str, native_turn_id: str) -> bool:
+        """Spend the person's single local-fault continuation under the Turn writer.
+
+        The checkpoint survives a restart of this logical Turn. This is still the
+        live adapter: a steer awaiting its receipt stays on its existing queue.
+        """
+        from core.restart_resume import restart_resume_plan, stop_requested
+        from storage import message_deliveries as deliveries, turn_resume_checkpoints as checkpoints
+
+        def claim(conn: Connection) -> bool:
+            turn = deliveries.active_turn(conn, session_id)
+            if (not turn or turn['id'] != turn_id or turn['backend'] != 'vibey'
+                    or turn['native_turn_id'] != native_turn_id
+                    or (checkpoints.get_in_connection(conn, turn_id) or {}).get('local_resume')
+                    or not deliveries.person_began_turn(conn, turn_id)
+                    or stop_requested(conn, turn) or restart_resume_plan(conn, turn) == 'unavailable'):
+                return False
+            checkpoints.upsert_in_connection(conn, {
+                'turn_id': turn_id, 'session_id': session_id, 'backend': 'vibey', 'local_resume': True,
+            })
+            return True
+
+        return await self._write(session_id, claim)
+
     async def release_unstored_steer(
         self, session_id: str, turn_id: str, message_id: str, expected_attempt_id: str,
     ) -> bool:
