@@ -2,9 +2,11 @@
 //! name, and no network.
 //!
 //! The Workbench stand-in is a loopback page. Its data store starts with a
-//! proxy for everything, which is this probe's own: it refuses each CONNECT and
-//! writes down where it was to go. So whatever the store does not send to the
-//! app's listener is seen here, and none of it leaves the computer.
+//! route for every host of `avibe.bot`, to a listener of this probe's own that
+//! refuses each CONNECT and writes down where it was to go. So whatever the
+//! store does not send to the app's listener is seen here, and none of it
+//! leaves the computer. What the app gives out is told from the network's by
+//! its `Cache-Control`.
 //!
 //! `AVIBE_VAULT_WINDOW_PROBE_PAGE=carried` runs the shell's own install.
 //! `=none` runs it in an app that cannot serve the page. `=used` runs it in an
@@ -50,7 +52,7 @@ async function read(url) {
   try {
     const response = await fetch(url, { cache: 'no-store', mode: 'cors', credentials: 'omit', redirect: 'manual' });
     const sum = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
-    return { status: response.status, type: response.type, same: response.url === url, sum: 'sha256-' + btoa(String.fromCharCode(...new Uint8Array(sum))) };
+    return { status: response.status, type: response.type, same: response.url === url, keep: response.headers.get('cache-control'), sum: 'sha256-' + btoa(String.fromCharCode(...new Uint8Array(sum))) };
   } catch (error) { return String(error); }
 }
 async function frame(url, ms) {
@@ -213,7 +215,9 @@ pub fn run(name: &str) {
     let (tell, reports) = mpsc::channel();
     std::thread::spawn(move || serve(listener, tell));
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_url: tauri::Url = format!("http://{}", proxy.local_addr().unwrap()).parse().unwrap();
+    let SocketAddr::V4(refuses) = proxy.local_addr().unwrap() else {
+        unreachable!("bound to an IPv4 address")
+    };
     let asked = Arc::new(Mutex::new(Vec::new()));
     let noted = asked.clone();
     std::thread::spawn(move || elsewhere(proxy, noted));
@@ -233,12 +237,7 @@ pub fn run(name: &str) {
                 Run::Carried | Run::None => builder.incognito(true),
                 _ => builder.profile_identifier(store),
             };
-            match run {
-                Run::FromTheNetwork | Run::AnotherPage => builder,
-                _ => builder.proxy_url(proxy_url.clone()),
-            }
-            .build()
-            .unwrap()
+            builder.build().unwrap()
         };
         // The page as a document of its own, which a store keeps apart from
         // the page in a frame.
@@ -250,6 +249,7 @@ pub fn run(name: &str) {
             workbench: workbench.clone(),
             reports,
             asked: asked.clone(),
+            refuses,
         };
         std::thread::spawn(move || {
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cases.run(run))).is_err();
@@ -337,6 +337,7 @@ struct Cases {
     workbench: tauri::Url,
     reports: Receiver<Value>,
     asked: Arc<Mutex<Vec<String>>>,
+    refuses: SocketAddrV4,
 }
 
 impl Cases {
@@ -469,6 +470,22 @@ impl Cases {
             .any(|site| vault_page::HOST.ends_with(site.as_str()))
     }
 
+    /// Sends every host of the site, the page's included, to the listener that
+    /// refuses and writes down.
+    fn refuse_the_rest(&self) {
+        let listener = self.refuses;
+        assert!(self.on_main(move |webview, mtm| store_routes::set(
+            webview,
+            mtm,
+            Some(&store_routes::Route {
+                host: "avibe.bot",
+                listener,
+                login: None,
+                failover: false,
+            })
+        )));
+    }
+
     fn install(&self) {
         vault_page::install(self.window.as_ref());
         macos_vault_window::install_with(
@@ -573,6 +590,7 @@ impl Cases {
     /// The first start of this app on a store that has been in use.
     fn in_a_used_store(&self, pinned: &Pinned) {
         let page = &pinned.page;
+        self.refuse_the_rest();
         // The control: what the store would show, and that it asks nobody.
         assert_eq!(
             self.ask("kept", &format!("return frame({page:?}, 8000)"))[0]["type"],
@@ -603,6 +621,7 @@ impl Cases {
             origin,
             page,
         } = pinned;
+        self.refuse_the_rest();
         // The control: what the count below means.
         let before = self.ask("before", &format!("return read({page:?})"));
         assert!(before.is_string(), "the page must not come from anywhere yet: {before}");
@@ -639,7 +658,7 @@ impl Cases {
             let read = self.ask("file", &format!("return read({:?})", format!("{origin}{path}")));
             assert_eq!(
                 read,
-                json!({ "status": 200, "type": "cors", "same": true, "sum": sum }),
+                json!({ "status": 200, "type": "cors", "same": true, "keep": "no-store", "sum": sum }),
                 "{path}"
             );
         }
@@ -676,16 +695,17 @@ impl Cases {
             })
         )));
         assert_eq!(
-            self.ask("with a direct path", &format!("return (await read({page:?})).status")),
-            200
+            self.ask("with a direct path", &format!("return (await read({page:?})).keep")),
+            "no-store"
         );
         assert!(self.on_main(|webview, mtm| store_routes::set(webview, mtm, None)));
         assert_eq!(
-            self.ask("without it again", &format!("return (await read({page:?})).status")),
-            200
+            self.ask("without it again", &format!("return (await read({page:?})).keep")),
+            "no-store"
         );
 
         // WebKit's network process ends and starts anew.
+        self.refuse_the_rest();
         let network: i32 = self.on_main(|webview, _| {
             // SAFETY: Main thread; the method is WebKit's own, asked for first.
             unsafe {
@@ -700,9 +720,9 @@ impl Cases {
         std::thread::sleep(Duration::from_secs(1));
         let after = self.ask(
             "after the network process",
-            &format!("return (await read({page:?})).status"),
+            &format!("return (await read({page:?})).keep"),
         );
-        assert_eq!(after, 200);
+        assert_eq!(after, "no-store");
         assert_eq!(self.strayed(), 0);
 
         // Without the route, in stores of their own, the name is refused

@@ -39,8 +39,8 @@ thread_local! {
     static KEPT: RefCell<Option<Retained<NSObject>>> = const { RefCell::new(None) };
 }
 
-/// Puts `route` into the list of `webview`'s data store for good, beside what
-/// the list holds. There is one such route in the app: the first call makes
+/// Puts `route` into the list of `webview`'s data store for good, ahead of what
+/// the list holds: the first that matches a host is taken. There is one such route in the app: the first call makes
 /// it, a later one puts the same into another store. `false` when the system
 /// cannot (before macOS 14) or refuses; nothing is then changed.
 pub fn keep(webview: &WKWebView, _mtm: MainThreadMarker, route: &Route) -> bool {
@@ -56,23 +56,22 @@ pub fn keep(webview: &WKWebView, _mtm: MainThreadMarker, route: &Route) -> bool 
     if list.contains(&config) {
         return true;
     }
-    list.push(config);
+    list.insert(0, config);
     write(webview, &list)
 }
 
 /// Replaces every other route: with `route`, or with none.
 /// `false` as for [`keep`].
 pub fn set(webview: &WKWebView, _mtm: MainThreadMarker, route: Option<&Route>) -> bool {
-    let mut list = Vec::new();
+    let Some(mut list) = read(webview) else { return false };
+    // Only if this store holds it: it is kept on the stores it was put into.
+    KEPT.with_borrow(|kept| list.retain(|held| kept.as_ref() == Some(held)));
     if let Some(route) = route {
         let Some(config) = configuration(route) else {
             return false;
         };
         list.push(config);
     }
-    let Some(now) = read(webview) else { return false };
-    // Only if this store holds it: it is kept on the stores it was put into.
-    KEPT.with_borrow(|kept| list.extend(now.into_iter().filter(|held| kept.as_ref() == Some(held))));
     write(webview, &list)
 }
 
