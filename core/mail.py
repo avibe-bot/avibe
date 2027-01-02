@@ -120,7 +120,8 @@ class Letter(Envelope):
     body: str
 
 
-RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
+#: What avibe.bot says of a letter of ours that it had taken.
+RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced", "avibe_gone"})
 #: What Amazon said of an ordinary mail, or did not take. A fact, however often it was tried before.
 SENDING_NOTES = frozenset({"not_accepted", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
 
@@ -130,7 +131,7 @@ def came_back(reason: str | None, why: str | None) -> str | None:
     return {"MessageTooLarge": "too_large_there", "AttachmentRejected": "file_refused_there"}.get(why or "", reason) if reason == "not_taken" else reason
 
 
-UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
+UNCERTAIN = frozenset({"not_confirmed", "expired", "avibe_gone", "unknown", "missing_receipt"})
 
 
 #: What has not left: it waits for its turn, for a friend's new key, for its user, or for its files. Whatever ends one of these ends all of them.

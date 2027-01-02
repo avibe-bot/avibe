@@ -11693,6 +11693,7 @@
         "keyReplaced": "Not delivered: the other side changed its key.",
         "keyChanged": "Not sent: the other side changed its key.",
         "expired": "Not confirmed within 14 days.",
+        "avibeGone": "Not confirmed: that Avibe has been deleted at avibe.bot.",
         "notSent": "Not sent.",
         "unknown": "Not known whether it arrived."
       },

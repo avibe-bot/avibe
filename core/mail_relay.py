@@ -583,7 +583,7 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "report": 4_340_000, "files/begin": 4096, "notes": 16_384, "ack": 16_384,
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "report": 4_340_000, "files/begin": 4096, "notes": 16_384, "ack": 16_384, "gone": 16_384,
                "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
@@ -777,6 +777,14 @@ class Relay:
             return {custody.validate_instance_id(each) for each in ids}
         except ValueError:
             raise RelayError(Failure.PROTOCOL) from None
+
+    def gone(self, ids: list[str]) -> set[str]:
+        """Which of these Avibes are deleted at avibe.bot. Of a closed mailbox or a lost friendship it says nothing here either."""
+        _, obj = self._call("gone", dict(avibes=ids))
+        _exact(obj, "gone")
+        gone = obj["gone"]
+        _require(isinstance(gone, list) and all(type(each) is str for each in gone) and len(gone) == len(set(gone)) and set(gone) <= set(ids))
+        return set(gone)
 
     def lookup_stranger(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
         """On a budget of its own: checking strangers must not use up what writing to friends needs."""
