@@ -11003,14 +11003,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     def _request_quota_cut(
         self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
-        """What the request's own attempt proved, or after a person's question the wait that stands."""
+        """What the request's own attempt proved, else the wait that stands: after a person's question, and where its own
+        attempt broke off while another request's refusal put the route to rest (Claude Code asks for a title beside the answer).
+        Where the last one it asked is out of quota and one before it is only away, it waits for that one."""
 
-        if pending is None or not pending.asked:
+        if pending is None or (attempted is not None and attempted.away and not pending.asked):
             return attempted
-        return quota_cut_or_none(
+        standing = quota_cut_or_none(
             lambda: blocked_quota_cut(resolution, self.recovery),
             context=f"backend={resolution.backend} model={resolution.requested_model}",
         )
+        if attempted is None or pending.asked or (standing is not None and standing.away):
+            return standing
+        return attempted
 
     async def _person_may_ask(self, request: object, hops: tuple[ExactHopInspection, ...]) -> PersonQuestion | None:
         """The resting Source a person's message asks once, before its known reset (docs/plans/quota-auto-continue.md).

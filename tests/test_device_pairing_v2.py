@@ -1060,6 +1060,15 @@ def _spawned_pid(root):
     return json.loads((root / "serve.lock").read_text())["pid"]
 
 
+def _still_running(pid):
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+    except psutil.Error:
+        return False
+
+
 @pytest.fixture
 def lifecycle_env(short_root, monkeypatch, voice_codec):
     pytest.importorskip("audioop")
@@ -1136,9 +1145,11 @@ def test_listener_lifecycle_matrix(lifecycle_env, monkeypatch):
     port = _port()
     v2_service.start(root, bind="127.0.0.1", port=port)
     record = (root / "listener.json").read_text()
-    os.kill(_spawned_pid(root), signal.SIGKILL)
+    killed = _spawned_pid(root)
+    os.kill(killed, signal.SIGKILL)
     for _ in range(100):
-        if not lease_held(root):
+        # A dying process gives up its lock before it stops counting as running: wait for both.
+        if not lease_held(root) and not _still_running(killed):
             break
         time.sleep(0.05)
     assert (root / "listener.json").read_text() == record  # The stale record survived the crash.

@@ -1,7 +1,7 @@
 import { expect, test } from '../support/browserTest';
 import { serveProduct } from '../workbench-general/support';
 import { clientState, installBridge, signIn } from './bridge-fixture';
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import en from '../../src/i18n/en.json' with { type: 'json' };
 import zh from '../../src/i18n/zh.json' with { type: 'json' };
 import accountEn from '../../src/i18n/desktop/en.json' with { type: 'json' };
@@ -131,17 +131,58 @@ for (const viewport of [{ width: 1200, height: 800 }, { width: 880, height: 600 
       const denied = await isolateAccount(page); await language(page, lang);
       const requests = await installBridge(page, clientState());
       await page.goto(`${ACCOUNT}?theme=${theme}`);
+      // Terms of Use and Privacy Policy sit below the ways in on the first screen, stay inside
+      // even the minimum 880x600 window, and open in a new context with the App's language.
+      const termsLink = page.getByRole('link', { name: lang === 'en' ? 'Terms of Use' : '使用条款' });
+      const privacyLink = page.getByRole('link', { name: lang === 'en' ? 'Privacy Policy' : '隐私政策' });
+      await expect(termsLink).toBeVisible();
+      await expect(privacyLink).toBeVisible();
+      await expect(termsLink).toHaveAttribute('href', `https://avibe.bot/terms?lang=${lang}`);
+      await expect(privacyLink).toHaveAttribute('href', `https://avibe.bot/privacy?lang=${lang}`);
+      await expect(termsLink).toHaveAttribute('target', '_blank');
+      await expect(privacyLink).toHaveAttribute('target', '_blank');
+      const localExit = page.getByRole('button', { name: (lang === 'en' ? accountEn : accountZh).desktopAccount.continueLocal });
+      for (const locator of [termsLink, privacyLink, localExit]) {
+        const box = await locator.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.y + box!.height).toBeLessThanOrEqual(viewport.height);
+      }
+      const popupUrls: string[] = [];
+      const blockLegal = async (route: Route) => {
+        popupUrls.push(route.request().url());
+        await route.abort();
+      };
+      await page.context().route('https://avibe.bot/**', blockLegal);
+      try {
+        for (const [link, expectedUrl] of [
+          [termsLink, `https://avibe.bot/terms?lang=${lang}`],
+          [privacyLink, `https://avibe.bot/privacy?lang=${lang}`],
+        ] as const) {
+          const popupPromise = page.waitForEvent('popup');
+          await link.click();
+          const popup = await popupPromise;
+          await expect.poll(() => popupUrls.at(-1)).toBe(expectedUrl);
+          await popup.close();
+          expect(page.url()).toBe(`${ACCOUNT}?theme=${theme}`);
+        }
+      } finally {
+        await page.context().unroute('https://avibe.bot/**', blockLegal);
+      }
       // The iPhone App's steps (#3946): the ways in first, then the email, then the code.
       await page.getByRole('button', { name: lang === 'en' ? 'Continue with email' : '使用邮箱继续' }).click();
       const field = page.locator('#mobile-login-email');
       await expect(field).toBeVisible();
+      await expect(termsLink).toHaveCount(0);
+      await expect(privacyLink).toHaveCount(0);
       await page.screenshot({ animations: 'disabled', path: info.outputPath('email.png') });
       await field.fill('max@example.test');
       await page.getByRole('button', { name: lang === 'en' ? 'Send verification code' : '发送验证码' }).click();
       await expect(page.getByRole('heading', { name: lang === 'en' ? 'Check your inbox.' : '查看你的邮箱。' })).toBeVisible();
+      await expect(termsLink).toHaveCount(0);
+      await expect(privacyLink).toHaveCount(0);
       // The sixth digit verifies, as on the iPhone.
       await page.locator('#mobile-login-code').fill('123456');
-      await expect.poll(() => requests.at(-1)?.action).toEqual({ type: 'verify_otp', code: '123456' });
+      await expect.poll(() => requests.some((request) => request.action.type === 'verify_otp' && request.action.code === '123456')).toBe(true);
       // Open the separate instance presentation after login; native owns the Workbench return.
       await page.goto(`${ACCOUNT}?view=instances&theme=${theme}`);
       await expect(page.getByText('工作室 Studio', { exact: true })).toBeVisible();

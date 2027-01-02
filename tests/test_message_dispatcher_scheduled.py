@@ -164,6 +164,95 @@ class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(calls[0][1], event_loop_thread)
         self.assertEqual([run_ids for run_ids, _thread_id in calls], [["run-live"]] * 2)
 
+    async def test_blocked_activity_attribution_neither_holds_outputs_nor_touches_a_finished_run(self):
+        from storage.background import SQLiteBackgroundTaskStore, RUN_LAST_ACTIVITY_METADATA_KEY
+
+        controller = _StubController()
+        dispatcher = ConsolidatedMessageDispatcher(controller)
+        store = SQLiteBackgroundTaskStore()
+        self.addCleanup(store.close)
+        for run_id in ("finishing", "steered"):
+            store.enqueue_run({"id": run_id, "request_type": "agent_run", "status": "running",
+                               "created_at": "2026-08-01T00:00:01Z"})
+        controller.scheduled_task_service = SimpleNamespace(request_store=store)
+        context = MessageContext(user_id="user", channel_id="C123", platform="slack",
+                                 platform_specific={"turn_token": "original"})
+        entered, release, timed_out = threading.Event(), threading.Event(), threading.Event()
+        reads = []
+
+        def participants(turn_id):
+            reads.append(turn_id)
+            entered.set()
+            if not release.wait(3):
+                timed_out.set()
+            return ["finishing"] if len(reads) == 1 else ["finishing", "steered"]
+
+        controller.session_turns = SimpleNamespace(accepted_agent_run_ids_for_turn=participants,
+                                                   on_terminal_result=Mock())
+        with patch.object(message_dispatcher_module, "persist_agent_message", new=AsyncMock(return_value={"id": "saved"})) as persist:
+            try:
+                first = asyncio.create_task(dispatcher.emit_agent_message(context, "assistant", "first"))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.assertFalse(timed_out.is_set(), "attribution blocked the event loop")
+                await asyncio.wait_for(first, 1)
+                for text in ("second", "third"):
+                    await dispatcher.emit_agent_message(context, "assistant", text)
+                await dispatcher.emit_agent_message(context, "result", "last",
+                                                    output=MessageOutput(completes_turn=True, run_id="finishing"))
+                self.assertEqual([call.args[2] for call in persist.await_args_list], ["first", "second", "third", "last"])
+                self.assertEqual(store.get_run("finishing")["status"], "succeeded")
+                drain = asyncio.create_task(dispatcher.drain_agent_run_activity())
+                await asyncio.sleep(0)
+                self.assertFalse(drain.done())
+                self.assertEqual(reads, ["original"])
+            finally:
+                release.set()
+                await dispatcher.drain_agent_run_activity()
+        await drain
+        self.assertFalse(timed_out.is_set())
+        self.assertEqual(reads, ["original", "original"])
+        self.assertNotIn(RUN_LAST_ACTIVITY_METADATA_KEY, store.get_run("finishing")["metadata"])
+        self.assertIn(RUN_LAST_ACTIVITY_METADATA_KEY, store.get_run("steered")["metadata"])
+
+    async def test_cancel_during_stop_attribution_keeps_commit_and_close_after_together(self):
+        from core.message_output import stop_output_for
+
+        controller = _StubController()
+        dispatcher = ConsolidatedMessageDispatcher(controller)
+        context = MessageContext(user_id="user", channel_id="C123", platform="avibe", platform_specific={
+            "turn_token": "stopped", "close_after": True, "agent_session_id": "session",
+            "agent_backend": "claude", "backend_base_session_id": "anchor",
+        })
+        entered, release = threading.Event(), threading.Event()
+        order = []
+
+        def participants(turn_id):
+            entered.set()
+            return ["steered"] if release.wait(3) else []
+
+        controller.session_turns = SimpleNamespace(
+            accepted_agent_run_ids_for_turn=participants, on_terminal_result=Mock(),
+            on_terminal_delivery_complete=lambda _: order.append("evidence"),
+        )
+        controller.mark_turn_complete = lambda *_args, **_kwargs: order.append("signal")
+        controller.agent_service = SimpleNamespace(release_runtime_turn=lambda _: order.append("release"))
+        dispatcher._wait_for_close_after_runs = AsyncMock(return_value=False)
+        task = asyncio.create_task(dispatcher.emit_agent_message(
+            context, "result", "", level="silent", output=stop_output_for(None),
+        ))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertEqual(order, [])
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await dispatcher.drain_close_after_runtime()
+        self.assertTrue(task.cancelled())
+        self.assertEqual(order, ["signal", "release", "evidence"])
+        dispatcher._wait_for_close_after_runs.assert_awaited_once_with(("steered",))
+
     async def test_detached_output_uses_explicit_run_lineage_over_receiver_context(self):
         controller = _StubController()
         controller.agent_service = SimpleNamespace(
@@ -395,10 +484,14 @@ class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
             channel_id="C123",
             platform="slack",
         )
+        import threading
+
         persisted_ids = set()
         persisted = []
+        receipt_threads = []
 
         def exists(_context, native_message_id):
+            receipt_threads.append(threading.get_ident())
             return native_message_id in persisted_ids
 
         def persist(_context, message_type, text, **kwargs):
@@ -428,6 +521,8 @@ class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
                 output=output,
             )
 
+        self.assertTrue(receipt_threads)
+        self.assertNotIn(threading.get_ident(), receipt_threads)
         self.assertEqual(first, "bot-msg-1")
         self.assertTrue(str(second).startswith("agent-output:codex:"))
         self.assertEqual(controller.im_client.sent, [("C123", None, "Codex failed")])

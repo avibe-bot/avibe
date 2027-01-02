@@ -213,13 +213,19 @@
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",
-    "unknown": "Unknown device"
+    "unknown": "Unknown device",
+    "passkeyMade": "A passkey for confirming new devices was created",
+    "host": "the computer that runs Avibe"
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
   },
   "storage": {
+    "archiveUnavailable": {
+      "one": "This older conversation can't be read right now: the file that holds it is missing or damaged. A Bot can help you bring it back from a backup.",
+      "many": "{count} older conversations can't be read right now: the file that holds them is missing or damaged. A Bot can help you bring them back from a backup."
+    },
     "update": {
       "serviceUpdatePending": "The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
@@ -1278,7 +1284,7 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "waitCanceled": "Stopped. It won't go on by itself.",
       "partnerIdle": "I'm not working on anything right now.",
       "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
       "partnerStopped": "I've stopped."
@@ -1772,6 +1778,8 @@
       "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
       "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "away": "Can't reach {source}.",
+      "away_continue": "Can't reach {source}. This goes on by itself when it's back.",
       "quota_duration_few_minutes": "in a few minutes",
       "quota_duration_minutes": "in about {count} minutes",
       "quota_duration_hour": "in about an hour",

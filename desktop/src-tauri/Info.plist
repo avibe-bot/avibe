@@ -38,5 +38,21 @@
 	     The iPhone App's sentence; zh-Hans is in InfoPlist.strings. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Lets Avibe connect directly to the computer running Avibe when it's on the same network. If you don't allow it, Avibe still works over the internet.</string>
+	<!-- The app serves the Vault sandbox's page itself, under the sandbox's own
+	     name and with a certificate it makes at every start (`vault_page.rs`).
+	     WebKit asks the app about a certificate the system does not know only
+	     where this exception names the host. It accepts nothing by itself: a
+	     certificate the app does not recognize is still refused. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>sandbox.avibe.bot</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
 </dict>
 </plist>

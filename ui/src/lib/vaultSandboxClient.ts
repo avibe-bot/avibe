@@ -43,8 +43,8 @@ import {
   VAULT_SANDBOX_REQUIRED_RESOURCE_PATHS,
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
-import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
-import { canRunDesktopVaultPasskey } from './desktopShell';
+import { passkeyKeepsBeingRefused, recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { canRunDesktopVaultPasskey, desktopVaultPages } from './desktopShell';
 import {
   parseVaultPasskeySandboxDiagnostics,
   reportVaultPasskeyHandoff,
@@ -813,9 +813,11 @@ function failIntegrity(message: string): never {
 
 /** The release could not be downloaded in time, or at all. Nothing was verified or opened; trying
  *  again verifies afresh. A device the browser reports offline is `sandbox_offline`, so it is not told
- *  its network is slow; any other failure (slow, lost or blocked) is `sandbox_unreachable`. Never used
+ *  its network is slow; any other failure (slow, lost or blocked) is `sandbox_unreachable`. In an app
+ *  that serves the release itself no network is involved: `sandbox_app_unavailable`. Never used
  *  for a byte or identity mismatch. */
 function failUnreachable(message: string): never {
+  if (desktopVaultPages()) throw new VaultSandboxError('sandbox_app_unavailable', message);
   const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
   throw new VaultSandboxError(offline ? 'sandbox_offline' : 'sandbox_unreachable', message, true);
 }
@@ -1192,7 +1194,10 @@ export class VaultSandboxClient {
       };
       const timer = window.setTimeout(() => {
         cleanup();
-        reject(new VaultSandboxError('sandbox_ready_timeout', 'Sandbox did not become ready', true));
+        // An app that serves the sandbox itself needs no connection for it: the app did not show it.
+        reject(desktopVaultPages()
+          ? new VaultSandboxError('sandbox_app_unavailable', 'The app did not show the sandbox')
+          : new VaultSandboxError('sandbox_ready_timeout', 'Sandbox did not become ready', true));
       }, DEFAULT_TIMEOUT_MS);
       this.cancelReady = () => {
         cleanup();
@@ -1341,6 +1346,15 @@ export class VaultSandboxClient {
         const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);
+        }
+      } else if (desktopVaultPages()) {
+        // The step stays in the app: say what helps there, not what a browser would need, and never
+        // nothing.
+        if (openPairingFailed || code === 'authorization_popup_blocked' || code === 'setup_popup_blocked') {
+          throw new VaultSandboxError('sandbox_app_unavailable', 'The app did not show the sandbox window');
+        }
+        if ((code === 'passkey_cancelled' || cancelMayBeFailure(op, error)) && passkeyKeepsBeingRefused()) {
+          throw new VaultSandboxError('passkey_refused_in_app', 'The system keeps ending the passkey step');
         }
       }
       throw error;

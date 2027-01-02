@@ -3,7 +3,8 @@ import type { ReactNode } from 'react';
 import i18n from 'i18next';
 
 import { ApiError, INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
-import type { InboxFirstLetter, InboxSession } from './ApiContext';
+import type { ArchiveUnavailableSummary, InboxFeedResult, InboxFirstLetter, InboxSession } from './ApiContext';
+import { inboxReadStartedAt } from '../lib/apiClient/domains/sessionsApi';
 import { ToastContext } from './ToastContext';
 import { seenThread } from '../components/workbench/letters/threadsApi';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
@@ -25,7 +26,7 @@ import { seenChats } from '../lib/seenChats';
 import { syncFaviconBadge } from '../lib/faviconBadge';
 import { useConsumerActivation } from '../lib/useConsumerActivation';
 import {
-  hasAndroidLocalNotifications, hasNativeCapability, reconcileNativeNotifications, setNativeBadge,
+  hasAndroidLocalNotifications, hasNativeCapability, isAndroidNativeShell, reconcileNativeNotifications, setNativeBadge,
   syncAndroidLocalNotifications, watchNativeCompatibilityReady,
 } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
@@ -57,6 +58,13 @@ import {
 } from '../lib/localStore';
 
 const PAGE_SIZE = 30;
+
+function nativeInboxReadAsOf(result: InboxFeedResult, legacyAsOf: number): number {
+  // A cache-bypassing GET can still join an older request. Android must not
+  // retire a notification newer than that request; iOS keeps its shipped policy.
+  // An untracked map cannot prove that a delivered notification was read.
+  return isAndroidNativeShell() ? (inboxReadStartedAt(result) ?? NaN) : legacyAsOf;
+}
 // Pages one "Load more" reads, at most, looking for a row the reader's view shows.
 const LOAD_MORE_MAX_PAGES = 10;
 
@@ -318,6 +326,17 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const { active: feedActive, isActive: isFeedActive, activate: activateFeed } =
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
+  const archiveUnavailable = useMemo<ArchiveUnavailableSummary | null>(() => {
+    const ids = inboxSessions
+      .filter((s) => s.archive_unavailable)
+      .map((s) => s.session_id);
+    if (ids.length === 0) return null;
+    return {
+      code: 'archive_unavailable',
+      affected_session_ids: ids,
+      recovery_action: 'restore_matching_archive',
+    };
+  }, [inboxSessions]);
   const [firstLetters, setFirstLetters] = useState<InboxFirstLetter[]>([]);
   const [appBadgeFirstLettersCount, setAppBadgeFirstLettersCount] = useState(0);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
@@ -982,7 +1001,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       reconcileNativeNotifications(
         unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
-        asOf,
+        nativeInboxReadAsOf(result, asOf),
       );
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       if (!feedCurrent) {
@@ -1100,7 +1119,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       reconcileNativeNotifications(
         unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
-        asOf,
+        nativeInboxReadAsOf(result, asOf),
       );
       if (!readOwnershipRef.current.isCurrent(read, 'inbox-feed')) {
         readAgain = readOwnershipRef.current.isLatestRead(read);
@@ -1610,7 +1629,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       reconcileNativeNotifications(
         unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
-        asOf,
+        nativeInboxReadAsOf(result, asOf),
       );
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       const supersededByCursorRead =
@@ -1737,7 +1756,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           }
           reconcileNativeNotifications(
             unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
-            asOf,
+            nativeInboxReadAsOf(result, asOf),
           );
           if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
             applyWholeUnreadRead(read, result.unread_by_session, {
@@ -1877,7 +1896,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
             }
             reconcileNativeNotifications(
               unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
-              asOf,
+              nativeInboxReadAsOf(result, asOf),
             );
             const supersededByPendingIntent = targetedReadPendingRef.current.has(sessionId);
             const row = result.sessions.find((s) => s.session_id === sessionId);
@@ -2494,12 +2513,14 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
       ...actionsValue,
     }),
     [
       actionsValue,
+      archiveUnavailable,
       categoryBySession,
       firstLetters,
       inboxSessions,
@@ -2529,6 +2550,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       badgeTotal,
       nextCursor,
       feedStatus,
+      archiveUnavailable,
       loading,
       loadingMore,
     }),

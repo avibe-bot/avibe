@@ -11,7 +11,7 @@
 // 6. Avibe atomically swaps the row in place with PRAGMA secure_delete=ON,
 //    expires active grants and pending requests, verifies removal, and commits.
 import type { VaultSecret } from '@/context/ApiContext';
-import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
+import { isVaultPasskeyFallback, refusedWindowReason } from './vaultBrowserHandoff';
 import type { BlindBox } from './vaultCrypto';
 import { vaultRecordName } from './vaultFields';
 import {
@@ -70,6 +70,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export type StandardUpgradeFailure =
   | 'cancelled'
   | 'popup_blocked'
+  | 'app_unavailable'
+  | 'passkey_refused'
   | 'browser_fallback'
   | 'passkey_wrong_credential'
   | 'passkey_uv_missing'
@@ -124,6 +126,8 @@ const SANDBOX_REASONS: Record<string, StandardUpgradeFailure> = {
   passkey_prf_mismatch: 'passkey_prf_mismatch',
   sandbox_reset: 'cancelled',
   authorization_popup_blocked: 'popup_blocked',
+  sandbox_app_unavailable: 'app_unavailable',
+  passkey_refused_in_app: 'passkey_refused',
   authorization_window_timeout: 'expired',
   standard_upgrade_context_expired: 'expired',
   standard_upgrade_context_clock_skew: 'clock_skew',
@@ -272,7 +276,7 @@ export async function upgradeStandardSecret(
   secretName: string,
   authorizationWindow: string | undefined,
 ): Promise<StandardUpgradeOutcome> {
-  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!authorizationWindow) return { ok: false, reason: refusedWindowReason() };
 
   let sandbox: StandardUpgradeSandbox;
   let session: StandardUpgradeSessionBegin;
@@ -511,7 +515,7 @@ export async function stageStandardKeyUpgrade(
   secretName: string,
   authorizationWindow: string | undefined,
 ): Promise<StandardKeyUpgradeStageOutcome> {
-  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!authorizationWindow) return { ok: false, reason: refusedWindowReason() };
   if (!api.stageVaultStandardUpgrade) return { ok: false, reason: 'failed' };
 
   let sandbox: StandardKeyUpgradeSandbox;
@@ -691,7 +695,7 @@ export async function verifyAndCommitStandardKeyUpgrade(
   staged: StagedStandardKeyUpgrade,
   authorizationWindow: string | undefined,
 ): Promise<StandardUpgradeOutcome> {
-  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!authorizationWindow) return { ok: false, reason: refusedWindowReason() };
 
   let verifyResult: StandardUpgradeKeyVerifyResult;
   try {

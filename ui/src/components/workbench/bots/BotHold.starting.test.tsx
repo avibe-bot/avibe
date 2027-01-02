@@ -89,6 +89,7 @@ vi.mock('@/lib/avibeFetch', async (importOriginal) => ({
   primeCloudToken: vi.fn(),
 }));
 
+vi.mock('../../../context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 vi.mock('../../../context/ApiContext', () => ({
   useApi: () => ({
     sendSessionMessage: state.sendSessionMessage,

@@ -168,7 +168,8 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{
     ns_string, NSArray, NSError, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint,
-    NSProcessInfo, NSRect, NSSize, NSString, NSURL,
+    NSProcessInfo, NSRect, NSSize, NSString, NSURLAuthenticationChallenge, NSURLCredential,
+    NSURLSessionAuthChallengeDisposition, NSURL,
 };
 use objc2_security::SecTask;
 use objc2_web_kit::{
@@ -517,6 +518,7 @@ pub fn install(window: &Webview) {
     if !advertises_passkeys(macos_major, signed_associated_domains().as_deref()) {
         return;
     }
+    crate::vault_page::install(window);
     install_with(
         window,
         Policy {
@@ -1274,11 +1276,22 @@ define_class!(
                     committed,
                 )
             });
-            handler.call((if allowed {
-                WKNavigationActionPolicy::Allow
-            } else {
-                WKNavigationActionPolicy::Cancel
-            },));
+            if !allowed {
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
+            let (handler, id) = (handler.copy(), self.ivars().id);
+            crate::vault_page::when_ready(move |ready| {
+                handler.call((if ready {
+                    WKNavigationActionPolicy::Allow
+                } else {
+                    WKNavigationActionPolicy::Cancel
+                },));
+                if !ready {
+                    // It has nothing to show, now or later.
+                    close(id, false, Destroy::AfterThisTurn);
+                }
+            });
         }
 
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
@@ -1300,6 +1313,18 @@ define_class!(
             } else {
                 WKNavigationResponsePolicy::Cancel
             },));
+        }
+
+        /// The sandbox's page comes from this app, with a certificate only
+        /// this app knows.
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn did_receive_challenge(
+            &self,
+            _webview: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            done: &DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+        ) {
+            crate::vault_page::answer_challenge(challenge, done);
         }
 
         #[unsafe(method(webView:didCommitNavigation:))]
@@ -1707,8 +1732,9 @@ unsafe extern "C-unwind" fn create_web_view(
         match classify(url.as_ref(), &policy.origin) {
             Request::Other => None,
             Request::Sandbox | Request::Reserve => Some(
-                admits(opener.webview.load().is_some() && in_place, state.children.len())
-                    .then(|| (policy, opener.app.clone())),
+                (!crate::vault_page::shut()
+                    && admits(opener.webview.load().is_some() && in_place, state.children.len()))
+                .then(|| (policy, opener.app.clone())),
             ),
         }
     });

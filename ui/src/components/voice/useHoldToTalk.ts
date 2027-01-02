@@ -231,6 +231,9 @@ export type HoldToTalkOptions = {
   canHold?: (pointerType: string) => boolean;
   /** A press released before `holdMs` without moving: called inside pointerup, so it may focus. */
   onTap?: () => void;
+  /** A send failed when its card was no longer there to say so: a new hold had begun, or this surface was gone.
+   *  `kept`: the words wait above the input box of the one it was spoken to. Not called while App Lock is on. */
+  onUnsentAway?: (kept: boolean) => void;
   /** Called once when the press enters the ring-filling state (`ringDelayMs`, or immediately if `ringDelayMs <= 0`). */
   onRingStart?: () => void;
   /** The gesture's numbers, or the numbers for a press's `pointerType` (a mouse and a finger
@@ -326,8 +329,13 @@ type Press = {
   overSend: InFlightSend | null;
 };
 
+/** Whether the words of a take whose send failed wait above the input box of the one it was spoken to. */
+const keptForLater = (take: Take | null): boolean => Boolean(take?.hasKeep && !take.discarded);
+
 type InFlightSend = {
   take: Take | null;
+  /** The words have left: it no longer waits behind an earlier one. */
+  out?: boolean;
   detachedPriors: Take[];
   words: string;
   seconds: number;
@@ -344,6 +352,8 @@ type Take = {
   dictation: ShowPageVoiceDictation;
   /** True when this take was started with a `keep` target (voiceTakeStore / PendingVoiceTakes). */
   hasKeep: boolean;
+  /** Thrown away while its send was out: nothing of it is kept any more. */
+  discarded?: boolean;
   startedAt: number;
   /** The microphone is open and the pipeline running. */
   started: boolean;
@@ -665,6 +675,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const [settleFor, setSettleForState] = useState<HoldSettleFor | null>(null);
   const settleForRef = useRef<HoldSettleFor | null>(null);
   const [canDetachSend, setCanDetachSend] = useState(false);
+  const [sendOut, setSendOut] = useState(false);
   const [interruptReason, setInterruptReason] = useState<HoldInterruptReason | null>(null);
   const [text, setText] = useState('');
   const [stash, setStash] = useState('');
@@ -1003,6 +1014,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!mounted.current) return;
     setSettleForState(null);
     setCanDetachSend(false);
+    setSendOut(false);
     setGeoState(null);
     updateText('');
     updateStash('');
@@ -1027,16 +1039,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     sending.detached = true;
     if (activeSendRef.current === sending) {
       activeSendRef.current = null;
-      if (mounted.current) setCanDetachSend(false);
+      if (mounted.current) {
+        setCanDetachSend(false);
+        setSendOut(false);
+      }
     }
     if (sending.pendingOutcome) {
-      const { ok } = sending.pendingOutcome;
+      const { ok, blockedByLock } = sending.pendingOutcome;
       sending.pendingOutcome = undefined;
       if (!ok) {
         for (const prior of sending.detachedPriors) prior.dictation.detach();
         sending.take?.priorTakes?.forEach((prior) => prior.dictation.detach());
         if (sending.take) sending.take.priorTakes = undefined;
         sending.take?.dictation.detach();
+        if (!blockedByLock) latest.current.onUnsentAway?.(keptForLater(sending.take));
       }
     }
     detachedSendMetadataRef.current = null;
@@ -1094,6 +1110,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       setFinalizing(false);
       setSettleFor('send');
       setCanDetachSend(sending.detachable);
+      setSendOut(Boolean(sending.out));
       toPhase('settling');
       return true;
     }
@@ -1261,6 +1278,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       suspended: false,
     };
     inFlightSendsRef.current.add(inFlight);
+    if (mounted.current) setSendOut(false);
     if (mode === 'send') {
       activeSendRef.current = inFlight;
       if (mounted.current) setCanDetachSend(detachable);
@@ -1290,6 +1308,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (priorSend) await priorSend;
       if (mounted.current && desktopVoiceLock.allowed()) {
         invoked = true;
+        inFlight.out = true;
+        if (activeSendRef.current === inFlight) setSendOut(true);
         let sendMetadata: VoiceMessageMetadata = baseMetadata;
         if (current && (current.hasKeep || current.sendClientId)) {
           sendClientId = current.sendClientId && current.sendClientWords === words
@@ -1312,7 +1332,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     inFlightSendsRef.current.delete(inFlight);
     if (activeSendRef.current === inFlight) {
       activeSendRef.current = null;
-      if (mounted.current) setCanDetachSend(false);
+      if (mounted.current) {
+        setCanDetachSend(false);
+        setSendOut(false);
+      }
     }
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
@@ -1364,6 +1387,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         reset();
         toPhase('idle');
       }
+      if (!blockedByLock && desktopVoiceLock.allowed()) latest.current.onUnsentAway?.(keptForLater(current));
       return;
     }
     // Still attached to this surface: restore prior takes so "Send again" settles them on retry.
@@ -2771,6 +2795,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         if (stashedSend.take && stashedSend.take !== take.current) {
           stashedSend.take.dictation.detach();
         }
+        // It had failed under his finger, and nothing is left here to say so.
+        if (settledOutcome && !settledOutcome.blockedByLock) latest.current.onUnsentAway?.(keptForLater(stashedSend.take));
       }
     }
     inFlightSendsRef.current.clear();
@@ -3231,6 +3257,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     abortDetachedPriors();
     take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
     take.current?.dictation.abort();
+    if (take.current) take.current.discarded = true;
     end(null);
   }, [abortDetachedPriors, clearUndo, end]);
 
@@ -3263,6 +3290,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   return {
     phase,
     acceptsPress,
+    /** The words have left as a message and its answer is awaited; not while it waits behind an earlier one. */
+    sendOut: phase === 'settling' && settleFor === 'send' && sendOut,
     over,
     liveStore,
     retarget,

@@ -256,7 +256,7 @@ def test_send_letter_all_outcome_refusals_never_double_prefix_or_claim_not_sent_
 
     run, submit, _ = send_invoke
     prefixes = ("Not sent:", "Not delivered:", "Not certain:", "Not confirmed")
-    uncertain_codes = {"not_confirmed", "expired", "missing_receipt", "missing_letter", "unknown"}
+    uncertain_codes = {"not_confirmed", "expired", "avibe_gone", "missing_receipt", "missing_letter", "unknown"}
     delivered_codes = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced"}
     for code in OUTCOME_SENTENCES:
         if code in {"accepted", "taken", "waiting"}:

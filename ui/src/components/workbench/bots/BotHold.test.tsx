@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { useEffect } from 'react';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
@@ -20,6 +20,7 @@ import { noteVoiceStatus } from '../../../lib/voiceConsent';
 // The hold's own path is useHoldToTalk's test, and the gesture on the strip is the browser's
 // (e2e/voice-shortcut/strip.spec.ts). Here: the one hold every avatar shares stays usable when the
 // Bot a take was for goes away.
+const toast = vi.hoisted(() => ({ showToast: vi.fn() }));
 const hold = vi.hoisted(() => ({
   phase: 'idle' as string,
   progress: 0,
@@ -29,6 +30,7 @@ const hold = vi.hoisted(() => ({
   discard: vi.fn(),
   sendLocked: vi.fn(),
   options: null as null | {
+    onUnsentAway?: (kept: boolean) => void;
     send?: (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
     prepareSend?: () => (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
     onPressAccepted?: () => void;
@@ -81,6 +83,7 @@ vi.mock('../../../lib/voiceRuntimeLoader', () => ({
   getLoadedVoiceRuntime: () => ({ prewarmVoiceCapture: hold.prewarmVoiceCapture }),
   loadVoiceRuntime: async () => ({ prewarmVoiceCapture: hold.prewarmVoiceCapture }),
 }));
+vi.mock('../../../context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('../../../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../context/ApiContext')>()),
   useApi: () => ({ sendSessionMessage: hold.sendSessionMessage, listSessionMessages: hold.listSessionMessages }),
@@ -396,6 +399,12 @@ describe('the hold every Bot avatar shares', () => {
       text: 'Ping pm',
       metadata: { input: 'voice' },
     });
+  });
+
+  it('says that a spoken message did not go when its card is no longer there', () => {
+    render(view([pm, cso]));
+    act(() => hold.options?.onUnsentAway?.(true));
+    expect(toast.showToast).toHaveBeenCalledExactlyOnceWith('voice.interrupted.sendFailed', 'error');
   });
 
   it('shows the starting card and 3-target arc on a Bot avatar while the microphone is still starting', async () => {

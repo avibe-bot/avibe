@@ -46,6 +46,13 @@
   ],
   "components": [
     {
+      "name": "androidx.activity:activity",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
       "name": "androidx.annotation:annotation-experimental",
       "version": "1.4.1",
       "origin": "native",
@@ -61,6 +68,13 @@
     },
     {
       "name": "androidx.arch.core:core-common",
+      "version": "2.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.arch.core:core-runtime",
       "version": "2.0.0",
       "origin": "native",
       "license": "Apache-2.0",
@@ -68,20 +82,69 @@
     },
     {
       "name": "androidx.collection:collection",
-      "version": "1.0.0",
-      "origin": "native",
-      "license": "Apache-2.0",
-      "texts": ["apache-2.0"]
-    },
-    {
-      "name": "androidx.core:core",
       "version": "1.1.0",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
     },
     {
+      "name": "androidx.concurrent:concurrent-futures",
+      "version": "1.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.core:core",
+      "version": "1.2.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.customview:customview",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.documentfile:documentfile",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.fragment:fragment",
+      "version": "1.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.legacy:legacy-support-core-utils",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
       "name": "androidx.lifecycle:lifecycle-common",
+      "version": "2.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.lifecycle:lifecycle-livedata",
+      "version": "2.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.lifecycle:lifecycle-livedata-core",
       "version": "2.0.0",
       "origin": "native",
       "license": "Apache-2.0",
@@ -89,7 +152,42 @@
     },
     {
       "name": "androidx.lifecycle:lifecycle-runtime",
-      "version": "2.0.0",
+      "version": "2.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.lifecycle:lifecycle-viewmodel",
+      "version": "2.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.loader:loader",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.localbroadcastmanager:localbroadcastmanager",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.print:print",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.savedstate:savedstate",
+      "version": "1.0.0",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
@@ -102,8 +200,134 @@
       "texts": ["apache-2.0"]
     },
     {
+      "name": "androidx.viewpager:viewpager",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
       "name": "androidx.webkit:webkit",
       "version": "1.12.1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.android.datatransport:transport-api",
+      "version": "3.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.android.datatransport:transport-backend-cct",
+      "version": "3.1.9",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.android.datatransport:transport-runtime",
+      "version": "3.1.9",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.errorprone:error_prone_annotations",
+      "version": "2.26.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-annotations",
+      "version": "16.2.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-common",
+      "version": "21.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-common-ktx",
+      "version": "21.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-components",
+      "version": "18.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-datatransport",
+      "version": "18.2.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-encoders",
+      "version": "17.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-encoders-json",
+      "version": "18.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-encoders-proto",
+      "version": "16.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-installations",
+      "version": "17.2.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-installations-interop",
+      "version": "17.1.1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.google.firebase:firebase-messaging",
+      "version": "24.1.2",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.squareup.okhttp3:okhttp",
+      "version": "4.12.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "com.squareup.okio:okio-jvm",
+      "version": "3.6.0",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
@@ -123,6 +347,13 @@
       "texts": ["iroh-apache-2.0", "iroh-mit"]
     },
     {
+      "name": "javax.inject:javax.inject",
+      "version": "1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
       "name": "net.java.dev.jna:jna",
       "version": "5.15.0",
       "origin": "native",
@@ -130,15 +361,22 @@
       "texts": ["jna-apache-2.0", "jna-lgpl-2.1-or-later"]
     },
     {
-      "name": "org.jetbrains:annotations",
-      "version": "23.0.0",
+      "name": "org.jetbrains.kotlin:kotlin-stdlib",
+      "version": "2.3.10",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
     },
     {
-      "name": "org.jetbrains.kotlin:kotlin-stdlib",
-      "version": "2.3.10",
+      "name": "org.jetbrains.kotlin:kotlin-stdlib-jdk7",
+      "version": "1.9.10",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlin:kotlin-stdlib-jdk8",
+      "version": "1.9.10",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
@@ -160,6 +398,20 @@
     {
       "name": "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm",
       "version": "1.9.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlinx:kotlinx-coroutines-play-services",
+      "version": "1.9.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains:annotations",
+      "version": "23.0.0",
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]

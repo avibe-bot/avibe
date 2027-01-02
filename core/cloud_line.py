@@ -57,8 +57,12 @@ class CloudLine:
                 # A file at the edge: the soonest answer there is.
                 async with client.get(base_url.rstrip("/") + "/robots.txt", allow_redirects=False) as answer:
                     await answer.read()
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             logger.debug("No line to avibe.bot beforehand: %s", type(error).__name__)
+
+    def distrust(self) -> None:
+        """A call got no answer over it: the next one opens its own."""
+        self._left = 0.0
 
     async def close(self) -> None:
         lines, self._lines = self._lines, None

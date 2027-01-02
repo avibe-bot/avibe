@@ -288,6 +288,8 @@ def test_interrupted_pair_swap_requires_offline_retry(pair, monkeypatch, fault):
     with monkeypatch.context() as patch:
         if fault == 'remount':
             patch.setattr(Path, 'stat', remounted)
+            # Python 3.15's Path.lstat no longer goes through Path.stat.
+            patch.setattr(Path, 'lstat', lambda path: remounted(path, follow_symlinks=False))
         displaced = backups.restore_sqlite_backup(point, hot)
     RegistryBinding(hot).check()
     for db_path, expected in ((hot, 'first'), (displaced, 'second')):
@@ -378,6 +380,16 @@ def test_busy_archive_does_not_invalidate_a_healthy_rollback_point(pair, monkeyp
             backups.restore_sqlite_backup(point, hot)
     assert json.loads((point / 'manifest.json').read_text())['verification']['status'] != 'failed'
     backups.restore_sqlite_backup(point, hot)
+
+
+def test_empty_journal_left_before_first_header_is_retired_by_sqlite(pair):
+    hot, pointer = pair
+    publish(hot, pointer)
+    journal = hot.with_name('archive.sqlite-journal')
+    journal.touch()
+    point = backups.create_sqlite_migration_backup(hot)
+    assert not journal.exists()
+    assert session_archive.verify_pair(point / hot.name, point / 'archive.sqlite', deep=True)
 
 
 @pytest.mark.parametrize(('daily', 'spill'), [(False, True), (True, True), (False, False)])

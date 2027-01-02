@@ -31,7 +31,7 @@
         },
         {
           "file": "patches/0006-macos-dialog-continuation.patch",
-          "sha256": "311ccfa590469c4687cb84aad249fce7e0e21b8aa54fc83e6c15d3fa7311affd"
+          "sha256": "0c49221bf4faac2cf537b5ddee881b90f3357f7e6817c37a1505a84140eefa07"
         },
         {
           "file": "patches/0008-macos-desktop-hit-test.patch",

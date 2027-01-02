@@ -30,6 +30,8 @@ _LOOKUP_TIMEOUT = 2.0
 _PATH_TIMEOUT = 0.04
 _PATH_RETRY = 30.0
 _STALLED_AFTER = 60.0
+#: How far a recorded start may lie from the one the system names.
+_START_SLACK = 2
 _RUNNING = {}
 _RUNNING_LOCK = threading.Lock()
 
@@ -435,7 +437,7 @@ class _Connectors:
                 if process in self._retired:
                     continue
                 # Wall time is only for the initial association with a launch record.
-                recorded = any(abs(process.create_time() - started) <= 2 for started in starts)
+                recorded = any(abs(process.create_time() - started) <= _START_SLACK for started in starts)
                 if recorded or binaries.matches(os.path.normcase(process._proc.exe())):
                     self._known.add(process)
             except psutil.NoSuchProcess:

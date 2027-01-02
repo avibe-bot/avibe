@@ -632,6 +632,10 @@ async def fail_each_statement(engine, action, verify):
 
         def inject(_conn, _cursor, statement, _params, _ctx, _many):
             nonlocal seen
+            # Connection setup and restoration (PRAGMA busy_timeout) are
+            # outside the transaction; a fault after COMMIT cannot roll it back.
+            if statement.lstrip().upper().startswith("PRAGMA BUSY_TIMEOUT"):
+                return
             seen += 1
             if seen == target:
                 raise Fault(statement.split()[0])

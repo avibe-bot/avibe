@@ -19,7 +19,10 @@ const push = vi.hoisted(() => ({
   read: vi.fn(),
 }));
 const computerUse = vi.hoisted(() => ({ read: vi.fn() }));
-const native = vi.hoisted(() => ({ shell: false }));
+const native = vi.hoisted(() => ({
+  shell: false, android: false,
+  status: vi.fn(), enable: vi.fn(), dismiss: vi.fn(), changed: new Set<() => void>(),
+}));
 const authorization = vi.hoisted(() => ({
   capabilities: { can_read_instance: true, can_use_show_pages: true, can_use_vault_secrets: true, can_use_skills: true },
 }));
@@ -38,6 +41,15 @@ vi.mock('../../lib/webPush', () => ({
 vi.mock('../../lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/native')>()),
   isNativeShell: () => native.shell,
+  isAndroidNativeShell: () => native.android,
+  hasNativeCapability: () => native.android,
+  nativeLocalNotificationStatus: () => native.status(),
+  enableNativeLocalNotifications: () => native.enable(),
+  dismissNativeNotificationSetup: () => native.dismiss(),
+  onNativeLocalNotificationsChanged: (listener: () => void) => {
+    native.changed.add(listener);
+    return () => native.changed.delete(listener);
+  },
 }));
 vi.mock('../workbench/computerUseStatus', () => ({ readComputerUseStatus: () => computerUse.read() }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({ useInstanceAuthorization: () => authorization }));
@@ -109,6 +121,10 @@ beforeEach(() => {
   push.enable.mockReset();
   push.read.mockReset().mockImplementation(async () => push.state);
   native.shell = false;
+  native.android = false;
+  native.status.mockReset();
+  native.enable.mockReset();
+  native.dismiss.mockReset();
   computerUse.read.mockResolvedValue({ kind: 'unsupported' });
   // The server's record: a save merges into it (the not-needed list only grows), a read returns it.
   let stored = prefs();
@@ -424,5 +440,115 @@ describe('the tip of the day (ui/design: home/home/c-ready-*)', () => {
     } finally {
       authorization.capabilities.can_use_vault_secrets = true;
     }
+  });
+});
+
+
+describe('Android once-only notification invitation', () => {
+  const invitation = { state: 'on', permission: 'granted', pushOptInRequired: true, pushSetupRequired: true };
+  beforeEach(() => {
+    native.shell = native.android = true;
+    viewport.desktop = false;
+    native.status.mockResolvedValue(invitation);
+  });
+
+  it('gets native consent before registering push and never offers the card after use', async () => {
+    const user = userEvent.setup();
+    native.enable.mockImplementation(async () => {
+      const accepted = { ...invitation, pushOptInRequired: false, pushSetupRequired: false };
+      native.status.mockResolvedValue(accepted);
+      return accepted;
+    });
+    push.enable.mockImplementation(async () => { expect(native.enable).toHaveBeenCalledOnce(); });
+    const view = renderGuide({ owner: false });
+    await waitFor(() => expect(items()).toEqual(['Turn on notifications']));
+    expect(screen.queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
+    await user.click(screen.getByRole('button', { name: en.workbench.home.setup.notifications.action }));
+    await waitFor(() => expect(push.enable).toHaveBeenCalledOnce());
+    expect(card()).toBeNull();
+    view.unmount();
+    renderGuide({ owner: false });
+    await waitFor(() => expect(native.status).toHaveBeenCalled());
+    expect(card()).toBeNull();
+    expect(push.read).not.toHaveBeenCalled();
+  });
+
+  it('permanently dismisses on Not needed without subscribing or saving an instance opt-out', async () => {
+    const user = userEvent.setup();
+    // A browser's account-level dismissal must not hide this device's invitation.
+    api.getHomePreferences.mockResolvedValue(prefs({ setup_not_needed: ['notifications'] }));
+    native.dismiss.mockImplementation(async () => {
+      const dismissed = { ...invitation, pushSetupRequired: false };
+      native.status.mockResolvedValue(dismissed);
+      return dismissed;
+    });
+    const view = renderGuide({ owner: false });
+    await waitFor(() => expect(items()).toEqual(['Turn on notifications']));
+    expect(screen.queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
+    await user.click(screen.getByRole('button', { name: en.workbench.home.setup.notNeeded }));
+    await waitFor(() => expect(card()).toBeNull());
+    expect(native.dismiss).toHaveBeenCalledOnce();
+    expect(native.enable).not.toHaveBeenCalled();
+    expect(push.enable).not.toHaveBeenCalled();
+    expect(api.updateHomePreferences).not.toHaveBeenCalled();
+    view.unmount();
+    renderGuide({ owner: false });
+    await waitFor(() => expect(native.status).toHaveBeenCalled());
+    expect(card()).toBeNull();
+  });
+
+  it('keeps Later for other setup items without deferring or consuming the phone invitation', async () => {
+    const user = userEvent.setup();
+    api.getConfig.mockResolvedValue({ platforms: { enabled: [] } });
+    renderGuide();
+    await screen.findByText('Connect a chat app');
+    const invitationCard = screen.getByText('Turn on notifications').closest('section')!;
+    const otherCard = screen.getByText('Connect a chat app').closest('section')!;
+    expect(within(invitationCard).queryByRole('button', { name: en.workbench.home.setup.later })).toBeNull();
+    await user.click(within(otherCard).getByRole('button', { name: en.workbench.home.setup.later }));
+    await waitFor(() => expect(screen.queryByText('Connect a chat app')).toBeNull());
+    expect(screen.getByText('Turn on notifications')).toBeTruthy();
+    expect(api.updateHomePreferences).toHaveBeenCalledWith({ setup_later_on: today });
+    expect(native.dismiss).not.toHaveBeenCalled();
+  });
+
+  it('still honors the account-level notification dismissal in a browser', async () => {
+    native.shell = native.android = false;
+    push.state = 'off';
+    api.getHomePreferences.mockResolvedValue(prefs({ setup_not_needed: ['notifications'] }));
+    renderGuide({ owner: false });
+    await waitFor(() => expect(push.read).toHaveBeenCalled());
+    expect(card()).toBeNull();
+    expect(native.status).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['explicit refusal', { state: 'off', permission: 'denied' }],
+    ['disabled', { state: 'off', permission: 'granted' }],
+    ['already consented on Android 13+', { pushOptInRequired: false, pushSetupRequired: false }],
+    ['carried permission on Android 13+', { pushSetupRequired: false }],
+    ['old shell without the new fields', { pushSetupRequired: undefined }],
+  ])('does not invite or opt in for %s', async (_name, patch) => {
+    native.status.mockResolvedValue({ ...invitation, ...patch });
+    renderGuide({ owner: false });
+    await waitFor(() => expect(native.status).toHaveBeenCalled());
+    expect(card()).toBeNull();
+    expect(native.enable).not.toHaveBeenCalled();
+    expect(push.enable).not.toHaveBeenCalled();
+  });
+
+  it('consumes the card even when push fails and explains that local alerts remain', async () => {
+    const user = userEvent.setup();
+    native.enable.mockImplementation(async () => {
+      const accepted = { ...invitation, pushOptInRequired: false, pushSetupRequired: false, pushFailure: 'google_unreachable' };
+      native.status.mockResolvedValue(accepted);
+      return accepted;
+    });
+    push.enable.mockRejectedValue(new Error('offline'));
+    renderGuide({ owner: false });
+    await waitFor(() => expect(items()).toEqual(['Turn on notifications']));
+    await user.click(screen.getByRole('button', { name: en.workbench.home.setup.notifications.action }));
+    await waitFor(() => expect(toast.showToast).toHaveBeenCalledWith(en.workbench.inbox.notifications.googleUnreachable, 'warning'));
+    expect(card()).toBeNull();
   });
 });

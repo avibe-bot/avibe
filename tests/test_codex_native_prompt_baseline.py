@@ -180,6 +180,57 @@ async def test_fork_sets_target_baseline_but_inherits_source_history_identity():
 
 
 @pytest.mark.asyncio
+async def test_first_input_precedes_refresh_when_a_tool_appears_during_thread_start(tmp_path, monkeypatch):
+    # MESSAGE-DELIVERY-348: a new thread has no rollout to resume yet. The
+    # dispatch tests below mock refresh, and the refresh tests start warm.
+    from modules.agents.codex.session import CodexSessionManager
+
+    agent = _agent({})
+    request = _request()
+    request.working_path = str(tmp_path)
+    request.message, request.files = "first words", []
+    del agent._build_input
+    agent._session_locks = {}
+    agent._session_mgr = CodexSessionManager()
+    agent._turn_registry.remember_request = Mock()
+    agent._turn_registry.get_active_turn = Mock(return_value=None)
+    agent._delete_ack = AsyncMock()
+    agent._bind_runtime_agent_session_id = Mock()
+    agent._build_thread_developer_instructions = AsyncMock(return_value=PROMPT_A)
+    agent._resolve_resume_model_provider_override = AsyncMock(return_value=None)
+    del agent._inject_caller_env_config
+    transport = _transport()
+    transport.runtime_env = {"PATH": "/original"}
+    agent._acquire_generation = acquire_returning(agent, transport, session=None)
+    agent._turn_registry.clear_session = Mock()
+    rpc = transport.send_request.side_effect
+    ready = False
+
+    def tools(env, **kwargs):
+        if ready:
+            env["PATH"] = "/managed:/original"
+        return ready
+
+    async def opening(method, params):
+        nonlocal ready
+        if method == "thread/start":
+            ready = True
+        return await rpc(method, params)
+
+    monkeypatch.setattr("core.agent_path.prepend_managed_tools_to_path", tools)
+    transport.send_request.side_effect = opening
+    await agent.handle_message(request)
+    calls = transport.send_request.await_args_list
+    assert [c.args[0] for c in calls] == ["config/read", "thread/start", "turn/start"]
+    assert calls[-1].args[1]["input"] == [{"type": "text", "text": "first words"}]
+    assert calls[-1].args[1]["threadId"] == "thread-contract"
+    await agent._refresh_thread_developer_instructions_if_needed(transport, request, "thread-contract")
+    method, params = calls[-1].args
+    assert method == "thread/resume" and params["threadId"] == "thread-contract"
+    assert params["config"]["shell_environment_policy"]["set"]["PATH"] == "/managed:/original"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prompt", [PROMPT_A, None, ""])
 @pytest.mark.parametrize("recover", [False, True])
 async def test_dispatch_renders_once_even_for_empty_prompt_and_transport_recovery(prompt, recover):

@@ -49,6 +49,7 @@ from vibe.ui_compat import (
     CompatApp,
     Response,
     TEST_REMOTE_ADDR_HEADER,
+    bounded_body,
     g,
     is_json_content_type,
     jsonify,
@@ -2119,7 +2120,18 @@ _PWA_PUBLIC_ASSETS = frozenset(
 
 # The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
 # Nor does the waiting device about itself: that it holds no session is the point.
-_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave"})
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave",
+                                    "/auth/new-device/passkey", "/auth/new-device/passkey/ask"})
+
+
+# What anybody may send without a sign-in: a link's secret, a passkey's answer, a form of a few fields.
+_UNSIGNED_BODY_BYTES = 64 * 1024
+
+
+def _bound_unsigned_body() -> None:
+    from core.show_api import MAX_BODY_BYTES
+
+    request._request.state.body_limit = MAX_BODY_BYTES if request.path.startswith("/p/") else _UNSIGNED_BODY_BYTES
 
 
 def _remote_auth_exempt_path() -> bool:
@@ -2132,6 +2144,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
         or path in _NEW_DEVICE_LINK_PATHS
+        or path == "/.well-known/webauthn"
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
@@ -2202,6 +2215,36 @@ def _oauth_device_id() -> str:
     return getattr(g, "device_id_here", None) or request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
 
 
+def _new_device_id(cloud, number: str | None = None) -> str:
+    """A number of this Avibe's own. It knows it again by the mark, also while nothing is written down about the browser.
+
+    The key is the one devices are filed under, as long as the pairing lasts: the one that signs changes when it is sealed."""
+    number = number or secrets.token_urlsafe(24)
+    signed = hmac.digest(cloud.session_secret.encode("utf-8"), f"known-device-number:v1:{number}".encode("utf-8"), "sha256")
+    return f"{number}.{_b64url_encode(signed[:16])}"
+
+
+def _own_device_id(config: V2Config) -> str:
+    """The number this browser brought, where it is one of this Avibe's; else "", and the browser gets a fresh one.
+
+    An address can have belonged to another Avibe before: what that one gave is not entered here. What counts: the mark, the
+    Desktop app, which makes a number of its own for each Avibe, and what stood here before there were marks. A store that
+    does not answer raises: it has not said no."""
+    from storage import known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import device_metadata
+
+    brought = _oauth_device_id()
+    marked = _new_device_id(resolve_remote_access(config)[0], brought.rpartition(".")[0] or "-")
+    if not brought or hmac.compare_digest(brought.encode("utf-8"), marked.encode("utf-8")):
+        return brought
+    ensure_sqlite_state()
+    older = known_devices.before_marks(get_cached_sqlite_engine())  # Also for the Desktop app's: before the first of them is entered.
+    desktop = device_metadata.describe(request.headers)["kind"] == "desktop_app"
+    return brought if desktop or known_devices.browser_hash(brought) in older else ""
+
+
 _DEVICE_PASS_SECONDS = 600
 
 
@@ -2227,12 +2270,13 @@ def _use_device_pass(config: V2Config, value: str) -> None:
     now = int(time.time())
     if not match or not now < int(match[2]) <= now + _DEVICE_PASS_SECONDS:
         return
-    token = _oauth_device_id() or secrets.token_urlsafe(24)
+    cloud = resolve_remote_access(config)[0]
     try:
+        token = _own_device_id(config) or _new_device_id(cloud)
         with get_cached_sqlite_engine().begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             browser = conn.scalar(select(known.c.browser).where(known.c.key == match[1])) or ""
-            expected = _device_pass(resolve_remote_access(config)[0].signing_secret, (match[1], browser), int(match[2]))
+            expected = _device_pass(cloud.signing_secret, (match[1], browser), int(match[2]))
             if hmac.compare_digest(value, expected) and known_devices.move(
                     conn, binding=remote_access.device_binding(config), key=match[1], from_browser=browser,
                     to_browser=known_devices.browser_hash(token), now=now):
@@ -2381,6 +2425,7 @@ def _redirect_to_vibe_cloud_login(
     *,
     next_target: Any | None = None,
 ):
+    from sqlalchemy.exc import SQLAlchemyError
     from vibe import remote_access
 
     cloud, custody = resolve_remote_access(config)
@@ -2406,8 +2451,15 @@ def _redirect_to_vibe_cloud_login(
     redirect_uri = _remote_access_oauth_redirect_uri(config)
     # Stable per-browser binding id: reuse the existing device cookie so it stays
     # consistent across the iOS authorize excursion (it is NOT regenerated per flow,
-    # unlike the handshake state), generating one only on first use.
-    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
+    # unlike the handshake state), generating one only on first use and in the place of
+    # one that another Avibe gave at this address.
+    try:
+        device_id = _own_device_id(config) or _new_device_id(cloud)
+        proves = True
+    except (OSError, SQLAlchemyError):
+        # Nothing is entered here, and it is asked again at the return. Until then it proves no browser to the handshake store.
+        device_id, proves = _oauth_device_id(), False
+    device_hash = _oauth_device_hash(cloud.signing_secret, device_id)
     # Persist the handshake server-side keyed by the state id, so the callback can
     # recover the PKCE secrets by the signed URL state even when the cookie desyncs
     # (iOS standalone PWA runs authorize in a separate in-app-browser context). The
@@ -2418,7 +2470,7 @@ def _redirect_to_vibe_cloud_login(
         nonce=nonce,
         code_verifier=code_verifier,
         next_target=next_target,
-        device_hash=_oauth_device_hash(cloud.signing_secret, device_id),
+        device_hash=device_hash if proves else None,
         redirect_uri=redirect_uri,
     )
     oauth_cookie = _make_oauth_cookie(
@@ -2429,6 +2481,7 @@ def _redirect_to_vibe_cloud_login(
             "code_verifier": code_verifier,
             "next": next_target,
             "redirect_uri": redirect_uri,
+            "device": device_hash,
             "exp": int(datetime.now().timestamp()) + REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS,
         },
     )
@@ -2513,12 +2566,11 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
         with engine.connect() as conn:
             done = known_devices.recorded(conn, sid)
         if not done:
-            token = _oauth_device_id()
+            token = _own_device_id(config)
             if not token:
                 # The same for every request of this session, however many arrive before the first cookie is stored.
-                secret = resolve_remote_access(config)[0].signing_secret
-                token = base64.urlsafe_b64encode(
-                    hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
+                cloud = resolve_remote_access(config)[0]
+                token = _new_device_id(cloud, _b64url_encode(hmac.digest(cloud.signing_secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")))
                 g.new_device_cookie = token
             with engine.connect() as conn:
                 if not try_reserve_write_lock(conn):
@@ -3066,6 +3118,7 @@ def enforce_remote_access_cookie():
             return jsonify({"state": "error", "code": "invalid_return"}), 403
     markdown_show_request = _is_private_show_page_markdown_request()
     if _remote_auth_exempt_before_host_validation():
+        _bound_unsigned_body()
         return None
     from vibe.authorization import context_from_session_payload, instance_owner_context
 
@@ -3136,6 +3189,7 @@ def enforce_remote_access_cookie():
         g.authorization_context = instance_owner_context()
         return None
     if _remote_auth_exempt_path():
+        _bound_unsigned_body()
         return None
 
     if not config.remote_access.vibe_cloud.enabled:
@@ -3200,7 +3254,12 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
-        _remember_device(config, identity)
+        # A legacy session's first device record must travel with its cookie.
+        # Wait for routing on possible cookie-free Show worker answers only.
+        if request.path.startswith("/show/"):
+            g.show_worker_fallback = _show_worker_fallback(request._request.scope, retired=False)
+        if getattr(g, "show_worker_fallback", None) is None:
+            _remember_device(config, identity)
         _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
@@ -4005,7 +4064,7 @@ async def add_api_timing_headers(response: Response) -> Response:
 
 @app.after_request
 async def add_csrf_cookie(response: Response) -> Response:
-    if getattr(g, "mobile_device_route", False):
+    if getattr(g, "mobile_device_route", False) or isinstance(response, _RetiringShowWorker):
         return response
     return _ensure_csrf_cookie(response)
 
@@ -4171,6 +4230,41 @@ def _start_instance_address(*, binding_changed: bool = False) -> bool:
         return False
 
 
+class _RetiringShowWorker(Response):
+    """An update at the old URL, not an origin cleanup or a session refresh."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));\n"
+            "self.addEventListener('activate', e => e.waitUntil(self.registration.unregister()));\n",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+
+def _show_worker_fallback(scope: Any, *, retired: bool) -> Response | None:
+    """Prepare, but do not select, a complete answer before any cookie work."""
+    try:
+        req = FastAPIRequest(scope)
+        if req.method != "GET" or not re.fullmatch(r"/(?:show|p)/[^/]+/.+", scope["path"]):
+            return None
+        if [v.strip().lower() for v in req.headers.getlist("service-worker")] != ["script"]:
+            return None
+        if any(v.strip().lower() != "serviceworker" for v in req.headers.getlist("sec-fetch-dest")):
+            return None
+        if not retired and not (
+            getattr(req.state, "show_remote", False)
+            and instance_address.is_managed_name(_effective_normalized_host())
+            and getattr(g, "remote_session_payload", None)
+            and g.authorization_context.can_read_instance
+        ):
+            return None
+        return _RetiringShowWorker()
+    except Exception:
+        # Optional: never drop the ordinary answer on a construction failure.
+        return None
+
+
 class _InstanceAddressRoleMiddleware:
     """Give every request's Host its role before anything else sees the request.
 
@@ -4297,6 +4391,16 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
+        if path.startswith(("/show/", "/p/")):
+            worker = _show_worker_fallback(scope, retired=True)
+            if worker is not None:
+                if not await self._begin_cleanup(host):
+                    return False
+                try:
+                    await worker(scope, receive, send)
+                finally:
+                    instance_address.end_cleanup_response(host)
+                return True
         raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
         request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
         cookie_header = "; ".join(
@@ -4843,8 +4947,10 @@ def _observe_device_proof(response, config, *, session_cookie=None, identity=Non
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
-    if getattr(g, "remote_session_logout", False):
+    if getattr(g, "remote_session_logout", False) or isinstance(response, _RetiringShowWorker):
         return response
+    if getattr(g, "show_worker_fallback", None) is not None:
+        _remember_device(g.proof_config, g.remote_session_identity)
     if new_device_cookie := getattr(g, "new_device_cookie", None):
         _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
@@ -4876,7 +4982,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     if config is None or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return response
     from vibe import remote_access
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
     if not isinstance(renew, dict):
         return response
@@ -4898,8 +5004,12 @@ def renew_remote_access_cookie(response: Response) -> Response:
         path="/",
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
-    if device_id := _oauth_device_id():
-        _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
+    if not new_device_cookie:
+        try:
+            if device_id := _own_device_id(config):
+                _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
+        except (OSError, SQLAlchemyError):
+            pass  # It is renewed with the next one.
     return response
 
 
@@ -5021,6 +5131,17 @@ def handle_exception(e):
     from storage.migrations import ServiceUpdatePending
     from vibe.authorization import InstanceAuthorizationError
 
+    from storage.session_archive import ArchiveUnavailable
+    if isinstance(e, ArchiveUnavailable):
+        from vibe.archive_copy import archive_unavailable_human_message
+
+        message = archive_unavailable_human_message(
+            _request_ui_language(),
+            affected_session_ids=e.affected_session_ids,
+            session_id=e.session_id,
+        )
+        return _coded_error_response(e.code, message, 503, session_id=e.session_id,
+                                     affected_session_ids=e.affected_session_ids, recovery_action=e.recovery_action)
     if isinstance(e, ServiceUpdatePending):
         return _coded_error_response(e.code, t(e.message_key, _request_ui_language()), 409)
     if device_channel_release.SHIPS_V1:
@@ -10881,6 +11002,7 @@ def remote_access_auth_callback():
         code_verifier = cookie_state["code_verifier"]
         handshake_nonce = cookie_state.get("nonce")
         next_target = cookie_state.get("next")
+        began_with = cookie_state.get("device") or (store_record or {}).get("device_hash")
         redirect_uri = str(cookie_state.get("redirect_uri") or cloud.redirect_uri)
     elif store_record is not None and _oauth_store_record_device_bound(cloud.signing_secret, store_record):
         # Store-fallback for the iOS standalone PWA case, where the handshake cookie's
@@ -10893,6 +11015,7 @@ def remote_access_auth_callback():
         code_verifier = store_record["code_verifier"]
         handshake_nonce = store_record.get("nonce")
         next_target = store_record.get("next")
+        began_with = store_record["device_hash"]
         redirect_uri = str(store_record.get("redirect_uri") or cloud.redirect_uri)
     else:
         # Neither the cookie nor the server-side store yielded the handshake.
@@ -10912,6 +11035,11 @@ def remote_access_auth_callback():
         # recovering the original destination from the signed state when possible.
         next_target = url_state.get("next") if url_state else "/"
         return _oauth_callback_error_response("invalid_oauth_state", next_target=next_target)
+    # The number this sign-in began with is entered, and no other that came into the browser meanwhile: then it begins once more, by itself.
+    # An older version's start may not have said it.
+    if began_with and not hmac.compare_digest(str(began_with), _oauth_device_hash(cloud.signing_secret, _oauth_device_id())) and (
+            once_more := _restart_vibe_cloud_login_from_state(config, url_state_token)) is not None:
+        return once_more
     try:
         result = remote_access.exchange_oauth_code(
             config,
@@ -10931,8 +11059,8 @@ def remote_access_auth_callback():
     if claims.get("nonce") != handshake_nonce:
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
-    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
     try:
+        device_id = _own_device_id(config) or _new_device_id(cloud)
         session_cookie = remote_access.make_session_cookie(
             config,
             str(claims.get("email", "")),
@@ -11985,6 +12113,7 @@ def device_sign_out(device_id=None):
         return jsonify({'error': 'device_not_found'}), 404
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()  # It may have stopped his passkey: an open page elsewhere shows that too.
     result = {'ok': True, 'revoked_sessions': count, 'sign_out_results': results}
     if deferred or (binding and not caller and ids):
         # Conditional local cleanup is unconfirmed; never reveal whether this scope had a Health pairing.
@@ -12082,6 +12211,7 @@ def new_device_link():
         return _new_device_link_answer({'error': 'try_again'}, 503)
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
+    _tell_devices_waiting()
     return _new_device_link_answer(said('done', row))
 
 
@@ -12262,7 +12392,7 @@ def devices_waiting_answer(key):
 @app.route('/auth/new-device/leave', methods=['POST'])
 def new_device_waits():
     """The waiting device about itself. Its private cookie is all it shows, and all it is told is how its own request stands."""
-    from storage import device_guard, known_devices
+    from storage import device_guard, device_passkeys, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe import remote_access
@@ -12286,11 +12416,203 @@ def new_device_waits():
         state = device_guard.state_of(row, now)
         if state == 'none':
             return _new_device_link_answer({'state': state})
+        at = _passkey_place(config)
+        way = device_passkeys.way(conn, row, at) if at else None
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
-            'invited': device_guard.of_another(conn, row['subject']),
+            'invited': device_guard.of_another(conn, row['subject']), **({'passkey': way} if way else {}),
             'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
                        'country': row['country'], 'via': row['via']}})
+
+
+def _passkey_place(config):
+    """Where his passkey for new devices is made and touched: a page at this Avibe's own address. None where there is no such way, and for a
+    page at another name of it: a browser asks for no key there that counts here."""
+    from storage.device_passkeys import SHIPS, place
+
+    cloud = config.remote_access.vibe_cloud if config is not None and SHIPS else None
+    at = place(cloud.public_url) if cloud and cloud.instance_kind != 'organization' else None
+    elsewhere = at is not None and _is_remote_access_request(config) and _effective_normalized_host() != at.rp_id
+    return None if elsewhere else at
+
+
+def _passkey_answer():
+    """What the browser gave for the touch. A few kilobytes; it is judged where the key is kept."""
+    body = request.json
+    answer = body['answer'] if isinstance(body, dict) and set(body) == {'answer'} else None
+    return answer if isinstance(answer, dict) and len(json.dumps(answer)) <= 16384 else None
+
+
+# The browser's names for it (https://w3c.github.io/webauthn). Anybody can send here: any other name is not written down.
+_PASSKEY_BROKEN = frozenset({'AbortError', 'ConstraintError', 'InvalidStateError', 'NotAllowedError', 'NotReadableError', 'NotSupportedError', 'SecurityError',
+                             'TimeoutError', 'TypeError', 'UnknownError'})
+
+
+def _passkey_was_not_given():
+    """Whether this says why the browser brought no answer: a sheet he closed, or one the system never showed. For the log alone, once a minute for each."""
+    from vibe.device_metadata import describe
+
+    body = request.json
+    broken = body['broken'] if isinstance(body, dict) and set(body) == {'broken'} else None
+    if not isinstance(broken, dict):
+        return False
+    name = broken.get('name') if isinstance(broken.get('name'), str) and broken['name'] in _PASSKEY_BROKEN else 'other'
+    after = broken.get('after') if type(broken.get('after')) is int and 0 <= broken['after'] <= 600_000 else -1
+    do = 'making it' if broken.get('do') == 'make' else 'touching it'
+    device = describe(request.headers)
+    # A sheet that never came is not lost behind one he closed, and a stranger fills no log: sixteen lines a minute at most.
+    _log_oauth_diag(f'passkey_broken:{device["kind"]}:{do}:{0 <= after < 700}',
+                    'a passkey for new devices was asked for and not given: %s after %d ms, %s, on %s %s%s', name, after, do,
+                    device['display_name'] or device['kind'], device['app_version'] or '', ', too long after the press' if broken.get('pressed') is False else '')
+    return True
+
+
+@app.route('/.well-known/webauthn', methods=['GET'])
+def no_other_address_has_his_passkey():
+    """Here an address may lend its passkeys to others. This one never does, whatever page lies at it."""
+    return _new_device_link_answer({'error': 'not_found'}, 404)
+
+
+@app.route('/auth/new-device/passkey/ask', methods=['POST'])
+@app.route('/auth/new-device/passkey', methods=['POST'])
+def new_device_passkey():
+    """The third way in: the browser that waits asks for a question and brings the touch.
+
+    The answer to a question asked at the computer itself comes here as well: the browser beside it opened this Avibe's own
+    address, for only there is a passkey made, and need not be signed in. Who knows that question was handed it there.
+    """
+    from storage import device_guard, device_passkeys as passkeys, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+
+    if _auth_rate_limited(waits=True):
+        return _auth_rate_limit_response()
+    config = _load_remote_access_config()
+    at = _passkey_place(config) if config is not None and _is_remote_access_request(config) else None
+    if at is None:
+        return _new_device_link_answer({'state': 'none'})
+    asks = request.path.endswith('/ask')
+    if not asks and _passkey_was_not_given():
+        return _new_device_link_answer({'state': 'noted'})
+    if not asks and (credential := _passkey_answer()) is None:
+        return _new_device_link_answer({'error': 'invalid_passkey_answer'}, 400)
+    ensure_sqlite_state()
+    binding = remote_access.device_binding(config)
+    browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
+
+    def open_one(conn, now):
+        """The request of this browser that may ask, or the question this answer is to, where this browser may bring it."""
+        if asks:
+            row = device_guard.of_browser(conn, binding, browser) if browser else None
+            return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
+        asked = passkeys.asked(conn, binding, credential)
+        if asked is None or asked['until'] <= now:
+            return None
+        if asked['browser'] == passkeys.HOST:
+            return asked if device_guard.owner_of(conn) is not None else None
+        return asked if asked['browser'] == browser and device_guard.by_key(conn, binding, asked['about']) is not None else None
+
+    # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
+    with get_cached_sqlite_engine().connect() as conn:
+        if open_one(conn, int(time.time())) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        now = int(time.time())  # It may have waited for its place.
+        if (found := open_one(conn, now)) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
+        if asks:
+            asked = passkeys.ask(conn, binding=binding, about=found['key'], browser=browser, now=now)
+            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked, 'id': passkeys.which(conn, binding, found['subject'])}})
+        if found['browser'] == passkeys.HOST:
+            state = passkeys.settle(conn, binding=binding, subject=device_guard.owner_of(conn), at=at, browser=passkeys.HOST, credential=credential, now=now)
+        else:
+            state = passkeys.prove(conn, binding=binding, at=at, browser=browser, credential=credential, now=now)
+    _tell_devices_waiting()
+    if state == 'made':
+        _tell_a_passkey_was_made(config)
+    return _new_device_link_answer({'state': state})
+
+
+def _tell_a_passkey_was_made(config, device=None, name=None):
+    """To his confirmed devices but the one it was made on (``device``; None: at this computer). Beside the answer, for it goes out to each."""
+    from datetime import datetime
+    from core.web_push_notifications import push_new_device
+    from vibe.i18n import t
+
+    title = t('newDevice.passkeyMade', config.language)
+    line = t('newDevice.linePlain', config.language, device=name or t('newDevice.unknown' if device else 'newDevice.host', config.language),
+             time=datetime.now().strftime('%H:%M'))
+
+    def tell():
+        try:
+            push_new_device(title, line, 'passkey', lambda: True, but=device)
+        except Exception:
+            logger.warning('the notice about a new passkey could not be sent', exc_info=True)
+
+    threading.Thread(target=tell, name='passkey-made', daemon=True).start()
+
+
+@app.route('/api/devices/passkeys', methods=['GET'])
+@app.route('/api/devices/passkeys/ask', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['DELETE'])
+def devices_passkeys():
+    """The owner's passkey for letting in a new device: how it stands, making it, touching it again after it was stopped, taking it away.
+
+    Asked for by himself, at this computer or where he is in while the switch is on: then he is on a confirmed device."""
+    from storage import device_guard, device_passkeys as passkeys
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
+    if not viewer or not viewer[0] or config is None or not reads and not _his_own_answer(viewer):
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    asks, do, credential = request.path.endswith('/ask'), None, None
+    if asks:
+        body = request.json
+        do = body.get('do') if isinstance(body, dict) and set(body) == {'do'} else None
+        if do not in (passkeys.MAKE, passkeys.TOUCH):
+            return jsonify({'error': 'invalid_passkey_question'}), 400
+    elif request.method == 'POST' and (credential := _passkey_answer()) is None:
+        return jsonify({'error': 'invalid_passkey_answer'}), 400
+    ensure_sqlite_state()
+    binding, at = viewer[0], _passkey_place(config)
+    here = f'session:{viewer[3]}' if viewer[3] else passkeys.HOST  # Whoever asks brings the answer.
+    engine = get_cached_sqlite_engine()
+    with engine.connect() if reads else engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+        now = int(time.time())
+        if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3]):
+            return jsonify({'error': 'owner_required'}), 403
+        his = device_guard.owner_of(conn) if at is not None and device_guard.is_on(conn) else None
+        if his is None:
+            return _passkeys_said({'state': 'off'}) if reads else (jsonify({'error': 'no_passkeys_here'}), 409)
+        if request.method == 'DELETE':
+            passkeys.remove(conn, binding, his)
+        if reads or request.method == 'DELETE':
+            return _passkeys_said(passkeys.standing(conn, binding, his, at))
+        if asks:
+            if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
+                return jsonify({'error': 'no_passkeys_here'}), 409
+            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now),
+                        **({'id': passkeys.which(conn, binding, his)} if do == passkeys.TOUCH else {})}
+            # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
+            return _passkeys_said({'question': question} if viewer[3] else {
+                'go': f"{at.origin}/new-device/passkey#{now + passkeys.ASK_SECONDS}.{'.'.join(question.values())}"})
+        state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
+        device, name = _caller_device(conn, viewer)
+    _tell_devices_waiting()  # His other open pages show the row as well.
+    if state == 'made':
+        _tell_a_passkey_was_made(config, device, name)
+    return _passkeys_said({'state': state})
+
+
+def _passkeys_said(body):
+    response = jsonify(body)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 _unbind_confirmations = {}
@@ -17267,6 +17589,10 @@ async def sessions_messages_create(session_id: str):
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
+                if quota_wake:
+                    from storage import quota_continuations
+
+                    quota_continuations.try_now(conn, row)
             else:
                 from storage import empty_topic
 
@@ -22466,6 +22792,10 @@ async def serve_private_show_page(session_id, asset_path):
             if markdown_requested:
                 return _show_page_markdown_error_response("forbidden", 403)
             return _show_page_access_forbidden_response()
+        # Only this store result proves absence. A runtime 404 or unknown
+        # public share can be indistinguishable from a deliberate denial.
+        if exc.code == "show_page_not_found" and getattr(g, "show_worker_fallback", None) is not None:
+            return g.show_worker_fallback
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
@@ -22897,7 +23227,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
         browser_admitted.set()
         # Preserve legacy JSON validation for non-opted-in browser POSTs, after
         # the normal request protection hooks have made their decisions.
-        request._body_present = bool(await starlette_request.body())
+        request._body_present = bool(await bounded_body(starlette_request))
         await request.load_json()
         return await serve_public_show_page(share_id, asset_path)
 

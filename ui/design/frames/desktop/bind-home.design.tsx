@@ -60,7 +60,8 @@ const states: State[] = [
   { name: 'devices-off-sheet', title: '按下后（这次能做的）：壳把自己的受信界面换到前面，弹窗在上面；做完回到同一个「设备」页', render: sheet({ kind: 'name', name: 'max', check: 'free' }) },
   { name: 'devices-off-overlay', title: '按下后（理想，要新做窗口叠层，原生审查人不建议这次做）：弹窗直接盖在「设备」页上', route: '/settings/remote-access', render: () => <>{settingsPage('remote-access', devicesOff())()}{dialog({ kind: 'name', name: 'max', check: 'free' })}</> },
   // Setup's optional step.
-  { name: 'setup-step', title: '设置向导 · 可选的一步：开启远程访问，或者跳过', route: '/setup', setup: true, render: () => <SetupRemoteAccessView surface="desktop" onTurnOn={noop} onSkip={noop} /> },
+  { name: 'setup-step', title: '设置向导 · 可选的一步：开启远程访问，或者跳过', route: '/setup/remote-access', setup: true, render: () => <SetupRemoteAccessView surface="desktop" onTurnOn={noop} onSkip={noop} /> },
+  { name: 'setup-step-refused', title: '设置向导 · 点了开启，App 这次没有打开弹窗：说一句，仍然可以跳过', route: '/setup/remote-access', setup: true, render: () => <SetupRemoteAccessView surface="desktop" refused onTurnOn={noop} onSkip={noop} /> },
   { name: 'setup-signed-in-sheet', title: '设置向导 · 已登录：按下后，受信界面里的弹窗直接从起名开始', render: sheet({ kind: 'name', name: 'max', check: 'free' }) },
   { name: 'setup-signed-out-sheet', title: '设置向导 · 未登录（新装）：弹窗第一面是登录（弹窗自己的标题，同样的登录方式，「取消」），登好以后在同一个弹窗里起名', render: sheet({ kind: 'signIn' }), height: 900 },
   // The Account page keeps only the account.

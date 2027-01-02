@@ -187,6 +187,7 @@ def custody(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(system, "live_sealing_enabled", lambda: True)
     monkeypatch.setattr(api, "avault_supports_system_secrets", lambda: True)
+    monkeypatch.setattr(system, "_move_tries", 0)
     values, calls = {}, []
 
     def seal(key, value, *, home=None):
