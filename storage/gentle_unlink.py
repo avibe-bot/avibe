@@ -51,11 +51,14 @@ _DARWIN_LIBC = None
 def _get_darwin_libc():
     global _DARWIN_LIBC
     if _DARWIN_LIBC is None and sys.platform == "darwin":
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        libc.getiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int]
-        libc.getiopolicy_np.restype = ctypes.c_int
-        libc.setiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        libc.setiopolicy_np.restype = ctypes.c_int
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            libc.getiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int]
+            libc.getiopolicy_np.restype = ctypes.c_int
+            libc.setiopolicy_np.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            libc.setiopolicy_np.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            return None
         _DARWIN_LIBC = libc
     return _DARWIN_LIBC
 
