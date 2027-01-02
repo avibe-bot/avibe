@@ -461,9 +461,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: 3.3.1rc9, how: setup}
-          - {version: 3.3.1rc8, how: setup}
-          - {version: 3.3.0, how: setup}
+          - {version: 3.3.1rc10, how: named}
+          - {version: 3.3.1rc10, how: plain}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
