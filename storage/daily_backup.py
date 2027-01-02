@@ -337,6 +337,10 @@ def prune(*, protect: Path | None = None, immediate: bool = False) -> int:
         if path != protect:
             _drop(path, immediate=immediate)
             retired += 1
+    if retired and not immediate:
+        # Let keep_room() sweep quota evictions and reclaim their blocks before
+        # judging whether free space is still low enough to evict a kept copy.
+        return retired
     while kept and shutil.disk_usage(kept[0].parent).free < (KEEP_FREE_BYTES if len(kept) > 1 else MIN_FREE_BYTES):
         oldest = kept.pop(0)
         if oldest != protect:

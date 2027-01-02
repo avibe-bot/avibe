@@ -413,3 +413,37 @@ def test_migration_backup_sweeps_deleting_remnants_when_live_clone_verify_fails(
     assert failed_once == [True]
     assert not list(backup_dir.glob(f"{gu.DELETING_PREFIX}*"))
     assert sorted(p.name for p in backup_dir.iterdir()) == ["manifest.json", "vibe.sqlite"]
+
+
+def test_prune_sweeps_quota_eviction_before_evicting_kept_copy_under_disk_pressure(home, monkeypatch):
+    from storage import gentle_unlink as gu
+
+    directory = daily_backup.daily_backup_dir()
+    d1 = daily_backup.make_copy(now=NOW, source=home)
+    d2 = daily_backup.make_copy(now=NOW + timedelta(days=1), source=home)
+    # Simulate 19 GiB free while 3rd copy is made; sweeping d1 restores free space to 22 GiB (> 20 GiB floor).
+    free_gb = [19]
+    monkeypatch.setattr(daily_backup.shutil, "disk_usage", lambda _p: type("Usage", (), {"free": free_gb[0] << 30}))
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_THRESHOLD_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_CHUNK_BYTES", 1024)
+    monkeypatch.setattr(gu, "GENTLE_UNLINK_PAUSE_SECONDS", 0.0)
+    d1.write_bytes(b"Q" * 4096)
+
+    real_sweep = daily_backup.sweep_deleting_files
+
+    def sweep_frees_space(path, **kwargs):
+        n = real_sweep(path, **kwargs)
+        if n > 0:
+            free_gb[0] = 22
+        return n
+
+    monkeypatch.setattr(daily_backup, "sweep_deleting_files", sweep_frees_space)
+
+    # make_copy makes d3, retires ONLY quota-excess d1 (leaving d2 + d3 intact until d1 is swept!).
+    d3 = daily_backup.make_copy(now=NOW + timedelta(days=2), source=home)
+    assert not d1.exists() and d2.exists() and d3.exists()
+
+    # keep_room sweeps d1 -> free space rises to 22 GiB -> d2 is NOT prematurely evicted!
+    daily_backup.keep_room()
+    assert _backup_dbs(directory) == [d2.name, d3.name]
+    assert not list(directory.glob(f"{gu.DELETING_PREFIX}*"))
