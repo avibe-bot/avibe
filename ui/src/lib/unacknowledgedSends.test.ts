@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
   claimUnacknowledgedSends,
+  onSendReleased,
   rememberSend,
   releaseSend,
   settleSend,
@@ -122,14 +123,18 @@ describe('a send that did not go and that the composer cannot take back', () => 
     const passage = { message_id: 'm1', text: '> this' } as never;
     rememberSend({ sessionId: SESSION, clientId: 'cli_kept', text: 'the first one', attachments: [], passages: [passage] });
     expect(await unacknowledgedSends(SESSION)).toEqual([]);
-    await releaseSend(SESSION, 'cli_kept');
+    const told = vi.fn();
+    const stop = onSendReleased(told);
+    expect(releaseSend(SESSION, 'cli_kept')).toBe(true);
+    await vi.waitFor(() => expect(told).toHaveBeenCalledWith(SESSION));
+    stop();
     expect(await unacknowledgedSends(SESSION)).toMatchObject([{ clientId: 'cli_kept', text: 'the first one', passages: [passage] }]);
   });
 
   it('says so when nothing of it was kept', () => {
     setLocalSnapshotPrincipal(null);
     rememberSend({ sessionId: SESSION, clientId: 'cli_none', text: 'the first one', attachments: [] });
-    expect(releaseSend(SESSION, 'cli_none')).toBeNull();
+    expect(releaseSend(SESSION, 'cli_none')).toBe(false);
   });
 });
 

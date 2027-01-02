@@ -142,13 +142,22 @@ export function settleSend(sessionId: string, clientId: string): void {
   inFlight.delete(clientId);
 }
 
+const releaseListeners = new Set<(sessionId: string) => void>();
+
+/** Told of the chat of each released send, once a check no longer takes it for one still out. */
+export function onSendReleased(listener: (sessionId: string) => void): () => void {
+  releaseListeners.add(listener);
+  return () => { releaseListeners.delete(listener); };
+}
+
 /** The send did not go and the composer cannot take it back now: its record stays for the next check.
- *  Null when there is none; otherwise resolves once the check no longer takes the send for one still out. */
-export function releaseSend(sessionId: string, clientId: string): Promise<unknown> | null {
-  if (!storedSends(sessionId).some((send) => send.clientId === clientId)) return null;
+ *  False when there is none. */
+export function releaseSend(sessionId: string, clientId: string): boolean {
+  if (!storedSends(sessionId).some((send) => send.clientId === clientId)) return false;
   const released = inFlight.get(clientId)?.() ?? Promise.resolve();
   inFlight.delete(clientId);
-  return released;
+  void released.then(() => { for (const listener of [...releaseListeners]) listener(sessionId); });
+  return true;
 }
 
 export function forgetUnacknowledgedSend(sessionId: string, clientId: string): void {

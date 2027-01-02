@@ -152,7 +152,7 @@ import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
-import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
+import { claimUnacknowledgedSends, forgetUnacknowledgedSend, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
 import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
@@ -2776,8 +2776,8 @@ export const ChatPage: React.FC = () => {
             }
           };
           const [tail, queued] = await Promise.all([
-            api.listSessionMessages(sessionId, { tail: true, limit: OLDER_PAGE_SIZE, cache: false }),
-            api.listSessionQueue(sessionId, { cache: false }),
+            api.listSessionMessages(sessionId, { tail: true, limit: OLDER_PAGE_SIZE, cache: false, quiet: true }),
+            api.listSessionQueue(sessionId, { cache: false, quiet: true }),
           ]);
           if (stale()) return tryAgain();
           note(tail.messages);
@@ -2788,7 +2788,7 @@ export const ChatPage: React.FC = () => {
           for (let page = 0; cursor && page < RESTORE_MAX_OLDER_PAGES; page += 1) {
             if (unread.every((send) => shown.has(send.clientId))) break;
             if (!oldest || Date.parse(oldest.created_at) < since) break;
-            const older = await api.listSessionMessages(sessionId, { beforeId: cursor, limit: OLDER_PAGE_SIZE, cache: false });
+            const older = await api.listSessionMessages(sessionId, { beforeId: cursor, limit: OLDER_PAGE_SIZE, cache: false, quiet: true });
             if (stale()) return tryAgain();
             note(older.messages);
             cursor = older.next_before_id ?? null;
@@ -2828,6 +2828,32 @@ export const ChatPage: React.FC = () => {
       }
     })();
   }, [sessionId, hydratedTranscriptSessionId, canSend, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, setDraftQuote]);
+
+  // One refused while he was typing the next: whichever page has the chat open now looks again,
+  // also when he left it and came back before the answer.
+  useEffect(() => {
+    let timer: number | undefined;
+    const stop = onSendReleased((released) => {
+      if (released !== sessionId) return;
+      const look = () => {
+        window.clearTimeout(timer);
+        const pass = restorePassRef.current;
+        if (pass?.sessionId === sessionId) {
+          if (pass.running) {
+            timer = window.setTimeout(look, RESTORE_RETRY_MS);
+            return;
+          }
+          pass.retry = true;
+        }
+        setRestoreRetry((n) => n + 1);
+      };
+      look();
+    });
+    return () => {
+      window.clearTimeout(timer);
+      stop();
+    };
+  }, [sessionId]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -4040,25 +4066,11 @@ export const ChatPage: React.FC = () => {
       // He has begun another message since: the refused one stays on the device, and the check for unsent ones
       // puts it under his new words. Asked before the draft is recovered, which writes the same place.
       let kept = false;
-      const draftAtSend = api.getCachedSessionDraft(sessionId) ?? '';
+      // The box was emptied before this send, so what the draft holds now was begun since.
       const keepUnderNewWords = () => {
-        const draft = api.getCachedSessionDraft(sessionId) ?? '';
-        if (!keepUntilAnswered || !draft.trim() || draft === draftAtSend) return;
-        const released = releaseSend(sessionId, clientId);
-        if (!released) return;
-        kept = true;
-        const check = () => {
-          const pass = restorePassRef.current;
-          if (pass?.sessionId === sessionId) {
-            if (pass.running) {
-              window.setTimeout(check, RESTORE_RETRY_MS);
-              return;
-            }
-            pass.retry = true;
-          }
-          setRestoreRetry((n) => n + 1);
-        };
-        void released.then(check);
+        const begun = (api.getCachedSessionDraft(sessionId) ?? '').trim();
+        if (!keepUntilAnswered || !begun || begun === text.trim()) return;
+        kept = releaseSend(sessionId, clientId);
       };
       try {
         // Plain (non-streaming) POST: the turn runs fire-and-forget on the

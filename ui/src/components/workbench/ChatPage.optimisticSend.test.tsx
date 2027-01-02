@@ -844,6 +844,36 @@ describe('ChatPage optimistic send', () => {
       await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
       expect(mocks.restoreUnsent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'the first one' }));
       expect(unsentKept()).toEqual([]);
+      // While the instance is away these reads fail again and again: never a toast for each.
+      const asked = mocks.api.listSessionMessages.mock.calls.filter(([, params]) => params?.tail && params.cache === false);
+      expect(asked.length).toBeGreaterThan(0);
+      for (const [, params] of asked) expect(params).toMatchObject({ quiet: true });
+      expect(mocks.api.listSessionQueue).toHaveBeenCalledWith(SESSION, { cache: false, quiet: true });
+    });
+
+    it('keeps it also when the next one was begun before this page sent the first', async () => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      const { post, result } = send('the first one');
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    });
+
+    it('comes back to him when he left the chat and is in it again before the answer', async () => {
+      mocks.readerPrincipal = 'local';
+      mocks.api.listSessionMessages.mockResolvedValue({ messages: [], next_after_id: null, next_before_id: null });
+      await openChat();
+      const { post, result } = send('the first one');
+      cleanup();
+      live = deferred();
+      await openChat();
+      mocks.api.getCachedSessionDraft.mockReturnValue('the second one');
+      await act(async () => post.reply.reject(new Error('Failed to fetch')));
+      await expect(result).resolves.toBe('kept');
+      await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1), { timeout: 3000 });
     });
 
     it('does not come back when the instance has it after all', async () => {

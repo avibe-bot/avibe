@@ -380,6 +380,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         limit?: number;
         tail?: boolean;
         cache?: boolean;
+        /** With `cache: false`: a failure is the caller's alone, without a toast. */
+        quiet?: boolean;
       },
     ): Promise<{
       messages: WorkbenchMessage[];
@@ -409,7 +411,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
-        }>(path)
+        }>(path, params.quiet ? { quiet: true } : undefined)
         : getCachedJson<{
           messages: WorkbenchMessage[];
           next_after_id: string | null;
@@ -541,10 +543,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     listSessionQueue: (
       sessionId: string,
-      options?: { cache?: boolean },
+      options?: { cache?: boolean; quiet?: boolean },
     ): Promise<{ queued: WorkbenchMessage[] }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`;
-      return options?.cache === false ? getJson(path) : getCachedJson(path);
+      return options?.cache === false ? getJson(path, options.quiet ? { quiet: true } : undefined) : getCachedJson(path);
     },
     // `quiet`: tidying up after something that is done already, so a failure is the caller's alone.
     // `recall`: the words are to be used again, so one the Agent may have got is not removed.
