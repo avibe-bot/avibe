@@ -1209,6 +1209,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # and a restart rediscovers stale Sources one tick after startup.
         self._background_discovery_checked: dict[str, datetime] = {}
         self.on_verified_route_inference: Callable[[str, str, datetime], Awaitable[None]] | None = None
+        self.on_source_recovered: Callable[[], Awaitable[None]] | None = None
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
@@ -8780,6 +8781,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     agent=backend, kind="recover", model_id=model_id,
                     reason="recovery", to_source=source.id, to_label=source.display_name, now=self.now(),
                 )
+        if recovered and self.on_source_recovered is not None:
+            try:
+                await self.on_source_recovered()
+            except Exception:
+                logger.exception("Could not free the chats that wait for a recovered Source")
 
     @staticmethod
     def _verified_recovery_outcome(outcome: RawCallOutcome) -> bool:

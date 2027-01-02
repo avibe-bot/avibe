@@ -141,6 +141,28 @@ def test_a_chat_that_alone_fails_keeps_its_own_distance_and_holds_up_nobody(mana
     assert tries == [0, 1, 3, 8, 18, 38, 68]
 
 
+def test_after_the_success_of_another_program_one_tries_and_whoever_fails_then_fails_alone(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, "first", "second")
+    for minute in (1, 3, 8):
+        policy_clock[0] = minute
+        _cut(gate, _try(gate, engine), away=True)
+    policy_clock[0] = 9
+    with engine.begin() as conn:
+        assert store.quota_trial_deferred(conn, ROUTE) and store.spaced_outage_routes(conn) == [ROUTE]
+        store.forget_quota_distance(conn, ROUTE, others_got_through=True)
+        assert not store.quota_trial_deferred(conn, ROUTE)
+    turn = _try(gate, engine)
+    with engine.connect() as conn:
+        sid = store.get_turn(conn, turn)["session_id"]
+        assert store.outage_trial_slots(conn, ROUTE, verified=False)  # The other one waits for this one's success.
+    _cut(gate, turn, away=True)
+    with engine.connect() as conn:
+        waits = quota.pending(conn, sid)
+        assert quota.cuts(waits)[-1]["failed_beside_others"] == 1 and quota.rests_alone(waits)
+        assert store.quota_trial_deferred(conn, ROUTE)
+
+
 def test_another_model_has_nothing_to_do_with_what_failed_on_the_old_one(managers, policy_clock):
     gate, _, engine, _, _ = managers
     _seed(engine, SID)

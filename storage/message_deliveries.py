@@ -3581,8 +3581,19 @@ def outage_hold_needs_external_input(conn: Connection, delivery: dict[str, Any])
     ))
 
 
+_OUTAGE_SUCCESS = "harness_outage_success:"
+
+
 def _outage_success_key(route: tuple[str, str]) -> str:
-    return "harness_outage_success:" + _canonical_json(route)
+    return _OUTAGE_SUCCESS + _canonical_json(route)
+
+
+def spaced_outage_routes(conn: Connection) -> list[tuple[str, str]]:
+    """The routes whose next try waits for its distance."""
+    rows = conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
+        state_meta.c.key >= _OUTAGE_SUCCESS, state_meta.c.key < _OUTAGE_SUCCESS[:-1] + ";"))
+    states = [(json.loads(row.key.removeprefix(_OUTAGE_SUCCESS)), _json_object(row.value_json)) for row in rows]
+    return [(backend, model) for (backend, model), state in states if "quota_pace" in state and not state.get("verified")]
 
 
 def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | None:
@@ -3697,9 +3708,11 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
         logging.getLogger(__name__).warning("Quota trial distance not recorded for Turn=%s", cut["turn_id"])
 
 
-def forget_quota_distance(conn: Connection, route: tuple[str, str]) -> None:
+def forget_quota_distance(conn: Connection, route: tuple[str, str], *, others_got_through: bool = False) -> None:
     state = outage_route_state(conn, route)
     if state.pop("quota_pace", None) is not None:
+        if others_got_through:  # Until the next cut: one that still fails then is counted as failing alone.
+            state["others_got_through"] = True
         conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
             value_json=_canonical_json(state)))
 

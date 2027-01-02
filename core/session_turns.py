@@ -12861,6 +12861,28 @@ class SessionTurnManager:
         if supervisor is not None:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
+    async def free_recovered_routes(self) -> None:
+        """A provider answers again, whoever asked. Who waits for it with another program need not sit out a distance:
+        one of each route tries now, and its success frees the others as always."""
+        hub = getattr(self.controller, "model_hub_service", None)
+
+        def spaced() -> list[tuple[str, str]]:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.spaced_outage_routes(conn)
+
+        well = [route for route in await self._run_off_loop(spaced) if hub is not None and await hub.route_is_well(*route)]
+        if not well:
+            return
+
+        def free() -> None:
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                for route in well:
+                    delivery_store.forget_quota_distance(conn, route, others_got_through=True)
+
+        await self._run_off_loop(free)
+        quota.try_wake(self.controller)
+
     def _outage_candidates(
         self, route: tuple[str, str], *, defer_quota: bool = False, eligible=True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
