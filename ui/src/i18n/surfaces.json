@@ -1825,6 +1825,8 @@
     "workbench.sessionsLoadMore",
     "workbench.nav",
     "workbench.search.entry",
+    "workbench.inbox.headerCountTodos_one",
+    "workbench.inbox.headerCountTodos_other",
     "workbench.inbox.viewAll",
     "workbench.inbox.empty",
     "workbench.inbox.moreUnreadInFull",

@@ -43,6 +43,8 @@ export const InboxHoverPopover: React.FC<{
   totalUnread: number;
   /** Vault requests waiting on the reader: the full Inbox lists them, so the peek points there. */
   pendingRequests?: number;
+  /** Things that wait to be done while nothing is unread: the number the icon shows then, said in the head's line. */
+  todoCount?: number;
   canMarkRead: boolean;
   /** The feed's first read: before it answers the peek draws skeleton rows, and a
    *  failed one says so with a retry, rather than "no conversations". */
@@ -65,6 +67,7 @@ export const InboxHoverPopover: React.FC<{
   unreadSessions,
   totalUnread,
   pendingRequests = 0,
+  todoCount = 0,
   canMarkRead,
   feedStatus = 'loaded',
   onRetry,
@@ -187,7 +190,9 @@ export const InboxHoverPopover: React.FC<{
               <div className="text-[13px] font-bold text-foreground">{t('workbench.inbox.title')}</div>
               {!showSkeleton && !showFailed && (
                 <div className="text-[10px] text-muted">
-                  {t('workbench.inbox.headerCount', { unread: unreadSessions, total: sessions.length })}
+                  {todoCount > 0
+                    ? t('workbench.inbox.headerCountTodos', { unread: unreadSessions, total: sessions.length, count: todoCount })
+                    : t('workbench.inbox.headerCount', { unread: unreadSessions, total: sessions.length })}
                 </div>
               )}
             </div>
