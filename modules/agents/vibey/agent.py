@@ -834,7 +834,9 @@ class VibeyAgent(BaseAgent):
         if (run.stop_requested or self._service_stopping(run) or run.came_back or run.final_row
                 or run.reason != 'error' or cause is None or cause.origin != 'local'
                 or cause.kind in NAMED_ERROR_KINDS
-                or cause.kind in {'TranscriptError', 'UnsupportedResume', 'ForegroundCleanupError'}):
+                or cause.kind in {'TranscriptError', 'UnsupportedResume', 'ForegroundCleanupError'}
+                # If another error came first, the failed sweep is only a diagnostic.
+                or any(error.kind == 'ForegroundCleanupError' for error in run.errors)):
             return False
         return await self._transcript.claim_local_resume(run.session_id, run.turn_id, run.native_turn_id)
 

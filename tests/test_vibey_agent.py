@@ -4294,7 +4294,10 @@ async def test_a_failed_compaction_is_logged_with_why_and_never_shown(engine, se
 
 
 @pytest.mark.usefixtures("the_old_way")
-async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_path, published, caplog) -> None:
+@pytest.mark.parametrize('failed_write', [False, True])
+async def test_the_footer_reports_the_runs_final_outcome(
+    engine, session, tmp_path, published, caplog, monkeypatch, failed_write,
+) -> None:
     class _LeakyJobs(FakeJobHost):
         async def kill(self, job_id, *, reason="killed") -> None:
             raise RuntimeError("the job's process group cannot be signalled")
@@ -4311,10 +4314,27 @@ async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_pa
     suite = ToolSuite(jobs=jobs, create_tools=tools, render_recovered=_unused_renderer, find_job=lambda *a: None)
     harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), suite=suite)
     harness.controller.config.show_duration = True
+    if failed_write:
+        # The local error owns the outcome, but the failed foreground sweep
+        # still makes it unsafe to ask the model to continue.
+        append = harness.agent.store.append_response
+
+        async def fail_final(*args, **kwargs):
+            if kwargs.get('final'):
+                raise RuntimeError('local write interrupted')
+            return await append(*args, **kwargs)
+
+        monkeypatch.setattr(harness.agent.store, 'append_response', fail_final)
+        harness.provider.scripts.append([Done(assistant('unexpected continuation'))])
 
     with caplog.at_level(logging.WARNING, logger="modules.agents.vibey.agent"):
         await harness.agent.handle_message(harness.request("start it"))
 
+    if failed_write:
+        assert len(harness.provider.requests) == 2
+        assert harness.controller.terminals[-1]['is_error'] is True
+        assert ' reason=error kind=RuntimeError origin=local ' in caplog.text
+        return
     # The reply committed before cleanup failed, so only settlement knows the run failed: the
     # dispatcher writes the failed outcome into that row, as for any failed terminal result.
     [result] = harness.rows("error")
