@@ -106,11 +106,18 @@ class CensusConnection(DefinitionWriter):
     # Boundary and change count exclude read snapshots; None marks a known reservation.
     _window: tuple[float, int | None] = (float("inf"), 0)
 
+    archive_pending = False
+
     def commit(self) -> None:
         self._end(super().commit)
+        if self.archive_pending:
+            from storage.archive_writes import after_commit
+            self.archive_pending = False
+            after_commit(self)
 
     def rollback(self) -> None:
         self._end(super().rollback)
+        self.archive_pending = False
 
     def _end(self, finish: Callable[[], None]) -> None:
         record = self._census

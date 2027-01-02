@@ -941,16 +941,24 @@ class VibeyAgent(BaseAgent):
         return unsettled
 
     async def _recovery_candidates_async(self) -> list[str]:
+        def timed(query):
+            before = time.monotonic()
+            sessions = query()
+            return sessions, round((time.monotonic() - before) * 1000)
+
         started = time.monotonic()
-        tails, inputs = await asyncio.gather(
-            asyncio.to_thread(self._sessions_with_open_tail),
-            asyncio.to_thread(self._sessions_with_unconsumed_inputs),
+        (tails, tail_ms), (inputs, input_ms) = await asyncio.gather(
+            asyncio.to_thread(timed, self._sessions_with_open_tail),
+            asyncio.to_thread(timed, self._sessions_with_unconsumed_inputs),
         )
         logger.info(
-            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d",
+            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d "
+            "open_tail_ms=%d unconsumed_inputs_ms=%d",
             round((time.monotonic() - started) * 1000),
             len(tails),
             len(inputs),
+            tail_ms,
+            input_ms,
         )
         return sorted({*tails, *inputs})
 
@@ -3927,28 +3935,41 @@ class VibeyAgent(BaseAgent):
                         -- Both Delivery indexes carry the same rowid within this
                         -- statement. Intersect them without loading wide Delivery
                         -- and Turn rows for inputs accepted by other backends.
-                        with owned as materialized (
+                        with owned as not materialized (
                             select d.rowid as delivery_row from states s
                             cross join session_turns t indexed by ix_session_turns_recovery_owner
                               on t.backend = :backend and t.state = s.state and t.session_id = v.session_id
                             left join message_deliveries d indexed by ix_message_deliveries_recovery_owner
                               on d.state = 'accepted' and d.session_id = t.session_id and d.turn_id = t.id
-                            limit 129
                         )
-                        -- For just a few inputs (or none), skip the owner walk.
-                        -- Also fall back to input-first if one page of owners
-                        -- overflows, counting even Turns without Deliveries.
-                        -- Neither bound limits what we recover.
+                        -- A long mixed Session can have thousands of inputs from
+                        -- another backend. Don't fall back to fetching all those
+                        -- rows just because we reached the 129th owner. Grow the
+                        -- probe from 128 keys to four per input. Stream until
+                        -- the first overflow, counting Turns without Deliveries.
+                        -- The budget chooses a plan, never a recovery limit.
                         select case when not exists (
                             select 1 from messages indexed by ix_messages_vibey_recovery_input
                             where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id = v.session_id
                             limit 1 offset 3
-                        ) or exists (select 1 from owned limit 1 offset 128) then exists (
+                        ) or exists (
+                            select 1 from (
+                                select row_number() over () as n, budget from (
+                                    select max(128, 4 * count(*)) as budget
+                                    from messages indexed by ix_messages_vibey_recovery_input
+                                    where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id = v.session_id
+                                ) cross join owned
+                            ) where n > budget
+                        ) then exists (
                             select 1 from messages indexed by ix_messages_vibey_recovery_input
                             cross join message_deliveries on message_deliveries.message_id = messages.id
-                            cross join session_turns on session_turns.id = message_deliveries.turn_id
+                            cross join states s
+                            cross join session_turns indexed by ix_session_turns_recovery_owner
+                              on session_turns.backend = :backend and session_turns.state = s.state
+                              and session_turns.session_id = message_deliveries.session_id
+                              and session_turns.id = message_deliveries.turn_id
                             where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = v.session_id
-                              and message_deliveries.state = 'accepted' and session_turns.backend = :backend
+                              and message_deliveries.state = 'accepted'
                         ) else exists (
                             select delivery_row from owned
                             intersect

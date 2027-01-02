@@ -8213,6 +8213,22 @@ def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]
     return _pairing_identity_from_cloud(cloud)
 
 
+def _wake_handover():
+    # The normal definitions bridge can wait for another process. Never put
+    # that wait (or the worker itself) on the publication path.
+    def send():
+        try:
+            from core.inbox_events import publish_definitions_updated
+            publish_definitions_updated(definition_type='binding-handover')
+        except Exception:
+            logger.debug('Binding handover hint unavailable')
+
+    try:
+        threading.Thread(target=send, name='binding-handover-hint', daemon=True).start()
+    except RuntimeError:
+        pass  # The durable order also has a periodic consumer.
+
+
 def _persist_pairing_impl(
     result: Mapping[str, Any] | None,
     *,
@@ -8477,6 +8493,23 @@ def _persist_pairing_impl(
                     options = {'validate_remote_access_network': False} if pins else {}
                     if prepared is not None:
                         options['_pairing_prepared'] = prepared
+                    # Commit intent with the credentials on every publication, even
+                    # when there was no readable predecessor. Session rotation (Off)
+                    # does not change the issuer pairing epoch. No Health I/O here.
+                    from vibe.account_session_revoke import pairing_epoch_for_identity
+                    epoch = pairing_epoch_for_identity(
+                        target_identity['backend_url'], target_identity['instance_id'], target_identity['instance_secret'])
+                    previous = current_config.remote_access.vibe_cloud
+                    prior = '' if record.get('source_damaged') else pairing_epoch_for_identity(
+                        current_identity.get('backend_url') or '', current_identity.get('instance_id'),
+                        current_identity.get('instance_secret')) or ''
+                    # A different issuer cannot speak for this pool, including
+                    # after another pairing to that issuer. Reset starts afresh.
+                    origin = previous.backend_url.rstrip('/') if previous.instance_id else 'https://avibe.bot'
+                    if (origin != target_identity['backend_url'].rstrip('/') or
+                            str(previous._health_handover).startswith('foreign:')):
+                        prior = 'foreign'
+                    options['_pairing_handover'] = f'{prior}:{epoch}:{target_fingerprint}'
                     config = api.save_config(payload, **options)
                     if prepared and all(prepared.values()):
                         from vibe.system_secrets import pin_pairing_publication
@@ -8595,6 +8628,7 @@ def _persist_pairing_impl(
 
     assert config is not None
     _check_pairing_home()
+    _wake_handover()
     start_result = None
     if config.remote_access.vibe_cloud.enabled:
         # Older sealed records have no source credential flag: preserve their

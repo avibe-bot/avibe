@@ -241,6 +241,10 @@ class _Delay:
     network: bool = False
 
 
+class _HandoverPending(Exception):
+    """A local key check in progress, not a relay failure or a user decision."""
+
+
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
@@ -404,6 +408,8 @@ class _Round:
             # consent to lose unreadable holds at the previous binding.
             old = PeerMailStore(self.store.store, Binding(exc.backend_origin, exc.instance_id), self.label)
             if self.commit(old.has_held, exc.key_id):
+                if identity.handover_pending(self.config, exc):
+                    raise _HandoverPending
                 raise _Pause(State.OWNER)
             self.check()
             return identity.retire_foreign_slot(config=self.config)
@@ -1129,6 +1135,13 @@ class MailExchange:
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why or exc.code.value)
+        except _HandoverPending:
+            # No owner prompt and no failure backoff. Completion wakes this
+            # lane; ordinary polling also recovers a missed wake.
+            self.state = State.RETRY
+            self.active = None
+            self.next_pull = _now() + 30
+            return None
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:

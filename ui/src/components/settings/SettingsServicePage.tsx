@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { FileText, Globe2, RotateCw, Server, Square, Tag } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -12,6 +12,7 @@ import { SettingsPageShell } from './SettingsPageShell';
 import { BrowserExtensionSettingRow } from './BrowserExtensionSettingRow';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
 import { ServiceStartButton } from '@/components/ServiceStartButton';
+import { SERVICE_RUNTIME_ANCHOR } from '@/lib/restartAvibeSentence';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { setConfigField } from '@/lib/configMutations';
@@ -31,13 +32,28 @@ export const SettingsServicePage: React.FC = () => {
   const { runAction, isPending } = useServiceControlAction();
   const api = useApi();
   const navigate = useNavigate();
+  const location = useLocation();
+  const runtimeHeadingRef = useRef<HTMLHeadingElement>(null);
   // Back-compat: Remote Access moved to its own page. Old deep links to the
   // former in-page anchor (#remote-access) land here, so forward them.
   useEffect(() => {
-    if (window.location.hash === '#remote-access') {
+    if (window.location.hash === '#remote-access' || location.hash === '#remote-access') {
       navigate('/settings/remote-access', { replace: true });
     }
-  }, [navigate]);
+  }, [location.hash, navigate]);
+  // Land focus on the section heading (never the immediate Restart button) when linked here.
+  // Defer by one animation frame so SettingsOverlayDialog's Radix onOpenAutoFocus runs first
+  // and freezes the initiating link as its Escape return target.
+  useEffect(() => {
+    if (location.hash !== `#${SERVICE_RUNTIME_ANCHOR}`) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      const heading = runtimeHeadingRef.current;
+      if (!heading) return;
+      heading.scrollIntoView?.({ block: 'start' });
+      heading.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [location.hash, location.key]);
   const [config, setConfig] = useState<any>(null);
   const [uiSaving, setUiSaving] = useState(false);
   const [uiMessage, setUiMessage] = useState<string | null>(null);
@@ -217,6 +233,9 @@ export const SettingsServicePage: React.FC = () => {
     >
 
       <SettingsPanel
+        headingId={SERVICE_RUNTIME_ANCHOR}
+        headingRef={runtimeHeadingRef}
+        headingTabIndex={-1}
         title={
           <span className="inline-flex items-center gap-2">
             <Server className="size-3.5 text-mint-ink" />

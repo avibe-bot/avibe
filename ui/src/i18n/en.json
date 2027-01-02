@@ -135,8 +135,8 @@
         "why": "Avibe couldn't read its database. Nothing was changed."
       },
       "registry_recovery_files_present": {
-        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
-        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+        "do": "Leave everything as it is and write to <mail>{{support}}</mail>. We'll help you recover it.",
+        "why": "Avibe's database is missing or empty. Nothing was changed."
       },
       "registry_busy": {
         "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
@@ -4586,6 +4586,7 @@
     "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
     "restart_to_link_phone": "Restart Avibe once to use phone features.",
+    "restart_to_link_phone_linked": "<restart>Restart Avibe once</restart> to use phone features.",
     "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
     "remote_access_credentials_corrupt": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
     "invalid_field_name": "Use 1–64 lowercase letters, digits or underscores for field names, starting with a letter.",

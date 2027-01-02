@@ -50,6 +50,7 @@ from storage import agent_events_service, assistant_history, message_deliveries,
 from storage import message_revisions, rooms
 from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
+from storage.session_archive import ArchiveUnavailable
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
 
@@ -1340,6 +1341,8 @@ def agent_message_exists(
                 scope_id=_agent_message_scope_id(conn, context),
                 native_message_id=identity,
             )
+    except ArchiveUnavailable:
+        raise
     except Exception:
         logger.debug("agent_message_exists: lookup failed open", exc_info=True)
         return None
@@ -1372,6 +1375,8 @@ def delivered_committed_row(
                 return None
             if row.get("scope_id") != _agent_message_scope_id(conn, context):
                 return None
+    except ArchiveUnavailable:
+        raise
     except Exception:
         logger.debug("delivered_committed_row: lookup failed open", exc_info=True)
         return None

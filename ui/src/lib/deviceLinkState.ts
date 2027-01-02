@@ -8,7 +8,7 @@ export type DeviceLinkRequestFn = (input: string, init?: RequestInit) => Promise
 
 export type DeviceChannelVersionStatus = 'pending' | 'v1' | 'legacy' | 'indeterminate';
 
-export type DeviceChannelRestartHint = { readonly en: string; readonly zh: string };
+export type DeviceChannelRestartHint = { readonly en: string; readonly zh: string; readonly key?: string };
 
 export type VersionProbeResult =
   | { kind: 'v1' }
@@ -145,7 +145,7 @@ function sameRestartHint(
   b: DeviceChannelRestartHint | null,
 ): boolean {
   if (a === b) return true;
-  return a !== null && b !== null && a.en === b.en && a.zh === b.zh;
+  return a !== null && b !== null && a.en === b.en && a.zh === b.zh && a.key === b.key;
 }
 
 export function setRestartHint(store: VersionProbeStore, next: DeviceChannelRestartHint | null): void {
@@ -169,7 +169,9 @@ export function extractRestartSentence(body: unknown): DeviceChannelRestartHint 
     const en = ((hint as Record<string, unknown>).en as string).trim();
     const zh = ((hint as Record<string, unknown>).zh as string).trim();
     if (en.length > 0 && zh.length > 0) {
-      return { en, zh };
+      const rawKey = (hint as Record<string, unknown>).key;
+      const key = typeof rawKey === 'string' && rawKey.trim().length > 0 ? rawKey.trim() : undefined;
+      return key ? { en, zh, key } : { en, zh };
     }
   }
   return null;
