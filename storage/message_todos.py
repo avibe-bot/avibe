@@ -187,6 +187,24 @@ def _answer(conn, row, body, source, decided_by):
             return pressed, (decided_by or 'other') if body.get('end_topic') else reactions.OWNER
     if not row.n and not ids and body.get('quick_reply_chosen') is not None:
         return pressed or source['created_at'], reactions.OWNER
+    if row.ends_topic and body.get('end_topic'):
+        return None, None  # Its two buttons decide it, and until then it stands.
+    return _by_emoji(conn, row, source)
+
+
+def _by_emoji(conn, row, source):
+    """The first emoji a person has there now and put there after this to-do: on the whole message, or on some of its words.
+    Where the to-do is only some words, on words that reach into them. Nothing is kept of it: taken back, it waits again."""
+    standing = quotes.places(quotes.shown(source)) if (there := reactions.of_people(conn, row.message_id)) else None
+    mine = reactions.place(standing, json.loads(row.words_json)) if there and row.words_json else None
+    for key, each in there:
+        if deliveries._utc_instant(each['at']) <= deliveries._utc_instant(row.put_at):
+            continue
+        if reactions.is_on_words(key):
+            words = reactions.place(standing, each)
+            if not words or row.words_json and not (mine and words[0] < mine[1] and mine[0] < words[1]):
+                continue
+        return each['at'], reactions.whose(key)
     return None, None
 
 

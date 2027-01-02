@@ -7,7 +7,7 @@ from threading import Barrier
 
 import pytest
 
-from storage import message_todos as todos
+from storage import message_reactions as reactions, message_todos as todos
 from storage.message_reactions import AGENT
 from tests.test_partner_topic_talk import local_owner, talk  # noqa: F401
 from tests.test_room_revisions import _call, _start, live  # noqa: F401
@@ -175,6 +175,63 @@ async def test_a_quote_answers_the_card_and_only_matching_reader_marks(talk, her
     assert not pale()
     _say(owner, here, 'Resent', 'another', {'message_id': mid})
     assert pale() == {0, 1}
+
+
+async def test_an_emoji_of_a_person_answers_it_as_long_as_it_stands(talk, here, management_http):  # noqa: F811
+    """The user, 2027-01-02: an emoji on the message of a to-do, or on words of it, is a reply."""
+    engine, owner, wakes = talk
+    mid = (await _spoken(engine, owner, wakes, here, 'Choose this or this?'))['id']
+    path = f'/api/sessions/{here}/messages/{mid}/'
+    first, second = ({'words': {'text': 'this', 'nth': n}} for n in (0, 1))
+
+    def react(emoji, who=owner, **on):
+        response = who('PUT', path+'reaction', payload={'emoji': emoji, **on})
+        assert response.status_code == 200, response.text
+
+    def pale(who=owner):
+        return {r['n']: r['answered_by'] for r in who('GET', '/api/todos').get_json()['todos'] if r['answered_at']}
+
+    react('🎉')  # Before any of it was on the list.
+    with engine.begin() as conn:
+        todos.put(conn, here, mid, 0, by=AGENT)
+    for data in ({}, first, second):  # 1, 2 and 3
+        assert owner('PUT', path+'todo', payload={**data, 'waits': True}).status_code == 200
+    with engine.begin() as conn:
+        reactions.write(conn, here, mid, AGENT, {'emoji': '👍', 'at': datetime.now(timezone.utc).isoformat()}, 'now')
+    assert not pale()
+
+    me = {'kind': 'me'}
+    react('✅')
+    assert pale() == dict.fromkeys(range(4), me)
+    react(None)
+    assert not pale()
+    react('✅', **second)
+    assert pale() == dict.fromkeys((0, 1, 3), me)
+    react('👍', **{'words': {'text': 'or this', 'nth': 0}})  # Reaches into the second one, and takes the place of the other.
+    assert pale() == dict.fromkeys((0, 1, 3), me)
+    react(None, **{'words': {'text': 'or this', 'nth': 0}})
+    assert not pale()
+
+    manager = management_http('member')
+    react('🎉', manager, **first)
+    assert pale(manager) == dict.fromkeys((0, 1, 2), me)
+    assert {each['kind'] for each in pale().values()} <= {'person', 'other'} and set(pale()) == {0, 1, 2}
+    react('✅')  # Who was first has answered it; the other rows are his.
+    assert pale()[3] == me and pale()[0] != me
+    # Struck and put back it is the same to-do; chosen anew it waits for a new answer.
+    for data in ({'n': 1, 'waits': False}, {'n': 1, 'waits': True}):
+        assert owner('PUT', path+'todo', payload=data).status_code == 200
+    assert 1 in pale()
+    for data in ({'n': 1, 'waits': False}, {'waits': True}):
+        assert owner('PUT', path+'todo', payload=data).status_code == 200
+    assert set(pale()) == {0, 2, 3}
+    # Words that no longer stand where the emoji was put say nothing, and the one on the whole message still does.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET content_text='this this this' WHERE id=?", (mid,))
+    react(None)
+    assert not pale()
+    react('👍')
+    assert set(pale()) == {0, 1, 2, 3}
 
 
 async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http, tmp_project_folder):  # noqa: F811
