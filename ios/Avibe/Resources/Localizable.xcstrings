@@ -788,7 +788,7 @@
     },
     "runtime.open.cached_timeout.title.named" : {
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Can't reach %@ right now" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Can't reach %@" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂时连不上 %@" } }
       }
     },
