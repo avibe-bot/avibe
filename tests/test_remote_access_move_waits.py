@@ -273,3 +273,18 @@ def test_a_binding_that_changes_meanwhile_is_not_overwritten_and_moves_with_the_
         assert system.maintain_config_credentials() and _moved()
     assert V2Config.load().remote_access.vibe_cloud.public_url == "https://other.avibe.bot"
     assert _said(caplog) == ["plaintext_deferred reason=remote_settings_changed try=1"]
+
+
+@pytest.mark.parametrize("where, word", [("prepare", "not_sealed"), ("publishing", "group_not_committed")])
+def test_custody_or_a_disk_that_refuses_is_not_asked_every_few_seconds(ready, monkeypatch, caplog, where, word):
+    system._write_move_note(0)
+    before = paths.get_config_path().read_bytes()
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("fixture-tunnel_token")
+
+    monkeypatch.setattr(system.SystemSecretStore, where, refuse)
+    with caplog.at_level("INFO", logger=system.logger.name):
+        assert system.maintain_config_credentials() and not _moved()
+    assert paths.get_config_path().read_bytes() == before
+    assert _said(caplog) == [f"plaintext_deferred reason=remote_{word} try=1"] and "fixture-" not in caplog.text

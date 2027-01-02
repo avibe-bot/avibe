@@ -1073,7 +1073,10 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
     if getattr(resolved, '_instance_proof', None):
         del updates[_INSTANCE_KEY]
     updates[_SESSION_KEY] = _session_document(resolved)
-    prepared = store.prepare(updates)
+    try:
+        prepared = store.prepare(updates)
+    except Exception:
+        return 'not_sealed'
     if not all(prepared.get(key) for key in updates):
         return 'not_sealed'
     # Recheck the full snapshot with exclusive binding admission held.
@@ -1090,10 +1093,12 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
 
 _QUICK_MOVE_TRIES = 12
 _move_tries = 0  # In a row, by this run of the service.
+# Gone by itself, mostly within seconds of a start. Custody or a disk that refuses keeps the ordinary pace.
+_PASSING = frozenset({'binding_busy', 'binding_changing', 'avault_missing', 'settings_changed'})
 
 
 def _move_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, cancel_event) -> bool:
-    """Whether to look again soon: what is in the way right after a start is mostly gone seconds later."""
+    """Whether to look again soon."""
     global _move_tries
     from vibe import api, binding_admission
 
@@ -1113,7 +1118,7 @@ def _move_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, c
         _move_tries = 0
         return False
     logger.info('plaintext_deferred reason=remote_%s try=%d', reason, _move_tries)
-    return quick
+    return quick and reason in _PASSING
 
 
 _old_copies_blanked = False

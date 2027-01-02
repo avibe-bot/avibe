@@ -476,7 +476,7 @@ def test_rollback_mixed_binding_needs_direct_proof_before_reseal(ready, owner, m
         monkeypatch.setattr(api, 'avault_system_unseal', locked)
     before = paths.get_config_path().read_bytes()
     envelopes = {p: p.read_bytes() for p in owner.root.rglob('*.envelope.json')}
-    assert not system.maintain_config_credentials()
+    assert system.maintain_config_credentials()
     assert paths.get_config_path().read_bytes() == before
     assert {p: p.read_bytes() for p in owner.root.rglob('*.envelope.json')} == envelopes
 
