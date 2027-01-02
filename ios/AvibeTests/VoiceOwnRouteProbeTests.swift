@@ -43,7 +43,39 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
 
         let originURL = try XCTUnwrap(URL(string: "https://\(host)"))
         let accountStoreID = UUID()
-        var accountStore: WKWebsiteDataStore? = WKWebsiteDataStore(forIdentifier: accountStoreID)
+        let outcome = try await runVoiceRouteProbeScenario(
+            host: host,
+            originURL: originURL,
+            accountStoreID: accountStoreID,
+            tlsPort: tlsPort,
+            ctrlPort: ctrlPort
+        )
+        print(outcome.summary)
+        let attachment = XCTAttachment(string: outcome.summary)
+        attachment.name = "voice-route-probe-summary"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        // Remove the named fixture store only after the helper scope holding all
+        // WKWebsiteDataStore / WKWebView / WKWebViewConfiguration locals has exited.
+        let removalFailure = await FixtureStoreRemoval.remove(accountStoreID, ownersAlive: outcome.pageAlive)
+        XCTAssertNil(removalFailure, String(describing: removalFailure))
+
+        XCTAssertNotEqual(
+            Self.describe(outcome.b1Error),
+            Self.describe(outcome.b3Error),
+            "Closed-port allowFailover=false (\(Self.describe(outcome.b1Error))) and allowFailover=true (\(Self.describe(outcome.b3Error))) produced identical errors; fail-closed distinction inconclusive"
+        )
+    }
+
+    private func runVoiceRouteProbeScenario(
+        host: String,
+        originURL: URL,
+        accountStoreID: UUID,
+        tlsPort: UInt16,
+        ctrlPort: UInt16
+    ) async throws -> (summary: String, b1Error: Error?, b3Error: Error?, pageAlive: @MainActor () -> Bool) {
+        let accountStore = WKWebsiteDataStore(forIdentifier: accountStoreID)
         var pageWebView: WKWebView?
         var voiceWebView: WKWebView?
         var failClosedWebView: WKWebView?
@@ -84,17 +116,16 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         }
         portP = listenerP
         let boundP = try await listenerP.bind(port: nil)
-        let unwrappedAccount = try XCTUnwrap(accountStore)
-        unwrappedAccount.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: true)]
+        accountStore.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: true)]
 
         // Seed the account store's session cookie after a real load on the account store.
         let pageConfig = WKWebViewConfiguration()
-        pageConfig.websiteDataStore = unwrappedAccount
+        pageConfig.websiteDataStore = accountStore
         pageWebView = WKWebView(frame: .zero, configuration: pageConfig)
         try await Self.loadPage(try XCTUnwrap(pageWebView), url: originURL.appending(path: "page"))
         let sessionCookie = try Self.makeSessionCookie(host: host, value: Self.sessionValue)
         let _: Void = try await WebKitReadiness.answer("setting probe session cookie") { done in
-            unwrappedAccount.httpCookieStore.setCookie(sessionCookie) { done(()) }
+            accountStore.httpCookieStore.setCookie(sessionCookie) { done(()) }
         }
 
         // Foreground page makes 3 pings before backgrounding; all must pass through Port P.
@@ -106,7 +137,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(portPConnectsBefore, 1, "Port P must carry foreground page before background")
 
         // --- Part C (setup): Simulate B2 background close of Port P ---
-        unwrappedAccount.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: false)]
+        accountStore.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: false)]
         try await Task.sleep(for: .milliseconds(60))
         await listenerP.closeForBackground()
 
@@ -126,7 +157,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         // Load /api/csrf-token first (matching VoiceCaptureInstanceClient order), then copy session cookie.
         try await Self.loadPage(try XCTUnwrap(voiceWebView), url: originURL.appending(path: "api/csrf-token"))
         let copyOutcome = await InstanceSessionCopy.copy(
-            from: unwrappedAccount, to: try XCTUnwrap(voiceStore), host: host
+            from: accountStore, to: try XCTUnwrap(voiceStore), host: host
         )
         XCTAssertEqual(copyOutcome, .copied, "InstanceSessionCopy must copy session cookie into nonPersistent store")
 
@@ -170,6 +201,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
             try XCTUnwrap(failClosedWebView), url: originURL.appending(path: "api/csrf-token")
         )
         XCTAssertNotNil(b1.error, "allowFailover=false with closed port must fail")
+        XCTAssertFalse(b1.error is ProbeLoadTimedOut, "B1 must fail from WebKit, not from helper timeout")
         failClosedWebView?.stopLoading()
         failClosedWebView?.navigationDelegate = nil
         failClosedWebView = nil
@@ -190,6 +222,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         let refusedConnects = await refusingPort.connectCount
         await refusingPort.stop()
         XCTAssertNotNil(b2.error, "allowFailover=false with 503 refusing port must fail")
+        XCTAssertFalse(b2.error is ProbeLoadTimedOut, "B2 must fail from WebKit, not from helper timeout")
         XCTAssertGreaterThanOrEqual(refusedConnects, 1, "Refusing port must have received WebKit CONNECT")
         refuseWebView?.stopLoading()
         refuseWebView?.navigationDelegate = nil
@@ -204,6 +237,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         let b3 = await Self.loadExpectingFailure(
             try XCTUnwrap(controlWebView), url: originURL.appending(path: "api/csrf-token")
         )
+        XCTAssertFalse(b3.error is ProbeLoadTimedOut, "B3 control must fail from WebKit, not from helper timeout")
         controlWebView?.stopLoading()
         controlWebView?.navigationDelegate = nil
         controlWebView = nil
@@ -218,7 +252,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         // --- Part C (return): Re-bind Port P on exact port P and verify page pool stays on Port P ---
         let reboundP = try await listenerP.bind(port: boundP)
         XCTAssertEqual(reboundP, boundP, "Port P must re-bind on the exact same port")
-        unwrappedAccount.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: true)]
+        accountStore.proxyConfigurations = [Self.proxyRoute(port: boundP, host: host, allowsFailover: true)]
 
         let portPConnectsAtReturn = await listenerP.connectCount
         for index in 1...5 {
@@ -240,27 +274,16 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
             + "partB_closed_allowFailover=\(Self.describe(b3.error))(\(b3.elapsedMs)ms) "
             + "partB_serverDelta=\(statsAfterPartB.count - statsAfterPartA.count) "
             + "partC_portP_before=\(portPConnectsBefore) atReturn=\(portPConnectsAtReturn) afterReturn=\(portPConnectsAfterReturn)"
-        print(summary)
-        let attachment = XCTAttachment(string: summary)
-        attachment.name = "voice-route-probe-summary"
-        attachment.lifetime = .keepAlways
-        add(attachment)
 
-        // Release WebViews and remove the named fixture store cleanly.
-        weak var weakPage = pageWebView
+        let pageCheck: @MainActor () -> Bool = { [weak page = pageWebView] in page != nil }
         pageWebView?.stopLoading()
         pageWebView?.navigationDelegate = nil
         pageWebView = nil
-        accountStore = nil
-        let removalFailure = await FixtureStoreRemoval.remove(accountStoreID) {
-            weakPage != nil
-        }
-        XCTAssertNil(removalFailure, String(describing: removalFailure))
-
         await listenerP.stop()
         portP = nil
         await bridge.close()
         irohBridge = nil
+        return (summary, b1.error, b3.error, pageCheck)
     }
 
     // MARK: - Probe 2: Synchronizable Keychain item with SecAccessControl
@@ -382,7 +405,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
             webView.navigationDelegate = nil
             _ = delegate
         }
-        try await delegate.load(url, in: webView)
+        try await delegate.load(url, in: webView, timeout: WebKitReadiness.webContentLaunchSeconds)
     }
 
     private static func loadExpectingFailure(_ webView: WKWebView, url: URL) async -> (error: Error?, elapsedMs: Int) {
@@ -394,7 +417,7 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
             _ = delegate
         }
         do {
-            try await delegate.load(url, in: webView, timeout: 10)
+            try await delegate.load(url, in: webView, timeout: 45)
             let d = started.duration(to: ContinuousClock.now)
             return (nil, Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000))
         } catch {
@@ -415,23 +438,34 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
         body: String?
     ) async throws -> (status: Int, json: [String: Any]?) {
         let script = """
-        const headers = { "Accept": "application/json" };
-        if (method !== "GET") {
-          const tok = await fetch("/api/csrf-token", { credentials: "same-origin", cache: "no-store" });
-          const parsed = await tok.json();
-          headers["Content-Type"] = "application/json";
-          headers["X-Vibe-CSRF-Token"] = parsed.csrf_token;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+          const headers = { "Accept": "application/json" };
+          if (method !== "GET") {
+            const tok = await fetch("/api/csrf-token", {
+              credentials: "same-origin", cache: "no-store", signal: controller.signal
+            });
+            const parsed = await tok.json();
+            headers["Content-Type"] = "application/json";
+            headers["X-Vibe-CSRF-Token"] = parsed.csrf_token;
+          }
+          const resp = await fetch(path, {
+            method,
+            headers,
+            body: body === null ? undefined : body,
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "manual",
+            signal: controller.signal
+          });
+          const text = resp.type === "opaqueredirect" ? "" : await resp.text();
+          return JSON.stringify({ status: resp.status, body: text });
+        } catch (error) {
+          return JSON.stringify({ status: 0, error: String(error && error.name) });
+        } finally {
+          clearTimeout(timer);
         }
-        const resp = await fetch(path, {
-          method,
-          headers,
-          body: body === null ? undefined : body,
-          credentials: "same-origin",
-          cache: "no-store",
-          redirect: "manual"
-        });
-        const text = resp.type === "opaqueredirect" ? "" : await resp.text();
-        return JSON.stringify({ status: resp.status, body: text });
         """
         let raw = try await webView.callAsyncJavaScript(
             script,
@@ -477,17 +511,19 @@ final class VoiceOwnRouteProbeTests: XCTestCase {
 
 // MARK: - Navigation delegate helper
 
+private struct ProbeLoadTimedOut: Error {}
+
 @MainActor
 private final class ProbeNavDelegate: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
     private var timeoutTask: Task<Void, Never>?
 
-    func load(_ url: URL, in webView: WKWebView, timeout: TimeInterval = 30) async throws {
+    func load(_ url: URL, in webView: WKWebView, timeout: TimeInterval = WebKitReadiness.webContentLaunchSeconds) async throws {
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             self.timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(timeout))
-                self?.settle(.failure(URLError(.timedOut)))
+                self?.settle(.failure(ProbeLoadTimedOut()))
             }
             webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout))
         }
@@ -574,7 +610,7 @@ private actor ProbeConnectPort {
                     } else {
                         once.run { continuation.resume(throwing: CancellationError()) }
                     }
-                case .failed(let error):
+                case .failed(let error), .waiting(let error):
                     once.run { continuation.resume(throwing: error) }
                 case .cancelled:
                     once.run { continuation.resume(throwing: CancellationError()) }
@@ -624,15 +660,16 @@ private actor ProbeConnectPort {
         let refuseStatus = self.refuseStatus
         let openBackend = self.openBackend
         relays[id] = Task { [weak self] in
+            let port = self
             await Self.serve(
                 connection,
                 host: host,
                 refuseStatus: refuseStatus,
-                onConnect: { await self?.noteConnect() },
+                onConnect: { await port?.noteConnect() },
                 openBackend: openBackend
             )
             connection.cancel()
-            await self?.relayEnded(id)
+            await port?.relayEnded(id)
         }
     }
 
@@ -874,7 +911,7 @@ private final class LoopbackIrohTLSBridge: @unchecked Sendable {
                     try await sendHalf.finish()
                 } catch {
                     upstream.cancel()
-                    try? await recvHalf.stop()
+                    try? await recvHalf.stop(errorCode: 0)
                 }
             }
             await group.waitForAll()
