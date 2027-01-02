@@ -251,12 +251,61 @@ async function verifyLink() {
     if (lan) assert.ok(local.every(({ expected_peer }) => expected_peer), 'LAN peer is the separate Chrome node');
     await takeBack({ capture: () => photo('taken-back') });
     assert.deepEqual(await snapshot(hold), { code: 'hold_inactive' });
-    const log = { build: 'staging', chrome: browser.browser().version(), oauth: true, signedManifest: true, route: lan ? 'lan' : 'loopback',
+    const removed = lan ? undefined : {
+      signedOutInDevices: await readsNothingMore({ sign_out_browser: true }),
+      accountRemoved: await readsNothingMore({ account_removed: true }),
+    };
+    const log = { build: 'staging', ...(removed && { removed }), chrome: browser.browser().version(), oauth: true, signedManifest: true, route: lan ? 'lan' : 'loopback',
       activeTab: true, paused: true, sameHoldRecovered: true, takenBack: true, tunnelGets: after.gets,
       localGets: after.local_gets, ...(lanFixture && { lanGets: after.lan_gets }),
       ...(lan && { noInFlightReplay: true, addressChange: true, idleMs, isolatedSocketPeer: true }) };
     console.log(JSON.stringify(log));
     if (evidence) writeFileSync(join(evidence, 'staging-link.json'), JSON.stringify(log, null, 2) + '\n');
+  }
+  // Somebody else took this browser away while an Agent was reading a tab: by "Sign out" in Settings > Devices, or because the
+  // account no longer belongs here. Nothing is pressed in Chrome. From then on it has to give nothing more, also not by itself later.
+  async function readsNothingMore(removal) {
+    const hold = await accept();
+    assert.equal((await snapshot(hold)).code, 'ok');
+    const from = Date.now();
+    await control(removal);
+    let lastReadMs = null, answer;
+    for (;;) {
+      answer = await snapshot(hold);
+      const ms = Date.now() - from;
+      if (answer.code !== 'ok') { answer = { code: answer.code, ms }; break; }
+      lastReadMs = ms;
+      assert.ok(ms < 15_000, `Still readable ${ms} ms after the removal`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    await expect.poll(async () => (await control()).active, { timeout: 25_000 }).toEqual([]);
+    await expect.poll(async () => (await control()).connections, { timeout: 25_000 }).toBe(0);
+    await expect(popup.getByText('Handed over', { exact: true })).toHaveCount(0, { timeout: 25_000 });
+    const asked = (await control()).dispatched_reads.length;
+    // The extension starts anew and may try whatever it likes.
+    await popup.goto('about:blank');
+    await stopBackground();
+    await popup.goto(popupUrl);
+    for (let i = 0; i < 8; i += 1) {
+      assert.notEqual((await snapshot(hold)).code, 'ok');
+      const now = await control();
+      assert.deepEqual([now.connections, now.active, now.dispatched_reads.length], [0, [], asked]);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    assert.ok(!(await control({ list_browsers: true })).includes('live'), 'An Agent must not find this Chrome any more');
+    const connect = popup.getByRole('button', { name: 'Connect', exact: true });
+    if (removal.account_removed) {
+      // A person who presses "Connect" again stays out as long as the account is.
+      if (await connect.count()) await connect.click();
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      assert.equal((await control()).connections, 0);
+      await control({ account_removed: false });
+    } else {
+      // Whoever still belongs here may connect again, by a press of his own.
+      await connect.click();
+      await expect.poll(async () => (await control()).connections, { timeout: 15_000 }).toBe(1);
+    }
+    return { refusedWith: answer.code, refusedAfterMs: answer.ms, lastReadMs };
   }
   async function checkDisconnectFailure() {
     const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');

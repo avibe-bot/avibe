@@ -32,7 +32,7 @@ from core import device_channel_release
 from core.handlers import device_discovery, device_schedule, devices
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import links, settings_writer
-from storage import projects_service, workbench_sessions_service
+from storage import device_registry, projects_service, workbench_sessions_service
 from storage.models import agent_sessions
 from tests.browser_publication_account import Account
 from tests.browser_recovery_process import RestartableBrowserController
@@ -384,6 +384,17 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                     # As if nothing had touched the link since Chrome connected more than two minutes ago.
                     with settings_writer() as db:
                         db.execute(links.update().values(last_seen=int(time.time()) - 130))
+                if "account_removed" in action:
+                    # avibe.bot says so from now on, whoever asks: this account no longer belongs here, or its sign-in was ended.
+                    state.outcome = (403, "access_denied") if action["account_removed"] else None
+                if action.get("sign_out_browser"):
+                    # The owner presses "Sign out" beside this browser in Settings > Devices.
+                    with settings_writer() as db:
+                        link = db.execute(links.select().where(links.c.revoked_at.is_(None))).mappings().one()
+                    await asyncio.to_thread(
+                        device_registry.sign_out, link["binding"], "the-owner", owner=True, caller=None, device_id=link["device_id"],
+                        now=int(time.time()), lifetime=86_400,
+                    )
                 if action.get("list_browsers"):
                     # What `vibe device list` names for the person whose Chrome this is.
                     monkeypatch.setattr(device_discovery, "_host", lambda: {"kind": "host"})
@@ -633,7 +644,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             env["AVIBE_LINK_FIXTURE_BUILD_MODE"] = build_mode
             launcher = [lan_exec, str(port), LAN_HOSTS[0]] if lan_exec else []
             subprocess.run([*launcher, "node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension",
-                           env=env, check=True, timeout=220 if lan_exec else 200)
+                           env=env, check=True, timeout=220 if lan_exec else 260)
         finally:
             server.should_exit = True
             local_server.should_exit = True
