@@ -975,6 +975,8 @@ def test_delivery_comparison_waits_out_a_missing_local_read(ordinary, serving, o
                 raise PermissionError
             return stat(self, *args, **kwargs)
         monkeypatch.setattr(Path, 'stat', unavailable)
+        # Python 3.15's Path.lstat no longer goes through Path.stat.
+        monkeypatch.setattr(Path, 'lstat', lambda self: unavailable(self, follow_symlinks=False))
     if gap in ('lock', 'publication'):
         name = '_connector_lifecycle' if gap == 'lock' else '_launch_state'
         original = getattr(remote, name)
