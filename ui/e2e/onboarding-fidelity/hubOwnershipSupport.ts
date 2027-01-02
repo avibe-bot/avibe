@@ -154,6 +154,7 @@ export function registerHubOwnershipTest(width: number) {
     await page.screenshot({ path: info.outputPath(`setup-hub-ready-${width}.png`), fullPage: true });
     await enter.click();
     await expect.poll(() => completed).toBe(true);
+    // Nobody answers `/api/remote-access/status` here: a finished setup goes home without it.
     await expect(page).toHaveURL(`${ORIGIN}/`);
     expect(pageErrors).toEqual([]);
     expect(nativeRequests).toEqual([]);
