@@ -1,5 +1,7 @@
 <resources>
     <style name="AvibeTheme" parent="android:style/Theme.Material.Light.NoActionBar" />
     <color name="page_background">#F4F6FB</color>
+    <color name="primary">#10B981</color>
+    <color name="primary_foreground">#FFFFFF</color>
     <color name="workbench_skeleton_fill">#16707880</color>
 </resources>
