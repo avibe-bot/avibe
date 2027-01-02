@@ -1223,13 +1223,12 @@ describe('AUTH-SETUP-170 Desktop completion handoff', () => {
     mock.api.remoteAccessStatus.mockResolvedValue({ ok: true, enabled: false, paired: false, running: false });
     const status = vi.spyOn(devicesApi, 'status').mockResolvedValue({ ok: true, enabled: false, paired: false, running: false } as never);
     const claim = vi.spyOn(devicesApi, 'startClaim');
-    let path = '';
-    const Where = () => { path = useLocation().pathname; return null; };
+    const Where = () => <output data-testid="where">{useLocation().pathname}</output>;
     // The shell's side: it looks where the request comes from, by the pages both sides agreed on,
     // and its answer never comes within the press itself.
     const shell = { otherWindowInFront: true, opened: 0 };
     const assign = vi.fn(() => {
-      if (shell.otherWindowInFront || !Object.values(contract.pages).includes(path)) setTimeout(() => act(() => { window.dispatchEvent(new Event(contract.refusedEvent)); }));
+      if (shell.otherWindowInFront || !Object.values(contract.pages).includes(screen.getByTestId('where').textContent ?? '')) setTimeout(() => act(() => { window.dispatchEvent(new Event(contract.refusedEvent)); }));
       else shell.opened += 1;
     });
     vi.stubGlobal('location', { ...window.location, assign });
