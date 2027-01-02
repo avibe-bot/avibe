@@ -10190,7 +10190,7 @@
       "starting": "Turning on…",
       "paused": "Off. The domain is kept for you",
       "down": "Cloudflare cannot be reached; other devices cannot open it for now",
-      "stuck": "Remote access isn't connected. Turn it off and on again on this computer.",
+      "stuck": "Remote access isn't connected. On the computer that runs Avibe, turn it off and on again.",
       "good": "Connection good",
       "directOn": "Direct on",
       "copyAddress": "Copy address",

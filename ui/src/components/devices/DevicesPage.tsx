@@ -606,8 +606,11 @@ export function DevicesPage() {
   const desktopClient = hasDesktopClient();
   const statusPaired = status?.paired;
   const statusRunning = status?.running;
-  // Only at this computer: anywhere else turning it off would shut him out.
-  const statusStuck = localOwner && status?.enabled === true && status.local_reconnect_available === true;
+  // The owner and who may operate it read the sentence elsewhere too (the phone over its direct line),
+  // but off and on helps only at the computer itself, and off from there would shut them out.
+  const statusStuck = (owner || operate) && status?.enabled === true && status.local_reconnect_available === true
+    ? (localOwner ? 'here' as const : 'away' as const)
+    : undefined;
   const statusPidState = status?.pid_state;
   const statusDirectOn = status?.direct?.enabled === true && status.direct.state === 'running';
   const liveTunnel = status && (statusRunning || statusPidState === 'unknown')
@@ -672,7 +675,7 @@ export function DevicesPage() {
         ...damagedFlags,
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(statusStuck && !damaged ? { stuck: true } : {}), ...damagedFlags };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(statusStuck && !damaged ? { stuck: statusStuck } : {}), ...damagedFlags };
   }, [
     claimIssue,
     claimRequest.refused,

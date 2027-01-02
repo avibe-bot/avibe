@@ -197,9 +197,10 @@ def issuer(config, monkeypatch):
         peer.now, peer.word, peer.status, peer.body, peer.rtt = second, word, status, body, rtt
         return remote.sync_authorization_revision_once(monitor=peer.monitor)
 
-    def spawn(*_):
+    def spawn(*_, publish, **kwargs):
         peer.pids.add(72)
         remote._pid_path().write_text('72')
+        publish(72, None)
         return 72
 
     peer.poll = poll
@@ -540,8 +541,32 @@ def test_status_says_when_remote_access_has_to_be_turned_off_and_on(change, said
         'connector_requested': True, 'binary_found': True, 'local_reconnect_available': True, **change,
     })
     lines = capsys.readouterr().out.splitlines()
-    assert ("  Remote access isn't connected. Turn it off and on again on this computer." in lines) is said
+    assert ("  Remote access isn't connected. On the computer that runs Avibe, turn it off and on again." in lines) is said
     assert not (said and any(line.startswith('  Tunnel:') for line in lines))
+
+
+@pytest.mark.parametrize(
+    ('connected', 'limited', 'line'),
+    [
+        (True, True, '  Connector: network access limited'),
+        (True, False, '  Connector: network access not limited'),
+        (True, None, None),
+        (False, True, None),
+        (None, True, None),
+    ],
+)
+def test_status_says_whether_the_running_connector_is_limited(connected, limited, line, monkeypatch, capsys):
+    from vibe import cli, connector_policy
+
+    monkeypatch.setattr(connector_policy, 'limited', lambda result: limited, raising=False)
+    cli._print_remote_status({
+        'ok': True, 'enabled': True, 'paired': True, 'running': True, 'connector_presence': 'running',
+        'tunnel_connected': connected,
+    })
+    lines = capsys.readouterr().out.splitlines()
+    assert [each for each in lines if each.startswith('  Connector:')] == ([line] if line else [])
+    if line:
+        assert lines[lines.index(line) - 1] == '  Tunnel: connected'
 
 
 def test_stopped_withdrawal_has_the_existing_rejected_restart_status(config, issuer, capsys):

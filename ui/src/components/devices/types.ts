@@ -186,8 +186,9 @@ export type Reach =
   | { state: 'moved'; host?: string }
   | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. `stuck`: not running though the switch is on, and it cannot start
-   *  again until it is turned off and on at this computer; nothing that needs a connection is offered either. */
-  | { state: 'paused'; host: string; account?: string; stuck?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+   *  again until it is turned off and on at the computer that runs Avibe; nothing that needs a connection is offered
+   *  either. `away`: read on another device, where off and on does not help, so the switch does nothing there. */
+  | { state: 'paused'; host: string; account?: string; stuck?: 'here' | 'away'; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, and avibe.bot refused this computer's binding (`binding_rejected`). */
   | { state: 'refused'; host: string; account?: string }
   /** The state is being read for the first time. */

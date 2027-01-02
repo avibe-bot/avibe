@@ -366,7 +366,7 @@ def test_ra_tq_032_remote_status_keeps_page_fields_and_drops_host_internals(monk
     assert remote_response.status_code == 200
     remote_body = remote_response.get_json()
     owner_fields = {"pending_pairing"} if role == "owner" else set()
-    expected = set(ui_server._REMOTE_ACCESS_STATUS_PUBLIC_FIELDS) | owner_fields
+    expected = (set(ui_server._REMOTE_ACCESS_STATUS_PUBLIC_FIELDS) - {'local_reconnect_available'}) | owner_fields
     assert set(remote_body) == expected
     if role == "owner":
         assert remote_body["pending_pairing"] is None
@@ -379,6 +379,22 @@ def test_ra_tq_032_remote_status_keeps_page_fields_and_drops_host_internals(monk
 
     assert local_response.status_code == 200
     assert local_response.get_json() == {**full_payload, "pending_pairing": None}
+
+    # This stopped generation offers a local action. Never give a remote
+    # viewer process details or the evidence behind that read-only hint.
+    full_payload.update(running=False, pid=None, pid_state='dead', connector_presence='stopped',
+                        local_reconnect_available=True, network_policy={'schema_version': 1, 'state': 'unknown'})
+    waiting = client.get('/api/remote-access/status', base_url='https://alex.avibe.bot')
+    assert waiting.status_code == 200
+    hint = waiting.get_json()
+    assert hint['local_reconnect_available'] is True
+    assert not {'network_policy', 'pid', 'binary_path'} & hint.keys()
+    if role == 'member':
+        client.set_cookie(remote_access.SESSION_COOKIE_NAME, _session_cookie(config, role='viewer'), domain='alex.avibe.bot')
+        denied = client.get('/api/remote-access/status', base_url='https://alex.avibe.bot')
+        assert denied.status_code == 403 and 'local_reconnect_available' not in denied.get_json()
+        anonymous = ui_server.app.test_client().get('/api/remote-access/status', base_url='https://alex.avibe.bot')
+        assert anonymous.status_code == 401 and 'local_reconnect_available' not in anonymous.get_json()
 
 
 def test_session_cookie_roundtrip() -> None:
@@ -4219,7 +4235,9 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
 
     with monkeypatch.context() as m:
         m.setattr(subprocess, "Popen", sleeper)
-        remote_access._spawn_connector(config, "http2", ["cloudflared", "-c", "import time; time.sleep(60)"])
+        remote_access._spawn_connector(
+            config, 'http2', ['cloudflared', '-c', 'import time; time.sleep(60)'], publish=lambda *_: None,
+        )
     with children[0] as process:
         waiter = threading.Thread(target=process.wait)
         waiter.start()

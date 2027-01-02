@@ -102,7 +102,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, switch_proof, ui_liveness
+from vibe import direct_path_use, connector_delivery, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
@@ -1923,6 +1923,7 @@ _REMOTE_ACCESS_STATUS_PUBLIC_FIELDS = (
     "running",
     "pid_state",
     "connector_presence",
+    "local_reconnect_available",  # Read-only. A remote switch never proves local presence.
     "transport_protocol",
     "settings",
     "direct",
@@ -4562,6 +4563,10 @@ class _SetupNetworkMiddleware:
             finally:
                 ui_liveness.loopback.reset(token)
             return
+        # A visitor can be using this generation even if this computer
+        # cannot reach its own public address. This is not an admission check.
+        if scope.get('path') != '/health' or not conn.headers.get(connector_delivery.CHALLENGE):
+            await connector_delivery.observe(scope)
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
         # take locality, host, or a port from this scheme hint.
@@ -5203,6 +5208,9 @@ async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
+    challenge = request.headers.get(connector_delivery.CHALLENGE)
+    if challenge:
+        result.headers.update(await connector_delivery.answer(request._request.scope, challenge))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -7211,14 +7219,18 @@ _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
     "friends/add", "friends/answer", "friends/own", "friends/unblock", "friends/report", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
 
 
-def _by_his_own_hand(context, path: str, client, server) -> str:
+def _by_his_own_hand(context, path: str, client, server, *, direct_only: bool = False) -> str:
     """By which road he comes, for the log. Off the loop. A call from elsewhere has his sign-in. Through Docker we cannot look: it hides who came."""
     from vibe.authorization import InstanceAuthorizationError
     from vibe.local_caller import local_caller
 
     if context.is_remote or not _is_direct_loopback_connection():
+        if direct_only:
+            raise InstanceAuthorizationError('owner')
         return "signed in" if context.is_remote else "Docker"
-    caller = local_caller(client, server)
+    caller = local_caller(client, server, require_identity=True) if direct_only else local_caller(client, server)
+    if direct_only and (caller.session or caller.name.startswith('sshd')):
+        raise InstanceAuthorizationError('owner')
     if caller.agent:
         logger.warning("Mail: %s refused, only the user does this: %s, %s, Session %s", path, caller.name, caller.agent, caller.session or "unknown")
         raise InstanceAuthorizationError("owner")
@@ -10333,9 +10345,11 @@ def remote_access_direct_release():
 
 
 def _remote_status_for_viewer(payload: dict) -> dict:
-    """Only managers see the instance opt-in; rendezvous and stream path are separate."""
+    """Only managers see the instance opt-in and the hint to reconnect locally."""
     context = _request_authorization_context()
-    return payload if manages(context) else {k: v for k, v in payload.items() if k != "direct"}
+    return payload if manages(context) else {
+        k: v for k, v in payload.items() if k not in ('direct', 'local_reconnect_available')
+    }
 
 
 @app.route("/api/remote-access/status", methods=["GET"])
@@ -10939,11 +10953,23 @@ def remote_access_vibe_cloud_pair():
     return response, 200 if result.get("ok") else (409 if conflict else 400)
 
 
+def _personal_connector_switch() -> str | None:
+    context = _request_authorization_context()
+    if (not context or context.is_remote or not context.is_instance_owner
+            or getattr(g, 'remote_session_identity', None) or not _is_direct_loopback_browser_request()
+            or not local_origin.confirmed_local(request._request.scope)):
+        return None
+    viewer = _device_viewer()
+    if viewer and not viewer[1] and not viewer[3] and _his_own_answer(viewer, direct_only=True):
+        return 'browser:' + viewer[0]
+    return None
+
+
 @app.route("/api/remote-access/start", methods=["POST"])
 def remote_access_start():
-    from vibe import remote_access
+    from vibe import connector_recovery, remote_access
 
-    result = remote_access.start()
+    result = remote_access.start(**connector_recovery.personal_args(_personal_connector_switch))
     if result.get('status') == 503:
         return jsonify(_remote_failure(_remote_status_for_viewer(result))), 503
     if result.get("ok"):
@@ -10953,9 +10979,9 @@ def remote_access_start():
 
 @app.route("/api/remote-access/stop", methods=["POST"])
 def remote_access_stop():
-    from vibe import remote_access
+    from vibe import connector_recovery, remote_access
 
-    result = remote_access.stop()
+    result = remote_access.stop(**connector_recovery.personal_args(_personal_connector_switch))
     return jsonify(_remote_status_for_viewer(result)), 200 if result.get("ok") else 400
 
 
@@ -12367,7 +12393,7 @@ def _devices_waiting(conn, viewer, owner_email):
             'waiting': [_waiting_row(row, viewer, device_guard.owner_of(conn), owner_email) for row in rows]}
 
 
-def _his_own_answer(viewer):
+def _his_own_answer(viewer, *, direct_only: bool = False):
     """An Agent never answers this for him, at this computer neither. Reads processes; the route is off the event loop."""
     from vibe.authorization import InstanceAuthorizationError, current_invocation_authority
     from vibe.local_caller import CallerGone
@@ -12377,7 +12403,8 @@ def _his_own_answer(viewer):
         return False
     try:
         scope = request._request.scope
-        _by_his_own_hand(_request_authorization_context(), request.path, tuple(scope['client']), tuple(scope['server']))
+        _by_his_own_hand(_request_authorization_context(), request.path, tuple(scope['client']), tuple(scope['server']),
+                         direct_only=direct_only)
     except (InstanceAuthorizationError, CallerGone):
         return False
     return True

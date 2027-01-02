@@ -393,8 +393,11 @@ class BackgroundRequestPathProbe:
 
     _label = 'public'
 
-    def __init__(self, session_factory: Callable[[], requests.Session], *, attempts: int = 3, timeout: float = 3.5):
+    def __init__(self, session_factory: Callable[[], requests.Session], *, attempts: int = 3, timeout: float = 3.5,
+                 window_session: Callable | None = None):
         self._session = session_factory()
+        self._window_session = window_session
+        self._client = self._session
         self._closed = False
         self._attempts = attempts
         self._timeout = timeout
@@ -428,7 +431,7 @@ class BackgroundRequestPathProbe:
             # Reserve scheduling/return time for *observed* read timeouts. A
             # batch that only exhausts its outer DNS-inclusive budget is unknown.
             attempt_timeout = min(self._timeout, 0.9 * remaining / (self._attempts - index))
-            sample = probe_request_path(self._session, url, attempts=1, timeout=attempt_timeout)
+            sample = probe_request_path(self._client, url, attempts=1, timeout=attempt_timeout)
             with self._lock:
                 if time.monotonic() - self._started_at >= self._budget:
                     break
@@ -501,6 +504,10 @@ class BackgroundRequestPathProbe:
                 self._last_logged_context = None
                 self._last_logged_outcome = None
             if self._thread is None and url is not None:
+                # Freeze any generation-bound observation at dispatch. Even a
+                # delayed worker can never borrow a later window's authority.
+                if self._window_session is not None:
+                    self._client = self._window_session(self._session, window_start)
                 self._context = context
                 self._started_at = now
                 self._window_start = window_start
@@ -523,6 +530,13 @@ class BackgroundOriginControl(BackgroundRequestPathProbe):
         super().__init__(factory)
         self._public = public
         self._budget = public._budget + 0.75  # allow a final control after public timeout
+
+    def completed(self, context: object) -> RequestPathSample | None:
+        """Read the finished control before either poll dispatches another window."""
+        with self._lock:
+            if self._closed or self._reported or self._context != context or self._finished_at is None:
+                return None
+            return self._collect(self._finished_at - self._started_at)
 
     def _measure(self, target) -> None:
         url, host, cover = target()
