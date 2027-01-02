@@ -558,6 +558,60 @@ def test_unproven_epoch3_edge_keeps_full_coordinated_plan(old_db, monkeypatch):
     assert decision.clone_first_backup is False
 
 
+def test_live_clone_fails_closed_when_wal_clone_hits_io_error(tmp_path, monkeypatch):
+    import errno
+    import shutil
+    from storage import daily_backup
+
+    db = tmp_path / "state" / "vibe.sqlite"
+    migrations.run_migrations(db, revision="20261112_0087")
+    with closing(sqlite3.connect(db)) as keeper:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('wal-eio','\"lost?\"','now')")
+        keeper.commit()
+        assert Path(str(db) + "-wal").stat().st_size > 0
+
+        def fail_on_wal(src, dst):
+            if str(src).endswith("-wal"):
+                raise OSError(errno.EIO, "injected WAL read error")
+            shutil.copyfile(src, dst)
+
+        monkeypatch.setattr(daily_backup, "_clone_file", fail_on_wal)
+        target = tmp_path / "out.sqlite"
+        with pytest.raises(daily_backup.DailyBackupError, match="OSError"):
+            daily_backup.clone_live_database(db, target)
+        assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 0o700 failed-dir remnant fingerprint")
+def test_prune_removes_interrupted_live_clone_staging_and_preserves_foreign_file(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db = state_dir / "vibe.sqlite"
+    db.write_bytes(b"")
+    backups_dir = state_dir / "backups"
+    backups_dir.mkdir()
+
+    # 1. Failed migration dir (mode 0700, matching backup_dir.mkdir(mode=0o700)) with only
+    #    interrupted live-clone partial files -> pruned cleanly on startup maintenance pass.
+    failed = backups_dir / "avibe-sqlite-migration-20261201T000000Z"
+    failed.mkdir(mode=0o700)
+    for name in (".vibe.sqlite.tmp.partial", ".vibe.sqlite.tmp.partial-wal", ".vibe.sqlite.tmp.partial-shm"):
+        (failed / name).write_bytes(b"partial")
+
+    # 2. Failed dir with a foreign file beside the partial files -> preserved untouched.
+    foreign = backups_dir / "avibe-sqlite-migration-20261201T000001Z"
+    foreign.mkdir(mode=0o700)
+    (foreign / ".vibe.sqlite.tmp.partial").write_bytes(b"partial")
+    (foreign / "notes.txt").write_bytes(b"keep me")
+
+    assert backups.prune_sqlite_startup_backups(db) == "ok"
+    assert not failed.exists()
+    assert foreign.exists()
+    assert (foreign / "notes.txt").exists()
+
+
 def test_non_clone_volume_keeps_full_copy_reserve_before_wal_checkpoint(tmp_path, monkeypatch):
     db = tmp_path / "state" / "vibe.sqlite"
     migrations.run_migrations(db, revision="20261112_0087")

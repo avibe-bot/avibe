@@ -41,6 +41,10 @@ _PRUNING_SUFFIX = ".pruning"
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _COPY_FILES = tuple(
     name + suffix for name in ("vibe.sqlite.tmp", "vibe.sqlite") for suffix in (*_SQLITE_SIDECARS, "")
+) + (
+    ".vibe.sqlite.tmp.partial-wal",
+    ".vibe.sqlite.tmp.partial-shm",
+    ".vibe.sqlite.tmp.partial",
 )
 
 #: The database taken out of service by a restore. Automatic backup cleanup
@@ -949,7 +953,10 @@ def _clone_beside_open_connections(source_path: Path, destination_path: Path) ->
     except (DailyBackupError, OSError, AttributeError, subprocess.SubprocessError) as exc:
         for leftover in (destination_path, staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
             leftover.unlink(missing_ok=True)
-        logger.debug("SQLite snapshot clone beside open connections unavailable: %s", exc)
+        logger.warning(
+            "SQLite snapshot clone beside open connections unavailable (falling back to full-copy reserve): %s",
+            exc,
+        )
         return False
     return True
 
