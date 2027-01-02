@@ -144,6 +144,19 @@ def _installed(action: str) -> None:
                        input=bytes.fromhex("000a0d0a1a7f80feff"))
     elif action == "console":
         _console_input()
+    elif action == "detached":
+        # No STARTF_USESTDHANDLES: this caller has no console or redirects.
+        # Confirm that precondition in the caller, then require all three NUL
+        # handles and EOF in the delivered command (no control stream exposed).
+        caller = ("import runpy,sys; assert sys.stdin is sys.stdout is sys.stderr is None; "
+                  "runpy.run_module('vibe',run_name='__main__',alter_sys=True)")
+        check = ("import ctypes as c,msvcrt,os; assert os.environ.pop('LOGIN',None); "
+                 "assert all(c.windll.kernel32.GetFileType(c.c_void_p(msvcrt.get_osfhandle(i)))==2 "
+                 "for i in range(3)); assert not os.read(0,1)")
+        command = [sys.executable, "-IB", "-c", caller, "vault", "run", "--env", "LOGIN=EXAMPLE_LOGIN", "--",
+                   sys.executable, "-IBS", "-c", check]
+        result = subprocess.run(command, creationflags=0x00000008, timeout=90)  # DETACHED_PROCESS
+        assert result.returncode == 0, "detached command failed"
     elif action == "spent":
         from sqlalchemy import func, select
         from storage.models import vault_source_requests as costs
@@ -215,6 +228,9 @@ def _exercise(root: Path) -> None:
             step("console")
             assert _helpers(image) == {winner} and int(step("spent")) - before == 31
             print("Source run: console, six digits and newline matched, field present, exit 0, two requests.")
+            step("detached")
+            assert _helpers(image) == {winner} and int(step("spent")) - before == 33
+            print("Source run: detached caller, three NUL streams, EOF, field present, exit 0, two requests.")
             step("activate")
             assert not winner.is_running() and not _helpers(image)
             step("job")

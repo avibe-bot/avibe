@@ -13197,7 +13197,7 @@ def _activate_avault(install_path: Path, *, had_prior_binary: bool) -> None:
         from vibe.internal_client import retire_windows_sources
 
         try:
-            retire_windows_sources()
+            retire_windows_sources(after_install=True)
         except (SourceError, OSError):
             # Selection has committed. A starting controller may not listen yet;
             # it refuses a changed binary digest before reusing a helper.

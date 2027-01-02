@@ -430,7 +430,7 @@ def publish_event_sync(
         raise InternalServerUnavailable(str(exc)) from exc
 
 
-def retire_windows_sources() -> None:
+def retire_windows_sources(*, after_install: bool = False) -> None:
     """Retire helpers across a binary or home change, including from another process."""
     if _platform_name() != "nt":
         return
@@ -442,12 +442,12 @@ def retire_windows_sources() -> None:
     # proves there is no controller to notify. A missing listener alone cannot.
     if runtime.offline_maintenance_holds_service_lock() or runtime.service_instance_lock_available()[0]:
         return
-    frame = windows_source_session_sync({"type": "source.reset"})
+    frame = windows_source_session_sync({"type": "source.reset"}, after_install=after_install)
     if frame.get("ok") is not True:
         raise SourceError("failed")
 
 
-def windows_source_session_sync(payload: dict[str, Any]) -> dict[str, Any]:
+def windows_source_session_sync(payload: dict[str, Any], *, after_install: bool = False) -> dict[str, Any]:
     """One authenticated lifecycle request, never a retry or a delivery relay."""
     from storage.vault_service import SourceError
 
@@ -455,12 +455,13 @@ def windows_source_session_sync(payload: dict[str, Any]) -> dict[str, Any]:
         endpoint = _resolve_endpoint(None)
         if _platform_name() != "nt" or not isinstance(endpoint.descriptor, control_ipc.ControlIpcDescriptor):
             raise SourceError("agent_required")
-        # Reset is a local retirement notice, not a provider operation. A
-        # controller that has not started listening must not hold up install.
+        # Don't hold up an install. Home reset needs confirmation even for
+        # an old generation: the service waits up to ten seconds for exit.
         reset = payload == {"type": "source.reset"}
+        timeout = httpx.Timeout(2, read=2 if after_install else 12) if reset else httpx.Timeout(195, connect=5)
         with httpx.Client(
             transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
-            timeout=httpx.Timeout(2) if reset else httpx.Timeout(195, connect=5), trust_env=False,
+            timeout=timeout, trust_env=False,
         ) as client:
             response = client.post("/internal/vault/source-session", json=payload)
             _validate_response(response, endpoint)

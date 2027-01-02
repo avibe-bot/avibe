@@ -1011,10 +1011,13 @@ def test_windows_activation_stays_installed_when_controller_does_not_answer(monk
     assert result["ok"] and result["installed"] and result["changed"] and result["path"] == str(path)
     assert len(deadlines) == 1 and all(0 < seconds <= 2 for seconds in deadlines[0].values())
     assert "could not confirm Windows helper retirement" in caplog.text
-    # A home reset still requires confirmation from that same live service.
+    # The same service can wait ten seconds for a helper to exit. A home
+    # reset must allow that response, and still refuse without confirmation.
     with pytest.raises(SourceError) as err:
         internal_client.retire_windows_sources()
     assert err.value.code == "agent_required"
+    assert len(deadlines) == 2 and deadlines[1]["read"] == 12
+    assert deadlines[1]["connect"] == 2
 
 
 def test_windows_source_session_rejects_stale_instance_without_replay(monkeypatch, tmp_path):
