@@ -558,5 +558,85 @@ describe('voice realtime client protocol', () => {
     await started2;
     s2.abort();
   });
+
+  it('parses optional asrFinishMs and cleanupMs on final frames, exposes them in timings(), and ignores late final after abort', async () => {
+    expect(parseVoiceRealtimeMessage(JSON.stringify({
+      type: 'final',
+      text: '你好',
+      cleanup: 'success',
+      asrFinishMs: 215.4,
+      cleanupMs: 412.6,
+    }))).toEqual({
+      type: 'final',
+      text: '你好',
+      cleanup: 'success',
+      asrFinishMs: 215,
+      cleanupMs: 413,
+    });
+    expect(parseVoiceRealtimeMessage(JSON.stringify({
+      type: 'final',
+      text: '你好',
+      cleanup: 'fallback',
+      asrFinishMs: -1,
+      cleanupMs: 'bad',
+    }))).toEqual({
+      type: 'final',
+      text: '你好',
+      cleanup: 'fallback',
+    });
+
+    const socket = new FakeSocket();
+    socket.autoFinal = false;
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(socket),
+    });
+    const started = session.start();
+    socket.open();
+    await started;
+    const finished = session.finish();
+    await vi.waitFor(() => expect(socket.sent.some((s) => JSON.parse(s).type === 'finish')).toBe(true));
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'final',
+        text: '测试结果',
+        cleanup: 'success',
+        asrFinishMs: 180,
+        cleanupMs: 390,
+      }),
+    });
+    await expect(finished).resolves.toEqual({
+      text: '测试结果',
+      cleanup: 'success',
+      asrFinishMs: 180,
+      cleanupMs: 390,
+    });
+    expect(session.timings()).toMatchObject({ asrFinishMs: 180, cleanupMs: 390 });
+
+    // An aborted session ignores any late `final` frame so HTTP fallback never inherits realtime split timings.
+    const lateSocket = new FakeSocket();
+    lateSocket.autoFinal = false;
+    const abortedSession = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(lateSocket),
+    });
+    const lateStart = abortedSession.start();
+    lateSocket.open();
+    await lateStart;
+    abortedSession.abort();
+    lateSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'final',
+        text: 'late',
+        cleanup: 'success',
+        asrFinishMs: 99,
+        cleanupMs: 222,
+      }),
+    });
+    expect(abortedSession.timings().asrFinishMs).toBeUndefined();
+    expect(abortedSession.timings().cleanupMs).toBeUndefined();
+  });
 });
 

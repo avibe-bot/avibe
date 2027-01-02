@@ -106,15 +106,16 @@ impl Coordinator {
                     instance_id: instance_id.clone(),
                 },
             };
-            let became = AtomicU64::new(0);
+            let steps = Steps::default();
             let operation = self.show_operation(false, None);
-            let error = self.request_noted(request, false, Some(&became)).await.error;
+            let error = self.request_noted(request, false, &steps).await.error;
             operation.settle(self.view.settle_retired().await.err());
+            self.tell_account_ended(&steps);
             if let Some("busy" | "stale_generation") = error.as_ref().map(|error| error.code.as_str()) {
                 // Not admitted, and nobody chose anything since: another step is
                 // just ending. Or admitted, and only this computer's Runtime
                 // moved since. Anything else is somebody's own choice.
-                if let Some(still) = [owner, became.into_inner()]
+                if let Some(still) = [owner, steps.became.into_inner()]
                     .into_iter()
                     .find(|owner| self.presentation_epoch(*owner).is_ok())
                 {

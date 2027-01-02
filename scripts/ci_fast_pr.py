@@ -124,7 +124,6 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
     'tests/e2e/drivers/browser_main_flow_harness.py',
-    'tests/e2e/drivers/main_flow_netlog.py',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
     'vibe/model_hub_client.py',

@@ -67,7 +67,11 @@ type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
 export type VoiceDictationMetrics = {
   realtime: boolean;
   firstPreviewMs?: number;
+  legacyFirstPreviewMs?: number;
+  firstSpeechMs?: number;
   stopToFinalMs?: number;
+  asrFinishMs?: number;
+  cleanupMs?: number;
   tokenMs?: number;
   wsOpenMs?: number;
   readyMs?: number;
@@ -261,6 +265,7 @@ export class ShowPageVoiceDictation {
   private heardWords = false;
   /** Part of the take was recorded in a form this browser could not decode: its sound is unknown. */
   private unjudgedAudio = false;
+  private readonly pressedAt: number | undefined;
   private startedAt: number | undefined;
   /** When the first non-empty live preview arrived (`Date.now()`). */
   private firstPreviewAt: number | undefined;
@@ -320,6 +325,7 @@ export class ShowPageVoiceDictation {
     if (input.holdMiss) this.trace.holdMiss = input.holdMiss;
     if (input.holdStart) this.trace.holdStart(input.holdStart.ms, input.holdStart.source);
     if (input.holdSurface) this.trace.holdSurface(input.holdSurface);
+    this.pressedAt = input.pressedAt;
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
     this.liveness = new VoiceLiveLiveness({
@@ -422,13 +428,13 @@ export class ShowPageVoiceDictation {
           this.queueSegment(blob, metadata.durationMs, metadata.overlapMs, metadata.final);
         },
         ...(this.input.onAudio ? { onAudio: notifyAudio } : {}),
-        onPcm: (samples) => {
+        onPcm: (samples, endAtMs) => {
           if (this.abortController.signal.aborted && !this.setAsideRequested) return;
           if (!this.sawAudio && this.input.onAudio && samples.some((sample) => sample !== 0)) {
             notifyAudio();
           }
           // What would be transcribed, its flushed tail included, is what the gate judges.
-          this.activity.observePcm(samples);
+          this.activity.observePcm(samples, this.captureState === 'live' ? endAtMs : null);
           if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') {
             if (!this.replayOverflow && this.realtimeRetries < MAX_REALTIME_RECONNECTS && !this.shelved && !this.stopped) {
               if (this.replaySamples + samples.length <= MAX_REALTIME_REPLAY_SAMPLES) {
@@ -561,13 +567,31 @@ export class ShowPageVoiceDictation {
   /** Realtime path and timing summary for hold-to-talk reliability telemetry. */
   metrics(): VoiceDictationMetrics {
     this.captureRealtimeTimings();
-    const firstPreviewMs = this.firstPreviewAt !== undefined && this.startedAt !== undefined
-      ? Math.max(0, this.firstPreviewAt - this.startedAt)
+    const pressAnchor = this.pressedAt ?? this.startedAt;
+    const firstPreviewMs = this.firstPreviewAt !== undefined && pressAnchor !== undefined
+      ? Math.max(0, Math.round(this.firstPreviewAt - pressAnchor))
+      : undefined;
+    // Temporary 2-week bridge (remove after 2027-01-16) preserving the prior `startedAt`-anchored
+    // calculation so before/after comparisons match historical logs directly.
+    const legacyFirstPreviewMs = this.firstPreviewAt !== undefined && this.startedAt !== undefined
+      ? Math.max(0, Math.round(this.firstPreviewAt - this.startedAt))
+      : undefined;
+    const speechAt = this.captureState === 'live' ? this.activity.firstSpeechAt() : undefined;
+    const firstSpeechMs = speechAt !== undefined && pressAnchor !== undefined
+      ? Math.max(0, Math.round(speechAt - pressAnchor))
       : undefined;
     return {
       realtime: this.finalizedViaRealtime,
       ...(firstPreviewMs !== undefined ? { firstPreviewMs } : {}),
+      ...(legacyFirstPreviewMs !== undefined ? { legacyFirstPreviewMs } : {}),
+      ...(firstSpeechMs !== undefined ? { firstSpeechMs } : {}),
       ...(this.stopToFinalMs !== undefined ? { stopToFinalMs: this.stopToFinalMs } : {}),
+      ...(this.finalizedViaRealtime && this.realtimeTimings.asrFinishMs !== undefined
+        ? { asrFinishMs: this.realtimeTimings.asrFinishMs }
+        : {}),
+      ...(this.finalizedViaRealtime && this.realtimeTimings.cleanupMs !== undefined
+        ? { cleanupMs: this.realtimeTimings.cleanupMs }
+        : {}),
       ...(this.realtimeTimings.tokenMs !== undefined ? { tokenMs: this.realtimeTimings.tokenMs } : {}),
       ...(this.realtimeTimings.wsOpenMs !== undefined ? { wsOpenMs: this.realtimeTimings.wsOpenMs } : {}),
       ...(this.realtimeTimings.readyMs !== undefined ? { readyMs: this.realtimeTimings.readyMs } : {}),
@@ -582,6 +606,8 @@ export class ShowPageVoiceDictation {
     if (current.tokenMs !== undefined) this.realtimeTimings.tokenMs = current.tokenMs;
     if (current.wsOpenMs !== undefined) this.realtimeTimings.wsOpenMs = current.wsOpenMs;
     if (current.readyMs !== undefined) this.realtimeTimings.readyMs = current.readyMs;
+    if (current.asrFinishMs !== undefined) this.realtimeTimings.asrFinishMs = current.asrFinishMs;
+    if (current.cleanupMs !== undefined) this.realtimeTimings.cleanupMs = current.cleanupMs;
   }
 
   private recordRealtimeError(error: unknown): void {
@@ -662,8 +688,9 @@ export class ShowPageVoiceDictation {
     this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
     this.realtimeGeneration += 1;
-    this.abortController.abort();
+    // Abort realtime before aborting the shared signal so user cancellation re-warms standby.
     this.realtime?.abort();
+    this.abortController.abort();
     this.pipeline?.abort();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.releaseCaptureClaim();

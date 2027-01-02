@@ -36,12 +36,14 @@ const PCM_SAMPLE_RATE = 16_000;
 const READING_SAMPLES = Math.round((PCM_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS) / 1000);
 
 export type VoiceActivity = {
-  /** One loudness reading, covering `VOICE_LEVEL_INTERVAL_MS` of audio. */
-  observe: (rms: number) => void;
+  /** One loudness reading, covering `VOICE_LEVEL_INTERVAL_MS` of audio. Pass `atMs: null` when
+   *  wall-clock capture time is unknown (e.g. post-stop decoded fallback blobs). */
+  observe: (rms: number, atMs?: number | null) => void;
   /** The take's own 16 kHz PCM, as it is recorded: one reading per `VOICE_LEVEL_INTERVAL_MS`.
-   *  The recorder hands over every sample it puts in a segment, the flushed tail included, so
-   *  what is judged is exactly what would be transcribed. */
-  observePcm: (samples: Int16Array) => void;
+   *  `endAtMs` is the wall-clock time when the final sample of `samples` finished capturing
+   *  (defaults to `Date.now()`); pass `null` when decoding untimed fallback audio so `firstSpeechAt`
+   *  is omitted instead of stamped with stop/delivery time. */
+  observePcm: (samples: Int16Array, endAtMs?: number | null) => void;
   /** Milliseconds of audio at or above `VOICE_ACTIVITY_RMS` so far. */
   voicedMs: () => number;
   voiced: () => boolean;
@@ -52,6 +54,9 @@ export type VoiceActivity = {
    *  reports when it drops a take, so a false block shows up in the logs. */
   loudReadings: () => number;
   peak: () => number;
+  /** Wall-clock timestamp (`Date.now()`) of the first speech reading (`VOICE_SPEECH_RMS`) that
+   *  sustained for at least two consecutive readings (~64 ms), ignoring single-frame clicks. */
+  firstSpeechAt: () => number | undefined;
 };
 
 export const createVoiceActivity = (): VoiceActivity => {
@@ -60,28 +65,43 @@ export const createVoiceActivity = (): VoiceActivity => {
   let loudReadings = 0;
   let peak = 0;
   let sound = false;
+  let pendingSpeechAt: number | undefined;
+  let firstSpeechAt: number | undefined;
   // The indices of the last readings at or above the gate's threshold.
   const loud: number[] = [];
   // A reading's sum of squares carried across PCM chunks.
   let squares = 0;
   let counted = 0;
   const activity: VoiceActivity = {
-    observePcm: (samples) => {
-      for (let index = 0; index < samples.length; index += 1) {
+    observePcm: (samples, endAtMs) => {
+      const timedEndAt = endAtMs === null ? null : (endAtMs ?? Date.now());
+      const total = samples.length;
+      for (let index = 0; index < total; index += 1) {
         const sample = samples[index]! / 32_768;
         squares += sample * sample;
         counted += 1;
         if (counted === READING_SAMPLES) {
-          activity.observe(Math.sqrt(squares / counted));
+          const readingAt = timedEndAt === null
+            ? null
+            : Math.round(timedEndAt - (((total - 1 - index) + READING_SAMPLES) * 1_000) / PCM_SAMPLE_RATE);
+          activity.observe(Math.sqrt(squares / counted), readingAt);
           squares = 0;
           counted = 0;
         }
       }
     },
-    observe: (rms) => {
+    observe: (rms, atMs) => {
       if (!Number.isFinite(rms)) return;
       readings += 1;
       peak = Math.max(peak, rms);
+      if (firstSpeechAt === undefined && atMs !== null) {
+        if (rms >= VOICE_SPEECH_RMS) {
+          if (pendingSpeechAt === undefined) pendingSpeechAt = atMs ?? Date.now();
+          else firstSpeechAt = pendingSpeechAt;
+        } else {
+          pendingSpeechAt = undefined;
+        }
+      }
       if (rms >= VOICE_ACTIVITY_RMS) voicedMs += VOICE_LEVEL_INTERVAL_MS;
       if (rms < VOICE_SILENCE_RMS) return;
       loudReadings += 1;
@@ -95,6 +115,7 @@ export const createVoiceActivity = (): VoiceActivity => {
     silent: () => readings > 0 && !sound,
     loudReadings: () => loudReadings,
     peak: () => peak,
+    firstSpeechAt: () => firstSpeechAt,
   };
   return activity;
 };

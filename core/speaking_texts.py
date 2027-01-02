@@ -121,10 +121,10 @@ FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
 #: To a Session in the background, whose chat nobody has before his eyes.
 FINAL_IS_THE_ANSWER = "in this Turn your final message is the answer to this"
 
-#: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
-T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
-T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI. It has no address, so it cannot be answered."
-T11_CLI_UNNUMBERED_BARE = "agent run from the CLI. It has no address, so it cannot be answered."
+#: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer. In brackets: the time and more facts follow it.
+T11_CLI_INPUT_HEADER = "message {number} from the CLI (it has no address, so it cannot be answered)"
+T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI (it has no address, so it cannot be answered)"
+T11_CLI_UNNUMBERED_BARE = "agent run from the CLI (it has no address, so it cannot be answered)"
 
 #: Row 15 — added to section 4 of ``CHECKPOINT_REQUEST`` so the partner does not cut its checkpoint short.
 T15_CHECKPOINT_FULL_REPLY = "This one is for you, not a closing note: write it in full."

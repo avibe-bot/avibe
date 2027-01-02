@@ -12,6 +12,7 @@ internal class PageStatusBar(
     private val origin: WebOrigin,
     private val isCurrentDocument: () -> Boolean,
     private val onColor: (Int) -> Unit,
+    private val onTheme: (ChosenTheme) -> Unit = {},
 ) {
     private var installed = false
     var color: Int? = null
@@ -23,6 +24,10 @@ internal class PageStatusBar(
             if (owner !== view || !mainFrame || WebOrigin.fromUrl(source.toString()) != origin ||
                 !isCurrentDocument() || message.type != WebMessageCompat.TYPE_STRING
             ) return@addWebMessageListener
+            message.data?.takeIf { it.startsWith(THEME) }?.let {
+                onTheme(ChosenTheme.of(it.removePrefix(THEME)))
+                return@addWebMessageListener
+            }
             val rgb = message.data?.takeIf { it.length == 6 }?.toIntOrNull(16)
                 ?.takeIf { it in 0..0xFFFFFF } ?: return@addWebMessageListener
             val opaque = rgb or Color.BLACK
@@ -44,13 +49,22 @@ internal class PageStatusBar(
 
     private companion object {
         const val PORT = "avibeStatusBarColor"
+        const val THEME = "theme:"
         val OBSERVE_PALETTE = """
             (() => {
               const port = window.$PORT;
               if (window.top !== window || !port) return;
               const root = document.documentElement;
               let previous = '';
+              let chosen = null;
               const report = () => {
+                // The choice itself, not what it looks like now: "system" has to go on following the phone.
+                let theme = '';
+                try { theme = localStorage.getItem('vibe-remote-theme') || ''; } catch {}
+                if (theme !== chosen) {
+                  chosen = theme;
+                  port.postMessage('$THEME' + theme);
+                }
                 const match = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(getComputedStyle(root).backgroundColor);
                 if (!match) return;
                 const rgb = match.slice(1).map(value => ('0' + Number(value).toString(16)).slice(-2)).join('');

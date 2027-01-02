@@ -118,7 +118,7 @@ internal class NativeBridge(
         emit("android.workbenchRouteReady", JSONObject().put("generation", ready.generation).put("direct", ready.direct))
     }
 
-    /** The view is destroyed next and takes its script and listener along; see [MobileOnboardingView.close]. */
+    /** The view is destroyed next and takes its script and listener along; see [MobileOnboardingView.destroy]. */
     fun close() {
         installed = false
         compatibilitySource = null

@@ -14,7 +14,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => k
 // skeleton rows while the feed's first answer is owed, the failure with a retry
 // when it failed, and "no conversations" only once the feed said so.
 
-const mount = (feedStatus: InboxFeedStatus, onRetry = vi.fn()) => {
+const mount = (feedStatus: InboxFeedStatus, onRetry = vi.fn(), todoCount?: number) => {
   render(
     <MemoryRouter>
       <Popover open>
@@ -25,6 +25,7 @@ const mount = (feedStatus: InboxFeedStatus, onRetry = vi.fn()) => {
           totalUnread={0}
           canMarkRead
           feedStatus={feedStatus}
+          todoCount={todoCount}
           onRetry={onRetry}
           onItemClick={() => {}}
           onMarkAllRead={() => {}}
@@ -62,5 +63,11 @@ describe('the Inbox peek before it has rows', () => {
     expect(screen.getByText('workbench.inbox.empty')).toBeTruthy();
     expect(screen.getByText('workbench.inbox.headerCount')).toBeTruthy();
     expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('goes on with the open to-dos in the same line when the icon shows them', () => {
+    mount('loaded', vi.fn(), 6);
+    expect(screen.getByText('workbench.inbox.headerCountTodos')).toBeTruthy();
+    expect(screen.queryByText('workbench.inbox.headerCount')).toBeNull();
   });
 });

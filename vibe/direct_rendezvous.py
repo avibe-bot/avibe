@@ -734,6 +734,14 @@ class _PeerHistory:
     closed: int | None = None
     yes: int | None = None
     forgotten_links: int = 0
+    # What this key, and no other, was last told: the generation a ready answer named, and
+    # when an answer last named one it had not been told before. A client that is told a new
+    # generation lets its link go and dials what it was told.
+    generation: str | None = None
+    told_new: int | None = None
+    # When its newest link opened, and the word that link had when it closed.
+    opened: int | None = None
+    closed_word: tuple[str, int] | None = None
 
 
 @dataclass
@@ -743,6 +751,7 @@ class _Link:
     asked_ms: int
     word: tuple[str, int] | None
     written: bool = False
+    told: str = "none"
 
 
 class _FirstWrites:
@@ -766,9 +775,11 @@ class _FirstWrites:
         key = (peer, ordinal)
         if phase == "close":
             history = self.peer(peer)
-            if self.links.pop(key, None) is None and history.forgotten_links:
+            closing = self.links.pop(key, None)
+            if closing is None and history.forgotten_links:
                 history.forgotten_links -= 1
             history.closed, history.yes = monotonic_ns(), None
+            history.closed_word = closing.word if closing is not None else None
         elif phase == "open" and key not in self.links:
             history = self.peer(peer)
             now = monotonic_ns()
@@ -785,9 +796,27 @@ class _FirstWrites:
                 # closed (it asks over the old link, lets it go and dials what it was told).
                 # Where the admission's kind is not known, the line calls the link neither.
                 kind = "asked" if client == "desktop" else "unknown"
-            asked_ms = -1 if offered is None else (now - offered) // 1_000_000
+            # What this key was told since its previous link opened, before this opening:
+            # a generation it had not been told before (`new`), only the one it knew (`same`),
+            # or nothing (`none`). Told a new one, the client let that link go and dialled the
+            # answer: this link was asked for, whichever of the answer and the close came first,
+            # and the stay's word, given while the old link stood, is this link's too. An answer
+            # that repeats what the key knew changes nothing: a return inside the answer's
+            # lifetime stays a link from memory.
+            # Nothing is dialled under an answer that has run out: an older one says nothing here.
+            told_since = max(history.opened if history.opened is not None else since,
+                             now - RENDEZVOUS_TTL_SECONDS * 1_000_000_000)
+            told = "none"
+            if offered is not None and offered >= told_since:
+                told = "new" if history.told_new is not None and history.told_new >= told_since else "same"
             word = ("yes", history.yes) if history.yes is not None else None
-            self.links[key] = _Link(now, kind, asked_ms, word)
+            if told == "new" and kind == "memory":
+                kind = "asked"
+                if word is None:
+                    word = history.closed_word
+            history.opened, history.closed_word = now, None
+            asked_ms = -1 if offered is None else (now - offered) // 1_000_000
+            self.links[key] = _Link(now, kind, asked_ms, word, told=told)
             if len(self.links) > 64:  # sidecar connection limit
                 (old_peer, _), _ = self.links.popitem(last=False)
                 self.peer(old_peer).forgotten_links += 1
@@ -798,9 +827,16 @@ class _FirstWrites:
             history.closed = history.yes = None
             history.forgotten_links = 0
 
-    def offered(self, peer: str, *, direct_ingress: bool) -> None:
+    def offered(self, peer: str, *, direct_ingress: bool, generation: str | None = None) -> None:
         now = monotonic_ns()
-        self.peer(peer).offered = now
+        history = self.peer(peer)
+        history.offered = now
+        if generation is not None and generation != history.generation:
+            # New to this key only where it is known what the key was told before: its first
+            # answer here (a fresh process, a history that was dropped) proves no change.
+            if history.generation is not None:
+                history.told_new = now
+            history.generation = generation
         if not direct_ingress:
             for (owner, _), link in self.links.items():
                 if owner == peer and link.word is None:
@@ -815,7 +851,7 @@ class _FirstWrites:
             if link.word is None:
                 link.word = ("yes", now)
 
-    def take(self, peer: str) -> tuple[str, int, int, str, int, str] | None:
+    def take(self, peer: str) -> tuple[str, int, int, str, int, str, str] | None:
         # The stream names a peer, not an ordinal. Consume all candidates
         # together so no later write can be mistaken for their first.
         links = [link for (owner, _), link in self.links.items() if owner == peer]
@@ -825,13 +861,13 @@ class _FirstWrites:
             link.written = True
         history = self.history.get(peer)
         if len(links) != 1 or (history and history.forgotten_links) or links[0].kind == "unknown":
-            return "unknown", -1, -1, "none", -1, "na"
+            return "unknown", -1, -1, "none", -1, "na", "none"
         link = links[0]
         now = monotonic_ns()
         word, at = link.word or ("none", None)
         word_ms = -1 if at is None else (now - at) // 1_000_000
         before = "na" if link.kind == "asked" else "yes" if at is None else "no"
-        return link.kind, (now - link.opened) // 1_000_000, link.asked_ms, word, word_ms, before
+        return link.kind, (now - link.opened) // 1_000_000, link.asked_ms, word, word_ms, before, link.told
 
 
 class DirectRendezvous:
@@ -966,7 +1002,8 @@ class DirectRendezvous:
             response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
             if response["status"] == "ready":
                 with suppress(Exception):  # Observations must not cost a ready answer.
-                    self._first_writes.offered(client_endpoint_id, direct_ingress=direct_ingress)
+                    self._first_writes.offered(
+                        client_endpoint_id, direct_ingress=direct_ingress, generation=response.get("generation"))
                 if self._name_lasting(client_endpoint_id, subject, session, session_kind, lasting):
                     response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
@@ -1244,7 +1281,7 @@ class DirectRendezvous:
             name = f" route={found} rendezvous={'yes' if found == RENDEZVOUS_ROUTE else 'no'}"
         logger.info(
             "direct first_write client=%s link=%s after_open_ms=%d asked_before_open_ms=%d "
-            "word=%s word_before_write_ms=%d before_yes=%s%s",
+            "word=%s word_before_write_ms=%d before_yes=%s told=%s%s",
             client if client in ("ios", "desktop") else "web", *sample, name,
         )
         return name

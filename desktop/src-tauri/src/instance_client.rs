@@ -3289,7 +3289,7 @@ async fn follow_ended_sign_in(
     // Only what this recovery itself left without its page is given one.
     // Whoever chose something else meanwhile is where they want to be.
     if matches!(failed, Some("signed_out" | "account_changed")) {
-        present(app, "account");
+        // This computer is in front, and the sign-in follows (`account_ended`).
     } else if missing
         && failed != Some("stale_generation")
         && client.coordinator.state().connection.committed.is_local()
@@ -4678,6 +4678,15 @@ impl ClientView for NativeView {
             return retired;
         }
         self.replace_local(owner, false).await
+    }
+    fn account_ended(&self, owner: u64) {
+        // A page of the App that was opened meanwhile is what they want to see.
+        let client = self.app.state::<Client>();
+        let pending = client.presentations.lock().expect("presentation intent").pending;
+        let chosen = pending.is_some_and(|intent| intent.owner >= owner);
+        if !chosen && !self.presentation.lock().expect("presentation").account {
+            present_owned(&self.app, "account", owner, false, None, None, None, None);
+        }
     }
     async fn signout_failed(&self, epoch: Epoch) -> Result<(), ClientError> {
         let _windows = self.windows.lock().await;

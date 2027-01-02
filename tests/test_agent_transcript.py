@@ -15,6 +15,8 @@ import re
 import sqlite3
 import threading
 
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.exc import OperationalError
@@ -425,7 +427,7 @@ async def test_hosted_render_epoch_is_response_metadata_not_canonical_message_co
     store = AdapterTranscriptStore(
         SQLiteTranscriptStore(engine),
         engine,
-        environment=lambda _: {},
+        environment=AsyncMock(return_value={}),
         on_response=lambda *_: None,
         response_metadata=agent._response_metadata,
     )
@@ -518,7 +520,7 @@ async def test_legacy_binding_records_actual_wire_before_later_refusals(engine, 
 
     agent = object.__new__(VibeyAgent)
     agent._run_for = lambda *_: None
-    store = AdapterTranscriptStore(raw_store, engine, environment=lambda _: {}, on_response=lambda *_: None,
+    store = AdapterTranscriptStore(raw_store, engine, environment=AsyncMock(return_value={}), on_response=lambda *_: None,
                                    response_metadata=agent._response_metadata)
     await store.append_response(sid, events[-1].message, final=True)
     restored = list(await store.load(sid))

@@ -41,6 +41,10 @@ _PRUNING_SUFFIX = ".pruning"
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _COPY_FILES = tuple(
     name + suffix for name in ("vibe.sqlite.tmp", "vibe.sqlite") for suffix in (*_SQLITE_SIDECARS, "")
+) + (
+    ".vibe.sqlite.tmp.partial-wal",
+    ".vibe.sqlite.tmp.partial-shm",
+    ".vibe.sqlite.tmp.partial",
 )
 
 #: The database taken out of service by a restore. Automatic backup cleanup
@@ -878,8 +882,14 @@ def _backup_binding(path: Path, binding: RegistryBinding | None) -> RegistryBind
     return binding
 
 
-def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False,
-                               binding: RegistryBinding | None = None) -> bool:
+def _try_clone_sqlite_snapshot(
+    source_path: Path,
+    destination_path: Path,
+    *,
+    strict: bool = False,
+    allow_linux_einval_fallback: bool = False,
+    binding: RegistryBinding | None = None,
+) -> bool:
     """Checkpoint and clone while SQLite itself excludes every other writer.
 
     The caller holds MigrationFileLock, but ordinary SQL writers do not. Keep
@@ -891,6 +901,7 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return False
     binding = _backup_binding(source_path, binding)
+    in_clone_ioctl = False
     try:
         source_db = (binding.open_writer(sqlite3.connect, timeout=0) if binding is not None else
                      sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0))
@@ -903,13 +914,22 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
                 return False
             if binding is not None:
                 binding.check()
+            in_clone_ioctl = True
             _clone_file(source_path, destination_path)
+            in_clone_ioctl = False
         return True
     except (OSError, sqlite3.Error, AttributeError, subprocess.SubprocessError) as exc:
         destination_path.unlink(missing_ok=True)
         if strict:
+            unsupported_errnos = {errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.ENOTTY}
+            # Linux Btrfs FICLONE returns EINVAL for incompatible file flags (e.g. a
+            # NOCOW/NODATASUM database cloned into a normal checksummed backup dir).
+            # Allow falling back to a capacity-checked online copy for required backups
+            # without broadening epoch-3 backup omission.
+            if allow_linux_einval_fallback and in_clone_ioctl and sys.platform.startswith("linux"):
+                unsupported_errnos.add(errno.EINVAL)
             unsupported = isinstance(exc, AttributeError) or (
-                isinstance(exc, OSError) and exc.errno in {errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.ENOTTY}
+                isinstance(exc, OSError) and exc.errno in unsupported_errnos
             )
             busy = isinstance(exc, sqlite3.Error) and (
                 getattr(exc, "sqlite_errorcode", 0) & 0xff in {5, 6}  # SQLITE_BUSY / SQLITE_LOCKED
@@ -919,6 +939,26 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
                 raise
         logger.debug("SQLite snapshot clone unavailable; using online backup: %s", exc)
         return False
+
+
+def _clone_beside_open_connections(source_path: Path, destination_path: Path) -> bool:
+    """The day's-copy way: another process may keep the database open, only writers wait."""
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
+    from storage.daily_backup import DailyBackupError, clone_live_database
+
+    staged = destination_path.with_name(f".{destination_path.name}.partial")
+    try:
+        clone_live_database(source_path, destination_path)
+    except (DailyBackupError, OSError, AttributeError, subprocess.SubprocessError) as exc:
+        for leftover in (destination_path, staged, Path(f"{staged}-wal"), Path(f"{staged}-shm")):
+            leftover.unlink(missing_ok=True)
+        logger.warning(
+            "SQLite snapshot clone beside open connections unavailable (falling back to full-copy reserve): %s",
+            exc,
+        )
+        return False
+    return True
 
 
 class BackupCopySpaceUnavailableError(RuntimeError):
@@ -941,13 +981,19 @@ def create_sqlite_migration_backup(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    fallback_migration_space: bool = False,
     binding: RegistryBinding | None = None,
 ) -> Path:
     binding = _backup_binding(db_path, binding)
     source = binding.path if binding is not None else db_path
     with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None):
         return _create_sqlite_migration_backup_locked(
-            source, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first,
+            source,
+            backups_dir=backups_dir,
+            to_revisions=to_revisions,
+            now=now,
+            clone_first=clone_first,
+            fallback_migration_space=fallback_migration_space,
             binding=binding,
         )
 
@@ -959,6 +1005,7 @@ def _create_sqlite_migration_backup_locked(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    fallback_migration_space: bool = False,
     binding: RegistryBinding | None = None,
 ) -> Path:
     """Hold a rollback point for the database as it stands, in a bounded window.
@@ -1027,15 +1074,27 @@ def _create_sqlite_migration_backup_locked(
 
     try:
         copy_started = time.monotonic()
-        options = {'strict': True} if clone_first else {}
+        options: dict[str, object] = (
+            {"strict": True, "allow_linux_einval_fallback": fallback_migration_space}
+            if clone_first
+            else {}
+        )
         if binding is not None:
-            options['binding'] = binding
+            options["binding"] = binding
         cloned = _try_clone_sqlite_snapshot(source_path, temp_db, **options)
         if binding is not None:
             binding.check()
+        if clone_first and not cloned and fallback_migration_space:
+            cloned = _clone_beside_open_connections(source_path, temp_db)
+            if binding is not None:
+                binding.check()
         if clone_first and not cloned:
             try:
-                plan_space(source_path, backups_dir=target_root).require()
+                plan_space(
+                    source_path,
+                    backups_dir=target_root,
+                    migration=fallback_migration_space,
+                ).require()
             except InsufficientMigrationSpaceError as exc:
                 raise BackupCopySpaceUnavailableError(exc.plan) from exc
         with closing(sqlite3.connect(temp_db)) as destination:
