@@ -1,8 +1,8 @@
 """Installed Windows service acceptance, only on an isolated hosted Windows runner.
 
-The launcher runs from the checkout; every Avibe operation, including command
-supervision, runs from the wheel via -I outside the checkout. A synthetic Go
-backend replaces only the provider. The service never sees a delivery command.
+The launcher runs from the checkout; Avibe runs from a wheel outside the
+checkout. A synthetic Go backend replaces only the provider. A separate home
+and released wheel observe the local-only command with the same piped input.
 """
 from __future__ import annotations
 
@@ -73,7 +73,43 @@ async def _jobs(count: int) -> None:
     await asyncio.gather(*(one() for _ in range(count)))
 
 
+def _released_pair() -> None:
+    from importlib.metadata import version
+    from vibe import api
+
+    # Use the published wheel's installer, table and staged executable unmodified.
+    assert version("avibe-os") == "3.3.0" and Path(api.__file__).resolve().is_relative_to(Path(sys.prefix))
+    assert api.AVAULT_VERSION == "0.1.22" and api.ensure_avault_installed()["ok"]
+    launch = api._prepare_verified_avault_launch()
+    assert launch.target == "windows-x64" and launch.version == "0.1.22"
+    assert Path(launch.resolved_source_path).resolve().is_relative_to(Path.home())
+
+
+def _piped_input(service, *, released: bool) -> None:
+    # The target reports only the document length and equality, never any bytes
+    # of input or of the injected field. No shell or intermediate consumer.
+    document = bytes.fromhex("000a0d0a1a7f80feff")
+    target = ("import os,sys; assert os.environ.pop('LOGIN',None); data=sys.stdin.buffer.read(); "
+              "print('input',len(data),int(data==bytes.fromhex('000a0d0a1a7f80feff')))")
+    name = "OWN_TEST" if released else "EXAMPLE_LOGIN"
+    command = [sys.executable, "-IB", "-m", "vibe", "vault", "run", "--env", f"LOGIN={name}",
+               "--reason", "Check whether the command receives its input.", "--", sys.executable, "-IBS", "-c", target]
+    result = subprocess.run(command, input=document, capture_output=True, cwd=service.home,
+                            env=service.env, timeout=90)
+    assert result.returncode == 0, "piped command failed"
+    head, count, equal = result.stdout.strip().split()
+    assert head == b"input" and count.isdigit() and equal in {b"0", b"1"}
+    if released:
+        print("Released Avibe 3.3.0 / avault 0.1.22, local-only, field present, exit 0:",
+              len(document), "sent,", int(count), "received, exact match:", equal == b"1", flush=True)
+    else:
+        assert int(count) == len(document) and equal == b"1"
+        print("Source run: binary command input matched, field present, exit 0.")
+
+
 def _installed(action: str) -> None:
+    if action == "released":
+        return _released_pair()
     from core import avault_verification as av
     from vibe import api, internal_client, vault_sources as sources, windows_source as wire
     from vibe.authorization import instance_owner_context
@@ -111,10 +147,11 @@ def _helpers(image: Path) -> set[psutil.Process]:
     return {p for p in psutil.process_iter(["exe"]) if p.info["exe"] and Path(p.info["exe"]) == image}
 
 
-def _exercise(root: Path) -> None:
+def _exercise(root: Path, *, released: bool) -> None:
     from tests.e2e.test_model_hub_service_acceptance import _Service, _free_port
 
-    assert root == (Path(os.environ["RUNNER_TEMP"]) / "source-test").resolve()
+    directory_name = "local-input-test" if released else "source-test"
+    assert root == (Path(os.environ["RUNNER_TEMP"]) / directory_name).resolve()
     assert Path(sys.prefix).resolve() == root / "venv"
     # Windows verifies the ACLs of every staging ancestor. Use the disposable
     # runner account's own profile, not a shared workspace on another drive.
@@ -134,12 +171,20 @@ def _exercise(root: Path) -> None:
             return result.stdout.strip()
 
         service.seed_config()
-        step("admit")
-        image = Path(step("image"))
-        assert image.is_relative_to(home) and not _helpers(image)
+        if released:
+            step("released")
+        else:
+            step("admit")
+            image = Path(step("image"))
+            assert image.is_relative_to(home) and not _helpers(image)
         try:
             assert not service.vibe("start", "--no-open-browser", check=False).returncode
             service.wait_ready()
+            if released:
+                assert not service.vibe("vault", "generate", "OWN_TEST", check=False).returncode
+                _piped_input(service, released=True)
+                assert not service.vibe("stop", check=False).returncode
+                return
             lock = json.loads((service.avibe_home / "runtime" / "service.lock").read_bytes())
             pid = int(lock["pid"])
             assert service._runs_here(pid)
@@ -153,13 +198,18 @@ def _exercise(root: Path) -> None:
             before = int(step("spent"))
             step("race")
             winner, = _helpers(image)
-            # The offline peer costs two requests for an open, two per read.
-            assert int(step("spent")) - before == 6
+            # The previous helper's active-ID list was lost on reset, not just
+            # its session. One open (2), one fresh list (1), two reads (2 each).
+            cold = int(step("spent")) - before
+            assert cold == 7, cold
             for _ in range(10):
                 step("job")
                 assert _helpers(image) == {winner}
-            assert int(step("spent")) - before == 26
-            print("Two cold jobs: one open. Ten further jobs: same process, twenty requests.")
+            warm = int(step("spent")) - before - cold
+            assert warm == 20, warm
+            print("Two cold jobs: one open and one list, seven requests. Ten further jobs: same process, twenty requests.")
+            _piped_input(service, released=False)
+            assert _helpers(image) == {winner} and int(step("spent")) - before == 29
             step("activate")
             assert not winner.is_running() and not _helpers(image)
             step("job")
@@ -186,6 +236,6 @@ if __name__ == "__main__":
     if sys.flags.isolated:
         _installed(sys.argv[1])
     elif os.environ.get("GITHUB_ACTIONS") == "true":
-        _exercise(Path(sys.argv[1]).resolve())
+        _exercise(Path(sys.argv[1]).resolve(), released=sys.argv[2:] == ["released"])
     else:
         raise SystemExit("requires a disposable hosted runner")

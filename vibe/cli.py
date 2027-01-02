@@ -8934,8 +8934,8 @@ def cmd_vault_run(args):
                 from vibe import vault_sources
                 if os.name == "nt" and vault_sources.has_sources(secrets):
                     # Windows has no resident agent or Unix FIFOs. The one-shot
-                    # client runs the original argv in this job, with a private
-                    # result pipe and the command's normal stdout and stderr.
+                    # client runs the original argv in this job, preserving
+                    # all three streams and using separate pipes for control.
                     if grant is not None or any(s.get("tier") == "protected" for s in secrets):
                         raise vault_service.SourceError("wrong_kind", operation="deliver.run")
                     _validate_protected_agent_env_names((s["env"] for s in secrets), help_command=help_command)

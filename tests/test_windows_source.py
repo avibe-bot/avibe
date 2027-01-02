@@ -30,6 +30,45 @@ def test_windows_refusal_renders_its_own_catalog_entry(code):
             assert str(refusal) == expected
 
 
+def test_windows_run_spawn_refusal_closes_both_pipes_without_retry(monkeypatch):
+    # The installed test exercises normal delivery. A refusal during CreateProcess
+    # must neither leak an inheritable endpoint nor retry on the old stdin wire.
+    import sys
+    from types import SimpleNamespace
+
+    from storage.vault_service import SourceError
+    from vibe import api, windows_source as wire
+
+    endpoints = []
+    make_pipe = wire.pipe
+
+    def observed_pipe():
+        pair = make_pipe()
+        endpoints.extend(pair)
+        return pair
+
+    refused = Mock(side_effect=OSError())
+    handles = Mock()
+    monkeypatch.setattr(wire, "pipe", observed_pipe)
+    monkeypatch.setattr(api, "_avault_subprocess_env", lambda *a, **kw: {})
+    monkeypatch.setattr(wire.subprocess, "STARTUPINFO", SimpleNamespace, raising=False)
+    monkeypatch.setattr(wire.subprocess, "Popen", refused)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(os, "set_handle_inheritable", handles, raising=False)
+    launch = SimpleNamespace(exec_path="avault.exe", resolved_source_path="avault.exe")
+    with pytest.raises(SourceError):
+        wire.exchange(SimpleNamespace(launch=launch), {"type": "deliver.run"})
+    refused.assert_called_once()
+    args, options = refused.call_args
+    assert args[0] == ["avault.exe", "source", "exchange", "--run-stdio"]
+    assert [options[k] for k in ("stdin", "stdout", "stderr")] == [0, 1, 2]
+    inherited = options["startupinfo"].lpAttributeList["handle_list"]
+    assert len(set(inherited)) == 2 and options["close_fds"]
+    assert options["env"] == {"AVAULT_SOURCE_REQUEST": str(inherited[0]), "AVAULT_SOURCE_RESULT": str(inherited[1])}
+    assert [call.args for call in handles.call_args_list] == [(h, True) for h in inherited]
+    assert len(endpoints) == 4 and all(f.closed for f in endpoints)
+
+
 @pytest.mark.parametrize("identity", ["different", "unreadable", "gone", "expected"])
 def test_observe_only_the_reported_image_through_the_open_handle(monkeypatch, tmp_path, identity):
     # A launcher relinquishes its process handle before returning the PID.

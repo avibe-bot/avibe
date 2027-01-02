@@ -32,8 +32,11 @@ leaves the existing source intact. Ordinary local secret custody is unchanged.
   end sessions on disconnect, replacement, shutdown, reset or generation change.
   Never replace a busy executable in place.
 - Commands perform their own authorized run, fetch or TOTP exchange. Never relay
-  a command, its output or a field through the service. Keep child streams apart
-  from control results. Reject any source-to-file plan before dispatch.
+  a command, its output or a field through the service. For a Windows source run
+  use `source exchange --run-stdio` with the private request reader and result
+  writer from avault Appendix C. Preserve the caller's stdin, stdout and stderr
+  for the command. Never retry the old form on refusal: piped input can itself
+  be valid control JSON. Reject any source-to-file plan before dispatch.
 - Count every start and use frame once, including errors and single-use sessions.
   Only pre-admission busy is retriable. A successful short TOTP read returns a
   boundary, not a code; wait cancellably outside the service and reconnect once

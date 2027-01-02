@@ -1720,7 +1720,7 @@ def build_avault_subprocess_env(
         upper = key.upper()
         if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_")):
             continue
-        if is_windows and upper in {"AVAULT_OP_LIFETIME", "AVAULT_SOURCE_RESULT"}:
+        if is_windows and upper in {"AVAULT_OP_LIFETIME", "AVAULT_SOURCE_REQUEST", "AVAULT_SOURCE_RESULT"}:
             # Only the source launcher may supply a control handle it just created.
             continue
         if upper in {"AVAULT_HOME", "HOME"} and _store_env_needs_anchoring(value, is_windows=is_windows):

@@ -59,30 +59,37 @@ def pipe() -> tuple[BinaryIO, BinaryIO]:
     return os.fdopen(read, "rb", buffering=0), os.fdopen(write, "wb", buffering=0)
 
 
-def _spawn(pair: Pair, *, run: bool, inherited: BinaryIO | None) -> subprocess.Popen:
+def _spawn(pair: Pair, *, run: bool, inherited: dict[str, BinaryIO]) -> subprocess.Popen:
     import msvcrt
     from vibe import api
 
     launch = pair.launch
     env = api._avault_subprocess_env(launch.exec_path, deliver_run=run, path_anchor=launch.resolved_source_path)
     startup = subprocess.STARTUPINFO()
-    if inherited is not None:
-        handle = msvcrt.get_osfhandle(inherited.fileno())
-        startup.lpAttributeList = {"handle_list": [handle]}
-        env["AVAULT_SOURCE_RESULT" if run else "AVAULT_OP_LIFETIME"] = str(handle)
-        os.set_handle_inheritable(handle, True)
+    args = [launch.exec_path, "source", "exchange"]
+    if run:
+        # Older clients reject this argument before reading a command's stdin.
+        args.append("--run-stdio")
     try:
-        # A command stays in its caller's job with ordinary output streams. The
-        # launcher can pass only its own lifetime reader, never the service writer.
+        handles = []
+        for name, stream in inherited.items():
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            handles.append(handle)
+            env[name] = str(handle)
+            os.set_handle_inheritable(handle, True)
+        if handles:
+            startup.lpAttributeList = {"handle_list": handles}
+        # Specify the three descriptors explicitly: with all three set to None,
+        # Popen would not add the caller's redirected streams to the handle list.
         return subprocess.Popen(
-            [launch.exec_path, "source", "exchange"], env=env, close_fds=True, startupinfo=startup,
-            stdin=subprocess.PIPE, stdout=None if run else subprocess.PIPE,
-            stderr=None if run else subprocess.DEVNULL, cwd=None if run else launch.exec_dir,
+            args, env=env, close_fds=True, startupinfo=startup,
+            stdin=0 if run else subprocess.PIPE, stdout=1 if run else subprocess.PIPE,
+            stderr=2 if run else subprocess.DEVNULL, cwd=None if run else launch.exec_dir,
             **({} if run else isolated_subprocess_kwargs(console=False)),
         )
     finally:
-        if inherited is not None:
-            inherited.close()
+        for stream in inherited.values():
+            stream.close()
 
 
 def exchange(pair: Pair, payload: dict, *, lifetime: BinaryIO | None = None, once: dict[str, str] | None = None) -> dict:
@@ -99,17 +106,20 @@ def exchange(pair: Pair, payload: dict, *, lifetime: BinaryIO | None = None, onc
         raise SourceError("too_large")
     try:
         with ExitStack() as stack:
-            inherited = lifetime
+            inherited = {"AVAULT_OP_LIFETIME": lifetime} if lifetime is not None else {}
             if run:
+                request, send = pipe()
+                stack.enter_context(request)
+                stack.enter_context(send)
                 reader, writer = pipe()
-                stack.callback(reader.close)
-                stack.callback(writer.close)
-                inherited = writer
+                stack.enter_context(reader)
+                stack.enter_context(writer)
+                inherited = {"AVAULT_SOURCE_REQUEST": request, "AVAULT_SOURCE_RESULT": writer}
             process = _spawn(pair, run=run, inherited=inherited)
             try:
                 if run:
-                    # Do not mix a child process's arbitrary stdout with control JSON.
-                    # Drain during communicate: the result may exceed pipe capacity.
+                    # Read concurrently even during the request write. Neither
+                    # pipe is a command stream; either frame may exceed a buffer.
                     result = bytearray()
 
                     def drain() -> None:
@@ -126,12 +136,16 @@ def exchange(pair: Pair, payload: dict, *, lifetime: BinaryIO | None = None, onc
 
                     worker = threading.Thread(target=drain, daemon=True)
                     worker.start()
-                out, _ = process.communicate(data, timeout=None if run else 180)
-                if run:
+                    with send:
+                        if send.write(data) != len(data):
+                            raise SourceError("failed")
+                    process.wait()
                     worker.join(5)
                     if worker.is_alive():
                         raise SourceError("failed")
                     out = result
+                else:
+                    out, _ = process.communicate(data, timeout=180)
             finally:
                 if process.poll() is None:
                     process.kill()
