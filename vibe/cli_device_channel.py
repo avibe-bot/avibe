@@ -747,7 +747,7 @@ ERROR_NEXT = {
     ),
     "health_refresh_self_only": (
         "Nothing was sent: an iPhone is asked for newer data only for its own person. Read without --refresh for "
-        "what is stored; for {name}, {last_contact}."
+        "what is stored; queried_at there says how old it is. {last_contact}."
     ),
     "health_read_forbidden": (
         "This account may only view here, so it cannot read Health. Tell the user; do not retry or try another way."
@@ -1020,7 +1020,7 @@ def error_payload(code: str, next_text: str, **facts) -> dict:
 class _Fields(dict):
     #: Words for a fact the service left out; any other missing name shows as <name>, which tests reject.
     DEFAULTS = {"caller": "This Session", "id": "ID", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`",
-                "name": "that person", "last_contact": "when it last came is not known"}
+                "name": "that person", "last_contact": "When their iPhone last reached Avibe is not known"}
 
     def __missing__(self, key):
         return self.DEFAULTS.get(key, f"<{key}>")
@@ -1285,7 +1285,7 @@ def execute(args, write: Callable[[dict], None]) -> int:
         lookup_fields = _device_channel_not_ready_fields(details) if code == "device_channel_not_ready" else details
         person = details.get("person")
         if isinstance(person, dict):
-            lookup_fields = {**lookup_fields, "name": person.get("name"), "last_contact": _last_contact(person)}
+            lookup_fields = {**lookup_fields, "last_contact": _last_contact(person)}
         write(error_payload(
             code,
             next_for_error(capability, code, lookup_fields),
@@ -1377,6 +1377,10 @@ OTHER_PERSON_NEXT = {
     ),
 }
 
+NOBODY_CONNECTED_NEXT = (
+    "Nobody has connected Health here. Each person connects their own; for the user: `vibe device health connect`."
+)
+
 #: A phone that syncs sends something every day it is used.
 QUIET_AFTER_HOURS = 48
 
@@ -1392,7 +1396,10 @@ def _contact(person: dict):
 
 
 def _last_contact(person: dict) -> str:
-    return f"it last came {person['last_contact_at']}" if _contact(person) else "nothing has come yet"
+    """The phone's last contact. How old the stored values are is another fact, and `read` says it."""
+
+    whose = f"{person.get('name') or _Fields.DEFAULTS['name']}'s iPhone"
+    return f"{whose} last reached Avibe at {person['last_contact_at']}" if _contact(person) else f"{whose} has not reached Avibe yet"
 
 
 def present_people(body: dict) -> dict:
@@ -1409,7 +1416,7 @@ def present_people(body: dict) -> dict:
             "Nothing has come from this iPhone for a while. Opening the Avibe App on it once lets it catch up."
         )} if quiet else person)
     shown = {**body, "people": people}
-    return shown if people else {**shown, "next": next_for_error(HEALTH, "not_connected", {})}
+    return shown if people else {**shown, "next": NOBODY_CONNECTED_NEXT}
 
 
 def present_health(body: dict) -> dict:

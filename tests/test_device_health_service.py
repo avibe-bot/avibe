@@ -559,7 +559,9 @@ def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(start
         assert endorse() and proof._slot()['health'] is None
         diagnostic = {'code':'health_approved_waiting_for_phone'}
         asked, grants = issuer_calls(monkeypatch), grant_rows()
-        assert devices.health_status(ctx) == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
+        waiting = devices.health_status(ctx)
+        assert waiting.pop('person')['self']
+        assert waiting == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
         feature = listed()
         assert feature['diagnostic'] == diagnostic and 'data' not in feature and 'syncedAt' not in feature
         assert private_state() == before and not asked and grant_rows() == grants
@@ -858,6 +860,13 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
     phone = add('owner','owner-observation').enroll()
     connect(phone,invocation(),['steps'])
     devices.health_read(invocation(), ['steps'])  # real former-owner read audit
+    if case == 'confirmed-transfer':
+        from storage import device_health_partition as partition
+        import json
+        member = add('member', 'other-observation').enroll()
+        member.upload(member.setup(['steps'])[2], 1, ['steps'])
+        with devices._preflight_read() as reg:
+            old, = [json.loads(raw) for key, raw in sources.publications(reg) if key.startswith(sources.MEMBER_PREFIX)]
     before = values(store)
     baseline = {p.name: p.read_bytes() for p in store.source.baseline.iterdir() if p.is_file()}
     assert before and baseline
@@ -913,6 +922,18 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
         if case in ('confirmed-transfer', 'fresh-at-commit'):
             assert values(store) == [] and not store.active_device()
             assert audits() == [('health.revoke', 'owner-transfer')]
+            if case == 'confirmed-transfer':
+                # A predecessor could leave its registry publication after
+                # this same purge removed every proposal. It cannot veto the
+                # new owner's first partition or revive the former phone.
+                with retire.writer() as reg:
+                    assert not list(sources.publications(reg))
+                    reg.exec_driver_sql('DELETE FROM state_meta WHERE key=?', (partition.PARTITION,))
+                    sources._set(reg, sources.grant_owner(sources.published_grant(old)), old, 1)
+                partition.recover(invocation().open_source)
+                with devices._preflight_read() as reg:
+                    assert not partition.needed(reg, retire._queue_id(reg))
+                    assert not any(k.startswith(sources.MEMBER_PREFIX) for k, _ in sources.publications(reg))
         else:
             assert values(store) == before and audits() == old_audits
             assert store.active_device()
