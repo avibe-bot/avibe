@@ -49,6 +49,60 @@ def test_configure_service_gc_raises_default_threshold_and_preserves_warm_freeze
     subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=20)
 
 
+def test_service_paces_only_its_own_full_sweeps_after_freeze() -> None:
+    """A disposable controller goes through startup, warm-up, freeze and live rollback."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    code = f"import sys; sys.path.insert(0, {repo_root!r})\n" + """
+import gc
+import weakref
+import main
+from core.loop_watchdog import EventLoopWatchdog, WARM_FREEZE_AFTER_SECONDS
+from core.warm_gc_baseline import observe_service_startup
+
+observe_service_startup()
+case = sys.argv[1]
+if case == 'foreign':
+    gc.set_threshold(10_000, 10, 10)
+changed = main.configure_service_gc()
+cold = gc.get_threshold()
+if case == 'foreign':
+    assert not changed
+elif not changed or cold[2] == 0:
+    sys.exit(0)  # no classic service-owned threshold on this interpreter
+if case == 'override':
+    gc.set_threshold(10_000, 10, 19)
+    cold = gc.get_threshold()
+clock = [0.0]
+w = EventLoopWatchdog(None, monotonic=lambda: clock[0])
+assert w.arm_warm_freeze() == 'armed'
+clock[0] = WARM_FREEZE_AFTER_SECONDS
+gc.callbacks.append(w._gc_callback)
+try:
+    gc.collect(2)
+finally:
+    gc.callbacks.remove(w._gc_callback)
+assert gc.get_threshold() == cold
+w._answer()
+assert w.arm_warm_freeze() == 'frozen'
+assert gc.get_threshold() == ((10_000, 10, 32) if case in ('owned', 'later') else cold)
+class Node:
+    pass
+node = Node()
+node.link = node
+ref = weakref.ref(node)
+gc.collect(1)
+del node
+gc.collect(2)
+assert ref() is None
+if case == 'later':
+    gc.set_threshold(10_000, 10, 27)
+assert w.rollback_warm_freeze() == 'retired'
+assert gc.get_threshold() == ((10_000, 10, 27) if case == 'later' else cold)
+"""
+    for case in ("owned", "foreign", "override", "later"):
+        subprocess.run([sys.executable, "-I", "-c", code, case], check=True, timeout=20)
+
+
 @pytest.mark.parametrize(
     ("stock_default", "expected_target"),
     [
@@ -65,6 +119,7 @@ def test_configure_service_gc_tunes_stock_cpython_defaults_and_is_idempotent(
     """CPython 3.10-3.15+ stock defaults (including incremental-GC gen2=0) are tuned once and preserved."""
     import sysconfig
 
+    monkeypatch.setattr("core.warm_gc_baseline._owns_classic_threshold", False)
     current = stock_default
     calls: list[tuple[int, int, int]] = []
 
@@ -92,6 +147,7 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threade
     """Already-customized thresholds, disabled GC, free-threaded builds, and non-CPython are never overridden."""
     import sysconfig
 
+    monkeypatch.setattr("core.warm_gc_baseline._owns_classic_threshold", False)
     calls: list[tuple[int, int, int]] = []
     monkeypatch.setattr(service_main.gc, "set_threshold", lambda *args: calls.append(args))
     monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)

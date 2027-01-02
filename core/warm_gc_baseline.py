@@ -1,4 +1,4 @@
-"""Service-start evidence for the watchdog's one-shot warm GC freeze."""
+"""Service-owned GC settings before and after the watchdog's one-shot freeze."""
 
 import gc
 import sys
@@ -6,6 +6,33 @@ import sys
 
 # An embedded controller with no observation keeps the empty-generation guard.
 _startup_count: int | None = None
+
+# In a busy warmed service, 83 of 91 full-sweep intervals spanned exactly
+# 11 middle-generation collections. Space those scans by 33 instead, without
+# delaying either younger generation or the full sweep that triggers freeze.
+SERVICE_GC_THRESHOLD = (10_000, 10, 10)
+_WARM_THRESHOLD = (10_000, 10, 32)
+_owns_classic_threshold = False
+
+
+def set_service_threshold(target: tuple[int, int, int]) -> None:
+    """Called only when the service replaces a stock interpreter policy."""
+    global _owns_classic_threshold
+    gc.set_threshold(*target)
+    _owns_classic_threshold = target == SERVICE_GC_THRESHOLD
+
+
+def pace_warm_collections() -> bool:
+    if not _owns_classic_threshold or not gc.isenabled() or gc.get_threshold() != SERVICE_GC_THRESHOLD:
+        return False
+    gc.set_threshold(*_WARM_THRESHOLD)
+    return True
+
+
+def restore_service_threshold() -> None:
+    # Don't undo a subsequent change by another component.
+    if gc.get_threshold() == _WARM_THRESHOLD:
+        gc.set_threshold(*SERVICE_GC_THRESHOLD)
 
 
 def observe_service_startup() -> None:
