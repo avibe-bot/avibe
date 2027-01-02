@@ -2278,8 +2278,8 @@ def test_a_press_that_finds_the_account_signed_out_ends_at_the_sign_in(account_n
     if pressed == "refused_factor":
         # Nothing ended: the page stays, with what was typed in it.
         f["js"]("window.stayed=true;return true;")
-        f["policy"]["account_ended"] = True
-        assert password(f)["error"]["code"] == "signed_out"
+        f["policy"]["grant"] = "invalid"
+        assert password(f)["error"]["code"] == "invalid_credentials"
         time.sleep(2)
         assert f["js"]("return window.stayed===true;", reads=True)
         return

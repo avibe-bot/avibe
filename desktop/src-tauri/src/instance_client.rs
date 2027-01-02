@@ -2145,16 +2145,6 @@ pub async fn desktop_client_request(
         let queue = client.presentations.lock().expect("presentation intent");
         (queue.window, queue.document) != document
     } {
-        // The account ended at avibe.bot, and the page that asked went with it
-        // (`signed_out`): whoever pressed something there is told by the sign-in.
-        // A first factor that was refused ends nothing and keeps its page.
-        let state = coordinator.state();
-        if account_ended(reply.error.as_ref())
-            && state.account.status == AccountStatus::SignedOut
-            && state.connection.committed.is_local()
-        {
-            present(&app, "account");
-        }
         return Err("untrusted_desktop_caller".into());
     }
     if get_state && reply.ok && trusted_page(&client, &window) && window.url().ok().as_ref() == Some(&receiver) {
@@ -2164,11 +2154,6 @@ pub async fn desktop_client_request(
         }
     }
     Ok(reply)
-}
-
-/// Only avibe.bot answers so (`said_by_instance`).
-fn account_ended(error: Option<&ClientError>) -> bool {
-    error.is_some_and(|error| matches!(error.code.as_str(), "signed_out" | "account_changed"))
 }
 
 /// Only the current main document can request enumerated presentation. This is
@@ -3299,14 +3284,14 @@ async fn follow_ended_sign_in(
     }
     client.view.list_missing.store(false, Ordering::SeqCst);
     let result = client.coordinator.open_again(view).await;
-    let failed = result.as_ref().err();
+    let failed = result.as_ref().err().map(|error| error.code.as_str());
     let missing = client.view.list_missing.swap(false, Ordering::SeqCst);
     // Only what this recovery itself left without its page is given one.
     // Whoever chose something else meanwhile is where they want to be.
-    if account_ended(failed) {
-        present(app, "account");
+    if matches!(failed, Some("signed_out" | "account_changed")) {
+        // This computer is in front, and the sign-in follows (`account_ended`).
     } else if missing
-        && failed.is_none_or(|error| error.code != "stale_generation")
+        && failed != Some("stale_generation")
         && client.coordinator.state().connection.committed.is_local()
     {
         present(app, "instances");
@@ -4693,6 +4678,15 @@ impl ClientView for NativeView {
             return retired;
         }
         self.replace_local(owner, false).await
+    }
+    fn account_ended(&self, owner: u64) {
+        // A page of the App that was opened meanwhile is what they want to see.
+        let client = self.app.state::<Client>();
+        let pending = client.presentations.lock().expect("presentation intent").pending;
+        let chosen = pending.is_some_and(|intent| intent.owner >= owner);
+        if !chosen && !self.presentation.lock().expect("presentation").account {
+            present_owned(&self.app, "account", owner, false, None, None, None, None);
+        }
     }
     async fn signout_failed(&self, epoch: Epoch) -> Result<(), ClientError> {
         let _windows = self.windows.lock().await;
