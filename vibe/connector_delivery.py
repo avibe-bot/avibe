@@ -143,7 +143,7 @@ def carrying(active: dict) -> bool:
 async def observe(scope) -> None:
     """One-way traffic preserves service. It can never grant a permanent receipt."""
     global _inspecting
-    if policy.platform != 'darwin' or policy.delivery_known():
+    if not policy.ENABLED or policy.platform != 'darwin' or policy.delivery_known():
         return
     from vibe import local_origin
 
@@ -229,7 +229,7 @@ class PublicProbe:
         self.registered = registered
         current = self.trial
         receipt = active.get('network_policy')
-        eligible = (url and isinstance(receipt, dict) and (
+        eligible = (policy.ENABLED and url and isinstance(receipt, dict) and (
             (receipt.get('state') == 'applied' and (receipt.get('recheck') or policy.needs_delivery(active)))
             or connector_recovery.rescued(active)
             or (receipt.get('state') == 'unprotected' and receipt.get('comparing') and receipt.get('reason') == 'delivery')))

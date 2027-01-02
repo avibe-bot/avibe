@@ -62,6 +62,13 @@ binary.
 
 ## Managed macOS launch
 
+`connector_policy.ENABLED` is one build-wide decision for all managed macOS
+launches. With it off, restore replaces a policy-aware generation and its
+spares using the ordinary launch path. It does not offer local reconnect or
+run delivery comparisons. Switching back retries protection on restore;
+ordinary launches never erase or earn protected history. Inspect the actual
+serving slots after each change, not just the build or requested settings.
+
 The managed connector receives its token, transport, IP family, optional source
 address and Avibe process-home stamp, not the parent environment or `HOME`.
 Do not rely on inherited `TUNNEL_REGION` or a per-user
@@ -104,7 +111,7 @@ A visitor's request on this launch's actual socket preserves the line even
 if this computer cannot reach its own public address. It does not establish
 that the visitor received a reply. If neither observation is possible, a
 registered but inaccessible line may remain so: first restore access to
-the public name from this computer. There is no switch to disable the policy.
+the public name from this computer. There is no per-instance policy switch.
 Neither a pin nor a rule change resets the history. An unreadable success
 record is not evidence of a new installation.
 
@@ -129,6 +136,13 @@ On success, prefer ordinary starts for that combination for 30 days. Report
 `tried_unreachable` and never extend the interval on reuse. Expiry takes
 effect on the next launch, not by cutting a serving connection.
 
+A spare can serve traffic before promotion. It must start confined unless
+this exact binary has a current preference and the verified active process
+is already using that preference. Check again before permitting exec. The
+same floor applies to rollback. A legacy or personally recovered process
+cannot pass on an exception. Refusal leaves the active line serving; renewal
+backs off without declaring the new connector ready.
+
 If the preference expires or the combination changes, start confined again
 unless that combination has its own preference. Switching access off, changing
 the pairing, pausing the binding, losing Avibe or failing to save the result
@@ -144,16 +158,18 @@ A later primary can report definite local unavailability before exec (`U`).
 After the parent has reaped that child, a paired, enabled, requested and
 positively stopped instance with a valid delivery history and an up interface
 can offer `local_reconnect_available`. This is a hint, not authorization. A
-broken handshake, traffic loss, rejection, an ambiguous process, a spare or a
-transport retry does not qualify. A usable interface does not prove Internet
-reachability.
+broken handshake, early exit, traffic loss, rejection, an ambiguous process,
+a spare or a transport retry does not qualify. In these cases Off and On
+retry protection and remote access may remain unavailable. A usable
+interface does not prove Internet reachability.
 
 The existing Off and On actions each check for the person at this computer:
 a direct same-origin owner request with a confirmed local connection and peer,
 or the same interactive local terminal outside Avibe. Delegated calls cannot
 authorize either half. The runtime binds the interruptible sequence to the
 pairing, request, boot, UI lifetime and launch inputs. Consume Off before
-attempting On. Publish and verify the ordinary process through the same exec
+attempting On. That On uses the already verified failure; it does not need
+a second refusal. Publish and verify the ordinary process through the same exec
 barrier, rechecking the caller and admission before permission. A local program
 that deliberately impersonates its own user is outside this guarantee.
 

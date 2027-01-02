@@ -784,6 +784,75 @@ def test_offline_and_three_unproven_candidates_never_displace_the_serving_line(l
     assert status() == 'renewed' and live.probes == 90
 
 
+def test_legacy_line_survives_policy_refusal_then_renewal_finishes_on_restore(live, monkeypatch, tmp_path):
+    # A legacy process really serves the old token. Unlike a mocked failed
+    # start, the launcher's U exercises policy admission and the exec gate.
+    assert 'network_policy' not in live.active
+    assert get('active', '/visit').text == 'ok'
+    advance(live, 'token')
+    policy = remote.connector_policy
+    binary = paths.get_runtime_dir() / 'cloudflared' / 'versions' / '2026.10.3' / 'fixture' / 'cloudflared'
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.symlink_to(sys.executable)
+    monkeypatch.setattr(policy, 'ENABLED', True)
+    monkeypatch.setattr(policy, 'platform', 'darwin')
+    monkeypatch.setattr(policy.os_platform, 'mac_ver', lambda: ('26.6.2', (), 'arm64'))
+    monkeypatch.setattr(remote, '_resolve_binary', lambda cfg: str(binary))
+    monkeypatch.setattr(remote, '_explicit_cloudflared', lambda cfg: None)
+    monkeypatch.setattr(remote, '_ensure_cloudflared_pin', lambda cfg: None)
+    # The fixture executable is a symlink to Python, not the stock Mach-O.
+    monkeypatch.setattr(policy, '_matches', lambda proc, cmd: Path(proc.exe()).samefile(binary) and proc.cmdline() == cmd)
+    replies = []
+    launch = runtime._spawn_owned_process
+    shim = tmp_path / 'fixture_gate.py'
+    shim.write_text('''import os, sys
+reply, gate = map(int, sys.argv[2:4])
+os.set_inheritable(reply, False)
+os.set_inheritable(gate, False)
+os.write(reply, sys.argv[1].encode())
+if os.read(gate, 2) == b'G':
+    os.execv(sys.argv[5], sys.argv[5:])
+''')
+
+    def simulate_policy(args, *rest, **kwargs):
+        assert Path(args[4]).name == 'connector_macos.py'
+        replies.append('A' if replies else 'U')
+        return launch([*args[:4], str(shim), replies[-1], *args[5:]], *rest, **kwargs)
+
+    monkeypatch.setattr(runtime, '_spawn_owned_process', simulate_policy)
+    pauses = []
+
+    def pause(delay):
+        pauses.append(delay)
+        live.monitor.stop.set()
+
+    monkeypatch.setattr(live.monitor.wake, 'wait', pause)
+    live.monitor._run()
+    assert replies == ['U'] and pauses == [5] and live.monitor.attempt == 1
+    assert status() == 'open_after_token' and json.loads(renew._path().read_bytes())['step']['misses'] == 1
+    assert [r['step'] for r in live.requests] == ['renew'] and not remote._state_connector('candidate')
+    assert remote._read_pid() == live.pid and get('active', '/digest').text == digest(live.old)
+    assert get('active', '/visit').text == 'ok'
+
+    # The new UI restores the request, not an explicit Off/On. Its monitor
+    # finishes the existing operation with the freshly registered survivor.
+    live.monitor = renew.Monitor()
+    result = remote.restore_connector()
+    assert result['ok'] and result['started'] and replies == ['U', 'A']
+    assert not runtime.pid_alive(live.pid) and get('active', '/digest').text == digest(live.new)
+    assert remote.status()['network_policy']['state'] == 'applied'
+    advance(live, 'finished')
+    assert status() == 'renewed' and [r['step'] for r in live.requests] == ['renew', 'done']
+    assert live.requests[-1]['connector_id'] == get('active', '/ready').json()['connectorId']
+    with remote._connector_lifecycle(), remote._CONNECTOR_LOCK:
+        spare, url = remote._start_candidate_connector(V2Config.load(), str(binary), 'auto')
+    try:
+        assert get('candidate', '/visit').text == 'ok' and replies == ['U', 'A', 'A']
+        assert remote.status()['network_policy']['candidate'] == 'applied'
+    finally:
+        remote._discard_candidate_connector(spare, expected_url=url)
+
+
 def test_failed_handover_only_replaces_a_confirmed_down_line_after_three_misses(live, monkeypatch):
     advance(live, 'token')
 

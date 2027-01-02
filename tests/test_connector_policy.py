@@ -18,6 +18,8 @@ from vibe import connector_comparison as comparison, connector_delivery as deliv
 
 @pytest.fixture
 def serving(tmp_path, monkeypatch):
+    # Exercise both build configurations even on a release with the policy off.
+    monkeypatch.setattr(connector_policy, 'ENABLED', True, raising=False)
     config = _config()
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     monkeypatch.setenv('VIBE_UI_PORT', '5013')
@@ -584,6 +586,62 @@ def test_one_delivery_keeps_this_os_protected_across_restarts(serving, launch, o
     assert launch.admitted == ([43] if event == 'new_os' else [])
 
 
+@pytest.mark.parametrize('primary', ['alive', 'exited', 'unverified_spare'])
+def test_build_switch_replaces_live_generations_in_both_directions(serving, launch, outside, monkeypatch, primary):
+    assert outside.ask().successes == (True,) and len(outside.answers) == 1
+    history = connector_policy._history()
+    original = history.read_bytes()
+    binary = str(serving.binary)
+    monkeypatch.setattr(runtime, 'get_process_command', lambda pid: ' '.join(serving.live[pid].cmdline()))
+    stopped = []
+
+    def stop(pid, **kw):
+        serving.live.pop(pid)
+        stopped.append(pid)
+        return True
+
+    def ordinary(command, marker, *args, **kw):
+        assert command == remote._connector_command(binary, 'http://127.0.0.1:5152')
+        assert kw['bind_process_home'] and marker == remote._pid_path()
+        assert stopped == expected
+        serving.slot(44, 5152, 'unprotected')
+        marker.write_text('44')
+        return 44
+
+    monkeypatch.setattr(runtime, 'stop_pid', stop)
+    monkeypatch.setattr(runtime, 'spawn_background', ordinary)
+    launch.pid = 43
+    assert remote._start_candidate_connector(serving.config, binary, 'http2')[0] == 43
+    assert remote.status()['network_policy']['candidate'] == 'applied'
+    expected = [43, 42] if primary == 'alive' else [43]
+    if primary != 'alive':
+        serving.live.pop(42)
+    if primary == 'unverified_spare':
+        serving.live[43].token = 'different'
+    receipt = remote.connector_recovery._path()
+    runtime.write_json(receipt, {'version': 1, 'phase': 'delivered', 'intent': 'a' * 64})
+    with monkeypatch.context() as off:
+        off.setattr(connector_policy, 'ENABLED', False)
+        assert outside.arm() is None
+        result = remote.restore_connector()
+        if primary == 'unverified_spare':
+            assert not result['ok'] and result['error'] == 'cloudflared_process_unknown'
+            assert not stopped and 43 in serving.live and remote._state_connector('candidate')['pid'] == 43
+            return
+        assert result['ok'] and result['started'] and result['pid'] == 44
+        assert not receipt.exists()
+        assert 'network_policy' not in remote._state_connector('active')
+        assert not remote._candidate_pid_path().exists() and not remote._state_connector('candidate')
+        assert not remote.restore_connector()['started']
+        assert outside.arm() is None and outside.ask().successes == (True,)
+        assert len(outside.questions) == 1 and launch.admitted == [42, 43]
+    launch.pid = 45
+    result = remote.restore_connector()
+    assert result['ok'] and result['pid'] == 45 and result['network_policy']['state'] == 'applied'
+    assert stopped == [*expected, 44] and launch.admitted == [42, 43, 45]
+    assert history.read_bytes() == original and not launch.comparisons
+
+
 @pytest.fixture
 def later_failure(serving, launch, outside, monkeypatch):
     """A prior round trip, a later restart, and a positively unavailable launcher."""
@@ -618,7 +676,10 @@ def later_failure(serving, launch, outside, monkeypatch):
     assert history.read_bytes() == original and not launch.comparisons
 
 
-def test_personal_restart_needs_delivery_and_returns_to_protection(later_failure, serving, launch, outside):
+@pytest.mark.parametrize('exit_during_install', [False, True])
+def test_personal_restart_needs_delivery_and_returns_to_protection(
+    later_failure, serving, launch, outside, monkeypatch, exit_during_install,
+):
     # A URL in the settings or even a running ordinary process is not a receipt.
     assert remote.stop(personal=later_failure)['ok'] and not remote.connector_requested()
     assert not remote.status().get('local_reconnect_available')
@@ -627,9 +688,21 @@ def test_personal_restart_needs_delivery_and_returns_to_protection(later_failure
     assert launch.admitted == [44] and launch.reaped == [43]
     outside.arm()
     assert outside.ask().successes == (True,) and len(outside.answers) == 2
-    # A normal UI restart preserves the old process. Do not silently reuse it.
+    # The process may survive the UI, or exit while restore has dropped L.
+    def collect(config):
+        serving.live.pop(44)
+        assert not remote.status(config)['running'] and not remote._state_connector('active')
+        # The startup monitor is already running. A due retry must not spend
+        # the delivered receipt as a routine restart while the pin is checked.
+        monkeypatch.setattr(remote, '_ensure_cloudflared_pin', lambda _: None)
+        due = remote._ConnectorRestartSchedule(due_at=1)
+        assert not remote._restart_exited_connector(config, due, 2)
+
     launch.pid = 45
-    result = remote.restore_connector()
+    with monkeypatch.context() as install:
+        if exit_during_install:
+            install.setattr(remote, '_ensure_cloudflared_pin', collect)
+        result = remote.restore_connector()
     assert result['ok'] and result['network_policy']['state'] == 'unprotected'
     assert launch.reaped == [43, 45] and launch.admitted == [44, 45]
     assert 44 not in serving.live
@@ -648,6 +721,29 @@ def test_personal_restart_needs_delivery_and_returns_to_protection(later_failure
     result = remote.restore_connector()
     assert not result['ok'] and result['local_reconnect_available'] is True
     assert launch.reaped == [43, 45, 47] and launch.admitted == [44, 45, 46]
+
+
+def test_queued_restore_cannot_replace_a_new_personal_request(later_failure, serving, launch, outside, monkeypatch):
+    assert remote.stop(personal=later_failure)['ok'] and remote.start(personal=later_failure)['ok']
+    outside.arm()
+    assert outside.ask().successes == (True,) and len(outside.answers) == 2
+
+    def replace(config):
+        monkeypatch.setattr(remote, '_ensure_cloudflared_pin', lambda _: None)
+        assert remote.stop()['ok']
+        launch.pid = 45
+        assert remote.start()['local_reconnect_available']
+        assert remote.stop(personal=later_failure)['ok']
+        launch.pid = 46
+        assert remote.start(personal=later_failure)['ok']
+        outside.arm()
+        assert outside.ask().successes == (True,) and len(outside.answers) == 3
+        launch.pid = 47
+
+    monkeypatch.setattr(remote, '_ensure_cloudflared_pin', replace)
+    result = remote.restore_connector()
+    assert result['ok'] and not result['started'] and result['pid'] == 46
+    assert 46 in serving.live and launch.admitted == [44, 46] and launch.reaped == [43, 45]
 
 
 @pytest.mark.parametrize('fault', ['no_off', 'indirect_off', 'indirect_on', 'second_off', 'new_ui', 'new_pairing',
@@ -2360,34 +2456,57 @@ def test_managed_candidate_gate_and_failed_handover(serving, launch, reply, defe
 
 
 @pytest.mark.parametrize('renewal', [False, True])
-@pytest.mark.parametrize('current', ['unprotected', 'legacy', 'applied', 'damaged', 'reused'])
-def test_candidate_never_weakens_the_active_launch_or_strands_an_unprotected_host(serving, launch, current, renewal):
+@pytest.mark.parametrize('current', ['unprotected', 'legacy', 'applied', 'damaged', 'reused', 'rescued'])
+def test_candidate_never_inherits_an_exception_from_the_active_launch(serving, launch, current, renewal):
     launch.reply = b'U'
     active = serving.state['active']
     if current == 'legacy':
         active.pop('network_policy')
     elif current == 'damaged':
         active['network_policy'] = None
-    elif current in ('unprotected', 'reused'):
+    elif current in ('unprotected', 'reused', 'rescued'):
         active['network_policy']['state'] = 'unprotected'
+        if current == 'rescued':
+            active['network_policy'].update(reason='local_reconnect', recovery='a' * 64)
         if current == 'reused':
             serving.live[41].token = 'newer'
     runtime.write_json(remote._state_path(), serving.state)
 
-    def attempt():
-        return remote._start_candidate_connector(serving.config, str(serving.binary), 'quic', renewal=renewal)
+    with pytest.raises(connector_policy.HandoverFailed) as refused:
+        remote._start_candidate_connector(serving.config, str(serving.binary), 'quic', renewal=renewal)
+    assert refused.value.unavailable and not launch.admitted and launch.reaped == [42]
+    assert not remote._candidate_pid_path().exists() and not remote._state_connector('candidate')
+    assert remote._state_connector('active') == active and remote._read_pid() == 41 and 41 in serving.live
 
-    if current in ('unprotected', 'legacy'):
-        pid, _ = attempt()
-        assert pid == 42 and launch.admitted == [42]
-        assert remote._state_connector('candidate')['network_policy']['state'] == 'unprotected'
-        assert remote.status(serving.config)['network_policy']['candidate'] == 'unprotected'
+
+@pytest.mark.parametrize('when', ['live', 'expired', 'in_flight', 'removed'])
+def test_spare_needs_a_current_preference_through_permission(ordinary, serving, launch, when):
+    ordinary.begin()
+    comparison._run(*ordinary.args)
+    active = remote._state_connector('active')
+    assert active['network_policy']['reason'] == 'tried_unreachable'
+    launch.pid, launch.reply = 44, b'U'
+    launch.admitted.clear()
+    if when == 'expired':
+        ordinary.clock.sleep(30 * 86400)
+    elif when == 'in_flight':
+        # Only advance the wall clock; the handover deadline must stay live.
+        wall = ordinary.clock.time()
+        launch.before_exec = lambda pid: setattr(ordinary.clock, 'time', lambda: wall + 30 * 86400)
+    elif when == 'removed':
+        comparison._claim_path().unlink()
+
+    def attempt():
+        return remote._start_candidate_connector(serving.config, str(serving.binary), 'quic', renewal=True)
+
+    if when == 'live':
+        assert attempt()[0] == 44 and launch.admitted == [44]
+        assert remote._state_connector('candidate')['network_policy']['reason'] == 'tried_unreachable'
     else:
         with pytest.raises(connector_policy.HandoverFailed):
             attempt()
-        assert not launch.admitted and launch.reaped == [42]
-        assert not remote._candidate_pid_path().exists()
-    assert remote._state_connector('active') == active and remote._read_pid() == 41
+        assert not launch.admitted and launch.reaped[-1] == 44 and not remote._candidate_pid_path().exists()
+    assert remote._state_connector('active') == active and remote._read_pid() == 43 and 43 in serving.live
 
 
 @pytest.mark.parametrize('issue', ['timeout', 'lost_exec', 'gone', 'pid_write', 'slot_write', 'image_change', 'pid_change'])
@@ -2677,17 +2796,26 @@ def test_unreadable_active_record_is_never_replaced_by_a_candidate(serving, laun
     assert not remote._candidate_pid_path().exists() and remote._read_pid() == 41
 
 
-@pytest.mark.parametrize('older', ['applied', 'unprotected', 'legacy', 'reused', 'unmanaged'])
+@pytest.mark.parametrize('older', ['applied', 'unprotected', 'legacy', 'reused', 'unmanaged', 'both_legacy',
+                                   'after_reconnect', 'expired'])
 def test_rollback_cannot_trade_an_applied_launch_for_a_weaker_drain(serving, monkeypatch, older):
     pending = {'active_pid': 41, 'previous_protocol': 'quic'}
     state = serving.state
-    drain = serving.slot(42, 5152, 'unprotected' if older == 'unprotected' else 'applied')
+    ordinary = older in ('unprotected', 'after_reconnect', 'expired')
+    drain = serving.slot(42, 5152, 'unprotected' if ordinary else 'applied')
     drain['requested_protocol'] = 'quic'
-    if older in ('legacy', 'unmanaged'):
+    if older in ('legacy', 'unmanaged', 'both_legacy'):
         drain.pop('network_policy')
-    if older == 'unmanaged':
+    if older in ('unmanaged', 'both_legacy'):
         state['active'].pop('network_policy')
+    if older == 'unmanaged':
         state['binary_path'] = '/fixture/other'
+        monkeypatch.setattr(remote, '_resolve_binary', lambda config: '/fixture/other')
+    if older in ('after_reconnect', 'expired'):
+        receipt = state['active']['network_policy']
+        receipt.update(state='unprotected', reason='tried_unreachable')
+        if older == 'after_reconnect':
+            receipt.update(reason='local_reconnect', recovery='a' * 64)
     if older == 'reused':
         serving.live[42].token = 'newer'
     state.update(draining=drain, pending_tail_rollback=pending)

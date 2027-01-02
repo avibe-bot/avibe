@@ -34,7 +34,7 @@ def _digest(*parts) -> str:
 
 
 def _read() -> dict:
-    if policy.platform == 'darwin':
+    if policy.ENABLED and policy.platform == 'darwin':
         try:
             saved = runtime.read_json(_path())
             if isinstance(saved, dict) and type(saved.get('version')) is int and saved['version'] == 1:
@@ -204,10 +204,13 @@ def restore_target() -> str | None:
     """A restore queued before Off cannot replace a subsequent local On."""
     from vibe import remote_access as remote
     try:
-        if policy.platform == 'darwin':
+        if policy.ENABLED and policy.platform == 'darwin':
             active = remote._state_connector('active') or {}
             if rescued(active) or _read().get('phase') == 'delivered':
-                return _digest(_request(), active.get('network_policy'))
+                # The old PID can exit and be collected while the installer
+                # runs. Only Off changes the request. begin() independently
+                # consumes and checks the delivered receipt and binding.
+                return _digest(_request())
     except Exception:
         pass
     return None

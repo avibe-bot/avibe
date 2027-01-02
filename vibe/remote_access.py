@@ -162,6 +162,9 @@ PROTOCOL_EVALUATION_ATTEMPTS = 20
 PROTOCOL_EVALUATION_INTERVAL_SECONDS = 1.6
 _QUALITY_MONITOR_LOCK = threading.Lock()
 _QUALITY_MONITOR_STARTED = False
+# This UI's monitor starts before its restore thread. While restore checks
+# the pin without L, it still owns the retry of a delivered local reconnect.
+_RESTORING_RECONNECT = threading.Event()
 _QUALITY_EVALUATOR = tunnel_quality.QualityEvaluator()
 _QUALITY_SNAPSHOT_LOCK = threading.Lock()
 # Join preference-only writes and full monitor checkpoints without acquiring
@@ -843,11 +846,18 @@ def _spawn_connector(
                 return _launch_state() == previous and connector_recovery.clear()
             return _read_state_file() == published and _sole_connector(published['active'])
 
+        def preference_check():
+            if not candidate:
+                return connector_policy.tried_unreachable(binary)
+            state = _launch_state()
+            return (state == (published if published is not None else previous)
+                    and connector_policy.ordinary_spare_allowed(state, _read_pid(), binary, ui_port))
+
         def launch(*, confined, fallback=None, comparing=False, on_permitted=None):
             return connector_policy.spawn_macos(
                 command, pid_path, stdout, stderr, env, ui_port=ui_port, require_policy=confined,
                 publish=record, withdraw=withdraw, fallback=fallback,
-                recovery_check=recovery_check if fallback == 'local_reconnect' else None,
+                ordinary_check=preference_check if fallback == 'tried_unreachable' else recovery_check,
                 watch_start=bool(key and confined and not require_policy),
                 comparison_owner=connector_comparison.owner() if comparing else None, on_permitted=on_permitted,
             )
@@ -855,10 +865,9 @@ def _spawn_connector(
         if candidate:
             if connector_comparison.pending((previous or {}).get('active') or {}):
                 raise connector_policy.HandoverFailed()
-            confined = require_policy or connector_policy.candidate_requires_policy(previous, _read_pid(), ui_port)
-            if not confined and connector_policy.tried_unreachable(binary):
+            if not require_policy and preference_check():
                 return launch(confined=False, fallback='tried_unreachable')
-            return launch(confined=confined)
+            return launch(confined=True)
         from vibe import binding_cut
         from vibe.binding_health import connector_start_denial
 
@@ -941,6 +950,8 @@ def _spawn_connector(
             return pid
     if require_policy or comparison:
         raise connector_policy.HandoverFailed()
+    if not candidate and not connector_policy.ENABLED:
+        connector_recovery.stopping(None)  # Discard any outstanding exception, not the protected history.
     pid = runtime.spawn_background(
         command, pid_path, stdout, stderr, env=_connector_environment(config, protocol), bind_process_home=True,
     )
@@ -5201,7 +5212,7 @@ def _restart_exited_connector(
     restart was attempted.
     """
 
-    if not _exited_connector_requested(config):
+    if _RESTORING_RECONNECT.is_set() or not _exited_connector_requested(config):
         schedule.due_at = None
         return False
     if resolve_remote_access(config)[1].error:
@@ -5226,7 +5237,7 @@ def _restart_exited_connector(
     # interleaves, so the request check, spawn, and publish below are one step.
     try:
         with _connector_lifecycle(timeout=0), _CONNECTOR_LOCK:
-            if not _exited_connector_requested(config):
+            if _RESTORING_RECONNECT.is_set() or not _exited_connector_requested(config):
                 return False
             schedule.due_at = None
             schedule.attempts += 1
@@ -5611,10 +5622,16 @@ def _restore_tracked_rollback_connector(
             or _RECOVERY_CANCEL_EVENT.is_set()
         ):
             return False
-        if ('network_policy' in active or 'network_policy_target' in state) and not connector_policy.rollback_allowed(
-            state, _read_pid(), current_draining, _effective_ui_port(V2Config.load()),
-        ):
-            return False
+        tracked = 'network_policy' in active or 'network_policy_target' in state or 'network_policy' in current_draining
+        if tracked or (connector_policy.ENABLED and connector_policy.platform == 'darwin'):
+            config = V2Config.load()
+            binary = _resolve_binary(config)
+            if not binary or (tracked and not connector_policy.ENABLED):
+                return False
+            if (tracked or connector_policy.managed_macos(config, binary)) and not connector_policy.rollback_allowed(
+                state, _read_pid(), current_draining, _effective_ui_port(config), binary,
+            ):
+                return False
         connector_recovery.supersede(current_draining)
         state["active"] = current_draining
         state["draining"] = active
@@ -6374,6 +6391,17 @@ def _start(
         if current.get("pid_state") == "unknown":
             _report_runtime_status_async(config, event="start_failed", last_error="cloudflared_process_unknown")
             return {**current, "ok": False, "error": "cloudflared_process_unknown", "started": False}
+        retire_spare = False
+        if (not connector_policy.ENABLED and connector_policy.platform == 'darwin'
+                and not current.get('running') and current.get('connector_presence') != 'stopped'):
+            # A dead primary may leave a serving spare. Never lose its slot
+            # to _write_state or signal a process of uncertain identity.
+            sample = current.get('network_policy') or {}
+            spares = [sample[key] for key in ('candidate', 'draining') if key in sample]
+            if (not spares or any(kind not in ('applied', 'unprotected') for kind in spares)
+                    or _cloudflared_pid_state(active.get('pid')) not in ('dead', 'other')):
+                return {**current, 'ok': False, 'error': 'cloudflared_process_unknown', 'started': False}
+            retire_spare = True
         if current.get("running"):
             running_sig = _running_signature(current.get("pid"))
             desired_sig = _runtime_signature(config, binary)
@@ -6386,6 +6414,7 @@ def _start(
                 _retire_legacy_cloudflared(config, binary)
                 _report_runtime_status_async(config, event="start")
                 return {**current, "ok": True, "started": False}
+        if current.get('running') or retire_spare:
             stop_result = _stop_connector(config)
             if stop_result.get("ok") is False or stop_result.get("running"):
                 return {
@@ -6478,6 +6507,7 @@ def _start(
 def restore_connector() -> dict[str, Any]:
     """Restore saved intent at UI startup without recording a user's switch."""
     request = _connector_requested_path()
+    restore = None
     try:
         with _connector_lifecycle():
             config = V2Config.load()
@@ -6494,6 +6524,8 @@ def restore_connector() -> dict[str, Any]:
             if not enabled or not request.is_file():
                 return _stop_connector(config)
             restore = connector_recovery.restore_target()
+            if restore:
+                _RESTORING_RECONNECT.set()
         if tunnel_renewal.ENABLED:
             tunnel_renewal.wait_before_restore()
         # Downloads must not hold the lifecycle lock. An explicit Stop can win
@@ -6509,6 +6541,9 @@ def restore_connector() -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "started": False}
     except OSError as exc:
         return {"ok": False, "error": "remote_access_intent_restore_failed", "detail": str(exc)}
+    finally:
+        if restore:
+            _RESTORING_RECONNECT.clear()
 
 
 def reconcile(config: V2Config | None = None) -> dict[str, Any]:

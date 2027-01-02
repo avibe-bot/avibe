@@ -294,7 +294,7 @@ def matching_process(active: dict) -> psutil.Process | None:
 def _wanted() -> bool | None:
     from vibe import binding_cut, remote_access as remote
 
-    if binding_cut.held():
+    if not policy.ENABLED or binding_cut.held():
         return False
     # is_file() can return False on a failed read as well as an actual Stop.
     try:

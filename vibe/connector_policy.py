@@ -22,6 +22,7 @@ from core.process_isolation import PROCESS_HOME_ENV
 from vibe import runtime
 
 
+ENABLED = True  # Release-wide decision, never a per-home setting.
 VERSION = 1
 _HANDOVER_SECONDS = 15.0
 
@@ -49,7 +50,7 @@ os.execv(sys.argv[4], sys.argv[4:])
 
 
 def _history() -> Path | None:
-    if platform != 'darwin':
+    if not ENABLED or platform != 'darwin':
         return None
     try:
         release = os_platform.mac_ver()[0]
@@ -160,7 +161,7 @@ def managed_binary(binary: str) -> bool:
 def managed_macos(config, binary: str) -> bool:
     from vibe import remote_access
 
-    return platform == 'darwin' and managed_binary(binary) and not remote_access._explicit_cloudflared(config)
+    return ENABLED and platform == 'darwin' and managed_binary(binary) and not remote_access._explicit_cloudflared(config)
 
 
 def target(port: int) -> dict[str, str]:
@@ -168,6 +169,11 @@ def target(port: int) -> dict[str, str]:
 
 
 def running_target(state: dict, pid: int) -> dict[str, str]:
+    # Turning off future launches does not turn off a running policy. Even
+    # a previous build's receipt on a spare requires a clean replacement.
+    if not ENABLED and any(isinstance(state.get(k), dict) and 'network_policy' in state[k]
+                           for k in ('active', 'candidate', 'draining')):
+        return {'network_policy_target': 'previous'}
     # Reuse compares launch inputs, not health. A local failure is still an
     # attempt for this listener; a failed metrics read must not cause a restart.
     active = state.get('active')
@@ -230,16 +236,19 @@ def spawn_macos(
     ui_port: int, require_policy: bool, publish: Callable[[int, dict[str, Any]], None],
     withdraw: Callable[[int], None], fallback: str | None = None, watch_start: bool = False,
     comparison_owner: list | None = None, on_permitted: Callable[[], None] | None = None,
-    recovery_check: Callable[[], bool] | None = None,
+    ordinary_check: Callable[[], bool] | None = None,
 ) -> int:
     """Hold the child at the exec boundary until the parent has admitted this launch."""
     failure = None
     reaped = unavailable = False
 
     def ordinary_allowed():
-        if fallback == 'local_reconnect':
-            return not comparison_owner and recovery_check is not None and recovery_check()
-        return first_use()
+        # A U from the policy launcher is never itself permission to exec.
+        if not fallback:
+            return False
+        if fallback in ('local_reconnect', 'tried_unreachable'):
+            return not comparison_owner and ordinary_check is not None and ordinary_check()
+        return bool(comparison_owner) and first_use()
 
     def discarded(pid):
         nonlocal reaped
@@ -289,7 +298,7 @@ def spawn_macos(
                     'version': VERSION, 'state': 'applied' if answer == b'A' else 'unprotected',
                     'ui_port': ui_port, 'start': start, 'binary': binary,
                     'device': info.st_dev, 'inode': info.st_ino, 'launched_at': time.monotonic(),
-                    **({'reason': fallback or 'launcher'} if answer == b'U' else {}),
+                    **({'reason': fallback} if answer == b'U' else {}),
                     **({'comparing': comparison_owner} if comparison_owner else {}),
                 })
                 if ((answer == b'U' and not ordinary_allowed())
@@ -462,25 +471,26 @@ def remember_delivery(record: dict) -> None:
         _unwritten.add(path)
 
 
-def candidate_requires_policy(state: dict | None, pid: int | None, ui_port: int) -> bool:
-    """Even before promotion a second process can serve requests."""
-    if not state or not pid or state.get('pid') != pid:
-        return True
+def _ordinary_line(record: dict, binary: str, ui_port: int) -> bool:
+    receipt = record.get('network_policy')
+    return (isinstance(receipt, dict) and receipt.get('binary') == binary
+            and receipt.get('reason') == 'tried_unreachable' and 'comparing' not in receipt
+            and _observe(record, ui_port) == 'unprotected')
+
+
+def ordinary_spare_allowed(state: dict | None, pid: int | None, binary: str, ui_port: int) -> bool:
+    """A spare can already serve. It cannot borrow a personal or expired exception."""
+    if not state or not pid or state.get('pid') != pid or state.get('binary_path') != binary:
+        return False
     active = state.get('active')
-    if not isinstance(active, dict) or active.get('pid') != pid:
-        return True
-    if 'network_policy' not in active:
-        # Before policy-aware launches neither the request nor the slot had it.
-        return 'network_policy_target' in state
-    receipt = active.get('network_policy')
-    if isinstance(receipt, dict) and 'comparing' in receipt:
-        return True
-    return _observe(active, ui_port) != 'unprotected'
+    return (isinstance(active, dict) and active.get('pid') == pid and _ordinary_line(active, binary, ui_port)
+            and tried_unreachable(binary))
 
 
-def rollback_allowed(state: dict, pid: int | None, draining: dict, ui_port: int) -> bool:
+def rollback_allowed(state: dict, pid: int | None, draining: dict, ui_port: int, binary: str) -> bool:
     """Restoring an old drain cannot bypass the replacement admission rule."""
-    return not candidate_requires_policy(state, pid, ui_port) or _observe(draining, ui_port) == 'applied'
+    return (_observe(draining, ui_port) == 'applied'
+            or (_ordinary_line(draining, binary, ui_port) and ordinary_spare_allowed(state, pid, binary, ui_port)))
 
 
 def _candidate_pid() -> int | None:
