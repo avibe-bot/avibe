@@ -1061,6 +1061,24 @@ scenarios:
     related_tests:
       - tests/test_model_hub_crossing_refusals.py::test_an_older_refusal_does_not_put_a_source_to_rest_that_has_answered_since
       - tests/test_model_hub_crossing_refusals.py::test_a_rest_is_never_shortened_by_the_other_refusal
+  - id: MH-RETRY-ADVICE-008
+    name: Claude Code on an OpenAI-type Source hears when a used-up subscription returns
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_engine_wire.py::test_every_program_hears_when_a_used_up_subscription_returns
+  - id: MH-GZIP-001
+    name: A large request to an address that is no vendor's own goes compressed and arrives whole
+    status: covered
+    kind: contract
+    layer: e2e
+    test: tests/e2e/test_model_hub_engine_wire.py::test_a_large_request_to_a_relay_goes_compressed_and_arrives_whole
+  - id: MH-GZIP-002
+    name: A relay that takes no compressed request is asked once and serves as before
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_engine_wire.py::test_a_relay_that_takes_no_compressed_request_serves_as_before
   - id: MH-PERSON-ASKS-001
     name: A person's message asks a used-up Source once before its reset, and an answer ends the wait for everybody
     status: covered

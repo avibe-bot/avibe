@@ -1858,6 +1858,27 @@ scenarios:
       it on submits only the form the instance issued and hands the open claim
       to the Devices page. The claim's server side (owner routes, browser
       cookie, return gate, redemption) is the closed loop of AUTH-SETUP-914.
+  - id: AUTH-SETUP-975
+    name: From the first page of Setup, the Desktop's last step opens the shell's claim dialog, says when it did not, and goes on to Devices once bound
+    status: partial
+    kind: historical_regression
+    layer: scenario
+    missing_layer: ui-e2e
+    backend: desktop
+    reason: >-
+      The shell opens its dialog only for the pages it knows, and it did not know
+      this one, so the button did nothing. The journey runs the real Wizard into
+      the real step on one router, against a stand-in shell that admits the pages
+      of claimContract.json; a refusal is said, the next press opens, and the page
+      shown again after the binding goes on to Devices with completion written
+      once. The shell's own rule is held to the same file by its Rust test,
+      claim_presentation_requires_a_committed_local_workbench. The dialog itself
+      in a packaged App is a walk before each stable.
+    owning_layer: L4 integrated acceptance (packaged desktop shell against a live instance)
+    supporting_tests:
+      - ui/src/components/onboarding/WizardCompletion.test.tsx
+      - ui/src/components/onboarding/SetupRemoteAccess.test.tsx
+      - ui/src/desktop/claimRefused.test.tsx
   - id: AUTH-SETUP-930
     name: An Owner unbinds this computer; it is removed on avibe.bot first and cleared here only on that exact receipt
     status: covered

@@ -222,7 +222,7 @@ pub(super) async fn exercise(
             .unwrap()
             .account
             .session
-            .cookie_value("ordinary")
+            .plain_value("ordinary")
             .as_deref(),
         Some(if factor { "after-factor" } else { "new" })
     );

@@ -5343,8 +5343,8 @@
       "pendingRequestCount_other": "{{count}} pending requests",
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
       "navQuiet": "Inbox, unread with notifications off",
-      "navTodos_one": "Inbox, {{count}} to-do",
-      "navTodos_other": "Inbox, {{count}} to-dos"
+      "navTodos_one": "Inbox, {{count}} urgent to-do",
+      "navTodos_other": "Inbox, {{count}} urgent to-dos"
     },
     "notifications": {
       "title": "Notifications",
@@ -6124,7 +6124,7 @@
   "language": {
     "switchLanguage": "Language",
     "en": "English",
-    "zh": "Chinese"
+    "zh": "中文"
   },
   "directoryBrowser": {
     "title": "Select Project Folder",
@@ -10173,6 +10173,7 @@
       "firstTime": "Only the first time: name it and get its domain on avibe.bot, then come back here by itself. After that, turning it on or off never leaves this page.",
       "unreachable": "avibe.bot cannot be reached right now. Check this computer’s network and try again.",
       "desktopHint": "Claim your own domain, and your phone and other computers can open the Avibe on this computer.",
+      "dialogNotOpened": "The window for turning on remote access did not open. Try again in a moment.",
       "starting": "Turning on…",
       "paused": "Off. The domain is kept for you",
       "down": "Cloudflare cannot be reached; other devices cannot open it for now",
@@ -11825,6 +11826,7 @@
     "answeredByOwner": "The owner answered",
     "answeredByOther": "Somebody else answered",
     "answeredByPerson": "{{name}} answered",
+    "openList": "{{mark}}, open the list",
     "add": "To-do",
     "keep": "Save",
     "unkeep": "Unsave",

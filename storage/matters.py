@@ -246,12 +246,12 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
 
 
 #: Letters of a Session that whoever they are for has not read: those of the Turn it is in, and those in the inbox. ``+``: by what lies
-#: unread there, or SQLite reads every letter the two ever exchanged.
+#: unread there, or SQLite reads every letter the two ever exchanged. One older than the letter ``:n`` is no answer to it.
 ON_ITS_WAY = (
-    "SELECT m.answers FROM agent_messages m LEFT JOIN agent_runs r ON r.id = m.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
+    "SELECT m.number, m.answers FROM agent_messages m LEFT JOIN agent_runs r ON r.id = m.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
     "WHERE m.sender_session_id = :sid AND m.receiver_session_id = :to AND m.held_state IS NULL AND r.status IN ('pending', 'queued', 'running', 'processing') "
     f"AND coalesce(d.state, '') <> 'accepted' AND m.created_at >= (SELECT substr(started_at, 1, 19) FROM session_turns WHERE {_RUNS}) "
-    "UNION ALL SELECT answers FROM agent_messages WHERE receiver_session_id = :to AND held_state = 'waiting' AND +sender_session_id = :sid")
+    "UNION ALL SELECT number, answers FROM agent_messages WHERE receiver_session_id = :to AND held_state = 'waiting' AND +sender_session_id = :sid AND number > :n")
 
 
 def _waits_on(conn: Connection, began: Mapping[str, Any], session_id: str) -> list[dict[str, Any]]:
@@ -260,8 +260,8 @@ def _waits_on(conn: Connection, began: Mapping[str, Any], session_id: str) -> li
     number = conn.execute(sql("SELECT number FROM agent_messages WHERE run_id = :letter"), {"letter": began["letter"]}).scalar() if began["letter"] else None
     if not number:
         return []
-    found = _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number)])
-    coming = [(session_id, answers) for answers in conn.execute(sql(ON_ITS_WAY), {"sid": session_id, "to": began["begun_by"]}).scalars()] if found else []
+    found = _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number, number)])
+    coming = [(session_id, *letter) for letter in conn.execute(sql(ON_ITS_WAY), {"sid": session_id, "to": began["begun_by"], "n": number})] if found else []
     brought = {row["key"] for row in _written_for(conn, found, coming)}
     return [row for row in found if row["key"] not in brought]
 
@@ -494,7 +494,7 @@ _STRUCK = "t.message_id = a.room_message_id AND t.n = 0 AND t.struck_at IS NOT N
 
 #: Who wrote the letters among these inputs, and which letter each answers.
 LETTERS_OF = (
-    "SELECT m.sender_session_id AS sender, m.answers FROM json_each(:ids) i CROSS JOIN agent_runs r ON r.delivery_id = i.value "
+    "SELECT m.sender_session_id AS sender, m.number, m.answers FROM json_each(:ids) i CROSS JOIN agent_runs r ON r.delivery_id = i.value "
     "JOIN agent_messages m ON m.run_id = r.id WHERE m.receiver_session_id = :sid AND m.sender_session_id <> :sid")
 
 
@@ -512,19 +512,20 @@ def _own_letter(conn: Connection, wait: Mapping[str, Any]) -> int | None:
                         {"n": int(wait["on_key"][:18]), "sid": wait["session_id"], "to": wait["on_session"]}).scalar()
 
 
-def _brings(conn: Connection, wait: Mapping[str, Any], answers: int | None) -> bool:
+def _brings(conn: Connection, wait: Mapping[str, Any], number: int, answers: int | None) -> bool:
     """Whether a letter of the Session this wait names is the one it waits for. A matter that is in hand wakes by its end alone.
 
     Of 1,167 letters that were answered 1,010 had their number on the first letter back; of the 102 whose first one named none, 89
-    never got another. So one without a number counts, and one that answers something else does not (owner's data, 2027-01-02)."""
+    never got another. So one without a number counts, and one that answers something else does not (owner's data, 2027-01-02). Nor
+    does one that was written before the question: the two have crossed."""
     if _for_a_matter(conn, wait):
         return False
     own = _own_letter(conn, wait)
-    return own is None or answers in (None, own)
+    return own is None or answers == own or answers is None and number > own
 
 
-def _written_for(conn: Connection, standing: Iterable[Mapping[str, Any]], letters: Iterable[tuple[str, int | None]]) -> list[dict[str, Any]]:
-    return [dict(row) for row in standing if row["on_session"] and any(sender == row["on_session"] and _brings(conn, row, answers) for sender, answers in letters)]
+def _written_for(conn: Connection, standing: Iterable[Mapping[str, Any]], letters: Iterable[tuple[str, int, int | None]]) -> list[dict[str, Any]]:
+    return [dict(row) for row in standing if row["on_session"] and any(sender == row["on_session"] and _brings(conn, row, number, answers) for sender, number, answers in letters)]
 
 
 def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) -> list[dict[str, Any]]:
@@ -600,12 +601,12 @@ def _by_itself(conn: Connection, row: Mapping[str, Any]) -> None:
           datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
 
 
-def read_in_the_inbox(conn: Connection, session_id: str, sender: str, answers: int | None) -> list[str]:
+def read_in_the_inbox(conn: Connection, session_id: str, sender: str, number: int, answers: int | None) -> list[str]:
     """What the Session wrote for a letter that woke nobody and that it reads now, in the transaction that marks it read."""
     from core.agent_input import quote_forged_headers
 
     notes = []
-    for row in _written_for(conn, waits(conn, session_id), [(sender, answers)]):
+    for row in _written_for(conn, waits(conn, session_id), [(sender, number, answers)]):
         if not _for_any_turn(row):
             _by_itself(conn, row)
             continue

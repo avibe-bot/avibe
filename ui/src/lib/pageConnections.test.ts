@@ -6,7 +6,46 @@ const originalFetch = window.fetch;
 
 afterEach(() => {
   window.fetch = originalFetch;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.resetModules();
+});
+
+describe('Android request route observation', () => {
+  it.each(['standard', 'late compatibility'])('observes the first response on %s without holding or wrapping it', async (mode) => {
+    const bridge = { contract: 1, platform: 'android', capabilities: {}, call: vi.fn(), on: vi.fn() };
+    if (mode === 'standard') vi.stubGlobal('avibeNative', bridge);
+    else vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const direct = new Response('body', { headers: { 'X-Avibe-Via': 'direct' } });
+    const other = new Response(null, { headers: { 'X-Avibe-Via': 'other' } });
+    const fetch = vi.fn().mockResolvedValueOnce(direct).mockResolvedValue(other);
+    window.fetch = fetch;
+    await import('./apiClient/directHandover');
+    const connections = await import('./pageConnections');
+    const { latestRequestVia, pageVia, setLiveStreamVia } = await import('./liveStreamVia');
+    const release = connections.holdPageRequests();
+    try {
+      const pending = window.fetch('/api/session');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(connections.pageCanHoldWrites()).toBe(false);
+      expect(connections.pageConnectionsQuiet()).toBe(true);
+      expect(await pending).toBe(direct);
+      expect(latestRequestVia()).toBe('direct');
+      if (mode === 'late compatibility') {
+        vi.stubGlobal('avibeAndroidVoice', bridge);
+        const { ANDROID_COMPAT_BRIDGE_READY } = await import('./native');
+        window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+      }
+      setLiveStreamVia('direct');
+      expect(pageVia()).toBe('direct');
+      await window.fetch('https://other.example/');
+      expect(pageVia()).toBe('direct');
+      await window.fetch('/api/session');
+      expect(pageVia()).toBe('other');
+    } finally {
+      release();
+    }
+  });
 });
 
 describe('page connections', () => {

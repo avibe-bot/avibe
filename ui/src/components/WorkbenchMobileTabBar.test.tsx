@@ -434,9 +434,9 @@ describe('WorkbenchMobileTabBar', () => {
   });
 
   // ui/design: inbox/todo-count/phone-*
-  it('shows the open to-dos quietly on the Inbox tab, only while nothing is unread', () => {
+  it('shows the urgent to-dos quietly on the Inbox tab, only while nothing is unread', () => {
     const store = new TodoStore();
-    const open = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `t${i}`, kind: 'message', answered_at: null }) as unknown as TodoItem);
+    const open = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `t${i}`, kind: 'message', answered_at: null, hurry: 'urgent' }) as unknown as TodoItem);
     store.seed({ todos: open(6), todosStatus: 'loaded', todosLoadedOnce: true });
     const bar = (state: Partial<InboxState>, capabilities = capabilitiesFor('owner')) => (
       <TodosContext.Provider value={{ ...INERT_TODOS_CONTEXT, store }}>
@@ -454,6 +454,8 @@ describe('WorkbenchMobileTabBar', () => {
     const view = render(bar({}));
     expect(quiet()).toBe('6');
     expect(screen.getByRole('link', { name: 'workbench.inbox.navTodos:{"count":6}' })).toBe(tab());
+    act(() => store.seed({ todos: open(3).map((each, i) => ({ ...each, hurry: i ? null : 'urgent' })) }));
+    expect(quiet()).toBe('1');
     act(() => store.seed({ todos: open(120) }));
     expect(quiet()).toBe('99+');
 

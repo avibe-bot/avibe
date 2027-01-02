@@ -446,7 +446,7 @@ impl HostedClaim {
             }
             return Ok(Evidence::Review(details));
         }
-        Err(refusal(&response, false).unwrap_or_else(bad))
+        Err(refusal(&response, false).unwrap_or_else(|| bad().answered(response.status)))
     }
     /// Only the opaque revision comes back from the confirmed review. Neither the prefix,
     /// target ID/kind, expected subject, nor the proof acknowledgement comes from that call.
@@ -542,7 +542,10 @@ impl HostedClaim {
         if matches!(evidence,Ok(Evidence::RecordedHostname(ref h)) if h != &target.hostname) {
             return Err(changed());
         }
-        Err(uncertain())
+        Err(match result {
+            Ok(response) => uncertain().answered(response.status),
+            Err(_) => uncertain(),
+        })
     }
 }
 

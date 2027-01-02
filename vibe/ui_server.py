@@ -49,6 +49,7 @@ from vibe.ui_compat import (
     CompatApp,
     Response,
     TEST_REMOTE_ADDR_HEADER,
+    bounded_body,
     g,
     is_json_content_type,
     jsonify,
@@ -101,7 +102,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, switch_proof, ui_liveness
+from vibe import direct_path_use, connector_delivery, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import binding_cut, declared_proxy, local_origin, ui_network_access
@@ -2123,6 +2124,16 @@ _NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", 
                                     "/auth/new-device/passkey", "/auth/new-device/passkey/ask"})
 
 
+# What anybody may send without a sign-in: a link's secret, a passkey's answer, a form of a few fields.
+_UNSIGNED_BODY_BYTES = 64 * 1024
+
+
+def _bound_unsigned_body() -> None:
+    from core.show_api import MAX_BODY_BYTES
+
+    request._request.state.body_limit = MAX_BODY_BYTES if request.path.startswith("/p/") else _UNSIGNED_BODY_BYTES
+
+
 def _remote_auth_exempt_path() -> bool:
     path = request.path
     return (
@@ -3068,6 +3079,7 @@ def enforce_remote_access_cookie():
             return jsonify({"state": "error", "code": "invalid_return"}), 403
     markdown_show_request = _is_private_show_page_markdown_request()
     if _remote_auth_exempt_before_host_validation():
+        _bound_unsigned_body()
         return None
     from vibe.authorization import context_from_session_payload, instance_owner_context
 
@@ -3138,6 +3150,7 @@ def enforce_remote_access_cookie():
         g.authorization_context = instance_owner_context()
         return None
     if _remote_auth_exempt_path():
+        _bound_unsigned_body()
         return None
 
     if not config.remote_access.vibe_cloud.enabled:
@@ -4460,6 +4473,10 @@ class _SetupNetworkMiddleware:
             finally:
                 ui_liveness.loopback.reset(token)
             return
+        # A visitor can be using this generation even if this computer
+        # cannot reach its own public address. This is not an admission check.
+        if scope.get('path') != '/health' or not conn.headers.get(connector_delivery.CHALLENGE):
+            await connector_delivery.observe(scope)
         # Keep Uvicorn's secure transport semantics for a same-host tunnel or
         # an explicitly trusted proxy. Never rewrite the actual socket peer or
         # take locality, host, or a port from this scheme hint.
@@ -5084,6 +5101,9 @@ async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
     result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
+    challenge = request.headers.get(connector_delivery.CHALLENGE)
+    if challenge:
+        result.headers.update(await connector_delivery.answer(request._request.scope, challenge))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -23065,7 +23085,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
         browser_admitted.set()
         # Preserve legacy JSON validation for non-opted-in browser POSTs, after
         # the normal request protection hooks have made their decisions.
-        request._body_present = bool(await starlette_request.body())
+        request._body_present = bool(await bounded_body(starlette_request))
         await request.load_json()
         return await serve_public_show_page(share_id, asset_path)
 

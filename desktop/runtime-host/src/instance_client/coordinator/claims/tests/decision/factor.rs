@@ -193,7 +193,7 @@ pub(super) async fn challenge(
     assert!(submit(CodeMethod::Totp, "000002").await.is_err());
     let bytes = memory.read("fixture-a").unwrap().unwrap();
     let disk = NativeSession::restore_account(c.transport.clone(), &bytes).unwrap();
-    assert_eq!(disk.cookie_value("ordinary").as_deref(), Some("after-factor"));
+    assert_eq!(disk.plain_value("ordinary").as_deref(), Some("after-factor"));
     assert_eq!(c.state().account.identity.unwrap().id, "fixture-a");
     assert_eq!(
         hosted.factors.load(Ordering::SeqCst),

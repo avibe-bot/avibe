@@ -14,8 +14,9 @@ export type SetupRemoteAccessViewProps = (
   /** A plain browser on a standalone Runtime: the first claim passes avibe.bot once. */
   | { surface: 'browser'; busy?: boolean; problem?: ClaimProblem; /** `vibe remote rebind` exists on this instance. */ terminal?: boolean }
   /** The Desktop App: one action, which asks the shell for its claim dialog (the App's own
-   *  sign-in if needed, then the name). `busy`: that request was just sent. */
-  | { surface: 'desktop'; busy?: boolean }
+   *  sign-in if needed, then the name). `busy`: that request was just sent. `refused`: the shell
+   *  did not open the dialog for it. */
+  | { surface: 'desktop'; busy?: boolean; refused?: boolean }
 ) & {
   onTurnOn?: () => void;
   onSkip?: () => void;
@@ -45,6 +46,11 @@ export function SetupRemoteAccessView(props: SetupRemoteAccessViewProps) {
                   {browser?.problem && (
                     <p role="alert" className={`border-t border-border px-5 py-3 text-[12px] leading-relaxed ${noAction ? 'text-foreground' : 'text-destructive-ink'}`}>
                       <KeptTail text={claimProblemText(t, browser.problem, browser.terminal ?? true)} />
+                    </p>
+                  )}
+                  {props.surface === 'desktop' && props.refused && (
+                    <p role="alert" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-destructive-ink">
+                      <KeptTail text={t('devices.reach.dialogNotOpened')} />
                     </p>
                   )}
                 </div>

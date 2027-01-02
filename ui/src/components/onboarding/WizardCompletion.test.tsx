@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Wizard } from '../Wizard';
 import { CONTRACT_VERSION, type AgentBackend, type AgentSupply, type NamedAgentSupply, type RuntimeDependency, type Source } from '../settings/models/types';
 import en from '../../i18n/en.json';
+import contract from '../../desktop/claimContract.json';
 import { selectLanguage } from '../../lib/useLanguageSelection';
 import { devicesApi } from '../devices/api';
 import { readClaimMarker } from '../devices/claimFlow';
@@ -1217,28 +1218,54 @@ describe('AUTH-SETUP-170 Desktop completion handoff', () => {
     expect(mock.api.mutateConfig).toHaveBeenCalledExactlyOnceWith(FINISH_EN);
     expect(seeds()).toHaveLength(seedCount);
   });
-  it('offers the Desktop the remote-access step on an unbound computer, in place of setup-complete', async () => {
+  it('AUTH-SETUP-975 from the first page of Setup the Desktop asks its shell to turn on remote access, and goes on to Devices once bound', async () => {
     desktop();
     mock.api.remoteAccessStatus.mockResolvedValue({ ok: true, enabled: false, paired: false, running: false });
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({ ok: true, enabled: false, paired: false, running: false } as never);
+    const status = vi.spyOn(devicesApi, 'status').mockResolvedValue({ ok: true, enabled: false, paired: false, running: false } as never);
     const claim = vi.spyOn(devicesApi, 'startClaim');
-    const assign = vi.fn();
+    const Where = () => <output data-testid="where">{useLocation().pathname}</output>;
+    // The shell's side: it looks where the request comes from, by the pages both sides agreed on,
+    // and its answer never comes within the press itself.
+    const shell = { otherWindowInFront: true, opened: 0 };
+    const assign = vi.fn(() => {
+      if (shell.otherWindowInFront || !Object.values(contract.pages).includes(screen.getByTestId('where').textContent ?? '')) setTimeout(() => act(() => { window.dispatchEvent(new Event(contract.refusedEvent)); }));
+      else shell.opened += 1;
+    });
     vi.stubGlobal('location', { ...window.location, assign });
     mock.models.listSources.mockResolvedValue([]);
-    render(<MemoryRouter initialEntries={['/setup']}><I18nextProvider i18n={i18n}><Routes>
+    render(<MemoryRouter initialEntries={['/setup']}><I18nextProvider i18n={i18n}><Where /><Routes>
       <Route path="/setup" element={<Wizard />} /><Route path="/setup/remote-access" element={<SetupRemoteAccess />} />
+      <Route path="/settings/remote-access" element={<div data-testid="devices" />} />
       <Route path="/" element={<Destination />} /></Routes></I18nextProvider></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'Get started' }));
     fireEvent.click(await screen.findByRole('button', { name: en.onboarding.providers.later }));
-    const turnOn = await screen.findByRole('button', { name: en.devices.reach.turnOn });
+    const turnOn = await screen.findByRole('button', { name: en.devices.reach.turnOn }) as HTMLButtonElement;
     expect(mock.presentDesktop).not.toHaveBeenCalled();
+
+    fireEvent.click(turnOn);
+    expect((await screen.findByRole('alert')).textContent).toBe(en.devices.reach.dialogNotOpened);
+    expect(turnOn.disabled).toBe(false);
+
+    shell.otherWindowInFront = false;
     fireEvent.click(turnOn);
     // The shell's claim dialog, not avibe.bot: only the locale goes with it; asked once.
-    expect(assign).toHaveBeenCalledExactlyOnceWith('avibe://desktop/claim?locale=en');
-    expect((turnOn as HTMLButtonElement).disabled).toBe(true);
+    expect(assign).toHaveBeenLastCalledWith('avibe://desktop/claim?locale=en');
+    expect(shell.opened).toBe(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(turnOn.disabled).toBe(true);
     fireEvent.click(turnOn);
-    expect(assign).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledTimes(2);
     expect(claim).not.toHaveBeenCalled();
+
+    // The dialog bound this computer and gives the page back.
+    status.mockResolvedValue({ ok: true, enabled: true, paired: true, running: true } as never);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    visibility.mockReturnValue('visible');
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(await screen.findByTestId('devices')).toBeTruthy();
+    expect(mock.api.mutateConfig).toHaveBeenCalledExactlyOnceWith(FINISH_EN);
   });
   it('keeps a remote Runtime completion local to that Runtime', async () => {
     desktop('remote'); fireEvent.click(await setup());

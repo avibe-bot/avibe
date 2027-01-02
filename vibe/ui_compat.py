@@ -472,7 +472,7 @@ class CompatApp(FastAPI):
                         break
                 if response is None:
                     if parse_json:
-                        compat_request._body_present = bool(await starlette_request.body())
+                        compat_request._body_present = bool(await bounded_body(starlette_request))
                         compat_request._json_payload = await _read_json_payload(starlette_request)
                     response = normalize_response(await run_maybe_async(func))
             except Exception as exc:
@@ -528,7 +528,7 @@ class CompatApp(FastAPI):
                         response = normalize_response(result)
                         break
                 if response is None:
-                    compat_request._body_present = bool(await starlette_request.body())
+                    compat_request._body_present = bool(await bounded_body(starlette_request))
                     try:
                         compat_request._json_payload = await _read_json_payload(starlette_request)
                     except HTTPException as exc:
@@ -572,16 +572,33 @@ def _test_remote_addr_from_scope(scope: Any) -> str | None:
     )
 
 
+async def bounded_body(request: FastAPIRequest) -> bytes:
+    """The body, or 413 as soon as it is larger than ``request.state.body_limit``, which the sign-in hook sets where nobody need be signed in."""
+    limit = getattr(request.state, "body_limit", None)
+    if limit is None or hasattr(request, "_body"):
+        return await request.body()
+    declared = request.headers.get("content-length", "")
+    if declared.isdecimal() and (len(declared) > 12 or int(declared) > limit):
+        raise HTTPException(status_code=413, detail="Request body too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise HTTPException(status_code=413, detail="Request body too large")
+    request._body = bytes(body)  # Where Starlette itself keeps it, for whoever reads it next.
+    return request._body
+
+
 async def _read_json_payload(request: FastAPIRequest) -> Any:
     content_type = request.headers.get("content-type", "")
     if not is_json_content_type(content_type):
         return None
-    body = await request.body()
+    body = await bounded_body(request)
     if not body:
         return None
     try:
         return await run_in_threadpool(json.loads, body)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # Not JSON, not text, a number of thousands of digits, or nested too deep.
         raise HTTPException(status_code=400, detail="Malformed JSON")
 
 

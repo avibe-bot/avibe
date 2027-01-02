@@ -174,8 +174,9 @@ export type Reach =
   /** Not bound, in a browser: one action, the name is chosen at avibe.bot. */
   | { state: 'off'; surface: 'browser'; busy?: boolean; problem?: ClaimProblem }
   /** The Desktop App on this computer: one action, which asks the shell for its claim dialog (the
-   *  App's own sign-in if needed, then the name). `busy`: that request was just sent. */
-  | { state: 'off'; surface: 'desktop'; busy?: boolean }
+   *  App's own sign-in if needed, then the name). `busy`: that request was just sent. `refused`: the
+   *  shell did not open the dialog for it. */
+  | { state: 'off'; surface: 'desktop'; busy?: boolean; refused?: boolean }
   /** Turning on. `waiting`: the request is open and not approved at avibe.bot yet; it can be
    *  cancelled. `retrying`: open, and the instance is trying avibe.bot again after it could not be
    *  reached or asked to wait. Otherwise avibe.bot approved and this computer is binding. */
