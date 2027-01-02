@@ -180,19 +180,24 @@ function lookForTheLine(): void {
   probeTimer = setTimeout(() => void probe(), probeTries < LINE_PROBE_FAST_TRIES ? LINE_PROBE_MS : LINE_PROBE_SLOW_MS);
 }
 
+async function askForTheLine(): Promise<boolean> {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
+  // While the database is being updated the page server answers, and nothing else does.
+  const there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
+    .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
+    .catch(() => false);
+  clearTimeout(deadline);
+  return there;
+}
+
 async function probe(): Promise<void> {
+  const mine = probeTimer;
   // Nobody looks at the page: its reads keep their own pauses, and its return asks them all.
   const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-  let there = false;
-  if (!hidden) {
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), LINE_PROBE_DEADLINE_MS);
-    // While the database is being updated the page server answers, and nothing else does.
-    there = await fetch('/health', { cache: 'no-store', signal: controller.signal })
-      .then(async (answer) => answer.ok && (await answer.json().catch(() => null) as { phase?: unknown } | null)?.phase !== 'database_migrating')
-      .catch(() => false);
-    clearTimeout(deadline);
-  }
+  const there = !hidden && await askForTheLine();
+  // Nobody waited any more meanwhile: whoever waits now has a question of his own out.
+  if (probeTimer !== mine) return;
   probeTimer = null;
   if (waiting.size === 0) {
     probeTries = 0;
@@ -261,6 +266,21 @@ export async function untilAnswered(
       pause(key, joined);
     }
   });
+}
+
+/**
+ * Resolves once this instance answers: with false when it does at once, with true when the line was away.
+ * It is a waiting read like any other, and ends like one: rejects when its `signal` is aborted, or the reader changes.
+ */
+export async function whenLineStands(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) throw abortReasonOf(signal);
+  let away = false;
+  const ask = async () => {
+    if (!await askForTheLine()) throw new TypeError('No line');
+    return new Response(null);
+  };
+  await untilAnswered(ask, ask, { key: 'the line', signal, onUnanswered: () => { away = true; } });
+  return away;
 }
 
 /** Ends every waiting read, as if its caller had left. */

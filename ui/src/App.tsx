@@ -111,36 +111,36 @@ import { onPageReactivated } from './lib/pageActivity';
 // Apps layer pages are lazy: they share their chunk with the windowed app bodies
 // (registry.tsx) instead of being pulled into the main entry by these routes, so
 // the file browser / xterm code loads only when an app actually opens.
-const HealthLandingPage = lazyPage(() => import('./components/health/HealthRequest').then((m) => m.default));
-const AppsFileBrowserPage = lazyPage(() =>
+const HealthLandingPage = routePage(() => import('./components/health/HealthRequest').then((m) => m.default));
+const AppsFileBrowserPage = routePage(() =>
   withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => m.AppsFileBrowserPage),
 );
-const AppsTerminalPage = lazyPage(() =>
+const AppsTerminalPage = routePage(() =>
   withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => m.AppsTerminalPage),
 );
-const AppsEditorPage = lazyPage(() =>
+const AppsEditorPage = routePage(() =>
   withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
-const NewDevicePasskeyPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDevicePasskeyPage')).then((m) => m.NewDevicePasskeyPage));
-const NewDeviceWaitPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceWaitPage')).then((m) => m.NewDeviceWaitPage));
-const NewDeviceLinkPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceLinkPage')).then((m) => m.NewDeviceLinkPage));
+const NewDevicePasskeyPage = routePage(() => withCopy('settings', () => import('./components/devices/NewDevicePasskeyPage')).then((m) => m.NewDevicePasskeyPage));
+const NewDeviceWaitPage = routePage(() => withCopy('settings', () => import('./components/devices/NewDeviceWaitPage')).then((m) => m.NewDeviceWaitPage));
+const NewDeviceLinkPage = routePage(() => withCopy('settings', () => import('./components/devices/NewDeviceLinkPage')).then((m) => m.NewDeviceLinkPage));
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
-const PhoneAppPage = lazyPage(() => import('./components/apps/PhoneAppPage').then((m) => m.PhoneAppPage));
-const LibraryAppBody = lazyPage(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => m.LibraryApp));
-const ModelHubAppBody = lazyPage(() => import('./apps/ModelHubApp').then((m) => m.ModelHubApp));
+const PhoneAppPage = routePage(() => import('./components/apps/PhoneAppPage').then((m) => m.PhoneAppPage));
+const LibraryAppBody = routePage(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => m.LibraryApp));
+const ModelHubAppBody = routePage(() => import('./apps/ModelHubApp').then((m) => m.ModelHubApp));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
 // lookup load only when a pinned page is opened, not into the main entry.
-const ShowPageRoute = lazyPage(() =>
+const ShowPageRoute = routePage(() =>
   import('./components/apps/ShowPageRoute').then((m) => m.ShowPageRoute),
 );
 // Settings → Models (Model Hub, L4). Lazy so its code + framer-motion Reorder
 // stay out of the main entry. The backend capability gate below must accept the
 // route before React renders this lazy component and requests its chunk.
 // Its copy is the Settings surface's (src/i18n/surfaceCopy.ts), which loads with it.
-const SettingsModelsPage = lazyPage(() =>
+const SettingsModelsPage = routePage(() =>
   withCopy('settings', () => import('./components/settings/models/SettingsModelsPage'))
     .then((m) => m.SettingsModelsPage),
 );
@@ -149,7 +149,7 @@ import { MODEL_HUB_SETTINGS_PATH } from './components/settings/models/modelHubRo
 import { SETTINGS_LANDING_PATH } from './lib/adminNavigation';
 import { settingsOverlayOriginFromState, SETUP_VISIT_SETTINGS_PATHS } from './lib/settingsOverlay';
 import { isSetupComplete } from './lib/setupState';
-import { lazyPage } from './lib/lazyPage';
+import { routePage } from './lib/lazyPage';
 import { isNativeShell, onNativePushOpened } from './lib/native';
 import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { bootSessionGeneration, forgetBootSession, readBootSession, recordBootSession } from './lib/bootSession';
