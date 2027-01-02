@@ -13,6 +13,8 @@ import inspect
 import json
 import time
 
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import select
 
@@ -91,7 +93,7 @@ class _SQLite:
             _session(conn, SESSION, self.scope)
         store = SQLiteTranscriptStore(self.engine)
         self.store = (
-            AdapterTranscriptStore(store, self.engine, environment=lambda _: {}, on_response=lambda *_: None)
+            AdapterTranscriptStore(store, self.engine, environment=AsyncMock(return_value={}), on_response=lambda *_: None)
             if adapter
             else store
         )
