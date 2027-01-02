@@ -365,6 +365,13 @@ WINDOWS_STARTUP_PRELOAD_PATHS = frozenset({
     'vibe/system_secrets.py',
     'tests/test_restart_startup_exit.py',
 })
+# Test the installed controller and actual command jobs with the offline source pair.
+WINDOWS_SOURCE_PATHS = frozenset({
+    'core/windows_source_process.py', 'core/windows_source_service.py', 'vibe/windows_source.py',
+    'core/avault_verification.py', 'vibe/vault_sources.py', 'storage/vault_sources.py',
+    'tests/test_windows_source.py', 'tests/test_vault_sources.py',
+    'tests/e2e/windows_source_service.py', 'tests/e2e/source_box.rs',
+})
 # Mail slots and pipe handling need native Windows proof, not the browser portfolio.
 WINDOWS_MAIL_CUSTODY_PATHS = frozenset({
     'vibe/mail_custody.py', 'vibe/mail_identity.py',
@@ -586,6 +593,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
         extra_jobs = extra_jobs | {'windows-agent'}
     if any(p in WINDOWS_STARTUP_PRELOAD_PATHS for p in paths):
         groups = groups | {'windows-startup-preload'}
+        extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if not WINDOWS_SOURCE_PATHS.isdisjoint(paths):
+        groups = groups | {'windows-source'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
     if not WINDOWS_MAIL_CUSTODY_PATHS.isdisjoint(paths):
         groups = groups | {'windows-mail-custody'}

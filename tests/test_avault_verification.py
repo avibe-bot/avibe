@@ -382,10 +382,11 @@ def test_loader_env_isolation_posix_and_windows(monkeypatch):
 
     monkeypatch.setattr(av.os, "name", "nt")
     monkeypatch.setattr(av, "_windows_trusted_system_dirs", lambda: (r"C:\Windows\System32", r"C:\Windows"))
-    win_env = av.build_avault_subprocess_env(
-        base_env={"Path": r"C:\attacker", "SYSTEMROOT": r"C:\fake", "KEEP": "1"},
-        deliver_run=False,
-    )
+    base = {"Path": r"C:\attacker", "SYSTEMROOT": r"C:\fake", "KEEP": "1",
+            "AvaUlt_OP_Lifetime": "111", "AVAULT_SOURCE_RESULT": "222"}
+    for deliver_run in (True, False):
+        win_env = av.build_avault_subprocess_env(base_env=base, deliver_run=deliver_run)
+        assert not {k.upper() for k in win_env} & {"AVAULT_OP_LIFETIME", "AVAULT_SOURCE_RESULT"}
     assert win_env["PATH"] == r"C:\Windows\System32"
     assert win_env["SystemRoot"] == r"C:\Windows"
     assert win_env["WINDIR"] == r"C:\Windows"

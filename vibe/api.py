@@ -3230,6 +3230,15 @@ def avault_supports_onepassword() -> bool:
     """
     import tempfile
 
+    if os.name == "nt":
+        from vibe.windows_source import verified_pair
+        from storage.vault_service import SourceError
+
+        try:
+            verified_pair()
+        except SourceError:
+            return False
+        return True
     if platform.system() not in {"Darwin", "Linux"}:
         return False
     try:
@@ -13128,13 +13137,16 @@ def _persist_avault_cli_path(path: str) -> None:
 def _extract_avault_binary(archive_bytes: bytes, output_path: Path, member_name: str = "avault") -> Path | None:
     import io
     import tarfile
-    from core.avault_verification import OP_HELPER_NAME
+    from core.avault_verification import OP_HELPER_NAME, WINDOWS_OP_HELPER_NAME
 
     output_real = output_path.parent.resolve()
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
         members = archive.getmembers()
         binaries = [item for item in members if item.name == member_name]
-        helpers = [item for item in members if member_name == "avault" and OP_HELPER_NAME.fullmatch(item.name)]
+        helper_name = WINDOWS_OP_HELPER_NAME if member_name == "avault.exe" else OP_HELPER_NAME
+        helpers = [item for item in members if helper_name.fullmatch(item.name)]
+        if member_name == "avault.exe" and helpers and (len(members) != 2 or not 0 < helpers[0].size <= 128 * 1024 * 1024):
+            raise ValueError("invalid Windows helper archive")
         if len(binaries) != 1 or len(helpers) > 1:
             raise ValueError("archive does not contain an unambiguous avault executable")
         for member in binaries + helpers:
@@ -13163,6 +13175,9 @@ def _activate_avault(install_path: Path, *, had_prior_binary: bool) -> None:
 
     clear_avault_verification_cache()
     _persist_avault_cli_path(str(install_path))
+    if os.name == "nt":
+        from vibe.internal_client import retire_windows_sources
+        retire_windows_sources()
     _reset_avault_agent_after_binary_change(reason="install_avault")
     if had_prior_binary:
         _check_avault_keychain_authorization_after_upgrade()
@@ -13277,7 +13292,12 @@ def install_avault(force: bool = False) -> dict:
                     "output": f"expected binary {expected_bin_sha256}, got {actual_bin_sha256}",
                     "path": None,
                 }
-            if not target.startswith("windows-"):
+            if target.startswith("windows-"):
+                if helper is not None:
+                    # The running image is in a separate immutable generation,
+                    # never this download directory. Publish its sibling first.
+                    os.replace(helper, install_path.with_name(helper.name))
+            else:
                 tmp_path.chmod(0o755)
                 _clear_macos_quarantine(tmp_path)
                 if helper is not None:

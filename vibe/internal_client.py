@@ -430,6 +430,49 @@ def publish_event_sync(
         raise InternalServerUnavailable(str(exc)) from exc
 
 
+def retire_windows_sources() -> None:
+    """Retire helpers across a binary or home change, including from another process."""
+    if _platform_name() != "nt":
+        return
+    from storage.vault_service import SourceError
+    from vibe import runtime
+
+    # A crashed controller can leave a descriptor pointing at a recycled port.
+    # Only absence of the service lock (or holding it for offline maintenance)
+    # proves there is no controller to notify. A missing listener alone cannot.
+    if runtime.offline_maintenance_holds_service_lock() or runtime.service_instance_lock_available()[0]:
+        return
+    frame = windows_source_session_sync({"type": "source.reset"})
+    if frame.get("ok") is not True:
+        raise SourceError("failed")
+
+
+def windows_source_session_sync(payload: dict[str, Any]) -> dict[str, Any]:
+    """One authenticated lifecycle request, never a retry or a delivery relay."""
+    from storage.vault_service import SourceError
+
+    try:
+        endpoint = _resolve_endpoint(None)
+        if _platform_name() != "nt" or not isinstance(endpoint.descriptor, control_ipc.ControlIpcDescriptor):
+            raise SourceError("agent_required")
+        with httpx.Client(
+            transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(195, connect=5), trust_env=False,
+        ) as client:
+            response = client.post("/internal/vault/source-session", json=payload)
+            _validate_response(response, endpoint)
+            if response.status_code == 404 and payload == {"type": "source.reset"}:
+                # A verified earlier controller cannot own a Windows helper.
+                return {"ok": True, "result": {}}
+            if response.status_code == 200:
+                frame = response.json()
+                if isinstance(frame, dict) and type(frame.get("ok")) is bool:
+                    return frame
+    except (InternalServerUnavailable, InternalServerTimeout, OSError, ValueError, httpx.HTTPError):
+        pass
+    raise SourceError("agent_required") from None
+
+
 def control_request_sync(
     payload: dict[str, Any],
     *,

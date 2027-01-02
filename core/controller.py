@@ -2913,6 +2913,12 @@ class Controller:
         """Join passive recovery owners before allowing the loop to stop."""
 
         logger.info("Controller shutdown started: %s", reason)
+        if (sessions := getattr(self, "windows_source_sessions", None)) is not None:
+            try:
+                await asyncio.to_thread(sessions.retire, stop=True)
+            except Exception:
+                self._shutdown_tainted = True
+                logger.warning("Could not confirm source helper exit")
         if (stop := getattr(self, "stop_browser_listener", None)) is not None:
             stop()
         if (browser_controller := getattr(self, "browser_controller", None)) is not None:
@@ -3452,6 +3458,11 @@ class Controller:
                 child_owner.sweep()
             except Exception:
                 logger.warning("Configured ACP recovery deferred", exc_info=False)
+        if (sessions := getattr(self, "windows_source_sessions", None)) is not None:
+            try:
+                sessions.reap()
+            except OSError:
+                logger.warning("Could not observe Windows source helper exit")
         if not getattr(self, "_avault_orphans_reaped", False) and not (cancel_event and cancel_event.is_set()):
             from vibe import api
 

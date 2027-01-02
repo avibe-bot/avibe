@@ -1033,6 +1033,19 @@ def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str
 
 
 OP_HELPER_NAME = re.compile(r"avault-op-[0-9a-f]{12}")
+WINDOWS_OP_HELPER_NAME = re.compile(r"avault-op-[0-9a-f]{12}\.exe")
+
+
+def _windows_helper_layout(path: Path, info: os.stat_result) -> bool:
+    return (
+        bool(WINDOWS_OP_HELPER_NAME.fullmatch(path.name))
+        and stat.S_ISREG(info.st_mode)
+        and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        and not info.st_mode & stat.S_IWRITE
+        and info.st_nlink == 1
+        and 0 < info.st_size <= 128 * 1024 * 1024
+        and is_private(path, info.st_mode)
+    )
 
 
 def _verify_staged_avault_path_stat(
@@ -1053,20 +1066,21 @@ def _verify_staged_avault_path_stat(
     except OSError:
         return None
     if entries != [expected_binary_name]:
-        # Exactly one inert sibling is allowed on resident-agent platforms.
-        # Only avault authenticates its bytes and starts it. This checks the
-        # generation layout, not the helper digest, and never changes the
-        # checks on the file Python is about to run.
-        if os.name == "nt" or expected_binary_name != "avault" or len(entries) != 2 or expected_binary_name not in entries:
+        # One inert sibling, never a DLL or an additional search directory.
+        # avault verifies the full pin again under its launch lock.
+        if len(entries) != 2 or expected_binary_name not in entries:
             return None
         entries.remove(expected_binary_name)
-        if not OP_HELPER_NAME.fullmatch(entries[0]):
-            return None
+        sibling = gen_dir / entries[0]
         try:
-            st = (gen_dir / entries[0]).lstat()
+            st = sibling.lstat()
+            if os.name == "nt":
+                if expected_binary_name != "avault.exe" or not _windows_helper_layout(sibling, st):
+                    return None
+            elif (expected_binary_name != "avault" or not OP_HELPER_NAME.fullmatch(sibling.name)
+                  or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o500):
+                return None
         except OSError:
-            return None
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o500:
             return None
     return _verify_private_executable_file_strict_stat(
         bin_path,
@@ -1359,6 +1373,64 @@ def _staging_lock(stage_root: Path) -> Iterator[None]:
                 pass
 
 
+def stage_windows_source_helper(launch: VerifiedAvaultLaunch, *, name: str, sha256: str) -> Path:
+    """Publish just the image named and pinned by this verified Windows CLI.
+
+    Never replace a staged image. The executable can outlive its launcher, and
+    avault checks its full SHA-256 again with the image and its parents locked.
+    """
+    from core.private_fs import windows_security
+
+    if (os.name != "nt" or not launch.target.startswith("windows-")
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256) or name != f"avault-op-{sha256[:12]}.exe"):
+        raise AvaultStagingError("invalid Windows helper pin")
+    directory = Path(launch.exec_dir)
+    target = directory / name
+    with _staging_lock(directory.parent):
+        if not verify_staged_avault_path(launch.exec_path, expected_binary_name="avault.exe",
+                                         expected_sha256=launch.sha256, expected_size=launch.size):
+            raise AvaultStagingError("unverified Windows generation")
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            if os.listdir(directory) != ["avault.exe"]:
+                raise AvaultStagingError("different Windows helper present")
+            source = Path(launch.resolved_source_path).with_name(name)
+            info = source.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not 0 < info.st_size <= 128 * 1024 * 1024):
+                raise AvaultStagingError("invalid Windows helper file")
+            fd, tmp = windows_security().create_private_temporary_file(directory.parent / name)
+            try:
+                with os.fdopen(fd, "w+b") as out, source.open("rb") as src:
+                    if _stat_identity(os.fstat(src.fileno())) != _stat_identity(info):
+                        raise AvaultStagingError("Windows helper changed before staging")
+                    remaining = info.st_size
+                    while remaining:
+                        block = src.read(min(remaining, _HASH_CHUNK_BYTES))
+                        if not block:
+                            raise AvaultStagingError("truncated Windows helper")
+                        out.write(block)
+                        remaining -= len(block)
+                    out.flush()
+                    out.seek(0)
+                    if src.read(1) or _hash_open_fd_bounded(fd, info.st_size) != sha256:
+                        raise AvaultStagingError("Windows helper digest mismatch")
+                    os.fsync(fd)
+                tmp.chmod(stat.S_IREAD)
+                os.rename(tmp, target)  # Fails if the destination exists on Windows.
+            finally:
+                if tmp.exists():
+                    tmp.chmod(stat.S_IWRITE)
+                    tmp.unlink()
+        info = target.lstat()
+        if not _windows_helper_layout(target, info) or not _validate_private_executable_file_strict(
+            target, expected_sha256=sha256, expected_size=info.st_size,
+        ):
+            raise AvaultStagingError("unverified Windows helper")
+        return target
+
+
 def _stage_verified_candidate_from_path(
     candidate_path: str,
     *,
@@ -1647,6 +1719,9 @@ def build_avault_subprocess_env(
     for key, value in source.items():
         upper = key.upper()
         if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_")):
+            continue
+        if is_windows and upper in {"AVAULT_OP_LIFETIME", "AVAULT_SOURCE_RESULT"}:
+            # Only the source launcher may supply a control handle it just created.
             continue
         if upper in {"AVAULT_HOME", "HOME"} and _store_env_needs_anchoring(value, is_windows=is_windows):
             # Anchor empty, relative, or Windows drive-relative AVAULT_HOME / HOME

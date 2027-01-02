@@ -648,7 +648,9 @@
       "busy": "Too many uses are waiting for 1Password just now. Try again in a moment.",
       "memory_limit": "This computer cannot give more locked memory: too many 1Password fields are in use at once. Use fewer and try again.",
       "member_limit": "Members' looks into 1Password are used up for today; the owner of this Avibe can still open it.",
-      "not_to_file": "An entry from 1Password is not written into a file. Hand it to a command with vibe vault run."
+      "not_to_file": "An entry from 1Password is not written into a file. Hand it to a command with vibe vault run.",
+      "pipe_untrusted": "Another account on this computer is using Avibe's connection, so these entries can't be used for now. Nothing has been handed to it.",
+      "session_unavailable": "Avibe was started remotely, and that way it can't open the 1Password token. Start Avibe again while signed in at this computer."
     },
     "policy": {
       "invalid_request": "This signing-policy request is invalid. Refresh and try again.",

@@ -939,6 +939,66 @@ async def test_unix_same_check_as_on_windows(monkeypatch):
         assert not Path(f"{path}.ipc/endpoint.json").exists()
 
 
+@pytest.mark.asyncio
+async def test_windows_source_session_accepts_only_authenticated_lifecycle_requests(monkeypatch):
+    # Even a legacy local caller without current credentials must not obtain a
+    # receiver, start a helper, reset another session or relay a command.
+    from types import SimpleNamespace
+    from vibe import api
+
+    monkeypatch.setattr(internal_server, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    controller = _controller_double()
+    descriptor = _descriptor()
+    app = internal_server.create_app(controller, instance_id=descriptor.instance_id, bearer_token=descriptor.bearer_token)
+    endpoint = control_ipc.ControlIpcClientEndpoint(transport="tcp", descriptor=descriptor)
+    route = "/internal/vault/source-session"
+    reset = {"type": "source.reset"}
+    monkeypatch.setattr(api, "_vault_engine", lambda: pytest.fail("reset must not open a closing home"))
+    with patch.object(controller.windows_source_sessions, "retire") as retire:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=endpoint.base_url) as client:
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                assert (await client.post(route, headers=headers, json=reset)).status_code == 401
+            retire.assert_not_called()
+            response = await client.post(route, headers=endpoint.headers, json=reset)
+            assert response.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] == descriptor.instance_id
+            assert response.json() == {"ok": True, "result": {}}
+            retire.assert_called_once_with()
+            monkeypatch.setattr(api, "_vault_engine", lambda: object())
+            refused = await client.post(route, headers=endpoint.headers, json={
+                "type": "deliver.run", "source_id": "a" * 32, "command": ["never"],
+            })
+            assert refused.json() == {"ok": False, "code": "wrong_kind"}
+            large = await client.post(route, headers=endpoint.headers, content=b" " * ((1 << 20) + 1))
+            assert large.json() == {"ok": False, "code": "too_large"}
+
+
+def test_windows_source_session_rejects_stale_instance_without_replay(monkeypatch, tmp_path):
+    from storage.vault_service import SourceError
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(internal_client, "_platform_name", lambda: "nt")
+    descriptor = _descriptor()
+    control_ipc.write_descriptor_atomic(control_ipc.default_descriptor_path(), descriptor)
+    calls = []
+
+    def stale(request):
+        assert request.headers["Authorization"] == "Bearer " + descriptor.bearer_token
+        calls.append(request.url.path)
+        return httpx.Response(200, headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: "b" * 32}, json={"ok": True, "result": {}})
+
+    monkeypatch.setattr(internal_client, "_sync_transport", lambda endpoint: httpx.MockTransport(stale))
+    # After a crash the descriptor may still exist, but the service lock is
+    # available. Neither block offline repair nor post to a recycled port.
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (True, None))
+    internal_client.retire_windows_sources()
+    assert not calls
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (False, None))
+    with pytest.raises(SourceError) as err:
+        internal_client.retire_windows_sources()
+    assert err.value.code == "agent_required" and calls == ["/internal/vault/source-session"]
+
+
 def test_real_windows_loopback_auth_and_non_ascii_event_sse(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(internal_client, "_platform_name", lambda: "nt")

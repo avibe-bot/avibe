@@ -3422,6 +3422,25 @@ def test_mail_paths_select_native_windows_custody_without_browser_proofs():
         assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
 
 
+def test_windows_source_protocol_changes_run_the_installed_pair_and_native_tests():
+    # A new client or even the fixture alone used to select only Linux, where
+    # a synthetic transport cannot detect that an ending job killed the helper.
+    from scripts.ci_fast_pr import selected
+    from scripts.ci_scope import windows_source_pair_route
+
+    for path in ("core/windows_source_process.py", "core/windows_source_service.py", "vibe/windows_source.py",
+                 "tests/test_windows_source.py", "tests/e2e/windows_source_service.py", "tests/e2e/source_box.rs",
+                 "vibe/vault_sources.py", "storage/vault_sources.py", "core/avault_verification.py"):
+        changed = scope(path)._replace(verified_paths=(path,), verified_checkout="a" * 40)
+        assert {"build-linux-artifacts", "windows-control-ipc"} <= selected(changed)[1], path
+        assert windows_source_pair_route(changed) == "run"
+    assert windows_source_pair_route(scope("docs/a.md")._replace(verified_paths=("docs/a.md",), verified_checkout="b" * 40)) == "skip"
+    steps = workflow()["jobs"]["windows-control-ipc"]["steps"]
+    assert any("tests/test_windows_source.py" in step.get("run", "") and not step.get("if") for step in steps)
+    assert any("-m tests.e2e.windows_source_service" in step.get("run", "") and not step.get("continue-on-error")
+               and step.get("if") == "needs.changes.outputs.windows_source_pair == 'run'" for step in steps)
+
+
 def test_connector_origin_paths_run_the_whole_file_on_windows():
     from scripts.ci_fast_pr import LINUX, selected
 

@@ -140,6 +140,303 @@ def _spent(engine, sid=SID):
         return conn.scalar(select(func.sum(vault_source_requests.c.requests)).where(vault_source_requests.c.source_id == sid))
 
 
+@pytest.fixture
+def windows_home(home, monkeypatch, tmp_path):
+    """Real SQL, session owner and OS lifetime pipes; stand in only for Windows binaries and IPC."""
+    import os
+    import time
+    from core import windows_source_service as service
+    from vibe import internal_client, windows_source as wire
+
+    engine, agent = home
+    sessions = service.SourceSessions()
+    pair = wire.Pair(SimpleNamespace(sha256="d" * 64), tmp_path / "avault-op-0123456789ab.exe")
+    state = SimpleNamespace(sessions=sessions, agent=agent, starts=[], calls=[], frames=[], failure=None, private=False,
+                            pair=pair, scheme="machine-dpapi-aesgcm-v1", short=False, closed=[])
+    readers = {}
+
+    class Process:
+        def __init__(self, pid, image):
+            assert image == pair.image
+            self.pid = pid
+            self.ended = False
+
+        def exited(self, timeout_ms=0):
+            if timeout_ms:
+                # A close, not a message or PID signal, ends the helper.
+                assert os.read(readers[self.pid], 1) == b""
+                self.ended = True
+            return self.ended
+
+        def close(self):
+            state.closed.append(self.pid)
+            os.close(readers.pop(self.pid))
+
+    def exchange(current, payload, *, lifetime=None, once=None):
+        assert current == pair
+        verb = payload["type"]
+        state.calls.append((verb, once))
+        assert (lifetime is not None) == (verb in {"source.connect", "source.ensure"})
+        if verb == "source.challenge":
+            return dict(ok=True, result=dict(public_key="fixture", fingerprint="public", protected_receiver="opaque-half"))
+        if verb == "source.ensure" and state.failure:
+            return dict(ok=False, code=state.failure, requests_by_source={SID: 3}, error="do not forward")
+        if verb == "source.ensure" and readers and not state.private:
+            return dict(ok=True, result=dict(started=False), requests=0)
+        if lifetime is not None:
+            pid = len(state.starts) + 1
+            state.starts.append(pid)
+            readers[pid] = os.dup(lifetime.fileno())
+            if verb == "source.ensure":
+                suffix = f"{pid:032x}" if state.private else None
+                return dict(ok=True, requests_by_source={SID: 8}, one_shot_sources=[SID] if suffix else [],
+                            result=dict(pid=pid, started=True, once=suffix))
+            assert payload["protected_receiver"] == "opaque-half"
+            frame = agent.exchange(payload)
+            frame["result"]["envelope"]["scheme"] = state.scheme
+            frame["result"]["pid"] = pid
+            return frame
+        if verb == "totp" and state.short:
+            if not payload.get("after_wait"):
+                return dict(ok=True, result=dict(next_period=60), requests=2)
+            return dict(ok=True, result=dict(code="123456", remaining_seconds=59, period=60, expires_at_unix=120), requests=2)
+        return agent.exchange(payload)
+
+    def ipc(payload):
+        assert payload["type"].startswith("source.") and "envelope" not in payload
+        frame = sessions.handle(engine, payload)
+        state.frames.append((payload, frame))
+        assert "opaque-half" not in json.dumps(state.frames)
+        return frame
+
+    monkeypatch.setattr(op, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(op, "time", SimpleNamespace(time=time.time, sleep=lambda delay: pytest.fail("unexpected retry")))
+    monkeypatch.setattr(wire, "verified_pair", lambda: pair)
+    monkeypatch.setattr(wire, "exchange", exchange)
+    monkeypatch.setattr(service, "HelperProcess", Process)
+    monkeypatch.setattr(internal_client, "windows_source_session_sync", ipc)
+    monkeypatch.setattr(api, "avault_agent_pubkey", lambda: pytest.fail("resident key used"))
+    yield engine, state
+    sessions.retire(stop=True)
+    assert not readers
+
+
+def test_windows_connect_binds_and_consumes_the_protected_receiver_only_in_service(windows_home):
+    engine, peer = windows_home
+    challenge = op.challenge(engine, dict(source_id=SID), user_context=OWNER, binding="browser")
+    assert challenge["public_key"] == "fixture" and "protected_receiver" not in challenge
+    with engine.connect() as conn:
+        assert "opaque-half" not in str(list(conn.scalars(select(state_meta.c.value_json))))
+    request = dict(peer.frames[0][0], type="source.connect", blind_box=BOX)
+    for wrong in ({"binding": "other"}, {"replaces": SECOND}, {"generation": "e" * 64}):
+        assert not peer.sessions.handle(engine, {**request, **wrong})["ok"]
+    assert not peer.sessions.handle(engine, request)["ok"] and not peer.starts
+    _connect(engine)
+    assert len(peer.starts) == 1 and _spent(engine) == 3
+    assert [verb for verb, _ in peer.calls][-3:] == ["source.connect", "source.list", "source.list"]
+    connect = peer.frames[-1][0]
+    assert not peer.sessions.handle(engine, connect)["ok"]
+    with engine.connect() as conn:
+        assert store.envelope(conn, SID)["scheme"] == "machine-dpapi-aesgcm-v1"
+        assert "opaque-half" not in str(list(conn.scalars(select(state_meta.c.value_json))))
+    assert not peer.sessions.handle(engine, dict(type="deliver.run", source_id=SID))["ok"]
+    assert not peer.sessions.handle(engine, dict(type="source.ensure", source_id=SID, generation="d" * 64, envelope={}))['ok']
+    op.disconnect(engine, SID, user_context=OWNER)
+    assert peer.closed == [1]
+    assert not peer.sessions.handle(engine, connect)["ok"] and peer.starts == [1]
+
+
+@pytest.mark.parametrize("code", ["pipe_untrusted", "session_unavailable", "cannot_open"])
+def test_windows_refusal_keeps_enrollment_and_recovers_without_a_new_token(windows_home, code):
+    engine, peer = windows_home
+    _connect(engine)
+    with engine.connect() as conn:
+        sealed = store.envelope(conn, SID)
+    peer.sessions.retire()
+    peer.failure = code
+    assert op.sync(engine, reason="manual", user_context=OWNER)["sources"][0]["last_code"] == code
+    assert peer.starts == [1] and _spent(engine) == 6
+    with engine.connect() as conn:
+        assert store.envelope(conn, SID) == sealed
+    peer.failure = None
+    assert not op.sync(engine, reason="manual", user_context=OWNER)["sources"][0]["last_code"]
+    assert peer.starts == [1, 2] and _spent(engine) == 15
+
+
+@pytest.mark.parametrize("private,cancel", [(True, False), (False, False), (True, True)])
+def test_windows_totp_wait_holds_no_lease_and_never_replays_after_cancel(windows_home, private, cancel):
+    engine, peer = windows_home
+    _connect(engine)
+    with engine.connect() as conn:
+        payload = dict(type="totp", min_ttl_secs=40, **store.SourceInput(store.envelope(conn, SID), A, LOGIN, "TOTP_" + A).wire("WORK"))
+    peer.private, peer.short = private, True
+    op.time.time = lambda: 25
+    waits = []
+
+    def wait(delay):
+        waits.append(delay)
+        assert peer.closed == ([2] if private else [])
+        if cancel:
+            raise KeyboardInterrupt
+
+    op.time.sleep = wait
+    if cancel:
+        with pytest.raises(KeyboardInterrupt):
+            op.deliver(payload)
+    else:
+        result = op.deliver(payload)
+        assert result["remaining_seconds"] >= 40 and result.get("one_shot_sources", []) == ([SID, SID] if private else [])
+    assert waits == [35.025]
+    count = 1 if cancel else 2
+    assert _spent(engine) == 3 + count * (10 if private else 2)
+    assert len(peer.starts) == 1 + (count if private else 0)
+    assert len([1 for op_name, _ in peer.calls if op_name == "source.ensure"]) == count
+    assert [once for verb, once in peer.calls if verb == "totp"] == (
+        [{SID: f"{pid:032x}"} for pid in peer.starts[1:]] if private else [{}] * count)
+
+
+@pytest.mark.parametrize("retirement", ["disconnect", "update", "stop"])
+def test_windows_retirement_fences_start_after_enrollment_read(windows_home, monkeypatch, retirement):
+    # Deterministic interleaving: the controller has read the old sealed row but
+    # has not registered a pipe writer when retirement returns.
+    engine, peer = windows_home
+    _connect(engine)
+    peer.sessions.retire()
+    original = store.envelope
+
+    def retiring_read(conn, sid):
+        sealed = original(conn, sid)
+        peer.sessions.retire(sid if retirement == "disconnect" else None, stop=retirement == "stop")
+        return sealed
+
+    monkeypatch.setattr(store, "envelope", retiring_read)
+    request = dict(type="source.ensure", source_id=SID, generation=peer.pair.launch.sha256)
+    result = peer.sessions.handle(engine, request)
+    assert not result["ok"] and peer.starts == [1]
+    monkeypatch.setattr(store, "envelope", original)
+    assert peer.sessions.handle(engine, request)["ok"] is (retirement != "stop")
+
+
+def test_windows_run_keeps_command_in_caller_and_retries_only_before_handoff(windows_home, monkeypatch, capsys):
+    engine, peer = windows_home
+    _connect(engine)
+    op.prepare(engine, ["WORK"], opening=True)
+    monkeypatch.setattr(cli, "_AgentRunOutputBridge", lambda *a, **kw: pytest.fail("Unix FIFOs on Windows"))
+    monkeypatch.setattr(cli, "os", SimpleNamespace(**{**vars(cli.os), "name": "nt"}))
+    delays = []
+    op.time.sleep = delays.append
+    peer.agent.busy = 2
+    args = _parse("run", "--env", "WORK", "--", cli.sys.executable, "one argument")
+    assert cli.cmd_vault_run(args) == 0, capsys.readouterr().err
+    assert delays == [2, 4] and peer.agent.commands_started == 1
+    assert peer.agent.calls[-1]["command"] == [cli.sys.executable, "one argument"]
+    assert not any("command" in request for request, _ in peer.frames)
+    with engine.connect() as conn:
+        assert vs.get_secret_meta(conn, "WORK")["use_count"] == 1
+    before = _spent(engine)
+    peer.agent.failure = ("deliver.run", "failed")
+    peer.private = True
+    assert cli.cmd_vault_run(args) == 1
+    refusal = capsys.readouterr().err
+    assert json.loads(refusal)["code"] == "failed" and "discard-this" not in refusal
+    assert delays == [2, 4] and _spent(engine) - before == 8 + 7 and peer.closed == [2]
+
+
+def test_windows_totp_rechecks_enrollment_before_the_final_start(windows_home):
+    engine, peer = windows_home
+    _connect(engine)
+    with engine.connect() as conn:
+        payload = dict(type="totp", **store.SourceInput(store.envelope(conn, SID), A, LOGIN, "TOTP_x").wire("WORK"))
+    peer.short = True
+    op.time.time = lambda: 25
+    op.time.sleep = lambda _: op.disconnect(engine, SID, user_context=OWNER)
+    with pytest.raises(vs.SourceError):
+        op.deliver(payload)
+    assert [verb for verb, _ in peer.calls].count("totp") == 1
+    assert [verb for verb, _ in peer.calls].count("source.ensure") == 1
+    assert peer.closed == [1]
+
+
+def test_windows_reset_marker_fences_new_launches_until_reset_finishes(windows_home, monkeypatch):
+    from vibe import binding_admission
+
+    engine, peer = windows_home
+    _connect(engine)
+    peer.sessions.retire()
+    monkeypatch.setattr(binding_admission, "reset_in_progress", lambda: True)
+    result = peer.sessions.handle(engine, dict(type="source.ensure", source_id=SID, generation=peer.pair.launch.sha256))
+    assert not result["ok"] and peer.starts == [1]
+
+
+def test_windows_shutdown_signals_a_pending_launcher_then_confirms_the_process_exited(windows_home, monkeypatch):
+    # Retirement can race the interval after the launcher receives the lifetime
+    # reader but before it returns the PID. A snapshot of known PIDs misses it.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from vibe import windows_source as wire
+
+    engine, peer = windows_home
+    _connect(engine)
+    peer.sessions.retire()
+    entered, closed = threading.Event(), threading.Event()
+    original, make_pipe = wire.exchange, wire.pipe
+
+    def observed_pipe():
+        reader, writer = make_pipe()
+        close = writer.close
+
+        def signal():
+            close()
+            closed.set()
+
+        writer.close = signal
+        return reader, writer
+
+    def pause(*args, **kwargs):
+        frame = original(*args, **kwargs)
+        entered.set()
+        assert closed.wait(5)
+        return frame
+
+    monkeypatch.setattr(wire, "pipe", observed_pipe)
+    monkeypatch.setattr(wire, "exchange", pause)
+    request = dict(type="source.ensure", source_id=SID, generation=peer.pair.launch.sha256)
+    with ThreadPoolExecutor(1) as worker:
+        pending = worker.submit(peer.sessions.handle, engine, request)
+        assert entered.wait(5)
+        peer.sessions.retire(stop=True)
+        assert peer.closed == [1, 2] and not pending.result(timeout=5)["ok"]
+    assert not peer.sessions.handle(engine, request)["ok"]
+
+
+def test_windows_late_forget_cannot_stop_a_reconnected_source(windows_home):
+    engine, peer = windows_home
+    _connect(engine)
+    result = peer.sessions.handle(engine, dict(type="source.forget", source_id=SID))
+    assert not result["ok"] and not peer.closed
+    assert not any(name == "source.forget" for name, _ in peer.calls)
+    _connect(engine, SECOND, replaces=SID)
+    assert peer.closed == [1]
+    op.disconnect(engine, SECOND, user_context=OWNER)
+    assert peer.closed == [1, 2]
+
+
+def test_windows_refuses_unix_envelope_and_consumes_challenge_across_reset(windows_home):
+    engine, peer = windows_home
+    peer.scheme = "machine-aesgcm-v1"
+    with pytest.raises(vs.SourceError):
+        _connect(engine)
+    assert peer.closed == [1]
+    with engine.connect() as conn:
+        assert not store.summaries(conn, user_context=OWNER)
+    record = op.challenge(engine, dict(source_id=SID), user_context=OWNER, binding="browser")
+    assert peer.sessions.handle(engine, dict(type="source.reset"))["ok"]
+    with pytest.raises(vs.SourceError):
+        op.connect(engine, dict(source_id=SID, blind_box=BOX, approval={k: record[k] for k in ("nonce", "expires_at_unix")}),
+                   user_context=OWNER, binding="browser")
+    assert peer.starts == [1]
+
+
 def test_source_schema_roundtrip_keeps_local_records(tmp_path):
     path = tmp_path / "upgrade.sqlite"
     parent, revision = "20270102_0170", "20270102_0171"

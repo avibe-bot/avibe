@@ -322,6 +322,13 @@ def _advance(record, *, open_source=None):
         _verify_stage(record, cfg)
     if phase == 'retire':
         ensure_sqlite_state()
+        if os.name == 'nt':
+            from vibe.internal_client import retire_windows_sources
+            from storage.vault_service import SourceError
+            try:
+                retire_windows_sources()
+            except (SourceError, OSError):
+                raise ClaimError('reset_in_progress') from None
         instance_address.drain_for_reset()
         remote._stop_direct_lifecycle_before_pairing_discard(cfg)
         from vibe.direct_certificates import discard_direct_certificates

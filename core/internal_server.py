@@ -2717,6 +2717,29 @@ def create_app(
             lane.wake()
         return {"ok": True}
 
+    if os.name == "nt" and instance_id and bearer_token:
+        from core.windows_source_service import SourceSessions
+
+        sessions = SourceSessions()
+        app.state.windows_source_sessions = controller.windows_source_sessions = sessions
+
+        @app.post("/internal/vault/source-session")
+        async def _source_session(request: Request) -> Any:
+            if not request.headers.get("authorization"):
+                return JSONResponse(status_code=401, content={"ok": False})
+            try:
+                payload = await _bounded_json_object(request, limit=1 << 20)
+            except _RequestBodyTooLarge:
+                return {"ok": False, "code": "too_large"}
+
+            def dispatch():
+                from vibe import api
+                # Retirement must work even with the database closed during reset.
+                engine = None if payload.get("type") in ("source.reset", "source.release") else api._vault_engine()
+                return sessions.handle(engine, payload)
+
+            return await asyncio.to_thread(dispatch)
+
     @app.post("/internal/vault/request-created")
     async def _vault_request_created(request: Request) -> Any:
         """Notify the originating IM session that a Vault request needs web review."""
@@ -2976,6 +2999,13 @@ async def serve(
                 if restore_task.done() and not restore_task.cancelled():
                     restore_task.exception()
     finally:
+        # A failed listener can disappear independently of normal shutdown.
+        # Never leave its private receiver or a lifetime writer in the controller.
+        if (sessions := getattr(app.state, "windows_source_sessions", None)) is not None:
+            try:
+                await asyncio.to_thread(sessions.retire, stop=True)
+            except Exception:
+                logger.warning("Could not confirm source helper exit on listener close")
         wakes = getattr(app.state, "delivery_wakes", None)
         if wakes is not None:
             await wakes.close()

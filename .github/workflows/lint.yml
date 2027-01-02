@@ -75,6 +75,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      windows_source_pair: ${{ steps.scope.outputs.windows_source_pair }}
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       desktop_clippy: ${{ steps.scope.outputs.desktop_clippy }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
@@ -2127,7 +2128,7 @@ jobs:
 
   windows-control-ipc:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: ${{ needs.changes.outputs.windows_source_pair == 'run' && 30 || 12 }}
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-control-ipc'] == 'run'
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
@@ -2192,6 +2193,9 @@ jobs:
 
       - name: Verify Windows Controller control IPC
         run: python -m pytest tests/test_control_ipc.py -q
+
+      - name: Verify Windows Vault staging, process identity, retirement and accounting
+        run: python -m pytest -q -ra tests/test_windows_source.py tests/test_vault_sources.py -k windows_
 
       # What the desktop app asks before it offers a name. Windows describes a file
       # by its path and by its open handle in different ways, which no other system does.
@@ -2310,6 +2314,51 @@ jobs:
             throw "Pinned ripgrep Windows fixture download failed; refusing to run tests without fixture archives."
           }
           python -m pytest -q -ra tests/test_ripgrep_runtime.py -k "pinned_windows_zip or six_platform or zip_entry"
+
+      # Build an offline pair only for changes to the source protocol. The
+      # controller must start it outside the supervised command's ending job.
+      - name: Check out the immutable offline Windows source peer
+        if: needs.changes.outputs.windows_source_pair == 'run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: avibe-bot/avault
+          ref: 32fa2c704fd9d5fb4261f382879b2a55e31c1731
+          path: .source-peer
+          persist-credentials: false
+      - name: Exercise the installed Windows service with a pinned offline pair
+        if: needs.changes.outputs.windows_source_pair == 'run'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOFLAGS: -mod=readonly
+          GOTOOLCHAIN: local
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\source-test"
+          Invoke-WebRequest 'https://go.dev/dl/go1.27.5.windows-amd64.zip' -OutFile "$root\go.zip"
+          if ((Get-FileHash "$root\go.zip" -Algorithm SHA256).Hash -ne 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847') { throw 'Unexpected Go archive' }
+          Expand-Archive -LiteralPath "$root\go.zip" -DestinationPath $root
+          $env:GOROOT = "$root\go"
+          Push-Location .source-peer\op-helper
+          & "$root\go\bin\go.exe" test -c -o "$root\peer.exe" .
+          Pop-Location
+          $pin = (Get-FileHash "$root\peer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Move-Item "$root\peer.exe" "$root\avault-op-$($pin.Substring(0,12)).exe"
+          New-Item -ItemType Directory -Force .source-peer\crates\avault-cli\examples | Out-Null
+          Copy-Item tests\e2e\source_box.rs .source-peer\crates\avault-cli\examples
+          Push-Location .source-peer
+          $env:AVAULT_OP_HELPER_SHA256 = $pin
+          cargo build --locked -p avault-cli --bin avault --example source_box
+          Remove-Item Env:AVAULT_OP_HELPER_SHA256
+          Copy-Item target\debug\avault.exe,target\debug\examples\source_box.exe $root
+          Pop-Location
+          # Install a second copy of this wheel in a disposable environment. No
+          # change to the checkout, the test job's install or a released pin.
+          python -m venv --system-site-packages "$root\venv"
+          $python = "$root\venv\Scripts\python.exe"
+          & $python -m pip install --no-index --ignore-installed --no-deps (Get-Item dist\*.whl).FullName
+          & $python -B -m tests.e2e.windows_source_service $root
 
   # Vibey's tools on real Windows: what the Linux shards cannot show is how
   # the same Python behaves there (no O_NONBLOCK, no fchmod before 3.13,
