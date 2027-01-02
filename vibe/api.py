@@ -12634,9 +12634,16 @@ def _avault_archive_url(target: str) -> str:
     )
 
 
+def _avault_release_target() -> str | None:
+    # Platform recognition is independent of release availability: an omitted
+    # Windows build must not disable verification of an earlier installed copy.
+    target = _avault_target()[0]
+    return target if target in _AVAULT_ARCHIVES else None
+
+
 def avault_download_url() -> str | None:
     """The pinned avault archive for this platform, or None without a build."""
-    target = _avault_target()[0]
+    target = _avault_release_target()
     return _avault_archive_url(target) if target else None
 
 
@@ -12660,6 +12667,18 @@ def _managed_avault_release_satisfies_p2() -> bool:
 
 def _managed_avault_release_satisfies_grant_delivery() -> bool:
     return _version_at_least(AVAULT_VERSION, AVAULT_GRANT_DELIVERY_MIN_VERSION)
+
+
+def _avault_no_build_result() -> dict:
+    platform_label = _avault_target()[1]
+    return {
+        "ok": False,
+        "message": backend_t("dependencies.avault.noBuild", platform=platform_label),
+        "reason": "avault_platform_unsupported",
+        "platform": platform_label,
+        "output": None,
+        "path": None,
+    }
 
 
 def _avault_p2_release_unavailable_result(
@@ -12697,7 +12716,7 @@ def _avault_ready_min_version() -> str:
 
 
 def _managed_avault_release_satisfies_ready_minimum() -> bool:
-    return _version_at_least(AVAULT_VERSION, _avault_ready_min_version())
+    return _avault_release_target() is not None and _version_at_least(AVAULT_VERSION, _avault_ready_min_version())
 
 
 def _get_or_publish_avault_agent_lock_manager(
@@ -13208,7 +13227,7 @@ def install_avault(force: bool = False) -> dict:
 
     import tempfile
 
-    target, platform_label = _avault_target()
+    target = _avault_release_target()
     if target is None:
         if path:
             return {
@@ -13219,14 +13238,7 @@ def install_avault(force: bool = False) -> dict:
                 "version": existing_version,
                 "changed": False,
             }
-        return {
-            "ok": False,
-            "message": backend_t("dependencies.avault.noBuild", platform=platform_label),
-            "reason": "avault_platform_unsupported",
-            "platform": platform_label,
-            "output": None,
-            "path": None,
-        }
+        return _avault_no_build_result()
 
     try:
         expected_sha256, size = _AVAULT_ARCHIVES[target]
@@ -13301,7 +13313,7 @@ def install_avault(force: bool = False) -> dict:
             "message": backend_t("dependencies.avault.installFailed", error=str(exc)),
             "reason": "avault_install_failed",
             "error": str(exc),
-            "platform": platform_label,
+            "platform": _avault_target()[1],
             "output": None,
             "path": None,
         }
@@ -13381,6 +13393,12 @@ def ensure_avault_installed(force: bool = False) -> dict:
                 "version": existing_version,
             }
         if existing and not existing_is_ready and force and not can_managed_install_ready:
+            if _avault_release_target() is None:
+                return {
+                    **_avault_no_build_result(),
+                    "installed": True, "changed": False, "status": "upgrade_required",
+                    "path": existing, "version": existing_version,
+                }
             return _avault_p2_release_unavailable_result(
                 existing=existing,
                 existing_version=existing_version,
@@ -15777,14 +15795,15 @@ def dependencies_status(*, offline: bool = False, dependency_ids: list[str] | No
         }
     if "avault" in requested:
         av = avault_status()
+        latest = AVAULT_VERSION if _avault_release_target() else None
         deps["avault"] = {
             "id": "avault",
             "kind": "tool",
             "required": True,
             "installed": av["installed"],
             "version": av.get("version"),
-            "latest_version": AVAULT_VERSION,
-            "has_update": bool(av["installed"] and not _version_at_least(av.get("version"), AVAULT_VERSION)),
+            "latest_version": latest,
+            "has_update": bool(latest and av["installed"] and not _version_at_least(av.get("version"), latest)),
             "status": av["status"],
             "authorization_required": bool(av["installed"]) and avault_authorization.authorization_required(),
         }

@@ -130,6 +130,52 @@ def test_reupgrade_reuses_verified_pin_without_download(monkeypatch, configured)
     assert not api.refresh_avault_if_stale()["changed"]
 
 
+@pytest.mark.parametrize(("machine", "target"), [("AMD64", "windows-x64"), ("ARM64", "windows-arm64")])
+def test_windows_keeps_verified_install_when_new_pin_has_no_windows_build(monkeypatch, machine, target):
+    # A release may omit both Windows archives. An older verified home still
+    # works; neither startup nor explicit repair should try the absent release.
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr(api, "AVAULT_VERSION", "0.1.23")
+    unix = {k: v for k, v in api._AVAULT_ARCHIVES.items() if not k.startswith("windows-")}
+    monkeypatch.setattr(api, "_AVAULT_ARCHIVES", unix)
+    old = b"verified earlier Windows build"
+    _patch_single_binary_table(monkeypatch, content=old, version="0.1.22", target=target)
+    binary = av.versioned_avault_path("0.1.22", target)
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(old)
+    binary.chmod(0o755)
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
+    monkeypatch.setattr(api, "_download_pinned_release_file", lambda *_: pytest.fail("absent archive requested"))
+    monkeypatch.setattr(api, "_activate_avault", lambda *a, **kw: pytest.fail("changed the selected binary"))
+    monkeypatch.setattr(api, "macos_login_session_state", lambda: None)
+
+    direct = api.install_avault(force=True)
+    with monkeypatch.context() as guard:
+        guard.setattr(api, "install_avault", lambda **kw: pytest.fail("tried to install the omitted build"))
+        for result in (direct, api.refresh_avault_if_stale(), api.ensure_avault_installed(force=True)):
+            assert result["ok"] and result["changed"] is False, result
+            assert result["version"] == "0.1.22" and result["path"] == str(binary.resolve())
+    (dep,) = api.dependencies_status(dependency_ids=["avault"])["deps"]
+    assert dep["installed"] and dep["status"] == "ready" and dep["version"] == "0.1.22"
+    assert dep["latest_version"] is None and not dep["has_update"] and api.avault_download_url() is None
+    launch = api._prepare_verified_avault_launch(min_version="0.1.22")
+    assert launch.resolved_source_path == str(binary.resolve()) and Path(launch.exec_path).read_bytes() == old
+    assert not av.versioned_avault_path("0.1.23", target).parent.exists()
+
+    # Neither the readiness floor nor the verification of the source file may be bypassed.
+    monkeypatch.setattr(api, "AVAULT_PROTECTED_RECORD_MIN_VERSION", "0.1.23")
+    assert api.avault_status()["status"] == "upgrade_required"
+    stale = api.refresh_avault_if_stale()
+    assert not stale["ok"] and stale["status"] == "upgrade_required" and not stale["changed"]
+    binary.write_bytes(b"X" * len(old))
+    assert not api.avault_status()["installed"]
+    missing = api.refresh_avault_if_stale()
+    assert not missing["ok"] and not missing["installed"] and missing["reason"] == "avault_platform_unsupported"
+    with pytest.raises(api.AvaultPreHandoffError):
+        api._prepare_verified_avault_launch()
+
+
 def test_planted_lookalike_is_never_executed_across_status_capabilities_and_channel_verifier(tmp_path, monkeypatch):
     marker = tmp_path / "executed.marker"
     lookalike = tmp_path / "avault"
