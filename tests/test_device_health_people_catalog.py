@@ -44,8 +44,83 @@ def test_list_is_local_self_scoped_and_keeps_a_siblings_unreadable_phone_out(pho
         assert access.apply(batch, {'authorization_revision': 1, 'members': [
             {'sub': 'member', 'access': 'viewer'}]}) == {'member': 'closed'}
         assert not read(them) and read(me) == {owner.device: both[owner.device]}
+        batch = access.reserve(2)
+        assert access.apply(batch, {'authorization_revision': 2, 'members': [
+            {'sub': 'member', 'access': 'member'}]}) == {'member': 'open'}
+        assert read(me) == both
         from storage import device_health_retirement as retire, device_health_source as sources
         with retire.writer() as reg:
+            key, value = reg.exec_driver_sql('SELECT key,value_json FROM state_meta WHERE key GLOB ?',
+                                              (sources.SLOT_PREFIX + '*',)).one()
+            reg.exec_driver_sql("UPDATE state_meta SET value_json='{' WHERE key=?", (key,))
+        assert read(me) == {member.device: both[member.device]}
+        assert set(read(them)) == {member.device}
+        with retire.writer() as reg:
+            reg.exec_driver_sql('UPDATE state_meta SET value_json=? WHERE key=?', (value, key))
             reg.exec_driver_sql("UPDATE state_meta SET value_json='{' WHERE key GLOB ?", (sources.MEMBER_PREFIX + '*',))
         assert read(me) == {owner.device: both[owner.device]}
         assert not asked and grants == grant_rows()
+
+
+def test_pre_partition_phone_is_never_an_unlinked_owner_phone(phones, install, monkeypatch):
+    # Shared TEXT scope and an owner_subject label from the older enrollment
+    # must not override a checked receipt. Listing cannot run the partition.
+    from storage import device_health_source as sources, device_health_retirement as retire
+    store, add = phones
+    phone = add('member', 'one').enroll()
+    grant = phone.setup(['steps'])[2]
+    send_count(phone, grant, 222)
+    with retire.writer() as reg, store.transaction() as db:
+        raw, = db.execute('SELECT identity FROM channel_health_proposals WHERE id=?', (grant,)).fetchone()
+        g = sources.published_grant(dict(grant=json.loads(raw), replay=None))
+        db.execute('UPDATE devices SET instance_id=?,owner_subject=? WHERE id=?', (g.instance, g.owner, g.mobile))
+        old = sources._slot_key(sources.grant_owner(g))
+        reg.exec_driver_sql('UPDATE state_meta SET key=? WHERE key=?', (old, sources.grant_key(g)))
+    remember_owner(install)
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'member': ('viewer', 'email')})
+    me = client(login(install, 'owner', 'owner'))
+    them = client(login(install, 'member', 'viewer'))
+    with serving_paired_origin(monkeypatch, install):
+        for browser, own in [(me, False), (them, True)]:
+            page = listing(browser)
+            assert not page['unlinked_health'] and page['health_history'] is own
+            feature, = [f for r in page['mine'] + page['others'] if r['id'] == phone.device
+                        for f in r['functions'] if f['kind'] == 'health']
+            assert feature['can_change'] is own
+    with store.transaction(read_only=True) as db:
+        assert db.execute('SELECT instance_id FROM devices WHERE id=?', (g.mobile,)).fetchone()[0] == g.instance
+
+
+def test_self_clear_is_not_another_persons_history_or_a_read_permission(phones, install, monkeypatch):
+    # An empty, pending or closed phone can have a grant to clear before a
+    # single day arrives. A member with neither consent nor days has nothing.
+    from core.handlers import devices
+    from tests.test_device_health_service import _asks
+    _, add = phones
+    owner, member = add('owner', 'one').enroll(), add('member', 'two').enroll()
+    send_count(owner, owner.setup(['steps'])[2], 111)
+    remember_owner(install)
+    mock_device_access(monkeypatch, {'member': ('member', 'email')})
+    browser = client(login(install, 'member', 'member'))
+    with serving_paired_origin(monkeypatch, install):
+        def check(history, action):
+            page = listing(browser)
+            assert page['health_history'] is history
+            assert bool(page['device_clear_action']) is action
+            assert not page['others'] and not page['unlinked_health']
+            return [f for row in page['mine'] for f in row['functions'] if f['kind'] == 'health']
+        assert not check(False, False)
+        grant = member.setup(['steps'])[2]
+        pending, = check(False, True)
+        assert pending['can_change'] and pending['diagnostic']['code'] == 'health_approved_waiting_for_phone'
+        batch = access.reserve(1)
+        assert access.apply(batch, {'authorization_revision': 1, 'members': [
+            {'sub': 'member', 'access': 'viewer'}]}) == {'member': 'closed'}
+        assert not check(False, True)
+        access.apply(access.reserve(2), {'authorization_revision': 2, 'members': [{'sub': 'member', 'access': 'member'}]})
+        send_count(member, grant, 222)
+        assert check(True, True)[0]['data'] == ['steps']
+        assert devices.disconnect_health(_asks(member))['disconnected']
+        assert not check(True, True)
+        assert devices.erase_health(_asks(member))['purged']
+        assert not check(False, False)

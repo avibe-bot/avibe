@@ -29,7 +29,8 @@ def _paired_reader(store):
         yield reader
 
 
-def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=_RELEASED_STORE):
+def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None,
+             paired_store=_RELEASED_STORE, list_fields=None):
     binding, subject, owner, caller = viewer
     gates.live_caller(conn, viewer, now)
     listed = device_registry.list_devices(binding, subject, owner=owner, caller=caller, now=now, paths=paths, conn=conn)
@@ -60,6 +61,23 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
         if not row["push_only"] and (row["kind"] == "iphone_app" or pref.get("schedule_capable")):
             functions.append({"kind": "schedule", "on": bool(pref.get("schedule_on", 1)), "can_change": own})
         row["functions"] = functions
+    if list_fields is not None:
+        # Only the list receives other people's metadata. Mutation snapshots
+        # and the activity/audit surface retain their existing authorization.
+        from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
+        history, own = _health_for_list(conn, rows, viewer, instance, health_identity, paired_store, now)
+        list_fields.update(health_history=history, _own_health=own or history is True)
+        try:
+            return _owner_health(conn, rows, viewer, instance, owner_email, now, health_identity, paired_store)
+        except ChannelRegistryUnavailable:
+            raise
+        except (MobileError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, RecursionError):
+            return rows, {}, []  # a damaged owner record does not hide a member's phone
+    return _owner_health(conn, rows, viewer, instance, owner_email, now, health_identity, paired_store)
+
+
+def _owner_health(conn, rows, viewer, instance, owner_email, now, health_identity, paired_store):
+    binding, _, owner, _ = viewer
     active_ids = {}
     unlinked = []
     health_scope = health_identity if health_identity is not None else (
@@ -147,20 +165,43 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         row['functions'].append({'kind':'health', 'on':True, 'data':[], 'can_change':True})
 
 
-def health_for_list(reg, rows, viewer, instance, identity, store, now):
+def _history_for_list(reg, private, instance, subject, account, email):
+    """Existence and custody only. Never open a metric or authorize a read."""
+    import json
+    from storage.device_health_partition import receipts
+    from storage.device_health_history_owner import HistoryOwner
+    mobiles, own = set(), False
+    for g, proposal in receipts(private, applied_only=False):
+        if not g or (g.owner, g.account) != (subject, account):
+            continue
+        if proposal['applied'] and (account == subject or proposal['mode'] == 'new'):
+            mobiles.add(g.mobile)
+            own = True
+    if mobiles and private.execute('SELECT 1 FROM health_days WHERE device_id IN '
+                                   '(SELECT value FROM json_each(?)) LIMIT 1', (json.dumps(sorted(mobiles)),)).fetchone():
+        return True, True
+    if account != subject:
+        return False, own
+    # The owner's existing predicate also knows the pre-channel enrollments.
+    proof = HistoryOwner.capture(reg, instance, subject, email)
+    eligible, params = proof.predicate(private)
+    return private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                           f'WHERE {eligible} LIMIT 1', params).fetchone() is not None, own
+
+
+def _health_for_list(reg, rows, viewer, instance, identity, store, now):
     """Read only. Extend the owner's existing catalog, never mutation or audit authority."""
-    from dataclasses import replace
     from config.v2_config import V2Config
     from core.handlers.devices import _scope
     from core.mobile_health_contract import MobileError
-    from storage import device_health_retirement as retire, device_health_source as sources
-    from storage.device_health_history_owner import HistoryOwner
+    from storage import device_health_retirement as retire, device_health_source as sources, mobile_read_proof as proof
+    from storage.device_health_access import closed
     from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, Selection
 
-    if store is None:
+    if store is None or not instance:
         return False, False
     scope = _scope(V2Config.load())
-    if scope[:2] != (instance, viewer[0]):
+    if scope[:2] != (instance, viewer[0]) or proof._retired(reg, viewer[0]):
         return None, False
     owner = retire.observed_owner(reg, scope)
     # Only a remembered owner (or his own original grant) can see others.
@@ -175,10 +216,8 @@ def health_for_list(reg, rows, viewer, instance, identity, store, now):
     has_own_source = False
     with _paired_reader(store) as private:
         try:
-            proof = HistoryOwner.capture(reg, instance, subject, (identity or {}).get('owner'))
-            eligible, params = replace(proof, account=account).predicate(private)
-            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
-                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
+            history, has_own_source = _history_for_list(reg, private, instance, subject, account,
+                                                        (identity or {}).get('owner'))
         except (MobileError, sqlite3.Error, OSError):
             history = None  # Unknown history does not make the phone list unavailable.
         if owner is None:
@@ -189,18 +228,21 @@ def health_for_list(reg, rows, viewer, instance, identity, store, now):
                     or person != account and not (viewer[2] and account == owner_sub == subject)):
                 continue
             try:
-                src = sources.current(reg, owner, now, person)
-                if not src.grant or src.grant.device != row['id']:
+                src = sources.current(reg, owner, now, person, allow_closed=True)
+                if not src.grant or src.grant.device != row['id'] or proof._pending(reg, src.grant.mobile):
                     continue
-                selection = Selection.published(store.source, reg, {'published_identity': src.grant.identity})
-                if selection.awaiting_application(private):
-                    feature = {'kind':'health', 'on':True, 'diagnostic':{'code':APPROVED_WAITING_FOR_PHONE}}
+                selection = Selection.published(private.paired_source, reg, {'published_identity': src.grant.identity})
+                awaiting = selection.awaiting_application(private)
+                has_own_source |= person == account
+                if closed(reg, owner, person):
+                    continue  # self-clear survives closure, but no phone function does
+                if awaiting:
+                    feature = {'kind':'health', 'on':True, 'data':[], 'diagnostic':{'code':APPROVED_WAITING_FOR_PHONE}}
                 else:
                     device = selection.device(private)
                     _, feature, _ = next(mobile_registry.paired_rows(private, device['id'], device['instance_id']))
                 row['functions'].append({**feature, 'can_change': person == account})
-                has_own_source |= person == account
-            except (MobileError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration):
+            except (MobileError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration, RecursionError):
                 continue  # A broken member record never takes away a sibling's row.
     return history, has_own_source
 

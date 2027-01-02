@@ -11701,9 +11701,8 @@ async def device_list():
             from storage.device_legacy_provider import catalog_store
             try:
                 with catalog_store(reg) as store:
-                    snap = snapshot(reg, identity or {}, paired_store=store)
-                    history, own = device_catalog.health_for_list(reg, snap[0], viewer, scope[0], identity, store, time.time())
-                    return *snap, {'health_history': history, '_own_health': own}
+                    projection = {}
+                    return *snapshot(reg, identity or {}, paired_store=store, list_fields=projection), projection
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure
             except (MobileError, sqlite3.Error, OSError):
@@ -11745,7 +11744,7 @@ async def device_list():
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
     fields = {**fields, **guard_fields}
-    own_health = health_fields.pop('_own_health', False) or health_fields.get('health_history') is True
+    own_health = health_fields.pop('_own_health', False)
     if storage_state is not None and 'health_history' in health_fields:
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
