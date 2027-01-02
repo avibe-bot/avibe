@@ -75,7 +75,7 @@ For the rest it:
 - rewrites `Host` to the bare hostname, so the application sees one canonical value;
 - removes `Forwarded`, every `X-Forwarded-*`, `X-Real-IP`, `X-Original-Forwarded-For`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `CDN-Loop`, every `CF-*` header, and the test-only peer override. The ingress is the first hop, so each of these is a forgery;
 - replaces the socket peer, which is always this process's own relay on loopback, with the host `direct-ingress`. This value is deliberately not an IP address. Every trust decision keyed on a loopback, private, setup-host, Docker, Tailscale, or trusted-proxy peer parses the peer as an address, so none can match it, including ones written later;
-- sets the ASGI scope key `vibe_direct_ingress` to `{"peer": <transport peer label>}`. The label names the transport peer (for example its iroh endpoint ID). It is metadata for rate limiting and logs, never an authorization input.
+- sets the ASGI scope key `vibe_direct_ingress` to `{"peer": <transport peer label>}`. The label names the transport peer of that stream (its iroh endpoint ID, which the transport authenticated). It lets nobody in by itself: it is used for rate limiting and logs, and where a device's entry names the key its session counts on, that session counts only on a stream with this label (`docs/plans/new-device-sign-in.md`). One relay socket therefore carries one stream, and its label is removed before the socket closes.
 
 The only trusted metadata the application receives is therefore: the scheme (from TLS itself), the canonical `Host`, the peer placeholder, and the peer label.
 

@@ -71,6 +71,14 @@ class _PreparedStart:
 
 _HOSTNAME_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _PEER_LABEL_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+# An endpoint ID as the transport writes it: an Ed25519 public key in lowercase hex.
+_TRANSPORT_KEY_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def transport_key(ingress: Any) -> str | None:
+    """The transport key in a scope's ingress entry, None where there is no entry or its label is no key."""
+    peer = ingress.get("peer") if isinstance(ingress, dict) else None
+    return peer if isinstance(peer, str) and _TRANSPORT_KEY_RE.fullmatch(peer) else None
 
 # Request headers a client could use to claim a proxy hop, a scheme, a host, or
 # an address. The ingress is the first hop, so every one of them is a forgery.
@@ -455,8 +463,11 @@ class DirectIngress:
     async def handle_stream(self, stream: ByteStream, *, peer: str) -> None:
         """Serve one transport stream until either side ends it.
 
-        ``peer`` names the transport peer (for example its endpoint ID). It is
-        metadata for rate limiting and logs only, never an authorization input.
+        ``peer`` names the transport peer of this very stream: the endpoint ID the
+        transport authenticated. It lets nobody in by itself. A device's entry may
+        name the key its session counts on (``storage.device_guard.holds``), so one
+        relay socket must carry one stream, and its label must be gone before the
+        socket is.
         """
 
         peer = peer if _PEER_LABEL_RE.fullmatch(peer or "") else _UNKNOWN_PEER

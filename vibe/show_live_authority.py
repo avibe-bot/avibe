@@ -94,7 +94,7 @@ class ShowFence:
     def __init__(self, session_id: str, *, share_id=None):
         self.session_id = session_id
         self.share_id = share_id
-        self.identity = self.cookie = self.host = self.config = None
+        self.identity = self.cookie = self.host = self.config = self.road = None
         self.resolution = self.baseline = self.terminal = None
         self.grant_until = self.retry_at = None
         self.decided_at = 0
@@ -171,9 +171,10 @@ class ShowFence:
         return _Inputs(files, binding, record, allowed)
 
     @classmethod
-    def remote(cls, session_id, cookie, host):
+    def remote(cls, session_id, cookie, host, *, road=None):
+        """``road``: the transport key of the stream's own connection; every later look asks for that one."""
         fence = cls(session_id)
-        fence.cookie, fence.host = cookie, host
+        fence.cookie, fence.host, fence.road = cookie, host, road
         fence.config_path = paths.get_config_path()
         fence.reset_path = reset_intent_path()
         fence.revisions = _StateFile(remote._authorization_revision_state_path())
@@ -202,7 +203,7 @@ class ShowFence:
             raise ShowAccessEnded("invalid_identity")
         # The resolution below checks revocation; the snapshot uses exactly
         # the same registry rows (including the legacy cookie's derived SID).
-        identity = remote.parse_session_identity(config, self.cookie, allow_revoked=True)
+        identity = remote.parse_session_identity(config, self.cookie, allow_revoked=True, road=self.road)
         if not identity or (self.identity is not None and identity != self.identity):
             raise ShowAccessEnded("invalid_identity")
         self.identity, self.config = identity, config
@@ -318,8 +319,8 @@ class InstanceStreamFence(ShowFence):
     """Private instance stream, not a Show Page. Its caller owns event/command policy."""
 
     @classmethod
-    def admit(cls, cookie, host):
-        return cls.remote(None, cookie, host)
+    def admit(cls, cookie, host, *, road=None):
+        return cls.remote(None, cookie, host, road=road)
 
     def _resource_allowed(self, conn):
         # No anonymous/public variant of this fence.

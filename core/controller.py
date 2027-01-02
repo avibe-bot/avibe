@@ -3388,7 +3388,7 @@ class Controller:
         import os
 
         from config import paths
-        from storage.backups import expire_sqlite_migration_backups, prune_sqlite_startup_backups
+        from storage.backups import expire_sqlite_migration_backups, prune_sqlite_startup_backups, sweep_discarded
         from storage.lock import MigrationLockTimeout
         from vibe.runtime import (
             confirm_pending_sqlite_backup_readiness,
@@ -3409,6 +3409,7 @@ class Controller:
                 return {"status": startup_status, "removed": []}
             confirm_pending_sqlite_backup_readiness()
             result = expire_sqlite_migration_backups(target, cancel_event=cancel_event)
+            sweep_discarded(target, cancel_event)
             if result["status"] == "unconfirmed":
                 logger.info("SQLite backup expiry deferred: no verified ready migration lifecycle")
             if startup_status == "more" and result["status"] != "cancelled":
