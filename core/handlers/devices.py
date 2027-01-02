@@ -340,7 +340,9 @@ def report_manifest(token, data, *, open_source=None):
         registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
-        if row['grant_id'] is not None and V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization':
+        from storage.device_health_access import closed
+        if (row['grant_id'] is not None and V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization'
+                and not closed(db, owner, row['subject'])):
             from storage.device_health_retirement import paired
             with private_writer(db, owner, started=started, token=token, source=paired(db, open_source)) as w:
                 try:
