@@ -12,6 +12,14 @@ from core.folder_health import FolderTimeout, read_folder
 from .service import BackendName, ModelHubError, ModelHubService
 from .usage import USAGE_DEFAULT_WINDOW_DAYS
 
+# What a person saves waits out a routine engine swap here. Later it holds the lock every model request needs.
+_SAVES = frozenset({
+    "create_source", "patch_source", "replace_credential", "reauth_source", "delete_source", "refresh_source",
+    "reenable_search_source", "set_agent_sources", "reorder_agent_chains", "set_agent_mode", "set_agent_models",
+    "set_agent_chain", "delete_agent_chain", "add_custom_model", "update_model_reasoning_efforts", "delete_custom_model",
+    "set_hosted_tool",
+})
+
 _cli_presence_refresh_tasks: WeakKeyDictionary[
     ModelHubService,
     dict[tuple[BackendName, ...] | None, asyncio.Task[None]],
@@ -78,6 +86,8 @@ async def dispatch_model_hub_rpc(
     operation: str,
     payload: dict[str, Any],
 ) -> Any:
+    if operation in _SAVES and (wait := getattr(service.adapter, "wait_out_routine_swap", None)) is not None:
+        await wait()
     if operation == "list_sources":
         if payload.get("include_model_health") is True:
             return await service.read_sources(include_model_health=True)
