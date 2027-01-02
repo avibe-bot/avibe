@@ -22280,7 +22280,8 @@ def _show_page_content_stamp(session_id: str) -> str | None:
 # wraps only the `vite-hmr` socket: once it has opened, a drop reconnects
 # quietly and Vite never sees it. After the reconnect the page reloads only if
 # its source changed meanwhile (see _show_page_content_stamp), so an Agent's
-# edit is not missed. A reconnect that does not open asks for the page's own
+# edit is not missed. A reconnect that does not open, or is closed at once (so
+# the server tells a session that has ended), asks for the page's own
 # document: refused or sent to the sign-in, the page reloads, so its reader
 # stands there and not on a dead page; the source unchanged, the socket is
 # tried again with the token of the runtime that runs now; no answer, it waits.
@@ -22344,13 +22345,15 @@ _SHOW_HMR_RESUME_SCRIPT = """
         .then(done,function(){return done({status:0,text:''});});
     }
     // The stamp of the source now; 'gone' when this page is no longer given to
-    // its reader, null when nobody answers.
+    // its reader, null when nobody answers. Inside Avibe's own page or the App
+    // the page around it brings the sign-in: here it is no answer yet.
     function askSource(run){
       if(!canAsk())return;
       read(show.basePath).then(function(answer){
         var match=/"contentStamp":"([^"]*)"/.exec(answer.text);
-        var refused=[200,302,401,403,404,410].indexOf(answer.status)>=0;
-        run(match?match[1]:refused?'gone':null);
+        var refused=[403,404,410].indexOf(answer.status)>=0;
+        var signIn=window.parent===window&&[200,302,401].indexOf(answer.status)>=0;
+        run(match?match[1]:refused||signIn?'gone':null);
       });
     }
     function withSourceStamp(run){

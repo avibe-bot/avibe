@@ -51,7 +51,7 @@ class FakeSocket extends EventTarget {
 }
 globalThis.document = document;
 const winListeners = {};
-globalThis.window = { location: { href: 'https://x/show/ses123/' },
+globalThis.window = { get parent() { return page.framed ? {} : globalThis.window; }, location: { href: 'https://x/show/ses123/' },
   addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
   removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); } };
 // The net is back: what waits goes on without its time having passed.
@@ -366,6 +366,37 @@ await online();
 """
     )
     assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, reloads, sockets)
+
+
+@pytest.mark.parametrize(("answer", "reloads"), [("status: 401", 0), ("status: 0, type: 'opaqueredirect'", 0), ("status: 410", 1)])
+def test_inside_avibe_the_page_around_it_brings_the_sign_in(answer, reloads):
+    result = _run(
+        _IN_FRONT
+        + f"""
+page.framed = true;
+sockets[0].drop();
+page.answer = () => ({{ ok: false, {answer} }});
+sockets[1].drop();
+await online(); await online();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, reloads, 2)
+
+
+@pytest.mark.parametrize("code", [4401, 4403])
+def test_a_session_that_ended_is_told_by_a_socket_closed_at_once(code):
+    result = _run(
+        _IN_FRONT
+        + f"""
+sockets[0].drop({code});
+page.answer = () => ({{ ok: false, status: 0, type: 'opaqueredirect' }});
+sockets[1].open();
+sockets[1].drop({code});
+await settle(); await settle();
+await online();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, 1, 2)
 
 
 def test_it_asks_with_a_growing_pause_and_never_in_the_background():
