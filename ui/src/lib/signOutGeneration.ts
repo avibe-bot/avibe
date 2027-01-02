@@ -20,12 +20,22 @@ export function readSignOutGeneration(): number {
 
 export function bumpSignOutGeneration(departingHomeMark?: string | null): void {
   const next = readSignOutGeneration() + 1;
+  // Store home metadata in its own try/catch so QuotaExceededError on the
+  // auxiliary key can NEVER prevent advancing the sign-out generation fence.
   try {
     if (departingHomeMark) {
       window.localStorage.setItem(SIGN_OUT_HOME_KEY, `${next}:${departingHomeMark}`);
     } else {
       window.localStorage.removeItem(SIGN_OUT_HOME_KEY);
     }
+  } catch {
+    try {
+      window.localStorage.removeItem(SIGN_OUT_HOME_KEY);
+    } catch {
+      // Ignore storage error; proceed to advance the generation counter.
+    }
+  }
+  try {
     window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, String(next));
   } catch {
     // Without storage there is nothing persisted to fence either.

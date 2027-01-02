@@ -182,12 +182,20 @@ export class SessionDraftLocalCache {
     }
   }
 
-  /** Remove any superseded pre-update v1 keys for ``sessionId`` once a new
-   *  marked v2 edit has been persisted for that session. */
-  clearLegacySession(sessionId: string): void {
+  /** Remove any superseded pre-update v1 keys for ``sessionId`` ONLY after
+   *  confirming the replacement marked v2 mutation actually persisted in
+   *  storage (protecting unsaved words when localStorage hits quota). */
+  clearLegacySessionIfPersisted(
+    sessionId: string,
+    mutationId: string,
+    origin: HomeIdentity | null | undefined,
+  ): void {
+    if (!origin || origin.homeMark === LOCAL_HOME_MARK) return;
     const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     try {
+      const replacement = target.getItem(this.mutationKey(sessionId, mutationId, origin));
+      if (!replacement) return;
       target.removeItem(this.key(sessionId, null));
       const mutPrefix = this.mutationPrefix(sessionId, null);
       for (const key of this.keys(target)) {

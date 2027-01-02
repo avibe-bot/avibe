@@ -84,14 +84,17 @@ export const InstanceAuthorizationProvider = ({
 
   // SENDING identity: confirmed ONLY when this session came from a live
   // current /api/session (provisional === false), NEVER from a boot record.
+  // Keep unmount invalidation in a separate mount-only effect so an ordinary
+  // session prop update does not increment invalidationGeneration right before
+  // committing the fresh session object.
   useEffect(() => {
     if (provisional) {
       invalidateConfirmedHomeIdentity();
       return;
     }
     recordLiveAuthSession(session);
-    return () => invalidateConfirmedHomeIdentity();
   }, [provisional, session]);
+  useEffect(() => () => invalidateConfirmedHomeIdentity(), []);
 
   // After the reader is known: a new one has the answer about voice of its own.
   const mayChat = value.capabilities.can_chat;

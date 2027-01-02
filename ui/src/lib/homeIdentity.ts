@@ -412,7 +412,7 @@ export async function ensureConfirmedHomeIdentity(signal?: AbortSignal): Promise
 /** True when an interactive send needs to wait for live `/api/session` confirmation. */
 export function needsHomeRevalidationWait(): boolean {
   if (documentHomeMismatched || liveSessionConfirmed) return false;
-  return isRemoteHostContext() || sessionRevalidator !== null;
+  return isRemoteHostContext();
 }
 
 /** Synchronous origin resolution for the fast path when no revalidation wait is needed. */

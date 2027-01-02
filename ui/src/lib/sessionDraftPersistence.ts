@@ -247,7 +247,7 @@ export class SessionDraftPersistence {
       entryOrigin,
     );
     if (upgradingLegacyDraft) {
-      this.localCache.clearLegacySession(sessionId);
+      this.localCache.clearLegacySessionIfPersisted(sessionId, local.mutationId, entryOrigin);
     }
     this.cancelSessionLocalFlush(sessionId);
     this.entries.set(sessionId, {

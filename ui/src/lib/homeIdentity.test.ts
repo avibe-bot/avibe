@@ -1536,4 +1536,95 @@ describe('home + person identity contract', () => {
     expect(await docAlice.localSnapshots.readLocalSnapshot('inbox', 1, (v) => v)).toBeNull();
     expect(await docAlice.voiceStore.readVoiceTakes('ses_main')).toEqual([]);
   });
+
+  it('keeps sending confirmed when InstanceAuthorizationProvider commits a refreshed live session object', async () => {
+    const React = await import('react');
+    const { act, cleanup, render } = await import('@testing-library/react');
+    const docA = await freshDocument(HOME_A);
+    const { InstanceAuthorizationProvider } = await import('../context/InstanceAuthorizationProvider');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+
+    const first = remoteSession(HOME_A, 'alice');
+    docA.homeIdentity.tagSessionInvalidationGeneration(first, docA.homeIdentity.getHomeInvalidationGeneration());
+    const view = render(
+      React.createElement(InstanceAuthorizationProvider, { session: first, provisional: false }, 'x'),
+    );
+    await act(async () => {});
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+
+    // AuthGuard commits a freshly fetched session tagged with the current generation:
+    // re-rendering must NOT bump invalidationGeneration before recording the fresh answer.
+    const second = remoteSession(HOME_A, 'alice');
+    docA.homeIdentity.tagSessionInvalidationGeneration(second, docA.homeIdentity.getHomeInvalidationGeneration());
+    view.rerender(
+      React.createElement(InstanceAuthorizationProvider, { session: second, provisional: false }, 'x'),
+    );
+    await act(async () => {});
+    expect(docA.homeIdentity.isLiveSessionConfirmed()).toBe(true);
+    expect(docA.homeIdentity.getConfirmedHomeIdentity()).toEqual({ homeMark: HOME_A, principal: 'remote:alice' });
+    cleanup();
+  });
+
+  it('preserves legacy v1 draft when localStorage rejects the marked v2 write with QuotaExceededError', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const backing = new Map<string, string>([
+      [
+        'avibe.session-draft.v1.ses_quota',
+        JSON.stringify({
+          version: 1,
+          text: 'precious unsaved legacy words',
+          serverUpdatedAt: null,
+          dirty: true,
+          mutationId: 'm_old',
+          savedAt: Date.now() - 5000,
+        }),
+      ],
+    ]);
+    const quotaStorage: Storage = {
+      get length() { return backing.size; },
+      clear: () => backing.clear(),
+      getItem: (k) => backing.get(k) ?? null,
+      key: (i) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k) => { backing.delete(k); },
+      setItem: () => { throw new DOMException('Quota exceeded', 'QuotaExceededError'); },
+    };
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(quotaStorage),
+    );
+    persistence.cache('ses_quota', 'edited under full storage');
+    // Replacement v2 write threw QuotaExceededError -> v1 legacy key MUST stay intact!
+    expect(backing.get('avibe.session-draft.v1.ses_quota')).toContain('precious unsaved legacy words');
+  });
+
+  it('advances SIGN_OUT_GENERATION_KEY even when storing SIGN_OUT_HOME_KEY throws QuotaExceededError', async () => {
+    const {
+      bumpSignOutGeneration,
+      readSignOutGeneration,
+      SIGN_OUT_GENERATION_KEY,
+      SIGN_OUT_HOME_KEY,
+    } = await import('./signOutGeneration');
+    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '2');
+    const origSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === SIGN_OUT_HOME_KEY) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return origSetItem.call(this, key, value);
+    });
+    try {
+      bumpSignOutGeneration(HOME_A);
+      expect(readSignOutGeneration()).toBe(3);
+      expect(window.localStorage.getItem(SIGN_OUT_HOME_KEY)).toBeNull();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 });
