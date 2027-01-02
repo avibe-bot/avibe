@@ -212,9 +212,9 @@ def test_no_deletion_on_cached_or_missing_owner_proof(home):
     assert not home.store.path.exists()
 
 
-@pytest.mark.parametrize('case', ['different', 'same', 'unverified', 'interrupted'])
+@pytest.mark.parametrize('case', ['different', 'same', 'unverified', 'interrupted', 'superseded', 'returning'])
 def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monkeypatch, case):
-    from core import mail as letters, mail_friends, mail_handover, mail_notice
+    from core import mail as letters, mail_handover, mail_notice
     from tests.test_agent_mailbox import box, read
     from tests.test_mail import _seed
     from core.mail import MailStore
@@ -225,23 +225,37 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
 
     old = identity.install_candidate(identity.create_candidate())
     key = old.current.key_id
-    if case == 'same':
-        home.subject = 'owner'
+    home.subject = 'owner'
     engine = get_cached_sqlite_engine()
     values = dict(backend_origin=old.scope.backend_origin, local_instance_id=old.scope.instance_id,
                   recipient_key_id=key, letter_id='old-letter', sender_id='sender')
     with engine.begin() as reg:
         _seed(reg)
-        if case != 'unverified':
-            address = dict(backend_origin=old.scope.backend_origin, local_instance_id=old.scope.instance_id)
-            fact = dict(owner='owner', key_id=key, epoch=old.scope.pairing_epoch)
-            mail_friends._put(reg, address, mail_handover.KIND, '', fact, datetime.now(timezone.utc))
         reg.execute(mail_held.insert().values(**values, sealed=b'held for A', change_json='{}',
                                               state='pending', arrived_at=datetime.now(timezone.utc).isoformat()))
         reg.execute(mail_decisions.insert().values(**values, kind=1, sender_key_id='sender-key', action='held'))
     mail = MailStore(engine)
-    assert PeerMailStore(mail, Binding(old.scope.backend_origin, old.scope.instance_id), 'a').has_held(key)
+    peer = PeerMailStore(mail, Binding(old.scope.backend_origin, old.scope.instance_id), 'a')
+    assert peer.has_held(key)
+    if case != 'unverified':
+        mail_handover.remember(SimpleNamespace(
+            snapshot=old, scope=old.scope, binding=peer.binding, engine=engine, store=peer, config=V2Config.load(),
+            exchange=SimpleNamespace(owner_at=0), commit=lambda write: write(),
+            relay=SimpleNamespace(get=lambda: SimpleNamespace(on=True, key_id=key))))
+    home.subject = 'owner' if case == 'same' else 'other'
     rebind(home)
+    if case in ('returning', 'superseded'):
+        def denied(*args):
+            raise OSError('interrupted before publication')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(identity, '_publish', denied)
+            tick()
+        with engine.connect() as reg:
+            assert reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (identity._HANDOVER,)).first()
+        home.subject = 'owner' if case == 'returning' else 'third'
+        monkeypatch.setattr(remote_access, '_json_request', lambda *a, **kw: _response('inst_C'))
+        assert remote_access.pair('third-key', 'https://avibe.bot')['ok']
     if case == 'interrupted':
         publish = identity._publish
 
@@ -257,15 +271,17 @@ def test_foreign_receive_key_with_held_mail(home, synthetic_slots, caplog, monke
             assert reg.scalar(select(mail_decisions.c.recipient_key_id)) == key
     caplog.clear()
     tick()
-    if case in ('same', 'unverified'):
+    if case in ('same', 'unverified', 'returning'):
         with pytest.raises(identity.MailForeignSlotError) as exc:
             identity.read_snapshot()
         assert exc.value.key_id == key
         with engine.connect() as reg:
             assert reg.scalar(select(mail_decisions.c.recipient_key_id)) == key
+            assert not reg.exec_driver_sql('SELECT 1 FROM state_meta WHERE key=?', (identity._HANDOVER,)).first()
         return
     new = identity.install_candidate(identity.create_candidate())
-    assert new.scope.instance_id == 'inst_B' and new.current.key_id != key
+    assert new.scope.instance_id == ('inst_C' if case == 'superseded' else 'inst_B')
+    assert new.current.key_id != key
     assert not PeerMailStore(mail, Binding(new.scope.backend_origin, new.scope.instance_id), 'b').has_held(key)
     tick()
     assert identity.read_snapshot() == new

@@ -79,8 +79,8 @@ def _successor_work(reg, binding):
 
 def _candidate(reg, binding, publication):
     if (pool._get(reg, SETTLED) == publication or pool._get(reg, pool.INTENT) is not None
-            or pool._get(reg, pool.CLEANUP_ONLY) is not None or device_registry.binding_retired(reg, binding)
-            or _successor_work(reg, binding)):
+            or pool._get(reg, pool.CLEANUP_ONLY) is not None or pool._get(reg, pool.RESTAGE_KEY) is not None
+            or device_registry.binding_retired(reg, binding) or _successor_work(reg, binding)):
         return None
     return open_paired_source(reg)
 

@@ -337,8 +337,9 @@ def finish_handover() -> None:
     from storage.device_pool_erase import _get, _remove, _set
     from storage.models import mail_decisions
 
-    from core.handlers.mobile_health import live_owner
-    from storage.mobile_read_proof import _scope as pairing_scope
+    from core import mail_handover
+    from storage.device_health_source import valid_digest
+    from storage.mobile_read_proof import _scope as pairing_scope, suspend_elapsed
 
     cfg = V2Config.load()
     receipt = cfg.remote_access.vibe_cloud._health_handover
@@ -353,41 +354,48 @@ def finish_handover() -> None:
     expected = pairing_scope(cfg, health=False)
     if not expected or expected[1] != successor:
         return
-    if not order:
-        with _locked_state(cfg) as (scope, _, raw):
-            old, candidate = _slots(raw)
-            if not _foreign(scope, old) or candidate or old.backend_origin != scope.backend_origin:
-                with try_admitted_sqlite_writer() as reg:
+    with _locked_state(cfg) as (scope, _, raw):
+        old, candidate = _slots(raw)
+    if candidate:
+        return  # An unfinished registration is not a reason to lose a key.
+    # When the key has gone, only its journaled replay decisions remain. If
+    # it is still there, even an interrupted attempt needs fresh owner proof
+    # against the current pairing. Never inherit a superseded verdict.
+    deciding = not order or (old and old.key_id == order['key'])
+    if deciding:
+        if not _foreign(scope, old) or old.backend_origin != scope.backend_origin:
+            with try_admitted_sqlite_writer() as reg:
+                if _get(reg, _HANDOVER) == order:
+                    _remove(reg, _HANDOVER)
                     _set(reg, done, publication)
+            return
+        if order:
+            if old.instance_id != order['instance']:
                 return
+            prior = order['prior']
         with get_cached_sqlite_engine().connect() as reg:
             owner = _verified_owner(reg, old, prior)
-        if not isinstance(owner, str) or not owner or owner.strip() != owner:
+        if not valid_digest(owner):
             return
-        subject = live_owner(cfg).get('owner_subject')
-        if not subject:
-            return
-        if subject == owner:
-            with try_admitted_sqlite_writer() as reg:
-                _set(reg, done, publication)
-            return
+        started = suspend_elapsed()
+        subject = mail_handover._owner(cfg)  # Same representation as remember().
     # Same lock order as candidate creation, including its out-of-process step.
-    with _registration_lock('mail-provision.lock'), _locked_state(cfg, writing=True) as (scope, _, raw):
-        if pairing_scope(V2Config.load(), health=False) != expected:
+    with _registration_lock('mail-provision.lock'), _locked_state(cfg, writing=True) as (scope, _, current_raw):
+        live = V2Config.load()
+        if (current_raw != raw or live.remote_access.vibe_cloud._health_handover != receipt
+                or pairing_scope(live, health=False) != expected):
             return
-        current, candidate = _slots(raw)
-        if not order:
-            if candidate or current != old:
-                return
+        if deciding:
             with try_admitted_sqlite_writer() as reg:
-                if _get(reg, _HANDOVER) or _verified_owner(reg, current, prior) != owner:
+                if (_get(reg, _HANDOVER) != order or _verified_owner(reg, old, prior) != owner
+                        or not 0 <= suspend_elapsed() - started < 180):
                     return
-                order = dict(instance=current.instance_id, key=current.key_id, publication=publication)
+                if subject == owner:
+                    _remove(reg, _HANDOVER)
+                    _set(reg, done, publication)
+                    return
+                order = dict(instance=old.instance_id, key=old.key_id, prior=prior, publication=publication)
                 _set(reg, _HANDOVER, order)
-        if current and current.key_id == order['key']:
-            if (candidate or not _foreign(scope, current) or current.instance_id != order['instance']
-                    or current.backend_origin != scope.backend_origin or publication != order['publication']):
-                return
             _publish(scope, raw, None, None)
         with try_admitted_sqlite_writer() as reg:
             if _get(reg, _HANDOVER) != order:
