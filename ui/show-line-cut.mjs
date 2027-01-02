@@ -43,6 +43,23 @@ const hold = async (name, want) => {
   console.log(`${ok ? "ok  " : "RED "} ${engine} ${name}`, JSON.stringify(got), ok ? "" : `wanted ${JSON.stringify(want)}`)
   if (!ok) failures.push(name)
 }
+let telling = false
+const t0 = Date.now()
+const tell = (...words) => { if (telling) console.log("   ", ((Date.now() - t0) / 1000).toFixed(1), ...words) }
+page.on("response", async (answer) => {
+  const path = new URL(answer.url()).pathname
+  if (!telling || !(path === `/show/${sid}/` || path.endsWith("/@vite/client"))) return
+  const body = await answer.text().catch(() => "")
+  tell("answer", answer.request().resourceType(), path.slice(-14), answer.status(), "recovery", answer.headers()["x-avibe-show-recovery"] ?? "-", "stamp", /"contentStamp":"([^"]*)"/.exec(body)?.[1] ?? "-", "token", /const wsToken = "([^"]+)"/.exec(body)?.[1] ?? "-", "is now", await page.evaluate(() => window.__AVIBE_SHOW__?.contentStamp).catch(() => "?"))
+})
+page.on("websocket", (ws) => {
+  if (!ws.url().includes("__vite_hmr")) return
+  tell("socket", ws.url().slice(-22))
+  ws.on("framereceived", ({ payload }) => tell("message", String(payload).slice(0, 220)))
+  ws.on("close", () => tell("socket closed", ws.url().slice(-22)))
+})
+page.on("load", () => tell("LOAD"))
+page.on("console", (m) => tell("console", m.text().slice(0, 200)))
 await page.goto(url, { waitUntil: "load", timeout: 90_000 })
 await page.locator("#his").fill("what he typed", { timeout: 60_000 })
 await page.evaluate(() => scrollTo(0, 900))
@@ -59,7 +76,12 @@ app("two"); await wait(6_000)
 await hold("an edit comes hot, over the new socket", { ...kept, title: "two" })
 await cut(3_000); await wait(12_000)
 await hold("cut again after the hot edit", { ...kept, title: "two" })
+const files = () => execFileSync("sh", ["-c", `cd ${root} && find index.html src -exec stat -c '%y %s %n' {} +`], { encoding: "utf8" })
+const earlier = files()
+telling = true
 await cut(500, async () => { console.log(vibe("restart").slice(0, 200)) }); await wait(75_000)
+telling = false
+console.log(earlier === files() ? "the files are the same" : `FILES BEFORE\n${earlier}AFTER\n${files()}`)
 await hold("Avibe was started again", { ...kept, title: "two" })
 app("three"); await wait(8_000)
 await hold("an edit comes hot after that too", { ...kept, title: "three" })
