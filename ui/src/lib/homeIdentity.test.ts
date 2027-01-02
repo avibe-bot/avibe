@@ -2029,4 +2029,36 @@ describe('home + person identity contract', () => {
     expect(postCalls[0].headers.get('X-Avibe-Origin-Instance')).toBeNull();
     expect(postCalls[0].headers.get('X-Avibe-Origin-Principal')).toBeNull();
   });
+
+  it('removes the superseded legacy v1 attachment key when clear() hits QuotaExceededError', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const backing = new Map<string, string>([
+      [
+        'avibe.session-draft-attachments.v1.ses_qclear',
+        JSON.stringify({
+          version: 1,
+          generation: 1,
+          attachments: [{ token: 't1', name: 'old.pdf', mime: 'application/pdf', size: 10, kind: 'file', url: '/api/media/t1' }],
+        }),
+      ],
+    ]);
+    const quotaStorage: Storage = {
+      get length() { return backing.size; },
+      clear: () => backing.clear(),
+      getItem: (k) => backing.get(k) ?? null,
+      key: (i) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k) => { backing.delete(k); },
+      setItem: () => { throw new DOMException('Quota exceeded', 'QuotaExceededError'); },
+    };
+    const { SessionDraftAttachmentsCache } = await import('./sessionDraftAttachmentsCache');
+    const cache = new SessionDraftAttachmentsCache(quotaStorage);
+    expect(cache.read('ses_qclear').map((a) => a.name)).toEqual(['old.pdf']);
+    cache.clear('ses_qclear');
+    expect(cache.read('ses_qclear')).toEqual([]);
+    expect(backing.has('avibe.session-draft-attachments.v1.ses_qclear')).toBe(false);
+  });
 });

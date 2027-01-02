@@ -420,6 +420,9 @@ export class SessionDraftAttachmentsCache {
       if (next.attachments.length === 0) {
         try {
           target.removeItem(key);
+          if (validScope) {
+            target.removeItem(this.key(sessionId, null));
+          }
           next.persistenceFailed = false;
         } catch {
           next.persistenceFailed = true;
