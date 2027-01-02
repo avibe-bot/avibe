@@ -312,11 +312,17 @@ def _create_sqlite_engine(
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
-        if not read_only:
-            from storage.archive_writes import install_purge_hooks
+        if not read_only and journal_mode == "wal":
+            dbapi_connection.definition_path = path
+
+    if not read_only:
+        from storage.archive_writes import install_purge_hooks
+
+        @event.listens_for(engine, 'checkout')
+        def _prepare_archive_writer(dbapi_connection, _record, _proxy):
+            # A pooled handle may predate the first publication. At epoch 5
+            # install even with zero live generations, before a mover can race.
             install_purge_hooks(dbapi_connection)
-            if journal_mode == "wal":
-                dbapi_connection.definition_path = path
 
     loop_writers.watch_engine(engine)
     return engine

@@ -99,6 +99,20 @@ def test_physical_purge_is_atomic_and_restart_drains_debt(history, monkeypatch, 
     engine.dispose()
 
 
+def test_pooled_writer_observes_first_publication_after_checkout(history):
+    engine = create_sqlite_engine(history)
+    with engine.connect() as conn:
+        writer = conn.connection.driver_connection
+    cold = freeze(history)
+    with engine.begin() as conn:
+        assert conn.connection.driver_connection is writer
+        conn.execute(agent_sessions.delete().where(agent_sessions.c.id == SID))
+        assert not archive.pointers(writer)
+    with archive.reader(cold) as store:
+        assert not store.execute('SELECT 1 FROM archived_sessions').fetchone()
+    engine.dispose()
+
+
 def test_restart_drains_more_than_one_batch_including_after_the_last_pointer(history, monkeypatch):
     from storage import archive_startup
     from tests.test_read_only_query_recall import _message, _session

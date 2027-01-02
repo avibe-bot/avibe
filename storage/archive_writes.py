@@ -59,6 +59,10 @@ def install_purge_hooks(db):
     Scope deletion SET NULLs the session's scope_id: capture owners BEFORE
     that FK runs. Supersession and dismissal are UPDATEs, never purges.
     """
+    # Before the representation cut there is no purge work. In particular,
+    # don't leave dependent TEMP schema on a connection rebuilding state_meta.
+    if getattr(db, 'archive_hooks', False) or not archive.participates(db):
+        return
     if db.execute("""SELECT count(*) FROM main.sqlite_schema WHERE type='table'
                        AND name IN ('agent_sessions','scopes','state_meta')""").fetchone()[0] != 3:
         return
@@ -80,6 +84,7 @@ def install_purge_hooks(db):
               SELECT archive_pending() WHERE changes()>0;
               DELETE FROM state_meta WHERE key IN ({keys});
             END""")
+    db.archive_hooks = True
 
 
 def after_commit(db):
