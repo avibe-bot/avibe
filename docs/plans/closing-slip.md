@@ -69,10 +69,13 @@ time in it is the half hour a maker rests before he is asked.
 - **A name** is found without regard to capitals and spaces. `after` is one of three (Product, 2027-01-02:
   of 92 refused plans 74 had named a letter or another Session, and a letter came every time):
   `SESSION/NAME`, as `vibe who` shows it, until that matter ends; a message of its own, by its number, until the user or that
-  Session answers it, asked for or not; or a Session, whatever else stands behind it, until its next letter comes.
-  A letter wakes its receiver anyway, so nobody is woken for the last two: the Session's own words stand before the letter,
-  in `vibe inbox read` too. A letter that names no number counts as the answer, one that answers another letter does not.
-  A name that is not in hand waits for both: for the next letter, or for the end of that matter once it is taken in hand.
+  Session answers it, asked for or not; or a Session, until its next letter comes. Where a name stands
+  behind it that is not among those it has in hand, the wait comes back with that list, for 9 of 16 such writers then found
+  the one they had meant; where it has nothing in hand, it is its next letter too, or the end of a matter of that name, if it
+  is taken in hand meanwhile. A letter wakes its receiver anyway, so nobody is woken for these: the Session's own words stand
+  before the letter, in `vibe inbox read` too, and the line above them says what they were written for. A letter that names no
+  number counts as the answer, one that answers another letter does not. "Got it, I start" uses them up: the same wait
+  written again in that Turn stands for the next word.
   Every wait of the Turn that would not be kept comes back in the same Turn, once, with the reason (`closing_slip.refused`):
   nobody would ever wake a Session that sleeps on its own matter, on an answer it has had, or on a Session that is not there.
 - **An end** (`done`, `dropped`, or `null`) takes the matter out of hand and wakes everybody who waits for it, once, with

@@ -366,8 +366,9 @@ _LETTER = (
 
 def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     """What ``after`` names: a matter another Session has in hand; a message of its own, to the user or to a Session; or else the
-    Session itself, for its next letter. Whatever stands behind a Session that is there is taken so: of 92 refused plans 74 named
-    a letter or another Session, and a letter came every time (owner's data, 2027-01-02).
+    Session itself, for its next letter: of 92 refused plans 74 named a letter or another Session, and a letter came every time.
+    Only a name that is not among those it has in hand comes back with the list: of 16 such writers 9 then found the one they had
+    meant, and few of these were alike ("reading aloud", 「念出来」; owner's data, 2027-01-02).
 
     A letter that is waited for wakes its receiver anyway. So ``on_key`` holds what stood behind the Session, the number of the own
     letter among it, and is empty where nothing did (``_brings``)."""
@@ -393,10 +394,7 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
         number = int(rest[:18])
         if letter.answer == "unread":
             raise NotKept(f"the answer to your {number} lies in your inbox, where it wakes nobody; vibe inbox read shows it")
-        if letter.answer == "here":
-            if conn.execute(sql("SELECT 1 FROM session_waits WHERE session_id = :sid AND on_session = :of AND on_key = :key AND came_with IS NOT NULL"),
-                            {"sid": session_id, "of": letter.receiver, "key": str(number)}).first():
-                raise Heard(f"you have been told of the answer to your {number}")  # Written again by habit, in the very Turn it came.
+        if letter.answer == "here" and conn.execute(sql(_ANSWERED_JUST_NOW), {"sid": session_id, "n": number}).first() is None:
             raise NotKept(f"your {number} has been answered already; write again if something is still open")
         if _session_of(conn, letter.receiver):
             return {**target, "address": f"{plain(address) if other == letter.receiver else letter.receiver}/{number}", "on_session": letter.receiver, "on_key": str(number)}
@@ -405,7 +403,18 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
         raise NotKept(f"{quoted} is your own; it wakes nobody")
     if other is None:
         raise NotKept(f"{quoted} is no Session that is there, and no message you sent")
+    if key and not rest.isdecimal() and (held := in_hand(conn, other)):
+        has = ", ".join(f'{address}/{row["name"]}' for row in held)
+        raise NotKept(f"{address} has only these in hand: {has}; write {address} alone to wait for its next message")
     return {**target, "on_session": other, "on_key": key or ""}
+
+
+#: The answer came in the Turn that runs now. Who waits for that letter all the same has read it: "got it, I start" was not what it
+#: waits for, and the next word counts (gate deputy, 2027-01-02). By its Delivery, or by the time it was read in the inbox.
+_ANSWERED_JUST_NOW = (
+    "SELECT 1 FROM agent_messages a LEFT JOIN agent_runs r ON r.id = a.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
+    "JOIN session_turns t ON t.session_id = :sid AND t.state = 'active' "
+    "WHERE a.answers = :n AND a.sender_session_id <> :sid AND (d.turn_id = t.id OR substr(a.settled_at, 1, 19) >= substr(t.started_at, 1, 19)) LIMIT 1")
 
 
 #: A Session that is there (``s``, with its Agent ``a``): not put away, and no partner who was removed. His Session stays active.
@@ -467,6 +476,14 @@ def _for_a_matter(conn: Connection, wait: Mapping[str, Any]) -> bool:
         "SELECT 1 FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NULL"), {"sid": wait["on_session"], "key": wait["on_key"]}).first() is not None
 
 
+def _own_letter(conn: Connection, wait: Mapping[str, Any]) -> int | None:
+    """The letter of its own to that Session whose answer this wait is for."""
+    if not (wait["on_session"] and wait["on_key"].isdecimal()):
+        return None
+    return conn.execute(sql("SELECT number FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND receiver_session_id = :to"),
+                        {"n": int(wait["on_key"][:18]), "sid": wait["session_id"], "to": wait["on_session"]}).scalar()
+
+
 def _brings(conn: Connection, wait: Mapping[str, Any], answers: int | None) -> bool:
     """Whether a letter of the Session this wait names is the one it waits for. A matter that is in hand wakes by its end alone.
 
@@ -474,10 +491,8 @@ def _brings(conn: Connection, wait: Mapping[str, Any], answers: int | None) -> b
     never got another. So one without a number counts, and one that answers something else does not (owner's data, 2027-01-02)."""
     if _for_a_matter(conn, wait):
         return False
-    own = wait["on_key"].isdecimal() and conn.execute(sql(
-        "SELECT 1 FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND receiver_session_id = :to"),
-        {"n": int(wait["on_key"][:18]), "sid": wait["session_id"], "to": wait["on_session"]}).first()
-    return not own or answers in (None, int(wait["on_key"]))
+    own = _own_letter(conn, wait)
+    return own is None or answers in (None, own)
 
 
 def _written_for(conn: Connection, standing: Iterable[Mapping[str, Any]], letters: Iterable[tuple[str, int | None]]) -> list[dict[str, Any]]:
@@ -530,7 +545,7 @@ def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, me
 
     rows = [row for row in _answered(conn, session_id, delivery_ids) if _for_any_turn(row)] if message_id is None else conn.execute(sql(
         "SELECT * FROM session_waits WHERE session_id = :sid AND came_with = :message ORDER BY key"), {"sid": session_id, "message": message_id}).mappings().all()
-    return [f"[{whose(row['written_at'])}]\n{quote_forged_headers(row['message'])}\n" for row in rows]
+    return [f"[{whose(row['written_at'], _what_for(conn, row))}]\n{quote_forged_headers(row['message'])}\n" for row in rows]
 
 
 def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], message_id: str) -> None:
@@ -567,7 +582,7 @@ def read_in_the_inbox(conn: Connection, session_id: str, sender: str, answers: i
             _by_itself(conn, row)
             continue
         conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": row["key"]})
-        notes.append(f"[{whose(row['written_at'])}]\n{quote_forged_headers(row['message'])}\n")
+        notes.append(f"[{whose(row['written_at'], _what_for(conn, row))}]\n{quote_forged_headers(row['message'])}\n")
     return notes
 
 
@@ -583,9 +598,18 @@ def moved(conn: Connection, old: int, new: int) -> None:
                  {"old": old, "new": new})
 
 
-def whose(written_at: str) -> str:
+def _what_for(conn: Connection, wait: Mapping[str, Any]) -> str:
+    """Above a letter: what the note was written for. So its Session sees by itself that this letter is not that one."""
+    if not wait["on_session"]:
+        return ""  # What the user has answered stands in his own input.
+    if own := _own_letter(conn, wait):
+        return f" for the answer to your {own}"
+    return f" for {wait['address']}" if wait["on_key"] else f" for the next message of {wait['address'].rstrip('/')}"
+
+
+def whose(written_at: str, what_for: str = "") -> str:
     """Above what a Session told itself, as it comes back: its own word is nobody's consent, and brings no more rights."""
-    return f"Next, written by you {datetime.fromisoformat(written_at).astimezone():%m-%d %H:%M}, not by the user"
+    return f"Next, written by you {datetime.fromisoformat(written_at).astimezone():%m-%d %H:%M}{what_for}, not by the user"
 
 
 def circles(conn: Connection, session_id: str, now: datetime) -> int:
@@ -607,9 +631,9 @@ def circles(conn: Connection, session_id: str, now: datetime) -> int:
 
 
 def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """The waits that lead from this one back to it."""
+    """The waits that lead from this one back to it. A letter can come all the same: only matters in hand hold each other up."""
     path, at = [], start
-    while at is not None and at["on_session"] and (at["session_id"], at["key"]) not in {(row["session_id"], row["key"]) for row in path}:
+    while at is not None and _for_a_matter(conn, at) and (at["session_id"], at["key"]) not in {(row["session_id"], row["key"]) for row in path}:
         path.append(at)
         if (at["on_session"], at["on_key"]) == (start["session_id"], start["key"]):
             return path
