@@ -158,11 +158,12 @@ import {
   LOCAL_HOME_MARK,
   needsHomeRevalidationWait,
   prepareWorkSendOrigin,
+  readDocumentHomeMark,
   resolveWorkSendOriginSync,
   sameHomeIdentity,
 } from '../../lib/homeIdentity';
 import { getLocalSnapshotPrincipal } from '../../lib/localSnapshots';
-import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
+import { claimUnacknowledgedSends, forgetUnacknowledgedSend, isChatOpen, onSendReleased, rememberSend, rememberSendForScope, releaseSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
 import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
@@ -4155,9 +4156,40 @@ export const ChatPage: React.FC = () => {
           if (readerOrHomeChanged) {
             // Preserve Alice's refused message under her own stored v2 recovery
             // record without letting Composer.submit() call onDraftChange() into
-            // the newly confirmed reader's draft cache. Mark `kept` so the
-            // `finally` block does not settle/delete the released record.
-            if (keepUntilAnswered) kept = releaseSend(sessionId, clientId);
+            // the newly confirmed reader's draft cache. If rememberSend() skipped
+            // persisting under a bare v2 boot replay, write her marked v2 record
+            // now under her originating reader + home mark before returning 'kept'.
+            if (keepUntilAnswered) {
+              kept = releaseSend(sessionId, clientId);
+              if (!kept && readerPrincipal) {
+                const originHomeMark =
+                  (readerHomeMark && readerHomeMark !== LOCAL_HOME_MARK ? readerHomeMark : null)
+                  ?? readDocumentHomeMark()
+                  ?? (liveNow && liveNow.homeMark !== LOCAL_HOME_MARK ? liveNow.homeMark : null);
+                if (originHomeMark) {
+                  kept = rememberSendForScope(
+                    {
+                      sessionId,
+                      clientId,
+                      text,
+                      ...(quote ? { quote } : {}),
+                      ...(inside.length ? { passages: [...inside] } : {}),
+                      attachments: ready.map((a) => ({
+                        token: a.token,
+                        name: a.name,
+                        mime: a.mime,
+                        size: a.size,
+                        kind: a.kind,
+                        url: a.url,
+                        ...(a.width !== undefined ? { width: a.width } : {}),
+                        ...(a.height !== undefined ? { height: a.height } : {}),
+                      })),
+                    },
+                    { homeMark: originHomeMark, principal: readerPrincipal },
+                  );
+                }
+              }
+            }
             if (sessionId === sessionIdRef.current && !wasWorking && turnEpochAtSend === turnEpochRef.current) {
               setWorking(false);
             }

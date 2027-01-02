@@ -2583,4 +2583,55 @@ describe('home + person identity contract', () => {
       'X-Avibe-Origin-Principal': 'remote:bob',
     });
   });
+
+  it('persists refused bare-v2 send explicitly under originating reader scope via rememberSendForScope', async () => {
+    const docA = await freshDocument(HOME_A);
+    const { rememberSendForScope, unacknowledgedSends } = await import('./unacknowledgedSends');
+    // Bob is now confirmed on Home A, while Alice's bare-v2 message was refused.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    const stored = rememberSendForScope(
+      { sessionId: 'ses_refused', clientId: 'cid-alice-1', text: 'alice refused text', attachments: [] },
+      { homeMark: HOME_A, principal: 'remote:alice' },
+    );
+    expect(stored).toBe(true);
+    // Bob does NOT see Alice's preserved record.
+    expect(await unacknowledgedSends('ses_refused')).toEqual([]);
+    // When Alice returns on Home A, her preserved record is recovered.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect((await unacknowledgedSends('ses_refused')).map((s) => s.text)).toEqual(['alice refused text']);
+  });
+
+  it('continues an active voiceTakeStore keeper across bare -> composite same-reader upgrade while still blocking account switch', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    const fence = docA.voiceStore.voiceTakeFence();
+    expect(fence).not.toBeNull();
+    const began = await docA.voiceStore.saveVoiceTake(
+      { id: 't-upgrade', target: 'ses_u', intent: 'send', createdAt: 1, updatedAt: 1, status: 'recording', segments: [] },
+      fence,
+    );
+    expect(began).toBe(true);
+
+    // Same Alice confirms on Home A -> owner upgrades from bare `remote:alice` to `HOME_A\0remote:alice`.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const audioSaved = await docA.voiceStore.saveVoiceTakeAudio('t-upgrade', 0, new Blob(['abc']), fence);
+    expect(audioSaved).toBe(true);
+
+    // Different reader Bob confirms -> Alice's bare fence MUST be rejected.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    const blockedForBob = await docA.voiceStore.saveVoiceTakeAudio('t-upgrade', 1, new Blob(['def']), fence);
+    expect(blockedForBob).toBe(false);
+  });
 });

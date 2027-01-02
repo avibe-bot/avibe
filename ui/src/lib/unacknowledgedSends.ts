@@ -183,6 +183,37 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
   }
 }
 
+/** Persist a marked v2 recovery record explicitly under ``scope`` (used when a
+ *  provisional bare-principal v2 boot send was refused after a different reader
+ *  confirmed on the same home so the originating reader's words stay saved
+ *  under their own home+person without leaking to the new reader). */
+export function rememberSendForScope(
+  send: Omit<UnacknowledgedSend, 'version' | 'principal' | 'homeMark' | 'sentAt'>,
+  scope: HomeIdentity,
+): boolean {
+  if (!scope.homeMark || scope.homeMark === LOCAL_HOME_MARK || !scope.principal) return false;
+  try {
+    const storage = getSafeLocalStorage();
+    if (!storage) return false;
+    const record: UnacknowledgedSend = {
+      version: 2,
+      sessionId: send.sessionId,
+      clientId: send.clientId,
+      homeMark: scope.homeMark,
+      principal: scope.principal,
+      text: send.text,
+      attachments: send.attachments,
+      ...(send.quote ? { quote: send.quote } : {}),
+      ...(send.passages?.length ? { passages: send.passages } : {}),
+      sentAt: Date.now(),
+    };
+    storage.setItem(keyOf(send.sessionId, send.clientId, scope), JSON.stringify(record));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The send's answer arrived (or this page withdrew it): nothing is left to recover. */
 export function settleSend(sessionId: string, clientId: string): void {
   forgetUnacknowledgedSend(sessionId, clientId);

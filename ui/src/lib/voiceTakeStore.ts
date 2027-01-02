@@ -264,17 +264,32 @@ export function voiceTakeFence(): VoiceTakeFence | null {
   return { principal, generation, localEpoch };
 }
 
-/** The fence's reader, while the fence still holds. */
+/** The fence's reader, while the fence still holds. Allows a verified bare ->
+ *  composite same-reader upgrade (`remote:alice` -> `homeMark\0remote:alice`)
+ *  when the first post-update `/api/session` confirms the same person without
+ *  weakening account-change or sign-out fences. */
 function writer(fence: VoiceTakeFence | null = voiceTakeFence()): string | null {
   const current = voiceTakeFence();
+  if (!fence || !current) return null;
+  if (current.principal === fence.principal) {
+    if (
+      current.generation !== fence.generation
+      || (fence.localEpoch ?? 0) !== (current.localEpoch ?? 0)
+    ) {
+      return null;
+    }
+    return fence.principal;
+  }
+  const parsedCurrent = parseOwnerKey(current.principal);
   if (
-    !fence
-    || !current
-    || current.principal !== fence.principal
-    || current.generation !== fence.generation
-    || (fence.localEpoch ?? 0) !== (current.localEpoch ?? 0)
-  ) return null;
-  return fence.principal;
+    parseOwnerKey(fence.principal) === null
+    && parsedCurrent?.principal === fence.principal
+    && readGeneration() === fence.generation
+    && (fence.localEpoch ?? 0) === (current.localEpoch ?? 0)
+  ) {
+    return current.principal;
+  }
+  return null;
 }
 
 /**
@@ -300,7 +315,9 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     const existing = all.find((record) => record.id === take.id);
     // Preserve an existing unmarked take's principal/generation rather than relabelling it.
     const storedPrincipal = existing ? existing.principal : owner;
-    const generation = existing ? existing.generation : activeFence.generation;
+    const generation = existing
+      ? existing.generation
+      : (owner === activeFence.principal ? activeFence.generation : readGenerationFor(owner));
     takes.put({ ...cleanTake, principal: storedPrincipal, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
     return true;
   });
