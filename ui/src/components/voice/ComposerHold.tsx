@@ -49,6 +49,8 @@ export type ComposerHoldView = Pick<
   over?: HoldOver;
   /** The words have left as a message, and its answer is awaited. */
   sendOut?: boolean;
+  /** True while a long hold-to-send take is streaming tidied stretches in place. */
+  streamingTidy?: boolean;
   /** What a settling take is finishing for (`send` or `edit`). */
   settleFor?: HoldSettleFor | null;
   /** Measured arc geometry for the live hold; falls back to viewport defaults in static frames. */

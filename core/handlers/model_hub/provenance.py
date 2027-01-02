@@ -3356,6 +3356,7 @@ class TurnCorrelationRegistry:
         *,
         error_kind: str | None = None,
         diagnostic: str | None = None,
+        local_error_detail: str | None = None,
     ) -> None:
         """Record the backend's terminal failure of a turn the gateway did not end.
 
@@ -3422,6 +3423,7 @@ class TurnCorrelationRegistry:
                     else {}
                 ),
                 **({"backend_error_detail": detail} if detail else {}),
+                **({'local_error_detail': local_error_detail} if local_error_detail else {}),
             }
 
     def finish_attempt(

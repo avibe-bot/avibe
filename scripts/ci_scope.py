@@ -268,6 +268,7 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
         "core/controller.py", "core/macos_desktop_wake.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
         "vibe/model_hub_runtime/", "vibe/api.py", "vibe/cli.py", "vibe/model_hub_client.py", "config/",
         "tests/test_macos_desktop_wake.py", "tests/test_model_hub", "tests/model_hub_",
+        "vibe/local_caller.py", "vibe/remote_allow.py", "tests/test_agent_at_a_terminal.py", "tests/test_terminal_caller.py",
     ))
     return {
         "ui-browser-checks": scope.browser,

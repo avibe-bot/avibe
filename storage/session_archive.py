@@ -207,7 +207,7 @@ def _unpack(data, size, sha, sid, generation, kind, idx, count, previous):
         if kind == 'agent_events':
             _verify_event(row, refs)
         rows.append(row)
-    return rows, refs, previous
+    return rows, refs, rowids
 
 
 def time_bounds(kind: str, rows: list[dict]) -> tuple[str, str]:
@@ -266,7 +266,12 @@ def manifest_for(db, sid, pointer, *, attached=False):
 
 
 def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
-    """Publication, restore and rehydration check row order across every frame."""
+    for kind, rows, refs, _ in ordered_chunks(db, sid, pointer, select_chunk=select_chunk, attached=attached):
+        yield kind, rows, refs
+
+
+def ordered_chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False):
+    """Expose authenticated order witnesses for a strict offline rollback."""
     generation, manifest = manifest_for(db, sid, pointer, attached=attached)
     schema = 'archive' if attached else 'main'
     last = {}
@@ -276,7 +281,8 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
             continue
         data, = db.execute(f'''SELECT CASE WHEN length(data) <= ? THEN data END FROM {schema}.archived_chunks
             WHERE session_id=? AND kind=? AND chunk_idx=?''', (_MAX_BYTES + 1024 * 1024, sid, kind, idx)).fetchone()
-        rows, refs, last[kind] = _unpack(data, size, sha, sid, generation, kind, idx, count, last.get(kind))
+        rows, refs, rowids = _unpack(data, size, sha, sid, generation, kind, idx, count, last.get(kind))
+        last[kind] = rowids[-1]
         _require(time_bounds(kind, rows) == (low, high))
         if kind == 'messages':
             located = db.execute(f'SELECT message_id FROM {schema}.archived_message_loc WHERE session_id=? AND chunk_idx=?',
@@ -288,7 +294,7 @@ def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None,
                 WHERE session_id=? AND kind=? AND chunk_idx=?''', (sid, kind, idx)).fetchall()
             _require(len(expected) == len(located) and set(expected) == set(map(tuple, located)))
             keys += len(expected)
-        yield kind, rows, refs
+        yield kind, rows, refs, rowids
     if select_chunk is None:
         _require(db.execute(f'SELECT count(*) FROM {schema}.archived_key_loc WHERE session_id=?', (sid,)).fetchone()[0] == keys)
 

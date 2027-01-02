@@ -3441,6 +3441,20 @@ def test_windows_source_protocol_changes_run_the_installed_pair_and_native_tests
                and step.get("if") == "needs.changes.outputs.windows_source_pair == 'run'" for step in steps)
 
 
+def test_terminal_caller_paths_run_the_process_matrix_on_native_hosts():
+    from scripts.ci_fast_pr import selected
+
+    suites = ('tests/test_agent_at_a_terminal.py', 'tests/test_terminal_caller.py')
+    hosts = {'macos-native-checks', 'windows-control-ipc'}
+    for job in hosts:
+        assert any(all(suite in step.get('run', '') for suite in suites) and not step.get('continue-on-error')
+                   for step in workflow()['jobs'][job]['steps'])
+    for path in ('vibe/local_caller.py', 'vibe/remote_allow.py', *suites):
+        _, jobs = selected(scope(path))
+        assert hosts | {'unit-test-shards', 'model-hub-lifecycle-native'} <= jobs, path
+        assert all(make_plan('PR', scope(path))['jobs'][job] == 'run' for job in hosts), path
+
+
 def test_connector_origin_paths_run_the_whole_file_on_windows():
     from scripts.ci_fast_pr import LINUX, selected
 

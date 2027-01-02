@@ -47,6 +47,7 @@ from storage.agent_session_rows import (
     require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
     reserve_write_lock,
+    try_reserve_write_lock,
     session_openable_in_chat,
     unchanged_text,
 )
@@ -837,6 +838,10 @@ def _present_archived_agent_titles(conn, targets):
         match = archived.get(target["agent_name"])
         if match and target.get("agent_id") in (None, "", match[0]):
             row["agent_display_name"] = match[1]
+
+
+class CallbackWriterBusy(RuntimeError):
+    """No callback admission began. The parent still owns the pending answer."""
 
 
 class DefinitionWriteConflict(RuntimeError):
@@ -1997,6 +2002,20 @@ def _stronger_terminal_status(current: Any, incoming: Any) -> str:
 _SETTLED_AT = func.coalesce(agent_runs.c.completed_at, agent_runs.c.created_at)
 
 
+def _run_metadata_object():
+    raw = agent_runs.c.metadata_json
+    valid = case((func.json_valid(raw), raw), else_="{}")
+    return case((func.json_type(valid) == "object", raw), else_="{}")
+
+
+def _set_run_metadata(document, fields: dict[str, Any]):
+    """Shallow dict.update on the current row, including explicit JSON nulls."""
+    args = []
+    for key, value in fields.items():
+        args.extend(("$." + _json_dumps(key), func.json(_json_dumps(value))))
+    return func.json_set(document, *args) if args else document
+
+
 def _status_query_values(status: str) -> list[str]:
     normalized = normalize_run_status(status)
     values = [raw for raw, public in RUN_STATUS_ALIASES.items() if public == normalized]
@@ -2790,7 +2809,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         values = self._run_values(payload)
         now = str(values.get("updated_at") or _utc_now_iso())
         with run_update_event_transaction(self.engine) as conn:
-            reserve_write_lock(conn)
+            if not try_reserve_write_lock(conn, busy_only=True):
+                raise CallbackWriterBusy
             parent = conn.execute(
                 select(agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.id, agent_runs.c.source_kind,
                        agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json)
@@ -4716,38 +4736,25 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         re-stamping one would hand startup recovery a pid that has since been
         recycled.
 
-        Read-modify-write of ``metadata_json`` inside one transaction: the column is
-        a whole-blob JSON document, so a bare UPDATE of the key would drop whatever
-        the enqueue and the notice machinery put there.
+        A bare SELECT reserves nothing. Apply only these fields to the document
+        SQLite sees when the UPDATE takes the writer, not an earlier copy.
         """
-
-        now = _utc_now_iso()
+        stmt = update(agent_runs).where(
+            agent_runs.c.id == run_id, agent_runs.c.status.in_(_status_query_values("running")),
+        )
+        document = _run_metadata_object()
+        fields = {}
+        if value is None:
+            path = "$." + _json_dumps(key)
+            # json_type distinguishes a present JSON null from an absent key.
+            stmt = stmt.where(func.json_type(document, path).is_not(None))
+            document = func.json_remove(document, path)
+        else:
+            fields[key] = value
+        fields.update(also_set or {})
+        stmt = stmt.values(metadata_json=_set_run_metadata(document, fields), updated_at=_utc_now_iso())
         with self.engine.begin() as conn:
-            row = conn.execute(
-                select(agent_runs)
-                .where(agent_runs.c.id == run_id)
-                .where(agent_runs.c.status.in_(_status_query_values("running")))
-                .limit(1)
-            ).mappings().first()
-            if not row:
-                return False
-            metadata = _json_loads(row["metadata_json"], {})
-            if not isinstance(metadata, dict):
-                metadata = {}
-            if value is None:
-                if key not in metadata:
-                    return False
-                metadata.pop(key, None)
-            else:
-                metadata[key] = dict(value)
-            metadata.update(also_set or {})
-            result = conn.execute(
-                update(agent_runs)
-                .where(agent_runs.c.id == run_id)
-                .where(agent_runs.c.status.in_(_status_query_values("running")))
-                .values(metadata_json=_json_dumps(metadata), updated_at=now)
-            )
-            return bool(result.rowcount)
+            return bool(conn.execute(stmt).rowcount)
 
     def record_command_worker(
         self,
@@ -4872,10 +4879,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if cancel_requested_at is not None:
             values["cancel_requested_at"] = cancel_requested_at
         if metadata is not None:
-            existing = self.get_run(run_id) or {}
-            merged = dict(existing.get("metadata") or {})
-            merged.update(metadata)
-            values["metadata_json"] = _json_dumps(merged)
+            values["metadata_json"] = _set_run_metadata(_run_metadata_object(), metadata)
         if callback_status is not None:
             values["callback_status"] = callback_status
         if callback_error is not None:
@@ -5232,10 +5236,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             "updated_at": now,
         }
         if metadata is not None:
-            existing = self.get_run(run_id) or {}
-            merged = dict(existing.get("metadata") or {})
-            merged.update(metadata)
-            values["metadata_json"] = _json_dumps(merged)
+            values["metadata_json"] = _set_run_metadata(_run_metadata_object(), metadata)
         row_to_publish = None
         with self.engine.begin() as conn:
             result = conn.execute(
@@ -6721,6 +6722,19 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     .values(**values)
                 )
                 if not transition.rowcount:
+                    # The attempted UPDATE now holds the writer. Revisit only
+                    # changed documents for this same claim: a new worker must
+                    # survive, but unrelated metadata must not strand the run.
+                    current = conn.execute(select(agent_runs).where(
+                        agent_runs.c.id == run_id,
+                        agent_runs.c.status.in_(_status_query_values("running")),
+                        agent_runs.c.delivery_id.is_(None),
+                        agent_runs.c.pid == row["pid"],
+                        agent_runs.c.started_at.is_(row["started_at"]),
+                        agent_runs.c.metadata_json.is_not(row["metadata_json"]),
+                    )).mappings().first()
+                    if current is not None:
+                        rows.append(current)
                     continue
                 terminal_ids.append(run_id)
 
@@ -7091,63 +7105,78 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             for watch_id, runtime_payload in watches.items()
             if isinstance(runtime_payload, dict)
         }
+
+        def read_rows(conn, ids):
+            return {
+                row["id"]: row
+                for batch in _id_batches(ids)
+                for row in conn.execute(select(agent_runs).where(agent_runs.c.id.in_(batch))).mappings()
+            }
+
+        def changes(run_id, existing):
+            watch_id, runtime_payload = entries[run_id]
+            values = self._run_values(
+                {
+                    "id": run_id,
+                    "request_type": _WATCH_RUNTIME_RUN_TYPE,
+                    "status": "running" if runtime_payload.get("running") else "completed",
+                    "definition_id": watch_id,
+                    "pid": runtime_payload.get("pid"),
+                    "created_at": runtime_payload.get("started_at")
+                    or (existing["created_at"] if existing is not None else updated_at),
+                    "started_at": runtime_payload.get("started_at"),
+                    "updated_at": runtime_payload.get("updated_at") or updated_at,
+                    "metadata": runtime_payload,
+                }
+            )
+            if existing is None:
+                return values
+            changed = {
+                key: value for key, value in values.items()
+                if key not in {"updated_at", "metadata_json"} and existing[key] != value
+            }
+            old_metadata = _json_loads(existing["metadata_json"], {})
+            if not isinstance(old_metadata, dict) or (
+                {key: value for key, value in old_metadata.items() if key != "updated_at"}
+                != {key: value for key, value in runtime_payload.items() if key != "updated_at"}
+            ):
+                changed["metadata_json"] = values["metadata_json"]
+            if changed:
+                # Carry the new observation time only with a real change,
+                # and put only changed columns in SET to avoid index churn.
+                for key in ("updated_at", "metadata_json"):
+                    if existing[key] != values[key]:
+                        changed[key] = values[key]
+            return changed
+
+        active = (
+            agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE,
+            agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")),
+        )
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            active_ids = set(conn.execute(select(agent_runs.c.id).where(*active)).scalars())
+            observed = read_rows(conn, entries)
+        missing = active_ids - entries.keys()
+        pending = [key for key in entries if changes(key, observed.get(key))]
+        if not (missing or pending):
+            return
         with self.engine.begin() as conn:
-            # Keep the read/diff/write atomic just as the old leading UPDATE did,
-            # but BEGIN IMMEDIATE itself generates no WAL frames on a no-op.
             reserve_write_lock(conn)
-            active_ids = set(conn.execute(
-                select(agent_runs.c.id)
-                .where(agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE)
-                .where(agent_runs.c.status.in_(_status_query_values("running") + _status_query_values("queued")))
-            ).scalars())
-            for batch in _id_batches(active_ids - entries.keys()):
+            for batch in _id_batches(missing):
                 conn.execute(
                     update(agent_runs)
-                    .where(agent_runs.c.id.in_(batch))
+                    .where(agent_runs.c.id.in_(batch), *active)
                     .values(status="succeeded", completed_at=updated_at, updated_at=updated_at)
                 )
-            existing_rows = {}
-            for batch in _id_batches(entries):
-                existing_rows.update({
-                    row["id"]: row
-                    for row in conn.execute(select(agent_runs).where(agent_runs.c.id.in_(batch))).mappings()
-                })
-            for run_id, (watch_id, runtime_payload) in entries.items():
-                existing = existing_rows.get(run_id)
-                values = self._run_values(
-                    {
-                        "id": run_id,
-                        "request_type": _WATCH_RUNTIME_RUN_TYPE,
-                        "status": "running" if runtime_payload.get("running") else "completed",
-                        "definition_id": watch_id,
-                        "pid": runtime_payload.get("pid"),
-                        "created_at": runtime_payload.get("started_at")
-                        or (existing["created_at"] if existing is not None else updated_at),
-                        "started_at": runtime_payload.get("started_at"),
-                        "updated_at": runtime_payload.get("updated_at") or updated_at,
-                        "metadata": runtime_payload,
-                    }
-                )
-                if existing is None:
-                    conn.execute(insert(agent_runs).values(**values))
-                    continue
-                changed = {
-                    key: value for key, value in values.items()
-                    if key not in {"updated_at", "metadata_json"} and existing[key] != value
-                }
-                old_metadata = _json_loads(existing["metadata_json"], {})
-                if not isinstance(old_metadata, dict) or (
-                    {key: value for key, value in old_metadata.items() if key != "updated_at"}
-                    != {key: value for key, value in runtime_payload.items() if key != "updated_at"}
-                ):
-                    changed["metadata_json"] = values["metadata_json"]
-                if changed:
-                    # Carry the new observation time only with a real change,
-                    # and put only changed columns in SET to avoid index churn.
-                    for key in ("updated_at", "metadata_json"):
-                        if existing[key] != values[key]:
-                            changed[key] = values[key]
-                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**changed))
+            # The supervisor owns the process snapshot. Recompute the patch
+            # against the current row, including whether it exists at all.
+            current = read_rows(conn, pending)
+            for run_id in pending:
+                patch = changes(run_id, current.get(run_id))
+                if run_id not in current:
+                    conn.execute(insert(agent_runs).values(**patch))
+                elif patch:
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(**patch))
 
     def load_watch_runtime(self) -> dict[str, Any]:
         with self.engine.connect() as conn:

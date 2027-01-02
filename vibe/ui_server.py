@@ -2148,7 +2148,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
-        or path == "/api/direct/confirm"
+        or path in ("/api/direct/confirm", "/api/direct/home-statement")
         or path.startswith("/assets/")
         or path.startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
         or path
@@ -10472,6 +10472,20 @@ def direct_rendezvous():
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
 
 
+@app.route("/api/direct/home-statement", methods=["GET"])
+def direct_home_statement():
+    """Read the current statement on an admitted direct stream only."""
+    if _auth_rate_limited():
+        return _auth_rate_limit_response()
+    from vibe.direct_rendezvous import current_home_statement, is_endpoint_id
+
+    peer = (getattr(request, 'direct_ingress', None) or {}).get('peer')
+    statement = current_home_statement(peer=peer) if is_endpoint_id(peer) else None
+    response = jsonify(statement or {"ok": False, "error": "not_found"})
+    response.headers['Cache-Control'] = 'no-store'
+    return response, 200 if statement else 404
+
+
 @app.route("/api/direct/confirm", methods=["GET"])
 def direct_confirm():
     """The public road's word on whether this instance still publishes an endpoint key.
@@ -11785,20 +11799,11 @@ async def device_list():
             return *snap, sign_outs, viewer[2]
 
         def paired_catalog(reg, identity):
-            from contextlib import closing
             from storage.device_legacy_provider import catalog_store
             try:
                 with catalog_store(reg) as store:
-                    history = False
-                    if store is not None and identity and identity.get('owner_subject') and identity['id'] == scope[0]:
-                        from storage.device_health_history_owner import HistoryOwner
-                        owner = HistoryOwner.capture(reg, scope[0], identity['owner_subject'], identity.get('owner'))
-                        with closing(store.open_reader(5)) as private:
-                            private.row_factory = sqlite3.Row  # open_reader already pinned this transaction
-                            eligible, params = owner.predicate(private)
-                            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
-                                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
-                    return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
+                    projection = {}
+                    return *snapshot(reg, identity or {}, paired_store=store, list_fields=projection), projection
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure
             except (MobileError, sqlite3.Error, OSError):
@@ -11840,11 +11845,12 @@ async def device_list():
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
     fields = {**fields, **guard_fields}
+    own_health = health_fields.pop('_own_health', False)
     if storage_state is not None and 'health_history' in health_fields:
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
         if not reset_in_progress() and context:
-            if storage_state.state == 'ready' and context.owns_instance:
+            if storage_state.state == 'ready' and (context.owns_instance or own_health):
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
                   and context.has_role('member')):
@@ -11913,7 +11919,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
         import sqlite3
         from sqlalchemy.exc import SQLAlchemyError
-        from core.mobile_health_authority import admitted_health_command, require_health_owner
+        from core.mobile_health_authority import admitted_health_command
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
         from storage.device_cutover_admission import CutoverNotReady
@@ -11923,7 +11929,8 @@ async def device_health_clear(starlette_request: FastAPIRequest):
 
         def clear():
             if device_channel_release.SHIPS_V1:
-                from storage import device_health_retirement as retire
+                from storage import device_health_retirement as retire, device_health_personal as personal
+                from core.handlers.devices import _scope
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
                 from storage.device_cutover import open_paired_source
@@ -11932,9 +11939,10 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 def begin(reg):
                     if recheck_state(sampled, reg).state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
-                    return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
+                    config = _load_remote_access_config()
+                    scope = _scope(config) if context.is_remote or config.remote_access.vibe_cloud.runtime_credentials() else None
+                    return personal.begin(reg, context, scope, retire.paired(reg,open_paired_source), caller='devices')
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
-                    require_health_owner(context, 'clear')
                     if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
@@ -11942,11 +11950,12 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                             intent = begin(reg)
                     else:
                         intent = begin(reg)
-                retire.finish_erase(intent,open_source=open_paired_source)
+                personal.finish(intent,open_source=open_paired_source)
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
-                require_health_owner(context, 'clear')
+                if not context.owns_instance:
+                    raise DeviceError('device_access_forbidden', 403)
                 path = existing_mobile_store_path()
                 if path is None:
                     return {'ok': True, 'purged': True}
@@ -11999,6 +12008,33 @@ def device_function(device_id):
             from storage.device_cutover import CutoverNotReady, open_paired_source
             from core.mobile_health_contract import MobileError
             from core.handlers.device_health_transaction import changed
+            if channel_writer and kind == 'health' and not _request_authorization_context().owns_instance:
+                from core.handlers import devices, device_health_service as health
+                from vibe.device_storage_state import current_state, recheck_state
+                sampled = current_state()
+                with _device_health_access(viewer, clearing=True) as (live, conn, _):
+                    if not live.is_remote or conn is None or recheck_state(sampled, conn).state != 'ready':
+                        raise DeviceError('device_access_forbidden', 403)
+                    scope = devices._scope(_load_remote_access_config())
+                    owner = retire.observed_owner(conn, scope)
+                    if not owner or owner.subject == live.subject:
+                        raise DeviceError('device_access_forbidden', 403)
+                    try:
+                        result, key, obligation = health.stop(conn, owner, scope, live, device=device_id,
+                                                             open_source=open_paired_source)
+                    except MobileError as exc:
+                        raise DeviceError(exc.code, exc.status) from None
+                    if not result['disconnected']:
+                        raise DeviceError('device_access_forbidden', 403)
+                try:
+                    retire.finish_withdrawal(obligation, key=key, open_source=open_paired_source)
+                except (OSError, sqlite3.Error, CutoverNotReady):
+                    raise DeviceError('private_storage_unavailable',503) from None
+                except MobileError as exc:
+                    raise DeviceError(exc.code, exc.status) from None
+                finally:
+                    changed()
+                return jsonify({'function': {'kind':'health','on':False,'data':[],'can_change':False}})
             with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
                 now = int(time.time())
                 if not channel_writer:

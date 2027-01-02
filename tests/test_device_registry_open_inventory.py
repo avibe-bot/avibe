@@ -48,6 +48,10 @@ SITES = {
     ('storage/archive_backup.py', 'stage', 'sqlite', 'restored (not URI)'),
     # Only the private staged copy, never the published daily companion or registry.
     ('storage/archive_startup.py', '_prune_staged', 'sqlite', "staged.as_uri() + '?mode=rw'"),
+    # Offline maintenance is migration- and pair-locked. The main must exist and be bound.
+    ('storage/archive_restore.py', 'registry_writer', 'bound', 'sqlite3.connect'),
+    ('storage/archive_restore.py', 'restore', 'bound', 'sqlite3.connect'),
+    ('storage/archive_mover.py', '_cold_writer', 'sqlite', "path.as_uri() + '?mode=rw'"),
     # Existing-only sibling under the pair lock after the registry durability fence.
     ('storage/archive_writes.py', 'collect', 'sqlite', "path.as_uri() + '?mode=rw'"),
     ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),

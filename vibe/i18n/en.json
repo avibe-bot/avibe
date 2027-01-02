@@ -1886,7 +1886,7 @@
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
       "databaseBusy": "Avibe was too busy just now, so this stopped.",
       "databaseBusyKept": "Avibe was too busy just now, so this stopped. Nothing of yours is lost.",
-      "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
+      "browserWait": "Avibe restarted. The tab you handed over is still with the Agent. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."
     }

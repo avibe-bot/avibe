@@ -61,7 +61,7 @@ def test_only_current_proven_legacy_installation_can_be_adopted(phones, replace_
         with pytest.raises(MobileError), paired_writer() as w:
             w.adopt(admission,candidate,prior)
     if replace_first:
-        c = add('member','new-installation').enroll()
+        c = add('owner','new-installation').enroll()
         claim, _, gid = c.setup(['sleep'])
         assert claim['args']['replaces_device_name'] == 'Work device'
         with paired_writer() as w:
@@ -209,7 +209,7 @@ def test_ended_legacy_source_requires_new_signed_consent(phones, end):
     else:
         with store.transaction() as db:
             db.execute('UPDATE devices SET last_seen=? WHERE id=?',('2000-01-01T00:00:00+00:00',old['device_id']))
-    new = add('member','fresh').enroll()
+    new = add('owner','fresh').enroll()
     claim = new.claim(new.enqueue())
     assert 'replaces_device_name' not in claim['args']
     with paired_writer() as w:

@@ -469,7 +469,7 @@ class _Harness:
 
     def add_input(
         self, conn, delivery_id, body, *, author, message_kind, priority="p3", state="reserved",
-        metadata=None, author_name=None,
+        metadata=None, author_name=None, message_type=None,
     ):
         return message_deliveries.insert_delivery(
             conn,
@@ -479,7 +479,7 @@ class _Harness:
             state=state,
             snapshot=message_deliveries.message_snapshot(
                 scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
-                author=author, source=author, message_type="agent_initiated" if author == "agent" else author,
+                author=author, source=author, message_type=message_type or ("agent_initiated" if author == "agent" else author),
                 message_kind=message_kind, text=body,
                 metadata=metadata, author_name=author_name,
             ),
@@ -489,13 +489,14 @@ class _Harness:
 
     def open_steer(
         self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user", message_kind: str = "unknown",
-        metadata: dict | None = None,
+        metadata: dict | None = None, author_name=None, message_type=None,
     ) -> tuple[str, str]:
         delivery_id = f"dlv_steer_{body[:8].replace(' ', '_')}"
         attempt_id = f"att_{delivery_id}"
         with self.engine.begin() as conn:
             delivery = self.add_input(
                 conn, delivery_id, body, author=author, message_kind=message_kind, priority="p1", metadata=metadata,
+                author_name=author_name, message_type=message_type,
             )
             assert message_deliveries.open_steer_attempt(
                 conn,
@@ -1387,6 +1388,133 @@ async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, mo
         assert (tmp_path / 'note').read_text() == 'saved'
 
 
+@pytest.mark.usefixtures('the_old_way')
+async def test_a_late_personal_steer_outlives_two_local_faults(engine, session, tmp_path, published, monkeypatch):
+    """Recovery and the original receipt compete after failure. Only one copy should reach the next request."""
+    from core.session_turns import SessionTurnManager
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def first(request, cancel):
+        entered.set()
+        await finish.wait()
+        yield Done(assistant('answer'))
+
+    h = _Harness(engine, tmp_path, 'avibe', [first, [Done(assistant('again'))], [Done(assistant('got it'))]])
+    request = h.request('first question')
+    tid = _turn(request.context)
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError('local write interrupted')
+
+    monkeypatch.setattr(h.agent.store, 'append_response', broken)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        native = h.controller.started[0]
+        mid, attempt = h.open_steer('still waiting', tid, native)
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest(SESSION, tid, native, 'still waiting', attempt_id=attempt),
+            ActiveSteerTarget('runtime', tid, request.context, request, h.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+    finally:
+        finish.set()
+        await asyncio.wait_for(running, 5)
+    assert len(h.provider.requests) == 2 and 'still waiting' not in str(h.provider.requests)
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result',
+                                            evidence_kind='terminal_result', evidence=h.controller.terminal_evidence[0])
+    h.controller.shutdown_requested = True
+    owner = SessionTurnManager(h.controller)
+    owner._engine = engine
+    await asyncio.gather(owner._recover_steer_attempts(SESSION), owner._finish_steer(
+        mid, receipt, context=None, expected_attempt_id=attempt,
+    ))
+    with engine.connect() as conn:
+        [copy] = message_deliveries.list_queued(conn, SESSION)
+        assert copy['priority'] == 'p1' and copy['text'] == 'still waiting'
+    h.controller.shutdown_requested = False
+    h.new_agent()
+    await h.agent.handle_message(h.request('still waiting', queued_id=copy['id']))
+    assert len(h.provider.requests) == 3
+    assert str(h.provider.requests[-1].messages).count('still waiting') == 1
+
+
+@pytest.mark.usefixtures('the_old_way')
+@pytest.mark.parametrize('case', ['initial', 'tool', 'twice', 'stop', 'letter', 'restart'])
+async def test_only_one_local_recovery_of_a_persons_turn(engine, session, tmp_path, published, monkeypatch, case):
+    """A store fault used to end an accepted Turn. Never repeat its committed tool or reset the allowance at restart."""
+    calls = []
+
+    async def tool(arguments, ctx):
+        calls.append(arguments)
+        return ToolResult((text('saved-once'),))
+
+    scripts = ([] if case == 'initial' else [_tool_turn()[0]]) + [[Done(assistant('answer'))]] * 3
+    h = _Harness(engine, tmp_path, 'avibe', scripts, tools=[FakeTool('echo', execute=tool)])
+    request = h.request('original-question', author='harness' if case == 'letter' else 'user')
+    method = 'consume_input' if case == 'initial' else 'append_response'
+    failures = []
+
+    def inject():
+        original = getattr(h.agent.store, method)
+
+        async def fail(*args, **kwargs):
+            if case == 'initial' or calls:
+                if not failures or case in {'twice', 'restart'}:
+                    failures.append(True)
+                    if case == 'stop':
+                        assert await h.agent.handle_stop(request)
+                    raise RuntimeError('local write interrupted')
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(h.agent.store, method, fail)
+
+    inject()
+    if case == 'restart':
+        entered = asyncio.Event()
+
+        async def cut(request, cancel):
+            entered.set()
+            await asyncio.Future()
+            yield
+
+        h.provider.scripts[2] = cut
+        task = asyncio.create_task(h.agent.handle_message(request))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert not h.rows('notify')
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        tid = _turn(request.context)
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, tid)
+            assert message_deliveries.rotate_restart_generation(
+                conn, tid, expected_version=turn['version'], streak=1, response_seq=None,
+            )
+        h.new_agent()
+        inject()
+        context = _context('avibe', SESSION, turn_id=tid, delivery_id=request.context.platform_specific['delivery_id'])
+        context.platform_specific.update(vibey_resume=True, vibey_source_turn_id=tid)
+        request = AgentRequest(**{**request.__dict__, 'context': context, 'message': '', 'user_message': ''})
+    await asyncio.wait_for(h.agent.handle_message(request), 5)
+    assert len(calls) == (0 if case == 'initial' else 1)
+    assert len(failures) == (2 if case in {'twice', 'restart'} else 1)
+    assert len(h.provider.requests) == {'initial': 1, 'letter': 2, 'stop': 2, 'restart': 4}.get(case, 3)
+    assert len(h.controller.started) == (2 if case == 'restart' else 1)
+    if case in {'initial', 'tool'}:
+        assert not h.rows('notify') and not any(h.controller.terminal_errors)
+        wire = str(h.provider.requests[-1].messages)
+        assert wire.count('original-question') == 1
+        assert wire.count('saved-once') == len(calls)
+    elif case in {'twice', 'restart'}:
+        assert len(h.rows('notify')) == 1 and h.controller.terminal_errors[-1]
+    elif case == 'stop':
+        assert not h.rows('notify')
+
+
 @pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("outcome", ["answer", "stop", "shutdown", "cancel"])
 async def test_a_busy_transcript_neither_loses_nor_repeats_the_model_call(
@@ -1722,6 +1850,129 @@ async def test_a_steer_enters_after_the_tool_batch_even_when_its_row_arrives_lat
         ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
     )
     assert late.outcome is SteerOutcome.NOT_ACTIVE
+
+
+@pytest.mark.usefixtures('the_old_way')
+@pytest.mark.parametrize('stop', [False, True])
+async def test_an_initial_receipt_may_outlive_the_row_wait_but_not_stop(engine, session, tmp_path, published, stop):
+    """The initial input cannot use the steer's skip path: no model call until it is durable."""
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('ready'))]])
+    h.agent.store._input_row_timeout_s = 0
+    request = h.request('first question')
+    started = asyncio.Event()
+    h.controller.agent_service.mark_runtime_turn_started = lambda *args, **kw: started.set()
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert not h.provider.requests
+    if stop:
+        assert await h.agent.handle_stop(request)
+    else:
+        h.controller._native_start(request.context)
+    await asyncio.wait_for(running, 2)
+    assert not any(h.controller.terminal_errors)
+    assert len(h.provider.requests) == (0 if stop else 1)
+    if not stop:
+        assert str(h.provider.requests[0].messages).count('first question') == 1
+
+
+@pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize('case', ['during', 'late', 'annotation', 'archived', 'ordered', 'committed'])
+async def test_unstored_steer_waits_without_ending_the_work(engine, session, tmp_path, published, case, monkeypatch):
+    started, release, working, finish = (asyncio.Event() for _ in range(4))
+
+    async def tool(arguments, ctx):
+        started.set()
+        await release.wait()
+        return ToolResult((text("a.py"),))
+
+    async def answer(request, cancel):
+        working.set()
+        await finish.wait()
+        yield Done(assistant("files listed"))
+
+    scripts = [_tool_turn()[0], answer, [Done(assistant("tests checked"))]]
+    h = _Harness(engine, tmp_path, "avibe", scripts, tools=[FakeTool("echo", execute=tool)])
+    h.agent.store._input_row_timeout_s = 0
+    if case == 'committed':
+        # A fault between writing the final and reporting its row to the adapter.
+        append = h.agent.store.append_response
+
+        async def fault_after_final(*args, **kwargs):
+            row = await append(*args, **kwargs)
+            if kwargs.get('final'):
+                raise RuntimeError('lost completion')
+            return row
+
+        monkeypatch.setattr(h.agent.store, 'append_response', fault_after_final)
+    request = h.request("list files")
+    tid = _turn(request.context)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await started.wait()
+    native = h.controller.started[0]
+    annotation = dict(author='harness', author_name='show_annotation', message_type='annotation')
+    mid, attempt = h.open_steer('include tests', tid, native, **(annotation if case == 'annotation' else {}))
+    owner = SessionTurnManager(h.controller)
+    owner._engine = engine
+    h.controller.session_turns._finish_steer = owner._finish_steer
+    try:
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest(SESSION, tid, native, "include tests", attempt_id=attempt),
+            ActiveSteerTarget("runtime", tid, request.context, request, h.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        release.set()
+        await asyncio.wait_for(working.wait(), 2)
+        assert "include tests" not in str(h.provider.requests[-1].messages)
+        if case == 'ordered':
+            # The second receipt wins before the first. A closing run must
+            # not answer the correction before the request it corrects.
+            later, second = h.open_steer('instead check docs', tid, native)
+            result = await h.agent.steer_active_turn(
+                SteerRequest(SESSION, tid, native, 'instead check docs', attempt_id=second),
+                ActiveSteerTarget('runtime', tid, request.context, request, h.agent),
+            )
+            assert result.outcome is SteerOutcome.ACCEPTED
+            h.accept_steer(later, second, tid)
+        if case == 'archived':
+            with engine.begin() as conn:
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == SESSION).values(status='archived'))
+        if case != 'during':
+            finish.set()
+            await asyncio.wait_for(running, 3)
+            with engine.begin() as conn:
+                message_deliveries.terminalize_turn(conn, tid, outcome='completed', settled_by='terminal_result',
+                                                    evidence_kind='terminal_result', evidence=h.controller.terminal_evidence[0])
+            h.controller.shutdown_requested = True  # The receipt lands at shutdown; a fresh adapter owns the next request.
+        await asyncio.gather(owner._recover_steer_attempts(SESSION), owner._finish_steer(
+            mid, receipt, context=None, expected_attempt_id=attempt,
+        ))
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.wait_for(running, 3)
+    assert not any(h.controller.terminal_errors)
+    if case == 'ordered':
+        wire = str(h.provider.requests[-1].messages)
+        assert wire.count('include tests') == wire.count('instead check docs') == 1
+        assert wire.index('include tests') < wire.index('instead check docs')
+        with engine.connect() as conn:
+            assert not message_deliveries.list_queued(conn, SESSION)
+    elif case != 'during':
+        h.controller.shutdown_requested = False
+        h.new_agent()
+        assert h.agent._sessions_with_unconsumed_inputs() == []
+        with engine.connect() as conn:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.id == mid))
+            delivery = message_deliveries.get_delivery(conn, mid)
+            if case == 'archived':
+                assert delivery['state'] == 'retired' and not message_deliveries.list_queued(conn, SESSION)
+                return
+            assert delivery['state'] == 'queued' and delivery['priority'] == 'p1'
+        await h.agent.handle_message(h.request('include tests', queued_id=mid))
+    assert len(h.provider.requests) == 3
+    assert str(h.provider.requests[-1].messages).count("include tests") == 1
+    assert [row.row_id for row in await h.context_rows()].count(mid) == 1
 
 
 @pytest.mark.parametrize("negative_first", [True, False])
@@ -2352,7 +2603,7 @@ async def test_unsupported_resume_keeps_its_diagnostic_out_of_the_notice_and_run
     harness = _Harness(engine, tmp_path, "telegram", [[refusal]], language=language)
     await harness.agent.handle_message(harness.request("read the file"))
     reason = i18n_t("vibeyAgent.error.internal", language, backend="Vibey")
-    assert harness.controller.im_client.sent == [f"❌ {reason}"]
+    assert harness.controller.im_client.sent == [reason]
     assert harness.controller.terminal_errors == [reason]
     assert harness.controller.terminals[0]["is_error"]
     [notice] = harness.rows("notify")
@@ -3443,17 +3694,45 @@ async def test_a_run_failure_is_reported_to_model_hub_like_the_other_backends(en
     assert len(reported) == 1 and harness.controller.terminals[-1]["is_error"] is True
 
 
-async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engine, session, tmp_path, published) -> None:
-    """MH-TURN-RESULT-001: the Turn's Model Hub record holds what Vibey observed through the shared failure bridge:
-    the stall's kind and sanitized diagnostic, never a guessed protocol error or failing-request output phase."""
-    from core.agent_core.ai.provider import ProviderError
-    from core.handlers.model_hub.provenance import BoundedProvenanceStore, TurnCorrelationRegistry
-    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
-    from modules.agents.model_hub import ModelHubRuntimeRouter
-    from tests.test_model_hub_l3 import _assert_valid
+@pytest.mark.parametrize('language, kind, expected', [
+    ('en', 'database_busy', 'Avibe was too busy just now, so this stopped.'),
+    ('zh', 'database_busy', 'Avibe 刚才太忙，这一步停下了。'),
+    ('en', 'RuntimeError', 'Vibey stopped because of an internal error. Try again; if it happens again, the service log names the cause.'),
+    ('zh', 'ValueError', 'Vibey 因内部错误而停止。可以重试；如果再次出现，服务日志里记录了原因。'),
+])
+async def test_local_turn_failure_after_model_answer(engine, session, tmp_path, published, language, kind, expected, monkeypatch):
+    """MH-TURN-RESULT-001: the notice and record agree even if the model answered before a local fault."""
+    import sqlite3
+    from sqlalchemy.exc import OperationalError
+    from core.handlers.model_hub.classification import ResolutionDecision
+    from tests.test_model_hub_l3 import RawOutcomeKind, _assert_valid, _outcome
 
-    stall = ProviderError("stalled", "provider sent no data for 600s\n\u202e上游 key=sk-proj-stall0secret0value", False)
-    harness = _Harness(engine, tmp_path, "telegram", [[stall]])
+    failure = (OperationalError('BEGIN IMMEDIATE', (), sqlite3.OperationalError('database is locked'))
+               if kind == 'database_busy' else (RuntimeError if language == 'en' else ValueError)('Traceback: /private/path/to/file'))
+    harness = _Harness(engine, tmp_path, 'telegram', [[Done(assistant('answer'))]], language=language)
+    request, registry, turn_id = _hub_request(harness, tmp_path)
+
+    async def fail_write(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(harness.agent, '_run_turn', fail_write)
+    registry.finish_attempt(turn_id, outcome=_outcome(RawOutcomeKind.SUCCESS, source_id='src_stalled01'),
+                            decision=ResolutionDecision('return'))
+    await harness.agent.handle_message(request)
+    registry.settle(turn_id, settled_by='terminal_result')
+    assert harness.controller.im_client.sent == [expected]
+    [row] = harness.rows('notify')
+    record = registry.store.get(turn_id)
+    for info in (json.loads(row['metadata_json']), record['terminal_error']):
+        assert info['error_kind'] == kind and info['local_error_detail'] == expected
+        assert 'BEGIN IMMEDIATE' not in str(info) and '/private/' not in str(info)
+    _assert_valid('turn-provenance.schema.json', record)
+
+
+def _hub_request(harness, tmp_path):
+    from core.handlers.model_hub.provenance import BoundedProvenanceStore, TurnCorrelationRegistry
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+
     registry = TurnCorrelationRegistry(BoundedProvenanceStore(tmp_path / "provenance.json"))
     router = ModelHubRuntimeRouter(
         service=SimpleNamespace(), turn_gateway=SimpleNamespace(correlation=registry), overlay_path=tmp_path / "overlay.json"
@@ -3476,6 +3755,19 @@ async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engin
         turn_id, source_id="src_stalled01", resolved_model_id="test-model", channel="hub", via_mapping=False
     )
 
+    return request, registry, turn_id
+
+
+async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engine, session, tmp_path, published) -> None:
+    """MH-TURN-RESULT-001: the Turn's Model Hub record holds what Vibey observed through the shared failure bridge:
+    the stall's kind and sanitized diagnostic, never a guessed protocol error or failing-request output phase."""
+    from core.agent_core.ai.provider import ProviderError
+    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+    from tests.test_model_hub_l3 import _assert_valid
+
+    stall = ProviderError("stalled", "provider sent no data for 600s\n\u202e上游 key=sk-proj-stall0secret0value", False)
+    harness = _Harness(engine, tmp_path, "telegram", [[stall]])
+    request, registry, turn_id = _hub_request(harness, tmp_path)
     await harness.agent.handle_message(request)
     registry.settle(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT)
 
@@ -4043,7 +4335,10 @@ async def test_a_failed_compaction_is_logged_with_why_and_never_shown(engine, se
 
 
 @pytest.mark.usefixtures("the_old_way")
-async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_path, published, caplog) -> None:
+@pytest.mark.parametrize('failed_write', [False, True])
+async def test_the_footer_reports_the_runs_final_outcome(
+    engine, session, tmp_path, published, caplog, monkeypatch, failed_write,
+) -> None:
     class _LeakyJobs(FakeJobHost):
         async def kill(self, job_id, *, reason="killed") -> None:
             raise RuntimeError("the job's process group cannot be signalled")
@@ -4060,10 +4355,27 @@ async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_pa
     suite = ToolSuite(jobs=jobs, create_tools=tools, render_recovered=_unused_renderer, find_job=lambda *a: None)
     harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), suite=suite)
     harness.controller.config.show_duration = True
+    if failed_write:
+        # The local error owns the outcome, but the failed foreground sweep
+        # still makes it unsafe to ask the model to continue.
+        append = harness.agent.store.append_response
+
+        async def fail_final(*args, **kwargs):
+            if kwargs.get('final'):
+                raise RuntimeError('local write interrupted')
+            return await append(*args, **kwargs)
+
+        monkeypatch.setattr(harness.agent.store, 'append_response', fail_final)
+        harness.provider.scripts.append([Done(assistant('unexpected continuation'))])
 
     with caplog.at_level(logging.WARNING, logger="modules.agents.vibey.agent"):
         await harness.agent.handle_message(harness.request("start it"))
 
+    if failed_write:
+        assert len(harness.provider.requests) == 2
+        assert harness.controller.terminals[-1]['is_error'] is True
+        assert ' reason=error kind=RuntimeError origin=local ' in caplog.text
+        return
     # The reply committed before cleanup failed, so only settlement knows the run failed: the
     # dispatcher writes the failed outcome into that row, as for any failed terminal result.
     [result] = harness.rows("error")
@@ -4099,7 +4411,8 @@ async def test_a_turn_that_fails_before_settlement_names_its_kind_or_none(
     with caplog.at_level(logging.WARNING, logger="modules.agents.vibey.agent"):
         await harness.agent.handle_message(request)
 
-    assert harness.controller.im_client.sent == [f"❌ {i18n_t(f'vibeyAgent.error.{copy}', 'en', backend='Vibey')}"]
+    expected = i18n_t(f'vibeyAgent.error.{copy}', 'en', backend='Vibey')
+    assert harness.controller.im_client.sent == [expected if kind else f'❌ {expected}']
     [notice] = harness.rows("notify")
     assert json.loads(notice["metadata_json"]).get("error_kind") == kind
     if break_turn == "raise":

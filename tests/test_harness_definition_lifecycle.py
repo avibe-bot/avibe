@@ -140,6 +140,86 @@ def _run(store: SQLiteBackgroundTaskStore, run_id: str, definition_id: str, **ov
     store.enqueue_run(payload)
 
 
+@pytest.mark.parametrize("operation", [
+    "merge", "requeue", "status", "notice", "settle", "output", "turn", "recover", "recover-outcome",
+])
+def test_running_metadata_survives_a_second_writer(store, operation) -> None:
+    """HFR-060/061: a metadata-only win leaves the status and cancel guards unchanged."""
+    from storage.background import (
+        record_agent_run_delivery_outcome_in_connection, run_update_event_transaction,
+        settle_agent_runs_for_turn_in_connection,
+    )
+
+    initial = {"owed_failure_notice": {"state": "pending"}} if operation == "notice" else {}
+    _run(store, "fire", "w", pid=42, metadata=initial)
+    worker = {"pid": 123}
+    outcome = {"status": "admitted"}
+    raced = False
+
+    def compete(_conn, _cursor, sql, _params, _ctx, _many):
+        nonlocal raced
+        if raced or not sql.startswith("UPDATE agent_runs"):
+            return
+        raced = True
+        if operation in ("merge", "recover-outcome"):
+            with run_update_event_transaction(store.engine) as other:
+                assert record_agent_run_delivery_outcome_in_connection(other, "fire", outcome)
+        else:
+            assert store.record_command_worker("fire", worker)
+
+    event.listen(store.engine, "before_cursor_execute", compete)
+    try:
+        if operation == "merge":
+            assert store.record_command_worker("fire", worker)
+        elif operation == "requeue":
+            assert store.mark_run_queued_from_running("fire", metadata={"held_for_restart": True})
+        elif operation == "status":
+            store.update_run_status("fire", status="running", updated_at=NOW, metadata={"held_for_restart": True})
+        elif operation == "notice":
+            assert store.update_owed_failure_notice("fire", state="sent")
+        elif operation == "settle":
+            assert store.settle_run_terminal("fire", terminal_status="failed", metadata={"why": "failed"}) == "failed"
+        elif operation == "output":
+            store.record_run_output("fire", output_id="o", text="result", terminal_status="failed", provenance={"turn_id": "t"})
+        elif operation == "turn":
+            with run_update_event_transaction(store.engine) as conn:
+                assert settle_agent_runs_for_turn_in_connection(conn, ["fire"], ok=False, delivery_failure={"why": "failed"})
+        else:
+            store.recover_processing_runs(interruption_error="lost", interrupt_reason="restart", cancellation_error="stop")
+    finally:
+        event.remove(store.engine, "before_cursor_execute", compete)
+    assert raced
+    saved = store.get_run("fire")
+    metadata = saved["metadata"]
+    if operation == "recover-outcome":
+        assert saved["status"] == "failed"
+        assert metadata["delivery_outcome"] == outcome
+        return
+    assert metadata["command_worker"] == worker
+    if operation == "merge":
+        assert metadata["delivery_outcome"] == outcome
+    elif operation in ("requeue", "status"):
+        assert metadata["held_for_restart"] is True
+    elif operation == "notice":
+        assert metadata["owed_failure_notice"]["state"] == "sent"
+    elif operation == "recover":
+        assert saved["status"] == "running"
+    else:
+        assert saved["status"] == "failed"
+
+
+def test_running_metadata_removal_distinguishes_json_null_from_absence(store) -> None:
+    _run(store, "fire", "w")
+    merge = store.merge_running_run_metadata
+    assert merge("fire", "owner", {"id": "a"}, also_set={"nullable": None, "facts": {"nested": True}})
+    assert store.get_run("fire")["metadata"] == {"owner": {"id": "a"}, "nullable": None, "facts": {"nested": True}}
+    assert merge("fire", "nullable", None, also_set={"removed": True})
+    assert not merge("fire", "nullable", None, also_set={"removed": False})
+    assert store.get_run("fire")["metadata"] == {"owner": {"id": "a"}, "facts": {"nested": True}, "removed": True}
+    assert store.mark_run_queued_from_running("fire")
+    assert not merge("fire", "owner", None)
+
+
 def _state(store: SQLiteBackgroundTaskStore, watch_id: str) -> str:
     return store.get_watch(watch_id)["lifecycle_state"]
 
@@ -361,6 +441,67 @@ def test_watch_runtime_updates_only_changed_rows_and_columns(store, change, chan
     assert recovered["status"] == "running"
     assert recovered["completed_at"] is None
     assert store.load_watch_runtime() == {"watches": {"gone": changed}}
+
+
+def test_watch_runtime_reserves_writer_only_for_changed_ids(store) -> None:
+    watches = {str(i): {"running": True, "pid": i} for i in range(1, 501)}
+    store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    held = []
+
+    def capture(_conn, _cursor, sql, params, _context, _many):
+        if held or sql.startswith("BEGIN IMMEDIATE"):
+            held.append((sql.split()[0], params))
+
+    event.listen(store.engine, "before_cursor_execute", capture)
+    try:
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+        assert not held
+        watches["7"]["pid"] = 700
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", capture)
+    assert [verb for verb, _ in held] == ["BEGIN", "SELECT", "UPDATE"]
+    assert held[1][1] == ("runtime:7",)
+
+
+def test_watch_runtime_rechecks_candidates_after_concurrent_write(store) -> None:
+    first = {"running": True, "pid": 42}
+    store.write_watch_runtime(
+        {"watches": dict.fromkeys(("changed", "absent", "deleted", "moved", "peer"), first)}, updated_at=NOW,
+    )
+    later = "2026-07-26T00:01:00+00:00"
+    committed = False
+
+    def compete(_conn, _cursor, sql, _params, _context, _many):
+        nonlocal committed
+        if committed or not sql.startswith("SELECT") or "agent_runs" not in sql:
+            return
+        with closing(sqlite3.connect(store.db_path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE agent_runs SET id='runtime:new' WHERE id='runtime:moved'")
+            other.execute("DELETE FROM agent_runs WHERE id='runtime:deleted'")
+            other.execute("UPDATE agent_runs SET pid=99 WHERE id='runtime:changed'")
+            other.execute(
+                "UPDATE agent_runs SET status='succeeded', completed_at=? WHERE id='runtime:absent'", (later,)
+            )
+            other.commit()
+            committed = True
+
+    event.listen(store.engine, "after_cursor_execute", compete)
+    try:
+        watches = dict.fromkeys(("changed", "deleted", "new", "peer"), first | {
+            "pid": 43, "process_identity": {"pid": 43, "start_time": "fresh"},
+        })
+        store.write_watch_runtime({"watches": watches}, updated_at=NOW)
+    finally:
+        event.remove(store.engine, "after_cursor_execute", compete)
+    assert committed
+    assert store.load_watch_runtime() == {"watches": {
+        key: entry | {"started_at": None, "updated_at": NOW} for key, entry in watches.items()
+    }}
+    with store.engine.connect() as conn:
+        assert conn.scalar(select(agent_runs.c.pid).where(agent_runs.c.id == "runtime:changed")) == 43
+        assert conn.scalar(select(agent_runs.c.completed_at).where(agent_runs.c.id == "runtime:absent")) == later
 
 
 def test_process_alive_tells_a_dead_waiter_from_one_never_seen(store) -> None:

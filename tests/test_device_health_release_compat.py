@@ -426,4 +426,7 @@ def test_pre_adoption_live_read_matches_released_command(tmp_path, control, monk
                         assert reads(db) == before
         run_phone(tree,home,phase)
         outputs.append(json.loads((home / 'observed.json').read_text()))
+    # Only the new reader names the person. Keep the entire released payload
+    # and its audit comparison exact, including days, freshness and caller.
+    assert outputs[1][0].pop('person') == {'id': 'hp_e327edd7ce3a81b5d7268cd2', 'name': 'owner', 'self': True}
     assert outputs[0] == outputs[1]

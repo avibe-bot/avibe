@@ -221,3 +221,89 @@ for (const [label, current, shown] of [
   });
   expect(faults).toEqual([]);
 });
+
+// 1Password approval card: a 60-letter unbroken vault name wraps at phone width without cutting or
+// running off the dialog edge, and still stands before the entry title (single & multi-secret).
+const longOpVault = 'OnePasswordLongVaultNameForPhoneWidthApprovalWrappingCheckXY';
+const opTitle = 'GitHub Production';
+const opApprovalRequest = (members: { name: string; default_field: string; fields: string[]; onepassword?: { title: string; vault_title: string } }[]) => {
+  const names = members.map((member) => member.name);
+  return {
+    ...access,
+    id: `fixture-op-${names.length}`,
+    secret_name: names.length === 1 ? names[0] : null,
+    card: {
+      request_type: 'access',
+      protection: 'standard',
+      secret_names: names,
+      protected_secret_names: [],
+      source_selector: { env: names },
+      grant_options: [{
+        grant_id: 'fixture-op-grant',
+        member_snapshot: names,
+        member_fields: members,
+      }],
+    },
+  };
+};
+
+for (const [label, current] of [
+  ['one 1Password secret', opApprovalRequest([{ name: 'TAOBAO_COM', default_field: 'password', fields: ['username', 'password'], onepassword: { title: opTitle, vault_title: longOpVault } }])],
+  ['several secrets including 1Password', opApprovalRequest([
+    { name: 'OPENAI_API_KEY', default_field: 'value', fields: ['value'] },
+    { name: 'TAOBAO_COM', default_field: 'password', fields: ['username', 'password'], onepassword: { title: opTitle, vault_title: longOpVault } },
+  ])],
+] as const) test(`approval of ${label} wraps a 60-letter vault name at phone width without cutting`, async ({ context, page }) => {
+  expect(longOpVault).toHaveLength(60);
+  const origin = 'http://192.0.2.1:5123';
+  const observed = await harness(context, page, origin, current);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${origin}${fixturePath}?lang=en&request_id=${current.id}`);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText(longOpVault, { exact: true })).toBeVisible();
+  await expect(dialog.getByText(opTitle, { exact: true })).toBeVisible();
+  await dialog.evaluate(async (element) => { await Promise.all(element.getAnimations().map((animation) => animation.finished.catch(() => undefined))); });
+
+  const check = await dialog.evaluate((element, expectedVault) => {
+    const edge = element.getBoundingClientRect();
+    const bdis = Array.from(element.querySelectorAll('bdi'));
+    const vaultBdi = bdis.find((node) => node.textContent === expectedVault);
+    const titleBdi = bdis.find((node) => node !== vaultBdi);
+    const faults: string[] = [];
+    if (!vaultBdi) faults.push('missing-vault-bdi');
+    if (!titleBdi) faults.push('missing-title-bdi');
+    if (vaultBdi && titleBdi && !(vaultBdi.compareDocumentPosition(titleBdi) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      faults.push('vault-not-before-title');
+    }
+    if (element.scrollWidth > element.clientWidth + 1) {
+      faults.push(`dialog-overflow:${element.scrollWidth}>${element.clientWidth}`);
+    }
+    const boxes: { node: Node; text: string; rect: DOMRect }[] = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent?.trim();
+      const parent = node.parentElement!;
+      if (!text || parent.closest('.sr-only')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.left < edge.left - 0.5 || rect.right > edge.right + 0.5) faults.push(`outside: ${text}`);
+        for (const other of boxes) {
+          const width = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
+          const height = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
+          if (other.node !== node && width > 1 && height > 4) faults.push(`overlap: ${other.text} / ${text}`);
+        }
+        boxes.push({ node, text, rect });
+      }
+      if (getComputedStyle(parent).overflowX === 'hidden' && parent.scrollWidth > parent.clientWidth) {
+        faults.push(`cut: ${text}`);
+      }
+    }
+    const vaultLines = vaultBdi ? Array.from(vaultBdi.getClientRects()).length : 0;
+    return { faults: [...new Set(faults)], vaultLines };
+  }, longOpVault);
+
+  expect(check.faults).toEqual([]);
+  expect(check.vaultLines).toBeGreaterThan(1);
+  expect(observed.errors).toEqual([]);
+});

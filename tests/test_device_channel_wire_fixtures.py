@@ -698,6 +698,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
             grant_a1 = consent_resp.json()["grant_id"]
             pending_status = devices.health_status(ctx)
             assert pending_status == {"read_allowed": False, "sync_state": "unknown",
+                                      "person": {"id": "hp_1538882d512e8a4f91687ffa", "name": "owner", "self": True},
                                       "diagnostic": {"code": "health_approved_waiting_for_phone"}}
             command_fixture = FIXTURES_DIR.parent / 'device_command' / 'health_status_approved_waiting.json'
             assert command_fixture.read_bytes() == _canonical_json(pending_status).encode('utf-8')
@@ -766,8 +767,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
 
             # Second phone (Phone B): connect claim includes replaces_device_name.
             phone_b = _login_phone(
-                # The owner's role: only he connects Health for now (require_health_owner).
-                config, "member", "owner", installation="iphone-secondary", display_name="Backup iPhone"
+                # Replacement is between two phones belonging to the same person.
+                config, "owner", "owner", installation="iphone-secondary", display_name="Backup iPhone"
             )
             bearer_b = secrets.token_urlsafe(32)
             code_b = issue_link_code(phone_b, bearer_b)

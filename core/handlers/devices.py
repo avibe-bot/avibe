@@ -186,16 +186,22 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
     return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
 
 
-def health_status(ctx):
+def health_people(ctx):
+    _enabled()
+    from core.handlers.device_health_service import people
+    return people(ctx)
+
+
+def health_status(ctx, *, person=None):
     _enabled()
     from core.handlers.device_health_service import status
-    return status(ctx, open_source=ctx.open_source)
+    return status(ctx, person=person, open_source=ctx.open_source)
 
 
-def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
+def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None, person=None):
     _enabled()
     from core.handlers.device_health_service import read
-    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,open_source=ctx.open_source)
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,person=person,open_source=ctx.open_source)
 
 
 def disconnect_health(ctx, *, device=None):
@@ -334,7 +340,9 @@ def report_manifest(token, data, *, open_source=None):
         registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
-        if row['grant_id'] is not None and V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization':
+        from storage.device_health_access import closed
+        if (row['grant_id'] is not None and V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization'
+                and not closed(db, owner, row['subject'])):
             from storage.device_health_retirement import paired
             with private_writer(db, owner, started=started, token=token, source=paired(db, open_source)) as w:
                 try:

@@ -3,7 +3,8 @@
 // plus query, else path, so `POST /api/...` answers only that method; a fixture that
 // is a `Response`, such as a file's raw text, is served as that response, and one
 // that is `UNANSWERED` is never answered, as a request the server is still working
-// on), else with an empty object. A WebSocket receives the messages its socket fixture lists (by path
+// on), else with an empty object; asked whether it is there (`/health`, `/ready`), the instance of a
+// frame says it is, unless the frame says otherwise. A WebSocket receives the messages its socket fixture lists (by path
 // prefix) and otherwise stays connecting. An image the page points at an API path
 // (agent media, `/api/media/<token>` or its `/thumb` derivative) is drawn from the URL
 // its fixture names (falling back from `/api/media/<token>/thumb` to `/api/media/<token>`
@@ -21,6 +22,11 @@ export type DesignSocketMessage = string | { binary: string };
 /** An event the page's event stream (`/api/events`) delivers `after` ms once the page opens it. Its
  *  data arrives as `{ type, data }`, or as is when `raw` (the stream's own `connected` handshake). */
 export type DesignStreamEvent = { after: number; event: string; data: unknown; raw?: boolean };
+
+/** What the instance of a frame answers about itself when the frame does not say: it is there and ready.
+ *  A page asks once its live stream has been silent for a while (`ChatAwayNotice`), and a frame's stream
+ *  is silent by design: without this every chat frame left open would say it cannot reach Avibe. */
+const INSTANCE_ANSWERS: Record<string, unknown> = { '/health': {}, '/ready': { ready: true } };
 
 const touched = new Set<string>();
 let responses: Record<string, unknown> = {};
@@ -142,8 +148,9 @@ export function installDesignNetwork() {
         `${url.pathname}${url.search}`,
         url.pathname,
       ].find((candidate) => candidate in responses);
-      if (key === undefined) touched.add(url.pathname);
-      const body = key === undefined ? {} : responses[key];
+      const standing = key === undefined && Object.hasOwn(INSTANCE_ANSWERS, url.pathname);
+      if (key === undefined && !standing) touched.add(url.pathname);
+      const body = key !== undefined ? responses[key] : standing ? INSTANCE_ANSWERS[url.pathname] : {};
       // Settled for the frame's quiet check at once: the page is waiting, not the shot.
       if (body === UNANSWERED) return new Promise<Response>(() => {});
       if (body instanceof Response) return body.clone();

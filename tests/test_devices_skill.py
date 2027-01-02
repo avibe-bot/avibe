@@ -40,6 +40,7 @@ def test_devices_skill_is_listed_for_every_backend_and_routes_later_work_to_harn
         prompt = build_system_prompt_injection(backend=backend, context=context, skills_cwd=project)
         line = next(row for row in prompt.splitlines() if row.startswith("- use-devices: "))
         assert "alarms, reminders, health data" in line and "use-avibe-harness" in line, backend
+        assert "a tab open in the user's own Chrome" in line, "nothing else tells an Agent that it can ask for one"
         assert "use-system-schedule" not in prompt and "use-mobile-health" not in prompt, backend
 
     loaded = load_skill("use-devices", project)
@@ -62,7 +63,7 @@ def test_devices_skill_commands_parse_and_stay_thin():
             continue
         assert parser.parse_args(shlex.split(command)[1:]).command == "device"
     for capability in re.findall(r"`vibe device (\w+) --help`", text):
-        assert capability in {"alarm", "reminder", "health"}
+        assert capability in {"alarm", "reminder", "health", "tab"}
     # The rules only the Skill carries: a later trim must not drop them.
     for rule in ("`device_required`", "Harness Task", "Read only what the", "`use-avibe-harness`", "computer-use"):
         assert rule in text, rule
@@ -78,9 +79,12 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "MacBook instead",
         # Erasing Health data: the command, what it erases, one confirming question.
         "`vibe device health disconnect --erase`",
-        "deletes the days stored on this Avibe; the iPhone's own Health records stay",
+        "deletes their days stored on this Avibe; the iPhone's own Health records stay",
         "Ask the user ONE question first",
-        "Delete the Health data stored on this Avibe? Your iPhone's own Health records stay.",
+        "Delete your Health data stored on this Avibe? Your iPhone's own Health records stay.",
+        # Everybody's own, and how to read somebody else's.
+        "Everyone here has their own Health; without `--person` a command is about the user you are talking with. "
+        "`vibe device health people` says who has connected; `--person` reads one of them",
         "run it only on a yes",
         # Only five words are the phone family; `voice` is a separate optional hardware entry.
         "For phones use only `list`, `alarm`, `reminder`, `health` and `request`",

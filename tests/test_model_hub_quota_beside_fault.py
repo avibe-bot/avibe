@@ -51,7 +51,8 @@ async def test_a_request_that_breaks_off_beside_a_used_up_quota_does_not_hide_it
             answers = await asyncio.wait_for(asyncio.gather(ask("answer"), ask("title")), 30)
             assert [status for status, _ in answers] == [424, 424] and all("quota used up" in text for _, text in answers)
             cut = gateway.correlation.quota_cut_facts("turn_lifecycle", backend="claude")
-            assert cut is not None and cut.cause == "quota_exhausted"
+            # It waits for the quota, and names the time at which it goes on. The provider is not away.
+            assert cut is not None and not cut.away and cut.reset_at is not None
 
 
 async def test_a_request_that_breaks_off_alone_waits_for_its_provider_and_for_no_quota(tmp_path):

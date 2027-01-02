@@ -118,7 +118,7 @@ def _exact_files(directory: Path, names: tuple[str, ...]) -> None:
         raise SigningError("Certum handoff does not contain exactly the required regular files")
 
 
-def _inner_zip_members(raw: bytes) -> dict[str, bytes]:
+def _inner_zip_members(raw: bytes, *, names: tuple[str, str] = INNER_NAMES) -> dict[str, bytes]:
     # upload-artifact produces a single small ZIP32 directory with no comment.
     # Bound it before ZipFile allocates an object for every declared member.
     footer = struct.Struct("<4s4H2IH")
@@ -140,7 +140,7 @@ def _inner_zip_members(raw: bytes) -> dict[str, bytes]:
 
     with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
         entries = sorted(bundle.infolist(), key=lambda i: i.header_offset)
-        if len(entries) != 2 or {i.orig_filename for i in entries} != set(INNER_NAMES):
+        if len(entries) != 2 or {i.orig_filename for i in entries} != set(names):
             raise SigningError("expected exactly the two canonical inner ZIP names")
         slices = {}
         cursor = 0
@@ -204,7 +204,7 @@ def _inner_zip_members(raw: bytes) -> dict[str, bytes]:
             if len(payload) != item.file_size or zlib.crc32(payload) != item.CRC:
                 raise SigningError("inner ZIP member size or CRC mismatch")
             payloads[item.filename] = payload
-        if payloads[INNER_NAMES[0]] == payloads[INNER_NAMES[1]]:
+        if payloads[names[0]] == payloads[names[1]]:
             raise SigningError("inner ZIP contains duplicate file contents")
         return payloads
 
@@ -243,7 +243,11 @@ def _sign_batch(
     output_dir: Path,
     description: str,
     expected_hashes: tuple[str, ...] | None = None,
+    *,
+    avault_pair: bool = False,
 ) -> None:
+    if avault_pair and (len(inputs) != 2 or not expected_hashes or len(expected_hashes) != 2):
+        raise SigningError("Expected both avault architectures and hashes")
     if not _is_plain(signer):
         raise SigningError("Certum signer is missing or invalid")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -264,7 +268,10 @@ def _sign_batch(
             data = source.read_bytes()
             if expected_hashes and hashlib.sha256(data).hexdigest() != expected_hashes[index]:
                 raise SigningError("Certum signing input digest mismatch")
-            _, _, offset, size = _pe_security_layout(data, require_x64=expected_hashes is not None)
+            _, _, offset, size = _pe_security_layout(
+                data, require_x64=expected_hashes is not None and not (avault_pair and index == 1),
+                require_arm64=avault_pair and index == 1,
+            )
             if offset or size:
                 raise SigningError("Certum signing input already carries an Authenticode signature")
             (files / source.name).write_bytes(data)
@@ -405,7 +412,9 @@ def sign_inner(
     _sign_batch(tuple(directory / n for n in INNER_NAMES), signer, output_dir, "Avibe Windows application", hashes)
 
 
-def _pe_security_layout(data: bytes, *, require_x64: bool = False) -> tuple[int, int, int, int]:
+def _pe_security_layout(
+    data: bytes, *, require_x64: bool = False, require_arm64: bool = False,
+) -> tuple[int, int, int, int]:
     if len(data) < 64 or data[:2] != b"MZ":
         raise SigningError("input is not a PE image")
     nt = struct.unpack_from("<I", data, 0x3C)[0]
@@ -423,11 +432,13 @@ def _pe_security_layout(data: bytes, *, require_x64: bool = False) -> tuple[int,
     count = struct.unpack_from("<I", data, optional + directories - 4)[0]
     if not 5 <= count <= (optional_size - directories) // 8:
         raise SigningError("input declares invalid PE data directories")
-    if require_x64:
+    if require_x64 or require_arm64:
         subsystem = struct.unpack_from("<H", data, optional + 68)[0]
         # Only desktop/console executables: not a 32-bit image, system driver, DLL, or EFI binary.
-        if machine != 0x8664 or magic != 0x20B or not flags & 2 or flags & 0x3100 or subsystem not in (2, 3):
-            raise SigningError("inner input must be an AMD64 PE32+ Windows application")
+        wrong_arch = (require_x64 and machine != 0x8664) or (require_arm64 and machine != 0xAA64)
+        if wrong_arch or magic != 0x20B or not flags & 2 or flags & 0x3100 or subsystem not in (2, 3):
+            arch = "AMD64" if require_x64 else "ARM64"
+            raise SigningError(f"inner input must be an {arch} PE32+ Windows application")
         headers_size = struct.unpack_from("<I", data, optional + 60)[0]
         if not 1 <= sections <= 96 or not table + sections * 40 <= headers_size <= len(data):
             raise SigningError("inner input has invalid PE section headers")

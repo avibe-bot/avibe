@@ -2,6 +2,11 @@
   "diagnostic": {
     "code": "health_approved_waiting_for_phone"
   },
+  "person": {
+    "id": "hp_1538882d512e8a4f91687ffa",
+    "name": "owner",
+    "self": true
+  },
   "read_allowed": false,
   "sync_state": "unknown"
 }

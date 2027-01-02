@@ -41,6 +41,10 @@ def home(phones, install, monkeypatch, tmp_path):
         assert w.upload(phone.token, body)['accepted_seq'] == 1
     before = days(store)
     assert len(before) == 1 and '987654321' in str(before)
+    member = add('member', 'beta').enroll()
+    member.upload(member.setup(['steps'])[2], 1, ['steps'])
+    before = days(store)
+    assert len(before) == 2
     parent = paths.get_state_dir().resolve()
     assert parent.is_relative_to(tmp_path.resolve()) and store.path.is_relative_to(parent / 'mobile')
     result = SimpleNamespace(store=store, parent=parent, before=before, subject='other', source='live', calls=[])
@@ -92,6 +96,29 @@ def test_same_person_keeps_every_day_under_new_name_key_and_instance(home, road)
     tick()
     assert 'inst_B' in home.calls
     assert days(home.store) == home.before
+
+
+def test_member_can_clear_retained_days_after_the_same_owner_binds_again(home):
+    # Preservation alone cannot tell whether the member can still erase the
+    # previous instance's days. Check the actual rows, not a current read.
+    import json
+    from core.handlers import devices
+    from storage.device_cutover import open_paired_source
+    from storage import device_health_personal as personal, device_health_retirement as retire
+    home.subject = 'owner'
+    with home.store.transaction(read_only=True) as db:
+        grants = [json.loads(r[0]) for r in db.execute('SELECT identity FROM channel_health_proposals')]
+        member, = [g for g in grants if g['account'] == 'member']
+    rebind(home)
+    tick()
+    with devices._live_transaction() as (reg, owner, _, _):
+        assert owner.subject == member['owner'] and owner.instance != member['instance']
+        order = personal.order(reg, owner, 'member', retire.paired(reg, open_paired_source), caller='devices')
+    personal.finish(order, open_source=open_paired_source)
+    assert days(home.store) == [r for r in home.before if r[0] != member['mobile']]
+    with home.store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices WHERE id=?', (member['mobile'],)).fetchone()
+        assert not db.execute('SELECT 1 FROM channel_health_proposals WHERE id=?', (member['id'],)).fetchone()
 
 
 def test_enrollment_with_no_days_is_still_a_pool(home):
@@ -175,10 +202,10 @@ def test_mixed_pool_is_kept_and_logged_once(home, second, caplog):
     with home.store.transaction() as db:
         db.execute("INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,metrics,"
                    "created_at,last_seen,revoked_at) SELECT 'second','second',instance_id,owner,?,name,app_version,"
-                   "metrics,created_at,last_seen,last_seen FROM devices", (second,))
-        db.execute("INSERT INTO health_days SELECT 'second',metric,day,item,received_at FROM health_days")
+                   "metrics,created_at,last_seen,last_seen FROM devices LIMIT 1", (second,))
+        db.execute("INSERT INTO health_days SELECT 'second',metric,day,item,received_at FROM health_days LIMIT 1")
     home.before = days(home.store)
-    assert len(home.before) == 2
+    assert len(home.before) == 3
     rebind(home)
     with caplog.at_level('INFO', logger='storage.device_health_handover'):
         tick()

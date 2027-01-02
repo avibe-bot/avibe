@@ -15,10 +15,12 @@ export const SIGN_SCHEME_SCHNORR_SECP256K1_BIP341_KEYPATH = 'schnorr-secp256k1-b
 
 const KEY_BYTES = 32;
 const NONCE_BYTES = 12;
+const SOURCE_ID_BYTES = 16;
 const PASSKEY_PRF_SALT_BYTES = 32;
 const PASSKEY_HKDF_INFO = 'avault:protected-vmk:kek-passkey:v1';
 const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RECORD_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[a-z][a-z0-9_]{0,63})?$/;
+const SOURCE_ID_PATTERN = /^[0-9a-f]{32}$/;
 
 const textEncoder = new TextEncoder();
 
@@ -131,6 +133,22 @@ export type StandardRevealBlindBoxContext = {
   operationHash: HexOrBytes;
 };
 
+/** External source providers whose service token travels inside an `external-source-connect` blind box. */
+export type ExternalSourceProvider = 'onepassword';
+
+/**
+ * A pasted external-source token (such as a 1Password service account token), sealed for
+ * `POST /api/vault/sources/connect`. Binds the 128-bit source id, provider name, and server-issued
+ * challenge approval so the box opens only once for that connect/replace attempt.
+ */
+export type ExternalSourceConnectBlindBoxContext = {
+  purpose: 'external-source-connect';
+  name: string;
+  signScheme: ExternalSourceProvider;
+  approvalNonce: BytesLike;
+  approvalExpiresAtUnix: number | bigint;
+};
+
 export type ProtectedDekReleaseBlindBoxContext = AgentDeliverBlindBoxContext | AgentSignBlindBoxContext;
 export type ProtectedDekDeliveryBlindBoxContext = AgentDeliverBlindBoxContext;
 
@@ -138,6 +156,7 @@ export type BlindBoxContext =
   | StandardCreateBlindBoxContext
   | KeypairImportBlindBoxContext
   | StandardRevealBlindBoxContext
+  | ExternalSourceConnectBlindBoxContext
   | ProtectedDekReleaseBlindBoxContext;
 
 export type ProtectedDekReleaseOperation =
@@ -811,6 +830,18 @@ function validateRecordName(name: string): string {
   return name;
 }
 
+function validateSourceId(sourceId: string): string {
+  if (typeof sourceId !== 'string' || !SOURCE_ID_PATTERN.test(sourceId)) {
+    throw new Error('external source id must be 32 lower-case hex characters');
+  }
+  return sourceId;
+}
+
+/** Generate a fresh 128-bit external source id as 32 lower-case hex characters. */
+export function newExternalSourceId(): string {
+  return bytesToHex(randomBytes(SOURCE_ID_BYTES));
+}
+
 function validateNonEmpty(value: string, field: string): string {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`${field} is required`);
@@ -886,6 +917,22 @@ function normalizeBlindBoxContext(context: BlindBoxContext): BlindBoxContext {
         requestId: validateNonEmpty(context.requestId, 'request id'),
         operationHash: normalizeOperationHash(context.operationHash),
       };
+    case 'external-source-connect': {
+      const approval = normalizeApproval({
+        nonce: context.approvalNonce,
+        expiresAtUnix: context.approvalExpiresAtUnix,
+      });
+      if (context.signScheme !== 'onepassword') {
+        throw new Error('unsupported external source provider');
+      }
+      return {
+        purpose: 'external-source-connect',
+        name: validateSourceId(context.name),
+        signScheme: context.signScheme,
+        approvalNonce: approval.approvalNonce,
+        approvalExpiresAtUnix: approval.approvalExpiresAtUnix,
+      };
+    }
     case 'agent-deliver': {
       const approval = normalizeApproval({
         nonce: context.approvalNonce,
@@ -1090,20 +1137,60 @@ export async function standardRevealBlindBoxContext(
   };
 }
 
+/** The context `avault` opens a sealed external-source connect token under. */
+export function externalSourceConnectBlindBoxContext(
+  sourceId: string,
+  approval: BlindBoxApproval,
+  provider: ExternalSourceProvider = 'onepassword',
+): ExternalSourceConnectBlindBoxContext {
+  if (provider !== 'onepassword') {
+    throw new Error('unsupported external source provider');
+  }
+  const normalizedApproval = normalizeApproval(approval);
+  return {
+    purpose: 'external-source-connect',
+    name: validateSourceId(sourceId),
+    signScheme: provider,
+    approvalNonce: normalizedApproval.approvalNonce,
+    approvalExpiresAtUnix: normalizedApproval.approvalExpiresAtUnix,
+  };
+}
+
+/**
+ * Seal an external-source token for `POST /api/vault/sources/connect`.
+ * Requires a pinned `avault` public key fingerprint and verifies it before sealing.
+ */
+export async function sealExternalSourceConnectBlindBox(
+  token: BytesLike | string,
+  publicKey: AvaultPublicKey,
+  context: ExternalSourceConnectBlindBoxContext,
+): Promise<BlindBox> {
+  if (typeof token === 'string' && token.length === 0) {
+    throw new Error('external source token is required');
+  }
+  const pinned = await requireValidPinnedPublicKey(publicKey);
+  return sealBlindBox(token, pinned, context);
+}
+
 export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   const normalized = normalizeBlindBoxContext(context);
   // Only an approved release carries a grant, an approval and an operation hash;
-  // standard-reveal places requestId in the grant_id slot and binds operationHash.
+  // standard-reveal places requestId in the grant_id slot and binds operationHash;
+  // external-source-connect binds provider in sign_scheme plus the challenge approval.
   const release = normalized.purpose === 'agent-deliver' || normalized.purpose === 'agent-sign' ? normalized : null;
   const standardReveal = normalized.purpose === 'standard-reveal' ? normalized : null;
+  const externalConnect = normalized.purpose === 'external-source-connect' ? normalized : null;
+  const approval = release ?? externalConnect;
   const empty = new Uint8Array();
-  // One field names what the box is for: a signature scheme, or a key import's `curve:format`.
+  // One field names what the box is for: a signature scheme, a key import's `curve:format`, or a source provider.
   const scheme =
     normalized.purpose === 'agent-sign'
       ? utf8(normalized.signScheme)
       : normalized.purpose === 'keypair-import'
         ? utf8(`${normalized.curve}:${normalized.format}`)
-        : empty;
+        : normalized.purpose === 'external-source-connect'
+          ? utf8(normalized.signScheme)
+          : empty;
   const out: number[] = [...utf8(BLIND_BOX_AAD_DOMAIN)];
   pushLengthPrefixed(out, utf8(normalized.purpose));
   pushLengthPrefixed(out, utf8(normalized.name));
@@ -1114,8 +1201,8 @@ export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   pushLengthPrefixed(out, empty);
   pushLengthPrefixed(out, scheme);
   pushLengthPrefixed(out, normalized.purpose === 'agent-sign' ? normalizeDigest(normalized.digest) : empty);
-  pushLengthPrefixed(out, release ? toUint8Array(release.approvalNonce, 'approval nonce') : empty);
-  pushLengthPrefixed(out, release ? approvalExpiryBytes(release.approvalExpiresAtUnix) : empty);
+  pushLengthPrefixed(out, approval ? toUint8Array(approval.approvalNonce, 'approval nonce') : empty);
+  pushLengthPrefixed(out, approval ? approvalExpiryBytes(approval.approvalExpiresAtUnix) : empty);
   pushLengthPrefixed(
     out,
     release

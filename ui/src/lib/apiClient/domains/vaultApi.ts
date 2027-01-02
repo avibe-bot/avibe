@@ -49,6 +49,13 @@ import type {
   VaultSecret,
   VaultSettingsResult,
   VaultSettingsUpdatePayload,
+  VaultSourceChallengeResult,
+  VaultSourceConnectPayload,
+  VaultSourceConnectResult,
+  VaultSourceDisconnectResult,
+  VaultSourceItemResult,
+  VaultSourceSummary,
+  VaultSourceSyncResult,
   VaultTotpCodeResult,
   VaultVmkResult,
   VaultWebAuthnAuthz,
@@ -73,8 +80,28 @@ export function createVaultApi(transport: ApiTransport) {
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
     listVaultSecrets: (
       opts?: { cache?: boolean; quiet?: boolean },
-    ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
+    ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities; sources?: VaultSourceSummary[] }> =>
       getCachedJson('/api/vault/secrets', 1500, opts),
+    createVaultSourceChallenge: (
+      payload: { source_id: string; replace_source_id?: string },
+    ): Promise<VaultSourceChallengeResult> =>
+      postJson<VaultSourceChallengeResult>('/api/vault/sources/challenge', payload, { handleError: false }),
+    connectVaultSource: (
+      payload: VaultSourceConnectPayload,
+    ): Promise<VaultSourceConnectResult> =>
+      postJson<VaultSourceConnectResult>('/api/vault/sources/connect', payload, { handleError: false }),
+    disconnectVaultSource: (
+      sourceId: string,
+    ): Promise<VaultSourceDisconnectResult> =>
+      deleteJson<VaultSourceDisconnectResult>(`/api/vault/sources/${encodeURIComponent(sourceId)}`, undefined, { handleError: false }),
+    syncVaultSources: (
+      payload: { force: boolean },
+    ): Promise<VaultSourceSyncResult> =>
+      postJson<VaultSourceSyncResult>('/api/vault/sources/sync', payload, { handleError: false }),
+    openVaultSourceItem: (
+      payload: { name: string },
+    ): Promise<VaultSourceItemResult> =>
+      postJson<VaultSourceItemResult>('/api/vault/sources/item', payload, { handleError: false }),
     getVaultPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
       getCachedJson('/api/vault/pubkey', 1500),
     getVaultAgentPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>

@@ -37,6 +37,8 @@ export type HoldView = Pick<
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
   over?: HoldOver;
+  /** True while a long hold-to-send take is streaming tidied stretches in place. */
+  streamingTidy?: boolean;
   settleFor?: HoldSettleFor | null;
   editText?: string;
   setEditText?: (next: string) => void;

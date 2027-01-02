@@ -387,7 +387,8 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push, m
         assert not sent and owed["state"] == "pending" and owed["defer_reason"] == "callback_pending"
     elif case in {"person_steer", "mismatch", "unknown", "archived", "bot_unresolvable", "never_armed", "skipped",
                   "canceled_child", "binding"}:
-        assert sent == ["sesB"]
+        assert sent == (["sesB"] if case in {"person_steer", "mismatch", "unknown", "binding"}
+                        else [WORKSPACE_NOTICE_SESSION_ID])
         if case not in {"person_steer", "mismatch", "unknown"}:
             assert store.owed_failure_notice(run.id)["state"] == "sent"
     elif case in {"watch", "callback_failed"}:
@@ -432,7 +433,7 @@ async def test_live_failure_requires_positive_dispatch_evidence(harness, monkeyp
         monkeypatch.setattr(pairs, "dispatch_failure_origin", unavailable)
     context = SimpleNamespace(platform_specific=dict(agent_session_id=target, turn_token=turn,
                               task_trigger_kind="watch" if case == "trigger" else "agent_run", task_execution_id=run.id))
-    assert await dispatcher_owns_failure(context) is (case == "dispatch")
+    assert await dispatcher_owns_failure(context) is (case in {"dispatch", "bot_target"})
 
 
 @pytest.mark.parametrize("kind,status,expected", [("binding_change", "sent", "deliver"), ("failure", "pending", "defer")])
@@ -444,6 +445,48 @@ def test_dispatch_decision_preserves_separate_obligations(kind, status, expected
     decision = failure_notices.decide(run_id="r", definition_id=None, notice=notice, streak_facts=None,
                                       earlier_unsettled=None, callback_status=status, dispatcher_owned=True)
     assert decision.action == expected
+
+
+@pytest.mark.parametrize('stage', ['before_delivery', 'prewrite', 'accepted'])
+async def test_letter_to_a_bot_belongs_to_its_sender(harness, stage, _no_background_web_push):
+    """HFR-507/512/516: a Bot's own work needs an independent notice; a letter is its author's."""
+    from core.backend_failure import emit_backend_failure
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from modules.im import MessageContext
+    from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
+
+    h = harness
+    controller, _, _ = _live_turn_dispatcher()
+    h.service.controller.emit_agent_message = controller.emit_agent_message
+    run = _send(h, recipient='ses_main', callback_session_id='sesA')
+    claimed = h.requests.claim(run.id)
+    if stage == 'before_delivery':
+        h.requests.complete(claimed, ok=False, error='database is locked')
+    else:
+        spec = dict(agent_session_id='ses_main', task_trigger_kind='agent_run', task_execution_id=run.id,
+                    source_kind='agent', source_actor='sesA', callback_session_id='sesA')
+        context = MessageContext(user_id='test', channel_id='ses_main', platform='avibe', platform_specific=spec)
+        if stage == 'prewrite':
+            set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+        else:
+            spec['turn_token'] = _accept(h, run, finish=False)
+        await emit_backend_failure(controller, context, 'vibey', 'database is locked')
+        if stage == 'accepted':
+            with h.engine.begin() as conn:
+                deliveries.terminalize_turn(conn, spec['turn_token'], outcome='failed', settled_by='terminal_result',
+                                            evidence_kind='terminal_result')
+    store = h.requests.sqlite_backend
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)['state'] == 'pending'
+    await h.service._drain_callbacks()
+    [callback] = h.requests.list_pending()
+    assert callback.session_id == 'sesA' and 'database is locked' in callback.prompt
+    h.requests.complete(h.requests.claim(callback.id), ok=True)
+    store.update_owed_failure_notice(run.id, next_attempt_at=None)
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)['state'] == 'skipped'
+    assert not controller.im_client.sent and not _no_background_web_push
+    assert not [row for row in _persisted_messages() if row['author'] == 'agent']
 
 
 @pytest.mark.parametrize("case", ["person", "bot", "task", "watch", "gone", "unknown", "attempted"])
@@ -474,10 +517,11 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
                                            run_type="watch", definition_id="signal", prompt="event")
         spec.update(task_trigger_kind="watch", task_definition_id="signal")
     elif case != "person":
-        run = _send(h, recipient=target, callback_session_id="sesA", armed=case == "gone",
+        callback = None if case == 'bot' else 'sesA'  # the Bot's own work, without a return
+        run = _send(h, recipient=target, callback_session_id=callback, armed=case == "gone",
                     metadata={"callback_mode": "failure"})
         spec.update(task_trigger_kind="agent_run", source_kind="agent", source_actor="sesA",
-                    callback_session_id="sesA", suppress_delivery=case in {"unknown", "attempted"})
+                    callback_session_id=callback, suppress_delivery=case in {"unknown", "attempted"})
     if case != "person":
         assert h.requests.claim(run.id)
         spec["task_execution_id"] = run.id
@@ -499,16 +543,65 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
     sent = [channel for channel, _, _ in controller.im_client.sent]
     if case == "gone":
         assert h.requests.get_run(run.id)["error"] == "sample diagnostic"
-        assert sent == [target] and len(rows) == 1
+        assert sent == [WORKSPACE_NOTICE_SESSION_ID] and len(rows) == 1
         assert store.owed_failure_notice(run.id)["state"] == "sent"
         with h.engine.connect() as conn:
-            assert get_inbox_session(conn, target) is not None
+            assert get_inbox_session(conn, WORKSPACE_NOTICE_SESSION_ID) is not None
         return
-    assert any(row["session_id"] == target and "sample diagnostic" in row["content_text"] for row in rows)
+    expected = {'task': 'daily', 'watch': 'signal', 'attempted': 'Title sesB', 'unknown': 'Title sesB'}.get(case, 'sample diagnostic')
+    assert any(row["session_id"] == target and expected in row["content_text"] for row in rows)
     if case in {"person", "unknown", "attempted"}:
         assert sent == [target]
     else:
         assert sent == ([target] if case == "bot" else []) + [WORKSPACE_NOTICE_SESSION_ID]
+
+
+@pytest.mark.parametrize("language, reason, headline", [
+    ("en", "Avibe was too busy just now, so this stopped.", 'A run in session "Title sesB" failed. Open the session for details.'),
+    ("zh", "Avibe 刚才太忙，这一步停下了。", "会话「Title sesB」中的运行失败，请打开该会话查看详情。"),
+])
+@pytest.mark.parametrize("returned", [True, False])
+async def test_letter_fails_before_delivery_or_turn(harness, returned, language, reason, headline, _no_background_web_push):
+    """HFR-516: the scheduler failed before even the pre-write failure stamp existed."""
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+    from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
+
+    h = harness
+    controller, _, _ = _live_turn_dispatcher()
+    h.service.controller.emit_agent_message = controller.emit_agent_message
+    h.service.controller.config.language = language
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    error = "(sqlite3.OperationalError) database is locked\n[SQL: BEGIN IMMEDIATE]\n(Background: https://sqlalche.me/test)"
+    h.requests.complete(h.requests.claim(run.id), ok=False, error=error)
+    store = h.requests.sqlite_backend
+    before = h.requests.get_run(run.id)
+    assert not before.get("delivery_id") and not before["metadata"].get("turn_id")
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == 'sesA').values(
+            visibility='background', status='active' if returned else 'archived'))
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)["defer_reason"] == "callback_pending"
+    assert not controller.im_client.sent and not _no_background_web_push
+    await h.service._drain_callbacks()
+    if returned:
+        [callback] = h.requests.list_pending()
+        assert callback.session_id == 'sesA' and error in callback.prompt
+        h.requests.complete(h.requests.claim(callback.id), ok=True)
+    else:
+        assert h.requests.get_run(run.id)['callback_status'] == 'failed'
+    store.update_owed_failure_notice(run.id, next_attempt_at=None)
+    for _ in range(2):
+        await h.service._drain_failure_notices()
+    assert h.requests.get_run(run.id)['error'] == error
+    if returned:
+        assert store.owed_failure_notice(run.id)['state'] == 'skipped'
+        assert not controller.im_client.sent and not _no_background_web_push and not _persisted_messages()
+    else:
+        [row] = _persisted_messages()
+        assert row['session_id'] == WORKSPACE_NOTICE_SESSION_ID
+        assert row['content_text'] == headline + '\n' + reason
+        metadata = json.loads(row['metadata_json'])
+        assert metadata['local_error_detail'] == reason and metadata['error_kind'] == 'database_busy'
 
 
 @pytest.mark.parametrize("sender", ["sesA", "ses_main"], ids=["agent", "bot"])
@@ -520,8 +613,8 @@ async def test_prewrite_return_or_one_notice(harness, case, sender, _no_backgrou
     from core.backend_failure import emit_backend_failure
     from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
     from modules.im import MessageContext
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
     from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
-    from vibe import cli
 
     h = harness
     controller, _, _ = _live_turn_dispatcher()
@@ -568,10 +661,12 @@ async def test_prewrite_return_or_one_notice(harness, case, sender, _no_backgrou
         assert not controller.im_client.sent and not _no_background_web_push
         assert owed["state"] == ("pending" if case == "pending" else "skipped")
     else:
-        assert [channel for channel, _, _ in controller.im_client.sent] == ["sesB"]
+        assert [channel for channel, _, _ in controller.im_client.sent] == [WORKSPACE_NOTICE_SESSION_ID]
         assert owed["state"] == "sent"
         [row] = [m for m in _persisted_messages() if m["author"] == "agent"]
-        assert row["session_id"] == "sesB" and "backend unavailable" in row["content_text"]
+        assert row["session_id"] == WORKSPACE_NOTICE_SESSION_ID and 'Title sesB' in row["content_text"]
+        assert ('service log' in row['content_text']) == (case == 'missing_turn')
+        assert 'backend unavailable' not in row['content_text']
     assert owed["dispatcher_owned_start_failure"] is True
 
 

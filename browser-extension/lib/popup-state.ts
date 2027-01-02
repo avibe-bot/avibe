@@ -48,7 +48,7 @@ export interface Snapshot {
   tabs: Tab[];
   ended?: { reason: 'taken-back' | 'group-emptied' | 'instance-ended' | 'connection-lost'; active: Active };
   tab?: Tab;
-  issue?: 'tab-changed' | 'request-ended' | 'consent-lost' | 'extension-updated';
+  issue?: 'tab-changed' | 'request-ended' | 'action-failed' | 'consent-lost' | 'extension-updated';
 }
 
 export type PopupCommand =

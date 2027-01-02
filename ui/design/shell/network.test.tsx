@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { ChatImage } from '@/components/ui/chat-image';
+import { probeServiceReadiness } from '@/lib/useServiceReadiness';
 
 import { designNetwork, installDesignNetwork } from './network';
 
@@ -37,6 +38,20 @@ afterAll(() => {
   if (originalImageSrcDescriptor) {
     Object.defineProperty(HTMLImageElement.prototype, 'src', originalImageSrcDescriptor);
   }
+});
+
+describe('designNetwork instance answers', () => {
+  it('says the instance is there when a page asks, unless the frame says otherwise', async () => {
+    // An open chat asks once its live stream has been silent for ten seconds (`ChatAwayNotice`). A frame's
+    // stream is silent by design, so with an empty answer every chat frame left open said it could not
+    // reach Avibe.
+    expect((await probeServiceReadiness()).state).toBe('ready');
+    expect(designNetwork.unfixtured()).not.toContain('/health');
+    expect(designNetwork.unfixtured()).not.toContain('/ready');
+
+    designNetwork.setResponses({ '/ready': { code: 'service_unavailable' }, '/status': { state: 'stopped' } });
+    expect((await probeServiceReadiness()).state).toBe('stopped');
+  });
 });
 
 describe('designNetwork imageSource media thumbnail resolution', () => {

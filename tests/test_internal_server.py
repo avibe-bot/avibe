@@ -4149,6 +4149,82 @@ def test_dispatch_turn_registers_sink_for_dispatcher_hook():
 # ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('interleave', ['person', 'stop', 'restart', 'failure', 'expiry'])
+def test_automatic_start_lot_keeps_the_next_letter_in_the_session_queue(monkeypatch, tmp_path, interleave):
+    from core.scheduled_tasks import TaskExecutionStore
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine, first = _create_test_session(tmp_path, native_id='first')
+    _, waiting = _create_test_session(tmp_path, native_id='waiting', backend='vibey')
+    _, person = _create_test_session(tmp_path, native_id='person')
+    store = TaskExecutionStore()
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    manager = controller.session_turns
+    launched = []
+
+    async def launch(turn, rows, context):
+        launched.append(turn['session_id'])
+        return True  # Backend has the request, but no receipt yet.
+
+    monkeypatch.setattr(manager, '_launch_persisted_turn', launch)
+
+    def context(session, **fields):
+        sid = session['id']
+        return MessageContext(user_id='workbench', channel_id=sid, platform='avibe', message_id=f'letter:{sid}',
+                              platform_specific={'agent_session_id': sid, 'agent_session_target': {
+                                  'agent_backend': session['agent_backend']}, **fields})
+
+    async def letter(session):
+        sid = session['id']
+        run = store.enqueue_agent_run(session_id=sid, message='letter', agent_name='worker',
+                                      source_kind='agent', source_actor=person['id'])
+        assert store.claim(run.id) and store.mark_execution_started(run.id, awaiting_delivery=True)
+        ctx = context(session, task_execution_id=run.id, task_trigger_kind='agent_run')
+        result = await controller.session_turn_gate.submit_scheduled(sid, ctx, run.prompt, delivery_intent='steer')
+        assert result.delivery_owner_transferred
+        return run.id
+
+    def receipt(session, turn):
+        assert manager._commit_native_start_db(session_id=session['id'], logical_turn_id=turn, runtime_key='backend',
+                                               runtime_turn_id=turn, native_turn_id=turn, execution=None, handoff_id='')
+
+    async def exercise():
+        await letter(first)
+        run_id = await letter(waiting)
+        sid = waiting['id']
+        assert launched == [first['id']]
+        with engine.connect() as conn:
+            tid = message_deliveries.active_turn(conn, first['id'])['id']
+            assert message_deliveries.active_turn(conn, sid) is None
+            assert message_deliveries.count_queued(conn, sid) == 1
+        if interleave == 'stop':
+            assert store.cancel_run(run_id)
+        if interleave == 'person':
+            await manager.submit(person['id'], context(person), 'mine', delivery_intent='steer')
+            assert launched == [first['id'], person['id']]
+            assert not await manager.drain_delivery_queue(sid)
+        owner = manager
+        if interleave == 'restart':
+            fresh = _build_controller_double()
+            internal_server.create_app(fresh)
+            owner = fresh.session_turns
+            monkeypatch.setattr(owner, '_launch_persisted_turn', launch)
+        elif interleave == 'failure':
+            await manager._terminalize_durable_turn_async(tid, 'not_written', settled_by='pre_write_failure',
+                                                          evidence_kind='context_build_failed')
+        elif interleave == 'expiry':
+            monkeypatch.setattr(session_turns, '_START_LOT_SECONDS', 0)
+        else:
+            receipt(first, tid)
+        assert await owner.drain_delivery_queue(sid) is (interleave != 'stop')
+        assert launched.count(sid) == int(interleave != 'stop')
+        with engine.connect() as conn:
+            assert not message_deliveries.count_queued(conn, sid)
+
+    asyncio.run(exercise())
+
+
 def test_scheduled_gate_idle_runs_turn_with_lifecycle(monkeypatch, tmp_path):
     """An IDLE scheduled run goes through ``_run_turn`` like a Chat turn: it
     registers ``in_flight`` + publishes ``turn.start`` / ``turn.end`` on the bus
@@ -4448,7 +4524,9 @@ def test_hfr_482_per_run_task_delivers_two_fires_without_empty_sessions(
     dispatched = asyncio.Queue()
 
     async def _dispatch(_ctrl, ctx, text, **_kwargs):
-        dispatched.put_nowait((ctx.platform_specific["agent_session_id"], text))
+        accepted = asyncio.Event()
+        dispatched.put_nowait((ctx, text, accepted))
+        await accepted.wait()
         return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT)
 
     monkeypatch.setattr(session_turns, "dispatch_turn_with_outcome", _dispatch)
@@ -4469,13 +4547,18 @@ def test_hfr_482_per_run_task_delivers_two_fires_without_empty_sessions(
             await service._execute_claimed_request(claimed)
             saved_run = request_store.get_run(run.id)
             assert saved_run["delivery_id"], saved_run.get("error")
-            session_id, text = await asyncio.wait_for(dispatched.get(), timeout=3)
+            ctx, text, accepted = await asyncio.wait_for(dispatched.get(), timeout=3)
+            session_id = ctx.platform_specific['agent_session_id']
             assert text == prompt
             assert saved_run["session_id"] == session_id
             with engine.connect() as conn:
                 delivery = message_deliveries.get_delivery(conn, saved_run["delivery_id"])
                 assert delivery["session_id"] == session_id
                 assert message_deliveries.execution_delivery_payload(conn, delivery)["dispatch_text"] == prompt
+            # Check the dispatch payload before acceptance clears it. This
+            # double has no backend to publish the receipt for the next fire.
+            _bind_test_native_start(engine, ctx)
+            accepted.set()
             delivered.append(session_id)
         assert dispatched.empty()
         return delivered

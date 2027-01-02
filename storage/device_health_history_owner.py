@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import json
 
-from core.mobile_health_contract import MobileError
+from storage.device_health_partition import proposals
 from storage import device_channel_registry as links, device_health_data as data, device_health_source as sources
 from storage.device_private_namespace import TABLES
 
@@ -14,6 +14,7 @@ class HistoryOwner:
     email: str
     contrary: bool
     foreign_associations: tuple
+    account: str | None = None
 
     @classmethod
     def capture(cls, reg, instance, subject, email):
@@ -21,14 +22,14 @@ class HistoryOwner:
         run = getattr(reg, 'exec_driver_sql', None) or reg.execute
         contrary = bool(run(f'SELECT 1 FROM {links.observations.name} WHERE applied>0 AND subject<>? LIMIT 1',
                             (subject,)).fetchone())
-        for key, raw in run('SELECT key,value_json FROM state_meta WHERE key GLOB ?', (sources.SLOT_PREFIX + '*',)):
+        for key, raw in sources.publications(reg):
             try:
                 slot = json.loads(raw)
                 if slot['kind'] in ('legacy', 'ended_legacy'):
                     continue  # not an owner assertion
                 grant = sources.published_grant(slot)
                 owner = links.Owner(grant.binding, grant.instance, grant.owner, grant.pairing)
-                if slot['kind'] != 'grant' or key != sources._slot_key(owner):
+                if slot['kind'] != 'grant' or key not in (sources._slot_key(owner), sources.grant_key(grant)):
                     raise ValueError
                 contrary |= grant.owner != subject
             except (ValueError, KeyError, TypeError, RecursionError):
@@ -47,20 +48,16 @@ class HistoryOwner:
                 contrary |= bool(db.execute(f'SELECT 1 FROM {table} WHERE owner_subject IS NOT NULL AND owner_subject<>? LIMIT 1',
                                             (self.subject,)).fetchone())
         own, other = set(), set()
-        if 'channel_health_proposals' in tables:
-            for raw, in db.execute('SELECT identity FROM channel_health_proposals WHERE applied=1'):
-                try:
-                    g = sources.published_grant(dict(grant=json.loads(raw), replay=None))
-                    p, _ = data.checked_proposal(db, g)
-                    if p['applied'] != 1:
-                        raise ValueError
-                    contrary |= g.owner != self.subject
-                    if g.instance == self.instance:
-                        (own if g.owner == self.subject else other).add(g.mobile)
-                except (ValueError, KeyError, TypeError, MobileError, RecursionError):
-                    raise data.unavailable() from None
-        return ('''d.instance_id=? AND CASE WHEN d.owner_subject IS NOT NULL THEN d.owner_subject=?
-                WHEN d.id IN (SELECT value FROM json_each(?)) THEN 0
+        account = self.account or self.subject
+        for g, _ in proposals(db):
+            contrary |= g.owner != self.subject
+            if g.instance == self.instance:
+                (own if (g.owner, g.account) == (self.subject, account) else other).add(g.mobile)
+        if account != self.subject:
+            key = data.enrollment_key(self.instance, self.subject, account)
+            return ('d.instance_id=? AND d.id IN (SELECT value FROM json_each(?))', (key, json.dumps(sorted(own))))
+        return ('''d.instance_id=? AND CASE WHEN d.id IN (SELECT value FROM json_each(?)) THEN 0
+                WHEN d.owner_subject IS NOT NULL THEN d.owner_subject=?
                 WHEN d.id IN (SELECT value FROM json_each(?)) THEN 1
                 WHEN coalesce(d.owner,'')<>'' THEN d.owner=? ELSE ? END''',
-                (self.instance, self.subject, json.dumps(sorted(other)), json.dumps(sorted(own)), self.email, not contrary))
+                (self.instance, json.dumps(sorted(other)), self.subject, json.dumps(sorted(own)), self.email, not contrary))

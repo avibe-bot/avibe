@@ -37,6 +37,50 @@ def letter(h, transcript, sender):
     return mid
 
 
+@pytest.mark.parametrize('kind', ['person', 'continuation', 'letter', 'reaction'])
+def test_start_lot_distinguishes_returned_words_from_automatic_carries(callers, kind):
+    """Both the recovery scan and the writer used to treat every carry as a letter."""
+    from tests.test_delegation_safety_net import _send, _steer_turn
+
+    h = callers
+    if kind == 'continuation':
+        letter(h, asked(h), 'sesA')
+        fail(h, 'asked')
+    else:
+        source = _accept(h, dispatch(h), finish=False)
+        if kind == 'letter':
+            fail(h, source)
+        else:
+            with h.engine.begin() as conn:
+                reaction = kind == 'reaction'
+                snapshot = store.message_snapshot(
+                    scope_id=None, session_id=SID, platform='avibe', author='user', source='user',
+                    message_type='agent_initiated' if reaction else 'user', text='yes',
+                    metadata={'reaction': True} if reaction else {},
+                )
+                row = store.insert_delivery(conn, delivery_id='mine', session_id=SID, priority='p1', state='queued',
+                                            snapshot=snapshot, dispatch_text='yes')
+                _steer_turn(conn, source, [row])
+                store.terminalize_turn(conn, source, outcome='canceled', settled_by='stopped',
+                                       evidence_kind='terminal_result', evidence={})
+
+    _accept(h, _send(h, recipient='sesD'), queue_only=True)
+    with h.engine.begin() as conn:
+        with h.gate._runtime_start_owner_in_transaction(conn, 'sesD', 'vibey') as owner:
+            assert h.gate._claim_fifo_batch_in_transaction(conn, owner=owner, session_id='sesD', backend='vibey')
+        assert store.turn_carry(store.claimable_fifo_head(conn, SID))
+    observations, _ = h.gate.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+    seen = next(item for item in observations if item.session_id == SID)
+    with h.engine.begin() as conn:
+        turn = claim(h, conn)
+        priority = kind in ('person', 'continuation')
+        assert (not seen.awaits_input, bool(turn)) == (priority, priority)
+        if kind == 'continuation':
+            assert store.get_turn(conn, turn)['dispatch_text'] == store.TURN_CARRY_LINES['continue']
+        if not priority:
+            assert store.claimable_fifo_head(conn, SID)['id'] == seen.delivery_id
+
+
 def test_real_replay_keeps_only_requests_before_the_call(callers):
     h = callers
     transcript = asked(h)
