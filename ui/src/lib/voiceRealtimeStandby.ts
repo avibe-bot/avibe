@@ -273,16 +273,19 @@ export function warmVoiceRealtimeStandby(options?: WarmStandbyOptions): boolean 
       }
       entry.connection = connection;
       const { socket } = connection;
+      let wsOpened = socket.readyState === WebSocket.OPEN;
       const onClosedOrError = (event: Event) => {
         if (entry.taken) return;
         const isNormalClose = event.type === 'close' && (event as CloseEvent).code === 1000;
         if (!isNormalClose && standby === entry) {
           lastFailureAt = Date.now();
+          if (!wsOpened) connection.invalidate?.();
         }
         clearStandbyState(entry, 'standby_ended');
         releaseGlobalListenersIfUnused();
       };
       const onOpen = () => {
+        wsOpened = true;
         if (standby === entry) entry.openedAt = Date.now();
       };
       socket.addEventListener('open', onOpen);
