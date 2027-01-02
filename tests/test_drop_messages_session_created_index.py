@@ -120,10 +120,17 @@ def test_surviving_session_created_id_index_seeks_before_and_after_analyze(tmp_p
                 plan_mirror = [
                     row[-1]
                     for row in conn.exec_driver_sql(
-                        "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE platform = 'slack' AND native_message_id = 'x' AND session_id IS NULL"
+                        "EXPLAIN QUERY PLAN UPDATE messages SET session_id = 'ses-1' "
+                        "WHERE platform = 'slack' AND scope_id = :scope_id AND scope_id IS NOT NULL "
+                        "AND native_message_id = 'x' AND native_message_id IS NOT NULL AND session_id IS NULL",
+                        {"scope_id": scope},
                     ).fetchall()
                 ]
-                assert any("SEARCH messages USING INDEX" in step for step in plan_mirror), plan_mirror
+                assert any(
+                    "SEARCH messages USING INDEX uq_messages_platform_scope_native "
+                    "(platform=? AND scope_id=? AND native_message_id=?)" in step
+                    for step in plan_mirror
+                ), plan_mirror
                 assert not any("SCAN messages" in step for step in plan_mirror), plan_mirror
 
                 sql = cache_window_sql(
@@ -133,5 +140,105 @@ def test_surviving_session_created_id_index_seeks_before_and_after_analyze(tmp_p
                 )
                 plan_cw = [row[-1] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
                 assert any(_SURVIVING in step for step in plan_cw), plan_cw
+    finally:
+        engine.dispose()
+
+
+def test_link_inbound_message_session_seeks_unique_scope_native_index_under_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Real link_inbound_message_session UPDATE seeks uq_messages_platform_scope_native before/after ANALYZE."""
+    from sqlalchemy import event
+
+    from core import message_mirror
+
+    path = tmp_path / "mirror_plan.sqlite"
+    migrations.run_migrations(path)
+    engine = create_sqlite_engine(path)
+    try:
+        with engine.begin() as conn:
+            slack_scope = upsert_scope(conn, "slack", "channel", "C123", now="2027-01-01T00:00:00Z")
+            other_scope = upsert_scope(conn, "telegram", "channel", "T999", now="2027-01-01T00:00:00Z")
+            _seed_ui_session(conn, "ses-linked", slack_scope)
+            _seed_ui_session(conn, "ses-target", slack_scope)
+            # 799 linked Slack messages + 200 unrelated unlinked messages + 2 unlinked Slack targets
+            rows = [
+                (
+                    f"sl_{i:04d}",
+                    slack_scope,
+                    "ses-linked",
+                    "slack",
+                    f"n_{i:04d}",
+                    f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(799)
+            ]
+            rows.extend(
+                (
+                    f"tg_{i:04d}",
+                    other_scope,
+                    None,
+                    "telegram",
+                    f"u_{i:04d}",
+                    f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(200)
+            )
+            rows.append(("target_pre", slack_scope, None, "slack", "nat-pre", "2027-01-01T02:00:00Z", "2027-01-01T02:00:00Z"))
+            rows.append(("target_post", slack_scope, None, "slack", "nat-post", "2027-01-01T02:01:00Z", "2027-01-01T02:01:00Z"))
+            conn.exec_driver_sql(
+                "INSERT INTO messages (id, scope_id, session_id, platform, author, type, native_message_id, "
+                "content_json, metadata_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'user', 'user', ?, '{}', '{}', ?, ?)",
+                rows,
+            )
+
+        monkeypatch.setattr(message_mirror, "get_cached_sqlite_engine", lambda: engine)
+        plans: list[list[str]] = []
+
+        def _capture_update_plan(conn, _cursor, statement, parameters, _context, _executemany):
+            if statement.lstrip().upper().startswith("UPDATE MESSAGES "):
+                cur = conn.connection.driver_connection.cursor()
+                try:
+                    cur.execute("EXPLAIN QUERY PLAN " + statement, parameters)
+                    plans.append([row[-1] for row in cur.fetchall()])
+                finally:
+                    cur.close()
+
+        event.listen(engine, "before_cursor_execute", _capture_update_plan)
+        try:
+            # Before ANALYZE (with explicit scope_id from scope_id_for_context)
+            assert message_mirror.link_inbound_message_session(
+                platform="slack", native_message_id="nat-pre", session_id="ses-target", scope_id=slack_scope
+            )
+            # After ANALYZE (even without explicit scope_id — resolves via agent_sessions PK)
+            with engine.begin() as conn:
+                conn.exec_driver_sql("ANALYZE")
+            assert message_mirror.link_inbound_message_session(
+                platform="slack", native_message_id="nat-post", session_id="ses-target"
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture_update_plan)
+
+        assert len(plans) == 2, plans
+        for plan in plans:
+            assert any(
+                "SEARCH messages USING INDEX uq_messages_platform_scope_native "
+                "(platform=? AND scope_id=? AND native_message_id=?)" in step
+                for step in plan
+            ), plan
+            assert not any("SCAN messages" in step for step in plan), plan
+
+        with engine.connect() as conn:
+            linked = conn.exec_driver_sql(
+                "SELECT id, session_id FROM messages WHERE id IN ('target_pre', 'target_post') ORDER BY id"
+            ).fetchall()
+            assert linked == [("target_post", "ses-target"), ("target_pre", "ses-target")]
+            still_unlinked = conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM messages WHERE platform = 'telegram' AND session_id IS NULL"
+            ).scalar_one()
+            assert still_unlinked == 200
     finally:
         engine.dispose()

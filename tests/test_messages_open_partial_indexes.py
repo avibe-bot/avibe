@@ -85,7 +85,8 @@ def test_0129_emits_no_sql_in_either_direction(tmp_path: Path):
     command.downgrade(cfg, _PARENT)
     assert _indexes(path) == before
     migrations.run_migrations(path)
-    expected_head = {k: v for k, v in before.items() if k != "ix_messages_session_created"}
+    retired = {"ix_messages_session_created", "ix_messages_platform_session_created_id"}
+    expected_head = {k: v for k, v in before.items() if k not in retired}
     assert _indexes(path) == expected_head
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT id FROM messages").fetchall() == [("before",)]
@@ -122,5 +123,6 @@ def test_rc7_message_reads_and_slim_health(tmp_path: Path, request):
         engine.dispose()
     response = connect("member")("GET", "/api/storage/slim")
     assert response.status_code == 200 and response.get_json()["state"] == "healthy"
-    expected_head = {k: v for k, v in before.items() if k != "ix_messages_session_created"}
+    retired = {"ix_messages_session_created", "ix_messages_platform_session_created_id"}
+    expected_head = {k: v for k, v in before.items() if k not in retired}
     assert _indexes(path) == expected_head
