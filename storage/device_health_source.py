@@ -44,7 +44,11 @@ def person_key(prefix, owner, account):
     return prefix + fingerprint(owner.instance, owner.subject, account)
 
 
-def fenced(reg, owner, account):
+def fenced(reg, owner, account, *, allow_closed=False):
+    if not allow_closed and account is not None and account != owner.subject:
+        from storage.device_health_access import closed
+        if closed(reg, owner, account):
+            return True
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
     return execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
                    (person_key(WITHDRAW_PERSON, owner, account), person_key(CLEAR_PERSON, owner, account))).fetchone()
@@ -239,9 +243,9 @@ class Source:
     local_digest: str | None = None  # private half of an unindexed, non-adoptable generation
 
 
-def current(reg, owner, now, account=None):
+def current(reg, owner, now, account=None, *, allow_closed=False):
     admit(reg,owner)
-    if fenced(reg, owner, account):
+    if fenced(reg, owner, account, allow_closed=allow_closed):
         raise MobileError('instance_eligibility_unavailable', 503)
     value = slot(reg,owner,account)
     if value is None:
@@ -406,6 +410,9 @@ def publish(reg, owner, link, source, grant, now, *, replay=None):
             reg.execute(associations.insert().values(mobile_id=grant.mobile,binding=owner.binding,subject=grant.account,
                         device_id=grant.device,linked_at=datetime.fromtimestamp(now,timezone.utc).isoformat()))
         _association(reg,owner,grant.account,grant.device,grant.mobile)
+    else:
+        from storage.device_health_access import track
+        track(reg, grant, publishing=True)
     # Keep a value-free, expiring witness to why the old decision cannot be
     # consumed. A known, superseded proof is not an unknown credential.
     c = registry.codes.c

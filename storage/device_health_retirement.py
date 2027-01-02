@@ -204,7 +204,8 @@ def begin_erase(reg, *, caller, session=None, source=None):
     reg.execute(links.digests.update().where(links.digests.c.state == 'adoptable').values(state='adoption_spent'))
     reg.execute(state_meta.delete().where(state_meta.c.key == sources.WITHDRAW_ROOT))  # full erase subsumes withdrawal
     reg.execute(state_meta.delete().where(_cleanup_scope()))
-    for prefix in (*sources.SLOT_PREFIXES, sources.CLEAR_PERSON, sources.WITHDRAW_PERSON,
+    from storage.device_health_access import PREFIX
+    for prefix in (*sources.SLOT_PREFIXES, sources.CLEAR_PERSON, sources.WITHDRAW_PERSON, PREFIX,
                    'device.health.legacy-interval.v1:', 'device.health.displaced.v1:'):
         reg.execute(state_meta.delete().where(state_meta.c.key.startswith(prefix)))
     return pending(reg)
@@ -374,7 +375,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     if pending(reg) is not None or pending_withdrawal(reg, key) is not None:
         raise MobileError('instance_eligibility_unavailable',503)
     now = time.time()
-    src = sources.current(reg, owner, now, account) if owner else sources.Source('initial')
+    src = sources.current(reg, owner, now, account, allow_closed=True) if owner else sources.Source('initial')
     source_device = src.grant.device if src.grant else src.legacy['device'] if src.legacy else None
     mid = src.prior_mobile if src.grant or src.legacy else None
     identity = _queue_id(reg)
