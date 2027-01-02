@@ -153,6 +153,16 @@ def stop(cfg):
     lib.dump_sites()
     for r in rows[-10:]:
         print("LONG", cfg.label, names[r[13]], json.dumps(summary([r])), flush=True)
+    for op in range(1, 6):
+        matches = [r for r in rows if r[14] == op]
+        if matches:
+            print("BYOP", cfg.label, op, json.dumps(dict(
+                n=len(matches),
+                over200=sum(r[0] >= 200000000 for r in matches),
+                over1000=sum(r[0] >= 1000000000 for r in matches),
+                median_ms=round(matches[len(matches)//2][0] / 1e6, 3),
+                longest=summary(matches[-1:]),
+            )), flush=True)
     print(
         "WAL",
         json.dumps(

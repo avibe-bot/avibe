@@ -5,34 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
-  trial:
-    timeout-minutes: 100
+  paired:
+    timeout-minutes: 160
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [baseline, reader]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: matrix.variant == 'reader'
         with:
           persist-credentials: false
-          ref: 81fc6e8f93339d2edaf7cffbc23561b5dbb9b05e
-          path: reader-code
+          ref: 9d6f3c96b793089f44df89e7613eefaabd658785
+          path: candidate
           sparse-checkout: |
-            core
             storage
-      - name: Apply only the candidate modules
-        if: matrix.variant == 'reader'
-        run: |
-          for file in core/{scheduled_tasks_store,watches}.py storage/{background,background_definitions,db,loop_writers}.py; do
-            cp "reader-code/$file" "$file"
-          done
-          rm storage/definition_invalidation.py
-          git diff --stat
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -47,15 +33,20 @@ jobs:
           gcc -shared -fPIC -O2 -Wall -o "$RUNNER_TEMP/wal.so" scripts/wal_time.c -lsqlite3 -ldl
           LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --service-gc
           LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py smoke --repo . --mix idle --service-gc --label dry
-      - name: Invented history, quiet writes and two bursts
+      - name: Invented history, same runner, same database
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/letter-bench-writer"
-          function trial() { LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$root" "$@"; }
           .venv/bin/python -IB scripts/test_letters.py seed --repo . --root "$root"
-          trial --label quiet --mix idle --service-gc
-          trial --label letters-default
-          trial --label letters-service --service-gc
-      - name: Invented hour with quiet periods and bursts, real clock
-        run: |
-          LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$RUNNER_TEMP/letter-bench-writer" --service-gc --mix hour --pressure 1 --label synthetic-hour
+          cp storage/browser_handover_receipts.py "$RUNNER_TEMP/before.py"
+          cp candidate/storage/browser_handover_receipts.py "$RUNNER_TEMP/after.py"
+          function trial() { LD_PRELOAD="$RUNNER_TEMP/wal.so" .venv/bin/python -IB scripts/test_letters.py run --repo . --root "$root" --service-gc "$@"; }
+          for variant in before after; do
+            cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
+            trial --label "quiet-$variant" --mix idle
+            trial --label "letters-$variant"
+          done
+          for variant in after before; do
+            cp "$RUNNER_TEMP/$variant.py" storage/browser_handover_receipts.py
+            trial --label "hour-$variant" --mix hour --pressure 1
+          done
