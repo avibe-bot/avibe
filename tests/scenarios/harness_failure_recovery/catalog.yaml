@@ -4652,6 +4652,8 @@ scenarios:
     related_tests:
       - tests/test_provider_away.py::test_ten_chats_share_one_try_that_comes_soon_at_first_and_ever_more_rarely
       - tests/test_provider_away.py::test_a_chat_that_alone_fails_while_others_get_through_ends_as_before
+      - tests/test_provider_away.py::test_only_a_try_of_what_failed_alone_and_is_no_further_is_alone
+      - tests/test_model_hub_person_asks.py::test_a_request_that_is_refused_alone_puts_nobody_to_rest
       - tests/test_model_hub_quota_cut.py::test_a_quota_cut_names_the_hop_whose_own_verdict_ended_the_turn
   - id: HFR-515
     name: only an independently routed workspace failure pushes to the verified instance Owner

@@ -4651,6 +4651,7 @@ class Controller:
         from core.model_hub_progress import publish_recovery_changed
 
         self.model_hub_turn_gateway.person_began_turn = lambda turn_id: self.session_turns.person_began_turn(turn_id)
+        self.model_hub_turn_gateway.turn_tries_alone = lambda *turn: self.session_turns.tries_alone(*turn)
         self.model_hub_turn_gateway.correlation.on_recovery_changed = (
             lambda turn_id: publish_recovery_changed(self, turn_id)
         )

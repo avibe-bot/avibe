@@ -542,6 +542,7 @@ class ModelHubTurnGateway:
         )
         # Whether a person's message opened this Turn; the controller supplies it. Blocking, so off the loop.
         self.person_began_turn: Callable[[str], bool] | None = None
+        self.turn_tries_alone: Callable[[str, str, str], bool] = lambda _turn_id, _backend, _model: False
         self._start_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
         # Source filter hooks may call this gateway's models with a key minted for one run (``hook_gateway_env``).
@@ -1222,15 +1223,18 @@ class ModelHubTurnGateway:
         if turn_id is None or self.person_began_turn is None:
             return None
 
-        async def began_by_person() -> bool:
-            # Without a quick answer nobody asked: the message ends as it would have without the question.
+        async def ask(question: Callable[..., bool], *about: str) -> bool:
+            # Without a quick answer it is No: the request ends as it would have without the question.
             try:
-                return await asyncio.wait_for(asyncio.to_thread(self.person_began_turn, turn_id), _WHO_ASKS_SECONDS)
+                return await asyncio.wait_for(asyncio.to_thread(question, turn_id, *about), _WHO_ASKS_SECONDS)
             except Exception:
-                logger.warning("Could not tell who began a Turn that waits for its quota", exc_info=True)
+                logger.warning("Could not ask the chat about a Turn that was turned away", exc_info=True)
                 return False
 
-        return OpeningTurn(functools.partial(self.correlation.turn_opened_at, turn_id), began_by_person)
+        return OpeningTurn(
+            functools.partial(self.correlation.turn_opened_at, turn_id),
+            functools.partial(ask, self.person_began_turn), functools.partial(ask, self.turn_tries_alone),
+        )
 
     async def _run_request_turn(
         self,

@@ -204,6 +204,16 @@ def rests_alone(row: Row) -> bool:
     return timedelta(0) <= store._utc_instant(store.turn_now_iso()) - store._utc_instant(history[-1]["at"]) < rest
 
 
+def tries_alone(conn: Connection, turn_id: str, route: tuple[str, str]) -> bool:
+    """Whether this Turn tries again what failed here while others got through, and is no further yet. What refuses it
+    then refuses this one request, and says nothing about the provider."""
+    from storage import quota_episode
+
+    last = [cut for row in store.initial_deliveries_for_turn(conn, turn_id) for cut in cuts(row)[-1:]]
+    return any(cut.get("failed_beside_others") and cut["original_route"] == list(route) for cut in last) and (
+        not quota_episode._progress(conn, {"id": turn_id}, {}, room=True))
+
+
 def turns_behind(conn: Connection, owner: Row) -> set[str]:
     """Every Turn whose work this wait goes on with: the cut ones, the tries between them, and those whose work was
     carried into one of them (an answer that broke off as the outage began)."""

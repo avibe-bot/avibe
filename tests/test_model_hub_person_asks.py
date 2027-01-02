@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -13,10 +14,14 @@ from aiohttp import web
 import pytest
 
 from config.v2_config import ModelHubSourceStateConfig
+from core.agent_core.ai._common import PIN_MODEL_HEADER, PIN_SOURCE_HEADER
 from core.handlers.model_hub import provenance, retry, turn_gateway
+from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.classification import classify_outcome
+from core.handlers.model_hub.request import ModelHubRequest, OpeningTurn
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
-from tests.test_model_hub_l3 import _source
+from tests.test_model_hub_l3 import _outcome, _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client, loopback_engine
 from tests.test_model_hub_retry_policy import WIRE, Clock
 from tests.test_model_hub_vibey_consumer import _vibey_service
@@ -71,14 +76,14 @@ class Hub:
             request.transport.close()
         return web.json_response(body, status=status or 200, headers=dict(*headers))
 
-    async def say(self, turn_id, *, tick=1.0):
+    async def say(self, turn_id, *, tick=1.0, headers=None):
         """One model request of a Turn; returns the HTTP status and what the Turn would end on."""
         self.moment += tick
         hop = await self.router.resolve_hop("menu-alias", process_scope=f"vibey:{turn_id}", turn_id=turn_id)
         async with aiohttp.ClientSession(trust_env=False) as client:
             async with client.post(
                 f'{hop["base_url"]}/messages', json={"model": hop["runtime_model"], "messages": []},
-                headers={"Authorization": f'Bearer {hop["token"]}', **hop["request_headers"]},
+                headers={"Authorization": f'Bearer {hop["token"]}', **hop["request_headers"], **(headers or {})},
             ) as response:
                 await response.read()
         return response.status, self.gateway.correlation.quota_cut_facts(turn_id, backend="vibey")
@@ -530,3 +535,72 @@ async def test_opencode_asks_once_for_the_turn_its_request_names(tmp_path, monke
                 assert (served, len(asked)) == (([False, True], 1) if turn_id == "person" else ([False, False], 0))
         finally:
             await gateway.close()
+
+
+@pytest.mark.parametrize("answer", [_refusal("rate_limit_error"), _refusal("api_error", status=503)], ids=["rate_limit", "overloaded"])
+async def test_a_request_that_is_refused_alone_puts_nobody_to_rest(hub, answer):
+    """HFR-519: one call a try, nobody else waits for it, and its chat still goes on by itself."""
+    hub.gateway.turn_tries_alone = lambda turn, backend, model: turn.startswith("alone") and (backend, model) == ("vibey", "menu-alias")
+    hub.script.append(answer)
+    status, cut = await hub.say("alone-1")
+    assert status == 424 and cut.away and cut.source_id == "src_team00001"  # No program asks again after a 424.
+    assert len(hub.asked) == 1 and hub.clock.delays == [] and hub.saved().status != "cooldown"
+    assert (await hub.say("auto-other"))[0] == 200 and hub.clock.delays == []
+    # Anybody else who is refused still makes everybody wait.
+    hub.script.append(answer)
+    assert (await hub.say("auto-other"))[0] == 200 and hub.clock.delays
+
+
+async def test_nor_does_its_call_to_the_source_that_holds_its_thoughts(hub):
+    hub.gateway.turn_tries_alone = lambda *_turn: True
+    hub.script.append(_refusal("rate_limit_error"))
+    status, _cut = await hub.say("alone-1", headers={PIN_SOURCE_HEADER: "src_team00001", PIN_MODEL_HEADER: hub.model})
+    assert status == 409 and len(hub.asked) == 1 and hub.saved().status != "cooldown"
+
+
+@pytest.mark.parametrize("change, alone", [
+    ({}, True), ({"kind": RawOutcomeKind.NETWORK_ERROR, "http_status": None}, False), ({"stream_started": True}, False),
+    ({"http_status": 401}, False), ({"http_status": 429, "error_code": "usage_limit_reached"}, False),
+    ({"http_status": 429, "upstream_detail": "Individual quota reached. Resets in 1h2m3s."}, False),
+], ids=["refused", "lost_connection", "broke_off", "bad_key", "quota", "quota_in_words"])
+async def test_only_what_the_provider_answered_is_a_refusal(hub, change, alone):
+    async def tries(_backend, _model):
+        return True
+
+    request = ModelHubRequest({}, protocol="anthropic")
+    request.opening_turn = OpeningTurn(lambda: None, lambda: tries("", ""), tries)
+    outcome = replace(_outcome(RawOutcomeKind.HTTP_ERROR, status=503, code=None, source_id="src_team00001"), **change)
+    decision = classify_outcome(outcome)
+    assert await hub.service._refused_alone(request, "vibey", hub.model, decision, outcome) is alone
+
+
+@pytest.mark.parametrize("hub", [[_team(), _team("src_second001", "Second")]], indirect=True)
+@pytest.mark.parametrize("second", ["ready", "rests", "refuses"])
+async def test_who_is_refused_alone_still_has_the_next_source(hub, second):
+    hub.gateway.turn_tries_alone = lambda turn, *_route: turn.startswith("alone")
+    if second == "rests":  # For a moment: worth the wait, and the first one is not asked again meanwhile.
+        hub.script.extend([_refusal("rate_limit_error"), _refusal("rate_limit_error")])
+        await hub.say("auto-other")
+        hub.service.recovery._sources.pop(("src_team00001", hub.model), None)
+        config = hub.service.store.load()
+        config.sources[0].model_states = {}
+        hub.service.store.save(config)
+        assert hub.saved(1).status == "cooldown"
+    hub.asked.clear()
+    hub.script[:] = [_refusal("rate_limit_error")] * (2 if second == "refuses" else 1)
+    status, cut = await hub.say("alone-1")
+    assert hub.asked == ["src_team00001", "src_second001"] and hub.saved().status != "cooldown"
+    assert (status == 200) == (second != "refuses") and (cut is not None and cut.away) == (second == "refuses")
+
+
+async def test_the_trial_after_a_rest_goes_back_to_the_others(hub):
+    """Everybody waits, and the one that is always refused goes first: the next one goes at once."""
+    hub.gateway.turn_tries_alone = lambda turn, *_route: turn.startswith("alone")
+    hub.script.extend([_refusal("rate_limit_error")] * 9)
+    await hub.say("auto-other")
+    assert hub.saved().status == "cooldown"
+    hub.clock.advance(300)
+    hub.script[:] = [_refusal("rate_limit_error")]
+    hub.clock.delays.clear()
+    assert (await hub.say("alone-1"))[1].away
+    assert (await hub.say("auto-third"))[0] == 200 and hub.clock.delays == []

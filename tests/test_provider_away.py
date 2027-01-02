@@ -141,6 +141,35 @@ def test_a_chat_that_alone_fails_keeps_its_own_distance_and_holds_up_nobody(mana
     assert tries == [0, 1, 3, 8, 18, 38, 68]
 
 
+@pytest.mark.parametrize("silent", [False, True])
+def test_only_a_try_of_what_failed_alone_and_is_no_further_is_alone(managers, policy_clock, silent):
+    """HFR-519: what refuses it then refuses this request, and says nothing about the provider."""
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    alone, other = [], (ROUTE[0], "another-model")
+    for through in (False, True, False):
+        policy_clock[0] += 31
+        if through:
+            with engine.begin() as conn:
+                store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+        turn = _try(gate, engine)
+        alone.append(gate.tries_alone(turn, *ROUTE))
+        assert not gate.tries_alone(turn, *other)
+        if silent:
+            with engine.begin() as conn:
+                agent_events_service.append(conn, scope_id=None, session_id=SID, platform="slack", turn_id=turn,
+                                            event_type="silent_terminal", text="")
+            assert gate.tries_alone(turn, *ROUTE) == alone[-1]
+        _cut(gate, turn, away=True)
+    assert alone == [False, False, True]
+    policy_clock[0] += 31
+    turn = _try(gate, engine)
+    with engine.begin() as conn:
+        agent_events_service.append(conn, scope_id=None, session_id=SID, platform="avibe", turn_id=turn,
+                                    event_type="tool_call", text="a step")
+    assert not gate.tries_alone(turn, *ROUTE) and not gate.tries_alone("no-such-turn", *ROUTE)
+
+
 def test_after_the_success_of_another_program_one_tries_and_whoever_fails_then_fails_alone(managers, policy_clock):
     gate, _, engine, _, _ = managers
     _seed(engine, "first", "second")

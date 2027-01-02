@@ -87,11 +87,14 @@ class VibeyStream:
 
 @dataclass(frozen=True)
 class OpeningTurn:
-    """The exact Turn a gateway request belongs to, for the one question a person's message may put to a resting Source."""
+    """The exact Turn a gateway request belongs to, for what only its chat can tell."""
 
-    # Both are looked up only where a request would be turned away: an ordinary one pays nothing.
+    # All are looked up only where a request is turned away: an ordinary one pays nothing.
+    # The first two: a person's message may put one question to a resting Source.
     opened_at: Callable[[], float | None]  # ``provenance.turn_clock``
     began_by_person: Callable[[], Awaitable[bool]]
+    # Backend and model: ``quota_continuations.tries_alone``.
+    tries_alone: Callable[[str, str], Awaitable[bool]]
 
 
 class ModelHubRequest(dict[str, Any]):
