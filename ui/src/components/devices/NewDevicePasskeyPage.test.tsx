@@ -29,7 +29,7 @@ beforeEach(async () => {
   get.mockResolvedValue({ rawId: raw(1, 2), type: 'public-key', response: { clientDataJSON: raw(3), authenticatorData: raw(4), signature: raw(5), userHandle: raw(6) } });
   fetched.mockImplementation(async (path: string) => {
     if (path === '/auth/new-device/wait') return Response.json({ ...home, says: undefined, known: true, until: 1_798_790_400, device: { name: 'Safari · iPhone', kind: 'browser', at: 1_798_704_000 } });
-    if (path === '/auth/new-device/passkey/ask') return Response.json(home.passkey === 'ask' ? { state: 'ask', question: { do: 'touch', n: '-_8' } } : { state: 'none' });
+    if (path === '/auth/new-device/passkey/ask') return Response.json(home.passkey === 'ask' ? { state: 'ask', question: { do: 'touch', n: '-_8', id: 'AQI' } } : { state: 'none' });
     return Response.json({ state: home.says });
   });
 });
@@ -47,8 +47,8 @@ it('asks the browser for his passkey where he stands, and goes on through the or
   await waitFor(() => expect(replace).toHaveBeenCalledWith('/auth/login?next=%2Finbox'));
   expect(get.mock.calls[0][0].publicKey).toMatchObject({ rpId: 'max-app.avibe.bot', userVerification: 'required' });
   expect([...get.mock.calls[0][0].publicKey.challenge]).toEqual([251, 255]);
-  expect(get.mock.calls[0][0].publicKey.allowCredentials, 'which key it is, is not said to a stranger').toBeUndefined();
-  expect(sent()).toEqual({ answer: { rawId: 'AQI', type: 'public-key', response: { clientDataJSON: 'Aw', authenticatorData: 'BA', signature: 'BQ', userHandle: 'Bg' } } });
+  expect(get.mock.calls[0][0].publicKey.allowCredentials.map((each: { id: Uint8Array }) => [...each.id]), 'this one and no other of his').toEqual([[1, 2]]);
+  expect(sent()).toEqual({ answer: { rawId: 'AQI', type: 'public-key', response: { clientDataJSON: 'Aw', authenticatorData: 'BA', signature: 'BQ' } } });
 });
 
 it.each([['again', '验证没有通过，请再试一次。'], ['late', '没有完成，请再试一次。'], ['broken off', '没有完成，请再试一次。']])('says it, and has a new question for the next press (%s)', async (what, words) => {
@@ -69,7 +69,9 @@ it('offers it no more after the fifth wrong one', async () => {
   render(<NewDeviceWaitPage />);
   await screen.findByText('在这台设备上验证');
   fireEvent.click(press());
-  expect(await screen.findByText('这次不能再用通行密钥。')).toBeTruthy();
+  const over = await screen.findByText('这次不能再用通行密钥。');
+  expect(over.getAttribute('role')).toBe('alert');
+  await waitFor(() => expect(document.activeElement).toBe(over));
   expect(screen.queryByRole('button', { name: /通行密钥/ })).toBeNull();
 });
 
@@ -99,11 +101,12 @@ it.each([
   expect(screen.queryAllByText('通行密钥')).toHaveLength(able ? 1 : 0);
 });
 
+const soon = () => Math.round(Date.now() / 1000) + 300;
 const opened = (hash: string) => { Object.assign(window.location, { pathname: '/new-device/passkey', search: '', hash }); };
 
 it('beside the computer: one button makes it, and the question leaves the address first', async () => {
   home.says = 'made';
-  opened('#make.-_8.BwgJ');
+  opened(`#make.-_8.BwgJ.${soon()}`);
   const written = vi.spyOn(window.history, 'replaceState');
   render(<NewDevicePasskeyPage />);
   expect(written.mock.calls[0][2]).toBe('/new-device/passkey');
@@ -120,7 +123,7 @@ it('beside the computer: one button makes it, and the question leaves the addres
 
 it('beside the computer: the one that was stopped is touched, not made', async () => {
   home.says = 'counts';
-  opened('#touch.-_8.BwgJ');
+  opened(`#touch.-_8.BwgJ.${soon()}`);
   render(<NewDevicePasskeyPage />);
   fireEvent.click(screen.getByRole('button', { name: '启用通行密钥' }));
   expect(await screen.findByRole('heading', { name: '通行密钥已启用' })).toBeTruthy();
@@ -130,7 +133,7 @@ it('beside the computer: the one that was stopped is touched, not made', async (
 
 it('beside the computer: broken off he presses again, and too late it says where to ask anew', async () => {
   home.says = 'late';
-  opened('#make.-_8.BwgJ');
+  opened(`#make.-_8.BwgJ.${soon()}`);
   create.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
   render(<NewDevicePasskeyPage />);
   fireEvent.click(screen.getByRole('button'));
@@ -139,9 +142,37 @@ it('beside the computer: broken off he presses again, and too late it says where
   expect(await screen.findByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
 });
 
-it.each(['', '#', '#make', '#drop.a.b', '#make..'])('beside the computer: without a question there is nothing to press (%s)', (hash) => {
+it.each(['', '#', '#make', '#drop.a.b.9999999999', '#make...9999999999', '#make.-_8.BwgJ', '#make.-_8.BwgJ.1798704000'])('beside the computer: without a question, or with one that is over, no key is made (%s)', (hash) => {
   opened(hash);
   render(<NewDevicePasskeyPage />);
   expect(screen.getByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('beside the computer: the button goes when the question is over, and a lost answer is not called late', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  opened(`#make.-_8.BwgJ.${soon()}`);
+  render(<NewDevicePasskeyPage />);
+  expect(screen.getByRole('button')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(301_000); });
+  expect(screen.getByRole('heading', { name: '这个请求已过期' })).toBeTruthy();
+  expect(screen.queryByRole('button')).toBeNull();
+  cleanup();
+  opened(`#make.-_8.BwgJ.${soon()}`);
+  fetched.mockRejectedValue(new Error('offline'));
+  render(<NewDevicePasskeyPage />);
+  fireEvent.click(screen.getByRole('button'));
+  expect(await screen.findByRole('heading', { name: '没有收到回应' })).toBeTruthy();
+});
+
+it('goes in when somebody confirmed it during the touch, also after a sign-out that did not go through', async () => {
+  home.says = 'in';
+  const answers = fetched.getMockImplementation()!;
+  fetched.mockImplementation(async (path: string) => { if (path === '/auth/new-device/leave') throw new Error('offline'); return answers(path); });
+  render(<NewDeviceWaitPage />);
+  await screen.findByText('在这台设备上验证');
+  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  fireEvent.click(press());
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/auth/login?next=%2Finbox'));
 });

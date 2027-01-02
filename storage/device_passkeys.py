@@ -8,7 +8,6 @@ One at a time: a new one takes the place of the one before. Every function runs 
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import secrets
 from typing import Any, Mapping
@@ -26,7 +25,7 @@ from storage.vault_webauthn import (
     verify_registration)
 
 MOST_WRONG = 5
-ASK_SECONDS = 120
+ASK_SECONDS = 300  # A store has to be unlocked, a code scanned, a PIN typed.
 MOST_OPEN = 8  # Questions about one matter at a time: a page asks anew every minute and a half, and there may be a few pages.
 # What a question in the settings is for. A question of a waiting device stands under that device's key.
 MAKE, TOUCH = "make", "touch"
@@ -42,11 +41,6 @@ def place(public_url: str | None) -> WebAuthnRpContext | None:
     except ValueError:
         return None
     return at if at.origin.startswith("https://") and "@" not in at.origin else None
-
-
-def holder(at: WebAuthnRpContext) -> bytes:
-    """Under whom it is kept: the same at every making, so that a store puts the new one in the place of the old."""
-    return hashlib.sha256(f"avibe-new-device:{at.rp_id}".encode()).digest()
 
 
 def text(raw: bytes) -> str:
@@ -79,8 +73,16 @@ def offer(conn, binding: str, subject: str) -> bool:
     return bool(conn.execute(insert(state_meta).values(key=_OFFERED, value_json=json.dumps(binding), updated_at="0").on_conflict_do_nothing()).rowcount)
 
 
-def _drop_questions(conn, binding: str) -> None:
-    conn.execute(asks.delete().where(asks.c.binding == binding, asks.c.about.in_((MAKE, TOUCH))))
+def named(conn, binding: str, subject: str | None, do: str) -> str:
+    """What the browser is told beside the question: which key to touch, or under whom a store keeps the new one. That is another one at
+    every making: a store puts a key in the place of one with the same holder, also where this Avibe does not take it."""
+    return text(b64decode(_his(conn, binding, subject)["credential_id"]) if do == TOUCH else secrets.token_bytes(16))
+
+
+def drop_questions(conn) -> None:
+    """What was asked before counts no more, in the settings and of whoever waits: another owner, or a key that was stopped and may be touched again
+    before they run out. The wrong answers stay counted."""
+    conn.execute(asks.delete().where(asks.c.challenge.is_not(None)))
 
 
 def stop(conn, row: Mapping[str, Any], now: int) -> None:
@@ -88,18 +90,18 @@ def stop(conn, row: Mapping[str, Any], now: int) -> None:
     until the owner touches it again where he is in, and a question asked before is too late. The settings name the device ended last."""
     if row["standing"] not in known_devices.CAME_IN or device_guard.owner_of(conn) not in (None, row["subject"]):
         return
-    _drop_questions(conn, row["binding"])
+    drop_questions(conn)
     conn.execute(keys.update().where(keys.c.binding == row["binding"], keys.c.subject == row["subject"]).values(stopped=row["display_name"] or ""))
 
 
 def moved(conn, binding: str) -> None:
     """The address changed, and this key was made for the old one: it is over for good, also if that name comes back."""
-    _drop_questions(conn, binding)
+    drop_questions(conn)
     conn.execute(keys.update().where(keys.c.binding == binding).values(address=""))
 
 
 def remove(conn, binding: str, subject: str) -> None:
-    _drop_questions(conn, binding)
+    drop_questions(conn)
     conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.subject == subject))
 
 
@@ -117,7 +119,7 @@ def way(conn, row: Mapping[str, Any], at: WebAuthnRpContext) -> str | None:
 
 
 def ask(conn, *, binding: str, about: str, browser: str, now: int) -> str:
-    """The bytes of a question good once and for two minutes. ``about``: a waiting request, or MAKE and TOUCH. ``browser``: who brings the answer.
+    """The bytes of a question good once and for five minutes. ``about``: a waiting request, or MAKE and TOUCH. ``browser``: who brings the answer.
 
     Those that are over go, but for the wrong answers of a request that still waits: they go on being counted."""
     waits = select(known.c.key).where(known.c.standing == device_guard.WAITING)
@@ -179,7 +181,7 @@ def prove(conn, *, binding: str, at: WebAuthnRpContext, browser: str, credential
     if row is None:
         return "late"
     about, key = row["key"], _his(conn, binding, row["subject"])
-    if question["until"] <= now or (stands := way(conn, row, at)) is None and row["standing"] == device_guard.WAITING:
+    if min(question["until"], row["waits_until"] or question["until"]) <= now or (stands := way(conn, row, at)) is None and row["standing"] == device_guard.WAITING:
         _spend(conn, question)
         return "late"
     if stands != "ask":
@@ -202,6 +204,6 @@ def _touched(key: Mapping[str, Any], credential: Any, challenge: str, at: WebAut
     """Its counter, where this key signed this question on this Avibe's own page, with the person verified."""
     try:
         return verify_assertion(credential, credential_id=key["credential_id"], public_key=key["public_key"], alg=key["alg"], stored_sign_count=key["sign_count"],
-                                expected_challenge_hash=challenge, expected_origin=at.origin, rp_id=at.rp_id, expected_user_handles=(holder(at),)).sign_count
+                                expected_challenge_hash=challenge, expected_origin=at.origin, rp_id=at.rp_id).sign_count
     except _BROKEN:
         return None

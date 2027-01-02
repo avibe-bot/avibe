@@ -118,7 +118,8 @@ avibe.bot has no part in it.
 - **Its name is this Avibe's own address** (relying party: the host of the public address). A browser offers it on a page there and
   on no other, so the sign-in at avibe.bot never lists it, and no other Avibe's page can ask for it. `/.well-known/webauthn`, by which an
   address may lend its passkeys to others, is always "not found". A changed address ends the key for good, and the row says so.
-- **One at a time.** A new one takes the place of the one before in the same write. A store lists it as "Confirm new devices" with the
+- **One at a time.** A new one takes the place of the one before in the same write. Each is made under a holder of its own, for a store
+  overwrites a key whose holder comes again, also where this Avibe did not take the new one. A store lists it as "Confirm new devices" with the
   address, and the row shows where it is kept, as far as the key says so, and the day it was made.
 - **He makes it where he is in**, on a confirmed device of the owner's own, and only while the switch is on: with it off, anybody signed
   in as him could prepare one. The press that turns the switch on asks for it once in the life of a pairing; he may skip it, and the row
@@ -126,7 +127,7 @@ avibe.bot has no part in it.
 - **At the computer itself** the pages stand at 127.0.0.1, where no browser makes a passkey for a name. The browser beside it opens
   `/new-device/passkey#…` at this Avibe's own address, one button, without a sign-in. It can answer only what was asked at the
   computer a moment ago; the question stands behind the `#`, which no server and no log sees.
-- **The question** is 32 bytes made here, for one purpose (making, touching again, or this one waiting device), one browser, two minutes, good
+- **The question** is 32 bytes made here, for one purpose (making, touching again, or this one waiting device), one browser, five minutes, good
   once. The page has it before the press, for Safari asks only straight from one.
 - **Home judges** (`storage/device_passkeys.py`): its own question; its own public address as the page, not framed, and as the key's name; the
   person there and verified; the signature by the public half written down when it was made; the counter as seen here. A yes is the same as any
@@ -137,7 +138,7 @@ avibe.bot has no part in it.
   device itself, and other people's devices take nothing.
 - **What ends it**: he deletes it; another owner or pairing; a changed address. Turning the switch off keeps it, and the row shows it again with
   the switch.
-- **For whom**: the owner's own account only. The waiting page tells nobody which key it is. Five wrong answers end this way for that request; the
+- **For whom**: the owner's own account only. The waiting page tells the browser which key to ask for, by its identifier, and nothing else of it. Five wrong answers end this way for that request; the
   others stay.
 - **What it does not hold against**: whoever has this passkey, and whoever controls the address itself, as above. A key made after
   a phone was lost reaches that phone too while it is still in the same account of its store. A page at this address, a shared

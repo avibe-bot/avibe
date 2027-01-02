@@ -107,7 +107,7 @@ def test_a_touch_that_is_not_the_one_lets_nobody_in(install, monkeypatch, db, wh
         key.name = "avibe.bot"
     answer = {
         "other bytes": lambda: key.touched(b"x" * 32),
-        "another name": lambda: key.touched(asked, origin=ORIGIN, user=passkeys.holder(AT)),
+        "another name": lambda: key.touched(asked, origin=ORIGIN),
         "a key of nobody": lambda: new_key().touched(asked),
         "signature": lambda: {**(sent := key.touched(asked)), "response": {**sent["response"], "signature": sent["response"]["signature"][:-6] + "AAAAAA"}},
         "somebody else's holder": lambda: key.touched(asked, user=b"avibe-vault"),
@@ -159,18 +159,18 @@ def test_a_broken_making_makes_none(db, object_):
     assert db.settle(made) == "wrong" and db.standing() == {"state": "none"}
 
 
-def test_once_and_for_two_minutes(install, monkeypatch, db):  # noqa: F811
+def test_once_and_for_five_minutes(install, monkeypatch, db):  # noqa: F811
     key, now = new_key(), int(time.time())
     db.makes(key)
     knock(install, monkeypatch)
     about, browser = db.waits()
     answer = key.touched(db.ask(about, browser))
-    assert db.prove(browser, answer, now=now + 130) == "late" and db.request(about) == "waiting"
+    assert db.prove(browser, answer, now=now + 310) == "late" and db.request(about) == "waiting"
     assert db.prove(browser, answer) == "late", "spent, also where it was late"
     answer = key.touched(db.ask(about, browser))
     assert db.prove(browser, answer) == "yes" and db.prove(browser, answer) == "late"
     made = new_key().made(db.asks_him(passkeys.MAKE))
-    assert db.settle(made, now=now + 130) == db.settle(made) == "late" and db.standing()["state"] == "counts"
+    assert db.settle(made, now=now + 310) == db.settle(made) == "late" and db.standing()["state"] == "counts"
 
 
 def test_two_open_pages_do_not_take_the_question_from_each_other(db):
@@ -190,7 +190,7 @@ def test_who_asks_and_asks_has_few_open(install, monkeypatch, db):  # noqa: F811
     assert len(rows(asks)) == passkeys.MOST_OPEN
     assert db.prove(browser, key.touched(first)) == "late" and db.prove(browser, key.touched(last)) == "yes"
     db.asks_him(passkeys.MAKE)
-    db(passkeys.ask, about=passkeys.MAKE, browser="his", now=int(time.time()) + 200)
+    db(passkeys.ask, about=passkeys.MAKE, browser="his", now=int(time.time()) + 400)
     assert len(rows(asks)) == 1, "what is over goes"
 
 
@@ -326,12 +326,13 @@ def asked_by(person, do, base=ORIGIN):
     given = post(person, "/api/devices/passkeys/ask", {"do": do}, base).get_json()
     if base == ORIGIN:
         question = given["question"]
-        assert set(question) == {"do", "n", "user"}
+        assert set(question) == {"do", "n", "id"}
     else:
         page, _, behind = given["go"].partition("#")
         assert page == f"{ORIGIN}/new-device/passkey"
-        question = dict(zip(("do", "n", "user"), behind.split("."), strict=True))
-    assert question["do"] == do and raw(question["user"]) == passkeys.holder(AT)
+        question = dict(zip(("do", "n", "id", "until"), behind.split("."), strict=True))
+        assert 0 < int(question.pop("until")) - time.time() <= passkeys.ASK_SECONDS
+    assert question["do"] == do and len(raw(question["id"])) == (16 if do == "make" else 20)
     return raw(question["n"])
 
 
@@ -349,7 +350,7 @@ def read(browser, base=ORIGIN):
 
 def proves(browser, key):
     given = post(browser, "/auth/new-device/passkey/ask").get_json()
-    assert given["state"] == "ask" and set(given["question"]) == {"do", "n"}, "a stranger reads neither which key it is nor whose"
+    assert given["state"] == "ask" and set(given["question"]) == {"do", "n", "id"}
     return post(browser, "/auth/new-device/passkey", {"answer": key.touched(raw(given["question"]["n"]))})
 
 
@@ -412,6 +413,8 @@ def test_who_changes_nothing_takes_no_writers_place(install, monkeypatch, his): 
     from vibe import ui_server
 
     makes(his, new_key())
+    laptop = knock(install, monkeypatch)
+    for_another = new_key().touched(raw(post(laptop, "/auth/new-device/passkey/ask").get_json()["question"]["n"]))
     woken = []
     monkeypatch.setattr(ui_server, "_tell_devices_waiting", lambda: woken.append(1))
     writer = sqlite3.connect(get_cached_sqlite_engine().url.database, isolation_level=None)
@@ -419,11 +422,22 @@ def test_who_changes_nothing_takes_no_writers_place(install, monkeypatch, his): 
     try:
         for who in (new_browser(), his):
             assert post(who, "/auth/new-device/passkey/ask").get_json() == {"state": "none"}
-            assert post(who, "/auth/new-device/passkey", {"answer": new_key().touched(b"x" * 32)}).get_json() == {"state": "late"}
+            for said in (new_key().touched(b"x" * 32), for_another):
+                assert post(who, "/auth/new-device/passkey", {"answer": said}).get_json() == {"state": "late"}
         assert not woken
     finally:
         writer.execute("ROLLBACK")
         writer.close()
+
+
+def test_the_browser_is_told_which_key_and_no_making_overwrites_another(install, monkeypatch, his):  # noqa: F811
+    """A store puts a key in the place of one with the same holder. One made on a page that is too old must not take the good one from him."""
+    def given(who, path, body=None):
+        return post(who, path, body).get_json()["question"]["id"]
+
+    assert given(his, "/api/devices/passkeys/ask", {"do": "make"}) != given(his, "/api/devices/passkeys/ask", {"do": "make"})
+    makes(his, key := new_key())
+    assert raw(given(knock(install, monkeypatch), "/auth/new-device/passkey/ask")) == key.id
 
 
 def test_he_takes_it_away(install, monkeypatch, his):  # noqa: F811
@@ -514,6 +528,21 @@ def test_a_question_asked_before_a_sign_out_is_too_late_after_it(install, monkey
     assert post(his, "/api/devices/passkeys", {"answer": at_his_desk}).get_json() == {"state": "late"} and read(his)["state"] == "stopped"
 
 
+def test_a_touch_signed_before_a_sign_out_lets_nobody_in_after_the_next_one(install, monkeypatch, his):  # noqa: F811
+    """Whoever holds the lost phone signs for a device that waits, and keeps the answer; the owner signs the phone out and touches the key again at once."""
+    key, phone = new_key(), knock(install, monkeypatch)
+    row, = his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"]
+    answer(his, row["id"], True)
+    sign_in(monkeypatch, install, phone)
+    makes(his, key)
+    laptop = knock(install, monkeypatch)
+    kept = {"answer": key.touched(raw(post(laptop, "/auth/new-device/passkey/ask").get_json()["question"]["n"]))}
+    sign_out(his, next(each for each in listing(his)["mine"] if each["kind"] != "host" and not each["current"])["id"] + "/sign-out")
+    assert touches(his, key) == {"state": "counts"}
+    assert post(laptop, "/auth/new-device/passkey", kept).get_json() == {"state": "late"} and stands(laptop)["state"] == "waiting"
+    assert proves(laptop, key).get_json() == {"state": "yes"}
+
+
 def test_what_does_not_stop_it(install, monkeypatch, his):  # noqa: F811
     """His own sign-out, somebody else's device, and a no to one that only waits: whoever has his mailbox can knock as often as he likes."""
     makes(his, new_key())
@@ -548,6 +577,16 @@ def test_a_key_is_worth_nothing_for_the_next_owner(install, monkeypatch, his, he
     with get_cached_sqlite_engine().connect() as conn:
         assert device_guard.owner_of(conn) == "other"
     assert not rows(remote_device_passkeys) and "passkey" not in stands(knock(install, monkeypatch, "other"))
+
+
+def test_what_was_asked_under_one_owner_makes_no_key_for_the_next(install, monkeypatch, his, here):  # noqa: F811
+    person = here()
+    asked = {"answer": new_key().made(asked_by(person, "make", HERE))}
+    names(monkeypatch, "other")
+    assert put_guard(person, False, base=HERE).status_code == put_guard(person, True, base=HERE).status_code == 200
+    with get_cached_sqlite_engine().connect() as conn:
+        assert device_guard.owner_of(conn) == "other"
+    assert post(new_browser(), "/auth/new-device/passkey", asked).get_json() == {"state": "late"} and not rows(remote_device_passkeys)
 
 
 def test_a_key_of_somebody_else_counts_for_nobody(install, monkeypatch, db):  # noqa: F811

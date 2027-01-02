@@ -97,13 +97,15 @@ export function NewDeviceWaitPage() {
 
   const confirm = async () => {
     setTried('busy');
+    leaving.current = false;  // He wants in after all.
+    setFailed(false);
     let said: string | undefined;
     try {
       const question = await take();
       if (!question) return setTried(null);  // Answered meanwhile, or no key any more: the next asking says how it stands.
       said = (await send('/auth/new-device/passkey', { answer: await touch(question, '') })).state;
     } catch { /* He broke it off, or the word of it was lost: then the next asking says how it stands. */ }
-    if (said === 'yes' && !leaving.current) return signIn();
+    if ((said === 'yes' || said === 'in') && !leaving.current) return signIn();
     return setTried(said === 'again' ? 'failed' : said === 'spent' ? 'ended' : 'missed');
   };
 

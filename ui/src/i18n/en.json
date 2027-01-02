@@ -10937,7 +10937,9 @@
           "doneAgain": "Passkey turned on",
           "doneLead": "You can close this page and go back to Avibe.",
           "late": "This request has expired",
-          "lateLead": "Go back to Settings › Devices in Avibe and start again."
+          "lateLead": "Go back to Settings › Devices in Avibe and start again.",
+          "lost": "No answer arrived",
+          "lostLead": "Go back to Settings › Devices in Avibe and see whether it was created."
         }
       }
     }

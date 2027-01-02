@@ -23,7 +23,7 @@ vi.mock('./passkeyWay', async (real) => {
   return { ...all, touch, touchesHere: () => here.able, madeFromHere: (remote: boolean) => !remote || here.able };
 });
 
-const question = (what: way.Question['do']) => ({ do: what, n: 'bg', user: 'dQ' });
+const question = (what: way.Question['do']) => ({ do: what, n: 'bg', id: 'dQ' });
 const KEPT: PasskeyWay = { state: 'counts', keeper: '1password', madeAt: '2026-12-29T04:00:00.000Z' };
 let home: { on: boolean; key: PasskeyWay | null };
 
@@ -78,8 +78,10 @@ it('makes it where he stands: asked before the press, and the row says where it 
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建创建'));
   expect(document.body.textContent).toContain('其他设备都用不了时，只能在运行 Avibe 的电脑上确认新设备。');
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledExactlyOnceWith('make'));
+  button(/^创建$/).focus();
   fireEvent.click(button(/^创建$/));
   await waitFor(() => expect(screen.getByRole('status').textContent).toBe('1Password · 12月29日创建'));
+  await waitFor(() => expect(document.activeElement, 'the button is gone, the focus stays here').toBe(row()));
   expect(touch).toHaveBeenCalledExactlyOnceWith(question('make'), expect.stringContaining('确认新设备'));
   expect(devicesApi.answerPasskey).toHaveBeenCalledExactlyOnceWith({ id: 'k' });
   expect(devicesApi.askPasskey, 'nothing more to ask').toHaveBeenCalledTimes(1);
@@ -107,7 +109,7 @@ it('believes how it stands where the word of it was lost', async () => {
   await mount();
   await waitFor(() => expect(row()).toBeTruthy());
   fireEvent.click(button(/^创建$/));
-  expect((await screen.findByRole('status')).textContent).toContain('1Password');
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('1Password'));
   expect(row()!.querySelector('[role="alert"]')).toBeNull();
 });
 
@@ -117,8 +119,16 @@ it('at the computer itself opens the browser beside it, and sees it made there',
   await mount(false);
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalled());
   fireEvent.click(button(/^创建$/));
-  await waitFor(() => expect(external).toHaveBeenCalledWith('https://max-app.avibe.bot/new-device/passkey#make.bg.dQ', 'noopener,noreferrer'));
+  await waitFor(() => expect(external).toHaveBeenCalledWith('https://max-app.avibe.bot/new-device/passkey#make.bg.dQ', undefined));
   expect(touch).not.toHaveBeenCalled();
+  // The browser kept it from opening: he reads that, and the next press opens it.
+  await waitFor(() => expect(row()?.querySelector('[role="alert"]')).toBeTruthy());
+  const page = { opener: window };
+  external.mockReturnValue(page);
+  fireEvent.click(button(/^创建$/));
+  await waitFor(() => expect(external).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(row()?.querySelector('[role="alert"]')).toBeNull());
+  expect(page.opener).toBeNull();
   await waitFor(() => expect(button(/^创建$/).getAttribute('aria-disabled')).not.toBe('true'));
   home.key = KEPT;
   act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
@@ -163,8 +173,14 @@ it('takes it away after one question in the same place', async () => {
   expect(row()?.textContent).toBe('通行密钥删除后，不能再用它确认新设备。取消删除');
   fireEvent.click(button(/^取消$/));
   expect(devicesApi.removePasskey).not.toHaveBeenCalled();
+  const now = vi.spyOn(Date, 'now');
   fireEvent.click(button(/^删除$/));
   fireEvent.click(button(/^删除$/));
+  expect(devicesApi.removePasskey, 'a double click is no answer').not.toHaveBeenCalled();
+  const pressed = Date.now() + 600;
+  now.mockReturnValue(pressed);
+  fireEvent.click(button(/^删除$/));
+  now.mockRestore();
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建创建'));
   expect(devicesApi.removePasskey).toHaveBeenCalledTimes(1);
 });
@@ -183,4 +199,41 @@ it('asks for it in the lines after the switch, in one place, and the row keeps t
   await waitFor(() => expect(row()?.textContent).toContain('创建'));
   fireEvent.click(button(/^创建$/));
   expect(await screen.findByText(/^1Password/)).toBeTruthy();
+});
+
+it('asks anew once a device was signed out, for that ends what was asked before', async () => {
+  const device = { id: 'iphone', group: 'mine', kind: 'iphone', name: 'iPhone 17 Pro', account: 'max@example.test', client: { kind: 'app' }, functions: [] } as never;
+  let devices = [device];
+  vi.mocked(devicesApi.devices).mockImplementation(async () => ({ devices, unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: true, canChange: true } }));
+  await mount();
+  await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledTimes(1));
+  devices = [];
+  act(() => { window.dispatchEvent(new Event(DEVICES_WAITING_EVENT)); });
+  await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledTimes(2));
+});
+
+it('reads again until it can, and leaves the last try behind when the switch goes off and on', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.mocked(devicesApi.passkey).mockRejectedValueOnce(new Error('lost'));
+  await mount();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+  await waitFor(() => expect(row()).toBeTruthy());
+  touch.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
+  fireEvent.click(button(/^创建$/));
+  await waitFor(() => expect(row()?.querySelector('[role="alert"]')).toBeTruthy());
+  vi.mocked(devicesApi.setGuard).mockImplementation(async (on) => { home.on = on; return { known: 0, touch: false }; });
+  fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
+  await waitFor(() => expect(row()).toBeNull());
+  fireEvent.click(screen.getByRole('switch', { name: '新设备需要我确认' }));
+  await waitFor(() => expect(row()).toBeTruthy());
+  expect(row()!.querySelector('[role="alert"]')).toBeNull();
+  vi.useRealTimers();
+});
+
+it('offers none to make while remote access is off, for there is no address to make it at', async () => {
+  vi.mocked(devicesApi.status).mockResolvedValue({ ok: true, enabled: false, paired: true, running: false, public_url: 'https://max-app.avibe.bot' } as never);
+  await mount(false);
+  await waitFor(() => expect(devicesApi.passkey).toHaveBeenCalled());
+  await act(async () => { await Promise.resolve(); });
+  expect(row()).toBeNull();
 });

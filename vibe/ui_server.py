@@ -12347,26 +12347,30 @@ def new_device_passkey():
     if not asks and (credential := _passkey_answer()) is None:
         return _new_device_link_answer({'error': 'invalid_passkey_answer'}, 400)
     ensure_sqlite_state()
-    binding, now = remote_access.device_binding(config), int(time.time())
+    binding = remote_access.device_binding(config)
     browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
 
-    def waits(conn):
-        row = device_guard.of_browser(conn, binding, browser) if browser else None
-        return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
+    def open_one(conn, now):
+        """The request of this browser that may ask, or the question this answer is to, where this browser may bring it."""
+        if asks:
+            row = device_guard.of_browser(conn, binding, browser) if browser else None
+            return row if row is not None and passkeys.way(conn, row, at) == 'ask' and row['waits_until'] > now else None
+        asked = passkeys.asked(conn, binding, credential)
+        return asked if asked is not None and asked['browser'] in (passkeys.HOST, browser) and asked['until'] > now else None
 
     # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
     with get_cached_sqlite_engine().connect() as conn:
-        if (waits(conn) if asks else passkeys.asked(conn, binding, credential)) is None:
+        if open_one(conn, int(time.time())) is None:
             return _new_device_link_answer({'state': 'none' if asks else 'late'})
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
+        now = int(time.time())  # It may have waited for its place.
+        if (found := open_one(conn, now)) is None:
+            return _new_device_link_answer({'state': 'none' if asks else 'late'})
         if asks:
-            if (row := waits(conn)) is None:
-                return _new_device_link_answer({'state': 'none'})
-            asked = passkeys.ask(conn, binding=binding, about=row['key'], browser=browser, now=now)
-            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked}})
-        question = passkeys.asked(conn, binding, credential)
-        if question is not None and question['browser'] == passkeys.HOST:
+            asked = passkeys.ask(conn, binding=binding, about=found['key'], browser=browser, now=now)
+            return _new_device_link_answer({'state': 'ask', 'question': {'do': passkeys.TOUCH, 'n': asked, 'id': passkeys.named(conn, binding, found['subject'], passkeys.TOUCH)}})
+        if found['browser'] == passkeys.HOST:
             owner = device_guard.owner_of(conn)
             state = 'late' if owner is None else passkeys.settle(
                 conn, binding=binding, subject=owner, at=at, browser=passkeys.HOST, credential=credential, now=now)
@@ -12421,11 +12425,12 @@ def devices_passkeys():
     elif request.method == 'POST' and (credential := _passkey_answer()) is None:
         return jsonify({'error': 'invalid_passkey_answer'}), 400
     ensure_sqlite_state()
-    binding, now, at = viewer[0], int(time.time()), _passkey_place(config)
+    binding, at = viewer[0], _passkey_place(config)
     here = f'session:{viewer[3]}' if viewer[3] else passkeys.HOST  # Whoever asks brings the answer.
     engine = get_cached_sqlite_engine()
     with engine.connect() if reads else engine.begin() as conn:
         conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+        now = int(time.time())
         if not _guard_owner(conn, viewer) or viewer[3] and not device_guard.holds(conn, viewer[3]):
             return jsonify({'error': 'owner_required'}), 403
         his = device_guard.owner_of(conn) if at is not None and device_guard.is_on(conn) else None
@@ -12438,9 +12443,10 @@ def devices_passkeys():
         if asks:
             if do == passkeys.TOUCH and passkeys.standing(conn, binding, his, at)['state'] != 'stopped':
                 return jsonify({'error': 'no_passkeys_here'}), 409
-            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now), 'user': passkeys.text(passkeys.holder(at))}
+            question = {'do': do, 'n': passkeys.ask(conn, binding=binding, about=do, browser=here, now=now), 'id': passkeys.named(conn, binding, his, do)}
             # At the computer itself the page is not at this Avibe's address. The browser beside it goes there, with the question behind the `#`.
-            return _passkeys_said({'question': question} if viewer[3] else {'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}"})
+            return _passkeys_said({'question': question} if viewer[3] else {
+                'go': f"{at.origin}/new-device/passkey#{'.'.join(question.values())}.{now + passkeys.ASK_SECONDS}"})
         state = passkeys.settle(conn, binding=binding, subject=his, at=at, browser=here, credential=credential, now=now)
         device, name = _caller_device(conn, viewer)
     _tell_devices_waiting()  # His other open pages show the row as well.

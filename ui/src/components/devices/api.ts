@@ -232,7 +232,8 @@ export const devicesApi = {
   },
   /** The owner's passkey for letting in a new device. `askPasskey`: what the browser signs, or at the computer itself where the
    *  browser beside this page is to go for it. `answerPasskey`: whether it counts now. */
-  passkey: async (): Promise<PasskeyWay | null> => passkeyFromWire(await get('/api/devices/passkeys')),
+  passkey: async (): Promise<PasskeyWay | null> => passkeyFromWire(
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/passkeys', { signal }))).body),
   askPasskey: async (what: Question['do']): Promise<{ question?: Question; go?: string }> =>
     await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', { do: what }, signal)) as { question?: Question; go?: string },
   answerPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>

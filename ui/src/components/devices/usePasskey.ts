@@ -4,12 +4,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useToast } from '@/context/ToastContext';
+import { isDesktopShell } from '@/lib/desktopShell';
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { devicesApi as api } from './api';
 import { madeFromHere, touch, useQuestion } from './passkeyWay';
 import type { PasskeyWay } from './types';
+
+/** Nothing could be read yet: asked again until it can. */
+const READ_AGAIN_MS = 5_000;
 
 /** `may`: this viewer turns the switch for new devices; `on`: how it stands; `devices`: which there are, for one that is signed out stops the key.
  *  `asks`: the press that turned it on a moment ago asks for the key. `remote`: this page is not at the computer itself. */
@@ -21,6 +25,13 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
   const [failed, setFailed] = useState(false);
   const [fresh, setFresh] = useState(false);
   const wanted = Boolean(may && on);
+  // With the switch off and on again the last try is an old matter.
+  const [was, setWas] = useState(wanted);
+  if (was !== wanted) {
+    setWas(wanted);
+    setFailed(false);
+    setFresh(false);
+  }
 
   // Of two reads the later one counts, whichever comes back last.
   const reads = useRef(0);
@@ -29,27 +40,34 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
     try {
       const read = await api.passkey();
       if (mine === reads.current) setStands(read);
-      return read;
+      return { read: true, state: read?.state };
     } catch {
-      return null;  // What was read last stays; without anything read there is no row.
+      return { read: false };  // What was read last stays; without anything read there is no row.
     }
   }, []);
   useEffect(() => {
     if (!wanted) return undefined;
-    const again = () => void load();
-    queueMicrotask(again);
+    let timer: number | undefined;
+    const again = async () => {
+      window.clearTimeout(timer);
+      if (!(await load()).read) timer = window.setTimeout(() => void again(), READ_AGAIN_MS);
+    };
+    queueMicrotask(() => void again());
     // Made in the browser beside this page, or done on another device of his.
-    window.addEventListener(DEVICES_WAITING_EVENT, again);
-    const off = onPageReactivated(again);
+    const said = () => void again();
+    window.addEventListener(DEVICES_WAITING_EVENT, said);
+    const off = onPageReactivated(said);
     return () => {
-      window.removeEventListener(DEVICES_WAITING_EVENT, again);
+      window.clearTimeout(timer);
+      window.removeEventListener(DEVICES_WAITING_EVENT, said);
       off();
     };
   }, [devices, load, wanted]);
 
   const able = madeFromHere(remote);
   const what = wanted && able && !busy && stands && stands.state !== 'counts' ? (stands.state === 'stopped' ? 'touch' : 'make') : null;
-  const take = useQuestion(useMemo(() => (what ? () => api.askPasskey(what) : null), [what]));
+  // A device that is signed out ends what was asked before: then there is a new question.
+  const take = useQuestion(useMemo(() => (what ? () => api.askPasskey(what) : null), [devices, what]));
   const name = t('devices.guard.passkey.keptAs', { host: window.location.hostname });
   const make = useCallback(() => void (async () => {
     setBusy(true);
@@ -59,12 +77,14 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
     try {
       const asked = await take();
       if (asked?.go) {
-        openLinkInNewContext(asked.go, 'noopener,noreferrer');
-        return setBusy(false);  // This page stays, and he may press again.
+        const page = openLinkInNewContext(asked.go, isDesktopShell() ? 'noopener,noreferrer' : undefined);
+        if (page) page.opener = null;
+        setBusy(false);  // This page stays, and he may press again.
+        return setFailed(!page && !isDesktopShell());  // The browser kept it from opening.
       }
       if (asked?.question) done = await api.answerPasskey(await touch(asked.question, name));
     } catch { /* He broke it off, or the word of it was lost: then how it stands says it. */ }
-    const counts = (await load())?.state === 'counts' || done;
+    const counts = (await load()).state === 'counts' || done;
     setBusy(false);
     setFresh(counts);
     setFailed(!counts);
@@ -73,12 +93,9 @@ export function usePasskey({ may, on, devices, asks, remote }: { may: boolean; o
 
   const remove = useCallback(() => void (async () => {
     setBusy(true);
-    try {
-      await api.removePasskey();
-    } catch {
-      showToast(t('devices.guard.failed'), 'error');
-    }
-    await load();
+    const gone = await api.removePasskey().then(() => true, () => false);
+    // The word of it was lost, or it was refused: how it stands says which.
+    if ((await load()).state !== 'none' && !gone) showToast(t('devices.guard.failed'), 'error');
     setBusy(false);
   })(), [load, showToast, t]);
 

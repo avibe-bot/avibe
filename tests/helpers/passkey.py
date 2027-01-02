@@ -30,10 +30,6 @@ def _cbor(value) -> bytes:
     return head(5, len(value)) + b"".join(_cbor(key) + _cbor(each) for key, each in value.items())
 
 
-def holder(name: str) -> bytes:
-    return hashlib.sha256(f"avibe-new-device:{name}".encode()).digest()
-
-
 class Passkey:
     """One key as a browser and its keeper give it. ``count``: a keeper that counts its touches; the ones of Apple and Google do not."""
 
@@ -61,4 +57,4 @@ class Passkey:
         client, data = self._said("webauthn.get", challenge, flags, origin, more)
         signature = self.private.sign(data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
         return {"rawId": text(self.id), "type": "public-key", "response": {
-            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature), "userHandle": text(user or holder(self.name))}}
+            "clientDataJSON": text(client), "authenticatorData": text(data), "signature": text(signature), **({"userHandle": text(user)} if user else {})}}

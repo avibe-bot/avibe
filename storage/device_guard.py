@@ -78,7 +78,10 @@ def is_named(row, named: Mapping[str, Any] | None) -> bool:
 
 
 def _only_his(conn, owner: str | None) -> None:
-    """A passkey goes with the owner it was made for: named another one, it lets nobody in for him."""
+    """A passkey goes with the owner it was made for: named another one, it lets nobody in for him. Nor does what was asked under the one before."""
+    from storage import device_passkeys
+
+    device_passkeys.drop_questions(conn)
     if owner:
         conn.execute(passkeys.delete().where(passkeys.c.subject != owner))
 

@@ -5,8 +5,8 @@ import { useCallback, useEffect, useRef } from 'react';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isStandalonePwa } from '@/lib/platform';
 
-/** What this Avibe asks: to make the key, or to touch it. Good once and for two minutes. `user`: under whom a store keeps it. */
-export type Question = { do: 'make' | 'touch'; n: string; user?: string };
+/** What this Avibe asks: to make the key, or to touch it. Good once and for five minutes. `id`: under whom a store keeps the new one, or which key. */
+export type Question = { do: 'make' | 'touch'; n: string; id: string };
 const ASKED_ANEW_MS = 90_000;
 
 /** Whether this page can ask for the passkey itself. The iPhone App has a word of its own for it, and may do so for addresses under avibe.bot only;
@@ -58,7 +58,7 @@ export async function touch(question: Question, name: string): Promise<Record<st
   const id = window.location.hostname;
   if (question.do === 'make') {
     const made = await navigator.credentials.create({ publicKey: {
-      challenge, rp: { id, name: 'Avibe' }, user: { id: bytes(question.user ?? ''), name, displayName: name }, attestation: 'none',
+      challenge, rp: { id, name: 'Avibe' }, user: { id: bytes(question.id), name, displayName: name }, attestation: 'none',
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
       authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
     } }) as PublicKeyCredential;
@@ -66,9 +66,9 @@ export async function touch(question: Question, name: string): Promise<Record<st
     return { rawId: text(made.rawId), type: made.type, response: {
       clientDataJSON: text(said.clientDataJSON), attestationObject: text(said.attestationObject), transports: said.getTransports?.() ?? [] } };
   }
-  const key = await navigator.credentials.get({ publicKey: { challenge, rpId: id, userVerification: 'required' } }) as PublicKeyCredential;
+  const key = await navigator.credentials.get({ publicKey: {
+    challenge, rpId: id, allowCredentials: [{ type: 'public-key', id: bytes(question.id) }], userVerification: 'required' } }) as PublicKeyCredential;
   const said = key.response as AuthenticatorAssertionResponse;
   return { rawId: text(key.rawId), type: key.type, response: {
-    clientDataJSON: text(said.clientDataJSON), authenticatorData: text(said.authenticatorData), signature: text(said.signature),
-    ...(said.userHandle ? { userHandle: text(said.userHandle) } : {}) } };
+    clientDataJSON: text(said.clientDataJSON), authenticatorData: text(said.authenticatorData), signature: text(said.signature) } };
 }

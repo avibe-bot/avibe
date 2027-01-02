@@ -307,7 +307,7 @@ def _advance(record, *, open_source=None):
                                 mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                                 mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys, mail_sending,
-                                remote_access_authorizations, remote_device_sessions, state_meta)
+                                remote_access_authorizations, remote_device_passkeys, remote_device_sessions, state_meta)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
@@ -330,7 +330,8 @@ def _advance(record, *, open_source=None):
         # Explicit reset detaches this entire data root, not just the instance ID
         # still readable in its config. In particular repair can start after clear.
         with mail.transaction(get_cached_sqlite_engine()) as conn:
-            generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
+            generations = {binding for column in (remote_device_sessions.c.binding, remote_device_passkeys.c.binding)
+                           for binding in conn.scalars(select(column).distinct())}
             conn.execute(remote_access_authorizations.delete())
             # A session may have expired (and been pruned) before this whole-root reset.
             # After the first write: an optional step needs the transaction it must not lose.

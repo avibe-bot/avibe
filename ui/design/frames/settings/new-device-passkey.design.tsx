@@ -136,6 +136,7 @@ const designFrames = frames([
   made('page-failed-desktop', '电脑旁边的浏览器 · 中途取消了', 'failed'),
   made('page-done-desktop', '电脑旁边的浏览器 · 好了', 'done'),
   made('page-late-desktop', '电脑旁边的浏览器 · 过期了', 'late'),
+  made('page-lost-desktop', '电脑旁边的浏览器 · 回应没有到', 'lost'),
   made('page-phone', '同一页 · 手机的宽度', 'ready', PHONE),
 ]);
 
