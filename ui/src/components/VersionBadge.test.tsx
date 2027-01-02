@@ -1573,6 +1573,24 @@ describe('a silent release on a standalone Runtime', () => {
     await vi.waitFor(() => expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull());
   });
 
+  it.each([
+    ['was answered', () => api.requestUpdateControl.mockResolvedValueOnce(unread)],
+    ['was lost', () => api.requestUpdateControl.mockRejectedValueOnce(new Error('offline'))],
+  ])('says so as well when previews were just switched on and the check that follows %s', async (_case, fails) => {
+    const stable = { ...quiet, current: '3.2.7', prereleases: false };
+    api.getVersion.mockResolvedValue(stable);
+    await openBrowserPopup('v3.2.7');
+    const previews = await screen.findByRole('switch', { name: i18n.t('update.setting.prereleases') }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(previews.disabled).toBe(false));
+    fails();
+    api.getVersion.mockResolvedValue({ ...stable, prereleases: true });
+    fireEvent.click(previews);
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    await act(async () => {});
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+  });
+
   it('keeps an offer on screen when the next check fails', async () => {
     api.getVersion.mockResolvedValue(quiet);
     await openBrowserPopup('v3.2.8rc1');

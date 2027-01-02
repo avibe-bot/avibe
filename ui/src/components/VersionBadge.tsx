@@ -290,8 +290,9 @@ export const VersionBadge: React.FC<{
       } else if (standaloneManager) {
         await api.mutateConfig([setConfigField(['update', 'prereleases'], enabled)]);
         setPrereleases(enabled);
+        setVersionInfo((previous) => previous && { ...previous, prereleases: enabled });
         setUpgradeResult(null);
-        void checkVersion(true);
+        void checkVersion(true, enabled);
       }
     } catch (e) {
       if (isDesktopShellReconnectingError(e)) {
@@ -603,7 +604,7 @@ export const VersionBadge: React.FC<{
   // An explicit refresh skips the shared read cache, so a check the desktop app
   // just finished shows at once.
   const checkingRef = React.useRef(false);
-  const checkVersion = async (fresh = false): Promise<boolean> => {
+  const checkVersion = async (fresh = false, channel = versionInfo?.prereleases): Promise<boolean> => {
     checkingRef.current = true;
     setChecking(true);
     const nativeActions = fresh && desktopShellOwnsUpdater ? desktopActions : null;
@@ -623,13 +624,14 @@ export const VersionBadge: React.FC<{
       // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
       let checked: VersionInfo | undefined;
       if (fresh && !nativeActions && standaloneManager) {
+        const asked = versionInfo && { ...versionInfo, prereleases: channel };
         try {
           const result = await api.requestUpdateControl('check');
           checked = result.ok ? result.snapshot : undefined;
-          setFailedCheck(result.ok ? null : versionInfo);
+          setFailedCheck(result.ok ? null : asked);
         } catch (e) {
           // It did not get there, or its answer was lost on the way through the tunnel.
-          setFailedCheck(versionInfo);
+          setFailedCheck(asked);
           throw e;
         }
       }
