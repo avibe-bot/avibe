@@ -20,6 +20,7 @@ from vibe import connector_policy as policy, runtime
 _REASONS = ('launcher', 'early_exit', 'registration', 'delivery')
 _CONFIG_GRACE = 5
 _POLL = .2
+_COOLDOWN = 600
 
 
 def _boot() -> str | None:
@@ -37,7 +38,30 @@ def _boot() -> str | None:
 
 
 def _claim_path():
-    return paths.get_runtime_dir() / 'connector-comparison.json'
+    return paths.get_state_dir() / 'connector-comparison.json'
+
+
+def _valid(claim, boot: str) -> bool:
+    if not (isinstance(claim, dict) and isinstance(claim.get('boot'), str) and claim['boot']
+            and isinstance(claim.get('reservation'), str) and re.fullmatch('[0-9a-f]{32}', claim['reservation'])
+            and type(claim.get('started')) in (int, float) and 0 <= claim['started'] < float('inf')
+            and (claim['boot'] != boot or claim['started'] <= time.monotonic())):
+        return False
+    if claim.get('outcome') != 'passed':
+        return claim.get('outcome') in ('pending', 'interrupted', 'failed') and 'preference' not in claim
+    saved = claim.get('preference')
+    return (isinstance(saved, dict) and set(saved) == {'system', 'binary_version', 'policy_version', 'failed_at'}
+            and all(isinstance(saved[key], str) and saved[key] for key in ('system', 'binary_version'))
+            and all(type(saved[key]) is int and saved[key] > 0 for key in ('failed_at', 'policy_version')))
+
+
+def preference() -> dict | None:
+    """The preference and this boot's successful verdict share one atomic write."""
+    claim = runtime.read_json(_claim_path())
+    boot = _boot()
+    if boot and _valid(claim, boot) and claim['outcome'] == 'passed':
+        return claim['preference']
+    return None
 
 
 def _eligible_boot(binary: str) -> str | None:
@@ -56,7 +80,10 @@ def _eligible_boot(binary: str) -> str | None:
         previous = json.loads(raw)
     except (ValueError, RecursionError):
         return boot
-    return None if isinstance(previous, dict) and previous.get('boot') == boot else boot
+    if _valid(previous, boot) and previous['boot'] == boot:
+        if previous['outcome'] in ('passed', 'failed') or time.monotonic() < previous['started'] + _COOLDOWN:
+            return None
+    return boot
 
 
 def available(binary: str) -> bool:
@@ -70,7 +97,9 @@ def reservation(binary: str):
     if not boot:
         raise policy.HandoverFailed()
     path = _claim_path()
-    claim = {'boot': boot, 'reservation': secrets.token_hex(16)}
+    # Even a killed launcher leaves the start of the cooldown on disk. An
+    # interruption needs no cleanup write; only a verdict lasts for the boot.
+    claim = {'boot': boot, 'reservation': secrets.token_hex(16), 'started': time.monotonic(), 'outcome': 'pending'}
     spent = False
 
     def spend():
@@ -85,6 +114,58 @@ def reservation(binary: str):
     finally:
         if not spent and runtime.read_json(path) == claim:
             path.unlink(missing_ok=True)
+
+
+def _current_claim() -> dict | None:
+    claim = runtime.read_json(_claim_path())
+    boot = _boot()
+    if boot and _valid(claim, boot) and claim['boot'] == boot:
+        return claim
+    return None
+
+
+def reservation_id() -> str:
+    """Bind the pending publication to this launch's reservation before exec."""
+    claim = _current_claim()
+    if not claim or claim['outcome'] != 'pending':
+        raise policy.HandoverFailed()
+    return claim['reservation']
+
+
+def _finish(active: dict, outcome: str) -> None:
+    """Under lifecycle exclusion. Never change a verdict or a different attempt."""
+    try:
+        claim = _current_claim()
+        receipt = active['network_policy']
+        if not claim or claim['outcome'] != 'pending' or claim['reservation'] != receipt.get('reservation'):
+            return
+        if outcome == 'passed':
+            if _wanted() is not True:
+                return
+            claim['preference'] = policy.unreachable_preference(receipt['binary'], time.time())
+        runtime.write_json(_claim_path(), {**claim, 'outcome': outcome})
+    except (OSError, ValueError, RecursionError):
+        pass  # Keep the original cooldown even if the verdict cannot be saved.
+
+
+def before_stop(active: dict, *, exited: bool) -> None:
+    """An exit or elapsed trial beats Off. A dead supervisor never ran to its deadline."""
+    if not pending(active):
+        return
+    from vibe import connector_delivery as delivery, remote_access as remote
+
+    try:
+        receipt = active['network_policy']
+        pid, start = receipt['comparing']
+        ended = exited or time.monotonic() - receipt['launched_at'] >= delivery.TRIAL_SECONDS
+        failed = ended and start and runtime.process_start_token(pid) == start
+        # Seal an interruption before signalling too: a delayed exit after Off
+        # must not look like a spontaneous death to the status reader.
+        # A normal Stop can proceed without the lock file; claim writes cannot.
+        with remote._connector_lifecycle(timeout=0, required=True):
+            _finish(active, 'failed' if failed else 'interrupted')
+    except (KeyError, TypeError, ValueError, OSError, remote._ConnectorLifecycleBusy):
+        pass  # Incomplete publication is not proof of a completed comparison.
 
 
 def pending(active: dict) -> bool:
@@ -125,6 +206,10 @@ def origin_matches(active: dict, expected: str, public_url: str) -> bool | None:
                 return False
             found = True
     return found
+
+
+class _Interrupted(Exception):
+    """The binding or request stopped the comparison before a verdict."""
 
 
 class _Changed(Exception):
@@ -196,14 +281,15 @@ def _commit(active: dict, expected: str, url: str, deadline: float) -> bool | No
         if not tunnel_renewal._serving(active):
             return None
         config = remote.V2Config.load()
-        if (binding_health.connector_start_denial(config) or not config.remote_access.vibe_cloud.enabled
-                or remote._public_health_url(config) != url or remote.origin_service_for_pairing(config) != expected):
-            return False
+        if binding_health.connector_start_denial(config) or not config.remote_access.vibe_cloud.enabled:
+            raise _Interrupted
+        if remote._public_health_url(config) != url or remote.origin_service_for_pairing(config) != expected:
+            raise _Interrupted
         selected, running = remote._resolve_binary(config), remote._running_signature(active['pid'])
         if not selected or running is None:
             return None
         if selected != binary or running != remote._runtime_signature(config, binary):
-            return False
+            raise _Interrupted
         verified = policy.active_evidence(active, comparing=True)
         if verified is not True:
             return verified
@@ -213,8 +299,15 @@ def _commit(active: dict, expected: str, url: str, deadline: float) -> bool | No
         if state.get('active') != active or state.get('pid') != active['pid']:
             return False
         wanted = _wanted()
-        if wanted is not True:
-            return wanted
+        if wanted is False:
+            raise _Interrupted
+        claim = _current_claim()
+        if claim and (claim['outcome'] != 'pending' or claim['reservation'] != receipt.get('reservation')):
+            raise _Interrupted
+        if wanted is None or not claim:
+            return None
+    except _Interrupted:
+        raise
     except psutil.NoSuchProcess:
         return False
     except Exception:
@@ -222,26 +315,29 @@ def _commit(active: dict, expected: str, url: str, deadline: float) -> bool | No
     if time.monotonic() >= deadline:
         return False
     confirmed = dict(receipt, reason='tried_unreachable')
-    del confirmed['comparing']
+    del confirmed['comparing'], confirmed['reservation']
     winner = {**active, 'network_policy': confirmed}
     runtime.write_json(remote._state_path(), {**state, 'active': winner})
     # The launch stands on its own evidence. If saving the optional exception
     # fails, the next start is protected. Never cache an interrupted decision.
     if remote._state_connector('active') == winner:
-        policy.remember_unreachable(binary, time.time())
-        if policy.tried_unreachable(binary):
-            _claim_path().unlink(missing_ok=True)
+        _finish(active, 'passed')
     return True
 
 
-def withdraw(active: dict, *, restart: bool) -> bool:
+def withdraw(active: dict, *, restart: bool, outcome: str | None = None) -> bool:
     """Under both locks. True only after removing this exact trial with no other slots."""
     from vibe import remote_access as remote
 
     pid = active['pid']
     if not pending(active) or type(pid) is not int or pid <= 0 or remote._state_connector('active') != active:
         return False
-    if remote._cloudflared_pid_state(pid) not in ('dead', 'other'):
+    exited = remote._cloudflared_pid_state(pid) in ('dead', 'other')
+    if outcome is None:
+        before_stop(active, exited=exited)
+    else:
+        _finish(active, outcome)
+    if not exited:
         process = matching_process(active)
         if process is None or not runtime.stop_pid(pid, timeout=8, process=process):
             return False
@@ -282,7 +378,7 @@ def _check(active: dict, expected: str, url: str) -> bool:
     while (tick := time.monotonic()) < end:
         wanted = _wanted()
         if wanted is False:
-            return False
+            raise _Interrupted
         if config_due is not None and not configured and tick >= config_due:
             return False
         try:
@@ -316,8 +412,11 @@ def _check(active: dict, expected: str, url: str) -> bool:
                 with remote._connector_lifecycle(timeout=0, required=True), remote._CONNECTOR_LOCK:
                     entered = True
                     result = _commit(active, expected, url, end)
-                    if result is not None:
-                        return result
+                    if result is False:
+                        withdraw(active, restart=True, outcome='failed')
+                        return True  # Settled inside the same critical section.
+                    if result is True:
+                        return True
             except (remote._ConnectorLifecycleBusy, OSError):
                 if entered:
                     raise  # Never retry a possible publication.
@@ -331,14 +430,18 @@ def _check(active: dict, expected: str, url: str) -> bool:
 def _run(active: dict, expected: str, url: str) -> None:
     from vibe import remote_access as remote
 
+    outcome = 'interrupted'
     try:
         if _check(active, expected, url):
             return
+        outcome = 'failed'
+    except _Interrupted:
+        pass
     except Exception:
-        pass  # A publication may have failed. Do not replay it.
+        pass  # A publication may have failed. Do not replay it or record a verdict.
     try:
         with remote._connector_lifecycle(required=True), remote._CONNECTOR_LOCK:
-            withdraw(active, restart=True)
+            withdraw(active, restart=True, outcome=outcome)
     except Exception:
         pass  # Leave ownership published for reconciliation.
 

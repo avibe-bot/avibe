@@ -800,6 +800,8 @@ def _spawn_connector(
         def record(pid, policy):
             nonlocal published
             # Keep the writer's exact snapshot even if the first readback fails.
+            if 'comparing' in policy:
+                policy['reservation'] = connector_comparison.reservation_id()
             published = publish(pid, policy)
             entry = published[slot]
             if (entry.get('pid') != pid or entry.get('network_policy') != policy
@@ -891,12 +893,17 @@ def _spawn_connector(
             expected = origin_service_for_pairing(live)
             if not url:
                 raise connector_policy.HandoverFailed()
-            if comparison:
-                # Retiring the live line already spent this boot's comparison.
-                pid = launch(confined=False, fallback=reason, comparing=True)
-            else:
-                with connector_comparison.reservation(binary) as spend:
-                    pid = launch(confined=False, fallback=reason, comparing=True, on_permitted=spend)
+            try:
+                if comparison:
+                    # Retiring the live line already reserved this comparison.
+                    pid = launch(confined=False, fallback=reason, comparing=True)
+                else:
+                    with connector_comparison.reservation(binary) as spend:
+                        pid = launch(confined=False, fallback=reason, comparing=True, on_permitted=spend)
+            except connector_policy.HandoverFailed as error:
+                if error.failure == 'comparison_exit' and published:
+                    connector_comparison.before_stop(published['active'], exited=True)
+                raise
             connector_comparison.start(published['active'], expected, url)
             return pid
     if require_policy or comparison:
@@ -1816,6 +1823,9 @@ def _discard_exited_connector_records(pid: int) -> None:
             state = _cloudflared_pid_state(pid)
             if _read_pid() != pid or state not in {'dead', 'other'}:
                 return
+            active = _state_connector('active') or {}
+            if active.get('pid') == pid:
+                connector_comparison.before_stop(active, exited=True)
             _pid_path().unlink(missing_ok=True)
             candidate = _state_connector("candidate") or {}
             candidate_state = _cloudflared_pid_state(candidate.get("pid"))
@@ -6076,11 +6086,13 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
             result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
             _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_process_unknown")
             return result
+        active = _state_connector('active') or {}
         if pid is not None and pid_state in {"dead", "other"}:
+            if active.get('pid') == pid:
+                connector_comparison.before_stop(active, exited=True)
             _pid_path().unlink(missing_ok=True)
             _state_path().unlink(missing_ok=True)
             return {**status(config), "ok": True, "stopped": False, "stale_pid": True}
-        active = _state_connector('active') or {}
         if connector_comparison.pending(active):
             try:
                 process = connector_comparison.matching_process(active)
@@ -6089,6 +6101,7 @@ def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) 
             if process is None or pid != active.get('pid'):
                 _report_runtime_status_async(config, event='stop_failed', last_error='cloudflared_process_unknown')
                 return {**status(config), 'ok': False, 'error': 'cloudflared_process_unknown', 'stopped': False}
+            connector_comparison.before_stop(active, exited=False)
             stopped = runtime.stop_pid(pid, timeout=8, process=process)
         else:
             stopped = runtime.stop_pid(pid, timeout=8) if pid is not None else False

@@ -108,10 +108,12 @@ def _group(binary: str) -> dict:
 
 def tried_unreachable(binary: str) -> bool:
     """An exception expires at the next start after 30 days, never on a running line."""
+    from vibe import connector_comparison
+
     if not first_use():
         return False
     try:
-        data = runtime.read_json(paths.get_state_dir() / 'connector-unreachable.json')
+        data = connector_comparison.preference()
         if not isinstance(data, dict) or type(data.get('policy_version')) is not int:
             return False
         when = data.pop('failed_at', None)
@@ -121,10 +123,8 @@ def tried_unreachable(binary: str) -> bool:
         return False
 
 
-def remember_unreachable(binary: str, when: float) -> None:
-    if first_use():
-        runtime.write_json(paths.get_state_dir() / 'connector-unreachable.json',
-                           {**_group(binary), 'failed_at': int(when)})
+def unreachable_preference(binary: str, when: float) -> dict:
+    return {**_group(binary), 'failed_at': int(when)}
 
 
 def request_key(binary: str) -> dict | None:
@@ -342,6 +342,10 @@ def spawn_macos(
                 withdraw=discarded,
             ).pid
     except Exception:
+        # A permitted ordinary child can exit before its image is observed.
+        # Its exit settles this comparison, not the protected startup streak.
+        if reaped and comparison_owner and failure == 'early_exit':
+            raise HandoverFailed(failure='comparison_exit') from None
         # Publication and identity errors never count, nor does a failed reap.
         raise HandoverFailed(failure=failure if reaped and not fallback else None) from None
 

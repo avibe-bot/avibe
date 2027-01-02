@@ -78,15 +78,16 @@ Outbound TCP/UDP 53 includes loopback. TCP 853 and TCP/UDP 7844 exclude
 loopback, except for the UI's own TCP grant. These are port grants, not peer
 checks: they include LAN services and still apply if the UI uses that number.
 
-Before the first confirmed delivery on a macOS version, compare one ordinary
+Before the first confirmed delivery on a macOS version, compare an ordinary
 startup after a reaped launcher failure, three consecutive pre-listener exits,
 two minutes of observed non-registration, or evidence of a delivery failure
 on a registered line at least two minutes old. All four require an up
 non-loopback, non-link-local address. This is not an Internet test: VPNs
-and virtual bridges can keep addresses while offline. Verify the boot
-reservation by reading it back, even when replacing a malformed record.
-Return an unused reservation if the decision is revoked before signalling
-the live line or, for a failed start, permitting the ordinary child.
+and virtual bridges can keep addresses while offline. Before signalling the
+live line or permitting an ordinary child, save the boot ID, a unique attempt
+ID and the monotonic start time. Read the reservation back, even when replacing
+a malformed record or a start in the future. Return only an unused reservation
+if admission changes before either action.
 
 Registration, including a positive `/ready` response, only describes the
 transport. To remember success, the UI's existing public health probe must
@@ -120,13 +121,20 @@ Only a delivery comparison also needs a public round trip, through that
 ordinary launch. It cannot earn a protected success. These are startup
 checks, not continuous monitoring.
 
-If the comparison fails, stop the verified generation and resume confined
-starts without another comparison this boot. Reconcile an interrupted trial
-on restart; no independent supervisor remains if all of Avibe exits. After a
-successful comparison, prefer ordinary starts for the same macOS release,
-stock version and policy for 30 days. Report `tried_unreachable` and never
-extend the interval on reuse. Expiry takes effect on the next launch, not
-by cutting a serving connection.
+Allow one completed comparison per boot. A wrong destination, an expired
+check or the ordinary process exiting counts as a failure. Stop only the
+verified generation and resume confined starts. Switching access off, changing
+the pairing, pausing the binding, losing Avibe or failing to save the result
+can interrupt the check without a verdict. In that case another eligible
+comparison can start ten minutes after the previous one **started**. Reclaim
+an unfinished launch on restart; no independent supervisor remains if all of
+Avibe exits. A late worker cannot change another attempt or a saved verdict.
+
+Save a successful verdict and the ordinary startup preference together.
+The preference applies to the same macOS release, stock version and policy for
+30 days. Report `tried_unreachable` and never extend the interval on reuse.
+Expiry takes effect on the next launch, not by cutting a serving connection.
+It does not reopen a completed comparison in the same boot.
 
 Before the next pin or policy change, ship the immediately preceding pair
 as well. After three unsuccessful attempts with the new pair, retry **only**
