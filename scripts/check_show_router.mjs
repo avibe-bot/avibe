@@ -164,7 +164,7 @@ export default function Item({ params, query }: PageProps) {
       env: { ...process.env, AVIBE_SHOW_API_RUNTIME_ROOT: runtimeRoot },
       stdio: "inherit"
     })
-    execFileSync(values.python, ["-m", "pytest", "tests/test_show_browser_integration.py", "-q"], {
+    execFileSync(values.python, ["-m", "pytest", "tests/test_show_browser_integration.py", "tests/test_first_visit_browser_integration.py", "-q"], {
       cwd: repository,
       env: {
         ...process.env,

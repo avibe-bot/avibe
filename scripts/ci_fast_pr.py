@@ -237,10 +237,13 @@ SHOW_ROUTER_PREFIXES = (
     'ui/src/apps/show',
     'tests/test_show_',
     'tests/fixtures/show_pages/',
+    'tests/fixtures/first_visit_clear/',
 )
 SHOW_ROUTER_FILES = frozenset({
     'scripts/check_show_router.mjs',
     'scripts/prepare_local_show_runtime_manifest.py',
+    'vibe/first_visit_clear.py',
+    'tests/test_first_visit_browser_integration.py',
 })
 
 BUILD_ARTIFACT_PREFIXES = (

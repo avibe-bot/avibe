@@ -247,7 +247,6 @@ UI_BROWSER_CHECKS_SPECS = frozenset({
     ("home-media", "sheet-suspension.spec.ts"),
     ("address-retired", "retired.spec.ts"),
     ("address-retired", "retired.chromium-headers.spec.ts"),
-    ("address-retired", "first-visit-clear.spec.ts"),
 })
 
 # Calibrated Linux CI per-spec durations (seconds, inside prebaked playwright container).
@@ -309,7 +308,6 @@ SPEC_EST_SEC: dict[tuple[str, str], int] = {
     ("vault-integrity", "entry-save-layout.spec.ts"): 35,
     ("address-retired", "retired.spec.ts"): 20,
     ("address-retired", "retired.chromium-headers.spec.ts"): 20,
-    ("address-retired", "first-visit-clear.spec.ts"): 30,
     ("pet-mini", "layout.spec.ts"): 45,
     ("pet-mini", "revision-successor.spec.ts"): 30,
 }
