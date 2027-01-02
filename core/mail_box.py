@@ -709,9 +709,10 @@ def _outside(conn, bot, uid, item, facts, quiet):
     if not quiet:
         from core.mail_sending import answer
 
-        pairing, to = select(refs.c.backend_origin, refs.c.local_instance_id).where(refs.c.row_id == uid), select(letters.c.to_addr).where(letters.c.id == uid)
+        pairing, to = select(refs.c.backend_origin, refs.c.local_instance_id).where(refs.c.row_id == uid), select(letters.c.to_addr, letters.c.thread_id).where(letters.c.id == uid)
         if scope := conn.execute(pairing).first():
-            item["outside"]["answer"] = answer(conn, scope._asdict(), bot, item["address"], conn.scalar(to).partition("@")[0], facts)
+            name, thread = conn.execute(to).one()
+            item["outside"]["answer"] = answer(conn, scope._asdict(), bot, item["address"], name.partition("@")[0], facts, thread)
     if later := mail_fetch.states(conn, uid, facts):
         item["outside"].update(later=later, until=facts["later"]["until"])
     if quiet:

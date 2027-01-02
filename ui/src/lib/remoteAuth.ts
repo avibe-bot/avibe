@@ -4,7 +4,7 @@ import { forgetBootSession } from './bootSession';
 import { wipeLocalStore } from './localStore';
 import { isNativeShell, reportNativePageReloadReason } from './native';
 import { isIosDevice, isStandalonePwa } from './platform';
-import { noteSignedIn, SIGNED_OUT_PATH, signedOutHere } from './signedOutHere';
+import { leadsItself, noteSignedIn, SIGNED_OUT_PATH, signedOutHere } from './signedOutHere';
 
 export const REMOTE_AUTH_REQUIRED_EVENT = 'avibe.remote-auth-required';
 export const REMOTE_AUTH_STATE_EVENT = 'avibe.remote-auth-state';
@@ -198,7 +198,7 @@ export function reportRemoteAuthorizationState(state: RemoteAuthorizationState):
 }
 
 function beginRemoteAuthRecovery(): void {
-  if (redirectingForRemoteAuth || typeof window === 'undefined') return;
+  if (redirectingForRemoteAuth || typeof window === 'undefined' || leadsItself()) return;
   // iOS Home-Screen OAuth must remain user-initiated or it opens a browser
   // sheet that strands the PWA. The AuthGuard owns that explicit action.
   if (deferRemoteAuthRedirect()) return;

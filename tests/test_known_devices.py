@@ -1,6 +1,7 @@
 """A device that signs in for the first time: recorded at home, told once, and ended by the link in its mail."""
 
 import json
+import threading
 import time
 
 import httpx
@@ -14,7 +15,7 @@ from core.mobile_health_contract import ChannelRegistryUnavailable
 from storage.models import (device_activity_events, remote_device_push_links, remote_device_sessions, remote_known_devices, remote_new_device_mails,
                             state_meta)
 from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
-from tests.test_instance_device_registry import ORIGIN, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
+from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import new_device_notices, remote_access, ui_server
@@ -588,6 +589,53 @@ def test_a_refusal_of_this_computers_old_proof_does_not_keep_the_sign_in_at_avib
     left = browser.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"account": True})
     assert left.get_json()["ok"] is True and browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
     assert ([row["status"] for row in rows(asked_to_end)] or ["nothing"]) == [asked]
+
+
+GOES_BY = "https://avibe.bot/oauth/sign-out?link=x"
+
+
+@pytest.mark.parametrize(("who", "asks", "status", "url", "goes"), [
+    ("guest", True, 200, GOES_BY, True), ("guest", True, 200, "https://avibe.bot.example/oauth/sign-out?link=x", False), ("guest", True, 200, None, False),
+    ("guest", True, 404, GOES_BY, False), ("guest", None, 200, GOES_BY, False), ("owner", True, 200, GOES_BY, False)])
+def test_whose_sign_in_this_avibe_cannot_name_goes_by_avibe_bot(install, monkeypatch, who, asks, status, url, goes):
+    """Signed out here at once. The browser is sent by avibe.bot only where that says so, and never anywhere else."""
+    import io
+    from types import SimpleNamespace
+
+    asked = []
+    monkeypatch.setattr("vibe.account_session_revoke.verified_reference", lambda _claims: f"asr1_{'a' * 43}" if who == "owner" else None)
+    monkeypatch.setattr("vibe.account_session_revoke.post_once", lambda _credentials, suffix, body, read:
+                        asked.append((suffix, body)) or read(SimpleNamespace(status=status, read=io.BytesIO(json.dumps({"url": url}).encode()).read)))
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser, who, role="owner" if who == "owner" else "member")
+    cookie = browser._client.cookies.get(remote_access.SESSION_COOKIE_NAME, domain="alex.avibe.bot")
+
+    def out(c):
+        return c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={"account": True, "goes_on": asks}).get_json()
+
+    assert out(browser) == {"ok": True, **({"go": GOES_BY} if goes else {})}
+    # The same cookie once more ends nobody, and so it is no reason to ask for another way out.
+    assert out(client(cookie)) == {"ok": True}
+    assert [each for each in asked if each[0] == "/sign-out-link"] == ([("/sign-out-link", {"host": ORIGIN.removeprefix("https://")})] if who == "guest" and asks else [])
+    assert browser.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+
+
+def test_nobody_waits_for_an_avibe_bot_that_does_not_answer(monkeypatch):
+    from vibe import account_session_revoke
+
+    answer, asked = threading.Event(), []
+    monkeypatch.setattr(account_session_revoke, "post_once", lambda *_: asked.append(1) or answer.wait(10))
+    before = time.monotonic()
+    asking = lambda: account_session_revoke.way_out(("https://avibe.bot", "inst_123", "secret"), "max-app.avibe.bot", patience=0.05)  # noqa: E731
+    assert [asking() for _ in range(4)] == [None] * 4 and len(asked) == 4
+    # So many lines hang at once and no more: who comes now is signed out here only, and nobody is asked.
+    assert asking() is None and len(asked) == 4
+    assert time.monotonic() - before < 5
+    answer.set()
+    deadline = time.monotonic() + 5
+    while asking() is None and len(asked) == 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(asked) > 4, "free again once the lines have ended"
 
 
 @pytest.mark.parametrize(("ended", "again"), [("accepted", False), ("refused", False), ("unconfirmed", True)])

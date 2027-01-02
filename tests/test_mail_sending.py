@@ -709,12 +709,92 @@ def test_a_place_in_their_subject_is_their_own_words(out, tmp_path):
     assert out.send("Yes.", *file, to=f"{LI}/{number}", subject=f"Re: Error in {tmp_path}/a.log")[0] == 1  # In his own words it is his place.
 
 
-def test_an_automatic_mail_is_not_answered_without_him(out):
-    out.post(auto=True, **{"from": LI})
-    out.shell("Two", "inbox", "read")
-    code, said = out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}")
-    assert code == 0 and "answers an automatic mail" in said and not out.relay.amazon
-    assert out.send()[0] == 0 and len(out.relay.amazon) == 1  # Of his own accord he may write there.
+def _from_a_machine(out, n, *refs, **head):
+    """Li has a machine answer. Gives what our partner writes back, and what it was told before."""
+    out.post(auto=True, message_id=f"<{n}@acme.example>", refs=list(refs), reply_to=None, **{"from": LI, "proof": "domain"} | head)
+    before = out.shell("Two", "inbox", "read")[1]
+    return *out.send(to=f"{head.get('from', LI)}/{_number(out.homes, _last(out.homes).id)}", subject=None), before
+
+
+def _card(out, uid):
+    from tests.test_mail_friend_settings import _api
+
+    return next(each for each in _api(out.homes, "Two", "thread", id=uid)["letters"] if each["id"] == uid)
+
+
+def _asks(out, uid):
+    return _card(out, uid)["asksWhy"]
+
+
+def _press(out, uid):
+    from tests.test_mail_friend_settings import _api
+
+    assert _api(out.homes, "Two", "decide", id=uid, digest=_card(out, uid)["digest"], answer="send")["state"] == "sending"
+    out.run()
+
+
+def test_who_stands_in_contacts_is_answered_at_once_also_where_a_machine_wrote(out):
+    """The owner, 01-01: "the man is in my Contacts, why must I press Send again?" A mark that nobody sees explains no exception."""
+    code, said, before = _from_a_machine(out, 0)
+    assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == 1
+    code, said, before = _from_a_machine(out, 1, **{"from": WU})
+    assert code == 0 and "not among your user's contacts" in said and "sees the answer first" in before and len(out.relay.amazon) == 1
+
+
+def test_two_machines_answer_each_other_six_times_and_then_he_is_asked(out):
+    def ours():
+        return _rows(out.homes, "Two", "outgoing")[-1]
+
+    refs, went = [], len(out.relay.amazon)
+    for n in range(mail.MAX_HOPS):
+        code, said, before = _from_a_machine(out, n, *refs)
+        assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == went + n + 1
+        refs = [ours().peer_message_id]
+    assert len({row.thread_id for row in _rows(out.homes, "Two", "outgoing")}) == 1
+    code, said, before = _from_a_machine(out, 6, *refs)
+    first = ours().id
+    assert code == 0 and "After six such answers" in said and "sees the answer first" in before and len(out.relay.amazon) == went + 6
+    assert out.standing() == ("waiting", "asks_automatic", False, "asks") and _asks(out, first) == "automatic"
+    _from_a_machine(out, 7, *refs)
+    second = ours().id
+    assert second != first and out.standing()[3] == "asks" and _asks(out, second) == "automatic"
+    _press(out, first)
+    assert len(out.relay.amazon) == went + 7 and _asks(out, second) == "one_automatic"  # He has just had his say: no six times any more.
+    assert _from_a_machine(out, 8, *refs)[0] == 0 and len(out.relay.amazon) == went + 8  # And from there they are counted anew.
+
+
+def test_what_waited_while_he_was_a_stranger_is_no_answer_that_went(out):
+    for n in range(4):
+        _from_a_machine(out, n, *([] if n == 0 else ["<0@acme.example>"]), **{"from": WU})
+    assert not out.relay.amazon and len({row.thread_id for row in _rows(out.homes, "Two", "outgoing")}) == 1
+    _contact(out.homes, WU)
+    for n in range(mail.MAX_HOPS):
+        code, said, before = _from_a_machine(out, 10 + n, "<0@acme.example>", **{"from": WU})
+        assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == n + 1
+    assert "After six such answers" in _from_a_machine(out, 20, "<0@acme.example>", **{"from": WU})[1] and len(out.relay.amazon) == mail.MAX_HOPS
+
+
+def test_two_of_his_people_in_one_matter_are_counted_each_for_himself(out):
+    _contact(out.homes, WU)
+    for n in range(mail.MAX_HOPS):
+        _from_a_machine(out, n, *([] if n == 0 else ["<0@acme.example>"]))
+    code, said, before = _from_a_machine(out, 30, "<0@acme.example>", **{"from": WU})
+    assert code == 0 and "user" not in said and "sees the answer first" not in before and len(out.relay.amazon) == mail.MAX_HOPS + 1
+    assert len({row.thread_id for row in _rows(out.homes, "Two", "outgoing")}) == 1
+    assert "After six such answers" in _from_a_machine(out, 31, "<0@acme.example>")[1]
+
+
+def test_of_six_answers_only_those_count_that_went_to_a_machine_in_this_very_matter(out):
+    refs = []
+    for n in range(mail.MAX_HOPS):  # Li himself writes, and is answered.
+        out.post(message_id=f"<{n}@acme.example>", refs=refs, reply_to=None, proof="domain", **{"from": LI})
+        out.shell("Two", "inbox", "read")
+        out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}", subject=None)
+        refs = [_rows(out.homes, "Two", "outgoing")[-1].peer_message_id]
+    went = len(out.relay.amazon)
+    assert went == mail.MAX_HOPS and _from_a_machine(out, 90, *refs)[0] == 0 and len(out.relay.amazon) == went + 1
+    for n in range(mail.MAX_HOPS):  # Each of these begins a matter of its own. They end with the day, not with him.
+        assert _from_a_machine(out, 100 + n, subject=f"Ticket {n}")[0] == 0 and len(out.relay.amazon) == went + 2 + n
 
 
 class Cut(BaseException):

@@ -11479,7 +11479,8 @@
         "why": {
           "stranger": "It is not in your contacts, so you see this first.",
           "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
-          "automatic": "This answers an automatic mail.",
+          "automatic": "The two of you have answered each other 6 times by themselves. Go on?",
+          "oneAutomatic": "This answers an automatic mail.",
           "complained": "Somebody reported a letter from this Avibe. For 30 days you see each one first."
         },
         "lookalike": "It looks like {{name}} in Contacts ({{address}}), but this is another address.",

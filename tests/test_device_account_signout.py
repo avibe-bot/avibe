@@ -42,7 +42,7 @@ def paired(monkeypatch):
     return cfg, clock, enroll, stop, read
 
 
-def fake_issuer(monkeypatch, code, *, addresses=('8.8.8.8',), offline=()):
+def fake_issuer(monkeypatch, code, *, addresses=('8.8.8.8',), offline=(), body=b''):
     import ipaddress
     calls = []
     class Connection:
@@ -56,7 +56,7 @@ def fake_issuer(monkeypatch, code, *, addresses=('8.8.8.8',), offline=()):
         def getresponse(self):
             if code is None:
                 raise TimeoutError()
-            return SimpleNamespace(status=code)
+            return SimpleNamespace(status=code, read=lambda *_: body)
         def close(self):
             pass
     monkeypatch.setattr(remote_access, '_resolve_pairing_backend_addresses', lambda *_: tuple(ipaddress.ip_address(a) for a in addresses))

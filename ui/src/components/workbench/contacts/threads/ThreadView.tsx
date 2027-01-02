@@ -613,7 +613,8 @@ function AsksWhy({ letter, partner, inContacts }: { letter: MailLetter; partner:
   const words =
     why === 'stranger'
       ? inContacts ? null : t(letter.first ? 'contacts.mail.send.why.strangerFirst' : 'contacts.mail.send.why.stranger')
-      : why === 'automatic' ? t('contacts.mail.send.why.automatic') : t('contacts.mail.send.why.complained', { partner });
+      : why === 'automatic' ? t('contacts.mail.send.why.automatic')
+        : why === 'one_automatic' ? t('contacts.mail.send.why.oneAutomatic') : t('contacts.mail.send.why.complained', { partner });
   if (!words && !letter.lookalike) return null;
   return (
     <div data-asks-why={why} className="flex flex-col gap-1.5 text-xs leading-relaxed">
