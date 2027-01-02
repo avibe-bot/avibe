@@ -174,7 +174,8 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  /** `stuck`: switched on, and it cannot start again until it is turned off and on at this computer. */
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; stuck?: boolean; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. */
   | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, and avibe.bot refused this computer's binding (`binding_rejected`). */

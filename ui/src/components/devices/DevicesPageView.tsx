@@ -395,7 +395,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   const status = reach.state === 'paused'
     ? t('devices.reach.paused')
     : down
-      ? t('devices.reach.down')
+      ? t(on && reach.stuck ? 'devices.reach.stuck' : 'devices.reach.down')
       : reach.tunnel === 'unknown'
         ? t('devices.reach.tunnelUnknown')
         : reach.tunnel === 'connecting'
@@ -436,7 +436,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.openAddress')} onClick={actions.onOpenAddress}><ExternalLink /></Button>
             </>
           )}
-          {down && !damaged && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
+          {down && !damaged && !(on && reach.stuck) && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on}

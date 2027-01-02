@@ -14805,6 +14805,8 @@ def _print_remote_status(result: dict) -> None:
             result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
         ):
             pass  # Do not claim stopped or waiting when secondary slots are unknown or unconfirmed.
+        elif result.get("enabled") and result.get("paired") and result.get("local_reconnect_available") is True:
+            print("  Remote access isn't connected. Turn it off and on again on this computer.")
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")

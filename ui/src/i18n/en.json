@@ -10177,6 +10177,7 @@
       "starting": "Turning on…",
       "paused": "Off. The domain is kept for you",
       "down": "Cloudflare cannot be reached; other devices cannot open it for now",
+      "stuck": "Remote access isn't connected. Turn it off and on again on this computer.",
       "good": "Connection good",
       "directOn": "Direct on",
       "copyAddress": "Copy address",

@@ -10177,6 +10177,7 @@
       "starting": "正在开启…",
       "paused": "已关闭，域名为你保留",
       "down": "连不上 Cloudflare，其他设备暂时打不开",
+      "stuck": "远程访问没有连上。请在这台电脑上把它关掉，再打开。",
       "good": "连接良好",
       "directOn": "直连已开启",
       "copyAddress": "复制地址",
