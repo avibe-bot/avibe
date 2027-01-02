@@ -236,7 +236,7 @@
         },
         "local_error_detail": {
           "type": "string",
-          "description": "Optional local OS errno and system message. Produced from numeric errno only; never contains exception paths, upstream text, credentials, or request bodies. Historical records may omit it."
+          "description": "Optional local OS message derived from numeric errno or a catalog sentence for a local Turn failure (database_busy or internal). Never contains exception paths, upstream text, credentials, or request bodies. Historical records may omit it."
         },
         "http_status": {
           "type": ["integer", "null"],

@@ -12221,7 +12221,8 @@ def test_a_watch_that_outlives_its_delivery_target_dies_visibly(
         ("avibe", "notify", WORKSPACE_NOTICE_SESSION_ID)
     ], f"exactly one actionable notice, in the workspace inbox: {rows}"
     body = str(rows[0]["content_text"])
-    assert body == i18n_t("harness.notice.watchFailedFallback", "en", name="lane-b-pr5")
+    assert body == (i18n_t("harness.notice.watchFailedFallback", "en", name="lane-b-pr5")
+                    + '\n' + i18n_t('vibeyAgent.error.internal', 'en', backend='Avibe'))
     settled = sqlite_b.owed_failure_notice(claimed.id)
     assert settled["state"] == NOTICE_SENT, f"the notice must be marked delivered: {settled}"
 
@@ -13995,7 +13996,8 @@ def test_workspace_task_notice_does_not_broadcast_its_creation_origin(tmp_path: 
     ]
     assert _avibe_sends(controller) == [WORKSPACE_NOTICE_SESSION_ID]
     assert sqlite.owed_failure_notice(run.id)["state"] == NOTICE_SENT
-    assert rows[0]["content_text"] == i18n_t("harness.notice.taskFailedFallback", "en", name="nightly report")
+    assert rows[0]["content_text"] == (i18n_t("harness.notice.taskFailedFallback", "en", name="nightly report")
+                                       + '\n' + i18n_t('vibeyAgent.error.internal', 'en', backend='Avibe'))
 
 
 # --- command-task notice copy (tests/scenarios/harness_command_task) -------

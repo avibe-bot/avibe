@@ -496,26 +496,28 @@ def eligible_pair(
     return {**dict(pair), "metadata": metadata, "turn_id": turn_id}
 
 
-def dispatch_origin_query(turn_id: str, session_id: str, *, prewrite: bool = False):
+def dispatch_origin_query(turn_id: str, session_id: str, *, prewrite: bool = False, live: bool = True):
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
     known_start = session_turns.c.start_receipt_outcome.in_(("accepted", "not_written"))
     if prewrite:
         # A live pre-write failure can precede its durable not_written receipt.
         known_start = or_(known_start, session_turns.c.start_receipt_outcome.is_(None))
-    return select(agent_runs.c.id).select_from(
-        session_turns.join(agent_runs, agent_runs.c.delivery_id == session_turns.c.initial_delivery_id)
-        .join(agent_sessions, agent_sessions.c.id == agent_runs.c.source_actor)
-    ).where(
-        session_turns.c.id == turn_id, session_turns.c.session_id == session_id,
-        known_start, agent_sessions.c.status == "active",
+    origin = session_turns.join(agent_runs, agent_runs.c.delivery_id == session_turns.c.initial_delivery_id)
+    if live:
+        # Only a live sender can take over from the live notification. At drain
+        # time its absence is precisely when the letter needs a workspace fallback.
+        origin = origin.join(agent_sessions, (agent_sessions.c.id == agent_runs.c.source_actor)
+                             & (agent_sessions.c.status == 'active'))
+    return select(agent_runs.c.id).select_from(origin).where(
+        session_turns.c.id == turn_id, session_turns.c.session_id == session_id, known_start,
         agent_runs.c.session_id == session_id, agent_runs.c.run_type == "agent_run",
         agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == agent_runs.c.callback_session_id,
         agent_runs.c.source_actor.not_in(("", session_id, WORKSPACE_NOTICE_SESSION_ID)),
     )
 
 
-def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = False) -> str | None:
+def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = False, live: bool = True) -> str | None:
     """Identify a reserved Agent dispatch, never an Agent merely steering a person.
 
     The initial Delivery remains the Turn's identity after an unwritten start
@@ -530,7 +532,7 @@ def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = F
     with get_cached_sqlite_engine().connect() as conn:
         if is_bot_session(conn, session_id):
             return None
-        origin = conn.scalar(dispatch_origin_query(turn_id, session_id, prewrite=prewrite))
+        origin = conn.scalar(dispatch_origin_query(turn_id, session_id, prewrite=prewrite, live=live))
         if not origin or turn_took_person_input(conn, turn_id):
             return None
         return origin

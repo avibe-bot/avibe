@@ -373,6 +373,8 @@ def terminal_backend_failure_output(
         # The failure-delivery contract is already carried through immediate,
         # deferred, and late-attached Run settlement. Keep its snapshot there.
         existing_notification["local_error_detail"] = local_detail
+        if metadata.get('error_kind') in ('database_busy', 'internal'):
+            existing_notification['error_kind'] = metadata['error_kind']
     identity = str(existing_notification.get("failure_id") or "").strip()
     if not identity:
         identity = _failure_identity(context, request, failure_id)
@@ -414,6 +416,7 @@ async def emit_replayed_backend_failure(
     turn_id: str | None = None,
     workspace_creator_session_id: str | None = None,
     local_error_detail: str | None = None,
+    error_kind: str | None = None,
     display_text: str | None = None,
     delivery: DeliveryEvidence | None = None,
 ) -> None:
@@ -475,6 +478,7 @@ async def emit_replayed_backend_failure(
                 "replayed": True,
                 **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                 **({"local_error_detail": local_error_detail} if local_error_detail else {}),
+                **({'error_kind': error_kind} if error_kind else {}),
             },
         ),
     )

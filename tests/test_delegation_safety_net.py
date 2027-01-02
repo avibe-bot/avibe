@@ -387,7 +387,8 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push, m
         assert not sent and owed["state"] == "pending" and owed["defer_reason"] == "callback_pending"
     elif case in {"person_steer", "mismatch", "unknown", "archived", "bot_unresolvable", "never_armed", "skipped",
                   "canceled_child", "binding"}:
-        assert sent == ["sesB"]
+        assert sent == (["sesB"] if case in {"person_steer", "mismatch", "unknown", "binding"}
+                        else [WORKSPACE_NOTICE_SESSION_ID])
         if case not in {"person_steer", "mismatch", "unknown"}:
             assert store.owed_failure_notice(run.id)["state"] == "sent"
     elif case in {"watch", "callback_failed"}:
@@ -499,16 +500,65 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
     sent = [channel for channel, _, _ in controller.im_client.sent]
     if case == "gone":
         assert h.requests.get_run(run.id)["error"] == "sample diagnostic"
-        assert sent == [target] and len(rows) == 1
+        assert sent == [WORKSPACE_NOTICE_SESSION_ID] and len(rows) == 1
         assert store.owed_failure_notice(run.id)["state"] == "sent"
         with h.engine.connect() as conn:
-            assert get_inbox_session(conn, target) is not None
+            assert get_inbox_session(conn, WORKSPACE_NOTICE_SESSION_ID) is not None
         return
-    assert any(row["session_id"] == target and "sample diagnostic" in row["content_text"] for row in rows)
+    expected = 'service log' if case in {'task', 'watch', 'attempted', 'unknown'} else 'sample diagnostic'
+    assert any(row["session_id"] == target and expected in row["content_text"] for row in rows)
     if case in {"person", "unknown", "attempted"}:
         assert sent == [target]
     else:
         assert sent == ([target] if case == "bot" else []) + [WORKSPACE_NOTICE_SESSION_ID]
+
+
+@pytest.mark.parametrize("language, reason, headline", [
+    ("en", "Avibe was too busy just now, so this stopped.", 'A run in session "Title sesB" failed. Open the session for details.'),
+    ("zh", "Avibe 刚才太忙，这一步停下了。", "会话「Title sesB」中的运行失败，请打开该会话查看详情。"),
+])
+@pytest.mark.parametrize("returned", [True, False])
+async def test_letter_fails_before_delivery_or_turn(harness, returned, language, reason, headline, _no_background_web_push):
+    """HFR-516: the scheduler failed before even the pre-write failure stamp existed."""
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+    from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
+
+    h = harness
+    controller, _, _ = _live_turn_dispatcher()
+    h.service.controller.emit_agent_message = controller.emit_agent_message
+    h.service.controller.config.language = language
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    error = "(sqlite3.OperationalError) database is locked\n[SQL: BEGIN IMMEDIATE]\n(Background: https://sqlalche.me/test)"
+    h.requests.complete(h.requests.claim(run.id), ok=False, error=error)
+    store = h.requests.sqlite_backend
+    before = h.requests.get_run(run.id)
+    assert not before.get("delivery_id") and not before["metadata"].get("turn_id")
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == 'sesA').values(
+            visibility='background', status='active' if returned else 'archived'))
+    await h.service._drain_failure_notices()
+    assert store.owed_failure_notice(run.id)["defer_reason"] == "callback_pending"
+    assert not controller.im_client.sent and not _no_background_web_push
+    await h.service._drain_callbacks()
+    if returned:
+        [callback] = h.requests.list_pending()
+        assert callback.session_id == 'sesA' and error in callback.prompt
+        h.requests.complete(h.requests.claim(callback.id), ok=True)
+    else:
+        assert h.requests.get_run(run.id)['callback_status'] == 'failed'
+    store.update_owed_failure_notice(run.id, next_attempt_at=None)
+    for _ in range(2):
+        await h.service._drain_failure_notices()
+    assert h.requests.get_run(run.id)['error'] == error
+    if returned:
+        assert store.owed_failure_notice(run.id)['state'] == 'skipped'
+        assert not controller.im_client.sent and not _no_background_web_push and not _persisted_messages()
+    else:
+        [row] = _persisted_messages()
+        assert row['session_id'] == WORKSPACE_NOTICE_SESSION_ID
+        assert row['content_text'] == headline + '\n' + reason
+        metadata = json.loads(row['metadata_json'])
+        assert metadata['local_error_detail'] == reason and metadata['error_kind'] == 'database_busy'
 
 
 @pytest.mark.parametrize("sender", ["sesA", "ses_main"], ids=["agent", "bot"])
@@ -520,8 +570,8 @@ async def test_prewrite_return_or_one_notice(harness, case, sender, _no_backgrou
     from core.backend_failure import emit_backend_failure
     from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
     from modules.im import MessageContext
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
     from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
-    from vibe import cli
 
     h = harness
     controller, _, _ = _live_turn_dispatcher()
@@ -568,10 +618,11 @@ async def test_prewrite_return_or_one_notice(harness, case, sender, _no_backgrou
         assert not controller.im_client.sent and not _no_background_web_push
         assert owed["state"] == ("pending" if case == "pending" else "skipped")
     else:
-        assert [channel for channel, _, _ in controller.im_client.sent] == ["sesB"]
+        assert [channel for channel, _, _ in controller.im_client.sent] == [WORKSPACE_NOTICE_SESSION_ID]
         assert owed["state"] == "sent"
         [row] = [m for m in _persisted_messages() if m["author"] == "agent"]
-        assert row["session_id"] == "sesB" and "backend unavailable" in row["content_text"]
+        assert row["session_id"] == WORKSPACE_NOTICE_SESSION_ID and 'Title sesB' in row["content_text"]
+        assert 'service log' in row['content_text'] and 'backend unavailable' not in row['content_text']
     assert owed["dispatcher_owned_start_failure"] is True
 
 

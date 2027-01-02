@@ -3673,8 +3673,7 @@ class VibeyAgent(BaseAgent):
     ) -> None:
         """A failed Turn's notice; a Model Hub ``refusal`` copy takes precedence, as at preflight.
 
-        A failure the served ``source`` produced (``AgentError.origin``) replaces that served attempt, as for the
-        other backends; any other (a context that cannot fit, a Stop, a local error) leaves Model Hub's record as it is.
+        Report source failures through the router. A local fault ends the Turn without charging the source.
         """
         if source:
             await self.record_model_hub_native_failure(
@@ -3687,9 +3686,24 @@ class VibeyAgent(BaseAgent):
         if lost:
             output = replace(output, metadata={**output.metadata, "connection_lost": True})
         context = request.context
-        user_copy = refusal or await self._failure_copy(
-            context, kind, reason, overflow_relieved=overflow_relieved
-        )
+        local = not source and not refusal and error_key(kind, reason=reason) == 'vibeyAgent.error.internal'
+        if local:
+            from core.local_failure import local_failure
+
+            failure = local_failure(diagnostic, self._language(), backend=display_name_for_backend(BACKEND))
+            user_copy = failure.detail
+            output = replace(output, metadata={**output.metadata, 'error_kind': failure.kind,
+                                                'local_error_detail': user_copy})
+            gateway = getattr(getattr(self.controller, 'model_hub_runtime', None), 'turn_gateway', None)
+            if gateway is not None:
+                gateway.correlation.fail_hub_attempt(
+                    (context.platform_specific or {}).get('turn_token'), error_kind=failure.kind,
+                    local_error_detail=user_copy,
+                )
+        else:
+            user_copy = refusal or await self._failure_copy(
+                context, kind, reason, overflow_relieved=overflow_relieved
+            )
         if kind == "TranscriptError":
             from modules.agents.model_hub import said_in_a_topic
 
@@ -3716,7 +3730,7 @@ class VibeyAgent(BaseAgent):
             # Keep the diagnostic of an explained stop and of a resume in the log, not in a Run's text.
             sender_text(kind, user_copy, self._language()) if kind in {*_EXPLAINED_STOPS, "UnsupportedResume"}
             else (diagnostic or (kind or "error")),
-            display_text=f"❌ {user_copy}",
+            display_text=user_copy if local else f"❌ {user_copy}",
             request=request,
             output=output,
             cause=cause,
