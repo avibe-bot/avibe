@@ -20,8 +20,11 @@ day reducer could pick a different phone for each day of one person's series.
   The App clears a non-owner's data at `POST /api/devices/self/health-clear` alone:
   a version that still deletes everybody's days refuses it (403).
 * Keep disconnect distinct from clear. Record a durable personal decision before
-  private cleanup, scoped to the selected store. Recovery cannot consume a new
-  enrollment. Only full-store reset, unbind and transfer operate on everybody.
+  private cleanup, scoped to the selected store. Follow a person's proven series
+  through a rebind by the same owner. A damaged receipt cannot authorize a
+  member's erase or veto another clear. Keep owed cancellation callbacks for
+  the queue collector. Recovery cannot consume a new enrollment. Only
+  full-store reset, unbind and transfer operate on everybody.
 * Rollback: verify the released reader sees the owner's connection and days but
   no member days after partitioning. An older writer still has its old whole-store
   stop and clear semantics. No schema epoch change.

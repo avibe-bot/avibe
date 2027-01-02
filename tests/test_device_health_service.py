@@ -1019,16 +1019,15 @@ def test_disposition_belongs_to_the_queue_collector(phones,action):
         callback = queue.lookup(w.private,p.epoch,independent)['callback_run']
     (devices.erase_health if action == 'erase' else devices.disconnect_health)(ctx)
     with store.transaction() as private:
+        owed = queue.lookup(private,p.epoch,independent)
+        assert (owed['state'],owed['reason'],owed['continuation'],owed['callback_run'],owed['collect_at']) == (
+            'canceled','withdrawn','pending',callback,None)
         if action == 'erase':
             assert queue.find_request(private,no_callback) is None
-            assert queue.find_request(private,independent) is None
-            assert queue.lookup(private,p.epoch,schedule_id)['state'] == regular['state']
-            return
-        disposed = queue.lookup(private,p.epoch,no_callback)
-        owed = queue.lookup(private,p.epoch,independent)
-        assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
-        assert disposed['collect_at'] is not None
-        assert (owed['state'],owed['continuation'],owed['callback_run'],owed['collect_at']) == ('canceled','pending',callback,None)
+        else:
+            disposed = queue.lookup(private,p.epoch,no_callback)
+            assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
+            assert disposed['collect_at'] is not None
         queue.collect(private,time.time()+8*86400)
         assert queue.find_request(private,no_callback) is None
         assert queue.lookup(private,p.epoch,independent)['callback_run'] == callback

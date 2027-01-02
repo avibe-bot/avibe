@@ -98,6 +98,29 @@ def test_same_person_keeps_every_day_under_new_name_key_and_instance(home, road)
     assert days(home.store) == home.before
 
 
+def test_member_can_clear_retained_days_after_the_same_owner_binds_again(home):
+    # Preservation alone cannot tell whether the member can still erase the
+    # previous instance's days. Check the actual rows, not a current read.
+    import json
+    from core.handlers import devices
+    from storage.device_cutover import open_paired_source
+    from storage import device_health_personal as personal, device_health_retirement as retire
+    home.subject = 'owner'
+    with home.store.transaction(read_only=True) as db:
+        grants = [json.loads(r[0]) for r in db.execute('SELECT identity FROM channel_health_proposals')]
+        member, = [g for g in grants if g['account'] == 'member']
+    rebind(home)
+    tick()
+    with devices._live_transaction() as (reg, owner, _, _):
+        assert owner.subject == member['owner'] and owner.instance != member['instance']
+        order = personal.order(reg, owner, 'member', retire.paired(reg, open_paired_source), caller='devices')
+    personal.finish(order, open_source=open_paired_source)
+    assert days(home.store) == [r for r in home.before if r[0] != member['mobile']]
+    with home.store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices WHERE id=?', (member['mobile'],)).fetchone()
+        assert not db.execute('SELECT 1 FROM channel_health_proposals WHERE id=?', (member['id'],)).fetchone()
+
+
 def test_enrollment_with_no_days_is_still_a_pool(home):
     with home.store.transaction() as db:
         db.execute('DELETE FROM health_days')

@@ -9,13 +9,16 @@ import json
 import math
 import re
 import secrets
+import sqlite3
 import time
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.v2_config import V2Config
 from core.mobile_health_contract import MobileError
 from storage import device_health_source as sources, device_health_retirement as retire
 from storage import device_health_personal as personal
-from storage.device_cutover import open_paired_source
+from storage.device_cutover import CutoverNotReady, open_paired_source
 from vibe.connection_settings import suspend_elapsed
 
 
@@ -52,8 +55,8 @@ def track(reg, grant, *, publishing=False):
             (k, sources.person_key(sources.CLEAR_PERSON, owner, grant.account))).first():
         return
     # A new consent is not the incarnation that a previous question covered.
-    sources._set_meta(reg, k, dict(sub=grant.account, asked=None, ticket=None, revision=None,
-                                   closed=False, first_none=None), time.time())
+    sources._set_meta(reg, k, dict(sub=grant.account, asked=None, ticket=None, asked_revision=None, revision=None,
+                                   pairing=grant.pairing, closed=False, first_none=None), time.time())
 
 
 def _revision(n):
@@ -71,9 +74,11 @@ def _decode(owner, k, raw):
         if (isinstance(sub, str) and sub and sub != owner.subject and k == key(owner, sub)
                 and type(row['closed']) is bool and _stamp(row['asked']) and _stamp(row['first_none'])
                 and (row['first_none'] is None or row['closed'])
+                and isinstance(row['pairing'], str) and row['pairing']
                 and (row['revision'] is None or _revision(row['revision']))
+                and (row['asked_revision'] is None or _revision(row['asked_revision']))
                 and (row['ticket'] is None or sources.registry.usable_epoch(row['ticket'])
-                     and row['asked'] is not None and row['revision'] is not None)):
+                     and row['asked'] is not None)):
             return row
     except (TypeError, KeyError, ValueError, RecursionError):
         pass
@@ -90,8 +95,16 @@ def _state(reg, owner, account):
 def closed(reg, owner, account):
     if account is None or account == owner.subject:
         return False
-    row = _state(reg, owner, account)
+    try:
+        row = _state(reg, owner, account)
+    except MobileError:
+        return True  # withhold this person's Health, not their schedule or other people's sources
     return bool(row and row['closed'])
+
+
+def link_closed(reg, link):
+    owner = retire.observed_owner(reg, (link['instance_id'], link['binding'], link['pairing_epoch']))
+    return bool(owner and closed(reg, owner, link['subject']))
 
 
 def _current(reg, config):
@@ -131,15 +144,20 @@ def reserve(revision=None):
             # not poison the entire batch. Its days are never erased here.
             if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', row['sub']):
                 continue
+            if row['pairing'] != owner.pairing_epoch:
+                # Never carry a departure clock or revision through a new binding.
+                row.update(pairing=owner.pairing_epoch, asked=None, asked_revision=None, revision=None, first_none=None)
             last = row['asked']
-            if (last is None or not 0 <= now - last < INTERVAL or
-                    revision is not None and (row['revision'] is None or revision > row['revision'])):
+            # Remember a failed ask for throttling only. Its hint is not the
+            # last proved revision and cannot veto a later periodic answer.
+            seen = max(row['asked_revision'] or 0, row['revision'] or 0)
+            if (last is None or not 0 <= now - last < INTERVAL or revision is not None and revision > seen):
                 due.append((last or 0, k, row))
         if not due:
             return None
         rows, token = sorted(due)[:20], secrets.token_hex(16)
         for _, k, row in rows:
-            row.update(asked=now, ticket=token, revision=max(row['revision'] or 0, revision or 0))
+            row.update(asked=now, ticket=token, asked_revision=revision)
             sources._set_meta(reg, k, row, now)
         return Batch(owner.instance, owner.binding, owner.pairing_epoch, tuple(r['sub'] for _, _, r in rows),
                      owner.subject, token, suspend_elapsed())
@@ -162,9 +180,7 @@ def apply(batch, response):
     from vibe import remote_access
     results, erase = dict.fromkeys(batch.subs, 'ignored'), {}
     members = _answers(batch, response)
-    if not members:
-        return results
-    revision = response['authorization_revision']
+    revision = response['authorization_revision'] if members else None
     with retire.writer() as reg:
         config = V2Config.load()
         owner = _current(reg, config)
@@ -172,26 +188,27 @@ def apply(batch, response):
                 (batch.instance, batch.binding, batch.pairing_epoch, batch._owner)):
             return results
         floor = remote_access._load_authorization_revision_snapshot(config)
-        if (floor and revision < floor[0]) or not 0 <= suspend_elapsed() - batch._started < 180:
+        if not 0 <= suspend_elapsed() - batch._started < 180:
             return results
         now = time.time()
         # An unexpected owner is a question for owner reconciliation, not
         # authority to consume a sibling's days under the old observation.
-        contrary = any(m['access'] == 'owner' for m in members)
-        for answer in members:
-            sub, role = answer['sub'], answer['access']
+        contrary = members and any(m['access'] == 'owner' for m in members)
+        for i, sub in enumerate(batch.subs):
             try:
                 row = _state(reg, owner, sub)
             except MobileError:
                 continue
-            if not row or row['ticket'] != batch._ticket or revision < row['revision']:
+            if not row or row['ticket'] != batch._ticket or row['pairing'] != owner.pairing_epoch:
                 continue
-            row.update(ticket=None, revision=revision)
+            row['ticket'] = None
+            lower = max(row['asked_revision'] or 0, row['revision'] or 0, floor[0] if floor else 0)
+            role = members[i]['access'] if members and revision >= lower else 'unknown'
             if role == 'owner':
                 row['first_none'] = None
                 results[sub] = 'reconcile_owner'
             elif role != 'unknown' and not contrary:
-                row['closed'] = role != 'member'
+                row.update(revision=revision, closed=role != 'member')
                 results[sub] = 'closed' if row['closed'] else 'open'
                 if role != 'none':
                     row['first_none'] = None
@@ -200,11 +217,20 @@ def apply(batch, response):
                 elif min(row['asked'], now) - row['first_none'] >= RETENTION:
                     # Fence under this same observation. Recovery consumes the
                     # ordinary personal order, never a timer or another lookup.
-                    erase[sub] = personal.order(reg, owner, sub, retire.paired(reg, open_paired_source),
-                                                caller='member-access')
-                    continue
+                    try:
+                        with reg.begin_nested():
+                            intent = personal.order(reg, owner, sub, retire.paired(reg, open_paired_source),
+                                                    caller='member-access')
+                    except (MobileError, CutoverNotReady, OSError, sqlite3.Error, SQLAlchemyError):
+                        intent = None  # keep the closure; a new proof must authorize a later attempt
+                    if intent is not None:
+                        erase[sub] = intent
+                        continue
             sources._set_meta(reg, key(owner, sub), row, now)
     for sub, intent in erase.items():
-        personal.finish(intent, open_source=open_paired_source)
+        try:
+            personal.finish(intent, open_source=open_paired_source)
+        except (MobileError, CutoverNotReady, OSError, sqlite3.Error, SQLAlchemyError):
+            continue  # committed fence and ordinary recovery own the remaining work
         results[sub] = 'deleted'
     return results

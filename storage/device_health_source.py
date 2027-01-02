@@ -41,6 +41,10 @@ CLEAR_PERSON = 'device.health.clear-person.v1:'
 def person_key(prefix, owner, account):
     if account is None or account == owner.subject:
         return WITHDRAW_ROOT if prefix == WITHDRAW_PERSON else prefix + 'owner'
+    # A clear follows the person's retained series through a same-owner
+    # rebind. A stop, in contrast, is about a particular instance's link.
+    if prefix == CLEAR_PERSON:
+        return prefix + fingerprint(owner.subject, account)
     return prefix + fingerprint(owner.instance, owner.subject, account)
 
 
