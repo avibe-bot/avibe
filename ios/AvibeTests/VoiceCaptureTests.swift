@@ -3088,6 +3088,8 @@ final class VoiceCaptureTests: XCTestCase {
         _ = controller.cancelForAccountTransition()
         XCTAssertEqual(world.deliverHolds, 0)
         XCTAssertEqual(world.deliverHoldReleases, 1)
+        for _ in 0..<400 where world.activities.first?.ended == nil { await Task.yield() }
+        XCTAssertNotNil(world.activities.first?.ended)
 
         // Start a second capture whose delivery acquires a new hold while the first is still unwinding.
         let secondStarted = await controller.toggle()
