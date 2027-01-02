@@ -129,7 +129,11 @@ export function AiServicesQuestion({
             {/* The product has no mark of this service. */}
             <span className="w-6 shrink-0" />
             <span className="min-w-0 flex-1">{t('阿里云百炼', 'Alibaba Cloud Model Studio')}</span>
-            <span className={what}>{t('听写、念出来', 'speech to text, read aloud')}</span>
+            {/* The two uses stay whole each when the word takes two lines. */}
+            <span className={what}>
+              <span className="inline-block whitespace-pre">{t('听写、', 'speech to text, ')}</span>
+              <span className="inline-block">{t('念出来', 'read aloud')}</span>
+            </span>
           </li>
         )}
       </ul>
