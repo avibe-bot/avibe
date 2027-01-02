@@ -19,6 +19,7 @@ import psutil
 import pytest
 import yaml
 
+from tests.e2e.drivers import mock_llm_upstream as mock_driver
 from tests.e2e.drivers.mock_llm_upstream import (
     MockLLMUpstream,
     OPENCODE_V4_S3_PASSTHROUGH_FIXTURES,
@@ -763,6 +764,27 @@ def test_mock_upstream_inventory_and_buffered_protocol_shapes(
     assert payload[case["response_key"]] == case["response_value"]
     assert payload["model"] == "relay/model"
     assert payload["usage"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "stream"])
+@pytest.mark.parametrize("protocol", PROTOCOL_CASES)
+def test_mock_upstream_reports_the_tokens_of_a_large_request(protocol: str, stream: bool) -> None:
+    """Mock contract: a large request answered with a handful of tokens would read as one nobody has read."""
+
+    def reported(body: dict[str, Any]) -> tuple[int, int | None]:
+        raw = (
+            b"".join(mock_driver._stream_frames(protocol, body)) if stream
+            else json.dumps(mock_driver._buffered_response(protocol, body), separators=(",", ":")).encode()
+        ).decode()
+        read = re.findall(r'"(?:input_tokens|prompt_tokens)":(\d+)', raw)
+        total = re.findall(r'"total_tokens":(\d+)', raw)
+        return int(read[-1]), int(total[-1]) if total else None
+
+    total = None if protocol == "anthropic" else 17
+    assert reported({"model": "m", "messages": "hello"}) == (12, total)
+    read, whole = reported({"model": "m", "messages": "word " * 8_000})
+    assert 9_000 < read < 11_000
+    assert whole == (None if protocol == "anthropic" else read + 5)
 
 
 @pytest.mark.parametrize("protocol", PROTOCOL_CASES)
