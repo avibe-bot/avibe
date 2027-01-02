@@ -152,6 +152,16 @@ import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
+import {
+  ensureConfirmedHomeIdentity,
+  getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
+  isOriginMismatchRejection,
+  isRemoteHostContext,
+  originHeadersFor,
+  quarantineRefusedWork,
+} from '../../lib/homeIdentity';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
 import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
@@ -4062,12 +4072,22 @@ export const ChatPage: React.FC = () => {
         // content and metadata only), so gating the send would trade the gap for
         // the very latency this optimistic path removes — a slow PATCH would make
         // Enter feel dead. Atomic admission belongs to the server.
+        if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
+          await ensureConfirmedHomeIdentity();
+        }
+        const sendOrigin = getConfirmedHomeIdentity();
         const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...originHeadersFor(sendOrigin),
+          },
           body: JSON.stringify(requestBody),
         });
         const body = await response.json().catch(() => null);
+        if (isOriginMismatchRejection(response.status, body?.code ?? body?.error)) {
+          quarantineRefusedWork(`msg:${sendOrigin ? `${sendOrigin.homeMark}:${sendOrigin.principal}` : 'unmarked'}:${sessionId}:${clientId}`);
+        }
         if (isSessionArchivedConflict(response.status, body)) {
           noteCertainSendRefusal(clientId);
           cancelPendingDraftSave(sessionId);
@@ -5905,9 +5925,16 @@ export const ChatPage: React.FC = () => {
         });
       }
       try {
+        if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
+          await ensureConfirmedHomeIdentity();
+        }
+        const sendOrigin = getConfirmedHomeIdentity();
         const response = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/messages`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...originHeadersFor(sendOrigin),
+          },
           body: JSON.stringify({
             text,
             ...(content ? { content } : {}),
@@ -5915,6 +5942,9 @@ export const ChatPage: React.FC = () => {
           }),
         });
         const body = await response.json().catch(() => null);
+        if (isOriginMismatchRejection(response.status, body?.code ?? body?.error)) {
+          quarantineRefusedWork(`msg:${sendOrigin ? `${sendOrigin.homeMark}:${sendOrigin.principal}` : 'unmarked'}:${targetId}:${clientId}`);
+        }
         if (!sameReader()) return false;
         if (response.ok) {
           if (keepUntilAnswered) settleSend(targetId, clientId);

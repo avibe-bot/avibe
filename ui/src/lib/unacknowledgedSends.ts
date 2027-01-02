@@ -9,6 +9,7 @@ import {
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
+  subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
@@ -341,6 +342,20 @@ const keepOnly = (rawOwner: string | null) => {
   }
   forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, (record) => record.principal === rawOwner);
 };
+subscribeLocalSnapshotForget((departingOwner) => {
+  const parsed = parseOwnerKey(departingOwner);
+  if (parsed && parsed.homeMark !== LOCAL_HOME_MARK) {
+    // Explicit sign-out / revocation: clear ONLY this departing reader's v2 sends
+    // (preserving every other home's v2 records intact).
+    forgetWhere(
+      UNACKNOWLEDGED_SEND_MARKED_PREFIX,
+      (record) => !(record.homeMark === parsed.homeMark && record.principal === parsed.principal),
+    );
+  }
+  if (unmarkedWorkDisposition() === 'legacy-passthrough' || !isRemoteHostContext()) {
+    forgetWhere(UNACKNOWLEDGED_SEND_PREFIX, () => false);
+  }
+});
 subscribeLocalSnapshotPrincipal((next) => {
   if (next) keepOnly(next);
 });

@@ -49,6 +49,7 @@ async function freshDocument(homeMark: string | null) {
     apiFetchMod,
     avibeFetchMod,
     voiceConsent,
+    pendingTopic,
   ] = await Promise.all([
     import('./homeIdentity'),
     import('./bootSession'),
@@ -60,6 +61,7 @@ async function freshDocument(homeMark: string | null) {
     import('./apiFetch'),
     import('./avibeFetch'),
     import('./voiceConsent'),
+    import('./pendingTopicCreate'),
   ]);
   return {
     homeIdentity,
@@ -72,6 +74,7 @@ async function freshDocument(homeMark: string | null) {
     apiFetchMod,
     avibeFetchMod,
     voiceConsent,
+    pendingTopic,
   };
 }
 
@@ -458,5 +461,66 @@ describe('H3 home + person identity contract', () => {
     expect(docA.homeIdentity.getConfirmedHomeIdentity()).toBeNull();
     expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_B, principal: 'remote:alice' })).toBe(false);
     expect(docA.homeIdentity.canSendWorkForOrigin({ homeMark: HOME_A, principal: 'remote:alice' })).toBe(false);
+  });
+
+  it('clears the departing reader marked v2 unacknowledged sends on sign-out while preserving other homes', async () => {
+    const docB = await freshDocument(HOME_B);
+    docB.homeIdentity.recordLiveAuthSession(remoteSession(HOME_B, 'bob'));
+    docB.localSnapshots.setLocalSnapshotPrincipal(
+      docB.homeIdentity.ownerKeyOf({ homeMark: HOME_B, principal: 'remote:bob' }),
+    );
+    docB.unacked.rememberSend({ sessionId: 'ses_main', clientId: 'cid-b', text: 'bob on B', attachments: [] });
+
+    const docA = await freshDocument(HOME_A);
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    docA.unacked.rememberSend({ sessionId: 'ses_main', clientId: 'cid-a', text: 'alice on A', attachments: [] });
+
+    await docA.localSnapshots.forgetLocalSnapshots();
+
+    const encA = encodeURIComponent(HOME_A);
+    const encB = encodeURIComponent(HOME_B);
+    expect(Object.keys(window.localStorage).some((k) => k.startsWith(docA.unacked.UNACKNOWLEDGED_SEND_MARKED_PREFIX) && k.includes(encA))).toBe(false);
+    expect(Object.keys(window.localStorage).some((k) => k.startsWith(docA.unacked.UNACKNOWLEDGED_SEND_MARKED_PREFIX) && k.includes(encB))).toBe(true);
+  });
+
+  it('awaits live revalidation before failing pending topic creation on a resuming remote tab', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    let resolveReval!: (id: { homeMark: string; principal: string } | null) => void;
+    docA.homeIdentity.registerLiveSessionRevalidator(
+      () => new Promise((resolve) => { resolveReval = resolve; }),
+    );
+    const createdSession = {
+      id: 'ses_new_1',
+      scope_id: null,
+      project_id: null,
+      title: 'New',
+      agent_name: 'main',
+      agent_backend: 'vibey',
+      status: 'active',
+    };
+    const createSession = vi.fn().mockResolvedValue(createdSession);
+    const entry = docA.pendingTopic.startPendingTopicCreate({
+      api: { createSession, discardEmptySession: vi.fn() },
+      partner: 'main',
+      projectId: null,
+    });
+    expect(entry.status).toBe('creating');
+    expect(createSession).not.toHaveBeenCalled();
+
+    // Live /api/session confirms Home A + alice -> pending creation proceeds with clean 2-arg call!
+    const confirmed = docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'alice'));
+    resolveReval(confirmed);
+    const settled = await entry.promise;
+    expect(settled?.id).toBe('ses_new_1');
+    expect(createSession).toHaveBeenCalledWith(
+      { partner: 'main', project_id: null, reuse_empty: true },
+      { quiet: true },
+    );
   });
 });

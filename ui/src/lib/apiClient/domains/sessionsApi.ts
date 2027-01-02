@@ -129,18 +129,13 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     createSession: async (
       payload: WorkbenchSessionCreate,
-      options?: { quiet?: boolean; origin?: HomeIdentity | null; pendingId?: string },
+      options?: { quiet?: boolean; origin?: HomeIdentity | null },
     ): Promise<WorkbenchSession> => {
       if (!isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched()) {
         await ensureConfirmedHomeIdentity();
       }
       const origin = options?.origin !== undefined ? options.origin : getConfirmedHomeIdentity();
-      // Scope any permanent creation quarantine to the individual pending item,
-      // never a shared identity-wide key that would block future new chats.
-      const qKey = options?.pendingId
-        ? `create-session:${origin ? `${origin.homeMark}:${origin.principal}` : 'unmarked'}:${options.pendingId}`
-        : undefined;
-      if (!canSendWorkForOrigin(origin, qKey)) {
+      if (!canSendWorkForOrigin(origin)) {
         throw new ApiError('Session identity not confirmed', 409, 'origin_revalidation_paused');
       }
       if (payload.reuse_empty) {
@@ -156,17 +151,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
         }
       }
-      try {
-        return await postJson('/api/sessions', payload, {
-          quiet: options?.quiet,
-          headers: originHeadersFor(origin),
-        });
-      } catch (error) {
-        if (error instanceof ApiError && isOriginMismatchRejection(error.status, error.code) && qKey) {
-          quarantineRefusedWork(qKey);
-        }
-        throw error;
-      }
+      return postJson('/api/sessions', payload, {
+        quiet: options?.quiet,
+        headers: originHeadersFor(origin),
+      });
     },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),

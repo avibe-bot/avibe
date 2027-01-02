@@ -18,10 +18,15 @@ import { ApiError } from '@/lib/apiClient/transport';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
 import {
   canSendWorkForOrigin,
+  ensureConfirmedHomeIdentity,
   getConfirmedHomeIdentity,
+  isDocumentHomeMismatched,
+  isLiveSessionConfirmed,
+  isOriginMismatchRejection,
   isRemoteHostContext,
   LOCAL_HOME_MARK,
   parseOwnerKey,
+  quarantineRefusedWork,
   unmarkedWorkDisposition,
   type HomeIdentity,
 } from '@/lib/homeIdentity';
@@ -600,21 +605,31 @@ function runCreate(
   api: PendingCreateApi,
   fallbackError: string,
 ): Promise<WorkbenchSession | null> {
-  if (!canSendWorkForOrigin(entry.origin)) {
-    entry.status = 'failed';
-    entry.error = fallbackError;
-    entry.promise = Promise.resolve(null);
-    notify();
-    return entry.promise;
-  }
   const payload = buildPayload(entry.partner, entry.projectId);
-  const promise = api
-    .createSession(
-      payload,
-      { quiet: true, pendingId: entry.id, ...(entry.origin ? { origin: entry.origin } : {}) } as { quiet?: boolean },
-    )
+  const startCreate = (): Promise<WorkbenchSession> => {
+    const qKey = `pending-topic:${entry.origin ? `${entry.origin.homeMark}:${entry.origin.principal}` : 'unmarked'}:${entry.id}`;
+    if (!canSendWorkForOrigin(entry.origin, qKey)) {
+      return Promise.reject(new ApiError('Session identity not confirmed', 409, 'origin_revalidation_paused'));
+    }
+    return api.createSession(payload, { quiet: true }).catch((err: unknown) => {
+      if (err instanceof ApiError && isOriginMismatchRejection(err.status, err.code)) {
+        quarantineRefusedWork(qKey);
+      }
+      throw err;
+    });
+  };
+  const needsRevalidation =
+    !isLiveSessionConfirmed() && isRemoteHostContext() && !isDocumentHomeMismatched();
+  const createCall: Promise<WorkbenchSession | null> = needsRevalidation
+    ? ensureConfirmedHomeIdentity().then((confirmed) => {
+        if (entry.epoch !== readerEpoch || entry.discarded) return null;
+        if (!entry.origin && confirmed) entry.origin = confirmed;
+        return startCreate();
+      })
+    : startCreate();
+  const promise = createCall
     .then((session) => {
-      if (entry.epoch !== readerEpoch) {
+      if (!session || entry.epoch !== readerEpoch) {
         return null;
       }
       if (entry.discarded) {
@@ -675,7 +690,7 @@ export function startPendingTopicCreate({
   const entry: PendingTopicEntry = {
     id,
     epoch: readerEpoch,
-    origin: getConfirmedHomeIdentity(),
+    origin: getConfirmedHomeIdentity() ?? parseOwnerKey(getLocalSnapshotPrincipal()),
     partner,
     projectId,
     initialDraft: seededDraft,
