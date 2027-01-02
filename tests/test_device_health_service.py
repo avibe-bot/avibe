@@ -473,7 +473,7 @@ def signed_phones(install):
         with get_cached_sqlite_engine().connect() as reg:
             row = reg.execute(select(links.sessions).where(links.sessions.c.session_id == sid)).mappings().one()
         authority = AuthorizationContext(is_remote=True, subject='owner', instance_id=install.remote_access.vibe_cloud.instance_id,
-                                         instance_role='owner', instance_kind='personal')
+                                         instance_role='owner', instance_kind='personal', instance_access_source='owner')
         p = Phone((row['binding'], 'owner', True, sid), row['device_id'], authority, paired=True)
         import base64, hashlib, secrets
         p.token = secrets.token_urlsafe(32)
@@ -1056,6 +1056,60 @@ def test_recovery_retries_one_erase_and_preserves_audits(phones, monkeypatch, cu
             assert retire.pending(reg) is None
     finally:
         runtime.release_service_instance_lock()
+
+
+def _asks(person, role='member'):
+    """A partner's command for somebody who came in from afar, as the host records him."""
+    from dataclasses import replace
+    return schedule.Invocation(None, replace(person.ctx, instance_role=role, instance_access_source='email'),
+                               open_source=invocation().open_source)
+
+
+@pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
+def test_only_the_owner_connects_stops_and_clears_health(phones, role):
+    """One Avibe holds one person's Health: nobody else ends the owner's connection, joins his days or clears them."""
+    from dataclasses import replace
+
+    store, add = phones
+    his = add('owner','his-phone').enroll()
+    grant = connect(his,invocation(),['steps'])
+    other = add('member','other-phone').enroll()
+    asked = _asks(other, role)  # 'owner': an administrator put there is not the person the Avibe belongs to
+    open_before = other.claim(other.enqueue())  # a request from before this rule
+    before = values(store)
+    for refused_code, command in [
+            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{},device=other.device)),
+            ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{})),
+            ('health_connect_owner_only', lambda: devices.issue_health_approval(
+                asked.authority, other.viewer, {'id':open_before['id'],'metrics':['steps'],'display_id':open_before['display_id']},
+                open_source=asked.open_source)),
+            ('health_stop_owner_only', lambda: devices.disconnect_health(asked)),
+            ('health_stop_owner_only', lambda: devices.disconnect_health(asked,device=his.device)),
+            ('health_clear_owner_only', lambda: devices.erase_health(asked))]:
+        with pytest.raises(MobileError) as refused:
+            command()
+        assert (refused.value.code,refused.value.status,refused.value.details) == (refused_code,403,None)
+    assert values(store) == before and before
+    assert his.upload(grant,2,['steps'])['accepted_seq'] == 2  # still the connected phone
+    signed_owner = schedule.Invocation(None, replace(his.ctx, instance_access_source='owner'), open_source=asked.open_source)
+    assert devices.disconnect_health(signed_owner) == {'disconnected':True}
+    assert devices.erase_health(signed_owner) == {'purged':True} and not values(store)
+
+
+def test_whose_phone_is_connected_may_stop_his_own(phones):
+    """Somebody connected before the rule can still take his phone back; the days stay until the owner clears them."""
+    store, add = phones
+    his, third = add('member','his-phone').enroll(), add('owner','not-connected').enroll()
+    _, _, grant = his.setup(['steps'])
+    his.upload(grant,1,['steps'])
+    before = values(store)
+    with pytest.raises(MobileError,match='health_stop_owner_only'):
+        from dataclasses import replace
+        devices.disconnect_health(_asks(replace(third, ctx=replace(third.ctx, subject='somebody-else'))))
+    assert devices.disconnect_health(_asks(his)) == {'disconnected':True}
+    with pytest.raises(MobileError):
+        his.upload(grant,2,['steps'])
+    assert values(store) == before and before
 
 
 def test_erase_old_worker_cannot_clear_reconnected_history(phones):

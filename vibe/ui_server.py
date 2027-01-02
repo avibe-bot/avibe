@@ -11757,7 +11757,7 @@ async def device_list():
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
         if not reset_in_progress() and context:
-            if storage_state.state == 'ready':
+            if storage_state.state == 'ready' and context.owns_instance:
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
                   and context.has_role('member')):
@@ -11826,7 +11826,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
     async def handler():
         import sqlite3
         from sqlalchemy.exc import SQLAlchemyError
-        from core.mobile_health_authority import admitted_health_command
+        from core.mobile_health_authority import admitted_health_command, require_health_owner
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
         from storage.device_cutover_admission import CutoverNotReady
@@ -11847,6 +11847,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                         raise MobileError('private_storage_unavailable', 503)
                     return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
+                    require_health_owner(context, 'clear')
                     if sampled.state != 'ready':
                         raise MobileError('private_storage_unavailable', 503)
                     if reg is None:
@@ -11858,6 +11859,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
+                require_health_owner(context, 'clear')
                 path = existing_mobile_store_path()
                 if path is None:
                     return {'ok': True, 'purged': True}

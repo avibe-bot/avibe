@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 from core import device_channel_contract as wire
 from core.handlers import devices, device_health_service as health, device_schedule as schedule, device_health_transaction as tx
+from core.mobile_health_authority import require_health_owner
 from core.mobile_health_contract import MobileError, object_fields, text
 from storage import device_request_store as queue
 from storage.resource_access_service import metadata_with_resource_user_context
@@ -16,6 +17,8 @@ def create_command(receipt, ctx, operation, args, device, until):
         object_fields(args, set(), set() if connect else {'metrics'})
         if not connect and device is not None:
             raise MobileError('invalid_payload')
+        if connect:
+            require_health_owner(ctx.authority, 'connect')
         health._preflight(ctx,connect=connect,device=device,expected=expected,open_source=ctx.open_source)
         # The incarnation must commit before the first accepted request. Do not
         # initialize the private file on a selector refusal or a refresh without a source.
