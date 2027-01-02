@@ -110,13 +110,18 @@ async def test_everybody_who_waits_is_woken_once_with_both_facts(h, how, line):
 async def test_a_wait_is_kept_only_for_what_is_there_and_the_refusal_names_what_is(h):
     hold(h, LEAD, {'rc36': 'signing', 'test machine': 'taken'})
     with h.engine.begin() as conn:
-        for after, why in (('sesA/rc35', 'sesA has only these in hand: sesA/rc36, sesA/test machine'), ('sesC/x', 'sesC has nothing in hand by name; write to it instead'),
-                           ('nobody/x', '"nobody/x" is neither a matter of another Session nor a message you sent the user'), ('sesB/x', '"sesB/x" is your own; it wakes nobody'),
-                           ('sesB/77', '"sesB/77" is your own; it wakes nobody'), (None, 'it does not say what it waits for')):
+        for after, why in (('sesA/rc35', 'sesA has only these in hand: sesA/rc36, sesA/test machine; write sesA alone to wait for its next message'), ('nobody/x', '"nobody/x" is no Session that is there, and no message you sent'), ('77', '"77" is no Session that is there, and no message you sent'),
+                           ('task 3de892194170', '"task 3de892194170" is no Session that is there, and no message you sent'), ('sesB/x', '"sesB/x" is your own; it wakes nobody'),
+                           ('sesB', '"sesB" is your own; it wakes nobody'), ('sesB/77', '"sesB/77" is your own; it wakes nobody'), (None, 'it does not say what it waits for')):
             with pytest.raises(matters.NotKept) as refused:
                 matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'go'}, NOW)
             assert str(refused.value) == why
         assert not matters.waits(conn, DESIGN)
+        # One that has nothing in hand is waited for whatever stands behind it: then it is its next letter.
+        for after, key in (('sesA/rc36', 'rc36'), ('sesA', ''), ('sesA/77', '77'), ('sesC/x', 'x'), ('sesC', ''), ('sesC/', ''), ('sesC/77', '77')):
+            matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'go'}, NOW)
+            (row,) = matters.waits(conn, DESIGN)
+            assert (row['address'], row['on_session'], row['on_key'], row['on_number']) == (after, after[:4], key, None)
 
 
 @pytest.mark.asyncio
@@ -197,6 +202,142 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
             turn(conn, LEAD, f'later_{n}', at=NOW + timedelta(minutes=n + 1))
     assert len(await told(h)) == (0 if asks else 1)  # Once for each matter.
     assert h.lane.scan(limit=8, occupied=frozenset(), cursor=None) == ([], False)  # And then it is not looked at again.
+
+
+def slip(h, sid, tid, at, **parts):
+    from core import closing_slip
+
+    with h.engine.begin() as conn:
+        turn(conn, sid, tid, at=at)
+        facts = closing_slip.joined([closing_slip.read(json.dumps(parts)).facts])
+        closing_slip.take(conn, sid, tid, facts, False, at)
+        return closing_slip.untold(conn, sid, None)
+
+
+@pytest.mark.asyncio
+async def test_ten_more_turns_after_somebody_first_waits_on_an_old_matter(h):
+    # The lead's Watch stands throughout. A second waiter and a repeated slip do not postpone the first.
+    start = NOW + timedelta(minutes=1)
+    slip(h, LEAD, 'first', NOW - timedelta(weeks=3), doing={'rc36': 'signing'})
+    with h.engine.begin() as conn:
+        for n in range(14):
+            turn(conn, LEAD, f'old{n}', at=NOW - timedelta(days=n + 1))
+    plan = {'cards': {'after': 'sesA/rc36', 'message': 'go'}}
+    slip(h, DESIGN, 'wait', start, next=plan)
+    assert not await told(h)
+    with h.engine.begin() as conn:
+        for n in range(9):
+            turn(conn, LEAD, f'new{n}', at=start + timedelta(minutes=n + 1))
+    slip(h, DESIGN, 'repeat', start + timedelta(minutes=9), next=plan)
+    slip(h, WRITER, 'join', start + timedelta(minutes=9), next=plan)
+    assert not await told(h)
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 'ten', at=start + timedelta(minutes=10))
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    assert not await told(h)
+
+
+@pytest.mark.asyncio
+async def test_a_question_covers_every_wait_then_standing_but_not_the_next_one(h, monkeypatch):
+    from core.handlers import matter_news
+    from storage.session_delegations import does_nothing
+
+    now = NOW + timedelta(days=1)
+    monkeypatch.setattr(matter_news, 'datetime', SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat))
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
+    now += timedelta(minutes=1)
+    hold(h, LEAD, {'rc36': 'uploaded'}, at=now)
+    wait(h, DESIGN, 'cards', 'sesA/rc36', at=now)  # A habit, not another wait.
+    now += timedelta(hours=1)
+    assert not await told(h)
+    wait(h, WRITER, 'words', 'sesA/rc36', at=now)
+    with h.engine.connect() as conn:
+        assert not does_nothing(conn, WRITER, NOW.isoformat())
+    now += timedelta(minutes=29)
+    assert not await told(h)
+    now += timedelta(minutes=1)
+    assert [sid for sid, _, _ in await told(h)] == [LEAD]
+    assert not await told(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('already_asked', [False, True])
+async def test_rewording_a_wait_neither_postpones_nor_rearms_its_question(h, monkeypatch, already_asked):
+    from core.handlers import matter_news
+
+    now = NOW
+    monkeypatch.setattr(matter_news, 'datetime', SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat))
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    if already_asked:
+        now += timedelta(minutes=30)
+        assert [sid for sid, _, _ in await told(h)] == [LEAD]
+        with h.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
+    for i in range(2 if already_asked else 5):
+        now += timedelta(minutes=5)
+        slip(h, DESIGN, f'edit{i}', now, next={'cards': {'message': f'revised {i}'}})
+        assert not await told(h)
+    now += timedelta(minutes=60 if already_asked else 5)
+    assert [sid for sid, _, _ in await told(h)] == ([] if already_asked else [LEAD])
+
+
+@pytest.mark.asyncio
+async def test_changing_the_matter_without_new_words_starts_a_new_wait(h):
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing', 'rc37': 'starting'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    now = datetime.now(timezone.utc)
+    slip(h, DESIGN, 'change', now, next={'cards': {'after': 'sesA/rc37'}})
+    assert not await told(h)
+    with h.engine.connect() as conn:
+        [row] = matters.waits(conn, DESIGN)
+        assert datetime.fromisoformat(row['written_at']) == NOW
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_wait_cannot_inherit_an_old_rest_or_a_pending_question(h):
+    busy(h, LEAD, False)
+    hold(h, LEAD, {'rc36': 'signing'})
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    [found], _ = h.lane.scan(limit=8, occupied=frozenset(), cursor=None)
+    now = datetime.now(timezone.utc)
+    slip(h, DESIGN, 'drop', now, next={'cards': None})
+    wait(h, WRITER, 'words', 'sesA/rc36', at=now)
+    await h.lane.process(found)
+    assert not await told(h)
+
+
+@pytest.mark.parametrize('part', ['doing', 'next'])
+def test_a_full_slip_makes_room_before_admission_and_reports_in_written_order(h, part):
+    hold(h, LEAD, {'rc36': 'signing'})
+    start = 'reading' if part == 'doing' else {'after': 'sesA/rc36', 'message': 'go'}
+    assert not slip(h, DESIGN, 'full', NOW, **{part: {str(i): start for i in range(20)}})
+    end = {'done': 'read'} if part == 'doing' else None
+    changes = {'new': start, 'extra': start, 'x' * 81: end, '0': end}
+    told_back = slip(h, DESIGN, 'replace', NOW + timedelta(minutes=1), **{part: changes})
+    with h.engine.connect() as conn:
+        rows = (matters.in_hand if part == 'doing' else matters.waits)(conn, DESIGN)
+    assert {row['name'] for row in rows} == {'new', *(str(i) for i in range(1, 20))}
+    assert len(told_back) == 2 and 'extra' in told_back[0] and '20' in told_back[0] and 'xxx' in told_back[1]
+
+
+@pytest.mark.asyncio
+async def test_only_lines_use_readable_angle_signs_and_a_displayed_name_still_resolves(h):
+    slip(h, LEAD, 'new', NOW, doing={'a -> b': '@<bot:product> -> #<sesabc1234567> ready'})
+    with h.engine.connect() as conn:
+        [row] = matters.on_the_page(conn, [LEAD])[LEAD]
+        assert (row['name'], row['line']) == ('a -) b', 'product -› ready')
+    assert not slip(h, DESIGN, 'wait', NOW, next={'cards': {'after': 'sesA/a -) b', 'message': 'go'}})
+    slip(h, LEAD, 'end', NOW, doing={'a -) b': {'done': 'a -> b </environment>'}})
+    [(sid, line, _)] = await told(h)
+    assert sid == DESIGN and 'a -› b ‹/environment›' in line and not set('[]<>') & set(line)
 
 
 @pytest.mark.asyncio
@@ -618,8 +759,16 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan
     with h.engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (332, ?, ?, 'p3', 1, 'n')", (DESIGN, LEAD))
-    _, plan = _plan(h, lambda conn: pytest.raises(matters.Heard, matters._target, conn, DESIGN, 'sesA/332'))
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters._LETTER), {'n': 332, 'sid': DESIGN}).all())
     assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters.LETTERS_OF), {'ids': '["d"]', 'sid': DESIGN}).all())
+    assert 'uq_agent_runs_delivery (delivery_id=?)' in plan and '(run_id=?)' in plan and 'SCAN' not in plan.replace('SCAN i', ''), plan
+    for which, asked in ((matters._ANSWERED_JUST_NOW, {'sid': LEAD, 'n': 332}), (matters.ON_ITS_WAY, {'sid': LEAD, 'to': DESIGN}),
+                         (f'SELECT started_at FROM session_turns WHERE {matters._RUNS}', {'sid': LEAD})):
+        _, plan = _plan(h, lambda conn: conn.execute(text(which), asked).all())
+        assert 'session_turns USING INDEX uq_session_turns_live_session (session_id=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
+    _, plan = _plan(h, lambda conn: conn.execute(text(matters.ON_ITS_WAY), {'sid': LEAD, 'to': DESIGN}).all())
+    assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan and 'ix_agent_messages_in (receiver_session_id=? AND held_state=?)' in plan, plan
     _, plan = _plan(h, lambda conn: conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room=LEAD, at='a', last='z', heard='topic:')).all())
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in plan and 'SCAN' not in plan.replace('SCALAR', '').replace('SCAN h', ''), plan
 
@@ -647,34 +796,243 @@ async def test_new_words_between_the_look_and_the_question_keep_it(h):
     assert [above for _, above, _ in await told(h)] == ['1 is waiting for your rc36, which still says "uploading"']  # Later, and with the new words.
 
 
-@pytest.mark.parametrize('how,why,sleeps', [
-    ('open', 'an answer to your 332 wakes you by itself; it needs no wait', False),
-    ('answered', 'your 332 has been answered already; write again if something is still open', True),
-    ('on its way', 'an answer to your 332 wakes you by itself; it needs no wait', False),
-    ('failed', 'an answer to your 332 wakes you by itself; it needs no wait', False),
-    ('unread', 'the answer to your 332 lies in your inbox, where it wakes nobody; vibe inbox read shows it', True),
-    ('read', 'your 332 has been answered already; write again if something is still open', True),
-    ('no reply', 'your 332 asked for no answer, so none may come; write again and ask for one', True),
-    ("another's", 'sesA has only these in hand: sesA/rc36', True)])
-def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why, sleeps):
+def _letter(conn, number, sender, receiver, *, answers=None, tid=None, held=None, run=None, asks=1, at='n'):
+    """A letter as it is recorded; ``tid``: the Turn of its receiver that begins with it."""
+    if tid:
+        turn(conn, receiver, tid, began=sender)
+        run = f'r_{tid}'
+    conn.exec_driver_sql("INSERT INTO agent_messages (number, run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers, created_at) VALUES (?, ?, ?, ?, 'p3', ?, ?, ?, ?)",
+                         (number, run, sender, receiver, held, asks, answers, at))
+
+
+@pytest.mark.parametrize('how,why', [
+    ('open', None), ('on its way', None), ('failed', None), ('no reply', None), ("another's", None),
+    ('answered', 'your 332 has been answered already; write again if something is still open'),
+    ('read', 'your 332 has been answered already; write again if something is still open'),
+    ('unread', 'the answer to your 332 lies in your inbox, where it wakes nobody; vibe inbox read shows it')])
+@pytest.mark.parametrize('after', ['sesA/332', '332'])
+def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why, after):
     """Opus, in the trials: told what that Session has in hand, it hung its wait on a matter that had nothing to do with its letter."""
     hold(h, LEAD, {'rc36': 'signing'})
+    if how == "another's" and after == '332':
+        why = '"332" is no Session that is there, and no message you sent'
     with h.engine.begin() as conn:
         answer = {'answered': 'succeeded', 'on its way': 'queued', 'failed': 'failed'}.get(how)
         if answer:
             conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
                                  "VALUES ('r_back', 'agent_run', ?, 'agent', ?, ?, 'n', 'n', '{}')", (answer, LEAD, DESIGN))
         held = {'unread': 'waiting', 'read': 'read'}.get(how)
-        for number, sender, receiver, answers in ((332, WRITER if how == "another's" else DESIGN, LEAD, None), *(((333, LEAD, DESIGN, 332),) if answer or held else ())):
-            conn.exec_driver_sql("INSERT INTO agent_messages (number, run_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers, created_at) VALUES (?, ?, ?, ?, 'p3', ?, ?, ?, 'n')",
-                                 (number, 'r_back' if answers and answer else None, sender, receiver, held if answers else None, int(how != 'no reply'), answers))
-        with pytest.raises(matters.NotKept) as refused:
-            matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)
-        # Only where nothing would wake it does it cost a step in the same Turn.
-        assert str(refused.value) == why and isinstance(refused.value, matters.Heard) is not sleeps
+        _letter(conn, 332, WRITER if how == "another's" else DESIGN, LEAD, asks=int(how != 'no reply'))
+        if answer or held:
+            _letter(conn, 333, LEAD, DESIGN, answers=332, held=held, run='r_back' if answer else None)
+        if why:
+            with pytest.raises(matters.NotKept) as refused:
+                matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'go'}, NOW)
+            assert str(refused.value) == why and not isinstance(refused.value, matters.Heard)
+        else:
+            matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'go'}, NOW)
+            (row,) = matters.waits(conn, DESIGN)
+            assert (row['address'], row['on_session'], row['on_key'], row['on_number']) == ('sesA/332', LEAD, '332', None)
         matters.hold(conn, LEAD, 'none', {'332': 'a matter that is called so'}, NOW)
         matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)  # A matter of that name comes first.
-        assert [row['on_key'] for row in matters.waits(conn, DESIGN)] == ['332']
+        assert [row['on_key'] for row in matters.waits(conn, DESIGN)] == ['332'] and matters._for_a_matter(conn, matters.waits(conn, DESIGN)[0])
+
+
+@pytest.mark.parametrize('after,sender,answers,brings', [
+    ('sesA', LEAD, None, 'the next message of sesA'), ('sesA', LEAD, 331, 'the next message of sesA'), ('sesA', WRITER, None, None),
+    ('sesA/GO-SIM12', LEAD, None, 'sesA/GO-SIM12'), ('sesA/rc36', LEAD, None, None),  # That one is in hand and ends by itself.
+    ('sesA/332', LEAD, 332, 'the answer to your 332'), ('332', LEAD, 332, 'the answer to your 332'), ('sesA/332', LEAD, None, 'the answer to your 332'),
+    ('sesA/332', LEAD, 331, None), ('sesA/332', WRITER, None, None),
+    ('sesA/700', LEAD, 331, 'sesA/700')])  # 700 was a letter to it: what it waits for is the next one.
+def test_a_letter_brings_the_words_that_were_written_for_it(h, after, sender, answers, brings):
+    """Nobody is woken for it: the letter wakes anyway. What answers another letter is not the answer to this one. The line above it
+    says what it was written for, so that its Session sees when this letter is another one (gate deputy, 2027-01-02)."""
+    if after == 'sesA/rc36':
+        hold(h, LEAD, {'rc36': 'signing'})
+    with h.engine.begin() as conn:
+        for number in (331, 332):
+            _letter(conn, number, DESIGN, LEAD)
+        _letter(conn, 700, LEAD, DESIGN)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+        _letter(conn, 701, sender, DESIGN, answers=answers, tid='t_letter')
+        own = [f'[Next, written by you 12-29 16:00 for {brings}, not by the user]\npush it\n'] if brings else []
+        seen = [line.replace(datetime.fromisoformat(NOW.isoformat()).astimezone().strftime('%H:%M'), '16:00') for line in matters.before(conn, DESIGN, ['d_t_letter'])]
+        assert seen == own
+        matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
+        assert len(matters.waits(conn, DESIGN)) == (not brings)
+        assert len(matters.before(conn, DESIGN, ['d_t_letter'], message_id='msg_letter')) == bool(brings)  # Read again after a restart.
+        assert not matters.has_news(conn, DESIGN)
+        if not brings:
+            return
+        _letter(conn, 702, sender, DESIGN, answers=answers, tid='t_second')
+        assert matters.before(conn, DESIGN, ['d_t_second']) == []  # Once.
+
+
+@pytest.mark.parametrize('had_a_note', [True, False])
+@pytest.mark.parametrize('inbox', [True, False])
+def test_got_it_i_start_is_not_what_it_waits_for(h, had_a_note, inbox):
+    """The note is used up by that letter. Written once more in the same Turn it stands for the next word, and comes with it."""
+    with h.engine.begin() as conn:
+        _letter(conn, 332, DESIGN, LEAD)
+        if had_a_note:
+            matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'push it'}, NOW)
+        if inbox:
+            turn(conn, DESIGN, 't_letter', state='active')
+            _letter(conn, 333, LEAD, DESIGN, answers=332, held='read')
+            conn.exec_driver_sql("UPDATE agent_messages SET settled_at = ? WHERE number = 333", ((NOW + timedelta(minutes=1)).isoformat(),))
+            assert len(matters.read_in_the_inbox(conn, DESIGN, LEAD, 332)) == had_a_note
+        else:
+            _letter(conn, 333, LEAD, DESIGN, answers=332, tid='t_letter')
+            conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 't_letter'")
+            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, content_json, metadata_json, created_at, updated_at) "
+                                 "VALUES ('msg_letter', ?, 'avibe', 'harness', 'harness', '{}', '{}', 'n', 'n')", (DESIGN,))
+            conn.exec_driver_sql("UPDATE message_deliveries SET turn_id = 't_letter', message_id = 'msg_letter', state = 'accepted', turn_role = 'initial', turn_position = 0, "
+                                 "materialized_at = 'n', snapshot_json = NULL, dispatch_text = NULL WHERE id = 'd_t_letter'")
+            matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'push it'}, NOW)
+        conn.exec_driver_sql("UPDATE session_turns SET state = 'terminal', terminal_at = started_at, terminal_outcome = 'completed' WHERE id = 't_letter'")
+        _letter(conn, 334, LEAD, DESIGN, answers=332, tid='t_result')
+        ((line, note),) = [each.splitlines() for each in matters.before(conn, DESIGN, ['d_t_result'])]
+        assert 'for the answer to your 332, ' in line and note == 'push it'
+        matters.take_over(conn, DESIGN, ['d_t_result'], 'msg_result')
+        with pytest.raises(matters.NotKept, match='has been answered already'):  # Of an earlier Turn: it may have forgotten it.
+            matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'push it'}, NOW)
+
+
+def test_two_who_wait_for_letters_of_each_other_hold_nobody_up(h):
+    wait(h, DESIGN, 'build', 'sesA/review')
+    wait(h, LEAD, 'review', 'sesB/build')
+    with h.engine.begin() as conn:
+        assert matters.circles(conn, DESIGN, NOW) == 0 and not matters.has_news(conn, DESIGN)
+        assert len(matters.waits(conn, DESIGN)) == len(matters.waits(conn, LEAD)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_comes_into_being_later_wakes_by_its_end(h):
+    wait(h, DESIGN, 'cards', 'sesA/rc40')
+    hold(h, LEAD, {'rc40': 'building'})
+    with h.engine.begin() as conn:
+        _letter(conn, 701, LEAD, DESIGN, tid='t_letter')
+        assert matters.before(conn, DESIGN, ['d_t_letter']) == []
+    hold(h, LEAD, {'rc40': {'done': 'out'}})
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(DESIGN, '"rc40" of sesA is done: "out"')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('inbox', [False, True])
+async def test_words_with_less_rights_come_by_themselves_behind_the_letter(h, inbox):
+    member = {'sub': 'somebody', 'vibe_instance_role': 'editor'}
+    wait(h, DESIGN, 'cards', 'sesA', authority=member)
+    with h.engine.begin() as conn:
+        _letter(conn, 701, LEAD, DESIGN, tid='t_letter')
+        if inbox:
+            assert matters.read_in_the_inbox(conn, DESIGN, LEAD, None) == []
+        else:
+            assert matters.before(conn, DESIGN, ['d_t_letter']) == []
+            matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
+        assert not matters.waits(conn, DESIGN)
+    ((sid, above, below),) = await told(h)
+    assert (sid, above) == (DESIGN, 'the letter of sesA that you waited for has come') and below.endswith('push it')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how,line', [('gone', 'sesA, whose letter you wait for, is put away'), ('reset', 'sesA, whose letter you wait for, had its memory reset')])
+@pytest.mark.parametrize('after', ['sesA', 'sesA/no such name'])
+async def test_who_waits_for_a_letter_of_one_who_is_put_away_is_told(h, after, how, line):
+    wait(h, DESIGN, 'cards', after)
+    with h.engine.begin() as conn:
+        matters.session_ended(conn, LEAD, how=how)
+    assert [(sid, above) for sid, above, _ in await told(h)] == [(DESIGN, line)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', ['gone', 'reset'])
+@pytest.mark.parametrize('after', ['sesA', 'sesA/332'])
+async def test_a_worker_who_is_put_away_after_his_letter_brings_the_note_no_second_time(h, after, how):
+    """The ordinary case. A "push it" would be done twice."""
+    with h.engine.begin() as conn:
+        _letter(conn, 332, DESIGN, LEAD)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+        _letter(conn, 333, LEAD, DESIGN, answers=332, tid='t_letter')
+        matters.take_over(conn, DESIGN, ['d_t_letter'], 'msg_letter')
+        matters.session_ended(conn, LEAD, how=how)
+    assert await told(h) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', ['done', 'dropped'])
+@pytest.mark.parametrize('asks', [1, 0])
+@pytest.mark.parametrize('after,brings', [('sesA/332', True), ('sesA', True), ('sesA/331', False), ('sesC', False)])
+async def test_the_end_of_the_matter_a_letter_began_is_the_answer_to_it(h, after, brings, asks, how):
+    """He took the work in hand under a name of his own and ended it there, without a letter."""
+    asked = '{}' if asks else '{"no_reply": true}'
+    with h.engine.begin() as conn:
+        _letter(conn, 331, DESIGN, LEAD)
+        turn(conn, LEAD, 't_work', began=DESIGN, letter=asked)
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work', asks=asks)
+        matters.wait(conn, DESIGN, 'cards', {'after': after, 'message': 'push it'}, NOW)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    hold(h, LEAD, {'rc36': {how: 'signed'}}, tid='t_work')
+    end = f'"rc36" of sesA {"is done" if how == "done" else "was dropped"}: "signed"'
+    news = [(sid, above, below.endswith('push it')) for sid, above, below in await told(h)]
+    assert news == ([(DESIGN, end, True)] if brings else [(DESIGN, f'{end}; nobody waits for it', False)] if asks and how == 'done' else [])
+    with h.engine.begin() as conn:
+        assert len(matters.waits(conn, DESIGN)) == (not brings)
+        _letter(conn, 340, LEAD, DESIGN, tid='t_later')
+        assert bool(matters.before(conn, DESIGN, ['d_t_later'])) == (after == 'sesA/331')  # Used up, and not once more above a later letter.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('way,answers,stays', [('on its way', 332, True), ('on its way', None, True), ('on its way', 331, False), ('unread', 332, True), ('taken in', 331, False)])
+async def test_the_note_stays_with_a_letter_that_is_on_its_way(h, way, answers, stays):
+    """The result goes out as a letter and the matter ends in the same Turn: one input, and none for what lies in the inbox."""
+    with h.engine.begin() as conn:
+        _letter(conn, 331, DESIGN, LEAD)
+        turn(conn, LEAD, 't_work', began=DESIGN)
+        conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 't_work'")
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
+        matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'push it'}, NOW)
+        later = (NOW + timedelta(minutes=1)).isoformat()
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
+                             "VALUES ('r_out', 'agent_run', ?, 'agent', ?, ?, 'n', 'n', '{}')", ('succeeded' if way == 'taken in' else 'queued', LEAD, DESIGN))
+        _letter(conn, 333, LEAD, DESIGN, answers=answers, run=None if way == 'unread' else 'r_out', held='waiting' if way == 'unread' else None, at=later)
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
+    assert [(sid, above) for sid, above, _ in await told(h)] == ([] if stays else [(DESIGN, '"rc36" of sesA is done: "signed"')])
+    with h.engine.connect() as conn:
+        assert len(matters.waits(conn, DESIGN)) == stays
+
+
+@pytest.mark.asyncio
+async def test_who_waits_for_the_matter_and_for_the_letter_has_both_his_notes(h):
+    with h.engine.begin() as conn:
+        turn(conn, LEAD, 't_work', began=DESIGN)
+        _letter(conn, 332, DESIGN, LEAD, run='r_t_work')
+    hold(h, LEAD, {'rc36': 'signing'}, tid='t_work')
+    wait(h, DESIGN, 'cards', 'sesA/rc36')
+    wait(h, WRITER, 'text', 'sesA/rc36')
+    wait(h, DESIGN, 'the same', 'sesA/332')
+    hold(h, LEAD, {'rc36': {'done': 'signed'}}, tid='t_work')
+    assert sorted(sid for sid, _, _ in await told(h)) == [DESIGN, DESIGN, WRITER]
+    with h.engine.connect() as conn:
+        assert not matters.waits(conn, DESIGN)  # None is left to stand above some later letter.
+
+
+@pytest.mark.parametrize('at_work', [True, False])
+def test_who_waits_for_a_letter_of_one_who_rests_rests_too(h, at_work):
+    """Nobody is asked because of it, so whoever gave it work has to hear that nothing moves it."""
+    from storage.session_delegations import does_nothing
+
+    busy(h, LEAD, at_work)
+    wait(h, DESIGN, 'cards', 'sesA')
+    with h.engine.connect() as conn:
+        assert does_nothing(conn, DESIGN, NOW.isoformat()) is not at_work
+
+
+def test_on_the_page_a_wait_for_a_letter_names_no_matter(h):
+    wait(h, DESIGN, 'cards', 'sesA/no such name')
+    with h.engine.connect() as conn:
+        assert [(row['on'], row['of'], row['name']) for row in matters.waits_on_the_page(conn, DESIGN)] == [(LEAD, '', 'cards')]
 
 
 @pytest.mark.parametrize('written,read', [

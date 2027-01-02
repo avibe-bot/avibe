@@ -49,7 +49,7 @@ def test_posix_pip_still_executes_the_same_install(monkeypatch, platform):
     # Stop at the process-launch boundary; neither install anything nor fetch a wheel.
     env = {'PATH': '', 'TMPDIR': os.environ['TMPDIR']} if 'TMPDIR' in os.environ else {'PATH': ''}
     spec = 'test-input.whl'
-    monkeypatch.setattr('vibe.release_dependencies.prepare_release', lambda s, d: (s, None))
+    monkeypatch.setattr('vibe.release_dependencies.prepare_release', lambda s, *_: (s, None))
     plan = upgrade.build_upgrade_plan(python_executable='/env/python', package_spec=spec, base_env=env)
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     assert plan.method == 'pip' and upgrade.execute_upgrade_plan(plan, run=run).returncode == 0

@@ -112,7 +112,7 @@ def test_failed_upgrade_keeps_running_process_and_old_launcher(monkeypatch, tmp_
     monkeypatch.setattr(api, "_prepare_show_runtime_after_upgrade", forbidden)
     calls = []
 
-    def prepare(spec, destination):
+    def prepare(spec, destination, *_):
         if failure == "metadata":
             raise OSError("PyPI and release mirror unavailable")
         return str(destination / "avibe_os-3.2.6-py3-none-any.whl"), None

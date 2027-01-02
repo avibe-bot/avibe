@@ -44,6 +44,10 @@
         {
           "file": "patches/0011-macos-select-file.patch",
           "sha256": "78ec12ad649a21cd40f6cfe0924c795c9ad4579fb4c66bfa94e3585f1ad994e7"
+        },
+        {
+          "file": "patches/0012-macos-desktop-observe-stability.patch",
+          "sha256": "3634fb7645d2a9dc9b79a1410786b480f2690c222f9e2458805d555023cc72f7"
         }
       ],
       "patch_order": [
@@ -54,7 +58,8 @@
         "patches/0006-macos-dialog-continuation.patch",
         "patches/0008-macos-desktop-hit-test.patch",
         "patches/0009-macos-desktop-typing.patch",
-        "patches/0011-macos-select-file.patch"
+        "patches/0011-macos-select-file.patch",
+        "patches/0012-macos-desktop-observe-stability.patch"
       ],
       "desktop_control_profile": {
         "policy": "desktop-control/policy.yaml",
@@ -78,7 +83,8 @@
         "patches/0001-macos-raw-single-click.patch",
         "patches/0002-windows-security-boundary.patch",
         "patches/0007-windows-desktop-control.patch",
-        "patches/0010-windows-window-capture.patch"
+        "patches/0010-windows-window-capture.patch",
+        "patches/0013-windows-desktop-observe-stability.patch"
       ],
       "patch": {
         "variant": "avibe-windows-security-boundary-v1",
@@ -102,6 +108,10 @@
         {
           "file": "patches/0010-windows-window-capture.patch",
           "sha256": "1ad6c249ebaf29efbb5b4737cb55cb419481f3d00980b54314eba60e845a2137"
+        },
+        {
+          "file": "patches/0013-windows-desktop-observe-stability.patch",
+          "sha256": "0d8288e5484da2bade91a7cb8a6bd48b38df7ee1cf80f94ca9070d68f77889d6"
         }
       ],
       "desktop_control_profile": {

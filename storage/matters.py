@@ -40,6 +40,9 @@ HOWS = ("done", "dropped")
 CIRCLE = "circle"
 #: A wait that still stands: neither its answer nor the end of its matter has come.
 STANDS = "came_with IS NULL AND heard IS NULL"
+#: The Turn of a Session that runs now, by the index of the live one: by the state alone SQLite reads every Turn the chat
+#: ever had, 1.5 s for one partner (owner's data, 2027-01-02).
+_RUNS = "session_id = :sid AND state IN ('starting', 'active') AND state = 'active'"
 
 
 @contextmanager
@@ -88,8 +91,24 @@ def named(name: Any) -> tuple[str, str]:
     return shown.casefold(), shown
 
 
+def by_name(entries: Mapping[str, Any]) -> dict[str, tuple[str, Any]]:
+    """A later spelling counts over an earlier one before ends are applied first."""
+    latest = {}
+    for name, value in entries.items():
+        try:
+            key = named(name)[0]
+        except NotKept:
+            key = name  # Keep it for the refusal.
+        latest[key] = (name, value)
+    return latest
+
+
+_ANGLES = str.maketrans({"<": "‹", ">": "›"})
+
+
 def _line(words: Any) -> str:
-    line = plain(words)
+    # Only free text: names keep their original spelling and lookup key.
+    line = plain(str(words).translate(_ANGLES))
     return line if len(line) <= LONGEST_LINE else line[:LONGEST_LINE - 1] + "…"
 
 
@@ -113,7 +132,7 @@ def in_hand(conn: Connection, session_id: str) -> list[dict[str, Any]]:
 #: What an Agent writes for its kind: addresses of Sessions, topics and letters, ids of Watches and Runs, commits; and the small
 #: word before one, which would hang in the air. It goes by their looks, so it finds most of them and never all.
 _FOR_AGENTS = re.compile(
-    r"(?:\b(?:at|on|to|by|from|with|in|as|of)\s+|@\s*)?(?:#<[^<>\s]+>|\b(?:ses|top)(?=[0-9a-z]*\d)[0-9a-z]{10}\b(?:/[\w#.-]+)?|\b(?:msg|trn|run|turn|task|dpl|src|job)_(?=\w*\d)[0-9A-Za-z]{6,}\b"
+    r"(?:\b(?:at|on|to|by|from|with|in|as|of)\s+|@\s*)?(?:#[<‹][^<>‹›\s]+[>›]|\b(?:ses|top)(?=[0-9a-z]*\d)[0-9a-z]{10}\b(?:/[\w#.-]+)?|\b(?:msg|trn|run|turn|task|dpl|src|job)_(?=\w*\d)[0-9A-Za-z]{6,}\b"
     r"|\b[a-z][\w-]*/\d{3,}\b|(?<![\w/])/\d{4,}\b|[(（]\d{5}[)）]|(?<=\brun )\d{11}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b)")
 _TIDY = ((re.compile(r"[(（]\s*[,;，；、]?\s*[)）]"), ""), (re.compile(r"\s+(?=[,.;:)，。；：、）])"), ""), (re.compile(r"(?<=[(（])[\s,;，；、]+"), ""),
          (re.compile(r"\s{2,}"), " "), (re.compile(r"^[\s,.;:，。；：、]+|[\s,;:，；：、]+$"), ""))
@@ -121,7 +140,7 @@ _TIDY = ((re.compile(r"[(（]\s*[,;，；、]?\s*[)）]"), ""), (re.compile(r"\s
 
 def for_a_person(words: str) -> str:
     """The same words on a page of the user, who cannot do anything with an id."""
-    words = _FOR_AGENTS.sub("", re.sub(r"@<(?:\w+:)?([^<>\s]+)>", r"\1", words))
+    words = _FOR_AGENTS.sub("", re.sub(r"@[<‹](?:\w+:)?([^<>‹›\s]+)[>›]", r"\1", words))
     for found, instead in _TIDY:
         words = found.sub(instead, words)
     return words
@@ -144,9 +163,10 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
     What has ended goes to everybody who waits for it. If nobody does, whoever had asked for that work hears of it once,
     unless he has had a word since.
     """
-    told, stamp, whose_words = [], now.isoformat(timespec="milliseconds"), _json(authority)
+    told, stamp, whose_words = {}, now.isoformat(timespec="milliseconds"), _json(authority)
     held = {row["key"]: row for row in in_hand(conn, session_id)}
-    for name, value in doing.items():
+    # Free places before admitting new names, but keep both admissions and refusals in slip order.
+    for name, value in sorted(by_name(doing).values(), key=lambda item: isinstance(item[1], str)):
         try:
             key, shown = named(name)
             old = held.get(key)
@@ -170,8 +190,8 @@ def hold(conn: Connection, session_id: str, turn_id: str, doing: Mapping[str, An
                     "VALUES (:sid, :key, :name, :line, :begun_at, :turn, :begun_at, :begun_by, :letter, :whose)"),
                     {**held[key], "sid": session_id, "turn": turn_id, "whose": whose_words})
         except NotKept as why:
-            told.append(f'"{plain(name)[:LONGEST_NAME]}" in doing was not kept: {why}.')
-    return told
+            told[name] = f'"{plain(name)[:LONGEST_NAME]}" in doing was not kept: {why}.'
+    return [told[name] for name in doing if name in told]
 
 
 def _end(key: str, shown: str, value: Any) -> End | None:
@@ -217,8 +237,33 @@ def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] 
     over = {"name": end.name, "line": end.words, "ended": end.how, "set_at": stamp, "authority_json": whose_words}
     for wait in waiting:
         _it_ended(conn, wait, over, stamp, letter=began["letter"] if wait["session_id"] == asked_by else None)
-    if not waiting and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
+    # For whoever waits for the answer to the letter it began with, this is that answer: no other one need come.
+    by_letter = _waits_on(conn, began, session_id)
+    for wait in by_letter:
+        _it_ended(conn, wait, over, stamp, letter=began["letter"])
+    if not waiting and not by_letter and end.how == "done" and asked_by and not _has_heard(conn, session_id, asked_by, old["begun_at"] if old else None, stamp):
         _tell(conn, asked_by, {"kind": "nobody_waits", "of": session_id, "matter": end.name, "words": end.words, "authority_json": whose_words, "letter": began["letter"]}, stamp)
+
+
+#: Letters of a Session that whoever they are for has not read: those of the Turn it is in, and those in the inbox. ``+``: by what lies
+#: unread there, or SQLite reads every letter the two ever exchanged.
+ON_ITS_WAY = (
+    "SELECT m.answers FROM agent_messages m LEFT JOIN agent_runs r ON r.id = m.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
+    "WHERE m.sender_session_id = :sid AND m.receiver_session_id = :to AND m.held_state IS NULL AND r.status IN ('pending', 'queued', 'running', 'processing') "
+    f"AND coalesce(d.state, '') <> 'accepted' AND m.created_at >= (SELECT substr(started_at, 1, 19) FROM session_turns WHERE {_RUNS}) "
+    "UNION ALL SELECT answers FROM agent_messages WHERE receiver_session_id = :to AND held_state = 'waiting' AND +sender_session_id = :sid")
+
+
+def _waits_on(conn: Connection, began: Mapping[str, Any], session_id: str) -> list[dict[str, Any]]:
+    """The waits that the answer to the letter with which a matter of this Session began would bring back. Not those for which a letter
+    of it is on its way or lies in the inbox: the note stands above that one, and nobody is woken for what was to wake nobody."""
+    number = conn.execute(sql("SELECT number FROM agent_messages WHERE run_id = :letter"), {"letter": began["letter"]}).scalar() if began["letter"] else None
+    if not number:
+        return []
+    found = _written_for(conn, waits(conn, began["begun_by"]), [(session_id, number)])
+    coming = [(session_id, answers) for answers in conn.execute(sql(ON_ITS_WAY), {"sid": session_id, "to": began["begun_by"]}).scalars()] if found else []
+    brought = {row["key"] for row in _written_for(conn, found, coming)}
+    return [row for row in found if row["key"] not in brought]
 
 
 def _it_ended(conn: Connection, wait: Mapping[str, Any], over: Mapping[str, Any], stamp: str, *, letter: str | None = None) -> None:
@@ -239,7 +284,7 @@ def _has_come(conn: Connection, wait: Mapping[str, Any], heard: str) -> None:
 
 def _has_heard(conn: Connection, session_id: str, asked_by: str, since: str | None, stamp: str) -> bool:
     """Whether the maker has written to whoever asked since the matter began. One that began and ended in the same Turn: since that Turn began."""
-    since = since or conn.execute(sql("SELECT max(started_at) FROM session_turns WHERE session_id = :sid AND state = 'active'"), {"sid": session_id}).scalar() or stamp
+    since = since or conn.execute(sql(f"SELECT started_at FROM session_turns WHERE {_RUNS}"), {"sid": session_id}).scalar() or stamp
     return conn.execute(sql(  # As text, so that the index of the pair bounds it: to the millisecond, or to the second where there is no more.
         "SELECT 1 FROM agent_messages WHERE sender_session_id = :sid AND receiver_session_id = :to AND created_at >= :since LIMIT 1"),
         {"sid": session_id, "to": asked_by, "since": since[:23].rstrip("Z")}).first() is not None
@@ -282,7 +327,8 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         raise NotKept("it has no message")
     if len(message) > LONGEST_MESSAGE:
         raise NotKept(f"its message is longer than {LONGEST_MESSAGE} characters")
-    whose_words, written_at = _json(authority), now.isoformat(timespec="milliseconds")
+    whose_words = _json(authority)
+    written_at = waiting_since = now.isoformat(timespec="milliseconds")
     if old and "message" not in plan:  # The words stay whose they were, or they would come back with somebody else's rights.
         if not (_same_person(old["authority_json"], whose_words) and bool(old["stranger"]) == stranger):
             raise NotKept("somebody else spoke when you wrote its message; write the message again too")
@@ -293,6 +339,9 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
         target = _target(conn, session_id, plan.get("after"))
     else:
         target = {column: old[column] for column in ("address", "on_session", "on_key", "on_number")}
+    # New words have their own date, but are not a new arrival at the same matter.
+    if old and target["on_key"] and target["on_session"] == old["on_session"] and target["on_key"] == old["on_key"]:
+        waiting_since = old["waiting_since"] or old["written_at"]
     over = conn.execute(sql("SELECT * FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NOT NULL"),
                         {"sid": target["on_session"], "key": target["on_key"]}).mappings().first() if target["on_session"] else None
     struck = conn.execute(sql(  # Nothing more comes of it, and it would end every wait on it at once, again and again.
@@ -312,10 +361,10 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
                     {"sid": session_id, "circle": CIRCLE, **target}).first() and _ring(conn, {"session_id": session_id, "key": key, **target}):
         raise NotKept(f"{target['address']} waits for you, as you were told; go on yourself, or write to it")
     conn.execute(sql(
-        "INSERT OR REPLACE INTO session_waits(session_id, key, name, message, address, on_session, on_key, on_number, written_at, authority_json, stranger) "
-        "VALUES (:sid, :key, :name, :message, :address, :on_session, :on_key, :on_number, :at, :authority, :stranger)"),
+        "INSERT OR REPLACE INTO session_waits(session_id, key, name, message, address, on_session, on_key, on_number, written_at, waiting_since, authority_json, stranger) "
+        "VALUES (:sid, :key, :name, :message, :address, :on_session, :on_key, :on_number, :at, :since, :authority, :stranger)"),
         {"sid": session_id, "key": key, "name": old["name"] if old else shown, "message": message, **target,
-         "at": written_at, "authority": whose_words, "stranger": int(stranger)})
+         "at": written_at, "since": waiting_since, "authority": whose_words, "stranger": int(stranger)})
     if over:  # It ended while this was being written: it comes back at once.
         mine = conn.execute(sql("SELECT * FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": key}).mappings().one()
         _it_ended(conn, mine, over, now.isoformat(timespec="milliseconds"))
@@ -335,19 +384,27 @@ def by_a_stranger(conn: Connection, turn_id: str) -> bool:
         {"turns": json.dumps(list(work_of(conn, turn_id)))}).first() is not None
 
 
-#: A letter of its own to another Session, and how far an answer to it has come. One on its way still wakes it.
+#: A letter of its own to another Session, and how far an answer to it has come.
 _LETTER = (
-    f"SELECT m.reply_wanted, (SELECT max(CASE WHEN {HAS_COME} THEN 'here' WHEN a.held_state = 'waiting' THEN 'unread' END) FROM agent_messages a "
+    f"SELECT m.receiver_session_id AS receiver, (SELECT max(CASE WHEN {HAS_COME} THEN 'here' WHEN a.held_state = 'waiting' THEN 'unread' END) FROM agent_messages a "
     " LEFT JOIN agent_runs ar ON ar.id = a.run_id LEFT JOIN message_deliveries ad ON ad.id = ar.delivery_id "
     " WHERE a.answers = m.number AND a.sender_session_id <> :sid) AS answer "
     "FROM agent_messages m WHERE m.number = :n AND m.sender_session_id = :sid AND m.receiver_session_id <> :sid")
 
 
 def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
-    """What ``after`` names: a matter another Session has in hand, or a message of its own to the user."""
+    """What ``after`` names: a matter another Session has in hand; a message of its own, to the user or to a Session; or else the
+    Session itself, for its next letter: of 92 refused plans 74 named a letter or another Session, and a letter came every time.
+    Only a name that is not among those it has in hand comes back with the list: of 16 such writers 9 then found the one they had
+    meant, and few of these were alike ("reading aloud", 「念出来」; owner's data, 2027-01-02).
+
+    A letter that is waited for wakes its receiver anyway. So ``on_key`` holds what stood behind the Session, the number of the own
+    letter among it, and is empty where nothing did (``_brings``)."""
     if not isinstance(after, str) or not after.strip():
         raise NotKept("it does not say what it waits for")
     address, slash, rest = after.strip().partition("/")
+    if address.isdecimal() and not slash:  # A message of its own has its number everywhere.
+        address, rest = "", address
     target = {"address": plain(after), "on_session": None, "on_key": None, "on_number": None}
     other = _session_of(conn, address)
     try:
@@ -360,23 +417,32 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
     if rest.isdecimal() and conn.execute(sql(  # Its own words to the user, in one of its rooms.
             "SELECT 1 FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND held_state = 'room'"),
             {"n": int(rest[:18]), "sid": session_id}).first():
-        return {**target, "address": f"{plain(address)}/{int(rest[:18])}", "on_number": int(rest[:18])}
+        return {**target, "address": f"{plain(address)}/{int(rest[:18])}".lstrip("/"), "on_number": int(rest[:18])}
     if rest.isdecimal() and (letter := conn.execute(sql(_LETTER), {"n": int(rest[:18]), "sid": session_id}).first()):
-        number = int(rest[:18])  # The names its receiver has in hand would only mislead here.
+        number = int(rest[:18])
         if letter.answer == "unread":
             raise NotKept(f"the answer to your {number} lies in your inbox, where it wakes nobody; vibe inbox read shows it")
-        if letter.answer == "here":
+        if letter.answer == "here" and conn.execute(sql(_ANSWERED_JUST_NOW), {"sid": session_id, "n": number}).first() is None:
             raise NotKept(f"your {number} has been answered already; write again if something is still open")
-        if not letter.reply_wanted:
-            raise NotKept(f"your {number} asked for no answer, so none may come; write again and ask for one")
-        raise Heard(f"an answer to your {number} wakes you by itself; it needs no wait")
+        if _session_of(conn, letter.receiver):
+            return {**target, "address": f"{plain(address) if other == letter.receiver else letter.receiver}/{number}", "on_session": letter.receiver, "on_key": str(number)}
     quoted, address = f'"{plain(after)[:120]}"', plain(address)
     if other == session_id:
         raise NotKept(f"{quoted} is your own; it wakes nobody")
     if other is None:
-        raise NotKept(f"{quoted} is neither a matter of another Session nor a message you sent the user")
-    has = ", ".join(f'{address}/{row["name"]}' for row in in_hand(conn, other))
-    raise NotKept(f"{address} has {f'only these in hand: {has}' if has else 'nothing in hand by name; write to it instead'}")
+        raise NotKept(f"{quoted} is no Session that is there, and no message you sent")
+    if key and not rest.isdecimal() and (held := in_hand(conn, other)):
+        has = ", ".join(f'{address}/{row["name"]}' for row in held)
+        raise NotKept(f"{address} has only these in hand: {has}; write {address} alone to wait for its next message")
+    return {**target, "on_session": other, "on_key": key or ""}
+
+
+#: The answer came in the Turn that runs now. Who waits for that letter all the same has read it: "got it, I start" was not what it
+#: waits for, and the next word counts (gate deputy, 2027-01-02). By its Delivery, or by the time it was read in the inbox.
+_ANSWERED_JUST_NOW = (
+    "SELECT 1 FROM agent_messages a LEFT JOIN agent_runs r ON r.id = a.run_id LEFT JOIN message_deliveries d ON d.id = r.delivery_id "
+    f"CROSS JOIN (SELECT id, started_at FROM session_turns WHERE {_RUNS}) t "
+    "WHERE a.answers = :n AND a.sender_session_id <> :sid AND (d.turn_id = t.id OR substr(a.settled_at, 1, 19) >= substr(t.started_at, 1, 19)) LIMIT 1")
 
 
 #: A Session that is there (``s``, with its Agent ``a``): not put away, and no partner who was removed. His Session stays active.
@@ -426,18 +492,56 @@ def waiting_lines(conn: Connection, session_id: str, *, message_id: str | None =
 _STRUCK = "t.message_id = a.room_message_id AND t.n = 0 AND t.struck_at IS NOT NULL"
 
 
+#: Who wrote the letters among these inputs, and which letter each answers.
+LETTERS_OF = (
+    "SELECT m.sender_session_id AS sender, m.answers FROM json_each(:ids) i CROSS JOIN agent_runs r ON r.delivery_id = i.value "
+    "JOIN agent_messages m ON m.run_id = r.id WHERE m.receiver_session_id = :sid AND m.sender_session_id <> :sid")
+
+
+def _for_a_matter(conn: Connection, wait: Mapping[str, Any]) -> bool:
+    """Whether what this wait names is in that Session's hand. Else it waits for a letter."""
+    return bool(wait["on_session"] and wait["on_key"]) and conn.execute(sql(
+        "SELECT 1 FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NULL"), {"sid": wait["on_session"], "key": wait["on_key"]}).first() is not None
+
+
+def _own_letter(conn: Connection, wait: Mapping[str, Any]) -> int | None:
+    """The letter of its own to that Session whose answer this wait is for."""
+    if not (wait["on_session"] and wait["on_key"].isdecimal()):
+        return None
+    return conn.execute(sql("SELECT number FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND receiver_session_id = :to"),
+                        {"n": int(wait["on_key"][:18]), "sid": wait["session_id"], "to": wait["on_session"]}).scalar()
+
+
+def _brings(conn: Connection, wait: Mapping[str, Any], answers: int | None) -> bool:
+    """Whether a letter of the Session this wait names is the one it waits for. A matter that is in hand wakes by its end alone.
+
+    Of 1,167 letters that were answered 1,010 had their number on the first letter back; of the 102 whose first one named none, 89
+    never got another. So one without a number counts, and one that answers something else does not (owner's data, 2027-01-02)."""
+    if _for_a_matter(conn, wait):
+        return False
+    own = _own_letter(conn, wait)
+    return own is None or answers in (None, own)
+
+
+def _written_for(conn: Connection, standing: Iterable[Mapping[str, Any]], letters: Iterable[tuple[str, int | None]]) -> list[dict[str, Any]]:
+    return [dict(row) for row in standing if row["on_session"] and any(sender == row["on_session"] and _brings(conn, row, answers) for sender, answers in letters)]
+
+
 def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) -> list[dict[str, Any]]:
-    """The waits that end with these inputs: the user quoted the message, all of it or a passage, or pressed one of its buttons;
-    or he has struck it off his list, which the teller of to-dos says above whatever comes in next (``core.todos``). What else he
-    says in that room the Session reads and judges itself."""
-    mine = [row for row in waits(conn, session_id) if row["on_number"]]
+    """The waits that end with these inputs: a letter is the one it waits for (``_brings``); the user quoted the message, all of it
+    or a passage, or pressed one of its buttons; or he has struck it off his list, which the teller of to-dos says above whatever
+    comes in next (``core.todos``). What else he says in that room the Session reads and judges itself."""
+    standing, delivery_ids = waits(conn, session_id), sorted(delivery_ids)
+    by_letter = _written_for(conn, standing, conn.execute(sql(LETTERS_OF), {"ids": json.dumps(delivery_ids), "sid": session_id}).all()) if any(
+        row["on_session"] for row in standing) else []
+    mine = [row for row in standing if row["on_number"]]
     if not mine:
-        return []
+        return by_letter
     named = conn.execute(sql(
         "SELECT json_extract(d.snapshot_json, '$.content_json'), json_extract(d.snapshot_json, '$.metadata_json'), m.content_json, m.metadata_json "
         "FROM json_each(:ids) i CROSS JOIN message_deliveries d ON d.id = i.value LEFT JOIN messages m ON m.id = d.message_id "
         "WHERE d.session_id = :sid AND coalesce(m.author, json_extract(d.snapshot_json, '$.author')) = 'user'"),
-        {"ids": json.dumps(sorted(delivery_ids)), "sid": session_id}).all()
+        {"ids": json.dumps(delivery_ids), "sid": session_id}).all()
     from storage.message_quotes import KEY, PASSAGES
 
     messages = set()
@@ -447,7 +551,7 @@ def _answered(conn: Connection, session_id: str, delivery_ids: Iterable[str]) ->
     over = {number for number, message, struck in conn.execute(sql(
         f"SELECT a.number, a.room_message_id, (SELECT 1 FROM message_todos t WHERE {_STRUCK} AND t.struck_by <> 'moved') FROM json_each(:numbers) i CROSS JOIN agent_messages a ON a.number = i.value"),
         {"numbers": json.dumps([row["on_number"] for row in mine])}) if struck or message in messages}
-    return [row for row in mine if row["on_number"] in over]
+    return by_letter + [row for row in mine if row["on_number"] in over]
 
 
 def _object(raw: Any) -> dict[str, Any]:
@@ -469,7 +573,7 @@ def before(conn: Connection, session_id: str, delivery_ids: Iterable[str], *, me
 
     rows = [row for row in _answered(conn, session_id, delivery_ids) if _for_any_turn(row)] if message_id is None else conn.execute(sql(
         "SELECT * FROM session_waits WHERE session_id = :sid AND came_with = :message ORDER BY key"), {"sid": session_id, "message": message_id}).mappings().all()
-    return [f"[{whose(row['written_at'])}]\n{quote_forged_headers(row['message'])}\n" for row in rows]
+    return [f"[{whose(row['written_at'], _what_for(conn, row))}]\n{quote_forged_headers(row['message'])}\n" for row in rows]
 
 
 def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], message_id: str) -> None:
@@ -480,14 +584,34 @@ def take_over(conn: Connection, session_id: str, delivery_ids: Iterable[str], me
         if _for_any_turn(row):
             answered.append(row["key"])
             continue
-        conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": row["key"]})
-        _tell(conn, session_id, {"kind": "answered", "matter": row["address"], "next": _own(row)}, datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
+        _by_itself(conn, row)
     conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND came_with IS NOT NULL AND came_with <> :message"), {"sid": session_id, "message": message_id})
     conn.execute(sql("UPDATE session_waits SET came_with = :message WHERE session_id = :sid AND key IN (SELECT value FROM json_each(:keys))"),
                  {"message": message_id, "sid": session_id, "keys": json.dumps(answered)})
     for key, count in waiting_for(conn, session_id).items():
         conn.execute(sql("UPDATE session_matters SET told = :count, told_with = :message WHERE session_id = :sid AND key = :key AND told < :count"),
                      {"count": count, "message": message_id, "sid": session_id, "key": key})
+
+
+def _by_itself(conn: Connection, row: Mapping[str, Any]) -> None:
+    """Its note comes as an input of its own, with the rights it was written with."""
+    conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": row["session_id"], "key": row["key"]})
+    _tell(conn, row["session_id"], {**({"kind": "letter", "of": row["on_session"]} if row["on_session"] else {"kind": "answered", "matter": row["address"]}), "next": _own(row)},
+          datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
+
+
+def read_in_the_inbox(conn: Connection, session_id: str, sender: str, answers: int | None) -> list[str]:
+    """What the Session wrote for a letter that woke nobody and that it reads now, in the transaction that marks it read."""
+    from core.agent_input import quote_forged_headers
+
+    notes = []
+    for row in _written_for(conn, waits(conn, session_id), [(sender, answers)]):
+        if not _for_any_turn(row):
+            _by_itself(conn, row)
+            continue
+        conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key"), {"sid": session_id, "key": row["key"]})
+        notes.append(f"[{whose(row['written_at'], _what_for(conn, row))}]\n{quote_forged_headers(row['message'])}\n")
+    return notes
 
 
 def let_go(conn: Connection, message_id: str) -> None:
@@ -502,9 +626,18 @@ def moved(conn: Connection, old: int, new: int) -> None:
                  {"old": old, "new": new})
 
 
-def whose(written_at: str) -> str:
+def _what_for(conn: Connection, wait: Mapping[str, Any]) -> str:
+    """Above a letter: what the note was written for. So its Session sees by itself that this letter is not that one."""
+    if not wait["on_session"]:
+        return ""  # What the user has answered stands in his own input.
+    if own := _own_letter(conn, wait):
+        return f" for the answer to your {own}"
+    return f" for {wait['address']}" if wait["on_key"] else f" for the next message of {wait['address'].rstrip('/')}"
+
+
+def whose(written_at: str, what_for: str = "") -> str:
     """Above what a Session told itself, as it comes back: its own word is nobody's consent, and brings no more rights."""
-    return f"Next, written by you {datetime.fromisoformat(written_at).astimezone():%m-%d %H:%M}, not by the user"
+    return f"Next, written by you {datetime.fromisoformat(written_at).astimezone():%m-%d %H:%M}{what_for}, not by the user"
 
 
 def circles(conn: Connection, session_id: str, now: datetime) -> int:
@@ -526,9 +659,9 @@ def circles(conn: Connection, session_id: str, now: datetime) -> int:
 
 
 def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """The waits that lead from this one back to it."""
+    """The waits that lead from this one back to it. A letter can come all the same: only matters in hand hold each other up."""
     path, at = [], start
-    while at is not None and at["on_session"] and (at["session_id"], at["key"]) not in {(row["session_id"], row["key"]) for row in path}:
+    while at is not None and _for_a_matter(conn, at) and (at["session_id"], at["key"]) not in {(row["session_id"], row["key"]) for row in path}:
         path.append(at)
         if (at["on_session"], at["on_key"]) == (start["session_id"], start["key"]):
             return path
@@ -553,22 +686,28 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
                 cancel_bound_run(conn, run, session_id, delivery, withdraw=True)
         conn.execute(sql("DELETE FROM session_who_lines WHERE session_id = :sid"), {"sid": session_id})
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
-        if row["session_id"] != session_id and row["heard"] is None:
-            _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},
+        if row["session_id"] != session_id and row["heard"] is None and row["came_with"] is None:
+            matter = row["address"].partition("/")[2] if _for_a_matter(conn, row) else ""
+            _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": matter, "next": _own(row)},
                   datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     for table in ("session_waits", "session_matters", "matter_news"):
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})
     conn.execute(sql("DELETE FROM runtime_records WHERE id >= :first AND id < :behind"), {"first": f"{_ASKED}{session_id}:", "behind": f"{_ASKED}{session_id};"})
 
 
-#: Matters somebody waits for and whose maker was not asked yet, with how many of his Turns have ended since he last changed the
-#: words. Whoever waits is looked up first: that is a handful, however much is in hand.
+#: One question covers all waits then standing. Start at the oldest uncovered wait or the maker's last words, whichever
+#: came later. Look only at the last ten terminal Turns, by the Session's index, not a scan of its history by terminal_at.
+_SINCE = "coalesce(w.waiting_since, w.written_at)"  # Earlier versions recorded only the date of the words.
+_UNASKED = f"{STANDS} AND (m.asked_at IS NULL OR {_SINCE} > m.asked_at)"
 SOMEBODY_WAITS = (
-    "SELECT m.session_id, m.key, m.set_at, (SELECT count(*) FROM (SELECT 1 FROM session_turns t WHERE t.session_id = m.session_id "
-    f" AND t.created_at > coalesce((SELECT created_at FROM session_turns WHERE id = m.set_turn), m.set_at) AND t.state = 'terminal' LIMIT {SAME_WORDS})) AS turns, "
-    "coalesce((SELECT t.terminal_at FROM session_turns t WHERE t.session_id = m.session_id AND t.state = 'terminal' ORDER BY t.created_at DESC LIMIT 1), m.set_at) AS rests_since "
-    f"FROM (SELECT DISTINCT on_session, on_key FROM session_waits WHERE on_session IS NOT NULL AND {STANDS}) w "
-    "CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key WHERE m.ended IS NULL AND m.asked_at IS NULL")
+    f"WITH standing AS (SELECT w.on_session AS session_id, w.on_key AS key, m.set_at, m.set_turn, min({_SINCE}) AS waiting_since "
+    "FROM session_waits w CROSS JOIN session_matters m ON m.session_id = w.on_session AND m.key = w.on_key "
+    f"WHERE w.on_session IS NOT NULL AND m.ended IS NULL AND {_UNASKED} GROUP BY w.on_session, w.on_key) "
+    "SELECT s.*, (SELECT count(*) FROM (SELECT id, terminal_at FROM session_turns t WHERE t.session_id = s.session_id "
+    f" AND t.state = 'terminal' ORDER BY t.created_at DESC LIMIT {SAME_WORDS}) "
+    "WHERE id IS NOT s.set_turn AND julianday(terminal_at) > julianday(max(s.set_at, s.waiting_since))) AS turns, "
+    "(SELECT t.terminal_at FROM session_turns t WHERE t.session_id = s.session_id AND t.state = 'terminal' ORDER BY t.created_at DESC LIMIT 1) AS last_end "
+    "FROM standing s")
 
 
 def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> bool:
@@ -636,14 +775,14 @@ def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict
 
 
 def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]:
-    """What this Session waits for, the newest first: for which matter (``of``) of whom (``on``), or for his answer to which
-    message (``answer``), and its own message for then."""
+    """What this Session waits for, the newest first: for which matter (``of``) of whom (``on``), or for a letter of his where that is
+    empty, or for the user's answer to which message (``answer``), and its own message for then."""
     standing = waits(conn, session_id)[::-1]
     his, found = _his_to_answer(conn, standing), []
     for wait in standing:
         row = {"name": for_a_person(wait["name"]) or wait["name"], "message": for_a_person(wait["message"]), "since": wait["written_at"]}
         if wait["on_session"]:
-            of = conn.execute(sql("SELECT name FROM session_matters WHERE session_id = :sid AND key = :key"), {"sid": wait["on_session"], "key": wait["on_key"]}).scalar() or wait["on_key"]
+            of = conn.execute(sql("SELECT name FROM session_matters WHERE session_id = :sid AND key = :key AND ended IS NULL"), {"sid": wait["on_session"], "key": wait["on_key"]}).scalar() or ""
             found.append({**row, "on": wait["on_session"], "of": for_a_person(of) or of})
         elif wait["key"] in his:
             room, message_id = his[wait["key"]]
@@ -710,21 +849,23 @@ def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[s
     found = []
     for wait in waits:
         if wait["on_session"]:
-            begun, asked = conn.execute(sql("SELECT begun_at, asked_at FROM session_matters WHERE session_id = :sid AND key = :key"),
-                                        {"sid": wait["on_session"], "key": wait["on_key"]}).first() or (wait["written_at"], None)
-            found.append((wait["on_session"], begun, asked is None))
+            begun, pending = conn.execute(sql(
+                "SELECT begun_at, EXISTS (SELECT 1 FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
+                f"AND {_UNASKED}) FROM session_matters m WHERE m.session_id = :sid AND m.key = :key"),
+                {"sid": wait["on_session"], "key": wait["on_key"]}).first() or (wait["written_at"], False)  # Nobody is asked for a letter.
+            found.append((wait["on_session"], begun, bool(pending)))
     return found
 
 
-def ask(conn: Connection, session_id: str, key: str, now: datetime, *, seen: str | None = None) -> bool:
-    """Ask the maker once where a matter stands that others wait for. ``seen``: since when its words had stood when he was found to
-    rest. New ones have answered it meanwhile, and the one question stays."""
+def ask(conn: Connection, session_id: str, key: str, now: datetime, *, seen: str | None = None, waiting_since: str | None = None) -> bool:
+    """Recheck both the maker's words and the oldest uncovered wait under the writer's lock. A newer wait alone must wait its turn."""
     if not (waiting := waiting_for(conn, session_id).get(key)):
-        return False  # Nobody any more: the one question stays for whoever comes to wait.
+        return False
     row = conn.execute(sql(
-        "UPDATE session_matters SET asked_at = :at WHERE session_id = :sid AND key = :key AND ended IS NULL AND asked_at IS NULL "
-        "AND set_at = coalesce(:seen, set_at) RETURNING *"),
-        {"at": now.isoformat(timespec="milliseconds"), "sid": session_id, "key": key, "seen": seen}).mappings().first()
+        "UPDATE session_matters AS m SET asked_at = :at WHERE session_id = :sid AND key = :key AND ended IS NULL "
+        "AND set_at = coalesce(:seen, set_at) AND EXISTS (SELECT 1 FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
+        f"AND {_UNASKED} AND (:since IS NULL OR {_SINCE} <= :since)) RETURNING *"),
+        {"at": now.isoformat(timespec="milliseconds"), "sid": session_id, "key": key, "seen": seen, "since": waiting_since}).mappings().first()
     if row is None:
         return False
     _tell(conn, session_id, {"kind": "ask", "matter": row["name"], "line": row["line"], "waiting": waiting, "authority_json": row["authority_json"]},

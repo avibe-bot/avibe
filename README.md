@@ -142,7 +142,7 @@ On both, step 3 is one sign-in:
 
 The iPhone app is your Avibe in your pocket: the same conversations, and a notification when something needs you. It connects to the Avibe on your computer. It does not run on its own.
 
-1. **On your computer,** sign in when setup finishes, or later from the bottom of the sidebar. All it takes is an email address. Signing in adds the computer to your account and turns on remote access.
+1. **On your computer,** open **Settings > Devices** and choose **Turn on remote access**. Sign in if asked (all it takes is an email address), choose a name, and bind the computer to your account.
 2. **On your iPhone,** install [TestFlight](https://apps.apple.com/us/app/testflight/id899247664), then open the [Avibe beta invitation](https://testflight.apple.com/join/HXqwMqeX). The app is listed as **Avibe OS** and needs iOS 17.4 or later.
 3. **Sign in** with the same email and pick your computer.
 
