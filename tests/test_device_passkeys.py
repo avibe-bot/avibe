@@ -601,6 +601,20 @@ def test_a_key_of_somebody_else_counts_for_nobody(install, monkeypatch, db):  # 
     assert db.prove(browser, key.touched(asked)) == "late" and db.request(about) == "waiting"
 
 
+def test_one_constant_takes_the_whole_way_out(install, monkeypatch, his, here):  # noqa: F811
+    person, browser, laptop = here(), new_browser(), knock(install, monkeypatch)
+    asked = {"answer": new_key().made(asked_by(person, "make", HERE))}
+    makes(his, key := new_key())
+    signed = {"answer": key.touched(raw(post(laptop, "/auth/new-device/passkey/ask").get_json()["question"]["n"]))}
+    monkeypatch.setattr(passkeys, "SHIPS", False)
+    assert read(his) == read(person, HERE) == {"state": "off"} and "passkey" not in stands(laptop)
+    for who, path, body in ((browser, "", asked), (laptop, "", signed), (laptop, "/ask", {})):
+        assert post(who, "/auth/new-device/passkey" + path, body).get_json() == {"state": "none"}
+    assert post(his, "/api/devices/passkeys/ask", {"do": "make"}).status_code == 409 and stands(laptop)["state"] == "waiting"
+    turn(his, False)
+    assert "touch" not in turn(his, touch=True)
+
+
 def test_not_for_an_organization(install, monkeypatch, his, here):  # noqa: F811
     """Also where there was one before it became an organization's."""
     person, laptop = here(), knock(install, monkeypatch)

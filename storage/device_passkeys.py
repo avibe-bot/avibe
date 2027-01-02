@@ -24,6 +24,8 @@ from storage.vault_webauthn import (
     WebAuthnRpContext, WebAuthnVerificationError, b64decode, b64encode, challenge_hash, passkey_provider, rp_context_from_origin, verify_assertion,
     verify_registration)
 
+# False takes the whole way out: the row, the question after the switch, the page beside the App and the waiting page. A key that was made stays, unused.
+SHIPS = True
 MOST_WRONG = 5
 ASK_SECONDS = 300  # A store has to be unlocked, a code scanned, a PIN typed.
 MOST_OPEN = 8  # Questions about one matter at a time: a page asks anew every minute and a half, and there may be a few pages.
