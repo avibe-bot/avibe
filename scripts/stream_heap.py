@@ -35,9 +35,12 @@ def measure(stage):
 async def observe(native, width):
     import httpx
     from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
-    from core.agent_core.ai.provider import Done, ThreadObservation
-    from core.agent_core.cancel import CancelToken
-    from core.agent_core.harness.context import conversation_history
+    from core.agent_core.agent.loop import Agent
+    from core.agent_core.agent.models import ModelSelection
+    from core.agent_core.ai.provider import ModelCapabilities
+    from core.agent_core.harness.context import ContextConfig
+    from core.agent_core.harness.runtime import RunTranscript
+    from tests.agent_core.fakes import FakeJobHost, FakeModelRouter, InMemoryTranscriptStore, input_row
     from tests.agent_core.ai.test_provider_adapters import _request
     from scripts.gc_pair import batch
     import main
@@ -48,12 +51,20 @@ async def observe(native, width):
     gc.freeze()
     print("CASE", native, width, flush=True)
     measure("base")
-    # No extra wire tree is retained by the fixture. Canonical rows and request
-    # preparation use the same object shape and call/result count on both paths.
-    rows = [batch(i, 1080)[0] for i in range(width)]
-    measure("rows")
-    histories = [conversation_history(entries, True) for entries in rows]
-    measure("projection + detached messages")
+    # Transfer the synthetic rows to the Agent, without keeping a second history in the fake store.
+    pairs = 1080
+
+    class Store(InMemoryTranscriptStore):
+        async def load_for_run(self, sid):
+            return RunTranscript(tuple(await asyncio.to_thread(lambda: batch(int(sid), pairs)[0])))
+
+        def _entries(self, sid, items):
+            return (
+                [replace(r, context_seq=r.context_seq + 2 * pairs) for r in super()._entries(sid, items)]
+                if not self.rows
+                else super()._entries(sid, items)
+            )
+
     release = asyncio.Event()
     ready = asyncio.Event()
     sent = []
@@ -104,7 +115,7 @@ async def observe(native, width):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
 
         async def one(i):
-            req = _request("openai_responses", base_url="http://127.0.0.1/vibey/v1", messages=histories[i][1])
+            req = _request("openai_responses", base_url="http://127.0.0.1/vibey/v1")
             ep = replace(
                 req.endpoint,
                 via_hub=True,
@@ -112,12 +123,28 @@ async def observe(native, width):
                 source_identity="fixture-id",
                 native_responses_grant="fixture-grant" if native else None,
             )
-            req = replace(req, endpoint=ep, thread_observation=ThreadObservation(f"fixture_{i}"))
             adapter = OpenAIResponsesAdapter(client=client, gateway=True)
-            last = [e async for e in adapter.stream(req, CancelToken())][-1]
-            assert isinstance(last, Done), type(last).__name__
-            assert last.message.content[0].text == "done"
-            return last.message.content[0].text
+            capabilities = ModelCapabilities(context_window=16000000, max_output_tokens=4096, supports_tools=True)
+            router = FakeModelRouter(adapter, selections=(ModelSelection(ep, capabilities),))
+            sid = str(i)
+            store = Store()
+            agent = Agent(
+                session_id=sid,
+                models=router,
+                store=store,
+                jobs=FakeJobHost(),
+                tools=(),
+                hooks=(),
+                cwd=str(Path.home()),
+                context=ContextConfig(),
+                system="system",
+            )
+            events = [event async for event in agent.run(input_row("fresh", "continue"), turn_id="turn")]
+            assert events[-1].reason == "completed", (events[-1].reason, [type(e).__name__ for e in events])
+            assert [r.kind for r in store.rows[sid]] == ["input", "response"]
+            answer = store.rows[sid][-1].message
+            assert answer.content[0].text == "done"
+            return answer.content[0].text
 
         tasks = [asyncio.create_task(one(i)) for i in range(width)]
         barrier = asyncio.create_task(ready.wait())
@@ -144,8 +171,6 @@ async def observe(native, width):
             flush=True,
         )
         measure("after replies")
-    histories.clear()
-    rows.clear()
     measure("released")
     gc.unfreeze()
 

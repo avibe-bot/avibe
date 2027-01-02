@@ -12,6 +12,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 11a2142b60a5ac152bfa185c9de9160827cfbc67
+          path: candidate-source
+          sparse-checkout: core/agent_core/agent/loop.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -23,8 +30,17 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --frozen --no-install-project --python "$(command -v python3.12)" -q
-          for width in 1 36; do
-            for route in http native; do
-              .venv/bin/python -IB scripts/stream_heap.py "$route" "$width"
+          f=core/agent_core/agent/loop.py
+          test "$(git hash-object "$f")" = 7aedaec232979aa16d833836c66a05df9a4d3b5c
+          test "$(git hash-object "candidate-source/$f")" = 98a3cd769d3d081ac09982cb968c182d7bbfe1a4
+          for side in master candidate; do
+            if [[ $side == candidate ]]; then cp "candidate-source/$f" "$f"; fi
+            echo "ARM $side"
+            for width in 1 36; do
+              for route in http native; do
+                .venv/bin/python -IB scripts/stream_heap.py "$route" "$width" | tee -a "$RUNNER_TEMP/$side.log"
+              done
             done
+            grep '^PARITY ' "$RUNNER_TEMP/$side.log" > "$RUNNER_TEMP/$side.results"
           done
+          diff -u "$RUNNER_TEMP/master.results" "$RUNNER_TEMP/candidate.results"
