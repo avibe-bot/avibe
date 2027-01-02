@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two Avibes side by side on one hosted machine, each with its own home, program and port: walnut (the newest preview) and hazel (3.3.0).
 homes.py install | start | model | words | look      No account, no model. Everything here is made up, so all of it may be printed."""
-import hashlib, json, os, re, sqlite3, subprocess, sys, time, urllib.error, urllib.request
+import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(os.environ["HOMES_ROOT"])
@@ -106,11 +106,11 @@ def partner(name, command, mark, seconds=90):
 
 def words():
     for name in HOMES:
-        ok = partner(name, """printf 'PUSHWALK 1 %s\\n' "$(date +%s)" | vibe send ses_main --json > "$AVIBE_HOME/said.json"; cat "$AVIBE_HOME/said.json" """, "PUSHWALK 1 ")
+        ok = partner(name, """printf 'PUSHWALK 1 %s\\n' "$(date +%s)" | vibe send main --json > "$AVIBE_HOME/said.json"; cat "$AVIBE_HOME/said.json" """, "PUSHWALK 1 ")
         file = ROOT / name / "avibe/said.json"; print(f"[{name}] said {file.read_text() if file.exists() else None}")
         if ok:
             number = json.loads(file.read_text())["number"]; time.sleep(5)
-            partner(name, f"""printf 'PUSHWALK 11 %s\\n' "$(date +%s)" | vibe send --edit ses_main/{number} --json""", "PUSHWALK 11 ")
+            partner(name, f"""printf 'PUSHWALK 11 %s\\n' "$(date +%s)" | vibe send --edit main/{number} --json""", "PUSHWALK 11 ")
         for r in said(name): print(f"[{name}] {str(r)[:420]}")
         print((ROOT / name / "stub.log").read_text()[-2500:])
 
