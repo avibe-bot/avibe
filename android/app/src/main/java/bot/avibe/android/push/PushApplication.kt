@@ -13,6 +13,7 @@ import com.google.android.gms.common.GoogleApiAvailabilityLight
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import org.json.JSONObject
@@ -167,6 +168,9 @@ private class FirebaseToken(private val context: Context) : PushToken {
         context.packageManager.setComponentEnabledSetting(receiver, PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
             PackageManager.DONT_KILL_APP)
         Tasks.await(messaging.deleteToken(), 15, TimeUnit.SECONDS)
+        // The token belongs to an installation ID, which Google keeps until the app asks for its deletion.
+        // If this fails, the coordinator keeps the deletion pending and runs both steps again.
+        Tasks.await(FirebaseInstallations.getInstance().delete(), 15, TimeUnit.SECONDS)
     }
 }
 
