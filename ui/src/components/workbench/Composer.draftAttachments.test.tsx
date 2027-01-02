@@ -156,6 +156,26 @@ describe('Composer draft attachments', () => {
     expect(screen.queryByText('image.png')).toBeNull();
   });
 
+  it('leaves what was begun since alone when the page keeps the message that did not go', async () => {
+    let resolveSend!: (value: 'kept') => void;
+    sessionDraftAttachmentsCache.write('session-a', [readyAttachment]);
+    render(providers(
+      <Composer
+        sessionId="session-a"
+        initialDraft="send this"
+        onSend={() => new Promise<'kept'>((resolve) => { resolveSend = resolve; })}
+      />,
+    ));
+    await waitFor(() => expect(screen.getByText('image.png')).toBeTruthy());
+    fireEvent.click(screen.getByLabelText(en.chat.compose.send));
+    await waitFor(() => expect(screen.queryByText('image.png')).toBeNull());
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'begun since' } });
+
+    await act(async () => resolveSend('kept'));
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('begun since');
+    expect(screen.queryByText('image.png')).toBeNull();
+  });
+
   it('keeps attachments scoped to the session and supports attachment-only drafts', async () => {
     sessionDraftAttachmentsCache.write('session-a', [readyAttachment]);
     const onSend = vi.fn(async () => undefined);
