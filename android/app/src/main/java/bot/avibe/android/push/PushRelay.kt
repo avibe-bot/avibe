@@ -4,6 +4,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
@@ -37,8 +38,15 @@ internal class HttpPushRelay(private val base: String = RELAY) : PushRelay {
             .header("Accept", "application/json")
             .method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
         return client.newCall(request).execute().use { response ->
-            val bytes = response.body!!.source().apply { require(!request(65537)) }.readByteArray()
-            RelayResponse(response.code, JSONObject(bytes.toString(Charsets.UTF_8)), response.header("Retry-After")?.toIntOrNull())
+            val source = response.body?.source()
+            val json = if (source == null || source.request(65_537L)) JSONObject() else {
+                try {
+                    JSONObject(source.readUtf8())
+                } catch (_: JSONException) {
+                    JSONObject()
+                }
+            }
+            RelayResponse(response.code, json, response.header("Retry-After")?.toIntOrNull())
         }
     }
 }

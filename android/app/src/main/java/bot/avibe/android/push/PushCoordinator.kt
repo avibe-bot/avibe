@@ -33,8 +33,10 @@ private fun JSONObject.record(scope: PushScope): JSONObject? = optJSONObject("re
 private fun JSONObject.authorization() = "AvibeInstallation ${getString("id")}.${getString("secret")}"
 private fun JSONObject.installation() = "/installations/${getString("id")}"
 private fun JSONObject.generation() = getLong("generation")
-private fun JSONObject.requireCurrent(generation: Long) {
-    check(optLong("generation") == generation && has("account"))
+private data class PushActivation(val id: String, val generation: Long)
+private fun JSONObject.activation() = PushActivation(getString("id"), generation())
+private fun JSONObject.requireCurrent(activation: PushActivation) {
+    check(optString("id") == activation.id && optLong("generation") == activation.generation && has("account"))
 }
 
 /** Network calls are serialized separately from state. A local opt-out never waits for a response. */
@@ -99,41 +101,79 @@ internal class PushCoordinator(
         record.put("confirmed", true)
     }
 
-    fun cleanup() = store.serialized { cleanupLocked() }
+    fun cleanup() {
+        store.serialized { cleanupLocked() }
+    }
 
-    private fun cleanupLocked() {
+    private fun cleanupLocked(): Boolean {
         val state = store.change { it }
         val deletion = if (state.optBoolean("deleteToken")) runCatching {
             token.delete()
-            store.change { it.remove("deleteToken") }
+            store.change { if (it.optString("id") == state.optString("id")) it.remove("deleteToken") }
         } else null
         if (state.has("revoke")) {
             val generation = state.getLong("revoke")
-            val response = send("POST", "${state.installation()}/revoke", state.authorization(),
-                JSONObject().put("through_bind_generation", generation))
-            if (response.status != 404) {
-                val reply = response.success(200)
-                check(reply.getString("installation_id") == state.getString("id") &&
-                    reply.getLong("through_bind_generation") == generation && reply.opt("revoked") == true)
-            }
-            store.change {
-                if (it.optLong("revoke") == generation) {
-                    it.remove("revoke")
-                    it.remove("deletions")
+            val revoked = revoke(state, generation)
+            if (revoked) {
+                store.change {
+                    if (it.optString("id") == state.getString("id")) {
+                        if (it.optLong("revoke") == generation) it.remove("revoke")
+                        it.forgetDeletions(state)
+                    }
                 }
             }
+            deletion?.getOrThrow()
+            return revoked
         }
         deletion?.getOrThrow()
-        if (state.has("revoke")) return
-        val pending = state.optJSONObject("deletions") ?: return
+        val pending = state.optJSONObject("deletions") ?: return true
         for (kid in pending.keys()) {
             val response = send("DELETE", "/registrations/$kid", state.authorization(), null)
-            if (response.status != 404 && response.status != 410) {
+            if (!response.relayNotFound("registration_not_found")) {
                 val reply = response.success(200)
                 check(reply.getString("registration_id") == kid && reply.opt("revoked") == true)
             }
             store.change { it.optJSONObject("deletions")?.remove(kid) }
         }
+        return true
+    }
+
+    private fun RelayResponse.relayNotFound(code: String) = status == 404 && error == code && json.opt("ok") == false
+
+    private fun revoke(state: JSONObject, generation: Long): Boolean {
+        val path = "${state.installation()}/revoke"
+        val authorization = state.authorization()
+        fun sendRevoke(through: Long) = send("POST", path, authorization,
+            JSONObject().put("through_bind_generation", through))
+        fun RelayResponse.validate(through: Long) {
+            val reply = success(200)
+            check(reply.getString("installation_id") == state.getString("id") &&
+                reply.getLong("through_bind_generation") == through && reply.opt("revoked") == true)
+        }
+
+        val response = sendRevoke(generation)
+        // A bind can still arrive after a missing installation or a lower generation is observed.
+        if (response.relayNotFound("installation_not_found")) return false
+        if (response.status == 409 && response.error == "stale_generation") {
+            val reported = when (val field = response.json.opt("bind_generation")) {
+                is Int -> field.toLong()
+                is Long -> field
+                else -> error("invalid_revoke_generation")
+            }
+            check(response.json.opt("ok") == false && response.json.opt("installation_id") == state.getString("id") &&
+                reported in 1 until generation)
+            val lower = sendRevoke(reported)
+            if (!lower.relayNotFound("installation_not_found")) lower.validate(reported)
+            return false
+        }
+        response.validate(generation)
+        return true
+    }
+
+    private fun JSONObject.forgetDeletions(snapshot: JSONObject) {
+        val pending = optJSONObject("deletions") ?: return
+        snapshot.optJSONObject("deletions")?.keys()?.forEach { pending.remove(it) }
+        if (pending.length() == 0) remove("deletions")
     }
 
     fun unsubscribe(scope: PushScope) {
@@ -144,31 +184,38 @@ internal class PushCoordinator(
                 .put("instance", scope.instance).put("origin", scope.origin))
             state.records().remove(scope.instance)
         }
-        cleanup()
+        store.serialized { check(cleanupLocked()) { "push_revoke_pending" } }
     }
 
     fun subscribe(scope: PushScope, vapid: String, force: Boolean, binding: PushBinding): JSONObject {
         val hash = vapidHash(vapid)
-        val generation = store.change { check(it.optString("account") == scope.account); it.generation() }
+        val activation = store.change { check(it.optString("account") == scope.account); it.activation() }
         return store.serialized {
+            // A verified missing or lower relay generation leaves cleanup pending. A newer bind can fence it.
             cleanupLocked()
-            val reply = bind(generation, binding)
-            register(scope, generation, hash, force, reply.getJSONArray("active_registration_ids"))
+            val reply = bind(activation, binding)
+            register(scope, activation, hash, force, reply.getJSONArray("active_registration_ids"))
         }
     }
 
     /** A previously valid token may have been invalidated since the last foreground session. */
     fun recheck(account: String, binding: PushBinding) = store.serialized {
-        val generation = store.change {
-            if (it.optString("account") == account && it.optBoolean("tokenRequested")) it.generation() else null
+        val activation = store.change {
+            if (it.optString("account") == account && it.optBoolean("tokenRequested")) it.activation() else null
         } ?: return@serialized
-        bind(generation, binding)
+        bind(activation, binding)
     }
 
-    private fun reconcileActive(generation: Long, active: JSONArray) {
+    private fun reconcileActive(activation: PushActivation, active: JSONArray, bindState: JSONObject) {
         val ids = (0 until active.length()).map(active::getString)
         store.change { state ->
-            state.requireCurrent(generation)
+            state.requireCurrent(activation)
+            val retired = bindState.optLong("revoke")
+            if (retired in 1 until activation.generation && state.optLong("revoke") == retired) {
+                // The higher bind revoked older rows and fenced any late lower-generation bind.
+                state.remove("revoke")
+                state.forgetDeletions(bindState)
+            }
             val records = state.records()
             for (instance in records.keys()) {
                 val record = records.getJSONObject(instance)
@@ -179,15 +226,16 @@ internal class PushCoordinator(
         }
     }
 
-    private fun bind(generation: Long, binding: PushBinding): JSONObject {
-        val state = store.change { it.requireCurrent(generation); it.put("bindSent", true) }
+    private fun bind(activation: PushActivation, binding: PushBinding): JSONObject {
+        val generation = activation.generation
+        val state = store.change { it.requireCurrent(activation); it.put("bindSent", true) }
         val reply = withRetryLimit("binding") { binding.bind(state.getString("id"), state.authorization(), generation) }.success(200, 201)
         check(reply.getString("installation_id") == state.getString("id") && reply.getLong("bind_generation") == generation)
-        reconcileActive(generation, reply.getJSONArray("active_registration_ids"))
+        reconcileActive(activation, reply.getJSONArray("active_registration_ids"), state)
         val provider = if (reply.isNull("provider") && reply.has("provider")) null else reply.getJSONObject("provider")
         val invalid = provider?.getBoolean("invalid") == true
         store.change {
-            it.requireCurrent(generation)
+            it.requireCurrent(activation)
             it.put("tokenRequested", true)
             if (invalid || provider == null) it.put("providerReady", false)
         }
@@ -196,24 +244,25 @@ internal class PushCoordinator(
         val matches = provider != null && !invalid && provider.getString("device_token_sha256") == current.toByteArray().digest() &&
             provider.getString("topic") == TOPIC && provider.getString("environment") == "production" &&
             provider.getLong("provider_generation") == state.optLong("providerGeneration") && state.optString("token") == current
-        if (!matches) patch(generation, current, invalid)
-        else store.change { it.requireCurrent(generation); it.put("providerReady", true) }
+        if (!matches) patch(activation, current, invalid)
+        else store.change { it.requireCurrent(activation); it.put("providerReady", true) }
         return reply
     }
 
     fun refreshToken() = store.serialized {
-        val generation = store.change { if (it.has("account") && it.optBoolean("tokenRequested") && !it.optBoolean("unavailable")) it.generation() else null }
-            ?: return@serialized
+        val activation = store.change {
+            if (it.has("account") && it.optBoolean("tokenRequested") && !it.optBoolean("unavailable")) it.activation() else null
+        } ?: return@serialized
         val current = token.current()
-        if (store.change { it.requireCurrent(generation); it.optString("token") != current || !it.optBoolean("providerReady") }) {
-            patch(generation, current, false)
+        if (store.change { it.requireCurrent(activation); it.optString("token") != current || !it.optBoolean("providerReady") }) {
+            patch(activation, current, false)
         }
     }
 
-    private fun patch(generation: Long, current: String, invalid: Boolean) {
+    private fun patch(activation: PushActivation, current: String, invalid: Boolean) {
         require(current.matches(Regex("[A-Za-z0-9_:.\\-]{32,2048}")))
         val state = store.change {
-            it.requireCurrent(generation)
+            it.requireCurrent(activation)
             if (invalid || it.optString("token") != current || it.optBoolean("providerReady")) {
                 it.put("providerGeneration", Math.addExact(it.optLong("providerGeneration"), 1L))
             }
@@ -224,19 +273,20 @@ internal class PushCoordinator(
             .put("topic", TOPIC).put("environment", "production")
         val response = send("PATCH", "${state.installation()}/provider", state.authorization(), body)
         if (response.status == 503 && response.error == "relay_unavailable") {
-            store.change { it.requireCurrent(generation); it.put("unavailable", true).put("providerReady", false) }
+            store.change { it.requireCurrent(activation); it.put("unavailable", true).put("providerReady", false) }
         }
         val reply = response.success(200)
         check(reply.getString("installation_id") == state.getString("id") && reply.getLong("provider_generation") == number &&
             reply.getString("device_token_sha256") == current.toByteArray().digest() && reply.getString("topic") == TOPIC &&
             reply.getString("environment") == "production" && !reply.getBoolean("invalid"))
-        store.change { it.requireCurrent(generation); it.put("providerReady", true).remove("unavailable") }
+        store.change { it.requireCurrent(activation); it.put("providerReady", true).remove("unavailable") }
     }
 
-    private fun register(scope: PushScope, generation: Long, hash: String, force: Boolean, active: JSONArray): JSONObject {
+    private fun register(scope: PushScope, activation: PushActivation, hash: String, force: Boolean, active: JSONArray): JSONObject {
+        val generation = activation.generation
         val ids = (0 until active.length()).map { active.getString(it).also { id -> require(registrationId.matches(id)) } }
         val state = store.change { data ->
-            data.requireCurrent(generation)
+            data.requireCurrent(activation)
             val old = data.records().optJSONObject(scope.instance)
             if (old == null || old.optString("hash") != hash || old.optString("origin") != scope.origin ||
                 old.optBoolean("revoked") || old.optBoolean("ready") && force) {
@@ -262,18 +312,18 @@ internal class PushCoordinator(
                 val known = record.getJSONArray("replaces")
                 // The relay can report other instances. Never authorize cross-instance deletion.
                 val scoped = (0 until known.length()).map(known::getString).filter { it in observed }
-                store.change { it.requireCurrent(generation); it.record(scope)?.put("replaces", JSONArray(scoped)) }
+                store.change { it.requireCurrent(activation); it.record(scope)?.put("replaces", JSONArray(scoped)) }
                 error("registration_changed")
             }
             if (response.status == 410 && response.error == "registration_revoked") {
-                store.change { it.requireCurrent(generation); it.record(scope)?.put("revoked", true) }
+                store.change { it.requireCurrent(activation); it.record(scope)?.put("revoked", true) }
             }
             val reply = response.success(200, 201)
             check(reply.getString("registration_id") == kid && reply.getString("endpoint") == "$RELAY/$kid" &&
                 reply.getLong("bind_generation") == generation && reply.getString("vapid_key_sha256") == hash)
         }
         return store.change {
-            it.requireCurrent(generation)
+            it.requireCurrent(activation)
             val saved = checkNotNull(it.record(scope))
             check(saved.getString("kid") == kid)
             saved.put("ready", true).subscription()

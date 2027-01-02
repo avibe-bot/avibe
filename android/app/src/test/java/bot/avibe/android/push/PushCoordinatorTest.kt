@@ -22,6 +22,7 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
     var provider: JSONObject? = null
     var unavailable = false
     var nextError: RelayResponse? = null
+    val revokeRequests = mutableListOf<Long>()
     var lastReplacements: List<String> = emptyList()
     var calls = mutableListOf<String>()
     var token = "a".repeat(40)
@@ -42,6 +43,7 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
             credential = authorization
         }
         assertEquals(credential, authorization)
+        if (generation < this.generation) return error(409, "stale_bind_generation")
         if (generation > this.generation) {
             this.generation = generation
             revoked = false
@@ -53,11 +55,13 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
 
     private fun ok() = JSONObject().put("ok", true).put("installation_id", id)
     private fun JSONObject.response() = RelayResponse(200, this)
-    private fun error(code: Int, reason: String) = RelayResponse(code, JSONObject().put("error", JSONObject().put("code", reason)))
+    private fun error(code: Int, reason: String) = RelayResponse(code,
+        JSONObject().put("ok", false).put("error", JSONObject().put("code", reason)))
 
     override fun send(method: String, path: String, authorization: String, body: JSONObject?): RelayResponse {
-        assertEquals(credential, authorization)
         calls.add(method)
+        if (generation == 0L) return error(404, "installation_not_found")
+        assertEquals(credential, authorization)
         nextError?.let { nextError = null; return it }
         val kid = path.substringAfterLast('/')
         val response = when (method) {
@@ -85,11 +89,18 @@ private class FakeRelay : PushRelay, PushBinding, PushToken {
             }
             "POST" -> {
                 assertEquals("/installations/$id/revoke", path)
-                assertEquals(generation, body!!.getLong("through_bind_generation"))
-                revoked = true
-                active.clear()
-                provider = null
-                ok().put("through_bind_generation", generation).put("revoked", true).response()
+                val through = body!!.getLong("through_bind_generation")
+                revokeRequests.add(through)
+                if (through > generation) return RelayResponse(409, JSONObject()
+                    .put("ok", false).put("installation_id", id).put("bind_generation", generation)
+                    .put("error", JSONObject().put("code", "stale_generation")
+                        .put("message", "The registration bind generation is not current.")))
+                if (through == generation) {
+                    revoked = true
+                    active.clear()
+                    provider = null
+                }
+                ok().put("through_bind_generation", through).put("revoked", true).response()
             }
             "DELETE" -> {
                 active.remove(kid)
@@ -232,6 +243,129 @@ class PushCoordinatorTest {
         assertFalse(coordinator.status(scope.copy(account = "bob"), vapid).has("endpoint"))
         coordinator.cleanup()
         assertEquals("absent", coordinator.status(scope, vapid).getString("revokeState"))
+    }
+
+    @Test fun olderRelayGenerationCanBeRevokedWithoutForgettingTheOutstandingBind() {
+        coordinator.consent(scope.account)
+        subscribe()
+        coordinator.retire()
+        coordinator.cleanup()
+        coordinator.consent(scope.account)
+        lateinit var delayedBind: () -> RelayResponse
+        val offline = PushBinding { id, auth, generation ->
+            delayedBind = { relay.bind(id, auth, generation) }
+            RelayResponse(401, JSONObject())
+        }
+        assertTrue(runCatching { coordinator.subscribe(scope, vapid, false, offline) }.isFailure)
+        coordinator.retire()
+        coordinator.cleanup()
+        assertEquals(listOf(1L, 2L, 1L), relay.revokeRequests)
+        assertEquals(2L, store.change { it.getLong("revoke") })
+        assertEquals(200, delayedBind().status)
+        coordinator.cleanup()
+        assertEquals(listOf(1L, 2L, 1L, 2L), relay.revokeRequests)
+        assertFalse(store.change { it.has("revoke") })
+    }
+
+    @Test fun aNewerBindCanFenceAnOutstandingBindWhenTheRelayIsStillBehind() {
+        coordinator.consent(scope.account)
+        subscribe()
+        coordinator.retire()
+        coordinator.cleanup()
+        coordinator.consent(scope.account)
+        lateinit var delayedBind: () -> RelayResponse
+        val offline = PushBinding { id, auth, generation ->
+            if (generation == 2L) delayedBind = { relay.bind(id, auth, generation) }
+            RelayResponse(401, JSONObject())
+        }
+        assertTrue(runCatching { coordinator.subscribe(scope, vapid, false, offline) }.isFailure)
+        coordinator.retire()
+        val next = scope.copy(account = "bob")
+        coordinator.consent(next.account)
+        assertTrue(runCatching { coordinator.subscribe(next, vapid, false, offline) }.isFailure)
+        assertEquals(2L, store.change { it.getLong("revoke") })
+        subscribe(next)
+        assertEquals(3L, relay.generation)
+        assertFalse(store.change { it.has("revoke") })
+        assertEquals("stale_bind_generation", delayedBind().error)
+        assertEquals(1, relay.active.size)
+    }
+
+    @Test fun aMissingInstallationCanStillReceiveAnOutstandingFirstBind() {
+        coordinator.consent(scope.account)
+        lateinit var delayedBind: () -> RelayResponse
+        val offline = PushBinding { id, auth, generation ->
+            delayedBind = { relay.bind(id, auth, generation) }
+            RelayResponse(401, JSONObject())
+        }
+        assertTrue(runCatching { coordinator.subscribe(scope, vapid, false, offline) }.isFailure)
+        coordinator.retire()
+        assertTrue(runCatching { coordinator.unsubscribe(scope) }.isFailure)
+        assertEquals(1L, store.change { it.getLong("revoke") })
+        assertEquals(200, delayedBind().status)
+        coordinator.cleanup()
+        assertEquals(listOf(1L), relay.revokeRequests)
+        assertFalse(store.change { it.has("revoke") })
+    }
+
+    @Test fun malformedStaleGenerationNeverAuthorizesALowerRevoke() {
+        coordinator.consent(scope.account)
+        subscribe()
+        coordinator.retire()
+        coordinator.cleanup()
+        coordinator.consent(scope.account)
+        val offline = PushBinding { _, _, _ -> RelayResponse(401, JSONObject()) }
+        assertTrue(runCatching { coordinator.subscribe(scope, vapid, false, offline) }.isFailure)
+        coordinator.retire()
+        val installation = store.change { it.getString("id") }
+        val malformed = listOf(installation to 0, installation to "1", installation to 2, "foreign" to 1)
+        for ((id, generation) in malformed) {
+            relay.nextError = RelayResponse(409, JSONObject().put("ok", false).put("installation_id", id)
+                .put("bind_generation", generation).put("error", JSONObject().put("code", "stale_generation")))
+            assertTrue(runCatching { coordinator.cleanup() }.isFailure)
+            assertEquals(listOf(1L), relay.revokeRequests)
+            assertEquals(2L, store.change { it.getLong("revoke") })
+        }
+    }
+
+    @Test fun onlyRecognizedRelayNotFoundAcknowledgesAnExactRegistrationDeletion() {
+        coordinator.consent(scope.account)
+        val endpoint = subscribe()
+        relay.nextError = RelayResponse(404, JSONObject())
+        assertTrue(runCatching { coordinator.unsubscribe(scope) }.isFailure)
+        assertEquals(endpoint, coordinator.status(scope, vapid).getString("endpoint"))
+        relay.nextError = RelayResponse(404, JSONObject().put("ok", false)
+            .put("error", JSONObject().put("code", "registration_not_found")))
+        coordinator.cleanup()
+        assertEquals("absent", coordinator.status(scope, vapid).getString("revokeState"))
+    }
+
+    @Test fun proxyNotFoundCannotAcknowledgeAnInstallationRevoke() {
+        coordinator.consent(scope.account)
+        subscribe()
+        coordinator.retire()
+        relay.nextError = RelayResponse(404, JSONObject())
+        assertTrue(runCatching { coordinator.cleanup() }.isFailure)
+        assertEquals(1L, store.change { it.getLong("revoke") })
+        coordinator.cleanup()
+        assertFalse(store.change { it.has("revoke") })
+    }
+
+    @Test fun aResponseFromTheDiscardedInstallationCannotRestoreProviderState() {
+        coordinator.consent(scope.account)
+        val old = store.change { it.getString("id") }
+        relay.afterSend = { method ->
+            if (method == "PATCH") {
+                store.change { it.keys().asSequence().toList().forEach(it::remove) }
+                coordinator.consent(scope.account)
+            }
+        }
+        assertTrue(runCatching { subscribe() }.isFailure)
+        store.change {
+            assertNotEquals(old, it.getString("id"))
+            assertFalse(it.optBoolean("providerReady"))
+        }
+        assertFalse("PUT" in relay.calls)
     }
 
     @Test fun lostRotationResponseDoesNotStartASecondDisplayPath() {
