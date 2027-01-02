@@ -54,24 +54,44 @@ def _patch_single_binary_table(
 
 def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
     table = av._load_digest_table()
-    assert api.AVAULT_VERSION in table.versions
+    release = api._AVAULT_RELEASE
+    windows = api._AVAULT_WINDOWS_RELEASE
+    assert api.AVAULT_VERSION == ((windows if os.name == "nt" else "") or release)
     assert api.AVAULT_SOURCE_MIN_VERSION == "0.1.23"
-    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_SOURCE_MIN_VERSION)
     assert api.AVAULT_MAIL_MIN_VERSION == "0.1.21"
-    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_MIN_VERSION)
     assert api.AVAULT_MAIL_PIECES_MIN_VERSION == mail_pieces.AVAULT_MAIL_PIECES_MIN_VERSION == "0.1.22"
-    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_PIECES_MIN_VERSION)
+    for version in {release, windows or release}:
+        assert api._version_at_least(version, api.AVAULT_SOURCE_MIN_VERSION)
+        assert api._version_at_least(version, api.AVAULT_MAIL_MIN_VERSION)
+        assert api._version_at_least(version, api.AVAULT_MAIL_PIECES_MIN_VERSION)
     targets = {f"{system}-{arch}" for system in ("linux", "macos", "windows") for arch in ("arm64", "x64")}
     assert set(api._AVAULT_ARCHIVES) == targets
     for minor in (8, *range(10, 24)):
         assert set(table.releases[f"0.1.{minor}"]) == targets
-    for target in api._AVAULT_ARCHIVES:
-        pin = av.expected_avault_binary_digest(api.AVAULT_VERSION, target)
-        assert pin is not None, f"missing verified binary pin for {api.AVAULT_VERSION}/{target}"
+    windows_targets = {"windows-arm64", "windows-x64"}
+    if windows:
+        assert windows in table.versions and api._version_at_least(release, windows)
+        assert not api._version_at_least(windows, release)
+        assert set(table.releases[release]) == targets - windows_targets
+        assert set(table.releases[windows]) == targets
+    else:
+        assert set(table.releases[release]) == targets
+    for target in targets:
+        version = windows if windows and target in windows_targets else release
+        pin = av.expected_avault_binary_digest(version, target)
+        assert pin is not None, f"missing verified binary pin for {version}/{target}"
         sha, size = pin
         assert len(sha) == 64
         assert size > 0
-        assert table.by_target_digest[target][sha] == (api.AVAULT_VERSION, size)
+        assert table.by_target_digest[target][sha] == (version, size)
+
+
+def test_avault_release_override_is_windows_only(monkeypatch):
+    for override in ("", "0.1.22"):
+        monkeypatch.setattr(api, "_AVAULT_WINDOWS_RELEASE", override)
+        assert api._avault_release_for("Windows") == (override or api._AVAULT_RELEASE)
+        assert api._avault_release_for("Darwin") == api._AVAULT_RELEASE
+        assert api._avault_release_for("Linux") == api._AVAULT_RELEASE
 
 
 @pytest.mark.parametrize("previous,unknown", [("0.1.21", "0.1.22"), ("0.1.22", "0.1.23")])
@@ -138,6 +158,33 @@ def test_reupgrade_reuses_verified_pin_without_download(monkeypatch, configured)
     assert api.V2Config.load().agents.avault.cli_path == str(managed)
     assert legacy.read_bytes() == old
     assert not api.refresh_avault_if_stale()["changed"]
+
+
+@pytest.mark.parametrize("machine,target", [("AMD64", "windows-x64"), ("ARM64", "windows-arm64")])
+def test_windows_release_never_replaces_newer_verified_install(monkeypatch, machine, target):
+    # Even an unverified file at the repair destination must not let forced
+    # repair replace a different, newer verified installation with the holdback.
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr(api, "_AVAULT_WINDOWS_RELEASE", "0.1.22")
+    monkeypatch.setattr(api, "AVAULT_VERSION", api._avault_release_for(api.platform.system()))
+    newer = b"verified newer build"
+    _patch_single_binary_table(monkeypatch, content=newer, version="0.1.23", target=target,
+                               extra_entries={"older": (b"older", "0.1.22")})
+    binary = av.versioned_avault_path("0.1.23", target)
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(newer)
+    managed = av.versioned_avault_path("0.1.22", target)
+    managed.parent.mkdir()
+    managed.write_bytes(b"wrong")
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(binary))
+    monkeypatch.setattr(api, "_download_pinned_release_file", lambda *_: pytest.fail("downgrade attempted"))
+    assert api._resolve_avault_uncached() == (str(binary.resolve()), "0.1.23")
+    assert api._managed_avault_is_unverified()
+    for result in (api.refresh_avault_if_stale(), api.ensure_avault_installed(force=True), api.install_avault(force=True)):
+        assert result["ok"] and not result["changed"] and result["version"] == "0.1.23"
+        assert result["path"] == str(binary.resolve())
+    assert Path(api._prepare_verified_avault_launch().exec_path).read_bytes() == newer
 
 
 def test_planted_lookalike_is_never_executed_across_status_capabilities_and_channel_verifier(tmp_path, monkeypatch):
