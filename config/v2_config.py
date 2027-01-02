@@ -4437,6 +4437,9 @@ class VibeCloudRemoteAccessConfig:
     session_secret_generation: Optional[str] = None
     session_secret_masked: Optional[str] = None
 
+    # Internal publication receipt. Old installations have no pending handover.
+    _health_handover: str = field(default='', repr=False)
+
     # Only on a resolved copy, never stored: the key that signs sign-ins when it is
     # not ``session_secret``, and until when ``session_secret`` still verifies one.
     _session_signing = None

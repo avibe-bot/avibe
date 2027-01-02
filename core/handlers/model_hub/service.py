@@ -11003,9 +11003,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     def _request_quota_cut(
         self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
-        """What the request's own attempt proved, or after a person's question the wait that stands."""
+        """What the request's own attempt proved, else the wait that stands: after a person's question, and where its own
+        attempt broke off while another request's refusal put the route to rest (Claude Code asks for a title beside the answer)."""
 
-        if pending is None or not pending.asked:
+        if pending is None or (attempted is not None and not pending.asked):
             return attempted
         return quota_cut_or_none(
             lambda: blocked_quota_cut(resolution, self.recovery),

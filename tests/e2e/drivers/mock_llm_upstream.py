@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -813,9 +814,32 @@ def _requested_model(body: object) -> str:
     return "mock-model"
 
 
+_COUNTED_FROM_BYTES = 4096
+
+
+def _as_counted(payload: bytes, body: object) -> bytes:
+    """``payload`` with the input tokens a request of this size has; a small one keeps its frozen 12.
+
+    Model Hub takes an address that reports next to nothing for a large request for one that did not read it, and
+    applies its configuration anew. The bound lies well below its 32 KiB, for the engine rewrites what it passes on.
+    """
+
+    size = len(json.dumps(body).encode("utf-8"))
+    if size < _COUNTED_FROM_BYTES:
+        return payload
+    read = size // 4
+    payload = re.sub(rb'"(input_tokens|prompt_tokens)":12\b', rb'"\1":%d' % read, payload)
+    return re.sub(rb'"total_tokens":17\b', b'"total_tokens":%d' % (read + 5), payload)
+
+
 def _buffered_response(
     protocol: str, body: object
 ) -> dict[str, Any]:
+    payload = json.dumps(_buffered_shape(protocol, body), separators=(",", ":")).encode("utf-8")
+    return json.loads(_as_counted(payload, body))
+
+
+def _buffered_shape(protocol: str, body: object) -> dict[str, Any]:
     model = _requested_model(body)
     if protocol == "anthropic":
         return {
@@ -906,10 +930,12 @@ def _stream_frames(
 ) -> list[bytes]:
     model = _requested_model(body)
     if protocol == "anthropic":
-        return _anthropic_stream_frames(model)
-    if protocol == "openai_responses":
-        return _responses_stream_frames(model)
-    return _chat_stream_frames(model)
+        frames = _anthropic_stream_frames(model)
+    elif protocol == "openai_responses":
+        frames = _responses_stream_frames(model)
+    else:
+        frames = _chat_stream_frames(model)
+    return [_as_counted(frame, body) for frame in frames]
 
 
 def _anthropic_stream_frames(model: str) -> list[bytes]:

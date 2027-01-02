@@ -169,7 +169,11 @@ def _shipping_preparation():
                 except Exception:
                     logging.getLogger(__name__).debug('ASGI preload deferred', exc_info=True)
                 _preload_transport_libraries(config, pending)
+                join_started = time.monotonic()
                 state = pending.result()
+                logging.getLogger(__name__).info(
+                    'Startup phase=staging_join duration_ms=%d', round((time.monotonic() - join_started) * 1000),
+                )
             prepare.device_storage = state
             if state.state == 'ready':
                 from uuid import uuid4
@@ -353,6 +357,27 @@ def _load_controller(config: Any, logger: logging.Logger):
         from core.controller import Controller
 
         logger.info("Startup phase=import_controller duration_ms=%d", round((time.monotonic() - started) * 1000))
+
+        # Storage has finished. Use any remaining config wait for adapter
+        # code, still on this thread: an SDK alone need not load its adapter's
+        # dependencies. Only IMFactory sees the resolved roster and constructs
+        # clients. A paused transport's import failure must not veto startup.
+        from importlib import import_module
+
+        for platform in getattr(config, 'enabled_platforms', lambda: ())():
+            if pending.done():
+                break
+            if platform_registry.is_workbench_platform(platform):
+                continue
+            try:
+                descriptor = platform_registry.get_platform_descriptor(platform)
+                started = time.monotonic()
+                import_module(descriptor.client_module)
+            except Exception:
+                logger.debug('Adapter preload deferred', exc_info=True)
+            else:
+                logger.info('Startup phase=import_transport.%s duration_ms=%d', descriptor.id,
+                            round((time.monotonic() - started) * 1000))
         return Controller, pending.result()
 
 

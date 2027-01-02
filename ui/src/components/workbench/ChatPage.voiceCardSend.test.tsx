@@ -493,7 +493,7 @@ const clickCardSend = (text: string) => {
   fireEvent.click(btn!);
 };
 
-const holdAndSpeak = async (spoken: string, pointerId = 1) => {
+const holdAndRelease = async (pointerId = 1) => {
   const beforeCount = pipeline.takes.length;
   const box = document.querySelector<HTMLElement>('[data-hold-to-talk="ready"]');
   expect(box).toBeTruthy();
@@ -527,6 +527,11 @@ const holdAndSpeak = async (spoken: string, pointerId = 1) => {
       clientY: 730,
     }));
   });
+  return fake;
+};
+
+const holdAndSpeak = async (spoken: string, pointerId = 1) => {
+  const fake = await holdAndRelease(pointerId);
   await act(async () => {
     fake.resolve(spoken);
     await Promise.resolve();
@@ -636,6 +641,47 @@ describeInRooms(
     return view;
   };
 
+  // The card of the hold itself, while it finishes or after it was cut.
+  const holdCard = () => document.querySelector('[role="dialog"]');
+
+  it('takes the card away when the bubble is drawn, and brings it back with the words when the send fails', async () => {
+    await openChat();
+    await holdAndSpeak('only once please', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(ownBubblesWith('only once please')).toHaveLength(1);
+    expect(holdCard()).toBeNull();
+
+    await act(async () => posts[0]!.reply.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 })));
+    await waitFor(() => expect(holdCard()?.textContent).toContain('only once please'));
+    expect(ownBubblesWith('only once please')).toHaveLength(0);
+  });
+
+  it('keeps the card away when the server\'s own row comes before the answer', async () => {
+    await openChat();
+    await holdAndSpeak('the row comes first', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const row = serverRow(posts[0]!, 'm-row-first');
+    serverMessages.push(row);
+    act(() => mocks.events!.onMessageNew!(row as never));
+    await waitFor(() => expect(ownBubblesWith('the row comes first')[0]!.closest('[data-message-id]')?.getAttribute('data-message-id')).toBe('m-row-first'));
+    expect(holdCard()).toBeNull();
+    await act(async () => posts[0]!.reply.resolve(Response.json(row, { status: 201 })));
+    expect(holdCard()).toBeNull();
+  });
+
+  it('shows the card of the next one while its words are still being found', async () => {
+    await openChat();
+    await holdAndSpeak('the first went', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const row = serverRow(posts[0]!, 'm-first-went');
+    serverMessages.push(row);
+    await act(async () => posts[0]!.reply.resolve(Response.json(row, { status: 201 })));
+    await waitFor(() => expect(ownBubblesWith('the first went')).toHaveLength(1));
+
+    await holdAndRelease();
+    expect(holdCard()).not.toBeNull();
+  });
+
   it('after an uncertain 503 while a second hold runs, keeps the words once, sends from the card with the SAME client id, and settles once', async () => {
     await openChat();
 
@@ -648,6 +694,7 @@ describeInRooms(
     expect(ownBubblesWith('first spoken take')).toHaveLength(1);
     expect(keptCardsWith('first spoken take')).toHaveLength(0);
     expect(visibleCopiesOf('first spoken take')).toBe(1);
+    expect(holdCard()).toBeNull();
 
     // Hold #2 detaches Hold #1 and finishes while POST #1 is still waiting.
     await holdAndSpeak('second spoken take', 2);

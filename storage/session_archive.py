@@ -36,6 +36,11 @@ CREATE TABLE archived_message_loc (
     message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX ix_archived_message_loc_chunk ON archived_message_loc(session_id, chunk_idx);
+CREATE TABLE archived_key_loc (
+    namespace TEXT NOT NULL, key TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key, session_id)
+) WITHOUT ROWID;
+CREATE INDEX ix_archived_key_loc_session ON archived_key_loc(session_id, kind, chunk_idx);
 """
 _NAME = 'archive.sqlite'
 _PREFIX = 'archive.live:'
@@ -48,6 +53,14 @@ _TIMES = {
 
 class ArchiveUnavailable(sqlite3.DatabaseError):
     """Never turn a failed lookup of an authoritative generation into an empty chat."""
+
+    code = 'archive_unavailable'
+    recovery_action = 'restore_matching_archive'
+
+    def __init__(self, message: str = 'archive_unavailable', *, sessions=()):
+        super().__init__(message)
+        self.affected_session_ids = list(sessions)
+        self.session_id = next(iter(self.affected_session_ids), None)
 
     @property
     def damaged(self) -> bool:
@@ -74,13 +87,9 @@ def pair_lock(registry: Path) -> MigrationFileLock:
     return MigrationFileLock(path, timeout_seconds=60, _handle_validator=valid)
 
 
-def present(path: Path) -> bool:
-    """A cold file is always a standalone DELETE-mode database between writes.
-
-    Never copy the main file of an interrupted transaction as a good snapshot.
-    Do not try to recover (or create) anything on a reader's behalf.
-    """
-    for suffix in ('-journal', '-wal', '-shm'):
+def present(path: Path, *, reading=False) -> bool:
+    """Raw copies require a standalone image. SQLite reads may see a journal."""
+    for suffix in (('-wal', '-shm') if reading else ('-journal', '-wal', '-shm')):
         _require(not os.path.lexists(str(path) + suffix))
     try:
         info = path.lstat()
@@ -91,18 +100,51 @@ def present(path: Path) -> bool:
     return True
 
 
-def check_schema(db: sqlite3.Connection) -> None:
-    _require(db.execute('PRAGMA journal_mode').fetchone() == ('delete',))
-    _require(db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='table'
-        AND name IN ('archived_sessions','archived_chunks','archived_message_loc')""").fetchone() == (3,))
+def readable(path: Path) -> None:
+    """Recover a killed writer, never copy an in-flight family or create a DB.
+
+    A caller may already own a registry writer. Never wait indefinitely for
+    the pair lock. While a live collector owns it, SQLite can still read the
+    previous committed image via its normal DELETE-mode locking protocol.
+    """
+    _require(present(path, reading=True))
+    journal = path.with_name(path.name + '-journal')
+    if not os.path.lexists(journal):
+        return
+    from storage.archive_backup import _recover_journal
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        info = journal.lstat()
+    except FileNotFoundError:
+        return
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.lstat().st_nlink == 1 and not (
+        getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+    lock = pair_lock(path)
+    lock.timeout_seconds = 0.15
+    try:
+        with lock:
+            _recover_journal(path)
+    except MigrationLockTimeout:
+        pass  # A live writer: let SQLite acquire a bounded shared read lock.
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorcode', None) not in (5, 6) and 'locked' not in str(exc):  # BUSY / LOCKED, incl. Python 3.10
+            raise
+
+
+def check_schema(db: sqlite3.Connection, *, attached=False) -> None:
+    schema = 'archive' if attached else 'main'
+    _require(db.execute(f'PRAGMA {schema}.journal_mode').fetchone()[0] == 'delete')
+    _require(db.execute(f"""SELECT count(*) FROM {schema}.sqlite_schema WHERE type='table'
+        AND name IN ('archived_sessions','archived_chunks','archived_message_loc','archived_key_loc')""").fetchone()[0] == 4)
 
 
 @contextmanager
 def reader(path: Path) -> Iterator[sqlite3.Connection]:
     """Fresh connection, including for verification immediately after a cold commit."""
     try:
-        _require(present(path))
-        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+        readable(path)
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=0.5)) as db:
             db.execute('PRAGMA trusted_schema = OFF')
             db.execute('BEGIN')
             check_schema(db)
@@ -177,43 +219,117 @@ def time_bounds(kind: str, rows: list[dict]) -> tuple[str, str]:
     return min(times), max(times)
 
 
-def chunks(db: sqlite3.Connection, sid: str, pointer: str) -> Iterator[tuple[str, list[dict], dict]]:
-    """Stream one complete verified bundle. Caller owns the reader snapshot."""
+def native_key(platform, scope_id, native_id):
+    # Match both partial unique indexes, including NULL vs empty scope.
+    return json.dumps([platform, scope_id, native_id], separators=(',', ':'))
+
+
+def lookup_key(kind, row):
+    if kind == 'messages' and row.get('native_message_id') is not None:
+        return 'msg_native', native_key(row['platform'], row['scope_id'], row['native_message_id'])
+    if kind == 'message_deliveries' and row.get('dedupe_key') is not None:
+        return 'delivery_dedupe', row['dedupe_key']
+    return None
+
+
+def lookup_keys(kind, row):
+    if key := lookup_key(kind, row):
+        yield key
+    if kind == 'message_deliveries':
+        yield 'delivery_id', row['id']
+
+
+def manifest_for(db, sid, pointer, *, attached=False):
+    """Authenticate counts and bounds even for a negative locator probe."""
     live = json.loads(pointer)
     generation, digest = live['generation'], live['bundle_sha256']
     _require(isinstance(generation, str) and generation and isinstance(digest, str))
-    actual = db.execute('SELECT schema_version,generation,bundle_sha256 FROM archived_sessions WHERE session_id=?',
+    schema = 'archive' if attached else 'main'
+    actual = db.execute(f'SELECT schema_version,generation,bundle_sha256 FROM {schema}.archived_sessions WHERE session_id=?',
                         (sid,)).fetchone()
-    _require(actual == (1, generation, digest))
-    manifest = db.execute('''SELECT kind,chunk_idx,min_at,max_at,row_count,raw_bytes,codec,sha256
-        FROM archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
-    encoded = json.dumps([1, sid, generation, manifest], separators=(',', ':')).encode()
+    _require(actual is not None and tuple(actual) == (1, generation, digest))
+    manifest = db.execute(f'''SELECT kind,chunk_idx,min_at,max_at,row_count,raw_bytes,codec,sha256
+        FROM {schema}.archived_chunks WHERE session_id=? ORDER BY kind,chunk_idx''', (sid,)).fetchall()
+    encoded = json.dumps([1, sid, generation, list(map(tuple, manifest))], separators=(',', ':')).encode()
     _require(manifest and hashlib.sha256(encoded).hexdigest() == digest)
-    indices, last = {}, {}
+    indices = {}
     messages = 0
     for kind, idx, low, high, count, size, codec, sha in manifest:
         _require(kind in _TIMES and idx == indices.get(kind, 0) and codec == 'zlib')
         _require(type(count) is int and 1 <= count <= 100)
         indices[kind] = idx + 1
-        data, = db.execute('''SELECT CASE WHEN length(data) <= ? THEN data END FROM archived_chunks
+        _require(isinstance(low, str) and isinstance(high, str) and low <= high)
+        if kind == 'messages':
+            messages += count
+    _require(db.execute(f'SELECT count(*) FROM {schema}.archived_message_loc WHERE session_id=?', (sid,)).fetchone()[0] == messages)
+    return generation, manifest
+
+
+def chunks(db: sqlite3.Connection, sid: str, pointer: str, *, select_chunk=None, attached=False) -> Iterator[tuple[str, list[dict], dict]]:
+    """Publication, restore and rehydration check row order across every frame."""
+    generation, manifest = manifest_for(db, sid, pointer, attached=attached)
+    schema = 'archive' if attached else 'main'
+    last = {}
+    keys = 0
+    for kind, idx, low, high, count, size, codec, sha in manifest:
+        if select_chunk is not None and not select_chunk(kind, idx, low, high):
+            continue
+        data, = db.execute(f'''SELECT CASE WHEN length(data) <= ? THEN data END FROM {schema}.archived_chunks
             WHERE session_id=? AND kind=? AND chunk_idx=?''', (_MAX_BYTES + 1024 * 1024, sid, kind, idx)).fetchone()
         rows, refs, last[kind] = _unpack(data, size, sha, sid, generation, kind, idx, count, last.get(kind))
         _require(time_bounds(kind, rows) == (low, high))
         if kind == 'messages':
-            located = db.execute('SELECT message_id FROM archived_message_loc WHERE session_id=? AND chunk_idx=?',
+            located = db.execute(f'SELECT message_id FROM {schema}.archived_message_loc WHERE session_id=? AND chunk_idx=?',
                                  (sid, idx)).fetchall()
             _require(len(located) == count and {mid for mid, in located} == {r['id'] for r in rows})
-            messages += count
+        if kind in ('messages', 'message_deliveries'):
+            expected = [key for row in rows for key in lookup_keys(kind, row)]
+            located = db.execute(f'''SELECT namespace,key FROM {schema}.archived_key_loc
+                WHERE session_id=? AND kind=? AND chunk_idx=?''', (sid, kind, idx)).fetchall()
+            _require(len(expected) == len(located) and set(expected) == set(map(tuple, located)))
+            keys += len(expected)
         yield kind, rows, refs
-    _require(db.execute('SELECT count(*) FROM archived_message_loc WHERE session_id=?', (sid,)).fetchone() == (messages,))
+    if select_chunk is None:
+        _require(db.execute(f'SELECT count(*) FROM {schema}.archived_key_loc WHERE session_id=?', (sid,)).fetchone()[0] == keys)
 
 
-def live_pointers(hot: Path) -> list[tuple[str, str]]:
+def participates(db: sqlite3.Connection) -> bool:
+    """Preserve legacy transaction boundaries until the representation cut.
+
+    No mover may publish even the first generation before epoch 5. From
+    that cut on, always reserve before deciding a writer has no pointer,
+    even when every generation has just been rehydrated. The other arm
+    admits live pointers independently of epoch (including rehearsal).
+    """
+    try:
+        return db.execute("""SELECT 1 FROM main.state_meta WHERE key GLOB 'archive.live:*'
+            OR (key='compatibility_epoch' AND CAST(value_json AS INTEGER)>=5) LIMIT 1""").fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if str(exc) == 'no such table: main.state_meta':
+            return False
+        raise
+
+
+def pointers(db: sqlite3.Connection, sessions=None) -> dict[str, str]:
+    """Use the caller's pinned registry snapshot. Old schemas need no sibling."""
+    if sessions is not None and not sessions:
+        return {}
+    try:
+        if sessions is not None:
+            return {sid: row[0] for sid in sessions if sid and (row := db.execute(
+                'SELECT value_json FROM main.state_meta WHERE key=?', (_PREFIX + sid,)).fetchone())}
+        return {key[len(_PREFIX):]: pointer for key, pointer in db.execute(
+            "SELECT key,value_json FROM main.state_meta WHERE key GLOB 'archive.live:*'")}
+    except sqlite3.OperationalError as exc:
+        if str(exc) == 'no such table: main.state_meta':
+            return {}
+        raise
+
+
+def live_pointers(hot: Path) -> dict[str, str]:
     """Read authority from the frozen registry image, never the newer live file."""
     with closing(sqlite3.connect(hot.as_uri() + '?mode=ro', uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'").fetchone():
-            return []
-        return db.execute("SELECT key,value_json FROM state_meta WHERE key GLOB 'archive.live:*'").fetchall()
+        return pointers(db)
 
 
 def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
@@ -238,8 +354,7 @@ def verify_pair(hot: Path, cold: Path, *, deep: bool) -> str | None:
                 FROM archived_sessions ORDER BY session_id'''):
             receipt.update(json.dumps([sid, version, generation, digest], separators=(',', ':')).encode())
             sessions[sid] = (version, generation, digest)
-        for key, pointer in pointers:
-            sid = key[len(_PREFIX):]
+        for sid, pointer in pointers.items():
             live = json.loads(pointer)
             _require(sessions.get(sid) == (1, live['generation'], live['bundle_sha256']))
             if deep:
