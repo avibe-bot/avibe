@@ -1861,7 +1861,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
             sendPcm: () => true,
             finish: async () => ({ text: '你好', cleanup: 'success' }),
             abort: vi.fn(),
-            timings: () => ({ tokenMs: 2, wsOpenMs: 0, readyMs: 180 }),
+            timings: () => ({ tokenMs: 2, wsOpenMs: 0, readyMs: 180, asrFinishMs: 220, cleanupMs: 410 }),
           };
         },
         createPipeline: (options) => {
@@ -1900,6 +1900,8 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         firstSpeechMs: 370,
         wsOpenMs: 0,
         readyMs: 180,
+        asrFinishMs: 220,
+        cleanupMs: 410,
       });
     } finally {
       vi.useRealTimers();
