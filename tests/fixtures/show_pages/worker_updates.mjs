@@ -39,10 +39,10 @@ async function reachesB(context, phase) {
   const listed = () => page.evaluate(async () => {
     const registration = await navigator.serviceWorker.getRegistration()
     const state = worker => worker ? [worker.scriptURL, worker.state] : null
-    return registration && {
+    return registration ? {
       active: state(registration.active), waiting: state(registration.waiting),
       installing: state(registration.installing), controlled: !!navigator.serviceWorker.controller,
-    }
+    } : null
   })
   let still = await listed()
   for (let i = 0; i < 100 && still; i++) {
