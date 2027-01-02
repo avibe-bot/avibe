@@ -346,6 +346,35 @@ jobs:
           else
             python3 row17/two_engines.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$HOW" "$REST"
           fi
+  away:
+    if: contains(github.event.head_commit.message, '[away]')
+    name: The provider is away, ${{ matrix.row }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ["new 503", "new down", "new 429 restart", "3.3.1rc9 503"]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          source row17/away.env; read -r WHICH REST <<< "${{ matrix.row }}"
+          if [ "$WHICH" = new ]; then gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
+          else gh release download "gh-v$WHICH" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
+          W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
+          sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
+          PYTHONDONTWRITEBYTECODE=1 python3 row17/away.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" $REST
   together:
     if: contains(github.event.head_commit.message, '[together]')
     name: Refused together, ${{ matrix.version }}, ${{ matrix.how }}
