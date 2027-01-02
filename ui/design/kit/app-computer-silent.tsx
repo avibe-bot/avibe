@@ -6,12 +6,18 @@ import { CameraOff, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useDraft } from './draft';
 
-/** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`), where the App puts it: above
- *  what the page keeps at its bottom edge. Shipped; one line each, as the App cuts them. */
-export function KeptPageCard({ instance, dismiss = true }: { instance: string; dismiss?: boolean }) {
+/** The App's card over a kept page (`RuntimeCachedPageTimeoutBanner`): shipped; one line each, as the
+ *  App cuts them. It stands clear of the field by default; `asBuilt` puts it where the App's fixed
+ *  distance from the bottom edge puts it today. */
+export function KeptPageCard({ instance, asBuilt = false }: { instance: string; asBuilt?: boolean }) {
   const t = useDraft();
   return (
-    <div className="pointer-events-none absolute inset-x-4 bottom-[calc(env(safe-area-inset-bottom)+4.5rem)] z-30">
+    <div
+      className={cn(
+        'pointer-events-none fixed inset-x-4 z-[60]',
+        asBuilt ? 'bottom-[calc(env(safe-area-inset-bottom)+4.5rem)]' : 'bottom-[calc(env(safe-area-inset-bottom)+6.375rem)]',
+      )}
+    >
       <div
         role="status"
         data-kept-page-card=""
@@ -22,7 +28,7 @@ export function KeptPageCard({ instance, dismiss = true }: { instance: string; d
           <p className="mt-0.5 truncate text-xs leading-4 text-muted">{t('显示的是上次的内容', 'Showing what was here last')}</p>
         </div>
         <span className="shrink-0 rounded-full bg-primary/15 px-3 py-1 text-[15px] leading-5 text-primary-ink">{t('重试', 'Retry')}</span>
-        {dismiss && <X aria-hidden className="size-4 shrink-0 text-muted" />}
+        <X aria-hidden className="size-4 shrink-0 text-muted" />
       </div>
     </div>
   );
@@ -33,9 +39,10 @@ export function KeptPageCard({ instance, dismiss = true }: { instance: string; d
 export function NothingKeptScreen({ instance, detail = true }: { instance: string; detail?: boolean }) {
   const t = useDraft();
   return (
-    <div className="flex h-full flex-col items-center justify-center bg-background px-8 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-center text-foreground">
+    <div className="flex h-full flex-col items-center justify-center bg-background px-6 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-center text-foreground">
       <WifiOff aria-hidden className="size-12 text-muted" />
-      <h1 className="mt-4 text-[22px] font-bold leading-7">{t(`暂时连不上 ${instance}`, `Can't reach ${instance}`)}</h1>
+      {/* The name stays whole when the title takes two lines. */}
+      <h1 className="mt-4 text-[22px] font-bold leading-7">{t('暂时连不上', "Can't reach")} <span className="inline-block">{instance}</span></h1>
       {detail && <p className="mt-2 text-[15px] leading-5 text-muted">{t('请检查网络连接后重试。', 'Check the connection and try again.')}</p>}
       <div className="mt-6 flex flex-col items-center gap-3 text-[15px] leading-5">
         <span className="rounded-full bg-primary px-4 py-2 font-medium text-primary-foreground">{t('重试', 'Try Again')}</span>
@@ -56,7 +63,7 @@ export function CodeScanner({ instance, state = 'scanning' }: { instance: string
   const line = {
     scanning: [t('在电脑上打开', 'On your computer, open'), t('设置 › 设备 › 添加设备', 'Settings › Devices › Add a device')],
     wrong: [t(`这不是 ${instance} 的二维码`, `This code isn't ${instance}'s`)],
-    expired: [t('这个码已失效，', 'This code has expired.'), t('请在电脑上重新打开「添加设备」', 'Open “Add a device” on your computer again')],
+    expired: [t('这个码已失效，', 'This code has expired.'), t('请在电脑上重新打开「添加设备」', 'Reopen “Add a device” on your computer')],
     noCamera: [],
   }[state];
   return (

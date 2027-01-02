@@ -34,11 +34,11 @@ const kept = (api: Record<string, unknown> = {}) => chatFixtures({
   api: { ...config, ...api },
   extra: { nativeShell: IOS_APP_CAPABILITIES, nativeInstanceName: NAME },
 });
-const conversation = () => (
-  <div className="relative h-full">
+const conversation = (asBuilt = false) => () => (
+  <>
     {chatPhone()}
-    <KeptPageCard instance={NAME} />
-  </div>
+    <KeptPageCard instance={NAME} asBuilt={asBuilt} />
+  </>
 );
 
 const base = { ...IPHONE_17_PRO, status: 'proposed' as const };
@@ -51,7 +51,8 @@ const scan = (name: string, title: string, state: ScanState) => ({
 });
 
 const designFrames = frames([
-  { ...base, name: 'kept', title: 'App · 电脑没有回应 · 留着的对话：输入框上方一张 App 自己的卡片', route: chatRoute(), fixtures: kept(), render: conversation },
+  { ...base, name: 'kept', title: 'App · 电脑没有回应 · 留着的对话：输入框上方一张 App 自己的卡片', route: chatRoute(), fixtures: kept(), render: conversation() },
+  { ...base, name: 'kept-as-built', title: 'App · 电脑没有回应 · 留着的对话：卡片按 App 今天的固定距离，压到输入框上', route: chatRoute(), fixtures: kept(), render: conversation(true) },
   {
     ...base,
     name: 'kept-unsent',
@@ -60,7 +61,7 @@ const designFrames = frames([
     fixtures: kept(silent),
     click: [{ fill: '[contenteditable="true"]', text: TEXT }, 'role=button[name="{t:chat.compose.send}"]'],
     wait: 400,
-    render: conversation,
+    render: conversation(),
   },
   { ...base, name: 'empty-today', title: 'App · 电脑没有回应 · 没有留着的内容：今天的页面加一个按钮', render: () => <NothingKeptScreen instance={NAME} /> },
   { ...base, name: 'empty-short', title: 'App · 电脑没有回应 · 没有留着的内容：更短的一版，不猜原因', render: () => <NothingKeptScreen instance={NAME} detail={false} /> },
