@@ -62,7 +62,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         signed, viewer, did = phone(cfg,'test-iphone')
         _, wrong, _ = phone(cfg,'different-install')
         who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=cfg.remote_access.vibe_cloud.instance_id,
-                                   instance_role='owner',instance_kind='personal')
+                                   instance_role='owner',instance_kind='personal',instance_access_source='owner')
         ctx = schedule.Invocation(None,who)
         with upgraded_home() as verified:
             assert verified.private is not None

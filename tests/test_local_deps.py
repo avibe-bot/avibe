@@ -105,6 +105,7 @@ def _fake_avault_archive(
     content: bytes | None = None,
     *,
     member_name: str = "avault",
+    helper: str | None = None,
 ) -> bytes:
     if content is None:
         content = f"#!/bin/sh\necho avault {api.AVAULT_VERSION}\n".encode()
@@ -114,6 +115,10 @@ def _fake_avault_archive(
         info.size = len(content)
         info.mode = 0o755
         archive.addfile(info, io.BytesIO(content))
+        if helper:
+            sibling = tarfile.TarInfo(helper)
+            sibling.size = len(helper)
+            archive.addfile(sibling, io.BytesIO(helper.encode()))
     return raw.getvalue()
 
 
@@ -124,6 +129,7 @@ def _installable_avault_release(
     sha256: str | None = None,
     content: bytes | None = None,
     version: str | None = None,
+    helper: str | None = None,
 ):
     from core import avault_verification
 
@@ -133,7 +139,7 @@ def _installable_avault_release(
     if content is None:
         content = f"#!/bin/sh\necho avault {release_version}\n".encode()
     member_name = api._avault_binary_name_for_target(target)
-    archive = _fake_avault_archive(content=content, member_name=member_name)
+    archive = _fake_avault_archive(content=content, member_name=member_name, helper=helper)
     monkeypatch.setattr(api, "_AVAULT_ARCHIVES", {target: (sha256 or hashlib.sha256(archive).hexdigest(), len(archive))})
     bin_digest = hashlib.sha256(content).hexdigest()
     bin_size = len(content)
@@ -602,6 +608,49 @@ def test_install_avault_checks_keychain_authorization_after_replacing_a_binary(
     assert out["ok"] is True
     assert (calls.read_text().splitlines() if calls.exists() else []) == expected_calls
     assert api.get_avault_authorization_status()["required"] is required
+
+
+@pytest.mark.skipif(os.name == "nt", reason="resident agent platforms")
+def test_source_sibling_survives_upgrade_under_running_binary_and_rollback(monkeypatch, tmp_path):
+    """A stub running from the real staged exec dir reads its own inert sibling *after* upgrade."""
+    import subprocess
+
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(api, "_reset_avault_agent_after_binary_change", lambda **_: None)
+    installed = tmp_path / "bin" / "avault"
+    monkeypatch.setattr(api, "_avault_managed_bin_path", lambda target=None: installed)
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(installed))
+    monkeypatch.setattr(api, "_persist_avault_cli_path", lambda _: None)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    def install(digit):
+        sibling = "avault-op-" + digit * 12
+        content = (
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = source ]; then echo '{{\"file\":\"{sibling}\"}}'; exit 0; fi\n"
+            f"echo ready; read line; cat ./{sibling}\n"
+        ).encode()
+        _installable_avault_release(monkeypatch, target="linux-x64", content=content, helper=sibling)
+        assert api.install_avault(force=True)["ok"]
+        assert api.avault_supports_onepassword()
+        launch = api._prepare_verified_avault_launch()
+        assert (Path(launch.exec_dir) / sibling).read_text() == sibling
+        return launch
+
+    first = install("1")
+    with subprocess.Popen([first.exec_path], cwd=first.exec_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as old:
+        try:
+            assert old.stdout.readline() == b"ready\n"
+            assert install("2").exec_dir != first.exec_dir
+            assert old.communicate(b"continue\n", timeout=5)[0] == b"avault-op-111111111111"
+        finally:
+            if old.poll() is None:
+                old.kill()
+    assert install("1").exec_dir == first.exec_dir
+    assert installed.with_name("avault-op-222222222222").is_file()
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    assert not api.avault_supports_onepassword()
 
 
 def test_refresh_avault_upgrades_beside_verified_legacy_and_activates_pin(monkeypatch):

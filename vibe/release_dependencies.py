@@ -44,6 +44,10 @@ class Refused(Exception):
     """A signed document that must not be used; the message is for the log."""
 
 
+class WrongFile(ValueError):
+    """A downloaded wheel is not the one its release names. Another proxy or index does not help."""
+
+
 # BEGIN GENERATED SIGNATURE CHECK
 ROOTS = {
     "program-layer-root-1": "038c1aac0604aa08334105f9ab2b4f15c1c1409d6a94a207309e300f86b73c2662",
@@ -213,12 +217,18 @@ def _public_version(value: str) -> tuple[str, tuple[int, ...], bool] | None:
 
 
 def _official_wheel(version: str | None, running: str = "") -> tuple[str, str]:
-    """PyPI first; the signed release list on our mirror is an independent route."""
+    """PyPI first; the signed release list on our mirror is an independent route.
+
+    Without a version named, neither leads below the ``running`` one.
+    """
     try:
         metadata = json.loads(_get(PYPI_METADATA.format(version=f"{version}/" if version else ""), MAX_METADATA_BYTES))
         wheels = [f for f in metadata["urls"] if f["filename"].endswith("-py3-none-any.whl") and not f.get("yanked")]
         if len(wheels) != 1:
             raise ValueError("Expected one non-yanked universal Avibe wheel")
+        newest, known = (_public_version(name) for name in (wheels[0]["filename"].split("-")[1], running))
+        if version is None and newest and known and newest[1] < known[1]:
+            raise ValueError("PyPI names no release as new as the running one")
         return wheels[0]["url"], wheels[0]["digests"]["sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         return _mirror_wheel(version, running)
@@ -299,7 +309,7 @@ def prepare_release(spec: str, destination: Path, running: str = "") -> tuple[st
             not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or hashlib.sha256(data).hexdigest() != digest
         ):
-            raise ValueError("Avibe wheel SHA-256 mismatch")
+            raise WrongFile("Avibe wheel SHA-256 mismatch")
         name = Path(urllib.parse.urlsplit(url).path).name
         if not re.fullmatch(r"avibe_os-[A-Za-z0-9_.+!-]+-py3-none-any\.whl", name):
             raise ValueError("Expected a universal avibe-os wheel")

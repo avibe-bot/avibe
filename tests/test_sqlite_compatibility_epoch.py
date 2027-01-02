@@ -227,7 +227,7 @@ def test_compatible_future_open_has_no_startup_mutation_or_receipt_adoption(brid
 
 
 @pytest.mark.parametrize("kind", OPENERS)
-@pytest.mark.parametrize("epoch", ["5", "true", '"1"', "null", "1.0", "-1", "not-json"])
+@pytest.mark.parametrize("epoch", ["6", "true", '"1"', "null", "1.0", "-1", "not-json"])
 def test_incompatible_epoch_refuses_every_opener_before_mutation(bridge_db, kind, epoch):
     _future(bridge_db, epoch=epoch)
     before = _snapshot(bridge_db)
@@ -237,6 +237,15 @@ def test_incompatible_epoch_refuses_every_opener_before_mutation(bridge_db, kind
         with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match="compatibility_epoch"):
             _open(kind, bridge_db)
     assert _snapshot(bridge_db) == before
+
+
+@pytest.mark.parametrize('kind', OPENERS)
+def test_archive_reader_opens_epoch_five_without_restamping(bridge_db, kind):
+    _future(bridge_db, epoch='5')
+    before = _snapshot(bridge_db)
+    assert _open(kind, bridge_db) is not False
+    assert _snapshot(bridge_db) == before
+    assert migrations.preflight_database(bridge_db).compatibility_epoch == 5
 
 
 @pytest.mark.parametrize("kind", OPENERS)
@@ -421,7 +430,7 @@ def test_new_migrations_cannot_escape_the_schema_stamp_epoch_transaction(bridge_
     assert _snapshot(bridge_db)["database.sql"] == before
 
 
-@pytest.mark.parametrize("declared, written", [(2, 1), (None, 2), (5, 5)])
+@pytest.mark.parametrize("declared, written", [(2, 1), (None, 2), (6, 6)])
 def test_epoch_mismatch_or_unsupported_target_rolls_back_before_commit(bridge_db, tmp_path, monkeypatch, declared, written):
     _next_graph(
         tmp_path, monkeypatch,

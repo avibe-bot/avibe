@@ -157,7 +157,9 @@ def test_later_epoch_keeps_sealed_table_names_without_granting_a_reader(fresh_pa
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(graph.get_current_head(),)]
         tables = migrations._table_names(db)
         assert all(cut.PREFIX + name in tables and name not in tables for name in cut.MAIN_TABLES)
-        later = first + 1
+        # The archive bridge already reads the epoch after the device cut.
+        later = max(compatibility.supported_reader_epochs()) + 1
+        assert later > first
         db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (str(later), compatibility.COMPATIBILITY_EPOCH_KEY))
         assert migrations._compatible_schema_problem(db, script=graph) is None
         assert migrations._head_schema_ready(db, migrations._table_names(db))

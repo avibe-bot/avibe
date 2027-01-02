@@ -101,10 +101,14 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     signed = client(login(install, 'member', 'viewer', installation='target'))
     approval = {**{k: claim[k] for k in ('id','display_id')}, 'metrics': ['steps']}
     path = routes.SIGNED_APPROVAL_PATH
+    not_his = signed.post(path, base_url=ORIGIN, headers=csrf_headers(signed, ORIGIN), json=approval)
+    assert not_his.status_code == 403 and not_his.json()['code'] == 'health_connect_owner_only'
+    signed = client(login(install, 'member', 'owner', installation='target'))
     assert signed.post(path, base_url=ORIGIN, json=approval).status_code == 403
     headers = csrf_headers(signed, ORIGIN)
     issue = signed.post(path, base_url=ORIGIN, headers=headers, json=approval)
     assert issue.status_code == 200, issue.text
+    accept_instance_account(p.ctx.instance_id, 'member', 'viewer')  # the Session checks below are a viewer's
     scope = {'id': preserved, 'lease_token': claim['lease_token']}
     consent = {**scope, 'metrics':['steps'], 'approval':issue.json()['approval']}
     committed = post(routes.CONSENT_PATH, consent)

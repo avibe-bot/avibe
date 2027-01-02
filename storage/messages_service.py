@@ -3406,16 +3406,20 @@ def list_inbox_sessions(
         result = _inbox_page(conn, query, effective_limit, unread_by_session, authorization_context, resolve_mentions, include_sentence)
         if failed:
             _inbox_unavailable(conn, result, failed, effective_limit, (cursor_at, cursor_session) if has_cursor else None,
-                               unread_by_session, unread_only, include_sentence)
+                               unread_by_session, unread_only, include_sentence, platform)
         return result
 
 
-def _inbox_unavailable(conn, result, failed, limit, before, unread, unread_only, include_sentence):
+def _inbox_unavailable(conn, result, failed, limit, before, unread, unread_only, include_sentence, platform):
     """A missing preview never removes the authorized room from pagination."""
     s = agent_sessions.c
     missing = select(s.id, s.title, s.scope_id, s.agent_backend, s.last_active_at, s.marked_unread_at,
                      category_expression(s.id), scopes.c.native_id, scopes.c.display_name).select_from(
                          agent_sessions.outerjoin(scopes, scopes.c.id == s.scope_id)).where(s.id.in_(failed))
+    # No preview is available to apply the normal Message predicate. Only
+    # show cards belonging to this platform, including unscoped Web chats.
+    if platform is not None:
+        missing = missing.where(func.coalesce(scopes.c.platform, 'avibe') == platform)
     cards = [card for card in result['sessions'] if card['session_id'] not in failed]
     for sid, title, scope, backend, stamp, marked, category, project, name in conn.execute(missing):
         count = unread.get(sid, 0) if unread is not None else int(bool(marked))
