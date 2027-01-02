@@ -1521,7 +1521,12 @@ final class AppModel: ObservableObject {
         guard let account = sessionCoordinator.currentAccount,
               let instance = sessionCoordinator.selectedInstance,
               let origin = WebOrigin(url: instance.url) else { return nil }
-        return .init(accountID: account.id, instanceOrigin: origin.serialized, storeID: websiteDataStore.identifier)
+        return .init(
+            accountID: account.id,
+            instanceOrigin: origin.serialized,
+            storeID: websiteDataStore.identifier,
+            instanceID: instance.id
+        )
     }
 
     func handleLiveActivity(_ request: NativeBridgeRequest, origin: WebOrigin) async throws -> [String: Any] {
