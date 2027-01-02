@@ -2464,5 +2464,52 @@ describe('home + person identity contract', () => {
       fenceBefore,
     );
     expect(saved).toBe(false);
+
+    // Re-signing into Home A later records a new take with the durable generation (0)
+    // so a full reload still recovers the newly recorded take.
+    docA.localSnapshots.setLocalSnapshotPrincipal(null);
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    const savedNew = await docA.voiceStore.saveVoiceTake({
+      id: 'new-take-after-resignin',
+      target: 'ses_a',
+      intent: 'insert',
+      createdAt: 2,
+      updatedAt: 2,
+      status: 'pending',
+      segments: [{ sequence: 0, final: true, durationMs: 1000 }],
+    });
+    expect(savedNew).toBe(true);
+
+    const reloaded = await freshDocument(HOME_A);
+    reloaded.localSnapshots.setLocalSnapshotPrincipal(
+      reloaded.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:alice' }),
+    );
+    expect((await reloaded.voiceStore.readVoiceTakes('ses_a')).map((t) => t.id)).toEqual(['new-take-after-resignin']);
+  });
+
+  it('drops provisional v2 boot-replay edits from sync when first live /api/session confirms a different reader', async () => {
+    const docA = await freshDocument(HOME_A);
+    docA.localSnapshots.setLocalSnapshotPrincipal('remote:alice');
+    const persistence = new docA.draftPersistence.SessionDraftPersistence(
+      new docA.draftCache.SessionDraftLocalCache(window.localStorage),
+    );
+    persistence.cache('ses_mismatch_v2', 'alice private words');
+
+    // First live /api/session confirms Bob instead of Alice.
+    docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    docA.localSnapshots.setLocalSnapshotPrincipal(
+      docA.homeIdentity.ownerKeyOf({ homeMark: HOME_A, principal: 'remote:bob' }),
+    );
+    persistence.reconcileInMemoryForIdentity({ homeMark: HOME_A, principal: 'remote:bob' });
+
+    const puts: unknown[] = [];
+    await persistence.retryAll(async (_sid, draft) => {
+      puts.push(draft);
+      return { ok: true, server: { text: draft.text, updatedAt: 'r1' } };
+    });
+    expect(puts).toEqual([]);
+    expect(persistence.peek('ses_mismatch_v2')).toBeNull();
   });
 });

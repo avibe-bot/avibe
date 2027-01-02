@@ -156,7 +156,10 @@ export class SessionDraftPersistence {
    *  /api/session confirmed Bob on the same home). */
   reconcileInMemoryForIdentity(expected: HomeIdentity): void {
     for (const entry of this.entries.values()) {
-      if (entry.origin && !sameHomeIdentity(entry.origin, expected)) {
+      if (
+        (entry.origin && !sameHomeIdentity(entry.origin, expected))
+        || (entry.provisionalPrincipal && entry.provisionalPrincipal !== expected.principal)
+      ) {
         this.dropInMemoryForIdentityChange();
         return;
       }
@@ -606,6 +609,7 @@ export class SessionDraftPersistence {
     write: DraftSave,
   ): Promise<SessionDraftSaveResult> {
     if (entry.conflict) return Promise.resolve({ ok: false, conflict: true });
+    if (entry.provisionalPrincipal !== undefined) return Promise.resolve({ ok: false });
     if (!canSendWorkForOrigin(entry.origin)) {
       return Promise.resolve({ ok: false });
     }
@@ -998,9 +1002,10 @@ export class SessionDraftPersistence {
         return;
       }
       if (entry.provisionalPrincipal && entry.provisionalPrincipal !== remoteStamp.principal) {
-        // Confirmed reader differs from the provisional v2 replay reader: never
-        // stamp the previous reader's held words onto the new reader.
-        entry.localWritePending = false;
+        // Confirmed reader differs from the provisional v2 replay reader:
+        // remove the mismatched provisional entry from active sync so it is
+        // never treated as legacy work or uploaded under the new reader.
+        this.entries.delete(sessionId);
         return;
       }
       entry.origin = remoteStamp;

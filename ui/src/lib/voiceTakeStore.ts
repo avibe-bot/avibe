@@ -115,20 +115,25 @@ function readGeneration(): number {
   }
 }
 
-// Document-local fallback bumps per homeMark used when another tab signed out
-// while localStorage was full and could not persist the per-home counter key.
-const localHomeFenceBumps = new Map<string, number>();
+// Document-local ephemeral fence epochs per homeMark used when another tab
+// signed out while localStorage was full and could not persist the per-home
+// generation key. Kept separate from persisted `record.generation` so new
+// recordings after re-sign-in remain recoverable across reloads.
+const localHomeFenceEpochs = new Map<string, number>();
 
 function readGenerationFor(owner: string | null): number {
   const parsed = parseOwnerKey(owner);
-  if (parsed) {
-    return readHomeVoiceSignOutGeneration(parsed.homeMark) + (localHomeFenceBumps.get(parsed.homeMark) ?? 0);
-  }
+  if (parsed) return readHomeVoiceSignOutGeneration(parsed.homeMark);
   return readGeneration();
 }
 
+function localFenceEpochFor(owner: string | null): number {
+  const parsed = parseOwnerKey(owner);
+  return parsed ? (localHomeFenceEpochs.get(parsed.homeMark) ?? 0) : 0;
+}
+
 function bumpLocalHomeFence(homeMark: string): void {
-  localHomeFenceBumps.set(homeMark, (localHomeFenceBumps.get(homeMark) ?? 0) + 1);
+  localHomeFenceEpochs.set(homeMark, (localHomeFenceEpochs.get(homeMark) ?? 0) + 1);
 }
 
 // The sign-out generation when this document last named its reader: a write is fenced to it, so
@@ -136,6 +141,7 @@ function bumpLocalHomeFence(homeMark: string): void {
 // already-named owner if the store loaded lazily after authorization, while keeping the global
 // cleanup counter separate.
 let principalGeneration = readGenerationFor(getLocalSnapshotPrincipal());
+let principalLocalFenceEpoch = localFenceEpochFor(getLocalSnapshotPrincipal());
 // The global sign-out generation whose sign-out this document has already wiped for.
 let wipedGeneration = readGeneration();
 
@@ -246,21 +252,28 @@ function hydrateVoiceTake(record: StoredTake): VoiceTake {
 
 /** Who may write, and under which sign-out generation: a writer holds this from when its take
  *  begins, and every write it makes must still match it. */
-export type VoiceTakeFence = { principal: string; generation: number };
+export type VoiceTakeFence = { principal: string; generation: number; localEpoch?: number };
 
 /** The current reader's fence, or null while the reader is unknown or after a sign-out (in any
  *  tab) since this document last named it. */
 export function voiceTakeFence(): VoiceTakeFence | null {
   const principal = getLocalSnapshotPrincipal();
   const generation = readGenerationFor(principal);
-  if (!principal || principalGeneration !== generation) return null;
-  return { principal, generation };
+  const localEpoch = localFenceEpochFor(principal);
+  if (!principal || principalGeneration !== generation || principalLocalFenceEpoch !== localEpoch) return null;
+  return { principal, generation, localEpoch };
 }
 
 /** The fence's reader, while the fence still holds. */
 function writer(fence: VoiceTakeFence | null = voiceTakeFence()): string | null {
   const current = voiceTakeFence();
-  if (!fence || !current || current.principal !== fence.principal || current.generation !== fence.generation) return null;
+  if (
+    !fence
+    || !current
+    || current.principal !== fence.principal
+    || current.generation !== fence.generation
+    || (fence.localEpoch ?? 0) !== (current.localEpoch ?? 0)
+  ) return null;
   return fence.principal;
 }
 
@@ -699,6 +712,7 @@ function watchReader(): void {
     }
     // A reader named (again): writes are allowed under the generation of now.
     principalGeneration = readGenerationFor(next);
+    principalLocalFenceEpoch = localFenceEpochFor(next);
     // Readers that read while the reader was unknown found nothing: they read again.
     // Delete another person's takes inside THIS SAME home AND another person's
     // old unmarked pre-update takes (matching master's sign-in cleanup); never
