@@ -23,7 +23,7 @@ import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
 import { formatRestorePointTime } from './restorePointsFormat';
-import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
+import { formatQuotaNoticeBody, providerAwayCut } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -864,6 +864,7 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    const awayCut = providerAwayCut(message);
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
     // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
     // itself, a restart says in its own words what became of the work, a notice from another Session or
@@ -926,7 +927,8 @@ const MessageRowInner = memo(function MessageRowInner({
               onRetry={continuationPending ? undefined : onFailureRetry}
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
-                while that continuation is pending the notice offers to cancel it instead. */}
+                while that continuation is pending the notice offers to cancel it instead.
+                A provider that is away may be back at any moment: there Retry stays, and every new try gets its own. */}
             {continuationPending && onQuotaContinuationSettled && !readOnly && (
               <QuotaContinuationCancel
                 message={message}
@@ -934,8 +936,9 @@ const MessageRowInner = memo(function MessageRowInner({
                 onSettled={onQuotaContinuationSettled}
               />
             )}
-            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
+            {onFailureRetry && (awayCut || (!continuationPending && !offersContinueOnVibey(message))) && (
               <FailureRetry
+                key={awayCut ?? 'retry'}
                 message={message}
                 readOnly={readOnly}
                 disabled={retryDisabled}

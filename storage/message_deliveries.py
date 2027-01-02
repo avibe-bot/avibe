@@ -3639,6 +3639,10 @@ def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
     return episode
 
 
+_QUOTA_MINUTES = (5, 10, 20, 30)
+_AWAY_MINUTES = (1, 2, *_QUOTA_MINUTES)  # Most outages are short.
+
+
 def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
     pace = state.get("quota_pace")
     if state.get("verified") or not isinstance(pace, dict):
@@ -3646,7 +3650,7 @@ def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
     try:
         minutes = pace["minutes"]
         remaining = (_utc_instant(pace["next"]) - now).total_seconds()
-        if type(minutes) is int and minutes in (5, 10, 20, 30) and remaining <= 1800:
+        if type(minutes) is int and minutes in _AWAY_MINUTES and remaining <= 1800:
             return minutes, remaining
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         pass
@@ -3678,7 +3682,9 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
             if cut.get("reset_at"):
                 state.pop("quota_pace", None)
             elif trial or person or not prior:
-                minutes = min(30, 2 * prior) if trial and prior and not person else 5
+                steps = _AWAY_MINUTES if cut.get("away") else _QUOTA_MINUTES
+                further = trial and prior and not person
+                minutes = next((step for step in steps if step > prior), steps[-1]) if further else steps[0]
                 state["quota_pace"] = {"minutes": minutes, "next": (now + timedelta(minutes=minutes)).isoformat()}
             else:
                 return
@@ -3686,6 +3692,13 @@ def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[st
                 value_json=_canonical_json(state)))
     except StepFailed:
         logging.getLogger(__name__).warning("Quota trial distance not recorded for Turn=%s", cut["turn_id"])
+
+
+def forget_quota_distance(conn: Connection, route: tuple[str, str]) -> None:
+    state = outage_route_state(conn, route)
+    if state.pop("quota_pace", None) is not None:
+        conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+            value_json=_canonical_json(state)))
 
 
 def record_outage_retained_runs(conn: Connection, route: tuple[str, str], episode: str, by_caller: dict[str, list[str]]) -> None:

@@ -1,0 +1,142 @@
+"""A provider that is away ends no chat: it waits as for a used-up quota, and goes on by itself (HFR-519).
+
+What counts as away is in tests/test_model_hub_quota_cut.py. Here: what becomes of the chat.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+
+import pytest
+
+from storage import agent_events_service, message_deliveries as store, quota_continuations as quota, quota_notices
+from tests import test_quota_episode as episodes
+from tests.backend_failure_retry_helpers import seed_failed_notice
+from tests.test_quota_continuation import ROUTE, _cut, _evidence
+from tests.test_quota_episode import episode  # noqa: F401
+from tests.test_quota_route_distance import _try, policy_clock  # noqa: F401
+from tests.test_quota_wait_queue import queue  # noqa: F401
+from tests.test_session_delivery_fsm import _fsm_schema_template, _seed_session, managers  # noqa: F401
+
+SID = "held"
+WAITS = {"en": "Can't reach Fixture1. This goes on by itself when it's back.", "zh": "连不上 Fixture1，恢复以后自己接着做。"}
+OVER = {"en": "Can't reach Fixture1.", "zh": "连不上 Fixture1。"}
+
+
+def _seed(engine, *sids, **facts):
+    for sid in sids:
+        _seed_session(engine, sid)
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence(away=True, **facts))
+
+
+def _waits(engine, sid=SID):
+    with engine.connect() as conn:
+        return quota.pending(conn, sid) is not None
+
+
+def test_ten_chats_share_one_try_that_comes_soon_at_first_and_ever_more_rarely(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, *(f"held-{n:02d}" for n in range(10)))
+    tries = []
+    for minute in range(130):
+        policy_clock[0] = minute
+        if turn := _try(gate, engine):
+            tries.append(minute)
+            _cut(gate, turn, away=True)
+    assert tries == [1, 3, 8, 18, 38, 68, 98, 128]
+
+
+def test_a_used_up_quota_keeps_its_own_distances_after_an_outage(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    policy_clock[0] = 1
+    _cut(gate, _try(gate, engine), away=True)  # Two minutes now.
+    policy_clock[0] = 3
+    _cut(gate, _try(gate, engine))  # Back, and refused for its quota.
+    policy_clock[0] = 7
+    assert not _try(gate, engine)
+    policy_clock[0] = 8
+    assert _try(gate, engine)
+
+
+def test_a_chat_that_alone_fails_while_others_get_through_ends_as_before(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    tries = 0
+    while _waits(engine):
+        policy_clock[0] += 31
+        with engine.begin() as conn:
+            assert store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+        _cut(gate, _try(gate, engine), away=True)
+        tries += 1
+        assert tries < 20
+    assert tries == 9
+
+
+def test_it_waits_on_as_long_as_nobody_gets_through_and_as_long_as_it_gets_ahead(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    for number in range(30):
+        policy_clock[0] += 31
+        ahead = number % 2
+        if ahead:  # Others get through, and so does this chat, for a while.
+            with engine.begin() as conn:
+                assert store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+        turn = _try(gate, engine)
+        if ahead:
+            with engine.begin() as conn:
+                agent_events_service.append(conn, scope_id=None, session_id=SID, platform="avibe", turn_id=turn,
+                                            event_type="tool_call", text="a step")
+        _cut(gate, turn, away=True)
+        assert _waits(engine)
+
+
+@pytest.mark.parametrize("away", [True, False])
+def test_his_press_tries_at_once_where_the_provider_is_away(managers, policy_clock, away):
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    policy_clock[0] = 1
+    _cut(gate, _try(gate, engine), away=away)
+    policy_clock[0] = 2
+    assert not _try(gate, engine)
+    with engine.begin() as conn:
+        quota.try_now(conn, quota.pending(conn, SID))
+    assert bool(_try(gate, engine)) is away
+
+
+def test_the_model_is_told_what_happened_and_what_it_had_done():
+    cut = {"at": "2026-12-25T00:00:00Z", "source_label": "Fixture", "reply": False, "tool_calls": 2, "tool_results": 2,
+           "model_output_possible": True, "away": True}
+    first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
+    assert ": Fixture could not be reached, so it did not finish. Before the cut it had completed 2 tool calls. " in first
+    assert "quota" not in first and second.startswith("The route is available again since ")
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_the_sentence_names_no_quota_and_no_time(language):
+    cut = {"source_label": "Fixture1", "notice_language": language, "away": True, "reset_at": "2099-01-01T00:00:00Z"}
+    reset = quota_notices.future_reset(cut)
+    assert quota_notices.waiting_text(cut, reset) == WAITS[language]
+    assert quota_notices.send_plain_text(cut) == OVER[language]
+
+
+@pytest.mark.usefixtures("the_old_way")
+async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(queue, monkeypatch):
+    facts = episodes.QuotaCutFacts
+    monkeypatch.setattr(episodes, "QuotaCutFacts", lambda *args: replace(facts(*args), away=True))
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    queue.wait_text = WAITS["en"]
+    await queue.person()
+    for _ in range(3):  # It is still away, and nobody hears that again.
+        await queue.recover()
+        await queue.cut("quota_continuation")
+    assert queue.chat() == [("user", "Write the plan"), ("notify", WAITS["en"])]
+    await queue.recover()
+    told = await queue.reply("quota_continuation", "Plan ready")
+    assert "Fixture1 could not be reached" in told and "Write the plan" not in told
+    assert [row for row in queue.chat() if row[0] != "harness"] == [
+        ("user", "Write the plan"), ("notify", OVER["en"]), ("result", "Plan ready"),
+    ]
+    assert not _waits(queue.engine, queue.sid)

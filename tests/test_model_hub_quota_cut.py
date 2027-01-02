@@ -74,7 +74,10 @@ RESET_RECEIVED = _received()
 LEAST = "two minutes from now"  # Named and already over: it is asked again after the least wait, and the chat says so.
 
 
-# (outcomes, two hops, expected facts as (source, reset seconds after receipt | None, streamed, output) or None,
+AWAY = "away"  # Instead of a reset: not its quota, the provider could not be reached. Nobody knows until when.
+
+
+# (outcomes, two hops, expected facts as (source, reset seconds after receipt | None | AWAY, streamed, output) or None,
 #  whether the unchanged outage predicate still sees an unprocessed refusal)
 ATTEMPT_CASES = {
     "pre_output_quota": ([_quota(TEAM)], False, (TEAM, None, False, False), True),
@@ -110,13 +113,24 @@ ATTEMPT_CASES = {
             response_received_at=RESET_RECEIVED,
             upstream_detail="Individual quota reached. Please upgrade your subscription. Resets in 59h46m40s.",
         )] * 2,
-        False, None, True,
+        False, (TEAM, AWAY, False, False), True,
     ),
     # A rate limit is retried once inside the recovery window before the Turn ends.
-    "bare_429": ([_outcome(RawOutcomeKind.HTTP_ERROR, status=429, source_id=TEAM)] * 2, False, None, True),
+    "bare_429": (
+        [_outcome(RawOutcomeKind.HTTP_ERROR, status=429, source_id=TEAM)] * 2, False, (TEAM, AWAY, False, False), True,
+    ),
+    "server_errors_until_the_window_closes": (
+        [_outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=TEAM)] * 4, False, (TEAM, AWAY, False, False), True,
+    ),
+    "a_line_that_is_down": (
+        [_outcome(RawOutcomeKind.NETWORK_ERROR, source_id=TEAM)] * 12, False, (TEAM, AWAY, False, False), True,
+    ),
+    "a_refused_key_waits_for_nobody": (
+        [_outcome(RawOutcomeKind.HTTP_ERROR, status=401, source_id=TEAM)], False, None, False,
+    ),
     "generic_rate_limit": (
         [_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error", source_id=TEAM)] * 2,
-        False, None, True,
+        False, (TEAM, AWAY, False, False), True,
     ),
     "success": ([_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=TEAM)], False, None, False),
     "streamed_quota_without_copy": (
@@ -132,7 +146,8 @@ ATTEMPT_CASES = {
     ),
     "both_hops_run_out": ([_quota(TEAM), _quota(BACKUP)], True, (BACKUP, None, False, False), True),
     "first_hop_quota_then_outage": (
-        [_quota(TEAM), _outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=BACKUP)], True, None, True,
+        [_quota(TEAM), _outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=BACKUP)], True,
+        (BACKUP, AWAY, False, False), True,
     ),
 }
 
@@ -156,7 +171,10 @@ async def test_a_quota_cut_names_the_hop_whose_own_verdict_ended_the_turn(tmp_pa
         assert facts is not None
         assert (facts.cause, facts.backend, facts.requested_model) == ("quota_exhausted", "codex", models["codex"])
         assert (facts.source_id, facts.source_label) == (source_id, "Team" if source_id == TEAM else "Backup")
-        if reset_seconds is LEAST:
+        assert facts.away is (reset_seconds is AWAY)
+        if reset_seconds is AWAY:
+            assert facts.reset_at is None
+        elif reset_seconds is LEAST:
             assert facts.reset_at is not None
             assert 110 < (facts.reset_at - datetime.now(timezone.utc)).total_seconds() <= 121
         else:
@@ -197,9 +215,10 @@ BLOCKED_CASES = {
     ),
     "live_quota_without_reset": (_quota(TEAM, response_received_at=RESET_RECEIVED), (), None),
     "restored_quota_cooldown": (None, ("quota_exhausted",), None),
-    "restored_rate_limit_cooldown": (None, ("rate_limited",), "none"),
-    "mixed_quota_then_rate_limit": (None, ("quota_exhausted", "rate_limited"), "none"),
-    "mixed_rate_limit_then_quota": (None, ("rate_limited", "quota_exhausted"), "none"),
+    "restored_rate_limit_cooldown": (None, ("rate_limited",), AWAY),
+    "mixed_quota_then_rate_limit": (None, ("quota_exhausted", "rate_limited"), AWAY),
+    "mixed_rate_limit_then_quota": (None, ("rate_limited", "quota_exhausted"), AWAY),
+    "away_beside_a_source_that_needs_him": (None, ("rate_limited", "needs_him"), "none"),
 }
 
 
@@ -208,7 +227,8 @@ async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trus
     refusal, saved, expected_reset = BLOCKED_CASES[case]
     sources = [_source(TEAM, "Team"), _source(BACKUP, "Backup")][:max(1, len(saved))]
     for source, reason in zip(sources, saved):
-        source.state = _cooldown(reason)
+        source.state = _cooldown(reason) if reason != "needs_him" else ModelHubSourceStateConfig(
+            status="needs_action", detail_key="models.source.needs_action.credential_invalid")
     service, clock, models = configured_service(tmp_path, sources=sources, outcomes=[refusal] if refusal else [])
     clock.offset = time.time() - clock.now().timestamp()
     if refusal is not None:
@@ -225,10 +245,12 @@ async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trus
         assert facts is None
         return
     assert facts is not None
-    assert (facts.source_id, facts.source_label, facts.stream_started, facts.model_output_possible) == (
-        TEAM, "Team", False, False,
+    away = expected_reset is AWAY
+    first = "Backup" if case == "mixed_quota_then_rate_limit" else "Team"  # The first one that is away.
+    assert (facts.source_label, facts.away, facts.stream_started, facts.model_output_possible) == (
+        first, away, False, False,
     )
-    assert facts.reset_at == (RESET_RECEIVED + timedelta(seconds=expected_reset) if expected_reset else None)
+    assert facts.reset_at == (RESET_RECEIVED + timedelta(seconds=expected_reset) if expected_reset and not away else None)
 
 
 async def test_a_half_open_trial_held_by_another_request_is_not_a_quota_cut(tmp_path):
@@ -563,6 +585,18 @@ def test_quota_cut_facts_require_the_current_exact_ending(tmp_path, guard, proje
     assert (facts is not None) is cut
     if cut:
         assert (facts.source_id, facts.source_label, facts.requested_model) == ("src_primary01", "Primary", "shared-model")
+
+
+@pytest.mark.parametrize("supply,away,cut", [
+    ("waiting", True, True), ("degraded", True, True), ("ok", True, True), ("interrupted", True, False),
+    ("ok", False, False),
+])
+def test_the_short_rest_after_an_outage_may_be_over_when_the_request_gives_up(tmp_path, supply, away, cut):
+    registry = _registry(tmp_path)
+    registry.record_turn_outcome("turn-live", replace(
+        EXHAUSTED, supply_facts=_waiting(supply), quota_cut=replace(_evidence(), away=away)))
+    facts = registry.quota_cut_facts("turn-live", backend="codex")
+    assert (facts is not None, facts is not None and facts.away) == (cut, cut)
 
 
 @pytest.mark.parametrize("hours,kept", [(1, True), (-1, False), (None, False)])

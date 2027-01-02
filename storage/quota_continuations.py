@@ -19,6 +19,8 @@ from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
 _CLOCK_MARGIN = timedelta(minutes=1)
+# So often in a row a chat may fail while others get through. Then it is its own request, not the provider.
+_TRIES_BESIDE_OTHERS = 8
 Row = dict[str, Any]
 
 
@@ -108,6 +110,13 @@ def wake(controller: Any) -> None:
     supervisor = getattr(controller, "runtime_work_supervisor", None)
     if supervisor is not None:
         supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+
+
+def try_now(conn: Connection, owner: Row) -> None:
+    """He pressed Retry and waits for nobody's distance. A provider that is away may be back at any moment; a quota is not."""
+    cut, route = current_cut(conn, owner), store.outage_route(conn, owner)
+    if cut and cut.get("away") and route and owner["state"] == "queued":
+        store.forget_quota_distance(conn, route)
 
 
 def try_wake(controller: Any, *, turn_id: str | None = None) -> None:
@@ -255,6 +264,13 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             event["unanswered"] = turn["id"]
         elif not marked and last.get("unanswered"):
             event["unanswered"] = last["unanswered"]
+    if cut.get("away"):
+        beside = previous[-1].get("failed_beside_others", 0) if previous else 0
+        beside = 0 if quota_episode._progress(conn, turn, cut) else beside + bool(
+            store.outage_route_state(conn, route).get("verified"))
+        if beside > _TRIES_BESIDE_OTHERS:
+            return None
+        event["failed_beside_others"] = beside
     previous_wait = native_wait(owner) if owner else {}
     if owner and (previous_wait or cut.get("native_channel")):
         # Never move earlier work or shorten its reset because B failed too.
@@ -343,8 +359,10 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = (), *, marked
     else:
         tail = ("Messages that came after it were cut too and are not answered yet." if cut.get("unanswered") else
                 "If that work is done by now, output only `<silent>reason</silent>`.")
+    why = f"{source} could not be reached, so it did not finish" if cut.get("away") else (
+        f"the quota of {source} ran out before it finished")
     text = (
-        f"Your {position} Turn was cut at {at}: the quota of {source} ran out before it finished. "
+        f"Your {position} Turn was cut at {at}: {why}. "
         f"Before the cut it {activity}. {tail}\n"
         f"The route is available again since {format_harness_time(available.astimezone())}."
     )

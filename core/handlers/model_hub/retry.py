@@ -53,6 +53,8 @@ RETRY_DELAYS = {
 # Where it does, it is taken at its word, with two minutes as the least. Refused again when such a rest is over, the
 # least grows by the distances of an unnamed one (``record_quota_distance``): nobody knocks every two minutes all night.
 NAMED_QUOTA_LEAST = (120, 300, 600, 1200, 1800)
+# What a provider that is away answers, if anything. Its chats wait as they do for a quota.
+AWAY_REASONS = frozenset(RETRY_DELAYS) - {"quota_exhausted"}
 
 
 def source_identity(source: ModelHubSourceConfig) -> tuple:
@@ -128,13 +130,18 @@ def attempt_quota_cut(
     decision: ResolutionDecision, outcome: RawCallOutcome, *,
     requested_model: str, source_id: str, source_label: str, reset_at: datetime | None,
 ) -> QuotaCutEvidence | None:
-    """The quota cut one attempt's own classification proves, or ``None``.
+    """The cut one attempt's own classification proves, or ``None``.
 
-    Only a ``quota_exhausted`` verdict counts; a bare 429 or a generic rate
-    limit stays ``rate_limited`` whatever its message says. ``reset_at`` is
+    A used-up quota, or a provider that is away: out of reach, failing, or asking for less. A bare 429 or a generic
+    rate limit stays ``rate_limited`` whatever its message says, and so is no quota. ``reset_at`` is
     ``RecoveryPolicy.quota_until``: the chat names the time at which it goes on.
     """
 
+    if decision.reason in AWAY_REASONS:
+        return QuotaCutEvidence(
+            requested_model=requested_model, source_id=source_id, source_label=source_label,
+            stream_started=outcome.stream_started, away=True,
+        )
     if decision.reason != "quota_exhausted":
         return None
     return QuotaCutEvidence(
@@ -160,15 +167,24 @@ def quota_reset_evidence(decision: ResolutionDecision, outcome: RawCallOutcome |
 
 
 def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPolicy") -> QuotaCutEvidence | None:
-    """The quota cut a route proves when every hop is waiting out its quota, or ``None``.
+    """The cut a route proves when every hop waits for its provider, or ``None``.
 
-    Names the first such hop in route order. A hop blocked for another reason,
-    a Source outside the Hub channel, or a hop whose cooldown is over (a
-    half-open trial another request holds keeps only its display reason)
+    All for a quota: names the first hop in route order. Some because the provider is away: names the first of those,
+    for nobody knows which comes back first. A hop blocked for another reason, a Source outside the Hub channel, or,
+    for a quota, a hop whose cooldown is over (a half-open trial another request holds keeps only its display reason)
     leaves the cause ambiguous.
     """
 
     hops = resolution.inspected_hops
+    if resolution.supply_status == "waiting" and hops and all(
+        hop.source is not None and hop.source.supply_channel == "hub" and hop.temporary_blocker
+        and supply_blocker_reason(hop) in RETRY_DELAYS for hop in hops
+    ) and (away := next((hop for hop in hops if supply_blocker_reason(hop) in AWAY_REASONS), None)) is not None:
+        assert away.source is not None
+        return QuotaCutEvidence(
+            requested_model=resolution.requested_model or resolution.target_model,
+            source_id=away.source.id, source_label=away.source.display_name, away=True,
+        )
     if resolution.supply_status != "waiting" or not hops or any(
         hop.runnable or hop.source is None or hop.model_id is None
         # A person's question may be out at it. Until that is answered the quota is what everybody waits for.
