@@ -297,6 +297,7 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    AWAY_REASONS,
     ENGINE_BUSY_SECONDS,
     ENGINE_DOES_NOT_START,
     ENGINE_HAS_NO_ROOM,
@@ -1168,6 +1169,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._source_fences: dict[str, int] = {}
         # Refusals of older attempts are void: a newer one was answered, a pause was lifted, or the key is a new one.
         self._model_fences: dict[tuple[str, str], int] = {}
+        self._answered_at: dict[tuple[str, str], datetime] = {}  # When a Source last answered anybody with this model.
         self._latest_manual_test: dict[str, int] = {}
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
@@ -8711,6 +8713,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         target = target_model_id or model_id
         observed_at = None
         self.balance.served(source_id)
+        if tested_source is None:
+            self._answered_at[source_id, target] = self.now()
         if tested_source is None and generation is not None:
             self._model_fences[source_id, target] = max(generation, self._model_fences.get((source_id, target), generation))
         if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
@@ -8854,6 +8858,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         outcome: RawCallOutcome | None = None,
         recovery_request: RecoveryRequest | None = None,
         target_model_id: str | None = None,
+        alone: bool = False,
     ) -> tuple[EventReason, bool]:
         """Settle the exact target. Keep menu identity for the route event only."""
 
@@ -8864,7 +8869,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         quota = quota_notice(source.display_name, decision, outcome)
         if recovery_request is not None and decision.reason != "model_unavailable":
             recovery_request.quota = quota
-        if decision.reason in {"request_refused", "model_unavailable"}:
+        if alone or decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, target, settlement_generation)
             if decision.reason == "model_unavailable" and outcome is not None and not outcome.local_model_unregistered:
@@ -8998,6 +9003,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         refused_source_ids: frozenset[str] = frozenset(),
         unsupported_hops: frozenset[tuple[str, str]] = frozenset(),
         reasoning_effort: str | None = None,
+        request: object = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -9018,7 +9024,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             reasoning_effort=reasoning_effort,
             excluded_runnable_sources=refused_source_ids,
             excluded_runnable_hops=unsupported_hops,
-            live_recovery=self.recovery_annotations(config),
+            live_recovery={**self.recovery_annotations(config), **getattr(request, "own_rests", {})},
         )
         return config, resolution
 
@@ -9558,7 +9564,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Direct, so they never get here.
             config = self._clone_config(config)
             config.agents[backend].mode = "hub"
-        live_recovery = self.recovery_annotations(config)
+        live_recovery = {**self.recovery_annotations(config), **getattr(request, "own_rests", {})}
         if asking is not None and self.recovery.may_ask(asking):
             # For this request alone the rest is over.
             hop_key = asking.source_id, asking.model_id
@@ -10220,7 +10226,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 projection_config, projection_resolution = self._inspect_terminal_chain(
                     unavailable_source_ids=unavailable,
                     backend=cast(BackendName, backend),
-                    model_id=model_id, reasoning_effort=_routing_effort(request),
+                    model_id=model_id, reasoning_effort=_routing_effort(request), request=request,
                 )
             # A request that attempted in an earlier walk exhausted those attempts.
             attempted = recovery_request is not None and recovery_request.attempt_count > 0
@@ -10235,7 +10241,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     recovery_request.last_upstream_failure if recovery_request is not None else None
                 ),
                 quota_cut=self._request_quota_cut(
-                    recovery_request, projection_resolution,
+                    request, recovery_request, projection_resolution,
                     recovery_request.quota_cut if recovery_request is not None else None,
                 ),
             )
@@ -10653,6 +10659,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         inventory_member=inventory_member,
                     ),
                 )
+            alone = decision.action == "fallback" and recovery_request is not None and await self._refused_alone(
+                request, source.id, target_model, backend=backend, model_id=model_id, decision=decision, outcome=outcome)
             if decision.action == "fallback" and pinned_hop is not None:
                 if thread_attempt:
                     self.recovery.release(source.id, target_model, settlement_generation)
@@ -10682,7 +10690,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     backend=cast(BackendName, backend),
                     model_id=model_id, target_model_id=target_model,
                     settlement_generation=settlement_generation,
-                    outcome=outcome,
+                    outcome=outcome, alone=alone,
                 )
                 raise _pin_unavailable()
             if decision.action == "fallback":
@@ -10730,7 +10738,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=model_id, target_model_id=target_model,
                     settlement_generation=settlement_generation,
                     outcome=outcome,
-                    recovery_request=recovery_request,
+                    recovery_request=recovery_request, alone=alone,
                 )
                 if event_reason == "model_unavailable":
                     unsupported_hops.add((source.id, target_model))
@@ -10784,7 +10792,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             unavailable_source_ids=unavailable,
             backend=cast(BackendName, backend), model_id=model_id,
             reasoning_effort=_routing_effort(request),
-            refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
+            refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops), request=request,
         )
         if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             assert last_upstream_failure is not None
@@ -10815,7 +10823,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # the still-runnable Source that refused only this request. That
             # refusal's exact HTTP diagnostic remains in attempt provenance.
             last_upstream_failure=None if failed_reason in {"request_refused", "model_unavailable"} else last_upstream_failure,
-            quota_cut=self._request_quota_cut(recovery_request, final_resolution, quota_cut),
+            quota_cut=self._request_quota_cut(request, recovery_request, final_resolution, quota_cut),
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:
@@ -11007,7 +11015,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 waiting.clear()
 
     def _request_quota_cut(
-        self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
+        self, request: object, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution,
+        attempted: QuotaCutEvidence | None,
     ) -> QuotaCutEvidence | None:
         """What the request's own attempt proved, unless the route waits for something else: after a person's question, and
         where its own attempt broke off while another request's refusal put the route to rest for its quota (Claude Code asks
@@ -11020,9 +11029,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             lambda: blocked_quota_cut(resolution, self.recovery),
             context=f"backend={resolution.backend} model={resolution.requested_model}",
         )
-        if attempted is None or pending.asked or (standing is not None and standing.away != attempted.away):
-            return standing
-        return attempted
+        cut = standing if attempted is None or pending.asked or (
+            standing is not None and standing.away != attempted.away) else attempted
+        return replace(cut, alone=True) if cut is not None and getattr(request, "own_rests", None) else cut
 
     async def _person_may_ask(self, request: object, hops: tuple[ExactHopInspection, ...]) -> PersonQuestion | None:
         """The resting Source a person's message asks once, before its known reset (docs/plans/quota-auto-continue.md).
@@ -11040,6 +11049,30 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return None
         question = PersonQuestion(hop.source_id, hop.model_id, opened_at)
         return question if self.recovery.may_ask(question) and await turn.began_by_person() else None
+
+    async def _refused_alone(
+        self, request: object, source_id: str, target: str, *, backend: str, model_id: str,
+        decision: ResolutionDecision, outcome: RawCallOutcome,
+    ) -> bool:
+        """Whether a Source that has answered others since this chat last failed refuses it again: for this request
+        alone it then rests, as long as the request may wait, and nobody else notices.
+
+        Only what the provider itself answered. A lost connection rests it for seconds, and is worth another go.
+        """
+
+        turn: OpeningTurn | None = getattr(request, "opening_turn", None)
+        answered = self._answered_at.get((source_id, target))
+        if (turn is None or answered is None or decision.reason not in AWAY_REASONS or outcome.http_status is None
+                or outcome.stream_started or quota_notice("", decision, outcome) is not None):
+            return False
+        failed = await turn.failed_before(backend, model_id)
+        if failed is None or answered <= failed:
+            return False
+        request.own_rests[source_id, target] = SourceRecoveryAnnotation(
+            reason=cast(str, decision.reason),
+            retry_at=(self.now() + timedelta(seconds=self.recovery.window_seconds)).isoformat(),
+        )
+        return True
 
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,

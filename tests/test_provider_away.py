@@ -141,6 +141,71 @@ def test_a_chat_that_alone_fails_keeps_its_own_distance_and_holds_up_nobody(mana
     assert tries == [0, 1, 3, 8, 18, 38, 68]
 
 
+@pytest.mark.parametrize("silent", [False, True])
+def test_the_hub_learns_when_the_work_of_a_try_last_failed_here(managers, policy_clock, silent):
+    """HFR-519: whoever has been answered since then shows that the provider is not the reason."""
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID)
+    for _ in range(3):
+        policy_clock[0] += 31
+        turn = _try(gate, engine)
+        if silent:  # In a chat app every failed try leaves the mark of a silent ending.
+            with engine.begin() as conn:
+                agent_events_service.append(conn, scope_id=None, session_id=SID, platform="slack", turn_id=turn,
+                                            event_type="silent_terminal", text="")
+        with engine.connect() as conn:
+            last = quota.cuts(store.initial_deliveries_for_turn(conn, turn)[0])[-1]["at"]
+        assert gate.failed_before(turn, *ROUTE) == datetime.fromisoformat(last.replace("Z", "+00:00"))
+        assert gate.failed_before(turn, ROUTE[0], "another-model") is None
+        _cut(gate, turn, away=True)
+    policy_clock[0] += 31
+    turn = _try(gate, engine)
+    with engine.begin() as conn:
+        agent_events_service.append(conn, scope_id=None, session_id=SID, platform="avibe", turn_id=turn,
+                                    event_type="tool_call", text="a step")
+    assert gate.failed_before(turn, *ROUTE) is None and gate.failed_before("no-such-turn", *ROUTE) is None
+
+
+def test_a_wait_for_a_quota_is_no_failure_of_this_kind(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, SID)
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    policy_clock[0] = 6
+    assert gate.failed_before(_try(gate, engine), *ROUTE) is None
+
+
+def test_what_the_hub_calls_alone_ends_after_as_many_tries_and_holds_up_no_other_chat(managers, policy_clock):
+    """Who gets through may work with another program: then the route itself never hears of a success."""
+    gate, _, engine, _, _ = managers
+    _seed(engine, SID, "other")
+    policy_clock[0], tries = 1, 0
+    while _waits(engine):
+        turn = _try(gate, engine)
+        with engine.connect() as conn:
+            his = store.get_turn(conn, turn)["session_id"] == SID
+        _cut(gate, turn, away=True, alone=his)
+        tries += his
+        if his and _waits(engine):  # The other one may try in the same moment.
+            assert [row["session_id"] for row in gate._outage_candidates(ROUTE)[1]] == ["other"]
+            with engine.connect() as conn:
+                assert not store.quota_trial_deferred(conn, ROUTE)
+        policy_clock[0] += 31
+        assert tries < 20
+    assert tries == 9
+
+
+def test_what_a_route_remembers_of_an_earlier_outage_counts_for_nobody(managers, policy_clock):
+    gate, _, engine, _, _ = managers
+    _seed(engine, "earlier")
+    with engine.begin() as conn:
+        assert store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+    policy_clock[0] = 60
+    _seed(engine, SID)
+    with engine.connect() as conn:
+        assert quota.cuts(quota.pending(conn, SID))[-1]["failed_beside_others"] == 0
+
+
 def test_after_the_success_of_another_program_one_tries_and_whoever_fails_then_fails_alone(managers, policy_clock):
     gate, _, engine, _, _ = managers
     _seed(engine, "first", "second")

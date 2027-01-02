@@ -1875,6 +1875,12 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             return delivery_store.person_began_turn(conn, turn_id)
 
+    def failed_before(self, turn_id: str, backend: str, model: str) -> datetime | None:
+        """For the Hub gateway, from a worker thread."""
+
+        with self._sqlite_engine().connect() as conn:
+            return quota.failed_before(conn, turn_id, (backend, model))
+
     def model_hub_turn_id_for_task(
         self,
         task: Optional[asyncio.Task] = None,
