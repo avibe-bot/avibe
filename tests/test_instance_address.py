@@ -1496,7 +1496,7 @@ def test_a_refused_repeat_after_pending_holds_the_change_until_the_state_says_wh
     journal = held_journal()
     assert journal["operation_id"] == sent[0]["operation_id"] and journal["origin"] == "local"
     told = instance_address.describe()["operation"]
-    assert told == {"state": "pending", "hostname": NEW, "error": said, "unconfirmed": True}
+    assert told == {"state": "pending", "hostname": NEW, "is_return": False, "error": said, "unconfirmed": True}
     # Not sent again, by the worker or anything else; nothing of the change has happened.
     for _ in range(3):
         assert instance_address._advance_operation() == 0.0
@@ -2844,7 +2844,7 @@ def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seco
     assert steps == [delay]  # answered after the first reply, not after 12 seconds
     journal = instance_address._journal(binding())
     assert journal["phase"] == "intent" and journal["accepted"] and journal["may_have_landed"]
-    assert instance_address.describe()["operation"] == {"state": "applying", "hostname": NEW, "error": None}
+    assert instance_address.describe()["operation"] == {"state": "applying", "hostname": NEW, "is_return": False, "error": None}
     # A restart keeps the operation: the same request is sent again and its receipt applied.
     monkeypatch.setattr(instance_address, "_BINDING_CACHE", None)
     monkeypatch.setattr(instance_address, "_confirmations", {})

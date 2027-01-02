@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -99,6 +99,22 @@ describe('leading ❌ stripped only on brokeOff notices', () => {
     expect(container.querySelector('[data-message-id="end"] .break-words')?.textContent).toBe(expected);
     // Stored text is never mutated (Copy and partner reads keep what was stored).
     expect(message.text).toBe(text);
+  });
+
+  it.each([['', undefined], [' while a search is open', '历史']])('copies the sentence as it is drawn, without the cross%s', async (_name, findQuery) => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    document.execCommand = vi.fn(() => true);
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })));
+    draw({ ...failed, local_error_detail: 'database is locked' }, {}, { text: '❌ 这个对话的历史记录打不开了。', findQuery });
+    fireEvent.click(await screen.findByRole('button', { name: zh.chat.failureDetails.show }));
+    fireEvent.click(screen.getByRole('button', { name: zh.chat.failureDetails.copyRecord }));
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    vi.unstubAllGlobals();
+    expect(JSON.parse(String(writeText.mock.calls[0]?.[0]))).toEqual({
+      error: '这个对话的历史记录打不开了。', error_detail: 'database is locked', turn_id: 't1',
+    });
   });
 
   it.each([

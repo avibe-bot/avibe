@@ -735,4 +735,23 @@ describe('the quota notice row', () => {
     const mark = container.querySelector('mark[data-chat-find-mark="active"]');
     expect(mark?.textContent).toBe('恢复后自动继续');
   });
+
+  it('keeps Retry while the provider is away, and gives every further try its own', async () => {
+    const away = (cut: string) => notice({
+      quota_continuation: { id: pending.id, state: 'pending', cut_turn_id: cut, source: 'Relay', away: true },
+    });
+    const { rerender } = render(row(away('turn-1'), vi.fn()));
+    expect(screen.getByText(/连不上 Relay，恢复以后自己接着做。/)).toBeTruthy();
+    expect(cancelButton().disabled).toBe(false);
+    await act(async () => { fireEvent.click(retry()!); });
+    expect(retry()).toBeNull();  // It says that he has asked.
+    expect(screen.getByRole('button', { name: zh.chat.retryRequested })).toBeTruthy();
+    rerender(row(away('turn-2'), vi.fn()));  // Tried, and still away.
+    expect((retry() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('offers no Retry while a quota is used up', () => {
+    render(row(pendingNotice(), vi.fn()));
+    expect(retry()).toBeNull();
+  });
 });

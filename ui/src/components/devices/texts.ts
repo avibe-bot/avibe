@@ -59,7 +59,7 @@ const refusalKeys = {
 /** Why the domain was not changed, in one sentence. An unknown code is said with its code. */
 /** `rebindOffered`: this instance has binding again. Without it, the refusals whose way out that
  *  is say their reason only, and send nobody to an entry that is not there. */
-export function renameRefusalText(t: TFunction, language: string, refusal: RenameRefusal, rebindOffered = true): string {
+export function renameRefusalText(t: TFunction, language: string, refusal: RenameRefusal, rebindOffered = true, now = Date.now()): string {
   if (!rebindOffered) {
     if (refusal.code === 'pairing_invalid') return t('devices.rename.refused.pairingInvalidPlain');
     if (refusal.code === 'remote_access_configuration_mismatch') return t('devices.rename.refused.configurationMismatchPlain');
@@ -69,11 +69,13 @@ export function renameRefusalText(t: TFunction, language: string, refusal: Renam
     case 'unknown':
       return t('devices.rename.refused.unknown', { code: refusal.raw });
     case 'name_holding_limit_reached': {
-      const date = refusal.earliestReleaseAt ? longDay(refusal.earliestReleaseAt, language) : null;
-      if (typeof refusal.held === 'number') {
+      const count = typeof refusal.limit === 'number' ? refusal.limit : refusal.held;
+      const at = refusal.earliestReleaseAt ? Date.parse(refusal.earliestReleaseAt) : NaN;
+      const date = Number.isFinite(at) && at > now ? longDay(refusal.earliestReleaseAt!, language) : null;
+      if (typeof count === 'number') {
         return date
-          ? t('devices.rename.refused.limitDated', { count: refusal.held, date })
-          : t('devices.rename.refused.limit', { count: refusal.held });
+          ? t('devices.rename.refused.limitDated', { count, date })
+          : t('devices.rename.refused.limit', { count });
       }
       return date ? t('devices.rename.refused.limitPlainDated', { date }) : t('devices.rename.refused.limitPlain');
     }
@@ -127,9 +129,11 @@ const CJK = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/;
  * Latin name needs in Chinese; where the name begins or ends with a Chinese character next to a
  * Chinese one, that space is dropped (「运行 Avibe 的那台电脑上」, not 「…那台电脑 上」).
  */
-export function withComputer(t: TFunction, key: TranslationKey | 'devices.unbind.nameKeptDaysNamed', values: Record<string, unknown> & { computer: string }): string {
+export function withComputer(t: TFunction, key: TranslationKey, values: Record<string, unknown> & { computer: string }): string {
   const mark = '\u0001';
-  const [before = '', ...rest] = String(t(key, { ...values, computer: mark })).split(mark);
+  const rendered = String(t(key, { ...values, computer: mark }));
+  if (!rendered.includes(mark)) return rendered;
+  const [before = '', ...rest] = rendered.split(mark);
   const after = rest.join(mark);
   const name = values.computer;
   const head = before.endsWith(' ') && CJK.test(before.at(-2) ?? '') && CJK.test(name.at(0) ?? '') ? before.slice(0, -1) : before;
@@ -137,15 +141,7 @@ export function withComputer(t: TFunction, key: TranslationKey | 'devices.unbind
   return head + name + tail;
 }
 
-/** How long a name given up by unbinding stays the account's, and where it can be taken back. */
-export function unbindNameKeptText(t: TFunction, host: string, date?: string, holdDays?: number, computer?: string): string {
-  // From another device the computer is named, never 「这台」.
-  if (computer) {
-    if (date) return withComputer(t, 'devices.unbind.nameKeptNamed', { host, date, computer });
-    if (typeof holdDays === 'number') return withComputer(t, 'devices.unbind.nameKeptDaysNamed', { host, count: holdDays, computer });
-    return withComputer(t, 'devices.unbind.nameKeptPlainNamed', { host, computer });
-  }
-  if (date) return t('devices.unbind.nameKept', { host, date });
-  if (typeof holdDays === 'number') return t('devices.unbind.nameKeptDays', { host, count: holdDays });
-  return t('devices.unbind.nameKeptPlain', { host });
+/** How long a name given up by unbinding stays the account's. */
+export function unbindNameKeptText(t: TFunction, host: string, date?: string): string {
+  return date ? t('devices.unbind.nameKept', { host, date }) : t('devices.unbind.nameKeptPlain', { host });
 }

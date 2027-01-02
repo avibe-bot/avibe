@@ -3,6 +3,7 @@ import { frames } from '../../frame';
 import { account, bilingual, longEmail, noop } from './fixtures';
 
 const allProviders = ['google', 'github', 'apple'] as const;
+const legal = { kind: 'actions', onTerms: noop, onPrivacy: noop } as const;
 
 type EmailProps = Partial<Parameters<typeof EmailEntryScreen>[0]>;
 const emailStep = (props: EmailProps = {}) => () => (
@@ -48,7 +49,7 @@ const codeStep = (props: CodeProps = {}) => () => (
 );
 
 const designFrames = frames([
-  ...bilingual('intro', '欢迎 · 云间来信', () => <WelcomeScreen locked={false} onContinue={noop} />),
+  ...bilingual('intro', '欢迎 · 云间来信', () => <WelcomeScreen locked={false} onContinue={noop} legal={legal} />),
   ...bilingual('default', '登录 / 注册 · 输入邮箱', emailStep()),
   ...bilingual('email-invalid', '邮箱格式错误', emailStep({ email: 'max@', errorKey: 'mobileApp.email.invalid' })),
   ...bilingual('sending', '发送验证码中', emailStep({ email: account.email, busy: 'send', locked: true })),
@@ -67,8 +68,8 @@ const designFrames = frames([
   ...bilingual('network-error', '验证 · 网络错误', codeStep({ errorKey: 'mobileApp.errors.network' })),
   // Google, GitHub and Apple on Welcome (owner, 2026-11-18: layout B). Email stays the primary
   // action; the other accounts follow avibe.bot's 「或」 as one row of marks.
-  ...bilingual('providers-row', '欢迎 · 邮箱为主，Google / GitHub / Apple 为一行图标', () => <WelcomeScreen locked={false} providers={allProviders} onContinue={noop} onProvider={noop} />),
-  ...bilingual('providers-row-error', '欢迎 · Google 邮箱未验证时的提示', () => <WelcomeScreen locked={false} providers={allProviders} errorKey="mobileApp.provider.googleEmailUnverified" onContinue={noop} onProvider={noop} />),
+  ...bilingual('providers-row', '欢迎 · 邮箱为主，Google / GitHub / Apple 为一行图标', () => <WelcomeScreen locked={false} providers={allProviders} onContinue={noop} onProvider={noop} legal={legal} />),
+  ...bilingual('providers-row-error', '欢迎 · Google 邮箱未验证时的提示', () => <WelcomeScreen locked={false} providers={allProviders} errorKey="mobileApp.provider.googleEmailUnverified" onContinue={noop} onProvider={noop} legal={legal} />),
   ...bilingual('code-small', '验证码 · 长邮箱与小屏', codeStep({ email: longEmail, cooldown: 15, errorKey: 'mobileApp.errors.network' }), [375, 667]),
 ]);
 

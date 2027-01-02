@@ -111,7 +111,10 @@ const server = createServer(async (req, res) => {
     if (!kind || (path.endsWith('/verify')
       ? body.token !== '123456' || !sentCodes.delete(body.email)
       : body.password !== 'fixture-password')) {
-      return finish(400, { error_code: path.endsWith('/verify') ? 'otp_expired' : 'invalid_credentials' });
+      // As the real provider answers: 403 for a wrong or expired code, 400 for a wrong password.
+      return path.endsWith('/verify')
+        ? finish(403, { code: 403, error_code: 'otp_expired', msg: 'Token has expired or is invalid' })
+        : finish(400, { code: 400, error_code: 'invalid_credentials', msg: 'Invalid login credentials' });
     }
     return finish(200, {
       access_token: `fixture-${kind}`, refresh_token: 'fixture-refresh',

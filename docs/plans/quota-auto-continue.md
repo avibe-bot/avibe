@@ -1,6 +1,6 @@
 # Quota auto-continue: one Session input, one outcome per delegation
 
-**Decision.** Always on for Model Hub inference. A quota cut ends the Turn, not the work. When the selected route can take a request, admit one new Harness input of facts into the same Session. Never resend a consumed prompt, replay tool calls or assert that the original account has replenished. Direct login is unchanged. No setting, timer, Task, expiry or migration.
+**Decision.** Always on for Model Hub inference. A quota cut ends the Turn, not the work. When the selected route can take a request, admit one new Harness input of facts into the same Session. Never resend a consumed prompt, replay tool calls or assert that the original account has replenished. Direct login is unchanged. No setting, timer, Task, expiry or migration. Since 2027-01-02 the same holds for a provider that is away (out of reach, server errors, rate limit): the same cut with `away: true`, its own sentence and shorter first distances; an older Avibe reads it as a quota cut and goes on with the work too.
 
 **Evidence.** **Read** = code at `65deaf11c9`; scheduler bounds and Stop projection checked at `3d7c58b363` (`H` = `core/handlers/model_hub`, `D` = `storage/message_deliveries.py`, `S` = `core/session_turns.py`). **Run** = scoped readback of existing rc7 records, not a recovery test. **Design** = proposed changes, not copy or probe results.
 

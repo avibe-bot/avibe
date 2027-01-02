@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 import secrets
 import threading
 import time
@@ -535,3 +536,64 @@ def test_restart_expires_health_only_epoch_without_a_phone(delivery, leased):
         after = queue.lookup(db,p.epoch,rid)
         assert (after['state'], after['reason'], after['callback_run'], after['continuation']) == (
             'expired', 'deadline_elapsed', req['callback_run'], 'sent')
+
+
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
+def test_self_health_connect_creates_and_reuses_one_open_request_for_owners_iphone(delivery, install):
+    store, p, native = delivery
+    path = routes.SIGNED_HEALTH_CONNECT_PATH
+    # A non-owner member cannot open a Health connect request (HTTP Owner-only boundary).
+    member = client(login(install, 'member', 'member', installation='target'))
+    assert member.post(path, base_url=ORIGIN, headers=csrf_headers(member, ORIGIN), json={}).status_code == 403
+    # An owner session that is not an iphone_app installation (web browser) is refused.
+    browser = client(login(install, 'member', 'owner'))
+    assert browser.post(path, base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={}).status_code == 403
+    # An unlinked iPhone of the owner cannot target another device's link.
+    unlinked = client(login(install, 'member', 'owner', installation='other-phone'))
+    assert unlinked.post(path, base_url=ORIGIN, headers=csrf_headers(unlinked, ORIGIN), json={}).status_code == 409
+    # The signed-in owner on this very iPhone creates one health.connect request for its own link.
+    signed = client(login(install, 'member', 'owner', installation='target'))
+    headers = csrf_headers(signed, ORIGIN)
+    # Missing CSRF is refused.
+    assert signed.post(path, base_url=ORIGIN, json={}).status_code == 403
+    # Passing another device or unknown field is refused.
+    assert signed.post(path, base_url=ORIGIN, headers=headers, json={'device_id': 'other'}).status_code == 422
+    first = signed.post(path, base_url=ORIGIN, headers=headers, json={})
+    assert first.status_code == 200, first.text
+    req = first.json()['request']
+    assert req['operation'] == 'health.connect'
+    assert req['device_id'] == p.device
+    # A second press while that request is still open reuses the same open request (one at a time).
+    second = signed.post(path, base_url=ORIGIN, headers=headers, json={})
+    assert second.status_code == 200, second.text
+    assert second.json()['request']['id'] == req['id']
+    with store.transaction(read_only=True) as db:
+        rows = db.execute("SELECT id FROM channel_requests WHERE operation='health.connect'").fetchall()
+        assert [row[0] for row in rows] == [req['id']]
+    # And the phone can claim it through the existing flow.
+    claimed = native.post(routes.CLAIM_PATH, headers=bearer(p), json={**POLL, 'request_id': req['id']}).json()['requests']
+    assert [c['id'] for c in claimed] == [req['id']]
+
+
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
+def test_self_health_connect_does_not_reuse_subset_pending_refresh(delivery, install):
+    store, p, _ = delivery
+    # Grant all metrics without completing initial sync so health.connect converts into a full health.refresh.
+    claim = p.claim(p.enqueue())
+    p.consume(claim, list(METRICS), p.approve(claim, list(METRICS)))
+    # Enqueue a narrower pending refresh for only one metric.
+    subset_rid = p.enqueue('health.refresh', ['steps'], session='origin')
+    signed = client(login(install, 'member', 'owner', installation='target'))
+    headers = csrf_headers(signed, ORIGIN)
+    reply = signed.post(routes.SIGNED_HEALTH_CONNECT_PATH, base_url=ORIGIN, headers=headers, json={})
+    assert reply.status_code == 200, reply.text
+    req = reply.json()['request']
+    assert req['operation'] == 'health.refresh'
+    assert req['id'] != subset_rid
+    with store.transaction(read_only=True) as db:
+        row = queue.lookup(db, p.epoch, req['id'])
+        assert set(json.loads(row['args'])['metrics']) == set(METRICS)
+    # Repeating the full-coverage call now reuses the full-coverage refresh.
+    again = signed.post(routes.SIGNED_HEALTH_CONNECT_PATH, base_url=ORIGIN, headers=headers, json={})
+    assert again.status_code == 200 and again.json()['request']['id'] == req['id']
+

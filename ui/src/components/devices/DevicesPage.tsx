@@ -53,13 +53,25 @@ const FOLLOW_FOR_MS = 120_000;
 /** Bound on holding the finishing spinner after damaged sign-in reaches `bound` while waiting for the first status read. */
 const DAMAGED_SIGN_IN_SETTLE_MS = 10_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
-const MemoDevicesPageView = memo(function MemoDevicesPageView({
-  timeDisplayKey: _timeDisplayKey,
-  ...props
-}: DevicesPageViewProps & { timeDisplayKey: string }) {
-  void _timeDisplayKey;
-  return <DevicesPageView {...props} />;
-});
+const MemoDevicesPageView = memo(
+  function MemoDevicesPageView({
+    timeDisplayKey: _timeDisplayKey,
+    ...props
+  }: DevicesPageViewProps & { timeDisplayKey: string }) {
+    void _timeDisplayKey;
+    return <DevicesPageView {...props} />;
+  },
+  (prev, next) => {
+    const keys = Object.keys(next) as Array<keyof typeof next>;
+    if (keys.length !== Object.keys(prev).length) return false;
+    for (const key of keys) {
+      // Raw `now` ticks are gated by `timeDisplayKey` (calendar day, relative-time buckets, and unbind releaseAt crossing).
+      if (key === 'now') continue;
+      if (!Object.is(prev[key], next[key])) return false;
+    }
+    return true;
+  },
+);
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -1146,10 +1158,12 @@ export function DevicesPage() {
   const handleOpenDownloads = useCallback(() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer'), []);
   const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
 
-  const timeDisplayKey = useMemo(
-    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now, Boolean(measurement.result)),
-    [activity, devices, measurement.result, now, snapshot.unlinkedHealth],
-  );
+  const unbindReleaseAt = unbindProp?.state === 'done' ? unbindProp.releaseAt : undefined;
+  const timeDisplayKey = useMemo(() => {
+    const base = computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now, Boolean(measurement.result));
+    const unbindPast = unbindReleaseAt && Date.parse(unbindReleaseAt) <= now ? '1' : '0';
+    return `${base}|${unbindPast}`;
+  }, [activity, devices, measurement.result, now, snapshot.unlinkedHealth, unbindReleaseAt]);
 
   // Reserve the route band skeleton inside ReachCard only while reach is on and at least one of
   // the two inputs (native path read, pageVia) has not answered yet, bounded to 3 s so a route
@@ -1200,6 +1214,7 @@ export function DevicesPage() {
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
       unbind={unbindProp}
+      now={now}
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
