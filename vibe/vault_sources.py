@@ -232,6 +232,12 @@ def _discard(engine: Engine, sid: str) -> None:
         log.warning("Could not forget retired source in resident agent")
 
 
+def _publish_inventory_update() -> None:
+    # Reuse the bridged invalidation, never broadcast a vault name or source id.
+    from vibe import api
+    api._publish_vaults_updated(scope="secret")
+
+
 def connect(engine: Engine, data: dict, *, user_context: Any, binding: str) -> dict:
     context = vs.require_instance_owner_access(user_context=user_context)
     sid, old = _target(data)
@@ -268,6 +274,7 @@ def connect(engine: Engine, data: dict, *, user_context: Any, binding: str) -> d
     except Exception:
         _discard(engine, sid)
         raise
+    _publish_inventory_update()
     if old:
         _discard(engine, old)
     return {"ok": True, "source": summary}
@@ -278,15 +285,17 @@ def disconnect(engine: Engine, sid: str, *, user_context: Any) -> dict:
     _id(sid)
     with engine.begin() as conn:
         store.remove(conn, sid)
+    _publish_inventory_update()
     _discard(engine, sid)
     return {"ok": True}
 
 
-def _look(engine: Engine, sid: str, reason: str) -> None:
+def _look(engine: Engine, sid: str, reason: str) -> bool:
+    """True only for a committed, non-superseded sync, not a clock reservation."""
     with engine.begin() as conn:
         look = store.begin_look(conn, sid, reason)
         if not look:
-            return
+            return False
         current = {v["vault_id"]: v for v in conn.execute(select(vaults).where(vaults.c.source_id == sid)).mappings()}
     where = (accounts.c.source_id == sid) & (accounts.c.look_id == look)
     try:
@@ -305,8 +314,11 @@ def _look(engine: Engine, sid: str, reason: str) -> None:
                 if row["content_version"] != current[vid]["content_version"]:
                     changes[vid] = _listing(engine, sealed, vid)
         with engine.begin() as conn:
-            if conn.execute(accounts.update().where(where).values(last_code=None, retry_until=None, look_id=None)).rowcount and changes:
+            if not conn.execute(accounts.update().where(where).values(last_code=None, retry_until=None, look_id=None)).rowcount:
+                return False
+            if changes:
                 store.reconcile(conn, sid, changes)
+        return True
     except Exception as exc:
         from vibe import api
         code = exc.code if isinstance(exc, SourceError) else "failed"
@@ -316,6 +328,7 @@ def _look(engine: Engine, sid: str, reason: str) -> None:
         with engine.begin() as conn:
             conn.execute(accounts.update().where(where).values(last_code=code, look_id=None,
                          retry_until=int(time.time()) + retry if retry is not None else None))
+        return False
 
 
 def sync(engine: Engine, *, reason: str, user_context: Any = None) -> dict:
@@ -324,8 +337,12 @@ def sync(engine: Engine, *, reason: str, user_context: Any = None) -> dict:
         reason = "miss"
     with engine.connect() as conn:
         sources = store.summaries(conn, user_context=user_context)
+    committed = False
     for account in sources:
-        _look(engine, account["source_id"], reason)
+        if _look(engine, account["source_id"], reason):
+            committed = True
+    if committed:
+        _publish_inventory_update()
     with engine.connect() as conn:
         return {"ok": True, "sources": store.summaries(conn, user_context=user_context)}
 
