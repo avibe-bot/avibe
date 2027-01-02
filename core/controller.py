@@ -3485,7 +3485,10 @@ class Controller:
                 try:
                     engine = get_cached_sqlite_engine()
                     if not getattr(self, '_archive_start_checked', False):
-                        self._archive_start_checked = archive_startup.maintain(engine, cancel_event)
+                        if not hasattr(self, '_archive_repair_wait'):
+                            self._archive_repair_wait = archive_startup.RepairWait()
+                        self._archive_start_checked = archive_startup.maintain(
+                            engine, cancel_event, wait=self._archive_repair_wait)
                     else:
                         archive_startup.drain(engine, cancel_event)
                 except Exception:

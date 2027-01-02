@@ -160,13 +160,19 @@ def collect(db, *, after='archive.gc:'):
         done = []
         for item in pending.copy():
             _, receipt, sid, _, _ = item
-            if json.loads(receipt).get('purged'):
+            if json.loads(receipt).get('purged') == 1:
                 try:
                     _purge_words(db, path, sid, receipt)
-                except archive.ArchiveUnavailable:
+                except archive.ArchiveUnavailable as exc:
                     if db.in_transaction:
                         db.execute('ROLLBACK')
-                    pending.remove(item)
+                    if not exc.damaged:
+                        pending.remove(item)  # Retry busy or unreadable storage.
+                        continue
+                    # An explicit purge already committed. Do not infer message
+                    # IDs from corrupt frames; still require the exact generation below.
+                    logging.getLogger(__name__).warning(
+                        'Archive purge: damaged generation %s; search index cleanup incomplete', item[3])
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as cold, cold:
             cold.execute('PRAGMA trusted_schema=OFF')
             archive.check_schema(cold)

@@ -326,10 +326,19 @@ def _create_sqlite_engine(
         def _prepare_archive_delete(_conn, cursor, statement, _params, context, _many):
             # In pre-cut rehearsals, a handle may predate the first pointer.
             # Recheck only the physical owner deletes, not unrelated work.
-            if context.isdelete or (context.compiled is None and statement.lstrip()[:6].upper() == 'DELETE'):
+            if context.isdelete or (context.is_text and statement.lstrip()[:6].upper() == 'DELETE'):
                 if 'agent_sessions' in statement.lower() or 'scopes' in statement.lower():
                     from storage.archive_writes import install_purge_hooks
                     install_purge_hooks(cursor.connection)
+            elif (context.isddl or context.is_text) and statement.lstrip()[:10].upper() == 'DROP TABLE':
+                # A batch rebuild temporarily removes a table the TEMP triggers
+                # reference. Suspend them until the next physical owner delete.
+                db = cursor.connection
+                if getattr(db, 'archive_callback', False) and any(
+                        name in statement.lower() for name in ('state_meta', 'agent_sessions', 'scopes')):
+                    db.execute('DROP TRIGGER IF EXISTS temp.retire_agent_sessions_archive')
+                    db.execute('DROP TRIGGER IF EXISTS temp.retire_scopes_archive')
+                    db.archive_hooks = False
 
     loop_writers.watch_engine(engine)
     return engine

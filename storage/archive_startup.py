@@ -1,8 +1,11 @@
 """One off-loop startup check. Never replace the registry or make a new archive."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -63,9 +66,54 @@ def _promote(db, path, original, staged, live):
         db.rollback()
 
 
-def _repair(db, path, directory, live, cancel_event):
+@dataclass
+class RepairWait:
+    """Only definitive misses survive between ticks, never between starts."""
+    fingerprint: tuple | None = None
+    needed: int | None = None
+
+
+def _daily_files(directory):
+    files = []
+    if directory.is_dir():
+        for path in directory.iterdir():
+            info = path.lstat()
+            files.append((path.name, info.st_size, info.st_mtime_ns, info.st_ino))
+    return tuple(sorted(files))
+
+
+def _prune_staged(staged, live, cancel_event):
+    # A valid older daily can contain generations since purged or rehydrated.
+    # Scrub their bytes on the private copy, not on the backup. No second
+    # full-size VACUUM image: secure_delete clears the freed cells in place.
+    with closing(sqlite3.connect(staged.as_uri() + '?mode=rw', uri=True)) as cold:
+        cold.execute('PRAGMA trusted_schema=OFF')
+        if cancel_event is not None:
+            cold.set_progress_handler(cancel_event.is_set, 10000)
+        # Each SID has one generation, already matched by deep verification.
+        # No trigger may suppress a deletion or modify a retained generation.
+        archive._require(not cold.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' LIMIT 1").fetchone())
+        ids = json.dumps(list(live))
+        cold.execute('PRAGMA secure_delete=ON')
+        # The unpublished staging copy can be discarded on any interruption.
+        cold.execute('PRAGMA journal_mode=OFF')
+        with cold:
+            for table in ('archived_key_loc', 'archived_message_loc', 'archived_chunks', 'archived_sessions'):
+                cold.execute(f'DELETE FROM {table} WHERE session_id NOT IN (SELECT value FROM json_each(?))', (ids,))
+        changed = cold.total_changes
+    if changed:
+        backups._fsync_file(staged)
+        archive.verify_pointers(live, staged, deep=True, cancel_event=cancel_event)
+
+
+def _repair(db, path, directory, live, cancel_event, wait):
     archive_backup._recover_journal(path)
     original = _image(path)
+    fingerprint = (original, _daily_files(directory), live)
+    if wait.fingerprint == fingerprint:
+        if wait.needed is None or shutil.disk_usage(path.parent).free < wait.needed:
+            return False
+    wait.fingerprint = wait.needed = None
     try:
         archive.verify_pointers(live, path, deep=True, cancel_event=cancel_event)
         return True
@@ -73,6 +121,7 @@ def _repair(db, path, directory, live, cancel_event):
         if not exc.damaged:
             return False
 
+    transient = False
     for _, _, hot in reversed(daily_backup._copies(directory)):
         if cancel_event and cancel_event.is_set():
             return False
@@ -83,7 +132,15 @@ def _repair(db, path, directory, live, cancel_event):
             expected = daily_backup._receipt(hot).get('archive_generations')
             if not expected or archive.verify_pointers(live, candidate, deep=True, cancel_event=cancel_event) != expected:
                 continue
-        except (archive.ArchiveUnavailable, OSError):
+        except archive.ArchiveUnavailable as exc:
+            transient |= not exc.damaged
+            continue
+        except OSError:
+            transient = True
+            continue
+        needed = candidate.stat().st_size + daily_backup.MIN_FREE_BYTES
+        if shutil.disk_usage(path.parent).free < needed:
+            wait.needed = min(wait.needed or needed, needed)
             continue
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.archive-', delete=False) as out:
             staged = Path(out.name)
@@ -95,11 +152,14 @@ def _repair(db, path, directory, live, cancel_event):
                     out.write(block)
             backups._fsync_file(staged)
             archive._require(archive.verify_pointers(live, staged, deep=True, cancel_event=cancel_event) == expected)
+            _prune_staged(staged, live, cancel_event)
             _promote(db, path, original, staged, live)
             logger.info('Restored archive.sqlite from %s for all %d archived sessions', candidate.name, len(live))
             return True
         finally:
             staged.unlink(missing_ok=True)
+    if not transient:
+        wait.fingerprint = fingerprint
     return False
 
 
@@ -129,7 +189,7 @@ def drain(engine, cancel_event=None) -> None:
                 pass
 
 
-def maintain(engine, cancel_event=None) -> bool:
+def maintain(engine, cancel_event=None, *, wait: RepairWait | None = None) -> bool:
     """False defers maintenance. Missing history remains a per-room error."""
     try:
         with engine.connect() as conn:
@@ -149,7 +209,7 @@ def maintain(engine, cancel_event=None) -> bool:
             lock.timeout_seconds = 0
             with daily, lock:
                 live = archive.pointers(db)
-                if live and not _repair(db, archive.archive_path(hot), directory, live, cancel_event):
+                if live and not _repair(db, archive.archive_path(hot), directory, live, cancel_event, wait or RepairWait()):
                     return False
                 _drain(db, cancel_event)
                 return True
