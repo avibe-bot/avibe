@@ -657,7 +657,7 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   candidates (§7). The stage asks it, off the event loop, about every input any cut could move out, before it builds
   a compaction; a message never changes, so the loop keeps the answer for the Agent's life. A host that fails here
   fails the checkpoint before any model call.
-- `ContextHost.skill_contents(session_id, names)`: each skill as the Session's `vibe skill load` would print it now,
+- `ContextHost.skill_contents(session_id, names, *, cwd)`: each skill as the Session's `vibe skill load` would print it now,
   in its working directory, with its revision (Vibey: the SHA-256 of that text), by name; one that no longer resolves
   is absent (§7). The fold asks it once per checkpoint, off the event loop (resolving skills reads the filesystem).
 - Skill loads marked in their results: `vibe skill load` writes one `<skill_content name="...">` block per skill it
