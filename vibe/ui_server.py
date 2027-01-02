@@ -22354,17 +22354,21 @@ _SHOW_HMR_RESUME_SCRIPT = """
       read(show.basePath).then(function(answer){
         var match=/"contentStamp":"([^"]*)"/.exec(answer.text);
         var refused=[403,404,410].indexOf(answer.status)>=0;
+        // This very page without a stamp: its reader may only read it now.
+        var lowered=answer.text.indexOf('__AVIBE_SHOW__')>=0;
         var signIn=window.parent===window&&[200,302,401].indexOf(answer.status)>=0;
-        run(match?match[1]:refused||signIn?'gone':null);
+        run(match?match[1]:refused||lowered||signIn?'gone':null);
       });
     }
     function withSourceStamp(run){
       askSource(function(stamp){if(stamp&&stamp!=='gone')run(stamp);});
     }
+    // Spread a little, so that many open pages do not come back in one step.
     function later(wait,run){
-      function go(){clearTimeout(timer);window.removeEventListener('online',go);run();}
-      var timer=setTimeout(go,wait);
-      window.addEventListener('online',go);
+      function go(){clearTimeout(timer);window.removeEventListener('online',soon);run();}
+      function soon(){clearTimeout(timer);timer=setTimeout(go,Math.random()*2000);}
+      var timer=setTimeout(go,wait*(1+Math.random()*0.3));
+      window.addEventListener('online',soon);
     }
     // A runtime that was started again takes only its own token.
     function renewToken(run){

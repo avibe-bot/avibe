@@ -54,9 +54,10 @@ const winListeners = {};
 globalThis.window = { get parent() { return page.framed ? {} : globalThis.window; }, location: { href: 'https://x/show/ses123/' },
   addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
   removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); } };
+Math.random = () => page.random;
 // The net is back: what waits goes on without its time having passed.
 const online = async () => { for (const fn of [...(winListeners.online || [])]) fn(); await settle(); await settle(); await settle(); await settle(); await settle(); };
-const page = { reloads: 0, fetched: [], entryStamp: null, answer: null, token: 'renewed' };
+const page = { reloads: 0, fetched: [], entryStamp: null, answer: null, token: 'renewed', random: 0 };
 globalThis.location = { reload() { page.reloads += 1; } };
 globalThis.fetch = async (url) => {
   page.fetched.push(url);
@@ -383,6 +384,40 @@ await online(); await online();
 """
     )
     assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, reloads, 2)
+
+
+@pytest.mark.parametrize("framed", ["true", "false"])
+def test_a_member_who_may_only_read_now_gets_the_page_as_a_reader(framed):
+    result = _run(
+        _IN_FRONT
+        + f"""
+page.framed = {framed};
+sockets[0].drop();
+page.answer = () => ({{ ok: true, status: 200, text: async () => '<script>globalThis.__AVIBE_SHOW__=Object.assign({{}},next)</script>' }});
+sockets[1].drop(1008);
+await online();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, 1, 2)
+
+
+def test_many_pages_do_not_come_back_in_one_step():
+    result = _run(
+        """
+const waits = [];
+const realTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...rest) => { if (ms >= 900 && ms !== 10000) { waits.push(Math.round(ms)); return 0; } return realTimeout(fn, ms, ...rest); };
+page.random = 0.5;
+"""
+        + _IN_FRONT
+        + """
+sockets[0].drop();
+sockets[1].drop();
+await online();
+vite.messages.push(JSON.stringify(waits));
+"""
+    )
+    assert json.loads(result["messages"][-1]) == [1150, 1000]
 
 
 @pytest.mark.parametrize("code", [4401, 4403])
