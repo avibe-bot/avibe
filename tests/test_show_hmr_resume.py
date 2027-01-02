@@ -1,4 +1,4 @@
-"""The injected Show Page script keeps a loaded page across a background drop.
+"""The injected Show Page script keeps a loaded page across a lost line.
 
 Vite's HMR client reloads the page whenever its socket closes and a ping then
 succeeds. These tests run the script Avibe injects into every Show Page in Node
@@ -50,11 +50,18 @@ class FakeSocket extends EventTarget {
   deliver(data) { this.dispatchEvent(new MessageEvent('message', { data })); }
 }
 globalThis.document = document;
-globalThis.window = { addEventListener() {}, location: { href: 'https://x/show/ses123/' } };
-const page = { reloads: 0, fetched: [], entryStamp: null };
+const winListeners = {};
+globalThis.window = { location: { href: 'https://x/show/ses123/' },
+  addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+  removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); } };
+// The net is back: what waits goes on without its time having passed.
+const online = async () => { for (const fn of [...(winListeners.online || [])]) fn(); await settle(); await settle(); await settle(); await settle(); await settle(); };
+const page = { reloads: 0, fetched: [], entryStamp: null, answer: null, token: 'renewed' };
 globalThis.location = { reload() { page.reloads += 1; } };
 globalThis.fetch = async (url) => {
   page.fetched.push(url);
+  if (page.answer) return page.answer();
+  if (url.endsWith('@vite/client')) return { ok: true, text: async () => `const wsToken = "${page.token}";` };
   return { ok: true, text: async () => `<script>var next={"contentStamp":"${page.entryStamp}"};</script>` };
 };
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -72,10 +79,11 @@ hmr.addEventListener('message', ({ data }) => vite.messages.push(data));
 
 const STEPS
 const result = { reloads: vite.reloads, messages: vite.messages, sockets: sockets.length,
-  hmrReadyState: hmr.readyState, hmrOpen: hmr.readyState === hmr.OPEN,
+  urls: sockets.map((s) => s.url), hmrReadyState: hmr.readyState, hmrOpen: hmr.readyState === hmr.OPEN,
   sent: sockets.map((s) => s.sent), protocols: sockets.map((s) => s.protocols),
   pageReloads: page.reloads, fetched: page.fetched };
-console.log(JSON.stringify(result));
+// A page that waits for an answer goes on waiting; the test does not.
+process.stdout.write(JSON.stringify(result) + '\n', () => process.exit(0));
 """
 
 
@@ -247,8 +255,7 @@ vite.messages.push('sockets-while-hidden:' + whileHidden);
     assert result["sockets"] == 2
 
 
-def test_a_drop_while_the_page_stays_visible_still_reaches_vite():
-    # A runtime restart: Vite must still see it and recover by reloading.
+def test_without_a_stamp_a_drop_while_the_page_stays_visible_still_reaches_vite():
     result = _run(
         """
 sockets[0].open();
@@ -259,8 +266,7 @@ sockets[0].drop();
     assert result["sockets"] == 1
 
 
-def test_a_visible_drop_long_after_a_tab_switch_still_reaches_vite():
-    # Desktop sockets survive a tab switch; a later visible drop is a restart.
+def test_without_a_stamp_a_visible_drop_long_after_a_tab_switch_still_reaches_vite():
     result = _run(
         """
 sockets[0].open();
@@ -273,6 +279,140 @@ sockets[0].drop();
     )
     assert result["reloads"] == 1
     assert result["sockets"] == 1
+
+
+_IN_FRONT = """
+globalThis.__AVIBE_SHOW__.contentStamp = '3-100';
+page.entryStamp = '3-100';
+sockets[0].open();
+"""
+
+
+def test_a_cut_line_in_front_of_the_reader_moves_nothing():
+    result = _run(
+        _IN_FRONT
+        + """
+sockets[0].drop();
+sockets[1].open();
+await settle(); await settle(); await settle();
+sockets[1].deliver('{"type":"update"}');
+hmr.send('{"type":"ping"}');
+const realNow = Date.now;
+Date.now = () => realNow() + 60000;
+sockets[1].drop();
+sockets[2].open();
+await settle(); await settle(); await settle();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"]) == (0, 0)
+    assert result["hmrOpen"] is True
+    assert result["messages"] == ['{"type":"update"}']
+    assert result["sent"][1] == ['{"type":"ping"}']
+
+
+def test_an_edit_made_while_the_line_was_cut_is_there_after_it():
+    result = _run(
+        _IN_FRONT
+        + """
+sockets[0].drop();
+page.entryStamp = '4-200';
+sockets[1].open();
+await settle(); await settle(); await settle();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"]) == (0, 1)
+
+
+def test_a_restarted_runtime_gets_its_own_token():
+    result = _run(
+        _IN_FRONT
+        + """
+sockets[0].drop();
+sockets[1].drop();
+await online();
+sockets[2].open();
+await settle(); await settle(); await settle();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"]) == (0, 0)
+    assert result["urls"] == [
+        "wss://x/show/ses123/__vite_hmr?token=t",
+        "wss://x/show/ses123/__vite_hmr?token=t",
+        "wss://x/show/ses123/__vite_hmr?token=renewed",
+    ]
+    assert result["hmrOpen"] is True
+
+
+@pytest.mark.parametrize(
+    ("answer", "reloads", "sockets"),
+    [
+        ("() => { throw new TypeError('no net'); }", 0, 2),
+        ("() => ({ ok: false, status: 502 })", 0, 2),
+        # The session has ended: the reader has to stand at the sign-in.
+        ("() => ({ ok: false, status: 401 })", 1, 2),
+        ("() => ({ ok: false, status: 0, type: 'opaqueredirect' })", 1, 2),
+        ("() => ({ ok: true, text: async () => '<title>Sign in</title>' })", 1, 2),
+        ("() => ({ ok: false, status: 404 })", 1, 2),
+    ],
+)
+def test_a_socket_that_does_not_open_asks_why(answer, reloads, sockets):
+    result = _run(
+        _IN_FRONT
+        + f"""
+sockets[0].drop();
+page.answer = {answer};
+sockets[1].drop();
+await online();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, reloads, sockets)
+
+
+def test_it_asks_with_a_growing_pause_and_never_in_the_background():
+    result = _run(
+        """
+const waits = [];
+const realTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...rest) => { if (ms >= 1000 && ms !== 10000) { waits.push(ms); return 0; } return realTimeout(fn, ms, ...rest); };
+"""
+        + _IN_FRONT
+        + """
+sockets[0].drop();
+page.answer = () => { throw new TypeError('no net'); };
+// Opens, and is closed at once: that is no line yet.
+sockets[1].open();
+sockets[1].drop();
+const opened = sockets.length;
+for (let n = 0; n < 6; n += 1) await online();
+const asked = page.fetched.length;
+setVisibility('hidden');
+await online(); await online();
+vite.messages.push(JSON.stringify({ waits, opened, whileHidden: page.fetched.length - asked }));
+"""
+    )
+    told = json.loads(result["messages"][-1])
+    assert told["waits"] == [1000, 2000, 4000, 8000, 15000, 15000, 15000]
+    assert told["opened"] == 2
+    assert told["whileHidden"] == 0
+    assert (result["reloads"], result["pageReloads"]) == (0, 0)
+
+
+def test_no_answer_is_asked_again_until_there_is_one():
+    result = _run(
+        _IN_FRONT
+        + """
+sockets[0].drop();
+page.answer = () => { throw new TypeError('no net'); };
+sockets[1].drop();
+await online(); await online(); await online();
+page.answer = null;
+await online();
+sockets[2]?.open();
+await settle(); await settle(); await settle();
+"""
+    )
+    assert (result["reloads"], result["pageReloads"], result["sockets"]) == (0, 0, 3)
+    assert result["hmrOpen"] is True
 
 
 def test_leaving_again_before_the_reconnect_opens_retries_on_return():
@@ -293,7 +433,7 @@ sockets[2]?.open();
     assert result["hmrOpen"] is True
 
 
-def test_a_reconnect_that_does_not_open_hands_the_drop_to_vite():
+def test_without_a_stamp_a_reconnect_that_does_not_open_hands_the_drop_to_vite():
     result = _run(
         """
 sockets[0].open();
