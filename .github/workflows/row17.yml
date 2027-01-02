@@ -461,7 +461,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: 3.3.1rc11, minutes: 165}
           - {version: 3.3.0, minutes: 30}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -477,7 +476,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.version }}" = head ]; then gh run download 53333404042 -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw; diag/first-starts/renumber.sh raw ci
-          else gh release download "gh-v${{ matrix.version }}" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
+          else gh release download "v${{ matrix.version }}" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
           W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           sudo npm install -g opencode-ai > /dev/null; opencode --version
