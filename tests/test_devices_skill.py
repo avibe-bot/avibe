@@ -82,8 +82,8 @@ def test_devices_skill_carries_the_literal_sentences_the_prompt_check_asked_for(
         "Ask the user ONE question first",
         "Delete your Health data stored on this Avibe? Your iPhone's own Health records stay.",
         # Everybody's own, and how to read somebody else's.
-        "Everyone here has their own Health, and a command is about the user. `vibe device health people` says who "
-        "else has connected; `--person` reads one of them",
+        "Everyone here has their own Health; without `--person` a command is about the user you are talking with. "
+        "`vibe device health people` says who has connected; `--person` reads one of them",
         "run it only on a yes",
         # Only five words are the phone family; `voice` is a separate optional hardware entry.
         "For phones use only `list`, `alarm`, `reminder`, `health` and `request`",

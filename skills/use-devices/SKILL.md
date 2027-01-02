@@ -36,13 +36,13 @@ vibe device list
    to do it (a restart stops every running Agent; do not run it yourself
    unless they ask); then run `vibe device list` again and, if it still shows
    no iPhone, give the steps above.
-9. Everyone here has their own Health, and a command is about the user.
-   `vibe device health people` says who else has connected; `--person` reads
-   one of them. To erase the user's, run `vibe device health disconnect
-   --erase`. It deletes their days stored on this Avibe; the iPhone's own
-   Health records stay. Ask the user ONE question first, for example "Delete
-   your Health data stored on this Avibe? Your iPhone's own Health records
-   stay.", and run it only on a yes.
+9. Everyone here has their own Health; without `--person` a command is about
+   the user you are talking with. `vibe device health people` says who has
+   connected; `--person` reads one of them. To erase the user's, run
+   `vibe device health disconnect --erase`. It deletes their days stored on
+   this Avibe; the iPhone's own Health records stay. Ask the user ONE question
+   first, for example "Delete your Health data stored on this Avibe? Your
+   iPhone's own Health records stay.", and run it only on a yes.
 10. If the user asks to cancel an alarm or reminder that
     `vibe device alarm list` (or `vibe device reminder list`) does not show,
     it may have been set outside Avibe: tell them to delete it in Clock or
