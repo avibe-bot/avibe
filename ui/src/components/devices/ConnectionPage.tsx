@@ -83,19 +83,33 @@ const preferenceOf = (choice: NativeDirectChoice): DirectPreference => ({
 });
 
 type Preview = RenamePreview & { name: string };
-const MemoConnectionPageView = memo(function MemoConnectionPageView({
-  timeDisplayKey: _timeDisplayKey,
-  ...props
-}: ConnectionPageViewProps & { timeDisplayKey: string }) {
-  void _timeDisplayKey;
-  return <ConnectionPageView {...props} />;
-});
+const MemoConnectionPageView = memo(
+  function MemoConnectionPageView({
+    timeDisplayKey: _timeDisplayKey,
+    ...props
+  }: ConnectionPageViewProps & { timeDisplayKey: string }) {
+    void _timeDisplayKey;
+    return <ConnectionPageView {...props} />;
+  },
+  (prev, next) => {
+    const keys = Object.keys(next) as Array<keyof typeof next>;
+    if (keys.length !== Object.keys(prev).length) return false;
+    for (const key of keys) {
+      // Raw `now` ticks are gated by `timeDisplayKey` (local midnight + past-due releaseAt crossings).
+      if (key === 'now') continue;
+      if (!Object.is(prev[key], next[key])) return false;
+    }
+    return true;
+  },
+);
 
 export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, instanceKind, capabilities, letters } = useInstanceAuthorization();
+  const { remote, readerPrincipal, instanceKind, capabilities, letters } = useInstanceAuthorization();
+  // True only when opened directly on loopback on the computer running Avibe (excludes LAN and remote).
+  const onHostComputer = readerPrincipal === 'local';
   // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
   const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
@@ -273,7 +287,7 @@ export function ConnectionPage() {
    *  since the request was sent. */
   const renameRun = useRef(0);
   /** The address a change this page sent is heading for, until the page has seen how it ended. */
-  const [tracking, setTracking] = useState<string | null>(null);
+  const [tracking, setTracking] = useState<{ hostname: string; isReturn?: boolean } | null>(null);
   const [rebind, setRebind] = useState<RebindState | undefined>();
   const rebindRef = useRef<RebindState | undefined>(undefined);
   // A bind-again whose return from avibe.bot was refused lands here with the callback's one
@@ -551,7 +565,9 @@ export function ConnectionPage() {
     // only where the person asked for it (the rename's own address, or the change they just
     // confirmed), so closing it gives the page back.
     if (operation && operation.state !== 'failed') {
-      return addressOpen || step?.step === 'pending' ? { step: 'pending', hostname: operation.hostname } : undefined;
+      return addressOpen || step?.step === 'pending'
+        ? { step: 'pending', hostname: operation.hostname, ...(operation.isReturn ? { isReturn: true } : {}) }
+        : undefined;
     }
     if (step) return step;
     // Where this Avibe's name cannot be changed here there is no dialog, whatever the address says.
@@ -619,8 +635,8 @@ export function ConnectionPage() {
     // only the dialog does not come back to someone who closed it, except to say the address
     // has changed.
     const follow = () => {
-      setTracking(pending.hostname);
-      if (renameRun.current === run) setStep({ step: 'pending', hostname: pending.hostname });
+      setTracking({ hostname: pending.hostname, ...(pending.isReturn ? { isReturn: true } : {}) });
+      if (renameRun.current === run) setStep({ step: 'pending', hostname: pending.hostname, ...(pending.isReturn ? { isReturn: true } : {}) });
       else renameDismissed.current = true;
     };
     setStep({ ...currentStep, busy: true });
@@ -1003,7 +1019,7 @@ export function ConnectionPage() {
     [diagnosing, diagnostics, diagnosticsError, diagnosticsOpen, measureAvailable, measurement, now, status],
   );
   const addressProp = useMemo(
-    () => (owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending' as const, hostname: tracking } } : address) : undefined),
+    () => (owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending' as const, hostname: tracking.hostname, ...(tracking.isReturn ? { isReturn: true } : {}) } } : address) : undefined),
     [address, owner, tracking],
   );
 
@@ -1037,7 +1053,17 @@ export function ConnectionPage() {
     openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer');
   }, []);
 
-  const timeDisplayKey = useMemo(() => computeConnectionTimeDisplayKey(now), [now]);
+  const timeDisplayKey = useMemo(() => {
+    const releaseDates = [
+      ...(addressProp?.retired.map((each) => each.releaseAt) ?? []),
+      addressProp?.operation?.error?.code === 'name_holding_limit_reached' ? addressProp.operation.error.earliestReleaseAt : undefined,
+      renameShown && 'refusal' in renameShown && renameShown.refusal?.code === 'name_holding_limit_reached'
+        ? renameShown.refusal.earliestReleaseAt
+        : undefined,
+    ];
+    const pastMask = releaseDates.map((iso) => (iso && Date.parse(iso) <= now ? '1' : '0')).join('');
+    return `${computeConnectionTimeDisplayKey(now)}|${pastMask}`;
+  }, [addressProp, now, renameShown]);
 
   return (
     <MemoConnectionPageView
@@ -1046,6 +1072,8 @@ export function ConnectionPage() {
       connection={shown}
       tunnel={tunnel}
       remote={remote}
+      onHostComputer={onHostComputer}
+      now={now}
       via={pageVia === 'direct' ? 'direct' : pageVia === 'other' && remote ? 'tunnel' : null}
       // The shell's own path: the Avibe App, and a Desktop window of another computer's instance.
       // A browser has none, and the page says so.

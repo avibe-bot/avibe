@@ -7,7 +7,7 @@
 // are ordinary switches, refused with one sentence when the change could cut the person off. Last,
 // for the owner: the domain, its rename, and binding remote access again.
 // A view: props only. `ConnectionPage` reads the APIs and passes handlers.
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Check, CircleHelp, History, LoaderCircle, Stethoscope, TriangleAlert, Undo2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -63,6 +63,10 @@ export type ConnectionPageViewProps = ConnectionPageActions & {
   tunnel: TunnelStatus;
   /** The session comes from elsewhere, not from the computer that runs Avibe. */
   remote: boolean;
+  /** Opened directly on loopback on the computer running Avibe (`readerPrincipal === 'local'`). */
+  onHostComputer?: boolean;
+  /** Current clock epoch ms (for comparing `retired[].releaseAt`). Defaults to `Date.now()`. */
+  now?: number;
   /** How this page's own connection came in, once it is observed. */
   via?: 'tunnel' | 'direct' | null;
   /** The path this device uses, where its shell has one of its own (the Avibe App, a Desktop
@@ -333,10 +337,12 @@ function RelayRow({ relay, direct, inUse, refused, busy, onChange }: {
 }
 
 export function ConnectionPageView({
-  load, connection, tunnel, remote, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address, renameDevices = [],
+  load, connection, tunnel, remote, onHostComputer = false, now, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address, renameDevices = [],
   rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, damagedSignIn, rebindBusy, ...actions
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
+  const [mountNow] = useState(() => Date.now());
+  const clockMs = now ?? mountNow;
   const unbindBusy = unbind?.state === 'unbinding' || unbind?.state === 'needsRepair';
   const damagedRebind = rebind?.state === 'damaged';
   // While an unbinding runs or is left for this computer to sort out, the tunnel's own settings and
@@ -367,7 +373,7 @@ export function ConnectionPageView({
                 <KeptTail
                   text={t('devices.rename.earlierFailed', {
                     reason: address.operation.error
-                      ? renameRefusalText(t, i18n.language, address.operation.error, Boolean(rebind))
+                      ? renameRefusalText(t, i18n.language, address.operation.error, Boolean(rebind), clockMs)
                       : t('devices.rename.refused.unknown', { code: 'unknown' }),
                   })}
                 />
@@ -399,18 +405,24 @@ export function ConnectionPageView({
           </div>
         </div>
       )}
-      {/* Names given up and still kept for this account, each with its real day. */}
-      {address?.retired.map((each) => (
-        <div key={each.hostname} className="flex items-center gap-3 border-t border-border px-5 py-2.5">
-          <div className="min-w-0 flex-1">
-            <div className="break-all font-mono text-[11px] text-foreground">{each.hostname}</div>
-            <div className="text-[11px] leading-relaxed text-muted">
-              {each.releaseAt ? t('devices.rename.keptRow', { date: longDay(each.releaseAt, i18n.language) }) : t('devices.rename.keptRowPlain')}
+      {/* Names given up and still kept for this account, each with its real day (or past-due line). */}
+      {address?.retired.map((each) => {
+        const releaseMs = each.releaseAt ? Date.parse(each.releaseAt) : NaN;
+        const rowText = Number.isFinite(releaseMs)
+          ? releaseMs <= clockMs
+            ? t('devices.rename.keptRowPastDue')
+            : t('devices.rename.keptRow', { date: longDay(each.releaseAt!, i18n.language) })
+          : t('devices.rename.keptRowPlain');
+        return (
+          <div key={each.hostname} className="flex items-center gap-3 border-t border-border px-5 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="break-all font-mono text-[11px] text-foreground">{each.hostname}</div>
+              <div className="text-[11px] leading-relaxed text-muted"><KeptTail text={rowText} /></div>
             </div>
+            <Button variant="ghost" size="compact" className="shrink-0" onClick={() => actions.onShowCleanup?.(each)}>{t('devices.rename.showCleanup')}</Button>
           </div>
-          <Button variant="ghost" size="compact" className="shrink-0" onClick={() => actions.onShowCleanup?.(each)}>{t('devices.rename.showCleanup')}</Button>
-        </div>
-      ))}
+        );
+      })}
       {/* Binding again waits while an unbinding runs or this computer has to sort it out. */}
       {rebind && !unbindBusy && <RebindRow state={rebind} canReset={canReset} needsBrowser={rebindNeedsBrowser} open={rebindOpen} damagedSignIn={damagedSignIn} actions={actions} />}
     </SettingsPanel>
@@ -418,7 +430,7 @@ export function ConnectionPageView({
   const dialogs = (
     <>
       {unbindConfirm && host && <UnbindConfirm host={host} confirm={unbindConfirm} onConfirm={actions.onUnbindConfirm} onCancel={actions.onUnbindCancel} />}
-      {rename && host && address && <RenameDialogs host={host} rename={rename} address={address} devices={renameDevices} rebindOffered={Boolean(rebind)} actions={actions} />}
+      {rename && host && address && <RenameDialogs host={host} rename={rename} address={address} devices={renameDevices} onHostComputer={onHostComputer} now={clockMs} rebindOffered={Boolean(rebind)} actions={actions} />}
       {rebindDialog && rebind && <RebindDialogs dialog={rebindDialog} state={rebind} host={host} busy={rebindBusy} actions={actions} />}
     </>
   );

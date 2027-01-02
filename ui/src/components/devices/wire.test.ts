@@ -472,7 +472,7 @@ describe('addressFromWire', () => {
       health: { connected: true, cleanup: 'none' },
     });
     expect(state?.releaseAtIfChangedNow).toBe('2026-12-23T00:00:00.000Z');
-    expect(state?.operation).toEqual({ state: 'failed', hostname: 'maxim-app.avibe.bot', error: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } });
+    expect(state?.operation).toEqual({ state: 'failed', hostname: 'maxim-app.avibe.bot', error: { code: 'name_holding_limit_reached', limit: 5, held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } });
     expect(state?.unrecognizedChange).toEqual({ previousHostname: 'max-app.avibe.bot', hostname: 'sam-app.avibe.bot' });
     expect(state?.retired[0]).toMatchObject({ hostname: 'studio-app.avibe.bot', releaseAt: '2026-12-21T00:00:00.000Z' });
     expect(state?.retired[0].devices.map((each) => [each.kind, each.cleanup])).toEqual([['homeScreen', 'cleared'], ['browser', 'unconfirmed']]);

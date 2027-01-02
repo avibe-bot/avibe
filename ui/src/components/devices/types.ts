@@ -344,7 +344,7 @@ export type RenameRefusal =
       | 'address_changed' | 'pairing_invalid' | 'remote_access_configuration_mismatch' | 'rebind_required' | 'unavailable'
       | 'owner_required' | 'rename_ineligible' }
   /** The account holds as many names as it may: the instance passes the numbers through. */
-  | { code: 'name_holding_limit_reached'; held?: number; earliestReleaseAt?: string }
+  | { code: 'name_holding_limit_reached'; limit?: number; held?: number; earliestReleaseAt?: string }
   | { code: 'unknown'; raw: string };
 
 export type RenameStep =
@@ -357,7 +357,7 @@ export type RenameStep =
     isReturn: boolean; releaseAt?: string; holdDays?: number; healthConnected: boolean; devices: RenameDevice[];
   }
   /** avibe.bot has not answered yet: the change is still running. */
-  | { step: 'pending'; hostname: string }
+  | { step: 'pending'; hostname: string; isReturn?: boolean }
   /** Afterwards, at this computer: the list for the name just given up (`previous`). */
   | { step: 'done'; hostname: string; previous: string; retired: RetiredName | null }
   /** Later: the same list for a name given up earlier. */
@@ -374,7 +374,7 @@ export type AddressState = {
   /** The real day the current name would be released if it were changed now. */
   releaseAtIfChangedNow?: string;
   /** A change left unfinished or failed, found when the page is opened again. */
-  operation?: { state: 'pending' | 'applying' | 'failed'; hostname: string; error?: RenameRefusal };
+  operation?: { state: 'pending' | 'applying' | 'failed'; hostname: string; isReturn?: boolean; error?: RenameRefusal };
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { previousHostname: string; hostname: string };
   retired: RetiredName[];

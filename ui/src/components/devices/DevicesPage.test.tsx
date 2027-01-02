@@ -1243,17 +1243,28 @@ describe('DevicesPage · a declared reverse proxy', () => {
 });
 
 describe('DevicesPage · 解除绑定 done', () => {
-  it('says the computer is unbound, the name it had and until when it stays the account\'s, or 30 days', async () => {
-    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ ...snapshot([macbook]), unbind: { state: 'unbound', host, releaseAt: '2026-12-25T00:00:00.000Z' } });
-    const { unmount } = mount();
+  it('shows the kept-name line before the day, hides it after the day, and uses the undated sentence without a day', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ ...snapshot([macbook]), unbind: { state: 'unbound', host, releaseAt: '2028-12-25T00:00:00.000Z' } });
+    const future = mount();
     expect(await screen.findByText('这台电脑已解除绑定')).toBeTruthy();
-    expect(screen.getByText(said(`${host} 在你的账号下保留到 12月25日，这期间可以在这台或别的电脑上领回。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 给你留到 12月25日，这期间只有你能拿回来。之后，它可能会通到别人那里。`))).toBeTruthy();
     expect(screen.getByRole('button', { name: '开启远程访问' })).toBeTruthy();
-    unmount();
+    future.unmount();
 
+    // Past the stored release day: show no name line at all (do not promise the name or say it can still be taken back).
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ ...snapshot([macbook]), unbind: { state: 'unbound', host, releaseAt: '2026-12-25T00:00:00.000Z' } });
+    const past = mount();
+    expect(await screen.findByText('这台电脑已解除绑定')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('12月25日');
+    expect(document.body.textContent).not.toContain('给你留到');
+    expect(document.body.textContent).not.toContain('现在还能拿回来');
+    past.unmount();
+
+    // Without a release day: undated sentence (never "30 天").
     vi.spyOn(devicesApi, 'devices').mockResolvedValue({ ...snapshot([macbook]), unbind: { state: 'unbound', host } });
     mount();
-    expect(await screen.findByText(said(`${host} 在你的账号下保留 30 天，这期间可以在这台或别的电脑上领回。`))).toBeTruthy();
+    expect(await screen.findByText(said(`${host} 先给你留一段时间，这期间只有你能拿回来。之后，它可能会通到别人那里。`))).toBeTruthy();
+    expect(document.body.textContent).not.toContain('30 天');
   });
 });
 
