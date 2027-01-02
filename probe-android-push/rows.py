@@ -24,7 +24,14 @@ def write(kind: str, sentence: str, *numbers: float, about: str = "") -> None:
 def literals() -> set[str]:
     here = Path(__file__).parent
     return {node.value for name in ("pushwalk.py", "box.py") for node in ast.walk(ast.parse((here / name).read_text()))
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isascii() and node.value.isprintable()}
+
+
+def once(pairs: list[tuple[str, object]]) -> dict:
+    """A name that stands twice in a row would let the last one hide the first."""
+    if len({name for name, _ in pairs}) != len(pairs):
+        raise ValueError
+    return dict(pairs)
 
 
 def put_together(row: object, known: set[str]) -> str | None:
@@ -55,7 +62,7 @@ def main(path: str) -> int:
     known, rows, strange = literals(), [], 0
     for line in lines:
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=once)
         except ValueError:
             row = None
         shown = put_together(row, known)

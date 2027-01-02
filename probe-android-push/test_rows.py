@@ -1,5 +1,5 @@
 """rows.py offline: what may stand in the public log, and when a log is good. python3 test_rows.py"""
-import contextlib, io, json, sys, tempfile
+import ast, contextlib, io, json, sys, tempfile
 from pathlib import Path
 sys.dont_write_bytecode = True
 import rows
@@ -28,6 +28,9 @@ case("six digits in two numbers", [GOOD | {"n": [123, 456]}, SUM], False, ["123"
 case("three digits where a count belongs", [GOOD | {"n": [123]}, SUM], False, ["123"])
 case("digits as text", [GOOD | {"n": ["12"]}, SUM], False, ["12"])
 case("one more field", [GOOD | {"more": "123456"}, SUM], False, ["123456"])
+case("a kind that stands twice, bad and then ok", [json.dumps(GOOD)[:-1] + ', "kind": "ok"}', SUM], False)
+case("the same the other way round", ['{"kind": "BAD", ' + json.dumps(GOOD)[1:], SUM], False)
+case("a text of more than one line from the source", [GOOD | {"say": next(n.value for n in ast.walk(ast.parse((Path(__file__).parent / "box.py").read_text())) if isinstance(n, ast.Constant) and "\n" in str(n.value)), "n": []}, SUM], False, ["custodian"])
 case("a time that is none", [GOOD | {"at": "12:34:56 secret"}, SUM], False, ["secret"])
 case("a bad row under a good sum", [GOOD, GOOD | {"kind": "BAD"}, SUM], False)
 case("a bad row under a true sum", [GOOD, GOOD | {"kind": "BAD"}, SUM | {"n": [1, 1]}], False)
