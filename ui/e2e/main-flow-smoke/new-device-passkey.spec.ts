@@ -124,12 +124,21 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     const mine = kept;
     kept = undefined;
     const stranger = await knock();
-    await stranger.evaluate(async () => {
+    // The page would ask for his key alone. Whoever writes the request himself may sign with one of his own.
+    const said = await stranger.evaluate(async () => {
+      const text = (raw: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(raw))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+      const { csrf_token } = await (await fetch('/api/csrf-token')).json();
+      const post = async (path: string, body: object) => (await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Vibe-CSRF-Token': csrf_token }, body: JSON.stringify(body) })).json();
       await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { name: 'x' }, user: { id: new Uint8Array([7]), name: 'x', displayName: 'x' },
         pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } });
+      const { question } = await post('/auth/new-device/passkey/ask', {});
+      const challenge = Uint8Array.from(atob(question.n.replaceAll('-', '+').replaceAll('_', '/')), (each: string) => each.charCodeAt(0));
+      const key = await navigator.credentials.get({ publicKey: { challenge, userVerification: 'required' } }) as PublicKeyCredential;
+      const signed = key.response as AuthenticatorAssertionResponse;
+      const response = { clientDataJSON: text(signed.clientDataJSON), authenticatorData: text(signed.authenticatorData), signature: text(signed.signature) };
+      return (await post('/auth/new-device/passkey', { answer: { rawId: text(key.rawId), type: key.type, response } })).state;
     });
-    await stranger.locator('[data-wait-passkey]').click();
-    await expect(stranger.locator('[data-wait-passkey-failed]')).toHaveText(guard.wait.passkeyFailed);
+    expect(said).toBe('again');
     expect(await mayRead(stranger)).toBe(401);
     kept = mine;
     const elsewhere = await open((context) => context.route('https://other-app.avibe.bot/**', (route) => route.fulfill({ body: '<!doctype html>', contentType: 'text/html' })).then(() => undefined));
@@ -166,6 +175,7 @@ test.describe.serial('his own passkey lets in a new device, and stops with a los
     const computer = await open(paired);
     await computer.goto(`${atHome}/settings/remote-access`);
     await row(computer, 'counts').locator('[data-passkey-delete]').click();
+    await computer.waitForTimeout(600);  // The second half of a double click would be no answer.
     await row(computer, 'counts').locator('[data-passkey-remove]').click();
     await expect(row(computer, 'none')).toBeVisible();
     const beside = computer.context().waitForEvent('page');
