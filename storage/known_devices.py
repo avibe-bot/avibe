@@ -63,6 +63,13 @@ def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
     return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
 
 
+def came_before_marks(conn, binding: str, browser: str) -> bool:
+    """Something is written down here about a browser whose number has no mark of this Avibe's.
+
+    A Desktop app's entry says nothing about a browser: that app brings a number of its own making."""
+    return bool(conn.scalar(select(exists().where(known.c.binding == binding, known.c.browser == browser, known.c.kind != "desktop_app"))))
+
+
 def still_known(conn, row, now: int) -> bool:
     """Seen within the time, and not signed out by a version that knows nothing of this table: that leaves only its tombstone."""
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX

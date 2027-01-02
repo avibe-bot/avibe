@@ -16,6 +16,12 @@ One browser, or one app, of one account, on one address of one pairing. This Avi
 (`__Host-vibe_oauth_device`) before the sign-in and keeps a hash (`remote_known_devices.browser`). A private window is
 a new device each time. Nothing avibe.bot says, no name, address or user agent, makes a device known.
 
+An address can have belonged to another Avibe before. This Avibe enters only a number of its own, which it knows by a mark made with
+its signing secret; a browser that brings another gets a fresh one before the sign-in begins (`_own_device_id`). The one chosen
+at the start is the one entered at the return. Three numbers have no mark and stay: one written down under this pairing before
+there were marks, the one the Desktop app makes for each Avibe, and any while the store does not answer, which is asked again at
+the return.
+
 | What happens | Afterwards |
 | --- | --- |
 | its sign-in runs out | known for 400 days after it was last here |
