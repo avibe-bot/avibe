@@ -46,7 +46,13 @@ export type NativeLocalNotificationStatus = {
   state: 'on' | 'off';
   permission: NativePushPermission;
   googleServices?: boolean;
+  /** True only for missing/invalid services, not a temporary availability failure. */
+  googleServicesMissing?: boolean;
   pushOptInRequired?: boolean;
+  /** Device-owned, once-only Android 12-or-earlier home invitation. */
+  pushSetupRequired?: boolean;
+  /** Current Workbench scope; null once background delivery is ready. */
+  pushFailure?: 'google_unreachable' | 'unavailable' | null;
 };
 export type NativeLocalNotificationTestResult = NativeLocalNotificationStatus & {
   posted: boolean;
@@ -827,6 +833,22 @@ export function testNativeLocalNotifications(): Promise<NativeLocalNotificationT
 
 export function disableNativeLocalNotifications(): Promise<NativeLocalNotificationStatus | null> {
   return callAndroidNotificationSettings('localNotifications.disable');
+}
+
+export function dismissNativeNotificationSetup(): Promise<NativeLocalNotificationStatus | null> {
+  return callAndroidNotificationSettings('localNotifications.dismissSetup');
+}
+
+/** Status changes are observation only: subscribing here would loop after push.confirm. */
+export function onNativeLocalNotificationsChanged(handler: () => void): () => void {
+  let stop: (() => void) | undefined;
+  const watch = watchNativeCompatibilityReady(() => {
+    const native = bridge() ?? androidCompatibilityBridge();
+    if (stop || native?.platform !== 'android'
+      || (native.capabilities.localNotificationSettings ?? 0) < 1) return;
+    stop = native.on('localNotifications.changed', handler);
+  });
+  return () => { watch?.(); stop?.(); };
 }
 
 /** The authoritative unread counts for conversations with notifications enabled. */

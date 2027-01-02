@@ -118,8 +118,17 @@ export function HomeGuide({
             if (path) open(path);
             else void gaps.enableNotifications();
           }}
-          onNotNeeded={(item) => update({ setup_not_needed: [item] })}
-          onLater={() => update({ setup_later_on: today })}
+          onNotNeeded={(item) => {
+            if (item === 'notifications' && gaps.androidNotifications) void gaps.dismissNotifications();
+            else update({ setup_not_needed: [item] });
+          }}
+          onLater={() => {
+            if (gaps.androidNotifications && pending.includes('notifications')) {
+              void gaps.dismissNotifications();
+              if (pending.length === 1) return;
+            }
+            update({ setup_later_on: today });
+          }}
         />
       )}
       {showTip && (

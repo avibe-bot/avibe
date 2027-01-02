@@ -8,7 +8,7 @@ import { AndroidNotificationControl } from './AndroidNotificationControl';
 const { native, page, toast, push, api } = vi.hoisted(() => ({
   api: {},
   push: { enableWebPush: vi.fn(), disableWebPush: vi.fn() },
-  page: { reactivate: new Set<() => void>() },
+  page: { reactivate: new Set<() => void>(), changed: new Set<() => void>() },
   toast: { showToast: vi.fn() },
   native: {
     areAndroidNotificationSettingsPending: vi.fn(),
@@ -17,6 +17,7 @@ const { native, page, toast, push, api } = vi.hoisted(() => ({
     hasNativeCapability: vi.fn(),
     hasAndroidNotificationSettings: vi.fn(),
     nativeLocalNotificationStatus: vi.fn(),
+    onNativeLocalNotificationsChanged: vi.fn(),
     testNativeLocalNotifications: vi.fn(),
     watchNativeCompatibilityReady: vi.fn(),
   },
@@ -40,7 +41,15 @@ beforeEach(() => {
   native.hasAndroidNotificationSettings.mockReturnValue(true);
   native.areAndroidNotificationSettingsPending.mockReturnValue(false);
   native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'off', permission: 'notDetermined' });
-  native.enableNativeLocalNotifications.mockResolvedValue({ state: 'on', permission: 'granted' });
+  native.enableNativeLocalNotifications.mockImplementation(async () => {
+    const status = { state: 'on', permission: 'granted' };
+    native.nativeLocalNotificationStatus.mockResolvedValue(status);
+    return status;
+  });
+  native.onNativeLocalNotificationsChanged.mockImplementation((listener: () => void) => {
+    page.changed.add(listener);
+    return () => page.changed.delete(listener);
+  });
   native.testNativeLocalNotifications.mockResolvedValue({ state: 'on', permission: 'granted', posted: true });
   native.disableNativeLocalNotifications.mockResolvedValue({ state: 'off', permission: 'granted' });
   native.watchNativeCompatibilityReady.mockReturnValue(() => undefined);
@@ -69,7 +78,7 @@ describe('Android notification controls', () => {
     fireEvent.click(screen.getByText('workbench.inbox.notifications.disable'));
     await screen.findByText('workbench.inbox.notifications.enable');
     expect(native.disableNativeLocalNotifications).toHaveBeenCalledOnce();
-    await waitFor(() => expect(push.disableWebPush).toHaveBeenCalledWith(api));
+    expect(push.disableWebPush).not.toHaveBeenCalled();
   });
 
   it('offers explicit consent on an upgrade with already granted local permission', async () => {
@@ -83,7 +92,7 @@ describe('Android notification controls', () => {
 
   it('explains the local-only limit on a phone without Google services', async () => {
     native.hasNativeCapability.mockReturnValue(false);
-    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'off', permission: 'granted', googleServices: false });
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'off', permission: 'granted', googleServices: false, googleServicesMissing: true });
     render(<AndroidNotificationControl />);
     await screen.findByText('workbench.inbox.notifications.noGoogle');
     fireEvent.click(screen.getByText('workbench.inbox.notifications.enable'));
@@ -158,4 +167,38 @@ describe('Android notification controls', () => {
     expect(screen.getByText('workbench.inbox.notifications.enabled')).toBeTruthy();
     expect(screen.queryByText('workbench.inbox.notifications.androidUpdateRequired')).toBeNull();
   });
+  it.each([
+    ['google_unreachable', 'googleUnreachable'],
+    ['unavailable', 'backgroundUnavailable'],
+  ])('shows %s beside on, then removes the limit when native recovers without registering again', async (pushFailure, key) => {
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'on', permission: 'granted', pushFailure });
+    render(<AndroidNotificationControl />);
+    await screen.findByText('workbench.inbox.notifications.enabled');
+    await screen.findByText(`workbench.inbox.notifications.${key}`);
+    expect(screen.queryByText('workbench.inbox.notifications.noGoogle')).toBeNull();
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'on', permission: 'granted', pushFailure: null });
+    act(() => { for (const listener of page.changed) listener(); });
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    expect(push.enableWebPush).not.toHaveBeenCalled();
+  });
+
+  it('keeps local alerts on and explains a failed instance registration', async () => {
+    push.enableWebPush.mockRejectedValue(new Error('503'));
+    render(<AndroidNotificationControl />);
+    fireEvent.click(await screen.findByText('workbench.inbox.notifications.enable'));
+    await screen.findByText('workbench.inbox.notifications.backgroundUnavailable');
+    expect(screen.getByText('workbench.inbox.notifications.enabled')).toBeTruthy();
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'on', permission: 'granted', pushFailure: null });
+    act(() => { for (const listener of page.changed) listener(); });
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+    expect(push.enableWebPush).toHaveBeenCalledOnce();
+  });
+
+  it('does not claim Google services are missing when only availability is known', async () => {
+    native.nativeLocalNotificationStatus.mockResolvedValue({ state: 'on', permission: 'granted', googleServices: false });
+    render(<AndroidNotificationControl />);
+    await screen.findByText('workbench.inbox.notifications.backgroundUnavailable');
+    expect(screen.queryByText('workbench.inbox.notifications.noGoogle')).toBeNull();
+  });
+
 });

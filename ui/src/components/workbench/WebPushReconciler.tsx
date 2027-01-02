@@ -3,7 +3,7 @@ import { useEffect, type FC } from 'react';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useNotificationPreferences } from '@/context/NotificationPreferencesContext';
-import { hasNativeCapability, isAndroidCompatibility, watchNativeCompatibilityReady } from '@/lib/native';
+import { hasNativeCapability, isAndroidCompatibility, isAndroidNativeShell, watchNativeCompatibilityReady } from '@/lib/native';
 import { onPageReactivated, readPageActivity } from '@/lib/pageActivity';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -62,6 +62,10 @@ export const WebPushReconciler: FC = () => {
     // until it is the one in front; coming to the front is a reactivation.
     if (canReconcile && (hasNativeCapability('push') || readPageActivity())) reconcile();
     const stop = onPageReactivated(reconcile);
+    // Android retries interrupted registration when connectivity returns.
+    // localNotifications.changed is deliberately not a registration trigger.
+    const online = () => { if (isAndroidNativeShell()) reconcile(); };
+    window.addEventListener('online', online);
     const stopBridge = isAndroidCompatibility() && !hasNativeCapability('push')
       ? watchNativeCompatibilityReady(() => { if (hasNativeCapability('push')) reconcile(); })
       : undefined;
@@ -69,6 +73,7 @@ export const WebPushReconciler: FC = () => {
       active = false;
       stop();
       stopBridge?.();
+      window.removeEventListener('online', online);
     };
   }, [api, canReconcile, canReconcileRef]);
 

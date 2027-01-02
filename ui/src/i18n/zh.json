@@ -5313,6 +5313,8 @@
         "unsupported": "此浏览器不支持推送通知",
         "unsupportedLockdown": "锁定模式下，浏览器收不到推送。请改用 Avibe App 接收通知。",
         "noGoogle": "这台手机没有 Google 服务。应用被系统关掉以后，就收不到通知了。",
+        "googleUnreachable": "现在连不上 Google，应用被系统关掉以后，就收不到通知了。",
+        "backgroundUnavailable": "应用被系统关掉以后，就收不到通知了。",
         "androidUpdateRequired": "请更新 Avibe Android App 后管理通知",
         "localOnly": "当前账号无法开启通知",
         "installFirst": "先添加到主屏幕",

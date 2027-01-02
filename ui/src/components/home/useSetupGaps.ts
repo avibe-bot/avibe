@@ -6,7 +6,16 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useToast } from '../../context/ToastContext';
 import { isDesktopShell } from '../../lib/desktopShell';
 import type { SetupItem } from '../../lib/homePreferences';
-import { isAndroidNativeShell, isNativeShell } from '../../lib/native';
+import {
+  dismissNativeNotificationSetup,
+  enableNativeLocalNotifications,
+  hasNativeCapability,
+  isAndroidNativeShell,
+  isNativeShell,
+  nativeLocalNotificationStatus,
+  onNativeLocalNotificationsChanged,
+  watchNativeCompatibilityReady,
+} from '../../lib/native';
 import { getEnabledPlatforms } from '../../lib/platforms';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
@@ -41,6 +50,9 @@ export interface SetupGaps {
   chatAppsConnected: boolean | null;
   /** Turn on this device's notifications in place, then read again. */
   enableNotifications: () => Promise<void>;
+  /** Android's invitation is device-owned, including its permanent dismissal. */
+  androidNotifications: boolean;
+  dismissNotifications: () => Promise<void>;
 }
 
 /**
@@ -62,6 +74,7 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
   const desktop = useIsDesktop();
   const { capabilities } = useInstanceAuthorization();
   const canPush = capabilities.can_read_instance && !isNativeShell() && !isAndroidNativeShell();
+  const androidNotifications = capabilities.can_read_instance && isAndroidNativeShell();
   const [facts, setFacts] = useState<Facts>(UNKNOWN);
   const { showToast } = useToast();
   const { t } = useTranslation();
@@ -73,6 +86,12 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
         .then((mod) => mod.readWebPushDeviceState(api))
         .then((notifications) => learn({ notifications }))
         .catch(() => undefined);
+    }
+    if (androidNotifications) {
+      void nativeLocalNotificationStatus().then((status) => {
+        learn({ notifications: status?.state === 'on' && status.permission === 'granted'
+          && status.pushOptInRequired && status.pushSetupRequired ? 'off' : 'unavailable' });
+      }).catch(() => undefined);
     }
     if (!owner) return;
     if (isDesktopShell()) {
@@ -93,16 +112,53 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
         if (status?.ok !== false && typeof status?.paired === 'boolean') learn({ phonePaired: status.paired });
       })
       .catch(() => {});
-  }, [api, canPush, owner]);
+  }, [api, canPush, androidNotifications, owner]);
 
   useEffect(() => {
     if (!surfaceActive) return;
     queueMicrotask(read);
     window.addEventListener('focus', read);
-    return () => window.removeEventListener('focus', read);
-  }, [read, surfaceActive]);
+    const stopChanges = androidNotifications ? onNativeLocalNotificationsChanged(read) : undefined;
+    const stopBridge = androidNotifications ? watchNativeCompatibilityReady(read) : undefined;
+    return () => {
+      window.removeEventListener('focus', read);
+      stopChanges?.();
+      stopBridge?.();
+    };
+  }, [read, surfaceActive, androidNotifications]);
+
+  const dismissNotifications = useCallback(async () => {
+    if (!androidNotifications) return;
+    try {
+      await dismissNativeNotificationSetup();
+      setFacts((current) => ({ ...current, notifications: 'unavailable' }));
+    } catch {
+      showToast(t('workbench.inbox.notifications.disableNotSaved'), 'error');
+    }
+  }, [androidNotifications, showToast, t]);
 
   const enableNotifications = useCallback(async () => {
+    if (androidNotifications) {
+      try {
+        // One gesture gives native consent first. Native also consumes the invitation,
+        // so a failed registration never makes the home ask again.
+        const local = await enableNativeLocalNotifications();
+        setFacts((current) => ({ ...current, notifications: 'unavailable' }));
+        if (local?.state === 'on' && !local.pushOptInRequired && hasNativeCapability('push')) {
+          try {
+            await import('../../lib/webPush').then((mod) => mod.enableWebPush(api));
+          } catch {
+            // Keep local alerts on and explain the current background-delivery limit.
+            const status = await nativeLocalNotificationStatus().catch(() => null);
+            const key = status?.pushFailure === 'google_unreachable' ? 'googleUnreachable' : 'backgroundUnavailable';
+            showToast(t(`workbench.inbox.notifications.${key}`), 'warning');
+          }
+        }
+      } catch {
+        showToast(t('workbench.inbox.notifications.enableFailed'), 'error');
+      }
+      return;
+    }
     if (!canPush) return;
     let webPush: typeof import('../../lib/webPush');
     try {
@@ -128,7 +184,7 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
     if (failed && !refused && notifications !== 'on') {
       showToast(t('workbench.inbox.notifications.enableFailed'), 'error');
     }
-  }, [api, canPush, showToast, t]);
+  }, [api, canPush, androidNotifications, showToast, t]);
 
   const pending: SetupItem[] = [];
   if (owner && noModel) pending.push('model');
@@ -141,5 +197,7 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
     computerUseHost: facts.computerUseHost,
     chatAppsConnected: owner ? facts.chatAppsConnected : null,
     enableNotifications,
+    androidNotifications,
+    dismissNotifications,
   };
 }

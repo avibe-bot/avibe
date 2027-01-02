@@ -7,6 +7,8 @@ import {
   ANDROID_COMPAT_BRIDGE_READY,
   confirmAndroidPush,
   disableNativeLocalNotifications,
+  dismissNativeNotificationSetup,
+  onNativeLocalNotificationsChanged,
   enableNativeLocalNotifications,
   hasAndroidLocalNotifications,
   hasAndroidNotificationSettings,
@@ -196,17 +198,36 @@ describe('native shell bridge', () => {
         state: 'on',
       });
       await expect(disableNativeLocalNotifications()).resolves.toMatchObject({ state: 'off' });
+      await expect(dismissNativeNotificationSetup()).resolves.toMatchObject({ state: 'on' });
       expect(call.mock.calls).toEqual([
         ['localNotifications.status', {}],
         ['localNotifications.enable', {}],
         ['localNotifications.test', {}],
         ['localNotifications.disable', {}],
+        ['localNotifications.dismissSetup', {}],
       ]);
 
       Reflect.deleteProperty(window, 'avibeNative');
       Reflect.deleteProperty(window, 'avibeAndroidVoice');
       vi.restoreAllMocks();
     }
+  });
+
+  it('observes notification changes after a late compatibility bridge and detaches on unmount', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const listener = vi.fn();
+    const off = vi.fn();
+    const on = vi.fn(() => off);
+    const stop = onNativeLocalNotificationsChanged(listener);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { localNotificationSettings: 1 }, call: vi.fn(), on },
+    });
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY));
+    expect(on).toHaveBeenCalledExactlyOnceWith('localNotifications.changed', listener);
+    stop();
+    expect(off).toHaveBeenCalledOnce();
   });
 
   it('keeps the released local-notification capability compatible with older Workbench UI', () => {

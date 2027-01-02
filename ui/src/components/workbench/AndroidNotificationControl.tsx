@@ -9,6 +9,7 @@ import {
   hasAndroidNotificationSettings,
   hasNativeCapability,
   nativeLocalNotificationStatus,
+  onNativeLocalNotificationsChanged,
   testNativeLocalNotifications,
   watchNativeCompatibilityReady,
   type NativeLocalNotificationStatus,
@@ -25,10 +26,17 @@ export const AndroidNotificationControl: React.FC = () => {
   const { t } = useTranslation();
   const { showToast } = useToast();
   const api = useApi();
-  const [noGoogle, setNoGoogle] = useState(false);
+  const [details, setDetails] = useState<NativeLocalNotificationStatus | null>(null);
+  const [pushFailed, setPushFailed] = useState(false);
   const [status, setStatus] = useState<Status>('checking');
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+
+  const applyStatus = useCallback((result: NativeLocalNotificationStatus) => {
+    setStatus(result.pushOptInRequired ? 'off' : result.state);
+    setDetails(result);
+    if (result.state === 'off' || result.pushFailure === null) setPushFailed(false);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!hasAndroidNotificationSettings()) {
@@ -38,24 +46,28 @@ export const AndroidNotificationControl: React.FC = () => {
     try {
       const result = await nativeLocalNotificationStatus();
       if (result) {
-        setStatus(result.pushOptInRequired ? 'off' : result.state);
-        setNoGoogle(result.googleServices === false);
+        applyStatus(result);
       }
       return result;
     } catch {
       setStatus((current) => current === 'checking' ? 'off' : current);
       return null;
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     const initial = window.setTimeout(() => { void refresh(); }, 0);
     const stopCompatibility = watchNativeCompatibilityReady(() => { void refresh(); });
     const stopForeground = onPageReactivated(() => { void refresh(); });
+    const stopChanges = onNativeLocalNotificationsChanged(() => { void refresh(); });
+    const online = () => { void refresh(); };
+    window.addEventListener('online', online);
     return () => {
       window.clearTimeout(initial);
       stopCompatibility?.();
       stopForeground();
+      stopChanges();
+      window.removeEventListener('online', online);
     };
   }, [refresh]);
 
@@ -64,11 +76,16 @@ export const AndroidNotificationControl: React.FC = () => {
     try {
       const result = await enableNativeLocalNotifications();
       if (result) {
-        setStatus(result.pushOptInRequired ? 'off' : result.state);
-        setNoGoogle(result.googleServices === false);
-        if (result.state === 'on' && hasNativeCapability('push')) {
-          // Relay unavailability must not undo a successful local opt-in.
-          await import('@/lib/webPush').then(({ enableWebPush }) => enableWebPush(api)).catch(() => {});
+        applyStatus(result);
+        if (result.state === 'on' && !result.pushOptInRequired && hasNativeCapability('push')) {
+          try {
+            await import('@/lib/webPush').then(({ enableWebPush }) => enableWebPush(api));
+            setPushFailed(false);
+            await refresh();
+          } catch {
+            await refresh();
+            setPushFailed(true);
+          }
         }
       }
     } catch {
@@ -83,7 +100,7 @@ export const AndroidNotificationControl: React.FC = () => {
     try {
       const result = await testNativeLocalNotifications();
       if (result) {
-        setStatus(result.state);
+        applyStatus(result);
         showToast(
           t(result.posted
             ? 'workbench.inbox.notifications.testSent'
@@ -103,10 +120,8 @@ export const AndroidNotificationControl: React.FC = () => {
     try {
       const result = await disableNativeLocalNotifications();
       if (result) {
-        setStatus(result.state);
-        if (hasNativeCapability('push')) {
-          await import('@/lib/webPush').then(({ disableWebPush }) => disableWebPush(api)).catch(() => {});
-        }
+        // Native disable owns revocation for every instance on this phone.
+        applyStatus(result);
       }
     } catch {
       showToast(t('workbench.inbox.notifications.disableNotSaved'), 'error');
@@ -133,7 +148,18 @@ export const AndroidNotificationControl: React.FC = () => {
     );
   }
 
-  const hint = noGoogle && <span className="text-xs text-muted-foreground">{t('workbench.inbox.notifications.noGoogle')}</span>;
+  const hintKey = details?.googleServicesMissing
+    ? 'noGoogle'
+    : status === 'on' && details?.pushFailure === 'google_unreachable'
+      ? 'googleUnreachable'
+      : status === 'on' && (details?.pushFailure === 'unavailable' || pushFailed || details?.googleServices === false)
+        ? 'backgroundUnavailable'
+        : null;
+  const hint = hintKey && (
+    <span role="status" className="text-xs text-muted-foreground">
+      {t(`workbench.inbox.notifications.${hintKey}`)}
+    </span>
+  );
 
   if (status === 'on') {
     return (

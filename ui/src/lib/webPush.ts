@@ -10,6 +10,8 @@ import { nativeDeviceLabel } from './deviceReport';
 import {
   confirmAndroidPush,
   hasNativeCapability,
+  isAndroidNativeShell,
+  nativeLocalNotificationStatus,
   nativePushStatus,
   nativePushStatusOutcome,
   nativePushSubscribe,
@@ -1315,6 +1317,18 @@ async function reconcileWebPushOnce(
   if (hasNativeCapability('push')) {
     const intentStore = disabledIntentStore ?? getBrowserNativePushDisabledIntentStore();
     try {
+      const android = isAndroidNativeShell();
+      if (android) {
+        // Android's phone-wide switch owns consent. A legacy per-instance "off"
+        // must neither revoke a newly enabled phone nor prevent its registration.
+        const local = await nativeLocalNotificationStatus();
+        if (!local || local.state !== 'on' || local.pushOptInRequired) {
+          return { support, status: 'disabled' };
+        }
+        await withNativePushLifecycleLock(async () => {
+          if (intentStore.readIntent().userIntent === 'disabled') intentStore.beginEnable();
+        });
+      }
       const intentState = intentStore.readIntent();
       const intent: NativePushIntentContext = {
         store: intentStore,
@@ -1387,6 +1401,7 @@ async function reconcileWebPushOnce(
           },
           true,
           intent,
+          android ? 'explicit_enable' : undefined,
         ));
         return { support, status: 'enabled' };
       }
@@ -1498,6 +1513,7 @@ async function reconcileWebPushOnce(
             keys: nativeState.keys,
             previousEndpoints,
             vapidPublicKey: publicKey,
+            ...(android ? { intent: 'explicit_enable' as const } : {}),
           },
           pendingRegistrationStore,
           undefined,
@@ -1691,7 +1707,11 @@ export function restoreWebPushAfterBinding(api: ApiContextType): Promise<boolean
 export async function readWebPushDeviceState(api: ApiContextType): Promise<'on' | 'off' | 'unavailable'> {
   if (hasNativeCapability('push')) {
     try {
-      if (getBrowserNativePushDisabledIntentStore().isDisabled()) return 'off';
+      if (isAndroidNativeShell()) {
+        const local = await nativeLocalNotificationStatus();
+        if (!local) return 'unavailable';
+        if (local.state !== 'on' || local.pushOptInRequired) return 'off';
+      } else if (getBrowserNativePushDisabledIntentStore().isDisabled()) return 'off';
       const publicKey = (await api.getWebPushVapidPublicKey()).public_key;
       const status = await nativePushStatus(publicKey);
       return status?.state === 'on' ? 'on' : 'off';
