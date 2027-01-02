@@ -370,6 +370,12 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       const answeredBubble = page.locator(`main [data-message-id="${ready.seed.ordinary_answered_msg_id}"] [data-message-bubble]`).first();
       await answeredBubble.click();
       await expect(page.locator('[data-message-bar][role="toolbar"]').first(), 'Positive control #2: answered bubble must open [data-message-bar]').toBeVisible({ timeout: 8_000 });
+      // `visible` is true of a bar that has only begun to fade in: a person must see it.
+      await expect.poll(() => page.locator('[data-message-bar][role="toolbar"]').first().evaluate((el) => {
+        let seen = 1;
+        for (let at: Element | null = el; at; at = at.parentElement) seen *= Number(getComputedStyle(at).opacity);
+        return seen;
+      }), { timeout: 5_000, message: 'the bar is fully drawn' }).toBe(1);
       steps.posCtrlAnsweredBar = true;
       await shot(page, outDir, 'a1-posctrl-answered-bar-open');
       await page.keyboard.press('Escape');
