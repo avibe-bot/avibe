@@ -4556,7 +4556,7 @@
     }
   },
   "errors": {
-    "database_busy": "Avibe's database was busy for too long, so this stopped.",
+    "database_busy": "Avibe was too busy just now, so this stopped.",
     "sandbox_integrity_failed": "Protected Vault was not opened because its security code could not be verified. Check your connection and update Avibe, then retry. Do not bypass verification or recreate your passkey.",
     "sandbox_unreachable": "The network is too slow; the secure code didn’t finish loading.",
     "sandbox_offline": "This device is offline; the secure code couldn’t load. Connect to the internet, then retry.",

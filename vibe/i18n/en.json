@@ -1856,8 +1856,8 @@
       "ownerWaiting": "Work from before the restart may still be running, so later messages are waiting. They continue by themselves once it ends. To end it now, press Stop.",
       "ownerAbandoned": "You can go on in this chat. Work from before the restart may still be running, so OpenCode has started afresh and no longer remembers what was said before. Your messages are still here.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
-      "databaseBusy": "Avibe's database was busy for too long, so this stopped.",
-      "databaseBusyKept": "Avibe's database was busy for too long, so this stopped. Nothing of yours is lost.",
+      "databaseBusy": "Avibe was too busy just now, so this stopped.",
+      "databaseBusyKept": "Avibe was too busy just now, so this stopped. Nothing of yours is lost.",
       "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."
