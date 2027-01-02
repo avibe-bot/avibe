@@ -73,10 +73,14 @@ async def observe(native, width):
             if len(sent) == width:
                 ready.set()
             await release.wait()
+            added = dict(type="response.output_item.added", output_index=0, item=dict(type="message", id="msg_demo"))
             delta = dict(type="response.output_text.delta", output_index=0, delta="done")
+            for frame in (added, delta, response):
+                if native:
+                    yield json.dumps(dict(event=frame)).encode() + b"\n"
+                else:
+                    yield b"data: " + json.dumps(frame).encode() + b"\n\n"
             if native:
-                yield json.dumps(dict(event=delta)).encode() + b"\n"
-                yield json.dumps(dict(event=response)).encode() + b"\n"
                 yield (
                     json.dumps(
                         dict(
@@ -87,9 +91,6 @@ async def observe(native, width):
                     ).encode()
                     + b"\n"
                 )
-            else:
-                yield b"data: " + json.dumps(delta).encode() + b"\n\n"
-                yield b"data: " + json.dumps(response).encode() + b"\n\n"
 
     async def handle(packet):
         assert packet.url.path.endswith("/native") == native
