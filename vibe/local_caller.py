@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ctypes
 from functools import partial
-import json
 import os
 from pathlib import Path
 import sys
@@ -122,62 +121,38 @@ def caller_for_pid(pid: int) -> Caller:
     return Caller(name)
 
 
-#: How far a recorded start may lie from the one the system names (``vibe/local_origin.py`` allows the same).
-_START_SLACK = 2.0
-
-
 def _is_connector(line: list[psutil.Process]) -> bool:
     """Whether one of these is the connector of remote access. Avibe starts it, and it outlives a restart of Avibe.
 
     After that restart it has no parent among the roots and carries no mark, and it is no person: what comes through it comes from
-    elsewhere. It is known by its record, the number with the start written beside it: a number whose start is another program's by
-    now is none. Where no start is written, or the record cannot be read, by its program file: Avibe's own copy, or the one the
-    record names.
+    elsewhere. The listener knows it already (``vibe/local_origin.py``), and this asks what that asks, from the same records: the
+    number with the start written beside it, in the record or its markers; and the program file, Avibe's own copy, the one the record
+    names or the one the settings name. A number whose recorded start is another program's by now is none. What a record says comes
+    first: it costs no look at a file.
     """
-    from vibe import remote_access, runtime
+    from vibe import local_origin
 
-    try:
-        state = json.loads(remote_access._state_path().read_bytes())
-    except (OSError, ValueError):
-        state = None
-    state = state if isinstance(state, dict) else {}
-    records = [each for each in (state, state.get("active"), state.get("candidate"), state.get("draining")) if isinstance(each, dict)]
-    files = set()
-    for source in (lambda: state.get("binary_path"), remote_access._legacy_cloudflared_path):
+    local_origin._prepare()
+    unread: list = []
+    hints, files = local_origin._generation(unread)
+    for process in line:
+        starts, _, tokens = hints.get(process.pid, ((), None, ()))
         try:
-            if path := source():
-                files.add(_real(path))
-        except (OSError, TypeError, ValueError):
+            # As at the listener: where the system's own start is recorded, the wall clock is not asked as well.
+            if (tokens and getattr(process, "_ident", (None, None))[1] in tokens) or any(
+                abs(process.create_time() - started) <= local_origin._START_SLACK for started in starts
+            ):
+                return True
+        except (psutil.Error, OSError, ValueError):
             continue
-    own = _real(paths.get_runtime_dir() / "cloudflared") + os.sep
-
-    def recorded(process: psutil.Process) -> bool:
-        for record in records:
-            if record.get("pid") != process.pid:
-                continue
-            policy, started = record.get("network_policy"), record.get("started_at")
-            token = policy.get("start") if isinstance(policy, dict) else None
-            if isinstance(token, str) and token and token == runtime.process_start_token(process.pid):
-                return True
-            if type(started) in (int, float) and abs(process.create_time() - started) <= _START_SLACK:
-                return True
-        return False
-
-    def its_program(process: psutil.Process) -> bool:
-        program = _real(process.exe())
-        return program in files or program.startswith(own)
-
+    programs = local_origin._Binaries(files, unread.append)
     for process in line:
         try:
-            if recorded(process) or its_program(process):
+            if programs.matches(os.path.normcase(process.exe())):
                 return True
         except (psutil.Error, OSError, ValueError):
             continue  # It does not let us look: what cannot be seen is not taken for the connector.
     return False
-
-
-def _real(path) -> str:
-    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
 
 
 def agent_at_terminal() -> bool:
