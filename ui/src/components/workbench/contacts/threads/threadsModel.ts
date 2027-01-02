@@ -183,9 +183,9 @@ export interface MailLetter {
   delivery?: ExchangedLetterState | null;
   /** Only for `mine`, to another Avibe, with files: how far they are. Gone once the letter itself is on its way. */
   up?: FilesUp | null;
-  /** Why a letter of ours asks him first: the address is not in Contacts; it answers an automatic mail; somebody
-   *  reported a mail from this Avibe as spam, and for thirty days every one asks. */
-  asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
+  /** Why a letter of ours asks him first: the address is not in Contacts; the partner and a machine have answered each other
+   *  six times without him (`one_automatic`: fewer by now); somebody reported a mail from this Avibe as spam, and for thirty days every one asks. */
+  asksWhy?: 'stranger' | 'automatic' | 'one_automatic' | 'complained' | null;
   /** With `stranger`, only when it is true: nobody here ever exchanged mail with this address. */
   first?: boolean;
   /** Its address or name looks like somebody's who stands in Contacts, and is another: that one. */

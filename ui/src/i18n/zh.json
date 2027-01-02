@@ -11479,7 +11479,8 @@
         "why": {
           "stranger": "它不在通讯录里，先给你看一眼。",
           "strangerFirst": "这个地址不在通讯录里，以前也没有通过信。",
-          "automatic": "这是给一封自动邮件的回信。",
+          "automatic": "你们俩已经自动来回 6 次了，要不要接着回？",
+          "oneAutomatic": "这是给一封自动邮件的回信。",
           "complained": "有人举报过这台 Avibe 的信，30 天内每封都先给你看。"
         },
         "lookalike": "很像通讯录里的{{name}}（{{address}}），但这是另一个地址。",
