@@ -501,26 +501,6 @@ final class AIConsentTests: XCTestCase {
 
         // Another account must still consent independently.
         XCTAssertFalse(store.hasCachedConsent(accountID: "acct-b", instanceID: "inst-1"))
-
-        // Model-only consent (no speech row) must NOT satisfy `hasCachedSpeechConsent`.
-        let modelOnly = AIServiceDiscoveryResult(
-            services: [.vendor("openai", displayName: "OpenAI")],
-            usedFallback: false,
-            isComplete: true
-        )
-        store.recordConsent(accountID: "acct-b", instanceID: "inst-2", result: modelOnly)
-        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-b", instanceID: "inst-2"))
-        XCTAssertFalse(store.hasCachedSpeechConsent(accountID: "acct-b", instanceID: "inst-2"))
-
-        // Once the speech service is accepted, `hasCachedSpeechConsent` becomes true.
-        let withSpeech = AIServiceDiscoveryResult(
-            services: [.vendor("openai", displayName: "OpenAI"), .personalSpeech()],
-            usedFallback: false,
-            isComplete: true,
-            voice: voiceNotAsked
-        )
-        store.recordConsent(accountID: "acct-b", instanceID: "inst-2", result: withSpeech)
-        XCTAssertTrue(store.hasCachedSpeechConsent(accountID: "acct-b", instanceID: "inst-2"))
     }
 
     func testFallbackConsentIsPerAvibeAndBackgroundRefreshUpdatesForNextOpen() {
@@ -738,6 +718,194 @@ final class AIConsentTests: XCTestCase {
         XCTAssertEqual(instanceA.postCalls, 0)
         XCTAssertEqual(instanceB.postCalls, 1)
         XCTAssertEqual(outbox.entries().map(\.instanceID), ["inst-unconsented"])
+    }
+
+    func testSideButtonAfterDecliningInSettingsDiscardsWithConsentReasonNotParked() async throws {
+        let suite = "VoiceDeclinedRealStore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AIConsentStore(defaults: defaults)
+
+        // 1. User agreed to models + speech on this phone.
+        let initial = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI"), .personalSpeech()],
+            usedFallback: false,
+            isComplete: true,
+            voice: AIVoiceObservation(available: true, consent: .notAsked, instanceKind: .personal)
+        )
+        store.recordConsent(accountID: "acct-1", instanceID: "inst-1", result: initial)
+        store.markVoiceConsentWritten(accountID: "acct-1", instanceID: "inst-1")
+
+        // 2. Later, user turns speech off in Settings (home reports `consent: "declined"`),
+        //    and a background refresh saves the models-only list without the speech row.
+        let afterDecline = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true,
+            voice: AIVoiceObservation(available: true, consent: .declined, instanceKind: .personal)
+        )
+        store.updateLastKnownServices(accountID: "acct-1", instanceID: "inst-1", result: afterDecline)
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-1"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceDeclinedTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outbox = VoiceCaptureOutbox(directory: tempDir.appendingPathComponent("outbox", isDirectory: true))
+        let fakeInstance = StubVoiceInstance()
+        fakeInstance.consentAnswer = .declined
+        let fakeAudio = try StubVoiceAudio(directory: tempDir)
+        let activity = StubVoiceActivity()
+        let target = VoiceCaptureTarget(
+            accountID: "acct-1",
+            instanceID: "inst-1",
+            origin: WebOrigin.parseConfigured("https://home.avibe.bot")!,
+            storeIdentifier: UUID()
+        )
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let env = VoiceCaptureEnvironment(
+            target: { target },
+            makeInstance: { _, _ in fakeInstance },
+            makeAudio: { _ in fakeAudio },
+            microphoneAllowed: { true },
+            activitiesEnabled: { true },
+            requestActivity: { _ in activity },
+            existingActivities: { [] },
+            discardLeftoverAudio: {},
+            postFailureNotice: { _ in },
+            pressContext: { "background cold" },
+            isInFront: { false },
+            untilActive: {},
+            captureStarted: { _ in },
+            presentInFront: { _, _ in },
+            endProcessAfterBackgroundCapture: { false },
+            processEverShown: { false },
+            otherWorkInFlight: { nil },
+            waitBeforeEnding: {},
+            holdWhileEnding: { {} },
+            endProcess: {},
+            noteEndDecision: { _ in },
+            holdWhileRetrying: { {} },
+            noteEarlier: { _ in },
+            earlier: { [] },
+            dropEarlier: { _ in },
+            outbox: outbox,
+            scheduleUnsentNotice: { _ in },
+            presentUnsent: { _, _, _ in },
+            unsentAlertIsShown: { false },
+            sayInFront: { _ in },
+            now: { now },
+            sleep: { _ in },
+            waitsForConfirmation: { false },
+            aiConsentRequired: { !store.hasCachedConsent(accountID: $0.accountID, instanceID: $0.instanceID) }
+        )
+
+        let controller = VoiceCaptureController(environment: env)
+        _ = await controller.beginPress()
+        let started = await controller.startTake(inFront: false)
+        XCTAssertEqual(started, .started)
+        now = now.addingTimeInterval(2)
+        _ = await controller.finish(send: true)
+
+        // Ends with reason `.consent`, keeps NOTHING in outbox, never parked as `.aiConsent`.
+        try await waitUntil { activity.currentState?.reason == .consent }
+        XCTAssertEqual(activity.currentState?.reason, .consent)
+        XCTAssertEqual(outbox.entries().count, 0)
+        XCTAssertEqual(fakeInstance.transcribeCalls, 0)
+        XCTAssertEqual(fakeInstance.postCalls, 0)
+    }
+
+    func testSideButtonStillSendsAfterBackgroundRefreshWhereOnlyASRStatusFailed() async throws {
+        let suite = "VoiceASRFailRealStore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AIConsentStore(defaults: defaults)
+
+        // 1. User agreed to all (models + speech).
+        let initial = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI"), .personalSpeech()],
+            usedFallback: false,
+            isComplete: true,
+            voice: AIVoiceObservation(available: true, consent: .granted, instanceKind: .personal)
+        )
+        store.recordConsent(accountID: "acct-1", instanceID: "inst-1", result: initial)
+        store.markVoiceConsentWritten(accountID: "acct-1", instanceID: "inst-1")
+
+        // 2. Background refresh reads both model lists cleanly (`isComplete: true`) while
+        //    only `/api/asr/status` fails (`voice: .unavailable`), saving models without speech.
+        let asrFailedRefresh = AIServiceDiscoveryResult(
+            services: [.vendor("openai", displayName: "OpenAI")],
+            usedFallback: false,
+            isComplete: true,
+            voice: .unavailable
+        )
+        store.updateLastKnownServices(accountID: "acct-1", instanceID: "inst-1", result: asrFailedRefresh)
+        XCTAssertTrue(store.hasCachedConsent(accountID: "acct-1", instanceID: "inst-1"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceASRFailTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outbox = VoiceCaptureOutbox(directory: tempDir.appendingPathComponent("outbox", isDirectory: true))
+        let fakeInstance = StubVoiceInstance()
+        let fakeAudio = try StubVoiceAudio(directory: tempDir)
+        let target = VoiceCaptureTarget(
+            accountID: "acct-1",
+            instanceID: "inst-1",
+            origin: WebOrigin.parseConfigured("https://home.avibe.bot")!,
+            storeIdentifier: UUID()
+        )
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let env = VoiceCaptureEnvironment(
+            target: { target },
+            makeInstance: { _, _ in fakeInstance },
+            makeAudio: { _ in fakeAudio },
+            microphoneAllowed: { true },
+            activitiesEnabled: { true },
+            requestActivity: { _ in StubVoiceActivity() },
+            existingActivities: { [] },
+            discardLeftoverAudio: {},
+            postFailureNotice: { _ in },
+            pressContext: { "background cold" },
+            isInFront: { false },
+            untilActive: {},
+            captureStarted: { _ in },
+            presentInFront: { _, _ in },
+            endProcessAfterBackgroundCapture: { false },
+            processEverShown: { false },
+            otherWorkInFlight: { nil },
+            waitBeforeEnding: {},
+            holdWhileEnding: { {} },
+            endProcess: {},
+            noteEndDecision: { _ in },
+            holdWhileRetrying: { {} },
+            noteEarlier: { _ in },
+            earlier: { [] },
+            dropEarlier: { _ in },
+            outbox: outbox,
+            scheduleUnsentNotice: { _ in },
+            presentUnsent: { _, _, _ in },
+            unsentAlertIsShown: { false },
+            sayInFront: { _ in },
+            now: { now },
+            sleep: { _ in },
+            waitsForConfirmation: { false },
+            aiConsentRequired: { !store.hasCachedConsent(accountID: $0.accountID, instanceID: $0.instanceID) }
+        )
+
+        let controller = VoiceCaptureController(environment: env)
+        _ = await controller.beginPress()
+        let started = await controller.startTake(inFront: false)
+        XCTAssertEqual(started, .started)
+        now = now.addingTimeInterval(2)
+        _ = await controller.finish(send: true)
+
+        XCTAssertEqual(fakeInstance.statusCalls, 1)
+        XCTAssertEqual(fakeInstance.transcribeCalls, 1)
+        XCTAssertEqual(fakeInstance.postCalls, 1)
+        XCTAssertEqual(outbox.entries().count, 0)
     }
 
     // MARK: - AppModel pre-open gate, voice-consent write, retry & never-over-declined
@@ -1488,6 +1656,7 @@ private final class StubVoiceInstance: VoiceCaptureInstance {
     var statusCalls = 0
     var transcribeCalls = 0
     var postCalls = 0
+    var consentAnswer: VoiceCaptureInstanceClient.Status.Consent = .granted
     var releaseBarrier: WebsiteDataStoreReleaseBarrier? = nil
     var failures: [String] = []
     var dictationID: String = "test-dictation-id"
@@ -1495,7 +1664,7 @@ private final class StubVoiceInstance: VoiceCaptureInstance {
 
     func status() async throws -> VoiceCaptureInstanceClient.Status {
         statusCalls += 1
-        return VoiceCaptureInstanceClient.Status(available: true, consent: .granted, dedupeWindow: 3600)
+        return VoiceCaptureInstanceClient.Status(available: true, consent: consentAnswer, dedupeWindow: 3600)
     }
 
     func transcribe(audio: Data, name: String, mime: String) async throws -> String {

@@ -299,7 +299,7 @@ struct VoiceCaptureEnvironment {
         sleep: { try? await Task.sleep(for: $0) },
         waitsForConfirmation: { VoiceCaptureTarget.waitsForConfirmation() },
         aiConsentRequired: { target in
-            !AIConsentStore.standard.hasCachedSpeechConsent(
+            !AIConsentStore.standard.hasCachedConsent(
                 accountID: target.accountID,
                 instanceID: target.instanceID
             )
