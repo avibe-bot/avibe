@@ -79,7 +79,7 @@ it('makes it where he stands: asked before the press, and the row says where it 
   await waitFor(() => expect(devicesApi.askPasskey).toHaveBeenCalledExactlyOnceWith('make'));
   button(/^创建$/).focus();
   fireEvent.click(button(/^创建$/));
-  await waitFor(() => expect(screen.getByRole('status').textContent).toBe('1Password · 12月29日创建'));
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe('1Password · 12月29日'));
   await waitFor(() => expect(document.activeElement, 'the button is gone, the focus stays here').toBe(row()));
   expect(touch).toHaveBeenCalledExactlyOnceWith(question('make'), expect.stringContaining('确认新设备'));
   expect(devicesApi.answerPasskey).toHaveBeenCalledExactlyOnceWith({ id: 'k' });
