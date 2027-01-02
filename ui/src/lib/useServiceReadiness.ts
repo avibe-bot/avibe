@@ -45,6 +45,8 @@ export interface ServiceDisplayState {
   isRunning: boolean;
   isMigrating: boolean;
   isStarting: boolean;
+  /** This page cannot reach Avibe at all, which says nothing of whether Avibe runs. */
+  isOffline: boolean;
 }
 
 /**
@@ -125,7 +127,7 @@ export function deriveReadinessFromStatus(status: RuntimeStatus | null | undefin
  * over stale cached `/status` values:
  * - active migration/restarting overrides a stale cached `status.state === 'running'`
  * - unreachable/stopped readiness ignores a stale cached `starting`/`restarting`/`running`
- *   so a lost or failed startup falls back to Stopped and keeps Start reachable.
+ *   so a lost or failed startup is shown as neither and keeps Start reachable.
  */
 export function resolveServiceDisplayState(
   status: RuntimeStatus | null | undefined,
@@ -137,7 +139,16 @@ export function resolveServiceDisplayState(
     || readiness.state === 'restarting'
     || (!unreachableOrStopped && (status?.state === 'starting' || status?.state === 'restarting'));
   const isRunning = !isStarting && !unreachableOrStopped && status?.state === 'running';
-  return { isRunning, isMigrating, isStarting };
+  // Stopped is what Avibe itself says, or its page server for it; no answer at all is not that.
+  const isOffline = readiness.state === 'unreachable' && !readiness.healthOk;
+  return { isRunning, isMigrating, isStarting, isOffline };
+}
+
+/** The one word for it, on every surface that shows whether this Avibe runs. */
+export function serviceStateKey(display: Pick<ServiceDisplayState, 'isRunning' | 'isStarting' | 'isOffline'>) {
+  return display.isRunning ? 'common.running' as const
+    : display.isStarting ? 'common.starting' as const
+      : display.isOffline ? 'common.offline' as const : 'common.stopped' as const;
 }
 
 interface JsonProbeResponse {
