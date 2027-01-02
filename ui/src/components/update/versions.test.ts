@@ -6,6 +6,7 @@ import {
   installRunning,
   isProgramLayerOffered,
   keepCheckedOffer,
+  keepFailedCheck,
   layerBeatsAppOffer,
   OFFICIAL_STABLE_INSTALL_COMMANDS,
   pythonRequirementFromUpgradeResult,
@@ -172,17 +173,26 @@ describe('keepCheckedOffer', () => {
     expect(keepCheckedOffer(unprompted, checked).latest).toBe(latest);
   });
 
+  it('keeps nothing once the running version changes', () => {
+    expect(keepCheckedOffer(read({ current: '3.2.8rc1', latest: '3.2.8rc1' }), checked).has_update).toBe(false);
+  });
+});
+
+describe('keepFailedCheck', () => {
+  const read = (patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot => ({
+    current: '3.2.7', latest: '3.2.7', has_update: false, error: null, prereleases: true, ...patch,
+  });
+
   it.each([
-    ['a quiet read', read({}), 'unread'],
+    ['a quiet read', read(), 'update_check_failed'],
+    ['a read with an error of its own', read({ error: 'offline' }), 'offline'],
     ['an offer', read({ latest: '3.2.9', has_update: true }), null],
     ['another running version', read({ current: '3.2.9', latest: '3.2.9' }), null],
     ['another channel', read({ prereleases: false }), null],
-  ])('a check that failed stays said over %s: %s', (_case, unprompted, error) => {
-    expect(keepCheckedOffer(unprompted, read({ error: 'unread' })).error).toBe(error);
-  });
-
-  it('keeps nothing once the running version changes', () => {
-    expect(keepCheckedOffer(read({ current: '3.2.8rc1', latest: '3.2.8rc1' }), checked).has_update).toBe(false);
+    ['a host the desktop app manages', read({ managed_by: 'desktop' }), null],
+  ])('over %s says %s', (_case, unprompted, error) => {
+    expect(keepFailedCheck(unprompted, read()).error).toBe(error);
+    expect(keepFailedCheck(unprompted, null)).toBe(unprompted);
   });
 });
 

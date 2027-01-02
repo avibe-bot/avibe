@@ -41,6 +41,7 @@ import {
   isLayerVersion,
   isProgramLayerOffered,
   keepCheckedOffer,
+  keepFailedCheck,
   normalizeVersion,
   pythonRequirementFromUpgradeResult,
   relayAppOfferState,
@@ -162,9 +163,11 @@ export const VersionBadge: React.FC<{
   React.useEffect(() => {
     checkedOfferRef.current = checkedOffer;
   }, [checkedOffer]);
+  // What was known when the user's own check failed; null once one succeeds.
+  const [failedCheck, setFailedCheck] = React.useState<VersionInfo | null>(null);
   const versionInfo = React.useMemo(
-    () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
-    [versionRead, checkedOffer],
+    () => versionRead && keepFailedCheck(keepCheckedOffer(versionRead, checkedOffer), failedCheck),
+    [versionRead, checkedOffer, failedCheck],
   );
   const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
   // Before `/api/version` answers inside the desktop shell, keep ownership
@@ -617,11 +620,19 @@ export const VersionBadge: React.FC<{
           console.error('Failed to check desktop update state:', e);
         }
       }
-      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release, and a
-      // check that failed answers with what it could not read. The reread below would know of neither.
-      const checked = fresh && !nativeActions && standaloneManager
-        ? await api.requestUpdateControl('check').then((result) => result.snapshot)
-        : undefined;
+      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
+      let checked: VersionInfo | undefined;
+      if (fresh && !nativeActions && standaloneManager) {
+        try {
+          const result = await api.requestUpdateControl('check');
+          checked = result.ok ? result.snapshot : undefined;
+          setFailedCheck(result.ok ? null : versionInfo);
+        } catch (e) {
+          // It did not get there, or its answer was lost on the way through the tunnel.
+          setFailedCheck(versionInfo);
+          throw e;
+        }
+      }
       if (checked) {
         checkedOfferRef.current = checked;
         setCheckedOffer(checked);

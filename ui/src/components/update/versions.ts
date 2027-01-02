@@ -101,18 +101,27 @@ export function compareVersions(a: string, b: string): number | null {
 
 /** A standalone Runtime's unprompted version reads leave silent releases out (docs/release.md); the user's own
  *  check finds them. That check's offer stands over later reads while the Runtime runs the same version on the
- *  same channel, unless a read offers a newer release; the next check replaces it. So does a check that failed:
- *  those reads say nothing about a list they could not read, and the panel would call that the latest version. */
+ *  same channel, unless a read offers a newer release; the next check replaces it. */
 export function keepCheckedOffer<T extends UpdateSnapshot>(read: T, checked: UpdateSnapshot | null): T {
-  if (!checked || read.managed_by
+  if (!checked?.has_update || !checked.latest || read.managed_by
     || normalizeVersion(read.current) !== normalizeVersion(checked.current)
     || (read.prereleases ?? null) !== (checked.prereleases ?? null)) {
     return read;
   }
-  if (checked.error && !read.has_update) return { ...read, error: read.error ?? checked.error };
-  if (!checked.has_update || !checked.latest) return read;
   if (read.has_update && read.latest && !((compareVersions(checked.latest, read.latest) ?? 0) > 0)) return read;
   return { ...read, latest: checked.latest, has_update: true };
+}
+
+/** The user's own check failed. The quiet reads around it do not say that they could not read a list, and the panel
+ *  would call that the latest version. So the failure stands until a check succeeds, something is offered, or the
+ *  running version or the channel is another. It never takes an offer away. */
+export function keepFailedCheck<T extends UpdateSnapshot>(read: T, failed: UpdateSnapshot | null): T {
+  if (!failed || read.has_update || read.managed_by
+    || normalizeVersion(read.current) !== normalizeVersion(failed.current)
+    || (read.prereleases ?? null) !== (failed.prereleases ?? null)) {
+    return read;
+  }
+  return { ...read, error: read.error ?? 'update_check_failed' };
 }
 
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
