@@ -173,14 +173,12 @@ it('takes it away after one question in the same place', async () => {
   expect(row()?.textContent).toBe('通行密钥删除后，不能再用它确认新设备。取消删除');
   fireEvent.click(button(/^取消$/));
   expect(devicesApi.removePasskey).not.toHaveBeenCalled();
-  const now = vi.spyOn(Date, 'now');
   fireEvent.click(button(/^删除$/));
   fireEvent.click(button(/^删除$/));
   expect(devicesApi.removePasskey, 'a double click is no answer').not.toHaveBeenCalled();
-  const pressed = Date.now() + 600;
-  now.mockReturnValue(pressed);
-  fireEvent.click(button(/^删除$/));
-  now.mockRestore();
+  const later = new MouseEvent('click', { bubbles: true, cancelable: true });
+  Object.defineProperty(later, 'timeStamp', { value: later.timeStamp + 600 });
+  fireEvent(button(/^删除$/), later);
   await waitFor(() => expect(row()?.textContent).toBe('通行密钥未创建创建'));
   expect(devicesApi.removePasskey).toHaveBeenCalledTimes(1);
 });

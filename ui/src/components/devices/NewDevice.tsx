@@ -499,8 +499,8 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
   const keeper = held ? vaultPasskeyPlaceName(passkey.keeper, t) : null;
   const made = held && passkey.madeAt ? t('devices.guard.passkey.madeOn', { date: longDay(passkey.madeAt, i18n.language) }) : null;
   // `quiet`: a rare act that stands on the row all the time takes the row's own grey until it is pressed.
-  const button = (label: string, press: () => void, variant: 'secondary' | 'ghost' | 'destructive' = 'secondary', mark?: object, quiet = false) => (
-    <Button variant={variant} size="xs" aria-disabled={busy} className={cn('shrink-0', quiet && 'text-muted', RESTING)} onClick={() => { pressed.current = true; if (!busy) press(); }} {...mark}>
+  const button = (label: string, press: (at: number) => void, variant: 'secondary' | 'ghost' | 'destructive' = 'secondary', mark?: object, quiet = false) => (
+    <Button variant={variant} size="xs" aria-disabled={busy} className={cn('shrink-0', quiet && 'text-muted', RESTING)} onClick={(event) => { pressed.current = true; if (!busy) press(event.timeStamp); }} {...mark}>
       {busy && variant !== 'ghost' && <LoaderCircle className="motion-safe:animate-spin" />}
       {label}
     </Button>
@@ -526,10 +526,10 @@ export function PasskeyRow({ passkey, onMake, onRemove }: { passkey: PasskeyWay;
         {asks ? <>
           {button(t('common.cancel'), () => setRemoving(0), 'ghost')}
           {/* It comes up where 「删除」 stood: the second half of a double click is no answer. */}
-          {button(t('common.delete'), () => { if (Date.now() - removing < NO_ANSWER_MS) return; setRemoving(0); onRemove?.(); }, 'destructive', { 'data-passkey-remove': '' })}
+          {button(t('common.delete'), (at) => { if (at - removing < NO_ANSWER_MS) return; setRemoving(0); onRemove?.(); }, 'destructive', { 'data-passkey-remove': '' })}
         </> : <>
-          {held && onRemove && button(t('common.delete'), () => setRemoving(Date.now()), 'ghost', { 'data-passkey-delete': '' }, true)}
-          {state !== 'counts' && onMake && button(t(state === 'stopped' ? 'devices.guard.passkey.enable' : 'devices.guard.passkey.create'), onMake, 'secondary', { 'data-passkey-make': '' })}
+          {held && onRemove && button(t('common.delete'), (at) => setRemoving(at), 'ghost', { 'data-passkey-delete': '' }, true)}
+          {state !== 'counts' && onMake && button(t(state === 'stopped' ? 'devices.guard.passkey.enable' : 'devices.guard.passkey.create'), () => onMake(), 'secondary', { 'data-passkey-make': '' })}
           {state !== 'none' && elsewhere && <span data-passkey-elsewhere="">{elsewhere}</span>}
         </>}
       </span>
