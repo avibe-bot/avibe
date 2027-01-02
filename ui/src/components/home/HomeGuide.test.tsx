@@ -474,6 +474,8 @@ describe('Android once-only notification invitation', () => {
 
   it.each(['notNeeded', 'later'] as const)('permanently dismisses on %s without subscribing or saving an instance opt-out', async (action) => {
     const user = userEvent.setup();
+    // A browser's account-level dismissal must not hide this device's invitation.
+    api.getHomePreferences.mockResolvedValue(prefs({ setup_not_needed: ['notifications'] }));
     native.dismiss.mockImplementation(async () => {
       const dismissed = { ...invitation, pushSetupRequired: false };
       native.status.mockResolvedValue(dismissed);
@@ -491,6 +493,16 @@ describe('Android once-only notification invitation', () => {
     renderGuide({ owner: false });
     await waitFor(() => expect(native.status).toHaveBeenCalled());
     expect(card()).toBeNull();
+  });
+
+  it('still honors the account-level notification dismissal in a browser', async () => {
+    native.shell = native.android = false;
+    push.state = 'off';
+    api.getHomePreferences.mockResolvedValue(prefs({ setup_not_needed: ['notifications'] }));
+    renderGuide({ owner: false });
+    await waitFor(() => expect(push.read).toHaveBeenCalled());
+    expect(card()).toBeNull();
+    expect(native.status).not.toHaveBeenCalled();
   });
 
   it.each([

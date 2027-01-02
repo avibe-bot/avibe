@@ -263,6 +263,32 @@ describe('native shell bridge', () => {
     ]);
   });
 
+  it('allows notification reconciliation on the compatibility bridge without exposing unrelated capabilities', async () => {
+    const call = vi.fn(async () => null);
+    const capabilities = { notifications: 1, app: 1, badge: 1, viewport: 1 };
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities, call, on: vi.fn() },
+    });
+    expect(reconcileNativeNotifications({ ses_a: 1 }, 1_000)).toBe(false);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    expect(isNativeShell()).toBe(false);
+    for (const capability of ['app', 'badge', 'viewport']) {
+      expect(hasNativeCapability(capability)).toBe(false);
+    }
+    await expect(nativeAppInfo()).resolves.toBeNull();
+    await expect(openNativeExternal('https://avibe.bot')).resolves.toBe(false);
+    expect(setNativeBadge(3)).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(reconcileNativeNotifications({ ses_a: 1 }, 1_000)).toBe(true);
+    expect(call.mock.calls).toEqual([
+      ['notifications.reconcile', { unreadSessions: ['ses_a'], asOf: 1_000 }],
+    ]);
+    capabilities.notifications = 0;
+    expect(reconcileNativeNotifications({}, 2_000)).toBe(false);
+    expect(call).toHaveBeenCalledOnce();
+  });
+
   it('accepts only the versioned native contract', () => {
     expect(isNativeShell()).toBe(false);
     installBridge();

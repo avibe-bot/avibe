@@ -107,6 +107,7 @@ afterEach(() => {
   cleanup();
   inbox.current = null;
   Reflect.deleteProperty(window, 'avibeNative');
+  Reflect.deleteProperty(window, 'avibeAndroidVoice');
   Reflect.deleteProperty(document, 'visibilityState');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -182,10 +183,18 @@ describe('naming the unread Sessions to the native App', () => {
 
   // The mock owns only fetch. The production sessions API, transport cache,
   // apiFetch single-flight and Inbox provider carry the time to the native call.
-  it.each(['cached', 'joining', 'simultaneous'] as const)(
-    'keeps the actual read time on Android through %s reuse, then advances on a fresh read',
-    async (reuse) => {
+  it.each([
+    ['cached', false], ['joining', false], ['simultaneous', false],
+    ['cached', true], ['joining', true], ['simultaneous', true],
+  ] as const)(
+    'keeps the actual read time on Android through %s reuse (compatibility: %s), then advances on a fresh read',
+    async (reuse, compatibility) => {
       const call = installShell({ app: 1, notifications: 1 }, 'android');
+      if (compatibility) {
+        vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+        Object.defineProperty(window, 'avibeAndroidVoice', { configurable: true, value: window.avibeNative });
+        Reflect.deleteProperty(window, 'avibeNative');
+      }
       let answer!: (response: Response) => void;
       const fetch = vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; }));
       vi.stubGlobal('fetch', fetch);

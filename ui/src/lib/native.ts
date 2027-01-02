@@ -293,7 +293,8 @@ export function isNativeShell(): boolean {
 }
 
 function bridgeForCapability(capability: string): AvibeNative | null {
-  if (capability === 'accountPresentation' || capability === 'instancePresentation' || capability === 'push') {
+  if (capability === 'accountPresentation' || capability === 'instancePresentation' ||
+      capability === 'push' || capability === 'notifications') {
     return bridge() ?? androidCompatibilityBridge();
   }
   return bridge();
