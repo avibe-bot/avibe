@@ -462,9 +462,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {version: 3.3.1rc10, how: plain}
-          - {version: 3.3.1rc10, how: setup}
-          - {version: 3.3.1rc9, how: setup}
+          - {version: head, how: named}
+          - {version: head, how: plain}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -479,7 +478,10 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.version }}" in *rc*) TAG=gh-v${{ matrix.version }} ;; *) TAG=v${{ matrix.version }} ;; esac
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
+          if [ "${{ matrix.version }}" = head ]; then  # The package another run of this branch builds from the PR.
+            source row17/head.env; for _ in $(seq 1 60); do gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n codex-wheel-linux -D raw 2>/dev/null && break; sleep 20; done; diag/first-starts/renumber.sh raw ci
+          else gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.whl' -D ci; fi
+          W=$(find ci -name '*.whl' | head -1); sha256sum "$W"
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W"
           sudo npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai > /dev/null; claude --version; codex --version; opencode --version
           export PYTHONDONTWRITEBYTECODE=1
