@@ -1244,7 +1244,8 @@ class _ModelHubUsageAndProbeMixin:
                 # a refusal the vendor gave before the reset must not pause the
                 # account again when it settles afterwards.
                 for target in targets:
-                    self._model_attempts[source.id, target] = self._mint_settlement_generation(), source_identity(source)
+                    self._model_fences[source.id, target] = self._mint_settlement_generation()
+                    self._model_attempts[source.id, target] = self._model_fences[source.id, target], source_identity(source)
                     self.recovery.succeeded(source, target)
                 resumed.append(source)
                 if targets.intersection(source.model_states):

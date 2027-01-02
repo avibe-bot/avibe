@@ -470,6 +470,10 @@ class RecoveryPolicy:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.brief and state.eligible_at > self.monotonic()
 
+    def on_trial(self, source_id: str, model_id: str) -> bool:
+        state = self._sources.get((source_id, model_id))
+        return state is not None and state.owner is not None
+
     def questioned(self, source_id: str, model_id: str) -> bool:
         state = self._sources.get((source_id, model_id))
         return state is not None and state.owner is not None and state.owner == state.asked_generation
@@ -587,7 +591,8 @@ class RecoveryPolicy:
         state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
             return state.retry_at, False
-        failures = state.failures + 1 if state is not None else 1
+        # Refused while it rests is refused together with the one that began the rest: one step, not two.
+        failures = max(1, state.failures + (state.eligible_at <= self.monotonic())) if state is not None else 1
         question = state is not None and state.asked_generation == generation
         refusals = self._refusals(state)
         early = question and state is not None and state.eligible_at > self.monotonic()
