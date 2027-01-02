@@ -2,7 +2,7 @@
 """Push on Android from end to end: real account, real relay, real Google, an emulator.
 
 The log of this run is public. So nothing of a page, a mail or the account is ever printed: every line that leaves
-is one of this file's own sentences, with counts and times only. No picture and no dump leaves the machine.
+is put together by rows.py from this file's own literals, with counts and times only. No picture and no dump leaves the machine.
 
 A message of this walk reads "PUSHWALK <number> <seconds since 1970, when it was sent>".
 """
@@ -14,24 +14,25 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from box import KEY, Request, Stop, account, code, say, word
+from box import KEY, Request, Stop, account, code, word
+from rows import SUM, write as row
 
 PACKAGE = "bot.avibe.android"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 CURRENT, OLDER = os.environ["WALK_CURRENT"], os.environ.get("WALK_OLDER", "")
 CODES_MAX = int(os.environ["WALK_CODES"])
 SIGNALS = Path(os.environ["WALK_SIGNALS"])
-results: list[tuple[bool, str]] = []
+results: list[bool] = []
 
 
-def check(ok: bool, text: str) -> None:
-    results.append((bool(ok), text))
-    say(("ok   " if ok else "BAD  ") + text)
+def check(ok: bool, sentence: str, *numbers: float, about: str = "") -> None:
+    results.append(bool(ok))
+    row("ok" if ok else "BAD", sentence, *numbers, about=about)
 
 
-def ready(name: str, text: str) -> None:
+def ready(name: str, sentence: str) -> None:
     """A log is read only once its run has ended, a step's state at once: a step of the workflow ends with this file."""
-    say(f"READY {name}: {text}")
+    row("READY", sentence, about=name)
     (SIGNALS / name).touch()
 
 
@@ -57,7 +58,7 @@ def nodes() -> list[dict]:
             return seen
         if title.startswith("Avibe"):
             raise Stop("the App itself stopped or does not answer")
-        say("a box of another program lay over the App and is closed")
+        row("note", "a box of another program lay over the App and is closed")
         for node in seen:
             if node.get("text") == "Close app":
                 press(node)
@@ -78,7 +79,7 @@ def wait(pattern: str, seconds: int, what: str, kind: str = "") -> dict:
         if node := find(pattern, kind):
             return node
         time.sleep(1)
-    raise Stop(f"not there after {seconds} s: {what}")
+    raise Stop("not there after {count} s", seconds, about=what)
 
 
 def press(node: dict) -> None:
@@ -109,11 +110,11 @@ def first_page() -> dict:
         while time.monotonic() < end:
             if button := find("Continue with email"):
                 if attempt > 1:
-                    say(f"the first page was seen only at start {attempt}")
+                    row("note", "the first page was seen only at start {count}", attempt)
                 return button
             time.sleep(1)
         front = re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", adb("shell", "dumpsys", "activity", "activities"))
-        say(f"start {attempt}: no first page; {len(nodes())} nodes seen, the App is {'' if front else 'NOT '}in front")
+        row("note", "start {count}: no first page, the App is in front" if front else "start {count}: no first page, the App is NOT in front", attempt)
         if sys.argv[1] in ("dry", "first"):
             with open(Path(os.environ["RUNNER_TEMP"]) / "pictures" / f"start-{attempt}.png", "wb") as picture:
                 subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=picture, timeout=60)
@@ -128,20 +129,20 @@ def sign_in(address: str) -> None:
     write(address)
     button = wait("^Send verification code$", 30, "the button that sends the code")
     request = Request(CODES_MAX)
-    say(f"asks for code {request.number} of at most {CODES_MAX}")
+    row("note", "asks for code {count} of at most {count}", request.number, CODES_MAX)
     press(button)
     press(wait("", 60, "the field for the code", "EditText"))
-    ready(f"code{request.number}", "the field for the code is there")
+    ready(("code1", "code2")[request.number - 1], "the field for the code is there")
     write(code(request))
     if button := find("^Verify and sign in$"):
         press(button)
     wait(re.escape(CURRENT), 90, "the list with the Avibe of this walk")
-    check(True, f"signed in with code {request.number}")
+    check(True, "signed in with code {count}", request.number)
 
 
 def open_avibe(name: str, what: str) -> None:
-    press(wait(re.escape(name), 60, f"{what} in the list"))
-    wait("current instance|^Inbox$", 90, f"{what}, opened")
+    press(wait(re.escape(name), 60, what))
+    wait("current instance|^Inbox$", 90, "the Avibe, opened")
     time.sleep(8)
 
 
@@ -211,14 +212,15 @@ def rings(numbers: list[int], minutes: int, what: str, close_between: bool = Tru
                 twice.add(number)
             if number in numbers and number not in seen:
                 seen[number] = time.time() - sent
-                say(f"message {number} is there, {seen[number]:.1f} s after it was sent")
+                row("note", "message {count} is there, {seconds} s after it was sent", number, max(0.0, seen[number]))
                 if close_between:
                     adb("shell", "am", "kill", PACKAGE)
         time.sleep(0.5)
     times = sorted(seen.values())
-    middle = f", half of them within {times[len(times) // 2]:.1f} s, the last {times[-1]:.1f} s" if times else ""
-    check(len(seen) == len(numbers), f"{what}: {len(seen)} of {len(numbers)} shown{middle}")
-    check(not twice, f"{what}: none shown twice")
+    if times:
+        row("note", "half of them within {seconds} s, the last {seconds} s", max(0.0, times[len(times) // 2]), max(0.0, times[-1]), about=what)
+    check(len(seen) == len(numbers), "{count} of {count} shown", len(seen), len(numbers), about=what)
+    check(not twice, "none shown twice", about=what)
 
 
 def tap(number: int) -> None:
@@ -226,19 +228,19 @@ def tap(number: int) -> None:
     adb("shell", "wm", "dismiss-keyguard")
     time.sleep(1)
     adb("shell", "cmd", "statusbar", "expand-notifications")
-    press(wait(rf"PUSHWALK {number} ", 30, f"message {number} in the notifications"))
+    press(wait(rf"PUSHWALK {number} ", 30, "the message in the notifications"))
 
 
 def leads_to(number: int, what: str) -> None:
     tap(number)
     time.sleep(6)
-    there = wait(rf"PUSHWALK {number} ", 90, f"{what}: the conversation with message {number}")
+    there = wait(rf"PUSHWALK {number} ", 90, "the conversation with the message")
     front = adb("shell", "dumpsys", "activity", "activities")
-    check(bool(there) and bool(re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", front)), f"{what}: the tap leads to the conversation")
+    check(bool(there) and bool(re.search(rf"ResumedActivity.*{re.escape(PACKAGE)}", front)), "the tap leads to the conversation", about=what)
     end = time.monotonic() + 60
     while shown() and time.monotonic() < end:
         time.sleep(3)
-    check(not shown(), f"{what}: once read, its notifications are gone")
+    check(not shown(), "once read, its notifications are gone", about=what)
 
 
 def sign_out() -> None:
@@ -292,7 +294,7 @@ def whole() -> None:
     end = time.monotonic() + 90
     while 41 not in shown() and time.monotonic() < end:
         time.sleep(3)
-    say(f"after the App was opened again the message {'came' if 41 in shown() else 'did not come as a notification'}")
+    row("note", "opened again, the message came" if 41 in shown() else "opened again, the message did not come as a notification")
 
 
 def rehearsal() -> None:
@@ -335,7 +337,7 @@ def first() -> None:
         began = time.monotonic()
         start()
         first_page()
-        check(True, f"{turn}: the first page, {time.monotonic() - began:.0f} s after the start")
+        check(True, "{count}: the first page, {seconds} s after the start", turn, time.monotonic() - began)
         adb("shell", "pm", "clear", PACKAGE)
 
 
@@ -343,15 +345,15 @@ def main() -> int:
     try:
         {"whole": whole, "rehearsal": rehearsal, "dry": dry, "first": first}[sys.argv[1]]()
     except Stop as stop:
-        check(False, str(stop))
+        check(False, stop.sentence, *stop.numbers, about=stop.about)
     except Exception as error:  # noqa: BLE001  # Its text may hold a piece of a page.
-        check(False, f"the walk broke: {type(error).__name__}")
+        kinds = ("AssertionError", "IndexError", "KeyError", "TimeoutExpired", "TypeError", "ValueError", "FileNotFoundError")
+        check(False, "the walk broke", about=next((kind for kind in kinds if kind == type(error).__name__), "another kind"))
     finally:
         KEY.unlink(missing_ok=True)
         (SIGNALS / "end").touch()
-    bad = [text for ok, text in results if not ok]
-    say(f"=== {len(results) - len(bad)} good, {len(bad)} bad ===")
-    return 1 if bad else 0
+    row("sum", SUM, results.count(True), results.count(False))
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":

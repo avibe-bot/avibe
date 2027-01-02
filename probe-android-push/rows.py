@@ -1,36 +1,77 @@
-"""rows.py LOG: of the walk's log only rows of a known form go into the public log. A strange one is counted, never shown."""
+"""What the walk writes down, and what of it the public log may show.
+
+The walk writes one JSON object for each row into a file that stays on the machine: a kind, a sentence, whom it is about,
+and numbers. `rows.py LOG` prints a row only if sentence and subject are literals of the walk's own public source and each
+number fits its place; what it prints it puts together itself. Anything else is counted, never shown, and makes the run red.
+"""
+import ast
+import json
 import re
 import sys
+import time
+from pathlib import Path
 
-TIME = r"\d\d:\d\d:\d\d "
-WORDS = r"[A-Za-z0-9 ,.:;'()-]{1,200}"
-FORMS = [re.compile(TIME + form) for form in (
-    rf"(ok   |BAD  ){WORDS}", rf"READY (address|code[12]|1-10|11|21-23|31|41): {WORDS}",
-    r"waits for the (word [a-z0-9]{1,10}|sealed address)", r"the word [a-z0-9]{1,10} is there",
-    r"asks for code [12] of at most [12]", r"message \d{1,2} is there, \d{1,4}\.\d s after it was sent",
-    r"the first page was seen only at start [234]", r"start [1-4]: no first page; \d{1,4} nodes seen, the App is (NOT )?in front",
-    r"a box of another program lay over the App and is closed",
-    r"after the App was opened again the message (came|did not come as a notification)",
-    r"=== \d{1,3} good, \d{1,3} bad ===",
-)]
+KINDS = {"ok": "ok   ", "BAD": "BAD  ", "READY": "READY ", "note": ""}
+SUM = "=== {count} good, {count} bad ==="
+# count: below a hundred. seconds: one decimal, below ten thousand. Six digits in one piece fit neither.
+SLOTS = {"count": lambda n: type(n) is int and 0 <= n < 100, "seconds": lambda n: type(n) is float and 0 <= n < 10000}
+
+
+def write(kind: str, sentence: str, *numbers: float, about: str = "") -> None:
+    print(json.dumps({"at": time.strftime("%H:%M:%S", time.gmtime()), "kind": kind, "say": sentence, "about": about, "n": numbers}), flush=True)
+
+
+def literals() -> set[str]:
+    here = Path(__file__).parent
+    return {node.value for name in ("pushwalk.py", "box.py") for node in ast.walk(ast.parse((here / name).read_text()))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+
+
+def put_together(row: object, known: set[str]) -> str | None:
+    if type(row) is not dict or set(row) != {"at", "kind", "say", "about", "n"} or type(row["n"]) is not list:
+        return None
+    at, kind, sentence, about, numbers = row["at"], row["kind"], row["say"], row["about"], row["n"]
+    if not all(type(part) is str for part in (at, kind, sentence, about)) or not re.fullmatch(r"[0-2]\d:[0-5]\d:[0-5]\d", at, re.A):
+        return None
+    if kind == "sum":
+        if sentence != SUM or about:
+            return None
+    elif kind not in KINDS or sentence not in known or (about and about not in known):
+        return None
+    slots = re.findall(r"\{(\w+)\}", sentence)
+    if len(slots) != len(numbers) or not all(slot in SLOTS and SLOTS[slot](n) for slot, n in zip(slots, numbers)):
+        return None
+    for number in numbers:
+        sentence = re.sub(r"\{\w+\}", f"{number:.1f}" if type(number) is float else str(number), sentence, count=1)
+    return f"{at} {KINDS.get(kind, '')}{about + ': ' if about else ''}{sentence}"
 
 
 def main(path: str) -> int:
     try:
-        rows = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         print("there is no log of the walk")
         return 1
-    strange = 0
-    for row in rows:
-        # A code has six digits and an address an "@"; no row of the walk has either, whatever its form.
-        if any(form.fullmatch(row) for form in FORMS) and not re.search(r"\d{5}|@", row):
-            print(row)
-        else:
+    known, rows, strange = literals(), [], 0
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        shown = put_together(row, known)
+        if shown is None:
             strange += 1
+        else:
+            rows.append(row)
+            print(shown)
+    good, bad = (sum(row["kind"] == kind for row in rows) for kind in ("ok", "BAD"))
+    sums = [row for row in rows if row["kind"] == "sum"]
+    right = len(sums) == 1 and rows[-1] is sums[0] and sums[0]["n"] == [good, bad]
     if strange:
-        print(f"{strange} rows of an unknown form, not shown")
-    return 0 if rows and not strange and re.fullmatch(TIME + r"=== [1-9]\d{0,2} good, 0 bad ===", rows[-1]) else 1
+        print(f"{strange} rows that are not the walk's own, not shown")
+    if not right:
+        print("the sum at the end is missing, double or wrong")
+    return 0 if right and not strange and good and not bad else 1
 
 
 if __name__ == "__main__":

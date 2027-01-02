@@ -12,6 +12,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from rows import write as row
+
 BOX, RUN = os.environ["WALK_BOX"], os.environ["GITHUB_RUN_ID"]
 KEY = Path(os.environ["WALK_KEY"])
 REPOSITORY = "https://github.com/avibe-bot/avibe.git"
@@ -19,11 +21,11 @@ RAW = "https://raw.githubusercontent.com/avibe-bot/avibe"
 
 
 class Stop(Exception):
-    """Its text is one of this walk's own sentences."""
+    """Ends the walk with one of its own sentences, kept apart from the numbers and from whom it is about."""
 
-
-def say(text: str) -> None:
-    print(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}", flush=True)
+    def __init__(self, sentence: str, *numbers: float, about: str = ""):
+        super().__init__()
+        self.sentence, self.numbers, self.about = sentence, numbers, about
 
 
 def box_head() -> str | None:
@@ -37,16 +39,16 @@ def laid(name: str, head: str) -> str:
 
 
 def word(expected: str, minutes: int) -> None:
-    say(f"waits for the word {expected}")
+    row("note", "waits for this word", about=expected)
     end = time.monotonic() + minutes * 60
     while time.monotonic() < end:
         try:
             if (head := box_head()) and laid("go.txt", head).split() == [RUN, expected] and time.monotonic() < end:
-                return say(f"the word {expected} is there")
+                return row("note", "the word is there", about=expected)
         except Exception:  # noqa: BLE001  # A commit without the file, or a line that broke.
             pass
         time.sleep(6)
-    raise Stop(f"the word {expected} did not come in {minutes} minutes")
+    raise Stop("the word did not come in {count} minutes", minutes, about=expected)
 
 
 def opened(name: str, head: str) -> str:
@@ -59,7 +61,7 @@ def opened(name: str, head: str) -> str:
 
 def account() -> str:
     """The address, sealed for this run alone like a code: a workflow can be read by its number for ever."""
-    say("waits for the sealed address")
+    row("note", "waits for the sealed address")
     end = time.monotonic() + 2400
     while time.monotonic() < end:
         try:
