@@ -132,6 +132,16 @@ describe('a read nobody answers', () => {
     expect(reads('/api/models')).toBe(2);
   });
 
+  it('counts what the gateway gave up on for everybody who waits for the same', async () => {
+    script = ['cut', page(504), page(504), json({ never: true })];
+    const first = follow(apiFetch('/api/models').then((answer) => answer.status));
+    await wait(0);
+    const second = follow(apiFetch('/api/models').then((answer) => answer.status));
+    await wait(5_000);
+    expect([first.value, second.value]).toEqual([504, 504]);
+    expect(reads('/api/models')).toBe(3);
+  });
+
   it('takes Cloudflare\'s own JSON for no answer, and Avibe that starts for one that follows', async () => {
     script = [json({ error_code: 1033, error_name: 'argo_tunnel_error' }, 530), json({ error: { code: 'database_migrating' }, code: 'database_migrating' }, 503), json({ ok: 1 })];
     const read = follow(apiFetch('/api/todos').then((answer) => answer.status));

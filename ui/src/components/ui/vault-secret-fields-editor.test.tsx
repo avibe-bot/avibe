@@ -755,6 +755,27 @@ it('catches up after an authoritative read lands while the commit is in flight',
   expect((screen.getByLabelText('Default field name') as HTMLInputElement).value).toBe('credential');
 });
 
+it('a save that was taken stays "saved" when the catch-up behind it gets no answer', async () => {
+  const read = deferred<{ ok: boolean; secrets: VaultSecret[] }>();
+  const write = deferred<{ ok: boolean; secret: VaultSecret }>();
+  const catchUp = deferred<{ ok: boolean; secrets: VaultSecret[] }>();
+  api.listVaultSecrets.mockReturnValueOnce(read.promise).mockReturnValueOnce(catchUp.promise);
+  api.updateVaultSecretFields.mockReturnValueOnce(write.promise);
+  renderEditor();
+  await act(async () => { eventHandlers?.onVaultsUpdated?.({ scope: 'secret', secret_name: 'LOGIN' }); });
+  change('Value for username', 'replacement');
+  let done: Promise<boolean> | null = null;
+  await act(async () => { done = commitRef.current!.commit(); });
+  await waitFor(() => expect(api.updateVaultSecretFields).toHaveBeenCalledOnce());
+  await act(async () => { read.resolve({ ok: true, secrets: [{ ...secret, updated_at: 'version-2' }] }); await read.promise; });
+  await act(async () => { write.resolve({ ok: true, secret: { ...secret, updated_at: 'version-2' } }); });
+  // The catch-up is still out, and the form is not held by it.
+  expect(await done).toBe(true);
+  expect(api.listVaultSecrets).toHaveBeenCalledTimes(2);
+  await act(async () => { catchUp.reject(new TypeError('Load failed')); await catchUp.promise.catch(() => undefined); });
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
 it('ignores an older refetch when a newer authoritative read finishes first', async () => {
   const older = deferred<{ ok: boolean; secrets: VaultSecret[] }>();
   const newer = deferred<{ ok: boolean; secrets: VaultSecret[] }>();

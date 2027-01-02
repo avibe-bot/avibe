@@ -285,9 +285,11 @@ describe('the Inbox local snapshot', () => {
     await settle();
     expect(waiting.current!.inboxSessions).toHaveLength(30);
     expect(waiting.current!.feedStatus).not.toBe('failed');
-    await act(async () => { await waiting.current!.loadMore('all'); });
+    // Pressed twice: the second press comes while the first page is on its way.
+    await act(async () => { await Promise.all([waiting.current!.loadMore('all'), waiting.current!.loadMore('all')]); });
     await settle();
     expect(waiting.current!.inboxSessions).toHaveLength(33);
+    expect(waiting.current!.loadingMore).toBe(false);
     await act(async () => { waits.answer!(live); });
     await settle();
     expect(waiting.current!.inboxSessions.map((s) => s.session_id)).toEqual(['ses_live_only']);

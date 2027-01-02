@@ -606,12 +606,20 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }
   }, [pendingReadOwns]);
 
-  /** The silent catch-up got no answer yet and waits for one: "Load more" does not wait with it. */
+  /** The feed's first read, or its silent catch-up, got no answer yet and waits for one. "Load more" does not wait with it. */
+  const feedUnansweredRef = useRef(false);
   const reconcileUnansweredRef = useRef(false);
+  const mayPageMeanwhile = useCallback(() => (
+    feedUnansweredRef.current || reconcileUnansweredRef.current || cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR
+  ), []);
   const flushFeedReadIntent = useCallback(() => {
     if (cursorReadsInFlightRef.current > 0) return;
     if (broadReadInFlightRef.current) {
-      if (reconcileUnansweredRef.current && loadMorePendingRef.current && isFeedActive()) {
+      if (!loadMorePendingRef.current) return;
+      if (!isFeedActive()) {
+        loadMorePendingRef.current = false;
+        if (loadMorePursuitRef.current) endLoadMore();
+      } else if (mayPageMeanwhile()) {
         loadMorePendingRef.current = false;
         loadMoreRunnerRef.current();
       }
@@ -661,7 +669,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       loadMorePendingRef.current = false;
       loadMoreRunnerRef.current();
     }
-  }, [endLoadMore, isFeedActive]);
+  }, [endLoadMore, isFeedActive, mayPageMeanwhile]);
 
   const queueRefreshIntent = useCallback(() => {
     refreshPendingRef.current = true;
@@ -969,8 +977,6 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }
   }, [applyNextCursor, mergeRowCategories]);
 
-  /** The feed's read got no answer yet and waits for one. */
-  const feedUnansweredRef = useRef(false);
   const refresh = useCallback(async function refresh() {
     if (broadReadInFlightRef.current || cursorReadsInFlightRef.current > 0) {
       queueRefreshIntent();
@@ -1012,6 +1018,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         // What the device has, while the read waits for its answer.
         onUnanswered: () => {
           feedUnansweredRef.current = true;
+          flushFeedReadIntent();
           void hydrateOfflineFromLocalStore(read, getLocalSnapshotPrincipal(), offlineFallbackEpochRef.current);
         },
       });
@@ -1066,8 +1073,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     const pursuit = loadMorePursuitRef.current;
     if (!pursuit) return;
     if (
-      // What the device has is paged while the first read still waits for its answer.
-      cursorRef.current !== OFFLINE_LOCAL_STORE_CURSOR && !reconcileUnansweredRef.current && (
+      // What the device has is paged while a read of the whole feed still waits for its answer.
+      !mayPageMeanwhile() && (
         broadReadInFlightRef.current ||
         refreshPendingRef.current ||
         reconcilePendingRef.current
@@ -1189,7 +1196,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         flushFeedReadIntent();
       }
     }
-  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mergeRowCategories, mergeTargetedSnapshots, queueLoadMoreIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mayPageMeanwhile, mergeRowCategories, mergeTargetedSnapshots, queueLoadMoreIntent]);
 
   const loadMore = useCallback(async (goal: InboxLoadMoreGoal = 'any') => {
     loadMorePursuitRef.current = { goal, pages: 0 };

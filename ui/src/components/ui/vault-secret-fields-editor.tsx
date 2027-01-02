@@ -336,16 +336,8 @@ export function VaultSecretFieldsEditor({
       applyTruth(next, renamed);
       setSaved(true);
       accepted = true;
-      if (needsCatchup) {
-        try {
-          const refreshed = await refetch(true);
-          if (refreshed.status === 'missing') {
-            setError(t('errors.secret_not_found'));
-          }
-        } catch (catchupError) {
-          surfaceRefetchError(catchupError);
-        }
-      }
+      // The save is done: this read holds nobody, and that it failed is not said beside "Saved".
+      if (needsCatchup) void refetch().then(handleRefetchResult).catch(() => undefined);
     } catch (err) {
       if (hasErrorCode(err, 'secret_conflict')) {
         try {
