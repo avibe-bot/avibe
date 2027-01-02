@@ -74,7 +74,8 @@ def _verify_secp256k1_outside_avibe(
 
 class VaultA6Controller:
     def __init__(self, vibe_python: str) -> None:
-        self.vibe_python = str(Path(vibe_python).resolve())
+        # Never .resolve() a virtualenv's bin/python symlink (it resolves back to base Python!).
+        self.vibe_python = os.path.abspath(vibe_python)
         self.vibe_bin = str(Path(self.vibe_python).parent / "vibe")
         self.work_dir = Path(tempfile.mkdtemp(prefix="avibe_vault_a6_"))
         self.avibe_home = self.work_dir / "avibe_home"
@@ -113,9 +114,10 @@ class VaultA6Controller:
         env = self._env()
         (self.avibe_home / "config").mkdir(parents=True, exist_ok=True)
         pre_cfg = f"""
-import importlib.metadata, json, os, sys, vibe
+import importlib.metadata, json, os, sys
 os.chdir('/tmp')
-sys.path = [p for p in sys.path if p not in ('', '.') and 'work/avibe/avibe' not in p]
+sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
+import vibe
 from config.v2_config import V2Config
 from vibe import api
 cfg = V2Config.default()
@@ -203,7 +205,7 @@ print(json.dumps({{
         code = f"""
 import json, os, sys
 os.chdir('/tmp')
-sys.path = [p for p in sys.path if p not in ('', '.') and 'work/avibe/avibe' not in p]
+sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
 from storage import vault_bitcoin as vb
 pub_hex = {public_key_hex!r}
 scripts = vb.ecdsa_key_scripts(pub_hex)

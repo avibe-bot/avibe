@@ -36,9 +36,9 @@ jobs:
           mv "$F" "$WHL"
           test "$(stat -c%s "$WHL")" = 26214376
           test "$(sha256sum "$WHL" | cut -d' ' -f1)" = d75441a43c3d846fd685e488aafe3c8cdb72c21aa66ed2c380b816d16600db69
-          uv venv --python 3.12 .venv-walk
-          uv pip install --python .venv-walk/bin/python "$WHL"
-          PY="$PWD/.venv-walk/bin/python"
+          uv venv --python 3.12 /tmp/venv-walk
+          uv pip install --python /tmp/venv-walk/bin/python "$WHL"
+          PY="/tmp/venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done
           echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
