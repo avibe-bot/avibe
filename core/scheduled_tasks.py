@@ -3502,10 +3502,23 @@ class ScheduledTaskService:
             title = conn.scalar(select(agent_sessions.c.title).where(agent_sessions.c.id == session_id))
         return ' '.join(str(title or '').split()) or session_id
 
-    def _notice_reason(self, run, notice) -> LocalFailure:
+    def _notice_reason(self, run, notice) -> LocalFailure | None:
         language = getattr(getattr(self.controller, 'config', None), 'language', 'en')
         kind = notice.get('error_kind')
-        return local_failure(str(run.get('error') or ''), language, kind=kind, backend='Vibey' if kind else 'Avibe')
+        reason = local_failure(str(run.get('error') or ''), language, kind=kind, backend='Vibey' if kind else 'Avibe')
+        # Before dispatch, the service itself failed. After that, an untyped
+        # diagnostic may be the provider's (quota, refusal, ...), not ours.
+        if kind or reason.kind == 'database_busy':
+            return reason
+        if run.get('delivery_id') or failure_notices.notice_turn_id(notice) or (run.get('metadata') or {}).get('turn_id'):
+            return None
+        return reason
+
+    async def _session_failure_headline(self, session_id):
+        if not session_id:
+            return self._t('harness.notice.sessionFailedFallback')
+        title = await self._store_step(self._failure_session_title, session_id)
+        return self._t('harness.notice.botSessionFailedFallback', session=title)
 
     async def _definition_failure_headline(self, run):
         definition_id = run.get('task_id') or run.get('definition_id')
@@ -3517,6 +3530,10 @@ class ScheduledTaskService:
         )
 
     async def _emit_independent_failure_notice(self, run, notice, evidence, source: str) -> bool:
+        if run.get('task_id') or run.get('definition_id'):
+            body = await self._definition_failure_headline(run)
+        else:
+            body = await self._session_failure_headline(source)
         # Retain a local failure record without asking the failed Session's model
         # to process a new message. The ordinary live notification already does
         # this for some Turns; the shared failure identity deduplicates that row.
@@ -3529,11 +3546,12 @@ class ScheduledTaskService:
                 context.platform_specific["suppress_delivery"] = True
                 same_session = source == run.get("session_id")
                 reason = self._notice_reason(run, notice)
+                detail = reason.detail if reason else None
                 await emit_replayed_backend_failure(
                     self.controller, context, str(run.get("agent_backend") or "harness"),
-                    reason.detail, failure_id=str(notice.get("failure_id") or run["id"]),
+                    detail or body, failure_id=str(notice.get("failure_id") or run["id"]),
                     turn_id=failure_notices.notice_turn_id(notice) if same_session else None,
-                    display_text=reason.detail, error_kind=reason.kind, local_error_detail=reason.detail,
+                    display_text=detail or body, error_kind=reason.kind if reason else None, local_error_detail=detail,
                 )
             except Exception:
                 logger.warning("Could not retain local failure notice for %s", source, exc_info=True)
@@ -3549,11 +3567,6 @@ class ScheduledTaskService:
             return True
         owner_notice = {**notice, "failure_id": prefix + str(notice.get("failure_id") or run["id"])}
         targets = []
-        if run.get('task_id') or run.get('definition_id'):
-            body = await self._definition_failure_headline(run)
-        else:
-            body = self._t('harness.notice.botSessionFailedFallback',
-                           session=await self._store_step(self._failure_session_title, source))
         if await self._store_step(self._main_can_receive_bot_failure, source):
             targets.append((ParsedSessionKey(platform="avibe", scope_type="project", scope_id=MAIN_BOT_SESSION_ID),
                             MAIN_BOT_SESSION_ID))
@@ -4043,8 +4056,7 @@ class ScheduledTaskService:
             return await self._emit_definition_failure(run, notice, evidence)
         # Only the Agent handoff below may quote the diagnostic or the command.
         if notice.get('letter_fallback'):
-            title = await self._store_step(self._failure_session_title, run.get('session_id') or run['id'])
-            body = self._t('harness.notice.botSessionFailedFallback', session=title)
+            body = await self._session_failure_headline(run.get('session_id'))
             target = ParsedSessionKey(platform='avibe', scope_type='project', scope_id=WORKSPACE_NOTICE_SESSION_ID)
             return await self._emit_notice_to_targets(run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)])
         body = ''
@@ -4116,7 +4128,10 @@ class ScheduledTaskService:
                 body = '\n'.join(filter(None, (body, refusal)))
             elif not body or (not notice.get('schedule_missed') and run.get('exit_code') in (None, 0)):
                 reason = self._notice_reason(run, notice)
-                body = '\n'.join(filter(None, (body, reason.detail)))
+                if reason:
+                    body = '\n'.join(filter(None, (body, reason.detail)))
+                elif not body:
+                    body = await self._session_failure_headline(run.get('session_id'))
         elif not body:
             body = self._t(failure_notices.notice_reason_i18n_key(notice.get('interrupt_reason')))
         last_rung: Optional[DeliveryEvidence] = None

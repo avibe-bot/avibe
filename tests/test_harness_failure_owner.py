@@ -67,11 +67,12 @@ def test_definition_failure_handoff_or_single_plain_notice(tmp_path, case):
 
 @pytest.mark.parametrize('kind', ['watch', 'scheduled', 'task_run', 'task_escalation',
                                   'agent_run', 'hook_send', 'callback', 'bot'])
-def test_failure_reason_in_the_owner_notice(tmp_path, kind):
+@pytest.mark.parametrize('language, provider', [('en', False), ('en', True), ('zh', True)])
+def test_failure_reason_in_the_owner_notice(tmp_path, kind, language, provider):
     """Neither the owner nor a retained local notice gets the diagnostic Agent reports need."""
     _migrated_state_db()
     sqlite, requests = _store(tmp_path)
-    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), language)
     definition = None
     if kind.startswith('watch'):
         definition = 'monitor'
@@ -80,20 +81,39 @@ def test_failure_reason_in_the_owner_notice(tmp_path, kind):
         definition = 'daily'
         _task(sqlite, definition, name='Digest')
     service.store.load()
-    if kind in {'agent_run', 'callback', 'bot'}:
-        target = 'ses_main' if kind == 'bot' else 'sesChat'
+    target = 'ses_main' if kind == 'bot' else 'sesChat'
+    if not definition:
         _workbench_session(target, project='proj-chat')
+    if kind in {'agent_run', 'callback', 'bot'}:
         run = requests.enqueue_agent_run(session_id=target, message='work',
                                          source_kind='callback' if kind == 'callback' else 'cli')
     else:
-        run = requests.enqueue_hook_send(session_id=None, session_key='', session_policy='existing',
+        run = requests.enqueue_hook_send(session_id=None if definition else target, session_key='', session_policy='existing',
                                          run_type=kind, definition_id=definition, prompt='work')
-    error = '(sqlite3.OperationalError) database is locked\n[SQL: BEGIN IMMEDIATE]'
-    requests.complete(requests.claim(run.id), ok=False, error=error, task_id=definition)
+    error = 'Individual quota reached. Please upgrade …' if provider else '(sqlite3.OperationalError) database is locked\n[SQL: BEGIN IMMEDIATE]'
+    claimed = requests.claim(run.id)
+    if provider:
+        requests.settle_without_result(run.id, error=error, metadata={'turn_id': 'provider-turn'})
+    else:
+        requests.complete(claimed, ok=False, error=error, task_id=definition)
     asyncio.run(service._drain_failure_notices())
     rows = _persisted_messages()
-    owner = 'sesChat' if kind == 'agent_run' else WORKSPACE_NOTICE_SESSION_ID
+    owner = 'sesChat' if kind in {'agent_run', 'hook_send'} else WORKSPACE_NOTICE_SESSION_ID
     [message] = [row for row in rows if row['session_id'] == owner]
+    assert requests.get_run(run.id)['error'] == error
+    if provider:
+        from vibe.i18n import t
+
+        if definition:
+            key = 'watchFailedFallback' if kind == 'watch' else 'taskFailedFallback'
+            headline = t(f'harness.notice.{key}', language, name='Digest')
+        else:
+            headline = t('harness.notice.botSessionFailedFallback', language, session=target)
+        for row in rows:
+            assert row['content_text'] == headline
+            metadata = json.loads(row['metadata_json'])
+            assert 'local_error_detail' not in metadata and 'error_kind' not in metadata
+        return
     reason = 'Avibe was too busy just now, so this stopped.'
     if definition:
         headline = ('Watch "Digest" failed, and no session handled it.' if kind.startswith('watch')
@@ -103,7 +123,6 @@ def test_failure_reason_in_the_owner_notice(tmp_path, kind):
         assert row['content_text'].splitlines()[-1] == reason and 'SQL' not in row['content_text']
         metadata = json.loads(row['metadata_json'])
         assert metadata['local_error_detail'] == reason and metadata['error_kind'] == 'database_busy'
-    assert requests.get_run(run.id)['error'] == error
 
 
 @pytest.mark.parametrize('kind', ['watch', 'scheduled', 'agent_run'])
@@ -361,7 +380,7 @@ def test_steered_callback_does_not_substitute_for_independent_origin_watch_notic
     assert sqlite.owed_failure_notice(steered.id)['ack_evidence'] == 'receipt'
     assert all(sent[0] == WORKSPACE_NOTICE_SESSION_ID for sent in controller.im_client.sent)
     rows = _persisted_messages()
-    assert any(m['session_id'] == 'sesWatchOwner' and 'service log' in m['content_text'] for m in rows)
+    assert any(m['session_id'] == 'sesWatchOwner' and 'watch' in m['content_text'] for m in rows)
     assert all('event processor disconnected' not in m['content_text'] for m in rows)
     [owner_notice] = [m for m in rows if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]
     with get_cached_sqlite_engine().connect() as conn:

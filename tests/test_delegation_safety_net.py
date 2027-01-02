@@ -548,7 +548,7 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
         with h.engine.connect() as conn:
             assert get_inbox_session(conn, WORKSPACE_NOTICE_SESSION_ID) is not None
         return
-    expected = 'service log' if case in {'task', 'watch', 'attempted', 'unknown'} else 'sample diagnostic'
+    expected = {'task': 'daily', 'watch': 'signal', 'attempted': 'Title sesB', 'unknown': 'Title sesB'}.get(case, 'sample diagnostic')
     assert any(row["session_id"] == target and expected in row["content_text"] for row in rows)
     if case in {"person", "unknown", "attempted"}:
         assert sent == [target]
@@ -665,7 +665,8 @@ async def test_prewrite_return_or_one_notice(harness, case, sender, _no_backgrou
         assert owed["state"] == "sent"
         [row] = [m for m in _persisted_messages() if m["author"] == "agent"]
         assert row["session_id"] == WORKSPACE_NOTICE_SESSION_ID and 'Title sesB' in row["content_text"]
-        assert 'service log' in row['content_text'] and 'backend unavailable' not in row['content_text']
+        assert ('service log' in row['content_text']) == (case == 'missing_turn')
+        assert 'backend unavailable' not in row['content_text']
     assert owed["dispatcher_owned_start_failure"] is True
 
 
