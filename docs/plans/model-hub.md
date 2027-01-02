@@ -1048,6 +1048,10 @@ waiting Sessions. A waiter whose walk admits no attempt of its own ends as
 settlement fencing reuse the existing attempt-start generation. Cancellation
 releases that owner only after transport cleanup; old generations and replaced
 endpoint/credential identities cannot clear or extend the new identity's state. A
+newer attempt outranks an older refusal by its answer, not by being sent: while
+it is only out, the older refusal begins the rest, or its chat would ask again at
+once and two chats whose refusals cross would never stop. Refusals heard while the
+Source rests are one step of the streak together with the one that began it. A
 valid recovery clears the streak and emits one `recover`; mere timer expiry emits
 none. Live reads expose optional `recovery: eligible | in_flight` on AgentChain
 hops. `in_flight` is not runnable; with no stronger blocker it is temporary

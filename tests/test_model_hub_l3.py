@@ -10518,7 +10518,8 @@ def test_shared_source_cooldown_emits_only_on_state_transition(
         )
         return first_persisted, repeated_persisted
 
-    assert asyncio.run(cool_twice()) == (True, True)
+    # Refused while it rests, and for no longer: there is nothing new to save.
+    assert asyncio.run(cool_twice()) == (True, False)
 
     events = service.list_events(limit=20)
     assert len(events) == 1

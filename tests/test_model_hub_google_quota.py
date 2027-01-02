@@ -294,8 +294,7 @@ async def test_every_source_used_up_ends_as_a_quota_cut_with_the_reset(tmp_path,
 @pytest.mark.parametrize("asked, calls_made", [
     (("vibey",), ["vibey"]),
     (("claude", "vibey"), ["claude", "vibey"]),
-    # Only the newest attempt settles a Source, so Vibey asks once more behind Claude Code's and proves it again.
-    (("vibey", "claude"), ["vibey", "claude", "vibey"]),
+    (("vibey", "claude"), ["vibey", "claude"]),
 ], ids=["later", "in_flight_older", "in_flight_newer"])
 async def test_a_claude_code_chat_neither_loses_nor_spoils_a_known_reset(tmp_path, monkeypatch, asked, calls_made):
     """The engine strips Google's details for Claude Code: its bare 429 must not undo what Vibey's answer proved."""
