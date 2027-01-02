@@ -455,8 +455,11 @@ class DirectIngress:
     async def handle_stream(self, stream: ByteStream, *, peer: str) -> None:
         """Serve one transport stream until either side ends it.
 
-        ``peer`` names the transport peer (for example its endpoint ID). It is
-        metadata for rate limiting and logs only, never an authorization input.
+        ``peer`` names the transport peer of this very stream: the endpoint ID the
+        transport authenticated. It lets nobody in by itself. A device's entry may
+        name the key its session counts on (``storage.device_guard.holds``), so one
+        relay socket must carry one stream, and its label must be gone before the
+        socket is.
         """
 
         peer = peer if _PEER_LABEL_RE.fullmatch(peer or "") else _UNKNOWN_PEER

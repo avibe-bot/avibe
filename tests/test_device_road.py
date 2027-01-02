@@ -91,6 +91,8 @@ def test_the_switch_off_asks_for_no_road(install, monkeypatch, his):  # noqa: F8
     ("known", None, None, True), ("known", None, ROAD, True),
     ("known", ROAD, ROAD, True), ("known", ROAD, None, False), ("known", ROAD, OTHER, False),
     ("waiting", None, None, False), ("waiting", ROAD, ROAD, False), ("seen", ROAD, ROAD, False), ("gone", None, ROAD, False),
+    # Only the very key: what is written otherwise than the ingress says it fits no request.
+    ("known", "", None, False), ("known", ROAD.upper(), ROAD, False), ("known", ROAD, ROAD.upper(), False),
 ])
 def test_one_entry_says_both_the_standing_and_the_road(install, monkeypatch, his, standing, own, road, counts):  # noqa: F811
     with get_cached_sqlite_engine().begin() as conn:
@@ -99,6 +101,18 @@ def test_one_entry_says_both_the_standing_and_the_road(install, monkeypatch, his
     with get_cached_sqlite_engine().connect() as conn:
         assert device_guard.holds(conn, sid, road) is counts
         assert device_guard.holds(conn, "another", road) is False
+
+
+@pytest.mark.parametrize("label, road", [
+    (ROAD, ROAD), (ROAD.upper(), None), ("unknown", None), ("", None), (None, None), (ROAD[:-1], None), (ROAD + "a", None),
+    ("192.0.2.5", None), (7, None),
+])
+def test_the_road_is_the_ingress_label_of_the_stream_and_only_a_key(label, road):
+    assert ui_server._road({"peer": label}) == road
+    socket = type("Socket", (), {"scope": {ui_server.DIRECT_INGRESS_SCOPE_KEY: {"peer": label}}})()
+    assert ui_server._websocket_road(socket) == road
+    assert ui_server._road(None) is None and ui_server._road({}) is None
+    assert ui_server._websocket_road(type("Socket", (), {"scope": {}})()) is None
 
 
 def test_two_entries_never_lend_each_other_what_one_lacks(install, monkeypatch, his):  # noqa: F811
@@ -163,6 +177,16 @@ def test_the_road_is_never_read_from_a_cookie_nor_written_into_one(install, monk
     finally:
         patch.__exit__(None, None, None)
     assert said.status_code == 200 and said.get_json()["authenticated"] is True and ROAD not in json.dumps(said.get_json())
+    keep()
+    for peer in (None, OTHER):
+        patch = by(monkeypatch, peer)
+        try:
+            said = his.get("/api/session", base_url=ORIGIN)
+            token = his.get("/api/cloud/token", base_url=ORIGIN)
+        finally:
+            patch.__exit__(None, None, None)
+        assert said.get_json()["authenticated"] is False and token.status_code == 401
+        assert not said.headers.getlist("Set-Cookie") and not token.headers.getlist("Set-Cookie")
 
 
 def test_a_transport_keys_admission_asks_its_session_for_that_key(install, monkeypatch, his):  # noqa: F811
