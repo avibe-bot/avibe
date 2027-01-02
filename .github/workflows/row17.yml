@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: 16ae7d5587b473b2077544cf78ce784d1661c291
+          ref: 53f0572fcf945726b0048b11b1a5a9276a4fbbfe
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -455,14 +455,15 @@ jobs:
   alone:
     needs: codex-wheel
     if: contains(github.event.head_commit.message, '[alone]')
-    name: One request is refused alone, ${{ matrix.version }}
+    name: One request is refused alone, ${{ matrix.version }}, ${{ matrix.minutes }} minutes
     runs-on: ubuntu-latest
     timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {version: head, minutes: 60}
+          - {version: head, minutes: 45}
+          - {version: head, minutes: 165}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
