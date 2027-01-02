@@ -810,7 +810,8 @@ published wheel, compares every byte, and accepts it only beside a newer release
 target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
 they may, so nobody moves to the older one by himself.
 
-Every published list has its withdrawal ready as a draft PR: the next sequence, the newest engine in `revoked`, the older
+Every published list has its withdrawal ready as a closed PR whose branch stays (reopening runs its checks anew, and its
+first line says how and who may): the next sequence, the newest engine in `revoked`, the older
 one left in `releases`. Make it anew whenever the list changes. To take the engine back it is merged as it is, without a
 new head; `issued_at` is only a record. An Avibe that is running reads the list every 4 to 6 minutes (3.3.0 and older: every
 12 to 18), lets answers finish for at most 5 minutes, and fetches the older engine if it did not bring it along.
