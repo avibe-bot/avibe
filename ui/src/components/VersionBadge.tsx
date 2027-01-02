@@ -617,9 +617,10 @@ export const VersionBadge: React.FC<{
           console.error('Failed to check desktop update state:', e);
         }
       }
-      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
+      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release, and a
+      // check that failed answers with what it could not read. The reread below would know of neither.
       const checked = fresh && !nativeActions && standaloneManager
-        ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
+        ? await api.requestUpdateControl('check').then((result) => result.snapshot)
         : undefined;
       if (checked) {
         checkedOfferRef.current = checked;

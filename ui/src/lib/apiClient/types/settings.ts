@@ -337,7 +337,8 @@ export type VersionInfo = UpdateSnapshot;
 /** `request_id` when a desktop app takes the request; `snapshot` when a standalone Runtime answers at once. */
 export type UpdateControlResult =
   | { ok: true; request_id?: string; snapshot?: VersionInfo }
-  | { ok: false; error: string };
+  // A standalone Runtime's own check that failed still says what it knows, with `error` in the snapshot.
+  | { ok: false; error: string; snapshot?: VersionInfo };
 
 export type ProgramUpdateResult =
   | { ok: true; restart?: unknown }

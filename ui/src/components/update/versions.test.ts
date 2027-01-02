@@ -172,6 +172,15 @@ describe('keepCheckedOffer', () => {
     expect(keepCheckedOffer(unprompted, checked).latest).toBe(latest);
   });
 
+  it.each([
+    ['a quiet read', read({}), 'unread'],
+    ['an offer', read({ latest: '3.2.9', has_update: true }), null],
+    ['another running version', read({ current: '3.2.9', latest: '3.2.9' }), null],
+    ['another channel', read({ prereleases: false }), null],
+  ])('a check that failed stays said over %s: %s', (_case, unprompted, error) => {
+    expect(keepCheckedOffer(unprompted, read({ error: 'unread' })).error).toBe(error);
+  });
+
   it('keeps nothing once the running version changes', () => {
     expect(keepCheckedOffer(read({ current: '3.2.8rc1', latest: '3.2.8rc1' }), checked).has_update).toBe(false);
   });

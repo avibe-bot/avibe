@@ -1549,6 +1549,28 @@ describe('a silent release on a standalone Runtime', () => {
     await act(async () => finish({ ok: true, message: 'Upgrade successful', output: null, restarting: false }));
   });
 
+  it('never calls it the latest version when the check could not read the list, until a check can', async () => {
+    const quiet = { current: '3.2.8rc1', latest: '3.2.7', has_update: false, error: null, prereleases: true };
+    api.getVersion.mockResolvedValue(quiet);
+    await openBrowserPopup('v3.2.8rc1');
+    const checkButton = await screen.findByRole('button', { name: i18n.t('update.action.check') });
+
+    api.requestUpdateControl.mockResolvedValueOnce({
+      ok: false, error: 'update_check_failed', snapshot: { ...quiet, error: 'the list of previews could not be read' },
+    });
+    fireEvent.click(checkButton);
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    // A later unprompted read knows nothing of the list, and does not turn that into "up to date".
+    await act(async () => {});
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true });
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: true, snapshot: quiet });
+    fireEvent.click(screen.getAllByRole('button', { name: i18n.t('update.action.check') })[0]);
+    await vi.waitFor(() => expect(screen.queryByText(i18n.t('update.status.checkFailed'))).toBeNull());
+  });
+
   it('lets a newer announced release or another running version replace the kept offer', async () => {
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.7', has_update: false });
     await openBrowserPopup('v3.2.7');

@@ -101,13 +101,16 @@ export function compareVersions(a: string, b: string): number | null {
 
 /** A standalone Runtime's unprompted version reads leave silent releases out (docs/release.md); the user's own
  *  check finds them. That check's offer stands over later reads while the Runtime runs the same version on the
- *  same channel, unless a read offers a newer release; the next check replaces it. */
+ *  same channel, unless a read offers a newer release; the next check replaces it. So does a check that failed:
+ *  those reads say nothing about a list they could not read, and the panel would call that the latest version. */
 export function keepCheckedOffer<T extends UpdateSnapshot>(read: T, checked: UpdateSnapshot | null): T {
-  if (!checked?.has_update || !checked.latest || read.managed_by
+  if (!checked || read.managed_by
     || normalizeVersion(read.current) !== normalizeVersion(checked.current)
     || (read.prereleases ?? null) !== (checked.prereleases ?? null)) {
     return read;
   }
+  if (checked.error && !read.has_update) return { ...read, error: read.error ?? checked.error };
+  if (!checked.has_update || !checked.latest) return read;
   if (read.has_update && read.latest && !((compareVersions(checked.latest, read.latest) ?? 0) > 0)) return read;
   return { ...read, latest: checked.latest, has_update: true };
 }
