@@ -1406,14 +1406,14 @@ def test_candidate_slot_write_failure_does_not_strand_a_child_or_lane(live, monk
 
 def test_interrupted_pid_publication_never_stops_the_promoted_child(live, monkeypatch):
     advance(live, 'token')
-    write = Path.write_text
+    write = remote.write_atomic
 
     def fail(path, *args, **kw):
         if path == remote._pid_path():
             raise OSError('interrupted')
         return write(path, *args, **kw)
     with monkeypatch.context() as patch:
-        patch.setattr(Path, 'write_text', fail)
+        patch.setattr(remote, 'write_atomic', fail)
         with pytest.raises(OSError):
             advance(live)
     assert remote._state_connector('draining')['pid'] == live.pid
@@ -1482,7 +1482,7 @@ def test_full_disk_at_both_pid_writes_leaves_stale_primary_pid(live, monkeypatch
 
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(Path, 'write_text', refuse(Path.write_text))
+            patch.setattr(remote, 'write_atomic', refuse(remote.write_atomic))
             patch.setattr(renew, 'write_atomic', refuse(renew.write_atomic))
             with pytest.raises(OSError):
                 advance(live)
