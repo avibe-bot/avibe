@@ -906,12 +906,13 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       steps.window2 = { maxDuringSend, spikesDuringSend: spikesDuringSend.slice(0, 5), uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
       // The card stays until the request is answered, and the bubble is drawn when it leaves: measured on 3.3.1rc8 and
       // master alike (run 53277897039). So twice is right only while it is out, and never two bubbles.
+      // From 3.3.1rc10 on (#7779) the card goes in the frame the bubble comes: never together.
       const { frames, posts } = steps.frames as { frames: { t: number; now: string }[]; posts: { to: number }[] };
       const answered = Math.max(...posts.map((post) => post.to));
       const twiceUntil = frames.map((frame, k) => (frame.now === '1+1' ? frames[k + 1]?.t ?? Infinity : 0)).reduce((a, b) => Math.max(a, b), 0);
       expect(posts.length, 'Send from the card is one request').toBe(1);
       expect(frames.map((frame) => frame.now).filter((now) => /^[2-9]/.test(now)), '[NEGCTRL_C_7294_SINGLE_DURING_SEND] never two bubbles').toEqual([]);
-      expect(twiceUntil, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] bubble and card together only until the answer (${answered} ms): ${JSON.stringify(frames)}`).toBeLessThanOrEqual(answered + 250);
+      expect(twiceUntil, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] bubble and card together only until the answer (${answered} ms): ${JSON.stringify(frames)}`).toBeLessThanOrEqual(/rc[1-9]$/.test(ready.seed.version) ? answered + 250 : 0);
       expect(uiUserBubbles, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Final UI transcript must show EXACTLY 1 user bubble').toBe(1);
       expect(dbFinal.count, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Server SQLite must hold EXACTLY 1 author=user row').toBe(1);
 
