@@ -2325,7 +2325,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: avibe-bot/avault
-          ref: 971fe730105f79c6afb32ef1ccd78d17f0a718e9
+          ref: 51b347dc38e17bc3820b4d0e72929daa10a6c2a8
           path: .source-peer
           persist-credentials: false
       - name: Exercise the installed Windows service with a pinned offline pair
