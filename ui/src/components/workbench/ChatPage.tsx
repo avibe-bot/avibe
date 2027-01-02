@@ -1845,6 +1845,7 @@ export const ChatPage: React.FC = () => {
     undecidedRows: undecidedSendRows,
     pendingIds: pendingRowIds,
     sendingIds: sendingRowIds,
+    sendingSpoken,
     add: addPendingSend,
     answer: answerPendingSend,
     settle: settlePendingSend,
@@ -7018,6 +7019,7 @@ export const ChatPage: React.FC = () => {
           readVoiceContext={readVoiceContext}
           readHeldRevisions={readHeldRevisions}
           onSend={handleComposerSend}
+          drawsSent={sendingSpoken}
           busy={shownWorking}
           sessionId={isPendingCreate ? undefined : (sessionId ?? undefined)}
           stageMedia={isPendingCreate}
