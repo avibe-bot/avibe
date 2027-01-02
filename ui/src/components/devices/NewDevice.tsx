@@ -102,6 +102,8 @@ export function GuardRow({ guard, desktopFirst = false, passkey, onChange, onDis
             <p><KeptTail text={t('devices.guard.justOn', { count: guard.justOn.known })} /></p>
             {/* Asked once, in the answer to the press that turned it on; 「知道了」 leaves it, and the row keeps the way. */}
             {asked && <p data-guard-passkey-ask=""><KeptTail text={t('devices.guard.passkey.ask')} /></p>}
+            {/* Why one more passkey: a statement of its own, read before the press. */}
+            {asked && <p data-guard-passkey-why=""><KeptTail text={t('devices.guard.passkey.why')} /></p>}
             {asked?.failed && <p role="alert" className="text-gold-ink">{t('devices.guard.failed')}</p>}
           </div>
           <div className="flex shrink-0 items-center gap-2 self-start">

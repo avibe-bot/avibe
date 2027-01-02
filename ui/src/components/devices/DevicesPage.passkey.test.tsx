@@ -255,10 +255,3 @@ it('says in every state of the row why there is one more, at a tap', async () =>
     await waitFor(() => expect(screen.queryByText(/^这一把专门用来确认新设备/)).toBeNull());
   }
 });
-
-it('asks after the switch in the same words as it explains beside the row', () => {
-  for (const language of ['zh', 'en']) {
-    const say = i18n.getFixedT(language);
-    expect(say('devices.guard.passkey.ask').endsWith(say('devices.guard.passkey.why'))).toBe(true);
-  }
-});
