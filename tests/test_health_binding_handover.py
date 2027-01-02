@@ -41,6 +41,10 @@ def home(phones, install, monkeypatch, tmp_path):
         assert w.upload(phone.token, body)['accepted_seq'] == 1
     before = days(store)
     assert len(before) == 1 and '987654321' in str(before)
+    member = add('member', 'beta').enroll()
+    member.upload(member.setup(['steps'])[2], 1, ['steps'])
+    before = days(store)
+    assert len(before) == 2
     parent = paths.get_state_dir().resolve()
     assert parent.is_relative_to(tmp_path.resolve()) and store.path.is_relative_to(parent / 'mobile')
     result = SimpleNamespace(store=store, parent=parent, before=before, subject='other', source='live', calls=[])
@@ -175,10 +179,10 @@ def test_mixed_pool_is_kept_and_logged_once(home, second, caplog):
     with home.store.transaction() as db:
         db.execute("INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,metrics,"
                    "created_at,last_seen,revoked_at) SELECT 'second','second',instance_id,owner,?,name,app_version,"
-                   "metrics,created_at,last_seen,last_seen FROM devices", (second,))
-        db.execute("INSERT INTO health_days SELECT 'second',metric,day,item,received_at FROM health_days")
+                   "metrics,created_at,last_seen,last_seen FROM devices LIMIT 1", (second,))
+        db.execute("INSERT INTO health_days SELECT 'second',metric,day,item,received_at FROM health_days LIMIT 1")
     home.before = days(home.store)
-    assert len(home.before) == 2
+    assert len(home.before) == 3
     rebind(home)
     with caplog.at_level('INFO', logger='storage.device_health_handover'):
         tick()

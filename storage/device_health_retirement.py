@@ -59,16 +59,13 @@ def record_end(reg, match, now, classified):
     # The link has no owner or proposal seal. Only its matching published slot
     # can supply them. Read descriptors as bytes: one bad descriptor never
     # vetoes a credential end or authorizes guessed private cleanup.
-    prefix = sources.SLOT_PREFIX
-    rows = reg.exec_driver_sql('SELECT key, CAST(value_json AS BLOB) FROM state_meta WHERE key>=? AND key<?',
-                               (prefix, prefix + '\uffff'))
-    for key, raw in rows:
+    for key, raw in sources.publications(reg):
         try:
             slot = json.loads(raw)
             if slot['kind'] != 'grant':
                 continue
             g = sources.published_grant(slot)
-            if g.device not in candidates or key != sources._slot_key(links.Owner(g.binding, g.instance, g.owner, g.pairing)):
+            if g.device not in candidates or key not in (sources.grant_key(g), sources._slot_key(sources.grant_owner(g))):
                 continue
             exact = (match & (c.instance_id == g.instance) & (c.binding == g.binding) & (c.pairing_epoch == g.pairing)
                      & (c.subject == g.account) & (c.device_id == g.device) & (c.epoch == g.epoch)
@@ -178,8 +175,8 @@ def pending(reg):
     return reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == sources.ERASE_ROOT))
 
 
-def pending_withdrawal(reg):
-    return reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == sources.WITHDRAW_ROOT))
+def pending_withdrawal(reg, key=sources.WITHDRAW_ROOT):
+    return reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
 
 
 def begin_erase(reg, *, caller, session=None, source=None):
@@ -204,17 +201,20 @@ def begin_erase(reg, *, caller, session=None, source=None):
     reg.execute(links.digests.update().where(links.digests.c.state == 'adoptable').values(state='adoption_spent'))
     reg.execute(state_meta.delete().where(state_meta.c.key == sources.WITHDRAW_ROOT))  # full erase subsumes withdrawal
     reg.execute(state_meta.delete().where(_cleanup_scope()))
-    for prefix in ('device.health.source.v1:', 'device.health.legacy-interval.v1:', 'device.health.displaced.v1:'):
+    for prefix in (*sources.SLOT_PREFIXES, sources.CLEAR_PERSON, sources.WITHDRAW_PERSON,
+                   'device.health.legacy-interval.v1:', 'device.health.displaced.v1:'):
         reg.execute(state_meta.delete().where(state_meta.c.key.startswith(prefix)))
     return pending(reg)
 
 
-def _cancel_health(db, now, *, instance=None, session=None):
+def _cancel_health(db, now, *, instance=None, session=None, account=None):
     # End the queue's own typed rows. Its mixed disposition trigger and
     # collector, not this eraser, own retention and callback disposition.
     epochs = db.execute('SELECT * FROM channel_epochs'+(' WHERE instance=?' if instance is not None else ''),
                         (instance,) if instance is not None else ())
     for target in epochs:
+        if account is not None and target['subject'] != account:
+            continue
         sql = ("SELECT * FROM channel_requests WHERE epoch=? AND ended IS NULL AND state IN (?,?) "
                "AND operation IN ('health.connect','health.refresh')")
         for raw in db.execute(sql,(target['epoch'],*queue.PENDING)).fetchall():
@@ -363,12 +363,15 @@ def _unindexed_target(reg, scope, owner, source=None):
     return (mid, digest), logical
 
 
-def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None, source=None, open_source=None):
+def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None, source=None, open_source=None,
+             account=None):
     """Already-authorized withdrawal. Resolve the exact target before fencing any offer."""
-    if pending(reg) is not None or pending_withdrawal(reg) is not None:
+    account = account or (owner.subject if owner else None)
+    key = sources.person_key(sources.WITHDRAW_PERSON, owner, account)
+    if pending(reg) is not None or pending_withdrawal(reg, key) is not None:
         raise MobileError('instance_eligibility_unavailable',503)
     now = time.time()
-    src = sources.current(reg, owner, now) if owner else sources.Source('initial')
+    src = sources.current(reg, owner, now, account) if owner else sources.Source('initial')
     source_device = src.grant.device if src.grant else src.legacy['device'] if src.legacy else None
     mid = src.prior_mobile if src.grant or src.legacy else None
     identity = _queue_id(reg)
@@ -385,7 +388,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
         else:
             source = paired(reg, open_source)
     unindexed = None
-    if src.stamp == 'initial':
+    if src.stamp == 'initial' and key == sources.WITHDRAW_ROOT:
         unindexed, source_device = _unindexed_target(reg, scope, owner, source)
         mid = unindexed[0] if unindexed else None
     if (device is not None and device != source_device) or (mobile is not None and mobile != mid):
@@ -395,10 +398,12 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     c = links.links.c
     instance,binding,pairing = scope
     pool = (c.instance_id == instance) & (c.binding == binding) & (c.pairing_epoch == pairing)
-    reg.execute(links.links.update().where(pool, c.revoked_at.is_(None)).values(grant_id=None,grant_revision=c.grant_revision+1))
-    code = links.codes.c
-    reg.execute(links.codes.update().where(code.instance_id == instance, code.binding == binding,
-                code.pairing_epoch == pairing, code.kind == 'consent').values(digest=None))
+    if account:
+        reg.execute(links.links.update().where(pool, c.subject == account, c.revoked_at.is_(None))
+                    .values(grant_id=None,grant_revision=c.grant_revision+1))
+        code = links.codes.c
+        reg.execute(links.codes.update().where(code.instance_id == instance, code.binding == binding,
+                    code.subject == account, code.pairing_epoch == pairing, code.kind == 'consent').values(digest=None))
     if identity is not None or mid is not None:
         # No later Health work may enter this root until this exact decision is
         # settled. Schedule still uses the same queue independently.
@@ -409,15 +414,16 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
                       session=session, caller=caller)
         if cut is not None:
             intent['cut'] = cut
-        sources._set_meta(reg, sources.WITHDRAW_ROOT, intent, now)
+        intent['account'] = account
+        sources._set_meta(reg, key, intent, now)
     return {'disconnected': mid is not None}
 
 
-def finish_withdrawal(expected, *, source=None, open_source=None):
+def finish_withdrawal(expected, *, source=None, open_source=None, key=sources.WITHDRAW_ROOT):
     if expected is None or not device_channel_release.SHIPS_V1:
         return
     with writer() as reg:
-        if pending_withdrawal(reg) != expected:
+        if pending_withdrawal(reg, key) != expected:
             return
         if open_source is not None:
             source = paired(reg, open_source)
@@ -426,6 +432,11 @@ def finish_withdrawal(expected, *, source=None, open_source=None):
             instance, binding, pairing = intent['scope']
             mid, owner, identity = intent['mobile'], intent['owner'], intent['queue']
             grant = sources.data.Grant(**intent['grant']) if intent['grant'] is not None else None
+            account = intent.get('account')
+            if key != sources.person_key(sources.WITHDRAW_PERSON, links.Owner(binding, instance, owner, pairing), account):
+                raise ValueError
+            if account and grant and account != grant.account:
+                raise ValueError
             if (not links.usable_epoch(intent['nonce']) or not all(isinstance(k, str) and k for k in (instance,binding,pairing))
                     or (grant and (grant.instance,grant.binding,grant.pairing,grant.mobile,grant.owner) !=
                         (instance,binding,pairing,mid,owner)) or (mid and not grant and not sources.valid_digest(intent['digest']))
@@ -441,14 +452,17 @@ def finish_withdrawal(expected, *, source=None, open_source=None):
         with store.transaction() as db:
             if identity is not None:
                 queue.require_incarnation(db, identity)
-                _cancel_health(db, time.time(), instance=instance, session=intent['session'])
+                if source is not None and grant and grant.account != grant.owner:
+                    from storage.device_health_partition import split
+                    split(reg, db, identity)
+                _cancel_health(db, time.time(), instance=instance, session=intent['session'], account=account)
             if grant and not db.execute('SELECT 1 FROM channel_health_proposals WHERE id=? AND identity=?',
                                         (grant.id,grant.identity)).fetchone():
                 raise MobileError('private_storage_unavailable',503)
             if mid:
                 if source is not None:
                     live = db.execute('SELECT credential_hash FROM devices WHERE id=? AND instance_id=? '
-                                      'AND revoked_at IS NULL',(mid,instance)).fetchone()
+                                      'AND revoked_at IS NULL',(mid,sources.data.private_key(grant) if grant else instance)).fetchone()
                     exact = live and (grant or live[0] == intent['digest'])
                 else:
                     row = db.execute('SELECT owner_subject,credential_hash FROM devices WHERE id=? AND instance_id=? '
@@ -456,4 +470,4 @@ def finish_withdrawal(expected, *, source=None, open_source=None):
                     exact = row and ((grant and row[0] == owner) or (not grant and row[1] == intent['digest']))
                 if exact:
                     store.revoke_locked(db,device_id=mid,caller=intent['caller'],session_id=intent['session'])
-        reg.execute(state_meta.delete().where(state_meta.c.key == sources.WITHDRAW_ROOT, state_meta.c.value_json == expected))
+        reg.execute(state_meta.delete().where(state_meta.c.key == key, state_meta.c.value_json == expected))

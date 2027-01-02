@@ -434,7 +434,7 @@ def test_complete_registered_api_management_inventory():
     assert trial in endpoints
     assert http_authorization_policy(*trial).minimum_role == "member"
     assert ("POST", "/api/devices/health/clear") in endpoints
-    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "owner"
+    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
     assert ("POST", "/api/devices/storage/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
@@ -565,6 +565,8 @@ def test_complete_registered_api_management_inventory():
         "GET /api/devices/waiting": "viewer",
         "POST /api/devices/waiting/example": "viewer",
         "POST /api/devices/storage/clear": "editor",
+        "POST /api/devices/health/clear": "viewer",
+        "POST /api/devices/example/health/revoke": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",

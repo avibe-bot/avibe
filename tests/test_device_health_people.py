@@ -1,0 +1,162 @@
+"""Production enrollment and upload boundaries on one temporary paired home."""
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+
+import pytest
+
+from core.handlers import devices
+from core.mobile_health_contract import MobileError
+from tests.test_device_health_cleanup import install  # noqa: F401
+from tests.test_device_health_consent import phones  # noqa: F401
+from tests.test_device_health_service import _asks, connect, invocation
+from tests.test_mobile_health import upload_payload
+
+
+def send_count(phone, grant, count, seq=2):
+    with phone.writer() as w:
+        day = datetime.fromtimestamp(w.now, timezone.utc).date().isoformat()
+        body = dict(upload_payload(seq=seq, day=day, names=['steps']), stream='recent', grant_id=grant)
+        body['items'][0]['value']['count'] = count
+        assert w.upload(phone.token, body)['accepted_seq'] == seq
+
+
+def count(ctx, **options):
+    return devices.health_read(ctx, ['steps'], **options)['metrics']['steps']['items'][0]['value']['count']
+
+
+def test_two_people_keep_independent_grants_and_read_only_the_selected_days(phones, monkeypatch):
+    store, add = phones
+    owner, member = add('owner', 'one').enroll(), add('member', 'two').enroll()
+    mine = connect(owner, invocation(), ['steps'])
+    claim, _, theirs = member.setup(['steps'])
+    assert 'replaces_device_name' not in claim['args']
+    member.upload(theirs, 1, ['steps'])
+    send_count(owner, mine, 111)
+    send_count(member, theirs, 222)
+    people = devices.health_people(invocation())['people']
+    assert len(people) == 2
+    other, = [p for p in people if not p['self']]
+    assert set(other) == {'id', 'name', 'self', 'phone', 'last_contact_at'}
+    assert count(invocation()) == 111 and count(_asks(member)) == 222
+    assert count(invocation(), person=other['id']) == 222
+    from storage import sender_identity, mobile_read_proof
+    from vibe import runtime
+    from tests.test_mobile_health_read_proof import offline
+    with monkeypatch.context() as patch:
+        patch.setattr(sender_identity, 'resolve_sender_labels', lambda reg, subjects, **kw: dict.fromkeys(subjects, 'Sam'))
+        with pytest.raises(MobileError, match='health_person_ambiguous') as ambiguous:
+            devices.health_read(invocation(), ['steps'], person='sam')
+        assert {p['id'] for p in ambiguous.value.details['candidates']} == {p['id'] for p in people}
+    runtime.acquire_service_instance_lock()
+    try:
+        assert mobile_read_proof.refresh_service_proof(store) and mobile_read_proof._slot()['health']
+        with monkeypatch.context() as patch:
+            calls = offline(patch)
+            assert count(invocation()) == 111 and not calls
+            with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+                count(_asks(member))
+            assert calls
+    finally:
+        runtime.release_service_instance_lock()
+    assert devices.health_status(_asks(member))['device']['id'] == member.device
+    assert devices.health_status(invocation(), person=other['id'])['device']['id'] == member.device
+    assert devices.health_read(_asks(member), ['steps'])['person']['id'] == other['id']
+    assert devices.health_read(invocation(), ['steps'])['person']['id'] != other['id']
+    with pytest.raises(MobileError, match='health_refresh_self_only') as refused:
+        devices.create_request(invocation(), 'health.refresh', {'metrics': ['steps'], 'person': other['id']})
+    assert refused.value.details['person'] == other
+    viewer = replace(_asks(member), authority=replace(member.ctx, instance_role='viewer'))
+    for fn in (devices.health_people, devices.health_status, lambda ctx: devices.health_read(ctx, ['steps'])):
+        with pytest.raises(MobileError, match='health_read_forbidden'):
+            fn(viewer)
+
+
+def test_upgrade_preserves_published_member_and_does_not_reinstate_an_ended_owner(phones):
+    from storage import device_health_source as sources, device_health_partition as partition
+    from storage.device_health_retirement import writer
+    from storage.device_cutover import open_paired_source
+
+    store, add = phones
+    owner, member = add('owner', 'old').enroll(), add('member', 'current').enroll()
+    previous = owner.setup(['steps'])[2]
+    send_count(owner, previous, 111)
+    devices.disconnect_health(invocation())
+    grant = member.setup(['steps'])[2]
+    send_count(member, grant, 222)
+    # Undo only the two new namespace choices. Real receipts, links, grants,
+    # replay proofs and days remain those of the two actual enrollments.
+    with writer() as reg, store.transaction() as db:
+        raw, = db.execute('SELECT identity FROM channel_health_proposals WHERE id=?', (grant,)).fetchone()
+        g = sources.published_grant(dict(grant=json.loads(raw), replay=None))
+        old = sources._slot_key(sources.grant_owner(g))
+        db.execute('UPDATE devices SET instance_id=? WHERE id=?', (g.instance, g.mobile))
+        reg.exec_driver_sql('DELETE FROM state_meta WHERE key IN (?,?)', (old, partition.PARTITION))
+        reg.exec_driver_sql('UPDATE state_meta SET key=? WHERE key=?', (old, sources.grant_key(g)))
+    assert devices.health_status(_asks(member))['device']['id'] == member.device
+    partition.recover(open_paired_source)
+    assert count(_asks(member)) == 222
+    assert not devices.health_status(invocation())['connected']
+    with pytest.raises(MobileError, match='grant_retired'):
+        owner.upload(previous, 3, ['steps'])
+    send_count(member, grant, 333, seq=3)
+    connect(owner, invocation(), ['steps'])
+    assert count(invocation()) == 111 and count(_asks(member)) == 333
+
+
+def retained(store, account):
+    with store.transaction(read_only=True) as db:
+        grants = [tuple(r) for r in db.execute('SELECT * FROM channel_health_proposals ORDER BY id')
+                  if json.loads(r['identity'])['account'] == account]
+        ids = [json.loads(row[1])['mobile'] for row in grants]
+        rows = []
+        for table in ('devices', 'health_days', 'health_history', 'metric_sync', 'accesses'):
+            for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid'):
+                if row['id' if table == 'devices' else 'device_id'] in ids:
+                    rows.append(tuple(row))
+        requests = db.execute("SELECT * FROM channel_requests WHERE subject=? AND operation LIKE 'health.%' ORDER BY id",
+                              (account,)).fetchall()
+        return grants + rows + list(map(tuple, requests))
+
+
+@pytest.mark.parametrize('clear_owner', [True, False])
+def test_replacement_and_interrupted_clear_leave_the_other_person_unchanged(phones, monkeypatch, clear_owner):
+    from storage import device_health_personal as personal
+    from core.handlers.device_schedule_recovery import recover_paired
+
+    store, add = phones
+    mine, other = ('owner', 'member') if clear_owner else ('member', 'owner')
+    neighbor = add(other, 'untouched').enroll()
+    send_count(neighbor, neighbor.setup(['steps'])[2], 123)
+    before = retained(store, other)
+    assert before
+    first = add(mine, 'first').enroll()
+    grant = first.setup(['steps'])[2]
+    send_count(first, grant, 234)
+    second = add(mine, 'second').enroll()
+    claim, _, replacement = second.setup(['steps'])
+    assert 'replaces_device_name' in claim['args']
+    send_count(second, replacement, 345)
+    with pytest.raises(MobileError, match='grant_retired'):
+        first.upload(grant, 3, ['steps'])
+    ctx = invocation() if clear_owner else _asks(second)
+    assert count(ctx) == 345
+    if not clear_owner:
+        ctx = _asks(second, 'viewer')
+    assert devices.disconnect_health(ctx)['disconnected']
+    assert retained(store, mine) and retained(store, other) == before
+    order = []
+    with monkeypatch.context() as patch:
+        def crash(expected, **kwargs):
+            order.append(expected)
+            raise OSError('simulated loss after registry commit')
+        patch.setattr(personal, 'finish', crash)
+        with pytest.raises(MobileError, match='private_storage_unavailable'):
+            devices.erase_health(ctx)
+    assert retained(store, mine) and retained(store, other) == before
+    recover_paired(None)
+    assert not retained(store, mine) and retained(store, other) == before
+    send_count(second, second.setup(['steps'])[2], 456)
+    personal.finish(order[0], open_source=ctx.open_source)
+    assert count(invocation() if clear_owner else _asks(second)) == 456
+    assert retained(store, other) == before

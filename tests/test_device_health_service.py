@@ -998,6 +998,11 @@ def test_disposition_belongs_to_the_queue_collector(phones,action):
         callback = queue.lookup(w.private,p.epoch,independent)['callback_run']
     (devices.erase_health if action == 'erase' else devices.disconnect_health)(ctx)
     with store.transaction() as private:
+        if action == 'erase':
+            assert queue.find_request(private,no_callback) is None
+            assert queue.find_request(private,independent) is None
+            assert queue.lookup(private,p.epoch,schedule_id)['state'] == regular['state']
+            return
         disposed = queue.lookup(private,p.epoch,no_callback)
         owed = queue.lookup(private,p.epoch,independent)
         assert (disposed['state'],disposed['reason'],disposed['continuation']) == ('canceled','withdrawn','none')
@@ -1066,8 +1071,8 @@ def _asks(person, role='member'):
 
 
 @pytest.mark.parametrize('role', ['member', 'viewer', 'owner'])
-def test_only_the_owner_connects_stops_and_clears_health(phones, role):
-    """One Avibe holds one person's Health: nobody else ends the owner's connection, joins his days or clears them."""
+def test_only_the_owner_connects_and_nobody_else_stops_or_clears_his_health(phones, role):
+    """A person's self-service commands never mean the owner's phone."""
     store, add = phones
     his = add('owner','his-phone').enroll()
     grant = connect(his,invocation(),['steps'])
@@ -1080,13 +1085,13 @@ def test_only_the_owner_connects_stops_and_clears_health(phones, role):
             ('health_connect_owner_only', lambda: devices.create_request(asked,'health.connect',{})),
             ('health_connect_owner_only', lambda: devices.issue_health_approval(
                 asked.authority, other.viewer, {'id':open_before['id'],'metrics':['steps'],'display_id':open_before['display_id']},
-                open_source=asked.open_source)),
-            ('health_stop_owner_only', lambda: devices.disconnect_health(asked)),
-            ('health_stop_owner_only', lambda: devices.disconnect_health(asked,device=his.device)),
-            ('health_clear_owner_only', lambda: devices.erase_health(asked))]:
+                open_source=asked.open_source))]:
         with pytest.raises(MobileError) as refused:
             command()
         assert (refused.value.code,refused.value.status,refused.value.details) == (refused_code,403,None)
+    assert not devices.disconnect_health(asked, device=his.device)['disconnected']
+    assert not devices.disconnect_health(asked)['disconnected']
+    assert devices.erase_health(asked)['purged']
     assert values(store) == before and before
     assert his.upload(grant,2,['steps'])['accepted_seq'] == 2  # still the connected phone
     signed_owner = schedule.Invocation(None, his.ctx, open_source=asked.open_source)
@@ -1102,8 +1107,8 @@ def test_whose_phone_is_connected_may_stop_his_own(phones):
     his.upload(grant,1,['steps'])
     before = values(store)
     from dataclasses import replace
-    with pytest.raises(MobileError,match='health_stop_owner_only'):
-        devices.disconnect_health(_asks(replace(third, ctx=replace(third.ctx, subject='somebody-else'))))
+    bystander = _asks(replace(third, ctx=replace(third.ctx, subject='somebody-else')))
+    assert not devices.disconnect_health(bystander)['disconnected']
     assert devices.disconnect_health(_asks(his)) == {'disconnected':True}
     with pytest.raises(MobileError):
         his.upload(grant,2,['steps'])
