@@ -10800,7 +10800,7 @@
       "title": "New devices need my confirmation",
       "lead": "A device we haven’t seen gets in only after you tap “It’s me”.",
       "desktopFirst": "Avibe desktop apps on other computers have to be updated before they can open this one again.",
-      "justOn_one": "The {{count}} device below counts as confirmed. If you don’t know it, open it and sign it out.",
+      "justOn_one": "The device below counts as confirmed. If you don’t know it, open it and sign it out.",
       "justOn_other": "The {{count}} devices below count as confirmed. If you don’t know one, open it and sign it out.",
       "justOnDismiss": "OK",
       "failed": "That did not work. Try again.",
