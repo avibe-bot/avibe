@@ -7558,8 +7558,12 @@ def _vault_error_response(exc):
     if isinstance(exc, api.VaultApiError):
         message = str(exc)
         if exc.message_key:
-            message = t(exc.message_key, settings_service.load_config_or_default().language)
+            message = t(exc.message_key, settings_service.load_config_or_default().language, **exc.message_args)
+            if exc.code == "not_to_file" and (name := exc.message_args.get("entry_name")):
+                message = f"{name}: {message}"
         payload = {"ok": False, "code": exc.code, "message": message}
+        if exc.retry_after_secs is not None:
+            payload["retry_after_secs"] = exc.retry_after_secs
         if exc.minimum_version is not None:
             payload["minimum_version"] = exc.minimum_version
         return jsonify(payload), exc.status
@@ -7584,17 +7588,100 @@ def vault_secrets_get():
     from vibe import api
 
     try:
-        return jsonify(
-            api.get_vault_secrets(
-                tag=request.args.get("tag") or None,
-                tags=request.args.getlist("tag"),
-                query=request.args.get("q") or None,
-                kind=request.args.get("kind") or None,
-                protection=request.args.get("protection") or None,
-            )
+        context, binding = _vault_owner_session_binding()
+        result = api.get_vault_secrets(
+            user_context=context,
+            tag=request.args.get("tag") or None,
+            tags=request.args.getlist("tag"),
+            query=request.args.get("q") or None,
+            kind=request.args.get("kind") or None,
+            protection=request.args.get("protection") or None,
         )
+        result["capabilities"]["onepassword_manage"] = bool(binding)
+        return jsonify(result)
     except ValueError as exc:
         return _vault_error_response(exc)
+
+
+async def _vault_source_request(starlette_request: FastAPIRequest, operation: str, source_id: str | None = None):
+    from storage import vault_service as vs
+    from vibe import api, vault_sources
+
+    async def handler():
+        context, binding = _vault_owner_session_binding()
+        if operation in {"challenge", "connect", "disconnect"} and not binding:
+            return _vault_owner_only_response()
+        if context is None or not context.has_role("member"):
+            return _vault_owner_only_response()
+        data = request.json if operation != "disconnect" else {}
+
+        def perform():
+            engine = api._vault_engine()
+            if not isinstance(data, dict):
+                raise vs.SourceError("failed")
+            if operation == "challenge":
+                return vault_sources.challenge(engine, data, user_context=context, binding=binding)
+            if operation == "connect":
+                return vault_sources.connect(engine, data, user_context=context, binding=binding)
+            if operation == "disconnect":
+                return vault_sources.disconnect(engine, source_id, user_context=context)
+            if operation == "sync" and type(data.get("force", False)) is bool:
+                return vault_sources.sync(engine, reason="manual" if data.get("force") else "page", user_context=context)
+            if operation == "item" and isinstance(data.get("name"), str):
+                name = data["name"]
+                with engine.connect() as conn:
+                    row = vs.require_secret_access(conn, name, user_context=context)
+                    if not vault_sources.store.is_source(row):
+                        raise vs.SourceError("wrong_kind")
+                vault_sources.prepare(engine, [name], user_context=context, opening=True)
+                with engine.connect() as conn:
+                    current = vs.require_secret_access(conn, name, user_context=context)
+                    if current["id"] != row["id"]:
+                        raise vs.SourceError("not_found")
+                    return {"ok": True, "secret": vs.get_secret_meta(conn, name, user_context=context)}
+            raise vs.SourceError("failed")
+
+        try:
+            response = jsonify(await asyncio.to_thread(perform))
+            status = 200
+        except vs.VaultSecretAccessError:
+            return _vault_owner_only_response()
+        except api.AvaultAuthorizationRequiredError as exc:
+            return _vault_no_store_error(api._vault_api_error_from_avault(exc, prefix="avault"))
+        except Exception as exc:
+            # Do not echo input, raw agent diagnostics, SQL parameters or foreign titles.
+            code = "not_found" if isinstance(exc, vs.SecretNotFoundError) else "failed"
+            error = exc if isinstance(exc, vs.SourceError) else vs.SourceError(code)
+            return _vault_no_store_error(api._vault_field_service_error(error))
+        response.headers["Cache-Control"] = "no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/sources/challenge", include_in_schema=False)
+async def vault_source_challenge(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "challenge")
+
+
+@app.post("/api/vault/sources/connect", include_in_schema=False)
+async def vault_source_connect(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "connect")
+
+
+@app.delete("/api/vault/sources/{source_id}", include_in_schema=False)
+async def vault_source_disconnect(starlette_request: FastAPIRequest, source_id: str):
+    return await _vault_source_request(starlette_request, "disconnect", source_id)
+
+
+@app.post("/api/vault/sources/sync", include_in_schema=False)
+async def vault_source_sync(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "sync")
+
+
+@app.post("/api/vault/sources/item", include_in_schema=False)
+async def vault_source_item(starlette_request: FastAPIRequest):
+    return await _vault_source_request(starlette_request, "item")
 
 
 @app.get("/api/vault/secrets/{name}/hd-reconciliation", include_in_schema=False)

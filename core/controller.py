@@ -3461,6 +3461,11 @@ class Controller:
                     logger.info("Reaped %d superseded resident avault agent(s) at startup", reaped)
             except Exception:
                 logger.warning("Superseded avault agent startup reap deferred", exc_info=False)
+            try:
+                from vibe import vault_sources
+                vault_sources.recover(api._vault_engine())
+            except Exception:
+                logger.warning("Vault source startup recovery deferred")
             self._avault_orphans_reaped = True
         now = time.monotonic()
         if now >= getattr(self, "_next_credential_check", 0):

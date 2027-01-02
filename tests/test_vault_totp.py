@@ -729,8 +729,9 @@ def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys)
 
     # When local helper lacks TOTP support, both capabilities are False and CLI refuses in one sentence.
     monkeypatch.setattr(api, "avault_supports_totp", lambda: False)
+    monkeypatch.setattr(api, "avault_supports_onepassword", lambda: False)
     res_off = api.get_vault_secrets()
-    assert res_off["capabilities"] == {"totp_standard": False, "totp_protected": False}
+    assert res_off["capabilities"] == {"totp_standard": False, "totp_protected": False, "onepassword": False}
 
     parser = cli.build_parser()
     args = parser.parse_args(["vault", "totp", "GITHUB_LOGIN"])
@@ -742,7 +743,7 @@ def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys)
 
     monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
     res_both = api.get_vault_secrets()
-    assert res_both["capabilities"] == {"totp_standard": True, "totp_protected": True}
+    assert res_both["capabilities"] == {"totp_standard": True, "totp_protected": True, "onepassword": False}
 
     legacy = json.loads((Path(__file__).parent / "fixtures/vault-sandbox-legacy-pins.json").read_text())
     unknown = vault_sandbox_release.load_packaged_pin()
