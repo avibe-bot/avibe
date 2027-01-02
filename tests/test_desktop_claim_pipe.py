@@ -130,7 +130,10 @@ def test_pipe_can_only_accept_the_frozen_ticket_target_after_root_ack(claim_peer
 def test_an_agent_opens_nothing_here_and_may_still_look(claim_peer, monkeypatch):
     monkeypatch.setattr("vibe.local_caller.an_agent_runs_this", lambda: True)
     with _parent() as p:
-        p.send(**_OPEN)
+        challenge = p.open()
+        assert gate.acknowledge(_ORIGIN, challenge)
+        p.send(op="begin", challenge=challenge)
+        assert p.receive() == {"v": 1, "event": "result", "outcome": "error", "code": "agent_opened_this"}
         assert p.receive() is None
     assert not claim_peer.calls
     with _parent() as p:

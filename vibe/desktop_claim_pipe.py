@@ -32,6 +32,7 @@ _START_SECONDS = 45
 _SESSION_SECONDS = 30 * 60
 _ERRORS = frozenset(
     {
+        "agent_opened_this",
         "already_bound",
         "binding_unavailable",
         "claim_in_progress",
@@ -217,7 +218,6 @@ def _conversation(in_fd, out_fd):
             or hello["op"] != "open"
             or not text(hello["subject"], 200)
             or hello["locale"] not in ("en", "zh")
-            or local_caller.an_agent_runs_this()  # Only the app speaks here, for the person in front of it. To look is open.
         ):
             raise _Closed()
         permit = HelperPermit.register(hello["origin"])
@@ -238,6 +238,8 @@ def _conversation(in_fd, out_fd):
             # on a clean root; a caller cannot supply the ID or the binding digest.
             deadline = time.monotonic() + _START_SECONDS
             return _observe(out_fd, home.path, home.identity, command, deadline)
+        if local_caller.an_agent_runs_this():  # Only the app speaks here, for the person in front of it. To look is open.
+            raise ClaimError("agent_opened_this")
         flow = DesktopClaim(
             home=home,
             signed_in_subject=hello["subject"],
