@@ -561,7 +561,7 @@ test.describe('3.3.1rc12 Vault A6 Walk', () => {
     await setupDlg.getByRole('button', { name: /Protected|保护档/i }).first().click();
 
     const unlockedBanner = setupDlg.getByText(/Protected vault unlocked|受保护保险库已解锁/i).first();
-    const ackCheckbox = setupDlg.getByRole('checkbox', { name: /if I lose this passkey|丢失此通行密钥|无法恢复/i }).first();
+    const ackCheckbox = setupDlg.getByRole('checkbox', { name: /cannot be recovered|无法恢复|if I lose this passkey/i }).first();
     const addPasskeyBtn = setupDlg.getByRole('button', { name: /^(Add a passkey|添加通行密钥|添加 passkey)$/i }).first();
 
     await expect
