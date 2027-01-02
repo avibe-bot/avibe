@@ -1,4 +1,4 @@
-name: "UI walk 3.3.1rc11, case a with the bar fully drawn"
+name: "UI walk, case q: the old pages and the new"
 on:
   push:
     branches: [scratch/rc3109-ui-walk]
@@ -17,10 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: Part2-Cr-Desktop, kind: part2, browser: chromium, device: desktop, only: 'a', hold_engine: '0' }
-          - { label: Part2-Cr-Phone, kind: part2, browser: chromium, device: phone, only: 'a', hold_engine: '0' }
-          - { label: Part2-WK-Desktop, kind: part2, browser: webkit, device: desktop, only: 'a', hold_engine: '0' }
-          - { label: Part2-WK-Phone, kind: part2, browser: webkit, device: phone, only: 'a', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop-old, pages: old, kind: part2, browser: chromium, device: desktop, only: 'q', hold_engine: '0' }
+          - { label: Part2-Cr-Desktop-new, pages: new, kind: part2, browser: chromium, device: desktop, only: 'q', hold_engine: '0' }
+          - { label: Part2-WK-Phone-old, pages: old, kind: part2, browser: webkit, device: phone, only: 'q', hold_engine: '0' }
+          - { label: Part2-WK-Phone-new, pages: new, kind: part2, browser: webkit, device: phone, only: 'q', hold_engine: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -40,6 +40,18 @@ jobs:
           uv venv --python 3.12 .venv-walk; uv pip install --python .venv-walk/bin/python "$WHL"; PY="$PWD/.venv-walk/bin/python"
           (cd /tmp && "$PY" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           for k in AVIBE_RC9_PYTHON AVIBE_CHILD_PYTHON AVIBE_SMOKE_PYTHON; do echo "$k=$PY" >> "$GITHUB_ENV"; done; echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.pages == 'new'
+        with:
+          ref: 36f2fa9fcfaa1395f8223818b23715f75a1a8e75
+          path: new-pages
+      - name: The pages of the change over the wheel's
+        if: matrix.pages == 'new'
+        run: |
+          set -euo pipefail
+          cd new-pages/ui && npm ci --no-audit --no-fund && npm run build
+          D="$(cd /tmp && "$AVIBE_RC9_PYTHON" -c 'import vibe,os;print(os.path.dirname(vibe.__file__))')/ui/dist"
+          test -f "$D/index.html"; rm -rf "$D"; cp -R dist "$D"
       - name: Playwright
         working-directory: ui
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps ${{ matrix.browser }}

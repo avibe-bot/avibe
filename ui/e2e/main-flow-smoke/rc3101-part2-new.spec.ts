@@ -29,6 +29,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -1604,6 +1605,159 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await writeCaseReport(outDir, 'p', { case: 'p', ok, seen });
       proxy.close();
       await ctx.close().catch(() => {});
+    }
+  });
+
+  // ==========================================================================
+  // CASE q (#7871): a read nobody answers is asked again quietly; only an answer that says no is red; a write goes once
+  // ==========================================================================
+  test('q: reads cut on their way are never red, and the list is fresh when the line is back', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('q'), 'P2_ONLY excludes q');
+    test.setTimeout(240_000);
+    const home = new URL(ready.base_url);
+    const t0 = Date.now();
+    const log: { t: number; method: string; path: string; what: 'ok' | 'cut' | 'refused' | 'away' }[] = [];
+    let down = false;
+    let cutNext: string | null = null; // one request of this path loses its line in the middle
+    let refuse: string | null = null;
+    const near = new Set<net.Socket>();
+    const proxy = http.createServer((req, res) => {
+      const path = new URL(req.url ?? '/', ready.base_url).pathname;
+      const note = (what: 'ok' | 'cut' | 'refused') => log.push({ t: Date.now() - t0, method: req.method ?? '', path, what });
+      if (cutNext && path.endsWith(cutNext)) { cutNext = null; note('cut'); req.socket.destroy(); return; }
+      if (refuse === path) { note('refused'); res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"walk_refusal"}'); return; }
+      note('ok');
+      const far = http.request({ host: home.hostname, port: home.port, method: req.method, path: req.url, headers: req.headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res);
+      });
+      far.on('error', () => req.socket.destroy());
+      res.on('close', () => far.destroy());
+      req.pipe(far);
+    });
+    proxy.on('upgrade', (req, socket, head) => {
+      const far = net.connect(Number(home.port), home.hostname, () => {
+        far.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(req.headers).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join('\r\n')}\r\n\r\n`);
+        if (head.length) far.write(head);
+        far.pipe(socket).pipe(far);
+      });
+      for (const one of [far, socket]) { one.on('error', () => {}); one.on('close', () => { far.destroy(); socket.destroy(); }); }
+    });
+    proxy.on('connection', (socket) => {
+      if (down) { log.push({ t: Date.now() - t0, method: '', path: '', what: 'away' }); socket.destroy(); return; }
+      near.add(socket); socket.on('error', () => {}); socket.on('close', () => near.delete(socket));
+    });
+    await new Promise<void>((done) => { proxy.listen(0, '127.0.0.1', done); });
+    const base = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
+    const line = (up: boolean) => { down = !up; if (!up) for (const socket of near) socket.destroy(); };
+
+    const ctx = await makeContext(browser, device, { theme: 'light', engine });
+    // Every moment of the page, not only those a check looks at.
+    await ctx.addInitScript(() => {
+      const red = /读不到|没读到|加载失败|无法加载|暂时连不上|Load failed|Failed to fetch/;
+      const seen: { t: number; at: string; line: string }[] = []; (window as unknown as { redSeen: typeof seen }).redSeen = seen;
+      setInterval(() => {
+        const line = (document.body?.innerText ?? '').split('\n').find((each) => red.test(each));
+        if (line && seen.at(-1)?.line !== line) seen.push({ t: Date.now(), at: location.pathname, line });
+      }, 40);
+    });
+    const page = await ctx.newPage();
+    const direct = await makeContext(browser, 'desktop', { theme: 'light', engine });
+    const other = await direct.newPage();
+    const red = () => page.evaluate(() => (window as unknown as { redSeen: { at: string; line: string }[] }).redSeen);
+    const go = (to: string) => page.evaluate((path) => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); }, to);
+    const rows = page.locator('[data-todo-tab] [data-todo]:not([data-flip-ghost] *)');
+    /** At the other window, on a line that stands: the answer is put on the list, or struck. */
+    const mark = async (says: '待办' | '划掉') => {
+      await other.locator(`main [data-message-id="${ready.seed.ordinary_answered_msg_id}"] [data-message-bubble]`).first().click();
+      const button = other.locator('[data-message-bar] [data-bar-todo]').first();
+      await expect(button).toHaveText(says, { timeout: 8_000 });
+      const kept = other.waitForResponse((r) => r.request().method() === 'PUT' && r.url().endsWith('/todo'));
+      await button.click();
+      expect((await kept).status()).toBe(200);
+    };
+    const facts: Record<string, unknown> = {};
+    let ok = false;
+    try {
+      await other.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(other.getByText('P2_SEED_ANSWER').first()).toBeVisible({ timeout: 20_000 });
+      await mark('待办');
+      await page.goto(`${base}/inbox`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.getByRole('tab', { name: /待办/ }).first().click();
+      await expect(rows).toHaveCount(1, { timeout: 15_000 });
+      await page.waitForTimeout(1_500);
+
+      // 1. One read cut, the line back after 0.6 s, as Product saw it on his Mac.
+      cutNext = '/api/todos';
+      const before = log.length;
+      line(false); await page.waitForTimeout(600); line(true);
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.waitForTimeout(6_000);
+      await shot(page, outDir, 'q1-after-one-cut-read');
+      facts.oneCut = log.slice(before).filter((each) => each.path === '/api/todos');
+      expect((facts.oneCut as typeof log).some((each) => each.what === 'cut'), '[Q_RIG] a read of the list was cut').toBe(true);
+      expect(await red(), '[Q_7871_ONE_CUT] nothing red after one cut read').toEqual([]);
+      expect((facts.oneCut as typeof log).at(-1)?.what, '[Q_7871_ASKED_AGAIN]').toBe('ok');
+      await expect(rows).toHaveCount(1);
+
+      // 2. Ten seconds without a line; meanwhile the row is struck elsewhere.
+      line(false);
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.waitForTimeout(1_000);
+      await mark('划掉');
+      await page.waitForTimeout(9_000);
+      await shot(page, outDir, 'q2-ten-seconds-away');
+      await expect(rows, '[Q_7871_STAYS] the list stays as it was').toHaveCount(1);
+      expect(await red(), '[Q_7871_TEN_SECONDS]').toEqual([]);
+      const back = Date.now(); line(true);
+      await expect(rows, '[Q_7871_FRESH]').toHaveCount(0, { timeout: 15_000 });
+      facts.freshAfterMs = Date.now() - back;
+
+      // 3. Pages never opened before, without a line: loading, nothing red, nothing said to be empty.
+      line(false);
+      for (const [name, to] of [['contacts', '/contacts'], ['settings', '/settings/messages'], ['devices', '/settings/remote-access'], ['projects', '/projects']]) {
+        await go(to); await page.waitForTimeout(5_000); await shot(page, outDir, `q3-${name}-away`);
+      }
+      facts.redWhileWalking = await red();
+      expect(facts.redWhileWalking, '[Q_7871_COLD_PAGES]').toEqual([]);
+      const away = log.filter((each) => each.what === 'away').length;
+      facts.connectionsWhileAway = away;
+      line(true);
+      await go('/settings/messages'); await page.waitForTimeout(4_000);
+      await shot(page, outDir, 'q3-settings-back');
+      expect(await red(), '[Q_7871_COLD_PAGES] after the return').toEqual([]);
+
+      // 4. An answer that says no is red, with 重试, and is not asked again by itself.
+      await go('/inbox');
+      await page.getByRole('tab', { name: /待办/ }).first().click();
+      await page.waitForTimeout(1_500);
+      refuse = '/api/todos';
+      const told = log.length;
+      await mark('待办');
+      await expect(page.locator('[data-todo-tab], main').getByText('读不到待办。').first(), '[Q_7871_REFUSAL] a real no is said').toBeVisible({ timeout: 10_000 });
+      await shot(page, outDir, 'q4-a-real-no');
+      await page.waitForTimeout(5_000);
+      facts.refusals = log.slice(told).filter((each) => each.what === 'refused').length;
+      refuse = null;
+      await page.getByRole('button', { name: '重试' }).first().click();
+      await expect(rows, '[Q_7871_RETRY]').toHaveCount(1, { timeout: 10_000 });
+      await expect(page.getByText('读不到待办。')).toHaveCount(0);
+
+      // 5. A write cut on its way goes out once.
+      const writes = log.length;
+      cutNext = '/todo';
+      await rows.first().hover();
+      await rows.first().locator('[data-todo-cross]').first().click();
+      await page.waitForTimeout(8_000);
+      facts.writes = log.slice(writes).filter((each) => each.method !== 'GET' && each.path.endsWith('/todo'));
+      await shot(page, outDir, 'q5-a-write-cut');
+      expect((facts.writes as typeof log).filter((each) => each.what === 'cut').length, '[Q_RIG] the write was cut').toBe(1);
+      expect((facts.writes as typeof log).length, '[Q_7871_WRITE_ONCE]').toBe(1);
+      ok = true;
+    } finally {
+      await writeCaseReport(outDir, 'q', { case: 'q', ok, facts, red: await red().catch(() => null) });
+      console.log(`CASE q ${engine} ${device} ok=${ok} ${JSON.stringify(facts)}`);
+      proxy.close(); for (const socket of near) socket.destroy();
+      await ctx.close().catch(() => {}); await direct.close().catch(() => {});
     }
   });
 });
