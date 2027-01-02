@@ -872,11 +872,13 @@ export function ConnectionPage() {
   }, [addressHostname, statusPublicUrl]);
 
   // ── 「解除绑定」 ──
-  // A running unbinding is followed until it settles.
-  const unbindRunning = unbindPressed || unbindReport?.state === 'unbinding';
   // An unbinding this page started has ended at avibe.bot and here: on to the Devices page, which
   // says so and offers 「开启远程访问」 (binding as a new computer continues from there too).
   const unbound = unbindReport?.state === 'unbound';
+  // A running unbinding is followed until it settles. One this page started is running for the eye
+  // until the Devices page is there: the router keeps this page on the screen meanwhile, and what
+  // was read of the binding during the unbinding no longer holds.
+  const unbindRunning = unbindPressed || unbindReport?.state === 'unbinding' || (unbound && followed > 0);
   useEffect(() => {
     if (!unbound || !followingUnbind.current) return;
     followingUnbind.current = false;
@@ -890,6 +892,8 @@ export function ConnectionPage() {
       state: { ...(location.state as Record<string, unknown> | null), [NAME_WITH_ORIGINAL_ACCOUNT]: originalAccount },
     });
   }, [followed, location.state, navigate, unbound]);
+  // One it did not start (the page was loaded meanwhile) ends here: what the binding is now, at once.
+  useEffect(() => { if (unbound && followed === 0) void readRebind(); }, [followed, readRebind, unbound]);
   useEffect(() => {
     if (!unbindRunning) return undefined;
     const timer = window.setInterval(() => { void readDevices(); void readStatus(); void readAddress(); }, FOLLOW_UNBIND_MS);

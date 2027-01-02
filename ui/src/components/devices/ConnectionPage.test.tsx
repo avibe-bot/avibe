@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Suspense, lazy } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -1011,6 +1012,55 @@ describe('ConnectionPage · binding again', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
     await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/settings/remote-access'));
     vi.useRealTimers();
+  });
+
+  it('until the Devices page is there, still says that the unbinding goes on, not that it did not finish', async () => {
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'resetting' });
+    vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+    const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    vi.spyOn(devicesApi, 'unbindCommit').mockImplementation(async () => {
+      devices.mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbinding' } });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // A page that takes its time: the router keeps this one on the screen for so long.
+    const OnItsWay = lazy(() => new Promise<never>(() => undefined));
+    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+          <Suspense fallback={<div>fallback</div>}>
+            <Routes>
+              <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+              <Route path="/settings/remote-access" element={<OnItsWay />} />
+            </Routes>
+          </Suspense>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '解除绑定' }));
+    expect(await screen.findByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
+
+    devices.mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbound', host } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    vi.useRealTimers();
+    expect(screen.getByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
+    expect(screen.queryByText(said(i18n.t('devices.rebind.resetting')))).toBeNull();
+    expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
+  });
+
+  it('loaded during an unbinding, reads the binding anew when that has ended', async () => {
+    const rebind = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'resetting' });
+    const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbinding' } });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mount();
+    expect(await screen.findByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
+    rebind.mockResolvedValue(undefined);
+    devices.mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbound', host } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    vi.useRealTimers();
+    expect(screen.queryByText(said(i18n.t('devices.rebind.resetting')))).toBeNull();
+    expect(screen.getByTestId('where').textContent).toBe('/settings/remote-access/connection');
   });
 
   it('says a preview that did not go through, and lets 「解除绑定」 be pressed again', async () => {
