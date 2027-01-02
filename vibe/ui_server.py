@@ -17591,6 +17591,10 @@ async def sessions_messages_create(session_id: str):
                 )
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
+                if quota_wake:
+                    from storage import quota_continuations
+
+                    quota_continuations.try_now(conn, row)
             else:
                 from storage import empty_topic
 

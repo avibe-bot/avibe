@@ -355,6 +355,27 @@ def report_manifest(token, data, *, open_source=None):
     return result
 
 
+def request_self_health_connect(context, viewer, *, open_source=None):
+    _enabled()
+    require_health_instance()
+    from core.handlers import device_schedule
+    from core.mobile_health_authority import require_health_authority
+    require_health_authority(context)
+    if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
+        raise MobileError('instance_not_eligible', 403)
+    with _preflight_read() as db:
+        device_id = registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))['device_id']
+
+    def check_issuer(reg, now):
+        if registry.issuer(reg, viewer[0], viewer[1], viewer[3], now)['device_id'] != device_id:
+            raise MobileError('instance_not_eligible', 403)
+
+    ctx = device_schedule.Invocation(session_id=None, authority=context, open_source=open_source)
+    return device_schedule.create_request(
+        ctx, 'health.connect', {}, device=device_id, wait=0, reuse_open=True, check_device=check_issuer,
+    )
+
+
 def issue_health_approval(context, viewer, data, *, open_source=None):
     _enabled()
     require_health_instance()

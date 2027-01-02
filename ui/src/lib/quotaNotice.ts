@@ -17,6 +17,8 @@ type QuotaNoticePayload = {
   source: string;
   waiting: boolean;
   resetAt: string | null;
+  /** Not its quota: the provider could not be reached. */
+  away: boolean;
 };
 
 function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | null {
@@ -24,8 +26,8 @@ function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | nu
   const content = message.content;
   if (!content || typeof content !== 'object') return null;
   const raw = content as {
-    quota_notice?: { source?: unknown; waiting?: unknown; reset_at?: unknown };
-    quota_continuation?: { state?: unknown; source?: unknown; reset_at?: unknown };
+    quota_notice?: { source?: unknown; waiting?: unknown; reset_at?: unknown; away?: unknown };
+    quota_continuation?: { state?: unknown; source?: unknown; reset_at?: unknown; away?: unknown };
   };
   const notice = raw.quota_notice;
   if (notice && typeof notice === 'object' && typeof notice.source === 'string' && notice.source) {
@@ -33,6 +35,7 @@ function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | nu
       source: notice.source,
       waiting: notice.waiting === true,
       resetAt: typeof notice.reset_at === 'string' ? notice.reset_at : null,
+      away: notice.away === true,
     };
   }
   const continuation = raw.quota_continuation;
@@ -47,9 +50,18 @@ function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | nu
       source: continuation.source,
       waiting: true,
       resetAt: typeof continuation.reset_at === 'string' ? continuation.reset_at : null,
+      away: continuation.away === true,
     };
   }
   return null;
+}
+
+/** The cut of a chat that waits for a provider that is away. He may try at any time, so its notice keeps Retry. */
+export function providerAwayCut(message: QuotaNoticeCandidate): string | null {
+  const wait = canCarryQuotaNotice(message)
+    ? (message.content as { quota_continuation?: Record<string, unknown> } | null)?.quota_continuation
+    : undefined;
+  return wait?.state === 'pending' && wait.away === true && typeof wait.cut_turn_id === 'string' ? wait.cut_turn_id : null;
 }
 
 function parseFutureLocalReset(resetAt: string | null): Date | null {
@@ -86,6 +98,9 @@ export function formatQuotaNoticeBody(
 }
 
 function quotaLine(payload: QuotaNoticePayload, t: TFunction, language: string, timed: boolean): string {
+  if (payload.away) {
+    return t(payload.waiting ? 'chat.quotaNotice.awayWaiting' : 'chat.quotaNotice.away', { source: payload.source });
+  }
   const reset = timed ? parseFutureLocalReset(payload.resetAt) : null;
   if (!reset) {
     return t(payload.waiting ? 'chat.quotaNotice.waiting' : 'chat.quotaNotice.plain', {
