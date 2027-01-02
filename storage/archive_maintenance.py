@@ -15,7 +15,7 @@ import time
 from storage import archive_backup, archive_startup, backups, payload_blobs, session_archive as archive
 from storage.archive_restore import (ArchiveMaintenanceError, _family, _file, _fingerprint, check_space,
                                      offline_pair, private_stage, registry_writer, rehearsal_registry, require_v1)
-from storage.archive_rows import KINDS, dependencies
+from storage.archive_rows import KINDS, Rows, dependencies
 
 
 def _slots(db, kind, rowids, relocated, strict):
@@ -34,6 +34,21 @@ def _slots(db, kind, rowids, relocated, strict):
     if high + len(rowids) >= 2**63:
         raise ArchiveMaintenanceError('rowid_occupied')
     return list(range(high + 1, high + 1 + len(rowids)))
+
+
+def _resolve_keys(db, kind, rows, rowids):
+    # Only a colliding frame needs staging. Keep its original positions even
+    # when some primary keys are already hot. Reuse ordinary replay's receipt
+    # policy and compare against exactly the cells it authorized us to change.
+    staged = Rows(db)
+    staged.add(kind, rows)
+    table = staged.table(kind)
+    same = ' AND '.join(f'h."{key}"=c."{key}"' for key in staged.keys[kind])
+    db.execute(f'DELETE FROM {table} AS c WHERE EXISTS (SELECT 1 FROM main.{kind} h WHERE {same})')
+    staged._release_duplicate_keys(kind)
+    remaining = db.execute(f'SELECT rowid,* FROM {table} ORDER BY rowid').fetchall()
+    db.execute(f'DROP TABLE {table}')
+    return [rowids[r[0] - 1] for r in remaining], [r[1:] for r in remaining]
 
 
 def _insert(db, kind, rows, rowids, *, strict):
@@ -56,11 +71,24 @@ def _insert(db, kind, rows, rowids, *, strict):
             payload_blobs._decode_blob(hot[key], hot['codec'], hot['raw_bytes'], hot['data'])
             return
     else:
-        db.executemany(f'INSERT INTO main.{kind}(rowid,{names}) VALUES(?,{params})',
-                       ((rid, *cells) for rid, cells in zip(rowids, values)))
+        sql = f'INSERT INTO main.{kind}(rowid,{names}) VALUES(?,{params})'
+        db.execute('SAVEPOINT replay_frame')
+        try:
+            db.executemany(sql, ((rid, *cells) for rid, cells in zip(rowids, values)))
+        except sqlite3.IntegrityError as exc:
+            if not str(exc).startswith('UNIQUE constraint failed:'):
+                raise
+            if strict:
+                raise ArchiveMaintenanceError('key_conflict') from exc
+            # Undo the successful prefix before looking for pre-existing keys.
+            db.execute('ROLLBACK TO replay_frame')
+            rowids, values = _resolve_keys(db, kind, rows, rowids)
+            db.executemany(sql, ((rid, *cells) for rid, cells in zip(rowids, values)))
+        db.execute('RELEASE replay_frame')
         actual = db.execute(f'''SELECT {names} FROM main.{kind}
             WHERE rowid IN (SELECT value FROM json_each(?)) ORDER BY rowid''', (json.dumps(rowids),)).fetchall()
     archive._require(actual == values)
+    return len(values)
 
 
 def _replay(db, cold, sid, pointer, strict):
@@ -73,8 +101,7 @@ def _replay(db, cold, sid, pointer, strict):
             for table, dependency in dependencies(refs):
                 _insert(db, table, [dependency], None, strict=strict)
             slots = _slots(db, kind, rowids, relocated, strict)
-            _insert(db, kind, rows, slots, strict=strict)
-            counts[kind] += len(rows)
+            counts[kind] += _insert(db, kind, rows, slots, strict=strict)
         data = json.loads(pointer)
         key = 'archive.gc:' + data['generation']
         db.execute('INSERT INTO state_meta VALUES(?,?,CURRENT_TIMESTAMP)',

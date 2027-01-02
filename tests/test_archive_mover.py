@@ -308,6 +308,47 @@ def test_used_home_replays_in_order_without_overwriting_newer_slots(registry):
         assert [r[1:] for r in rows if r not in before[kind]] == [r[1:] for r in original[kind] if r not in before[kind]]
 
 
+@pytest.mark.parametrize('conflict', ['native', 'dedupe', 'primary'])
+def test_used_home_replay_honors_hot_keys_and_continues_to_next_owner(registry, conflict, caplog):
+    from storage.archive_maintenance import rehydrate_all
+    from tests.test_read_only_query_recall import _session
+    _all_tables(registry)
+    with closing(sqlite3.connect(registry)) as db, db:
+        _session(db, 'zz-next', 'Next', AT)
+        _message(db, 'tail', 'zz-next', 'user', 'user', 'next owner', AT)
+    assert _move(registry)['sessions_moved'] == 2
+    with closing(sqlite3.connect(registry)) as db, db:
+        if conflict == 'native':
+            db.execute("UPDATE messages SET native_message_id='native-z' WHERE id='now'")
+        elif conflict == 'dedupe':
+            db.execute('''INSERT INTO message_deliveries(rowid,id,session_id,priority,state,snapshot_json,
+                snapshot_sha256,dispatch_text,dispatch_sha256,submitted_at,updated_at,dedupe_key)
+                VALUES(500,'retry','active','p1','queued','{}','sha','user','sha',?,?,'dedupe-z')''', (AT, AT))
+        else:
+            _message(db, 'a', SID, 'agent', 'result', 'newer hot answer', AT)
+            db.execute("UPDATE messages SET rowid=500 WHERE id='a'")
+    before = _snapshot(registry)
+    with pytest.raises(ArchiveMaintenanceError) as caught:
+        rehydrate_all(strict_rowids=True)
+    assert caught.value.code == 'key_conflict'
+    assert _snapshot(registry) == before and len(archive.live_pointers(registry)) == 2
+    result = rehydrate_all()
+    assert result['sessions_rehydrated'] == 2 and not archive.live_pointers(registry)
+    after = _snapshot(registry)
+    assert all(set(before[kind]) <= set(after[kind]) for kind in KINDS)
+    assert result['rows_by_table']['messages'] == len(after['messages']) - len(before['messages'])
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute("SELECT content_text FROM messages WHERE id='tail'").fetchone() == ('next owner',)
+        if conflict == 'native':
+            assert db.execute("SELECT native_message_id FROM messages WHERE id='z'").fetchone() == (None,)
+            assert 'z without native_message_id; hot row now' in caplog.text
+        elif conflict == 'dedupe':
+            assert db.execute("SELECT dedupe_key FROM message_deliveries WHERE id='dlv-z'").fetchone() == (None,)
+            assert 'dlv-z without dedupe_key; hot row retry' in caplog.text
+        else:
+            assert db.execute("SELECT content_text FROM messages WHERE id='a'").fetchall() == [('newer hot answer',)]
+
+
 def test_replay_rejects_changed_cell_even_when_counts_match(registry):
     from storage.archive_maintenance import rehydrate_all
     assert _move(registry)['sessions_moved'] == 1
@@ -370,6 +411,17 @@ def test_unpackable_owner_does_not_block_following_session(registry, monkeypatch
         assert not db.execute('SELECT 1 FROM archived_chunks WHERE session_id=?', (SID,)).fetchone()
     before['messages'] = [r for r in before['messages'] if r[1] != 'now']
     assert _snapshot(registry) == before
+
+
+def test_invalid_utf8_owner_is_left_hot_and_next_owner_moves(registry):
+    with closing(sqlite3.connect(registry)) as db, db:
+        db.execute("UPDATE agent_sessions SET last_active_at='2026-06-30' WHERE id='active'")
+        db.execute("UPDATE messages SET created_at=? WHERE id='now'", (AT,))
+        db.execute("UPDATE messages SET content_text=CAST(x'61ff' AS TEXT) WHERE id='a'")
+    assert _move(registry) == {'sessions_moved': 1, 'skipped': [{'session_id': SID, 'reason': 'invalid_utf8'}]}
+    assert list(archive.live_pointers(registry)) == ['active']
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute("SELECT hex(content_text) FROM messages WHERE id='a'").fetchone() == ('61FF',)
 
 
 def test_large_frame_splits_at_row_boundaries_and_replays(registry, monkeypatch):
@@ -442,7 +494,8 @@ def test_blob_gc_tracks_last_owner_and_rechecks_after_an_external_commit(registr
     assert _dependencies(registry)['payload_blobs'] == before
 
 
-def test_same_tool_result_reinterned_after_move_keeps_new_hot_record(registry):
+@pytest.mark.parametrize('damaged', [False, True])
+def test_same_tool_result_reinterned_after_move_keeps_new_hot_record(registry, damaged):
     from storage.archive_maintenance import rehydrate_all
     from tests.test_payload_blobs import _sample_tool_result_payload
     _all_tables(registry)
@@ -450,9 +503,18 @@ def test_same_tool_result_reinterned_after_move_keeps_new_hot_record(registry):
     with closing(sqlite3.connect(registry)) as db, db:
         body = json.dumps(_sample_tool_result_payload())
         payload_blobs.compact_tool_result(db, body, created_at='2027-01-01')
+        if damaged:
+            db.execute("UPDATE payload_blobs SET data=x'00'")
     newer = _dependencies(registry)['payload_blobs']
     assert newer[0][-1] == '2027-01-01'
-    assert rehydrate_all()['sessions_rehydrated'] == 1
+    if damaged:
+        before = _snapshot(registry)
+        with pytest.raises(ArchiveMaintenanceError) as caught:
+            rehydrate_all()
+        assert isinstance(caught.value.__cause__.__cause__, payload_blobs.PayloadBlobError)
+        assert _snapshot(registry) == before and SID in archive.live_pointers(registry)
+    else:
+        assert rehydrate_all()['sessions_rehydrated'] == 1
     assert _dependencies(registry)['payload_blobs'] == newer
 
 

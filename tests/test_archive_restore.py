@@ -63,6 +63,10 @@ def test_explicit_restore_retains_pending_purge_or_reports_missing_generation(pa
             conn.execute(agent_sessions.delete().where(agent_sessions.c.id == 'active'))
     finally:
         engine.dispose()
+    # Unlike a purge, an already replayed generation owes no word cleanup.
+    with closing(sqlite3.connect(hot)) as db, db:
+        receipt = json.dumps(dict(session_id='restored', generation='replayed', bundle_sha256='a' * 64))
+        db.execute("INSERT INTO state_meta VALUES('archive.gc:replayed',?,CURRENT_TIMESTAMP)", (receipt,))
     before = hot.read_bytes()
     result = restore(newer if covered else older)
     assert hot.read_bytes() == before

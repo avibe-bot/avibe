@@ -151,7 +151,17 @@ def _batches(cursor):
     # Bound even the pre-encoding fetch. Some old events still carry their
     # entire tool output inline; fetching 100 at once can take gigabytes.
     batch, size = [], 0
-    for record in cursor:
+    while True:
+        try:
+            record = next(cursor, None)
+        except (UnicodeDecodeError, sqlite3.OperationalError) as exc:
+            # CPython's sqlite3 wraps bad TEXT in OperationalError. A busy
+            # database or failed read must still abort, not skip an owner.
+            if isinstance(exc, sqlite3.OperationalError) and not str(exc).startswith('Could not decode to UTF-8 column '):
+                raise
+            raise _HotRowError('invalid_utf8') from exc
+        if record is None:
+            break
         weight = sum(len(cell) for cell in record if isinstance(cell, (str, bytes)))
         if weight > archive._MAX_BYTES:
             raise _HotRowError('row_too_large')
