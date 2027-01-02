@@ -1,6 +1,6 @@
 // A real Show Page of a real Avibe, behind a line that is cut. node show-line-cut.mjs chromium|webkit
 import { execFileSync } from "node:child_process"
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { writeFileSync } from "node:fs"
 import net from "node:net"
 import { dirname, join, resolve } from "node:path"
 import * as playwright from "@playwright/test"
@@ -10,10 +10,7 @@ const vibe = (...args) => execFileSync(process.env.VIBE, args, { encoding: "utf8
 const sid = execFileSync(join(dirname(process.env.VIBE), "python"), [resolve("show-session.py")], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim().split("\n").at(-1)
 console.log(vibe("show", "path", "--session-id", sid).slice(0, 600))
 const root = join(process.env.AVIBE_HOME, "show", sid)
-rmSync(join(root, "src"), { recursive: true, force: true })
-mkdirSync(join(root, "src"), { recursive: true })
-writeFileSync(join(root, "index.html"), '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>')
-writeFileSync(join(root, "src/main.tsx"), 'import { createRoot } from "react-dom/client"\nimport App from "./App"\ncreateRoot(document.getElementById("root")!).render(<App />)\n')
+// The page as Avibe makes it; only its content is ours.
 const app = (word) => writeFileSync(join(root, "src/App.tsx"), `import { useState } from "react"\nexport default function App() {\n  const [text, setText] = useState("")\n  return <main style={{ height: 4000 }}><h1 id="word">${word}</h1><textarea id="his" value={text} onChange={(e) => setText(e.target.value)} /></main>\n}\n`)
 app("one")
 
