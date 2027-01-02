@@ -1496,7 +1496,6 @@ messages = Table(
     Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
-    Index("ix_messages_platform_session_created_id", "platform", "session_id", "created_at", "id"),
     Index("ix_messages_unread_session", "platform", "type", "author", "read_at", "session_id"),
     Index("ix_messages_unread_scope", "platform", "type", "author", "read_at", "scope_id", "session_id"),
     Index(

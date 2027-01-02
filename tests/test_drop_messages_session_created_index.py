@@ -1,4 +1,4 @@
-"""0167 retires redundant ix_messages_session_created while preserving ix_messages_session_created_id."""
+"""0167 retires redundant ix_messages_session_created and ix_messages_platform_session_created_id."""
 
 from __future__ import annotations
 
@@ -23,7 +23,14 @@ pytestmark = pytest.mark.no_sqlite_template
 
 _PARENT = "20261231_0165"
 _REVISION = "20270102_0167"
-_RETIRED = "ix_messages_session_created"
+_RETIRED = {
+    "ix_messages_session_created": (
+        "CREATE INDEX ix_messages_session_created ON messages (session_id, created_at)"
+    ),
+    "ix_messages_platform_session_created_id": (
+        "CREATE INDEX ix_messages_platform_session_created_id ON messages (platform, session_id, created_at, id)"
+    ),
+}
 _SURVIVING = "ix_messages_session_created_id"
 _INSERT = (
     "INSERT INTO messages (id, scope_id, session_id, platform, author, type, content_json, metadata_json, "
@@ -43,10 +50,11 @@ def test_drop_session_created_is_additive_and_round_trips(tmp_path: Path) -> Non
         db.execute(_INSERT, ("m1", "ses-1", "2027-01-01T00:00:00Z", "2027-01-01T00:00:00Z"))
 
     after = parent.copy()
-    assert after.pop(("index", _RETIRED)) == "CREATE INDEX ix_messages_session_created ON messages (session_id, created_at)"
+    for name, expected_sql in _RETIRED.items():
+        assert after.pop(("index", name)) == expected_sql
     assert ("index", _SURVIVING) in after
     model_indexes = {index.name for index in messages.indexes}
-    assert _RETIRED not in model_indexes
+    assert _RETIRED.keys().isdisjoint(model_indexes)
     assert _SURVIVING in model_indexes
 
     cfg = migrations.alembic_config(path)
@@ -81,6 +89,10 @@ def test_surviving_session_created_id_index_seeks_before_and_after_analyze(tmp_p
                     _INSERT,
                     (f"m_{i:04d}", f"ses-{i % 5}", f"2027-01-01T00:{i:02d}:00Z", f"2027-01-01T00:{i:02d}:00Z"),
                 )
+            conn.exec_driver_sql(
+                _INSERT,
+                ("m_null", None, "2027-01-01T01:00:00Z", "2027-01-01T01:00:00Z"),
+            )
         for analyzed in (False, True):
             if analyzed:
                 with engine.begin() as conn:
@@ -95,6 +107,24 @@ def test_surviving_session_created_id_index_seeks_before_and_after_analyze(tmp_p
                 ]
                 assert any(_SURVIVING in step and "SEARCH messages" in step for step in plan_sess), plan_sess
                 assert not any("SCAN messages" in step for step in plan_sess), plan_sess
+
+                plan_plat_sess = [
+                    row[-1]
+                    for row in conn.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE platform = 'avibe' AND session_id = 'ses-1' ORDER BY created_at DESC, id DESC LIMIT 10"
+                    ).fetchall()
+                ]
+                assert any(_SURVIVING in step and "SEARCH messages" in step for step in plan_plat_sess), plan_plat_sess
+                assert not any("SCAN messages" in step for step in plan_plat_sess), plan_plat_sess
+
+                plan_mirror = [
+                    row[-1]
+                    for row in conn.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE platform = 'slack' AND native_message_id = 'x' AND session_id IS NULL"
+                    ).fetchall()
+                ]
+                assert any("SEARCH messages USING INDEX" in step for step in plan_mirror), plan_mirror
+                assert not any("SCAN messages" in step for step in plan_mirror), plan_mirror
 
                 sql = cache_window_sql(
                     datetime(2027, 1, 1, tzinfo=timezone.utc),

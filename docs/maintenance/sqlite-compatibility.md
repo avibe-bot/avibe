@@ -491,11 +491,14 @@ pairs are permitted, without a schema or dialect options:
   use `ix_messages_unread_scope` and `ix_messages_unread_session`.
   `ix_messages_scope_created` keeps both `_scope_has_history` and the
   `scopes.id` delete cascade indexed by `scope_id`.
-- 0167 drops `messages.ix_messages_session_created` (`session_id`, `created_at`),
-  a strict left-prefix duplicate of `ix_messages_session_created_id`
-  (`session_id`, `created_at`, `id`). `v3.3.0`, `gh-v3.3.1rc7`, and
-  `gh-v3.3.1rc8` all use `ix_messages_session_created_id` in
-  `storage/cache_window.py`.
+- 0167 drops two redundant indexes on `messages` in one migration:
+  `ix_messages_session_created` (`session_id`, `created_at`), a strict
+  left-prefix duplicate of `ix_messages_session_created_id`
+  (`session_id`, `created_at`, `id`), and
+  `ix_messages_platform_session_created_id`
+  (`platform`, `session_id`, `created_at`, `id`), which no query pins.
+  `v3.3.0`, `gh-v3.3.1rc7`, and `gh-v3.3.1rc8` all use
+  `ix_messages_session_created_id` in `storage/cache_window.py`.
 
 No v3.3.0+ release pins the retired indexes.
 Existing-table uniqueness, foreign keys, checks, generated columns, other expression

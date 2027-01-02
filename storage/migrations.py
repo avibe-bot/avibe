@@ -2143,7 +2143,6 @@ def _ensure_messages_query_indexes(conn: sqlite3.Connection, tables: set[str]) -
             conn.execute(create_sql)
     conn.execute('create index if not exists ix_messages_session_created_id on messages (session_id, created_at, id)')
     conn.execute('create index if not exists ix_messages_session_type_created_id on messages (session_id, type, created_at, id)')
-    conn.execute('create index if not exists ix_messages_platform_session_created_id on messages (platform, session_id, created_at, id)')
     conn.execute(
         'create index if not exists ix_messages_unread_session '
         'on messages (platform, type, author, read_at, session_id)'
