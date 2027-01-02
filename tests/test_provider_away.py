@@ -317,6 +317,7 @@ async def test_a_press_on_an_older_line_finds_the_wait_too_and_an_error_adds_no_
 
 
 async def test_a_chat_goes_on_by_itself_and_says_once_that_it_waits(away):
+    """HFR-519: cut by an outage, three tries that fail, and then its answer. One line, one piece of work."""
     queue = away
     await queue.person()
     for _ in range(3):  # It is still away, and nobody hears that again.
