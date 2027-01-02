@@ -211,8 +211,13 @@ disposable macOS GUI session that already has the required permissions.
 `0004-macos-dialog-evidence.patch` supplies passive detection of exact-window
 blockers. `0006-macos-dialog-continuation.patch` uses that evidence to check for
 dismissal on the original Space. Its private read returns only a clearance
-status. The script Controller owns the wait and must take a fresh observation
-of the original window afterward. Both patches apply only to macOS.
+status and the window it was asked about: the daemon and the proxy refuse an
+observation that names no window. A hidden old window still counts as open,
+except a sheet the driver saw on its parent while it was open, once that parent is
+visible and carries no sheet: Chrome keeps its closed panel that way. The driver's own cursor window
+never counts as a dialog. The
+script Controller owns the wait and must take a fresh observation of the original
+window afterward. Both patches apply only to macOS.
 
 `0008-macos-desktop-hit-test.patch` follows `0006` on macOS only. AppKit's
 `windowNumberAtPoint:belowWindowWithWindowNumber:` resolves each pointer
