@@ -163,6 +163,27 @@ describe('failed-turn upstream details', () => {
     expect(isRetryableFailureNotice(message)).toBe(false);
   });
 
+  it('copies why the Turn failed first, also when the model had answered', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    document.execCommand = vi.fn(() => true);
+    vi.stubGlobal('isSecureContext', true);
+    const answered = { ...record, outcome: 'served', failed_attempts: [], terminal_error: null, blockers: [] } as TurnProvenance;
+    vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue(answered);
+    mount({ ...notice, text: '这一轮没能保存，请重试。', metadata: { ...notice.metadata, local_error_detail: 'database is locked' } } as WorkbenchMessage);
+    fireEvent.click(await screen.findByRole('button', { name: '查看详情' }));
+    fireEvent.click(await screen.findByRole('button', { name: '复制记录' }));
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const text = String(writeText.mock.calls[0]?.[0]);
+    expect(Object.entries(JSON.parse(text))).toEqual([
+      ['error', '这一轮没能保存，请重试。'],
+      ['error_detail', 'database is locked'],
+      ['turn_id', 'turn-1'],
+      ['model_calls', JSON.parse(JSON.stringify(answered))],
+    ]);
+    vi.unstubAllGlobals();
+  });
+
   it('shares one Sources read across the notices of a transcript', async () => {
     vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue(record);
     const sources = vi.mocked(modelsApi.listSources);
