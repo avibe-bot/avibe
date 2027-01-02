@@ -1,6 +1,8 @@
 """Who is at the other end of a loopback connection, asked of real processes."""
 import http.server
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -154,6 +156,33 @@ def test_the_window_of_our_own_app_is_the_user(monkeypatch, process, his):
     monkeypatch.setattr(callers, "_is_his_ssh", lambda process: False)
     monkeypatch.setattr(callers.psutil, "Process", lambda pid: APP)
     assert callers._kept_with_ours(process, {20}) is not his
+
+
+@pytest.mark.parametrize("platform, exe, responsible, mark", [
+    ("darwin", APP.exe(), APP.pid, None),
+    ("darwin", APP.exe(), 20, "ses_try"),  # Started by the Agent itself, not by the system.
+    ("darwin", APP.exe(), None, "ses_try"),
+    ("darwin", "/Applications/Other.app/Contents/MacOS/other", APP.pid, "ses_try"),
+    ("darwin", None, APP.pid, "ses_try"),
+    ("linux", APP.exe(), APP.pid, "ses_try"),
+])
+def test_our_app_that_an_agent_had_opened_is_the_users(monkeypatch, platform, exe, responsible, mark):
+    def where():
+        if exe is None:
+            raise psutil.AccessDenied(APP.pid)
+        return exe
+
+    monkeypatch.setattr(callers.sys, "platform", platform)
+    monkeypatch.setattr(callers, "_responsible", lambda pid: responsible)
+    assert callers._session(SimpleNamespace(pid=APP.pid, exe=where, environ=lambda: {"AVIBE_SESSION_ID": "ses_try"})) == mark
+
+
+def test_the_app_drops_every_mark_of_an_agent():
+    from core.caller_context import AVIBE_SPEECH_CALL_ENV, CALLER_CONTEXT_ENV_NAMES, OPENCODE_CONTEXT_ENV
+
+    source = (Path(__file__).parents[1] / "desktop/src-tauri/src/login_launch.rs").read_text(encoding="utf-8")
+    listed = source.split("const CALLER_MARKS", 1)[1].split("= [", 1)[1].split("];", 1)[0]
+    assert set(re.findall(r'"(\w+)"', listed)) == CALLER_CONTEXT_ENV_NAMES | {AVIBE_SPEECH_CALL_ENV, OPENCODE_CONTEXT_ENV}
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])

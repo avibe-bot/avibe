@@ -4427,6 +4427,7 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 }
 
 pub fn run() {
+    login_launch::drop_caller_marks();
     let context = desktop_context();
     let mut startup_args: Vec<String> = std::env::args_os()
         .skip(1)

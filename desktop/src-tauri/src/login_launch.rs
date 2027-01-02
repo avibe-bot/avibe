@@ -20,6 +20,25 @@ pub(crate) const LOGIN_ARG: &str = "--login";
 #[cfg(target_os = "macos")]
 const XPC_SERVICE_NAME_ENV: &str = "XPC_SERVICE_NAME";
 
+/// What an Agent's shell carries (`core/caller_context.py`; `tests/test_local_caller.py` compares the two lists).
+const CALLER_MARKS: [&str; 15] = [
+    "AVIBE_SESSION_ID",
+    "AVIBE_RUN_ID",
+    "AVIBE_CALLER_SOURCE",
+    "AVIBE_CALLER_BACKEND",
+    "AVIBE_NATIVE_SESSION_ID",
+    "AVIBE_CALLER_PLATFORM",
+    "AVIBE_CALLER_USER_ID",
+    "AVIBE_CALLER_CHANNEL_ID",
+    "AVIBE_CALLER_SESSION_KEY",
+    "AVIBE_CALLER_MESSAGE_ID",
+    "AVIBE_CALLER_WORKSPACE_ID",
+    "AVIBE_CALLER_REMOTE",
+    "AVIBE_CALLER_RESOURCE_CONTEXT",
+    "AVIBE_SPEECH_CALL",
+    "AVIBE_OPENCODE_CALLER_CONTEXT_PATH",
+];
+
 #[cfg(target_os = "macos")]
 const MAX_PLIST_BYTES: u64 = 64 * 1024;
 
@@ -271,6 +290,17 @@ fn classify_and_consume_login_env(
         None
     };
     is_login_launch(is_macos, xpc.as_deref(), expected_agent_label, args)
+}
+
+/// An Agent may open the App for its user, and the App then starts with that
+/// Agent's marks. Whoever sits at its window is the user: kept, they would pass
+/// to every child and make it refuse what only the user may do, such as
+/// binding. Called at the very start of `run()`, before any thread reads the
+/// environment.
+pub(crate) fn drop_caller_marks() {
+    for name in CALLER_MARKS {
+        std::env::remove_var(name);
+    }
 }
 
 /// Decides at the very start of `run()` (single-threaded, before Tauri builds
