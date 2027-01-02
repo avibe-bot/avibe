@@ -440,9 +440,26 @@ export function resolveWorkSendOriginSync(options?: {
   fallbackOwnerKey?: string | null;
 }): { allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> } {
   const explicit = options?.capturedOrigin;
+  const parsedFallback = parseOwnerKey(options?.fallbackOwnerKey);
+  const bareFallbackPrincipal =
+    explicit === undefined
+    && !parsedFallback
+    && typeof options?.fallbackOwnerKey === 'string'
+    && options.fallbackOwnerKey.trim()
+      ? options.fallbackOwnerKey.trim()
+      : null;
+  const confirmed = getConfirmedHomeIdentity();
+  if (
+    bareFallbackPrincipal
+    && confirmed
+    && confirmed.homeMark !== LOCAL_HOME_MARK
+    && confirmed.principal !== bareFallbackPrincipal
+  ) {
+    return { allowed: false, origin: null, headers: {} };
+  }
   const effectiveOrigin = explicit !== undefined
     ? explicit
-    : (parseOwnerKey(options?.fallbackOwnerKey) ?? getConfirmedHomeIdentity());
+    : (parsedFallback ?? confirmed);
   const allowed = canSendWorkForOrigin(effectiveOrigin);
   return {
     allowed,
@@ -465,10 +482,18 @@ export async function prepareWorkSendOrigin(options?: {
   timeoutMs?: number;
 }): Promise<{ allowed: boolean; origin: HomeIdentity | null; headers: Record<string, string> }> {
   const explicit = options?.capturedOrigin;
+  const parsedFallback = parseOwnerKey(options?.fallbackOwnerKey);
+  const bareFallbackPrincipal =
+    explicit === undefined
+    && !parsedFallback
+    && typeof options?.fallbackOwnerKey === 'string'
+    && options.fallbackOwnerKey.trim()
+      ? options.fallbackOwnerKey.trim()
+      : null;
   const initialOrigin = explicit !== undefined
     ? explicit
     : (
-      parseOwnerKey(options?.fallbackOwnerKey)
+      parsedFallback
       ?? getConfirmedHomeIdentity()
     );
   if (needsHomeRevalidationWait()) {
@@ -477,9 +502,18 @@ export async function prepareWorkSendOrigin(options?: {
   if (options?.signal?.aborted) {
     return { allowed: false, origin: initialOrigin ?? null, headers: {} };
   }
+  const confirmed = getConfirmedHomeIdentity();
+  if (
+    bareFallbackPrincipal
+    && confirmed
+    && confirmed.homeMark !== LOCAL_HOME_MARK
+    && confirmed.principal !== bareFallbackPrincipal
+  ) {
+    return { allowed: false, origin: null, headers: {} };
+  }
   const effectiveOrigin = explicit !== undefined
     ? explicit
-    : (initialOrigin ?? getConfirmedHomeIdentity());
+    : (initialOrigin ?? confirmed);
   const allowed = canSendWorkForOrigin(effectiveOrigin);
   return {
     allowed,

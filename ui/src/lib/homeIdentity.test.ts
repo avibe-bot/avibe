@@ -2554,4 +2554,33 @@ describe('home + person identity contract', () => {
       Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
     }
   });
+
+  it('refuses a waiting send when a bare v2 boot principal (Alice) differs from the confirmed live reader (Bob)', async () => {
+    const docA = await freshDocument(HOME_A);
+    let resolveConfirm!: () => void;
+    docA.homeIdentity.registerLiveSessionRevalidator(async () => {
+      await new Promise<void>((r) => { resolveConfirm = r; });
+      return docA.homeIdentity.recordLiveAuthSession(remoteSession(HOME_A, 'bob'));
+    });
+
+    const pending = docA.homeIdentity.prepareWorkSendOrigin({ fallbackOwnerKey: 'remote:alice' });
+    await Promise.resolve();
+    resolveConfirm();
+    const res = await pending;
+    expect(res.allowed).toBe(false);
+    expect(res.headers).toEqual({});
+
+    // Synchronous path also refuses a bare principal mismatch once Bob is confirmed.
+    const syncRes = docA.homeIdentity.resolveWorkSendOriginSync({ fallbackOwnerKey: 'remote:alice' });
+    expect(syncRes.allowed).toBe(false);
+    expect(syncRes.headers).toEqual({});
+
+    // Matching reader (`remote:bob`) succeeds with Bob's headers.
+    const matched = await docA.homeIdentity.prepareWorkSendOrigin({ fallbackOwnerKey: 'remote:bob' });
+    expect(matched.allowed).toBe(true);
+    expect(matched.headers).toEqual({
+      'X-Avibe-Origin-Instance': HOME_A,
+      'X-Avibe-Origin-Principal': 'remote:bob',
+    });
+  });
 });
