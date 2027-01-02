@@ -25,6 +25,7 @@ from websockets.exceptions import InvalidStatus
 from config import paths
 from config.v2_config import V2Config
 from core import surface_v1
+from storage.importer import ensure_sqlite_state
 from tests.fixtures.device_serving_origin import joined_origin_scans
 from tests.ui_server_test_helpers import _mock_interface, _save_config, remote_session_cookie
 from vibe import device_listener_readiness as proof, local_caller, local_origin, remote_access, runtime, ui_server as ui
@@ -67,9 +68,9 @@ import http.client, json, os, sys
 print(os.getpid(), flush=True)
 held = None
 for line in sys.stdin:
-    port, headers, keep = json.loads(line)
+    port, headers, keep, method, path, body = json.loads(line)
     conn = (held if keep else None) or http.client.HTTPConnection('127.0.0.1', port, timeout=10)
-    conn.request('GET', '/api/session', headers=headers)
+    conn.request(method, path, body=body, headers=headers)
     reply = conn.getresponse()
     print(json.dumps([reply.status, reply.read().decode()]), flush=True)
     if keep:
@@ -82,8 +83,8 @@ for line in sys.stdin:
     process = await asyncio.create_subprocess_exec(sys.executable, '-I', '-c', program, env={**os.environ, **env},
                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
 
-    async def ask(client, headers=None, *, keep=False):
-        process.stdin.write((json.dumps([client.base_url.port, headers or {}, keep]) + '\n').encode())
+    async def ask(client, headers=None, *, keep=False, method='GET', path='/api/session', body=None):
+        process.stdin.write((json.dumps([client.base_url.port, headers or {}, keep, method, path, body]) + '\n').encode())
         await process.stdin.drain()
         status, body = json.loads(await asyncio.wait_for(process.stdout.readline(), 12))
         return httpx.Response(status, content=body)
@@ -138,6 +139,132 @@ def lookups(monkeypatch):
 def _nonlocal(response):
     assert response.status_code == 503
     assert response.json() == {'ok': False, 'error': 'remote_access_host_mismatch'}
+
+
+def test_connector_caller_across_service_restart(tmp_path, request):
+    """A connector that outlived its service is still distinct from the person at the computer."""
+    def observe(generation):
+        result = subprocess.run(
+            [sys.executable, '-m', 'tests.fixtures.connector_service', str(tmp_path), generation],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**runtime.independent_process_env(None), 'AVIBE_HOME': str(tmp_path)},
+            check=True, stdout=subprocess.PIPE, timeout=30,
+        )
+        service, peer, fields = json.loads(result.stdout)
+        caller = local_caller.Caller(*fields)
+        observed = caller._replace(session='present') if caller.session else caller
+        request.node.user_properties.append((generation, repr(observed)))
+        return service, peer, caller
+
+    old, peer, before = observe('first')
+    new, same_peer, after = observe('replacement')
+    assert old != new and same_peer == peer
+    assert before.agent == 'started by Avibe'
+    assert after.agent == "Avibe's connector"
+
+
+class _Program:
+    """What ``_is_connector`` reads of a process."""
+
+    def __init__(self, pid, started, program, *, birth=None):
+        self.pid, self._started, self._program = pid, started, program
+        self._ident = (pid, birth)  # As psutil keeps it: the start the system itself names.
+
+    def create_time(self):
+        return self._started
+
+    def exe(self):
+        if isinstance(self._program, Exception):
+            raise self._program
+        return str(self._program)
+
+
+def test_connector_is_known_by_its_record_or_its_program(bound, tmp_path, monkeypatch):
+    state, browser = remote_access._state_path(), tmp_path / 'Applications' / 'Safari'
+    managed = paths.get_runtime_dir() / 'cloudflared' / '2026.12.0' / 'cloudflared'
+    configured = tmp_path / 'tools' / 'cloudflared'
+
+    def known(*programs):
+        return local_caller._is_connector(list(programs))
+
+    # By its record: the number with its start. A parent counts as the process itself does.
+    state.write_text(json.dumps({'schema_version': 2, 'active': {'pid': 4242, 'started_at': 1000.0}}))
+    assert known(_Program(4242, 1001.5, browser))
+    assert known(_Program(7, 50.0, browser), _Program(4242, 999.0, browser))
+    # A number that is somebody else's by now counts for nothing: he is the person at his computer.
+    assert not known(_Program(4242, 5000.0, browser))
+    assert not known(_Program(4243, 1000.0, browser))
+    # Two at the time of an exchange, and one that is being let go: each counts.
+    state.write_text(json.dumps({'schema_version': 2, 'active': {'pid': 11, 'started_at': 100.0},
+                                 'candidate': {'pid': 12, 'started_at': 200.0}, 'draining': {'pid': 13, 'started_at': 300.0}}))
+    assert all(known(_Program(pid, started, browser)) for pid, started in ((11, 100.0), (12, 200.0), (13, 300.0)))
+    assert not known(_Program(11, 200.0, browser))
+    # No start written, or no record to read: by its program file, Avibe's own copy or the one the record names.
+    for unreadable in ('{', '[]', json.dumps({'schema_version': 2, 'active': {'pid': 21}})):
+        state.write_text(unreadable)
+        assert known(_Program(21, 1.0, managed))
+        assert known(_Program(21, 1.0, remote_access._legacy_cloudflared_path()))
+        assert not known(_Program(21, 1.0, browser))
+        assert not known(_Program(21, 1.0, tmp_path / 'other' / 'cloudflared'))
+    state.unlink()
+    assert known(_Program(21, 1.0, managed)) and not known(_Program(21, 1.0, configured))
+    state.write_text(json.dumps({'schema_version': 2, 'binary_path': str(configured)}))
+    assert known(_Program(21, 1.0, configured))
+    # With no record, only a marker, which names a number and no start: the program the settings name is the connector's too.
+    state.unlink()
+    remote_access._pid_path().write_text('21')
+    assert not known(_Program(21, 1.0, configured))
+    bound.remote_access.vibe_cloud.cloudflared_path = str(configured)
+    bound.save()
+    assert known(_Program(21, 1.0, configured)) and not known(_Program(21, 1.0, browser))
+    # A program that does not let us look is not taken for the connector; its record still counts.
+    assert not known(_Program(21, 1.0, psutil.AccessDenied(21)))
+    state.write_text(json.dumps({'schema_version': 2, 'active': {'pid': 21, 'started_at': 1.0}}))
+    assert known(_Program(21, 1.0, psutil.AccessDenied(21)))
+    # Where the record holds the start the system itself names (macOS), that decides; elsewhere the wall clock does.
+    state.write_text(json.dumps({'schema_version': 2, 'active': {
+        'pid': 31, 'started_at': 100.0, 'network_policy': {'start': repr(123.5)}}}))
+    exact = sys.platform == 'darwin'
+    assert known(_Program(31, 100.0, browser, birth=123.5))
+    assert known(_Program(31, 100.0, browser, birth=999.0)) is not exact
+    assert known(_Program(31, 555.0, browser, birth=123.5)) is exact
+
+
+@pytest.mark.parametrize('blind', [False, True], ids=['seen at the listener', 'listener cannot look'])
+async def test_connector_after_a_restart_does_not_answer_for_a_waiting_device(connector, monkeypatch, blind):
+    """After the service was replaced the connector has no parent of Avibe's. It is refused where it arrives; and where that
+    look finds nothing, where only the person answers. A browser at the computer is not refused there."""
+    # As after a restart: nothing here descends from the service, and nobody in this test is an Agent's program.
+    monkeypatch.setattr(local_caller, '_roots', set)
+    monkeypatch.setattr(local_caller, '_session', lambda process: None)
+    monkeypatch.setattr(local_caller, '_leader_is_ours', lambda pid, roots: False)
+    monkeypatch.setattr(local_caller, '_kept_with_ours', lambda process, roots: False)
+    if blind:
+        # The listener's look at this connection ends without an answer, which never refuses by itself.
+        monkeypatch.setattr(local_origin._Connection, '_run', AsyncMock(return_value=local_origin._Origin.UNAVAILABLE))
+    await asyncio.to_thread(ensure_sqlite_state)
+    answer = dict(method='POST', path='/api/devices/waiting/none', body=json.dumps({'yes': True}),
+                  headers={'Content-Type': 'application/json'})
+    async with _client_process() as (person, at_the_computer):
+        monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), person, *_connector_pids()])
+        async with _listener() as client:
+            answer['headers'] |= {'Origin': str(client.base_url).rstrip('/'), 'Cookie': 'vibe_csrf_token=test',
+                                  'X-Vibe-CSRF-Token': 'test'}
+            listed = await connector(client, path='/api/devices/waiting')
+            pressed = await connector(client, **answer)
+            if blind:
+                assert listed.status_code == 200
+                assert (pressed.status_code, pressed.json()) == (403, {'error': 'device_access_forbidden'})
+            else:
+                _nonlocal(listed)
+                _nonlocal(pressed)
+            his = await at_the_computer(client, **answer)
+            assert (his.status_code, his.json()) == (200, {'state': 'gone'})
+
+
+def _connector_pids():
+    state = json.loads(remote_access._state_path().read_text())
+    return [record['pid'] for record in (state.get('active'), state.get('candidate')) if record]
 
 
 async def test_active_connector_after_ui_restart(connector):
