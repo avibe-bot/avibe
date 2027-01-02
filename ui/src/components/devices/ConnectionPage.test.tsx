@@ -1041,12 +1041,38 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '解除绑定' }));
     expect(await screen.findByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
 
+    // The instance clears its address first and reports the end after that.
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(null);
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({ ok: true, enabled: false, paired: false, running: false } as never);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(screen.getByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
+    expect(screen.queryByText(said(i18n.t('devices.rebind.resetting')))).toBeNull();
+
     devices.mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbound', host } });
     await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
     vi.useRealTimers();
     expect(screen.getByText(said('正在解除绑定，会自动继续。'))).toBeTruthy();
     expect(screen.queryByText(said(i18n.t('devices.rebind.resetting')))).toBeNull();
     expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
+  });
+
+  it('whose own unbinding never began, does not take one from elsewhere for it', async () => {
+    vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+    vi.spyOn(devicesApi, 'unbindCommit').mockRejectedValue(new LostAnswer());
+    const rebind = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+    const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '解除绑定' }));
+    expect(await screen.findByText(said('没有完成，请再试一次。'))).toBeTruthy();
+
+    const before = rebind.mock.calls.length;
+    devices.mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'unbound', host } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
+    vi.useRealTimers();
+    expect(screen.queryByText(said('正在解除绑定，会自动继续。'))).toBeNull();
+    expect(rebind.mock.calls.length).toBeGreaterThan(before);
   });
 
   it('loaded during an unbinding, reads the binding anew when that has ended', async () => {
