@@ -39,7 +39,9 @@ def _fact(turn):
 
 @pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("next_input,late", [("What is 2+2?", True), ("Continue", False), ("Continue, but use Rust instead", False)])
-async def test_stop_history_precedes_the_next_request(engine, session, tmp_path, published, next_input, late):
+async def test_stop_history_precedes_the_next_request(engine, session, tmp_path, published, next_input, late, monkeypatch):
+    import sqlite3
+    from storage import agent_transcript
     from tests.test_vibey_agent import FakeTool, ToolResult
 
     started = asyncio.Event()
@@ -65,8 +67,23 @@ async def test_stop_history_precedes_the_next_request(engine, session, tmp_path,
         )
         assert receipt.outcome is SteerOutcome.ACCEPTED
         harness.accept_steer(steer, attempt, turn_id)
+    # A brief conflict on the returned steer, *after* the Stop has settled,
+    # must not postpone the Stop fact until a later recovery pass.
+    reserve = agent_transcript.reserve_write_lock
+    contended = False
+
+    def busy_once(conn):
+        nonlocal contended
+        if harness.controller.terminals and not contended:
+            contended = True
+            raise sqlite3.OperationalError("database is locked")
+        reserve(conn)
+
+    if not late:
+        monkeypatch.setattr(agent_transcript, "reserve_write_lock", busy_once)
     assert await harness.agent.handle_stop(first)
     await running
+    assert contended is not late
     assert harness.controller.terminals[0]["settled_by"] == "stopped"
     with engine.begin() as conn:
         turn = _stop(conn, turn_id)

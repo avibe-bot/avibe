@@ -449,8 +449,18 @@ class VibeyAgent(BaseAgent):
         turn = _Run(request, session_id, turn_id, self._instance)
 
         owner = asyncio.current_task()
+        cleanup_retry = True
 
         async def wait_for_writer(delay: float) -> None:
+            nonlocal cleanup_retry
+            # After the run ended, recording interrupted tools and returned
+            # inputs can race the Stop receipt writer. Allow one short retry
+            # across all cleanup, never extend an active run's wait on Stop.
+            if cleanup_retry and turn.stop_requested and (turn.reason == "aborted" or turn.settled):
+                cleanup_retry = False
+                if getattr(self.controller, "shutdown_requested", False) is not True:
+                    await asyncio.sleep(0.05)
+                    return
             # Stop has an event; service shutdown has a flag. Check the latter
             # without making another SQLite attempt on each check.
             until = time.monotonic() + delay
