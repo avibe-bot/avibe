@@ -13,7 +13,7 @@ from config.v2_config import V2Config
 from vibe.system_secrets import remote_config_lock as config_file_lock
 from core.handlers import devices, device_schedule as schedule, device_health_transaction as tx
 from core.handlers.mobile_health import reconcile_live_owner
-from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, admitted_health_command
+from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, admitted_health_command, require_health_owner
 from core.mobile_health_contract import MobileError, day, metrics
 from storage import device_health_source as sources, device_health_data as data, device_health_retirement as retire
 from storage import device_request_store as queue, mobile_read_proof as proof
@@ -359,6 +359,15 @@ def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None,open_s
                      by=by,max_age=max_age,proof=admission,window=window), expected, open_source=open_source)
 
 
+def _require_stop(reg, owner, authority):
+    """The owner, or somebody whose own phone is the connected one."""
+    if owner is not None and authority.subject and not authority.owns_instance:
+        grant = sources.current(reg, owner, time.time()).grant
+        if grant is not None and grant.account == authority.subject:
+            return
+    require_health_owner(authority, 'stop')
+
+
 def disconnect(ctx, *, device=None, open_source=None):
     with admitted(ctx, existing_work=True) as expected:
         with retire.writer() as reg:
@@ -366,6 +375,7 @@ def disconnect(ctx, *, device=None, open_source=None):
             scope = devices._scope(V2Config.load())
             _check_scope(expected, scope)
             owner = retire.observed_owner(reg,scope)
+            _require_stop(reg, owner, ctx.authority)
             result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller(),
                                      open_source=open_source)
             obligation = retire.pending_withdrawal(reg) if 'reason' not in result else None
@@ -379,6 +389,7 @@ def erase(ctx, *, device=None, open_source=None):
     with admitted(ctx, existing_work=True) as expected:
         if device is not None:
             raise MobileError('invalid_payload')
+        require_health_owner(ctx.authority, 'clear')
         with retire.writer() as reg:
             _session(reg,ctx)
             if expected is not None:

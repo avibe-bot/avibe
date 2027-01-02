@@ -72,7 +72,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             _,returning,_ = phone(config,'test-iphone')
         cookie, viewer, did = phone(config,'replacement-installation')
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=config.remote_access.vibe_cloud.instance_id,
-                               instance_kind='personal',instance_role='owner')
+                               instance_kind='personal',instance_role='owner',instance_access_source='owner')
     p = Phone(viewer,did,who,paired=True)
     ctx = schedule.Invocation(None,who,open_source=cut.open_paired_source)
     with serving_paired_origin(monkeypatch, config):

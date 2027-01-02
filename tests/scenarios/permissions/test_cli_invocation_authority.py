@@ -98,6 +98,7 @@ def _snapshot(
     instance_kind: str = "organization",
     instance_id: str = _INSTANCE_ID,
     subject: str | None = None,
+    access_source: str = "email",
 ) -> dict:
     """The signed snapshot the host records for a remote caller."""
 
@@ -108,7 +109,7 @@ def _snapshot(
         email=f"{role}@example.com",
         instance_id=instance_id,
         instance_kind=instance_kind,
-        instance_access_source="email",
+        instance_access_source=access_source,
         # A Personal instance has no Organization membership to carry.
         organization_id="org-1" if organization else None,
         organization_member_id="org-member" if organization else None,
@@ -124,6 +125,7 @@ def _caller_env(
     instance_kind: str = "organization",
     instance_id: str = _INSTANCE_ID,
     subject: str | None = None,
+    access_source: str = "email",
 ) -> dict[str, str]:
     """The subprocess env for a caller, or an empty env for a local invocation."""
 
@@ -132,7 +134,8 @@ def _caller_env(
     return CallerContext(
         session_id="ses_cli_caller",
         is_remote=True,
-        resource_user_context=_snapshot(role, instance_kind=instance_kind, instance_id=instance_id, subject=subject),
+        resource_user_context=_snapshot(role, instance_kind=instance_kind, instance_id=instance_id, subject=subject,
+                                        access_source=access_source),
     ).to_env()
 
 
@@ -205,7 +208,7 @@ def test_permissions_026_personal_health_authority_preserves_read_roles_without_
     from core.caller_context import background_command_env
 
     instance, day, _ = enrolled_health
-    owner = _caller_env('owner', instance_id=instance, instance_kind='personal', subject='owner')
+    owner = _caller_env('owner', instance_id=instance, instance_kind='personal', subject='owner', access_source='owner')
     caller = _caller_env(role, instance_id=instance, instance_kind='personal')
 
     def compare(operation, *args, **kwargs):
@@ -218,7 +221,7 @@ def test_permissions_026_personal_health_authority_preserves_read_roles_without_
     assert compare(devices.health_read, ['steps', 'sleep'], start=day, end=day)['metrics']['sleep']['items'][0]['value']
     compare(devices.health_read, ['steps'], period='last30d')
     for op, args, refusal in [('health.refresh', {'metrics': ['steps']}, 'not_connected'),
-                              ('health.connect', {}, 'device_unavailable')]:
+                              ('health.connect', {}, 'health_connect_owner_only')]:
         req = _as_caller(owner, devices.create_request, op, args)['request']
         assert req['operation'] == op and req['state'] == 'waiting_for_device'
         assert _as_caller(owner, devices.show_request, req['id'])['request'] == req
@@ -312,7 +315,7 @@ def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health
 
 @pytest.mark.parametrize('role', [None, 'owner', 'member', 'viewer'])
 def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, monkeypatch, role):
-    """PERMISSIONS-026: An admitted caller can erase retained data without contacting the issuer."""
+    """PERMISSIONS-026: The owner, and nobody else, can erase retained data without contacting the issuer."""
     from config.v2_config import V2Config
     from storage.remote_access_authorization_service import reconcile_instance_binding
     from vibe import permissions, remote_access
@@ -332,7 +335,14 @@ def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, mon
     monkeypatch.setattr(devices, 'live_owner', offline)
     monkeypatch.setattr(permissions, '_get_current_permissions', offline)
     monkeypatch.setattr(remote_access, '_device_json_request', offline)
-    assert _as_caller(_caller_env(role, instance_id=instance), devices.erase_health)['purged'] is True
+    caller = _caller_env(role, instance_id=instance, access_source='owner' if role == 'owner' else 'email')
+    if role in ('member', 'viewer'):
+        with pytest.raises(MobileError, match='health_clear_owner_only'):
+            _as_caller(caller, devices.erase_health)
+        with store.transaction(read_only=True) as conn:
+            assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
+        return
+    assert _as_caller(caller, devices.erase_health)['purged'] is True
     with store.transaction(read_only=True) as conn:
         assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] == 0
 
