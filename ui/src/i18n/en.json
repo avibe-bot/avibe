@@ -135,8 +135,8 @@
         "why": "Avibe couldn't read its database. Nothing was changed."
       },
       "registry_recovery_files_present": {
-        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
-        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+        "do": "Leave everything as it is and write to <mail>{{support}}</mail>. We'll help you recover it.",
+        "why": "Avibe's database is missing or empty. Nothing was changed."
       },
       "registry_busy": {
         "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
