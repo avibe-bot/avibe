@@ -2081,8 +2081,13 @@ def create_app(
             except Exception:
                 logger.warning("A Retry could not unlock the Model Hub engine", exc_info=True)
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
-            from storage.quota_continuations import try_wake
+            from storage.quota_continuations import away_route, try_wake
 
+            try:  # He pressed Retry. Should this fail, the chat waits on as before.
+                if hub is not None and (route := await asyncio.to_thread(away_route, manager._sqlite_engine(), delivery_id)):
+                    await hub.try_away_route_now(*route, effort=await manager._chat_effort(session_id))
+            except Exception:
+                logger.warning("A Retry could not lift the rest of a provider that was away", exc_info=True)
             try_wake(controller)
         if failure_retry and failure_retry.get("carry_wake") and (
             delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1

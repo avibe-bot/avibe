@@ -1284,7 +1284,7 @@
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "waitCanceled": "Stopped. It won't go on by itself.",
       "partnerIdle": "I'm not working on anything right now.",
       "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
       "partnerStopped": "I've stopped."
@@ -1778,6 +1778,8 @@
       "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
       "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "away": "Can't reach {source}.",
+      "away_continue": "Can't reach {source}. This goes on by itself when it's back.",
       "quota_duration_few_minutes": "in a few minutes",
       "quota_duration_minutes": "in about {count} minutes",
       "quota_duration_hour": "in about an hour",

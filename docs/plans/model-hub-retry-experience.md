@@ -144,6 +144,8 @@ waiting, starting a recovery clock, or reserving a half-open slot. The first
 gateway request then owns its window. Dispatch acknowledgement and native
 acceptance retain their existing owners and deadlines.
 
+Since 2027-01-02 the end of this window ends the request, not the chat: see "A request still gives up" in `model-hub.md`.
+
 This is an admission limit, not an inference timeout:
 
 - Start another attempt only while the window remains open. An attempt already

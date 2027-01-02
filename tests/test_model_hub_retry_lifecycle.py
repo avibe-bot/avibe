@@ -756,8 +756,8 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
             async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                 assert response.status == (400 if backend == "codex" else 424)
                 ending = (await response.json())["error"]
-                # The ending names the failure recovery waited out, whichever way the window closed.
-                assert (ending["code"], ending["cause"]) == (RECOVERY_EXHAUSTED_CODE, reason)
+                # Why is for Vibey alone: OpenCode asks again where the body speaks of a server error or a rate limit.
+                assert ending["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in ending and reason not in json.dumps(ending)
             projection = gateway.correlation.terminal_projection("turn_lifecycle", backend=backend)
             if backend == "opencode":
                 assert projection is None  # Shared-server HTTP does not prove an exact Turn.
@@ -878,7 +878,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
             async with gateway_client(service, "codex", models["codex"]) as (_gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     ending = (await response.json())["error"]
-                    assert (ending["code"], ending["cause"]) == (RECOVERY_EXHAUSTED_CODE, "quota_exhausted")
+                    assert ending["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in ending
         state = service.store.load().sources[0].state_for("shared-model")
         assert (state.status, state.detail_key) == ("cooldown", "models.source.cooldown.quota_exhausted")
         assert state.retry_at == datetime.fromtimestamp(resets_at, timezone.utc).isoformat()
@@ -940,8 +940,7 @@ def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
             async with gateway_client(service, backend, models[backend]) as (gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model", "stream": stream}) as response:
                     body = await response.json()
-                    assert body["error"]["cause"] == "quota_exhausted"
-                    assert body["error"]["code"] == RECOVERY_EXHAUSTED_CODE
+                    assert body["error"]["code"] == RECOVERY_EXHAUSTED_CODE and "cause" not in body["error"]
                     assert not any(name.lower() in response.headers for name in raw_headers)
                 gateway.correlation.settle("turn_lifecycle", settled_by=SETTLED_BY_TERMINAL_RESULT)
                 record = service.provenance.get("turn_lifecycle")
@@ -1184,7 +1183,7 @@ def test_expiry_remains_a_closed_terminal_when_live_supply_changes(tmp_path, bac
                     "type": "error",
                     "error": {
                         "type": RECOVERY_EXHAUSTED_CODE, "code": RECOVERY_EXHAUSTED_CODE,
-                        "message": RECOVERY_EXHAUSTED_MESSAGE, "cause": "network",
+                        "message": RECOVERY_EXHAUSTED_MESSAGE,
                     },
                 }
                 assert service.adapter.invocations == []
