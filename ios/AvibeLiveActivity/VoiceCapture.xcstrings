@@ -513,6 +513,22 @@
         }
       }
     },
+    "voiceCapture.reason.aiConsent" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Avibe to confirm AI services before sending."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开 Avibe 确认 AI 服务后即可发送。"
+          }
+        }
+      }
+    },
     "voiceCapture.reason.signIn" : {
       "localizations" : {
         "en" : {

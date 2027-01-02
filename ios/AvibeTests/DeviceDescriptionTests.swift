@@ -396,7 +396,9 @@ final class DeviceDescriptionTests: XCTestCase {
             // has taken over a minute, past the App's own 30 s readiness.
             runtimeOpenTiming: WebKitReadiness.LaunchTolerantTiming(),
             badgeCenter: DeviceTestBadgeCenter(),
-            healthCredentials: health
+            healthCredentials: health,
+            aiConsentStore: PreConsentedAIConsentStore(),
+            aiServiceDiscovery: SilentAIServiceDiscovery()
         )
         if waitForInstances {
             // The App's launch settled on this account and these instances,

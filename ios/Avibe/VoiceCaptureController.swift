@@ -219,6 +219,9 @@ struct VoiceCaptureEnvironment {
     /// Whether `target` is nil only because avibe.bot has not confirmed the
     /// stored session within its lifetime (`VoiceCaptureTarget`).
     var waitsForConfirmation: () -> Bool = { false }
+    /// Whether this account still owes AI-service consent for `target` before
+    /// audio or text may leave the phone (`AIConsentStore`).
+    var aiConsentRequired: (VoiceCaptureTarget) -> Bool = { _ in false }
 
     static let live = VoiceCaptureEnvironment(
         target: { VoiceCaptureTarget.current() },
@@ -294,7 +297,13 @@ struct VoiceCaptureEnvironment {
         sayInFront: { VoiceCaptureBanner.show(String(localized: VoiceCaptureCopy.reason($0))) },
         now: Date.init,
         sleep: { try? await Task.sleep(for: $0) },
-        waitsForConfirmation: { VoiceCaptureTarget.waitsForConfirmation() }
+        waitsForConfirmation: { VoiceCaptureTarget.waitsForConfirmation() },
+        aiConsentRequired: { target in
+            !AIConsentStore.standard.hasCachedConsent(
+                accountID: target.accountID,
+                instanceID: target.instanceID
+            )
+        }
     )
 
     /// A background task assertion; the returned closure ends it.
@@ -1052,7 +1061,10 @@ final class VoiceCaptureController {
         record("start: recording with try \(number) [\(capture)]")
 
         let instance = environment.makeInstance(target, nil)
-        let consent = Task { await Self.refusal(from: instance) }
+        let deferVoiceConsent = environment.aiConsentRequired(target)
+        let consent: Task<Refusal?, Never> = deferVoiceConsent
+            ? Task { Refusal(reason: .offline, needsApp: false, transient: true) }
+            : Task { await Self.refusal(from: instance) }
         state = .listening(Take(
             id: id, target: target, instance: instance, audio: audio, activity: activity, startedAt: startedAt,
             capture: capture, consent: consent, inBackground: !inFront,
@@ -1295,6 +1307,11 @@ final class VoiceCaptureController {
         // discarded or replaced while an automatic send was under way):
         // nothing more is asked or posted.
         var current: Bool { generation == sendGeneration && !ended.contains(id) }
+        // Never transcribe or post before the user has agreed to this Avibe's
+        // AI services; the recorded take stays safely in the outbox until then.
+        if environment.aiConsentRequired(take.target) {
+            return .needsApp(.aiConsent)
+        }
         var answer = await take.consent.value
         guard current else { return .superseded }
         // "Unreachable" and "sign in" are answers about then, not now:
@@ -1523,17 +1540,18 @@ final class VoiceCaptureController {
             let dismissal = ActivityUIDismissalPolicy.after(
                 environment.now().addingTimeInterval(Self.noticeDismissal)
             )
-            guard reason == .signIn else {
+            guard reason == .signIn || reason == .aiConsent else {
                 // A "no" given since: stop, send nothing, keep nothing.
                 state = .idle
                 await end(take, dismissal: dismissal, final: notice)
                 return
             }
-            // Signed out of the instance: the take is not lost. It waits,
-            // without its island, for Retry once the App is signed in.
+            // Signed out of the instance or awaiting AI-service consent: the
+            // take is not lost. It waits, without its island, until the user
+            // signs in or confirms in Avibe.
             var kept = take
             kept.keptAt = kept.keptAt ?? environment.now()
-            kept.keptReason = .signIn
+            kept.keptReason = reason
             kept.keptAutomatic = false
             persist(&kept)
             let island = kept.activity
@@ -1545,9 +1563,10 @@ final class VoiceCaptureController {
             updateUnsentNotice()
             if environment.isInFront() {
                 // The island is not drawn over the App: say it there, and
-                // open the main Bot's conversation, where it can sign in.
+                // open the main Bot's conversation, where it can sign in or
+                // show the AI-service consent sheet.
                 await island?.end(nil, dismissal: .immediate)
-                surface(Refusal(reason: .signIn, needsApp: true))
+                surface(Refusal(reason: reason, needsApp: true))
             } else {
                 await island?.end(notice, dismissal: dismissal)
             }
@@ -1922,10 +1941,13 @@ final class VoiceCaptureController {
         // What the send learned stays with the take where it is held now
         // (it may have given its island up meanwhile).
         replaceKept(take)
-        if byUser, case .needsApp(.signIn) = result, parked.contains(where: { $0.id == id }) {
-            // Retry was tapped while still signed out: say so, where the
-            // App can sign in (the island take says it in `settle`).
-            surface(Refusal(reason: .signIn, needsApp: true))
+        if byUser, case .needsApp(let reason) = result,
+           reason == .signIn || reason == .aiConsent,
+           parked.contains(where: { $0.id == id })
+        {
+            // Retry was tapped while still signed out or awaiting AI consent:
+            // say so, where the App can sign in or show the consent sheet.
+            surface(Refusal(reason: reason, needsApp: true))
         }
         guard let now = kept(id) else { return true }
         if case .failed(let current) = state, current.id == id {
@@ -1968,9 +1990,9 @@ final class VoiceCaptureController {
             forget(take)
         case .needsApp(let reason):
             guard reason == .consent else {
-                // Signed out of the instance: every take waits for the App.
+                // Signed out of the instance or awaiting AI consent: every take waits for the App.
                 var kept = take
-                kept.keptReason = .signIn
+                kept.keptReason = reason
                 kept.keptAutomatic = false
                 persist(&kept)
                 replaceKept(kept)
@@ -2109,7 +2131,7 @@ final class VoiceCaptureController {
         // A refusal said during that pass (sign in, say) is what is on
         // screen now: the question waits for the next time.
         guard noticeCount == notices else { return }
-        let unsent = keptTakes
+        let unsent = keptTakes.filter { !environment.aiConsentRequired($0.target) }
         guard let oldest = unsent.map(spokenAt).min(), environment.isInFront(),
               !environment.unsentAlertIsShown()
         else {
@@ -2130,6 +2152,27 @@ final class VoiceCaptureController {
                 }
             }
         }
+    }
+
+    /// Called once the user accepts the AI-service consent sheet for `(accountID, instanceID)`.
+    /// Any take that was kept waiting for AI consent is now eligible to send automatically (if
+    /// still within `automaticWindow`) or prompt the user to retry.
+    func aiConsentGranted(accountID: String, instanceID: String) async {
+        await restoreOutbox()
+        await removeExpired()
+        var released = false
+        for index in parked.indices
+            where parked[index].keptReason == .aiConsent
+            && parked[index].target.accountID == accountID
+            && parked[index].target.instanceID == instanceID
+        {
+            if isRecent(parked[index]) {
+                parked[index].keptAutomatic = true
+            }
+            released = true
+        }
+        guard released else { return }
+        await activated()
     }
 
     /// Discard in the alert: the takes it spoke of that are still unsent

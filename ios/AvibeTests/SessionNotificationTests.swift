@@ -275,7 +275,9 @@ final class SessionNotificationTests: XCTestCase {
             pushInstallationMarker: InMemoryPushInstallationMarkerStore(),
             pushNotificationCenter: center,
             systemScheduleStore: scheduleStore,
-            badgeCenter: SessionTestBadgeCenter()
+            badgeCenter: SessionTestBadgeCenter(),
+            aiConsentStore: PreConsentedAIConsentStore(),
+            aiServiceDiscovery: SilentAIServiceDiscovery()
         )
         try await waitUntil {
             if case .onboarding(.instances) = appModel.route {

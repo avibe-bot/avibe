@@ -236,7 +236,9 @@ final class NativeBadgeTests: XCTestCase {
             pushInstallationMarker: InMemoryPushInstallationMarkerStore(),
             pushNotificationCenter: BadgeTestPushNotificationCenter(),
             systemScheduleStore: scheduleStore,
-            badgeCenter: center
+            badgeCenter: center,
+            aiConsentStore: PreConsentedAIConsentStore(),
+            aiServiceDiscovery: SilentAIServiceDiscovery()
         )
         let one = try XCTUnwrap(
             WebOrigin.parseConfigured("https://instance-one.example")

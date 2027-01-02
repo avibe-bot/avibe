@@ -1,0 +1,250 @@
+import Foundation
+import XCTest
+@testable import Avibe
+
+@MainActor
+final class HealthAccountStateTests: XCTestCase {
+    private func makeInstance(
+        id: String,
+        name: String,
+        host: String,
+        relationship: String = "owner"
+    ) -> MobileInstance {
+        MobileInstance(
+            id: id,
+            name: name,
+            host: host,
+            url: URL(string: "https://\(host)")!,
+            relationship: relationship,
+            ownerEmail: relationship == "owner" ? nil : "owner@example.com",
+            available: true
+        )
+    }
+
+    func testOwnerNotConnectedResolvesToOwnerNotConnectedForm() {
+        let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot", relationship: "owner")
+        let (status, form) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-1",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+
+        XCTAssertTrue(status.available)
+        XCTAssertFalse(status.connected)
+        XCTAssertNil(status.syncedInstanceID)
+        XCTAssertNil(status.syncedInstanceName)
+        XCTAssertTrue(status.canConnect)
+        XCTAssertEqual(
+            form,
+            .ownerNotConnected(
+                target: HealthConnectionTarget(
+                    accountID: "acct-1",
+                    instanceID: "inst-1",
+                    name: "Mac Studio",
+                    origin: "https://home.avibe.bot"
+                ),
+                metrics: HealthQueryWindow.metrics
+            )
+        )
+    }
+
+    func testOwnerConnectedResolvesToConnectedFormEvenWhenAnotherInstanceIsSelected() {
+        let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot", relationship: "owner")
+        let team = makeInstance(id: "inst-2", name: "Team Avibe", host: "team.avibe.bot", relationship: "shared")
+        let pairing = HealthAccountSnapshot.ConnectedPairing(
+            accountID: "acct-1",
+            instanceID: "inst-1",
+            origin: "https://home.avibe.bot",
+            confirmedMetrics: ["steps", "sleep"]
+        )
+
+        let (status, form) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-1",
+                instances: [home, team],
+                selectedInstanceID: "inst-2",
+                connectedPairing: pairing,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+
+        XCTAssertTrue(status.available)
+        XCTAssertTrue(status.connected)
+        XCTAssertEqual(status.syncedInstanceID, "inst-1")
+        XCTAssertEqual(status.syncedInstanceName, "Mac Studio")
+        XCTAssertEqual(
+            form,
+            .ownerConnected(
+                target: HealthConnectionTarget(
+                    accountID: "acct-1",
+                    instanceID: "inst-1",
+                    name: "Mac Studio",
+                    origin: "https://home.avibe.bot"
+                ),
+                metrics: ["steps", "sleep"]
+            )
+        )
+    }
+
+    func testMemberResolvesToMemberFormWithCanConnectFalse() {
+        let team = makeInstance(id: "inst-2", name: "Team Avibe", host: "team.avibe.bot", relationship: "shared")
+        let (status, form) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-member",
+                instances: [team],
+                selectedInstanceID: "inst-2",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+
+        XCTAssertTrue(status.available)
+        XCTAssertFalse(status.connected)
+        XCTAssertFalse(status.canConnect)
+        XCTAssertEqual(
+            form,
+            .member(
+                target: HealthConnectionTarget(
+                    accountID: "acct-member",
+                    instanceID: "inst-2",
+                    name: "Team Avibe",
+                    origin: "https://team.avibe.bot"
+                ),
+                metrics: HealthQueryWindow.metrics
+            )
+        )
+    }
+
+    func testConnectedPairingFromAnotherAccountDoesNotLeak() {
+        let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot", relationship: "owner")
+        let otherAccountPairing = HealthAccountSnapshot.ConnectedPairing(
+            accountID: "acct-other",
+            instanceID: "inst-1",
+            origin: "https://home.avibe.bot",
+            confirmedMetrics: ["steps"]
+        )
+
+        let (status, form) = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-current",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                connectedPairing: otherAccountPairing,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+
+        XCTAssertFalse(status.connected)
+        XCTAssertNil(status.syncedInstanceName)
+        if case .ownerNotConnected = form {
+            // Expected
+        } else {
+            XCTFail("Expected ownerNotConnected, got \(String(describing: form))")
+        }
+    }
+
+    func testUnavailableHealthKitOrEmptyInstancesYieldsUnavailable() {
+        let home = makeInstance(id: "inst-1", name: "Mac Studio", host: "home.avibe.bot")
+        let unavailable = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: false,
+                accountID: "acct-1",
+                instances: [home],
+                selectedInstanceID: "inst-1",
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+        XCTAssertFalse(unavailable.status.available)
+        XCTAssertNil(unavailable.form)
+
+        let empty = HealthAccountResolver.resolve(
+            HealthAccountSnapshot(
+                healthDataAvailable: true,
+                accountID: "acct-1",
+                instances: [],
+                selectedInstanceID: nil,
+                connectedPairing: nil,
+                supportedMetrics: HealthQueryWindow.metrics
+            )
+        )
+        XCTAssertFalse(empty.status.available)
+        XCTAssertNil(empty.form)
+    }
+
+    func testHealthDraftStagingPreservesExistingDraftAndAvoidsDuplicates() {
+        XCTAssertEqual(
+            HealthDraftStaging.mergedDraft(existing: nil, prompt: "Connect Apple Health"),
+            "Connect Apple Health"
+        )
+        XCTAssertEqual(
+            HealthDraftStaging.mergedDraft(existing: "   ", prompt: "帮我连接 Apple 健康"),
+            "帮我连接 Apple 健康"
+        )
+        XCTAssertEqual(
+            HealthDraftStaging.mergedDraft(existing: "Check my calendar", prompt: "Connect Apple Health"),
+            "Check my calendar\nConnect Apple Health"
+        )
+        XCTAssertEqual(
+            HealthDraftStaging.mergedDraft(
+                existing: "Check my calendar\nConnect Apple Health",
+                prompt: "Connect Apple Health"
+            ),
+            "Check my calendar\nConnect Apple Health"
+        )
+        XCTAssertEqual(HealthDraftStaging.localizedConnectPrompt(language: "zh-Hans"), "帮我连接 Apple 健康")
+        XCTAssertEqual(HealthDraftStaging.localizedConnectPrompt(language: "en"), "Connect Apple Health")
+    }
+
+    func testClassifySelfHealthConnectResponses() {
+        let okReq = VoiceCaptureInstanceClient.Response(
+            status: 200,
+            json: ["request": ["id": "dreq_abc123"]],
+            redirected: false
+        )
+        XCTAssertEqual(
+            LiveAIServiceDiscoveryClient.classifySelfHealthConnect(okReq),
+            .request(id: "dreq_abc123")
+        )
+
+        let already = VoiceCaptureInstanceClient.Response(
+            status: 200,
+            json: ["connected": true, "already_connected": true],
+            redirected: false
+        )
+        XCTAssertEqual(
+            LiveAIServiceDiscoveryClient.classifySelfHealthConnect(already),
+            .alreadyConnected
+        )
+
+        let older404 = VoiceCaptureInstanceClient.Response(status: 404, json: nil, redirected: false)
+        XCTAssertEqual(LiveAIServiceDiscoveryClient.classifySelfHealthConnect(older404), .olderHome)
+
+        let older405 = VoiceCaptureInstanceClient.Response(status: 405, json: nil, redirected: false)
+        XCTAssertEqual(LiveAIServiceDiscoveryClient.classifySelfHealthConnect(older405), .olderHome)
+
+        let forbidden = VoiceCaptureInstanceClient.Response(status: 403, json: nil, redirected: false)
+        XCTAssertEqual(LiveAIServiceDiscoveryClient.classifySelfHealthConnect(forbidden), .forbidden)
+
+        let signIn = VoiceCaptureInstanceClient.Response(status: 401, json: nil, redirected: false)
+        XCTAssertEqual(LiveAIServiceDiscoveryClient.classifySelfHealthConnect(signIn), .signInRequired)
+
+        let unavailable = VoiceCaptureInstanceClient.Response(
+            status: 409,
+            json: ["code": "device_unavailable"],
+            redirected: false
+        )
+        XCTAssertEqual(
+            LiveAIServiceDiscoveryClient.classifySelfHealthConnect(unavailable),
+            .unavailable(code: "device_unavailable")
+        )
+    }
+}

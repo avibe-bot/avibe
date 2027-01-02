@@ -4562,7 +4562,9 @@ final class NavigationPolicyTests: XCTestCase {
             systemScheduleStore: scheduleStore,
             runtimeOpenTiming: runtimeOpenTiming,
             badgeCenter: NavigationTestBadgeCenter(),
-            healthSync: healthSync
+            healthSync: healthSync,
+            aiConsentStore: PreConsentedAIConsentStore(),
+            aiServiceDiscovery: SilentAIServiceDiscovery()
         )
     }
 

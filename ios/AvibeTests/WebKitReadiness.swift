@@ -926,3 +926,46 @@ final class ClockBeats: @unchecked Sendable {
         )
     }
 }
+
+/// Stand-in AI-consent store for existing `AppModel` unit tests that model an
+/// already-consented account and test unrelated flows (direct path, push,
+/// badges, alarms). `AIConsentTests` always exercises the real `AIConsentStore`.
+final class PreConsentedAIConsentStore: AIConsentStoring {
+    func needsConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) -> Bool { false }
+    func hasCachedConsent(accountID: String, instanceID: String) -> Bool { true }
+    func recordConsent(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}
+    func updateLastKnownServices(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}
+    func noteAlreadyConsented(accountID: String, instanceID: String, result: AIServiceDiscoveryResult) {}
+    func markVoiceConsentWritten(accountID: String, instanceID: String) {}
+    func markVoiceConsentPendingWrite(accountID: String, instanceID: String) {}
+    func clearVoiceConsentPendingWrite(accountID: String, instanceID: String) {}
+    func hasPendingVoiceConsentWrite(accountID: String, instanceID: String) -> Bool { false }
+    func wasVoiceConsentWritten(accountID: String, instanceID: String) -> Bool { true }
+}
+
+/// Stand-in AI-service discovery client that performs no network or WebKit
+/// work during unrelated `AppModel` unit tests.
+@MainActor
+final class SilentAIServiceDiscovery: AIServiceDiscovering {
+    func discover(
+        accountID: String,
+        instanceID: String,
+        origin: WebOrigin,
+        storeIdentifier: UUID,
+        allowSessionBootstrap: Bool,
+        prepareRoute: (@MainActor () async -> Void)?,
+        timeout: Duration
+    ) async -> AIServiceDiscoveryResult {
+        AIServiceDiscoveryParser.fallback(instanceID: instanceID)
+    }
+
+    func grantVoiceConsent(
+        accountID: String,
+        instanceID: String,
+        origin: WebOrigin,
+        storeIdentifier: UUID,
+        timeout: Duration
+    ) async -> Bool {
+        true
+    }
+}
